@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-MAX_BYTES = 5 * 1024 * 1024
+MAX_BYTES = 120_000
 MAX_ATTEMPTS = 3
 MESSAGE = b"Publish plan snapshot\n"
 IDENTITY = {
@@ -38,7 +38,7 @@ FINDING_LIMIT = 20
 PATTERNS = {
     "token": rb"\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
               rb"xox[baprs]-[a-z0-9-]{10,}|sk-(?:proj-|ant-)?[a-z0-9_-]{16,}|AIza[a-z0-9_-]{35})\b"
-              rb"|\b(?:bearer[ \t]+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)[\"']?[ \t]*[:=][ \t]*[\"']?)"
+              rb"|\b(?:bearer[ \t]+|(?:api[_ -]?key|(?:access[_ -]?)?token|password|secret)[\"']?[ \t\r\n]*[:=][ \t\r\n]*[\"']?)"
               rb"[a-z0-9][a-z0-9._~+/=-]{7,}",
     "private_key": rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
     "jwt": rb"\beyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.[a-z0-9_-]+\b",
@@ -109,14 +109,17 @@ def example_email(match):
 
 def scan(data):
     findings = []
-    for number, line in enumerate(re.split(rb"\r\n|\r|\n", data), 1):
-        for category, pattern in PATTERNS.items():
-            for match in pattern.finditer(line):
-                if category == "email" and example_email(match):
-                    continue
-                findings.append(f"{category} at line {number}, byte column {match.start() + 1}")
-                if len(findings) >= FINDING_LIMIT:
-                    return findings + ["additional findings omitted"]
+    for category, pattern in PATTERNS.items():
+        for match in pattern.finditer(data):
+            if category == "email" and example_email(match):
+                continue
+            line_start = max(data.rfind(b"\n", 0, match.start()),
+                             data.rfind(b"\r", 0, match.start())) + 1
+            number = len(re.findall(rb"\r\n|\r|\n", data[:match.start()])) + 1
+            column = match.start() - line_start + 1
+            findings.append(f"{category} at line {number}, byte column {column}")
+            if len(findings) >= FINDING_LIMIT:
+                return findings + ["additional findings omitted"]
     return findings
 
 
@@ -198,8 +201,7 @@ def remote_tip(token, ref):
     tip = ls_remote_tip(token, ref)
     if tip is None:
         return None, None, None
-    git("fetch", "--no-tags", "origin", ref, token=token)
-    tip = os.fsdecode(git("rev-parse", "--verify", "FETCH_HEAD")).strip()
+    git("fetch", "--no-tags", "origin", tip, token=token)
     listing = os.fsdecode(git("ls-tree", tip)).rstrip("\n")
     fields = listing.split("\t", 1)
     if len(fields) != 2 or not FILENAME.fullmatch(fields[1].encode("utf-8")):

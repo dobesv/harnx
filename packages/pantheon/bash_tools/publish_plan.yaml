@@ -6,7 +6,7 @@ parameters:
     required: true
     description: Rendered plan Markdown (UTF-8, no NUL bytes, no secrets or emails — the publisher scans and refuses flagged content)
     min: 1
-    max: 100000
+    max: 30000
   branch:
     type: string
     required: true
