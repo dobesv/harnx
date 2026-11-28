@@ -849,6 +849,23 @@ fn audience_rank(registration: &Registration) -> (u8, String) {
     }
 }
 
+/// Warn when the final model-facing name for `raw_tool` is over the portable
+/// model limit — a package consumer's `package__server_` qualification can
+/// push it over, a prefix the standalone name budgeter cannot foresee. The
+/// name is served unchanged; wrapper selectors and `resolve_route` are bound
+/// to the exact string, so this reports and never renames.
+fn warn_model_name_limit(
+    active_package: Option<&str>,
+    registration: &Registration,
+    raw_name: &str,
+) {
+    if let Some(violation) =
+        ServerIdentity::name_limit_violation(active_package, registration, raw_name)
+    {
+        log::warn!("{}", violation.message());
+    }
+}
+
 fn registered_tool(
     scope: &ServerScope,
     active_package: Option<&str>,
@@ -883,6 +900,7 @@ fn registered_tool(
     };
     let raw_name = spec.name.clone();
     let name = ServerIdentity::agent_visible_name(active_package, registration, &raw_name);
+    warn_model_name_limit(active_package, registration, &raw_name);
     let route = RegisteredTool {
         server: ServerIdentity::identity_token(registration),
         selector_server: registration.server.clone(),
@@ -1768,6 +1786,51 @@ mod tests {
             json!({ "type": ["integer", "null"] })
         );
         assert_eq!(tools["fs_read"].raw_name, "read");
+    }
+
+    /// A cross-package consumer qualifies names to `package__server_<raw>`;
+    /// the qualification can push a name over the 64-character model limit a
+    /// standalone budgeter cannot foresee. Discovery must serve the name
+    /// unchanged (warned, not renamed or dropped) so wrapper selectors bound
+    /// to it keep routing, and the same-package view stays bare and within
+    /// the limit.
+    #[test]
+    fn over_long_qualified_model_name_is_served_unchanged() {
+        let scope = ServerScope::from_string("provider-tests");
+        harnx_core::require_nextest();
+        let long_raw = "r".repeat(60);
+        let mut registration = global_registration(
+            "srv",
+            vec![ToolSpec {
+                cancellation_guarantee: Default::default(),
+                name: long_raw,
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                idempotent_hint: true,
+                read_only_hint: true,
+                timeout_secs: None,
+                meta: None,
+            }],
+        );
+        registration.package = Some("q".to_string());
+        let raw = registration.tools[0].name.clone();
+        let long_raw = raw.clone();
+
+        // Cross-package view: `q__srv_<60>` is 67 characters.
+        let (tools, declarations) =
+            build_registered_tools(&scope, Some("p"), vec![registration.clone()]);
+        assert_eq!(declarations.len(), 1);
+        let qualified = &declarations[0].name;
+        assert_eq!(qualified, &format!("q__srv_{long_raw}"));
+        assert_eq!(qualified.chars().count(), 67);
+        assert!(tools.contains_key(qualified), "{tools:?}");
+        assert_eq!(tools[qualified].raw_name, raw);
+
+        // Same-package view: `srv_<60>` fits exactly at 64 characters.
+        let (tools, declarations) = build_registered_tools(&scope, Some("q"), vec![registration]);
+        assert_eq!(declarations[0].name, format!("srv_{raw}"));
+        assert_eq!(declarations[0].name.chars().count(), 64);
+        assert!(tools.contains_key(&declarations[0].name));
     }
 
     #[test]

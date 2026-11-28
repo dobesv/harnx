@@ -436,6 +436,12 @@ fn tool_server_package_dir(server: &ToolServerConfig) -> PathBuf {
 /// The environment that tells a tool server which config it runs as: its
 /// package directory, its configured `env`, and its package and config
 /// names. Broker settings are added separately, only when it serves.
+///
+/// The config name is the config file's stem, which the loader derives for
+/// servers it reads from disk. A `ToolServerConfig` built in code (test
+/// fixtures) must fill `name` with that stem itself: with an empty name the
+/// child computes a `server_identity_token` with an empty config component
+/// and never registers under the key the supervisor and workers expect.
 pub(crate) fn apply_server_env(command: &mut Command, server: &ToolServerConfig) {
     command
         .env(HARNX_PACKAGE_DIR_ENV, tool_server_package_dir(server))

@@ -24,7 +24,7 @@ fn workspace_root() -> PathBuf {
 
 /// Copy `source` into `target`, which must not exist yet. A copy rather
 /// than a symlink, so the test needs no symlink privilege on Windows.
-fn copy_dir(source: &Path, target: &Path) {
+pub(super) fn copy_dir(source: &Path, target: &Path) {
     fs::create_dir_all(target).unwrap();
     for entry in fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();

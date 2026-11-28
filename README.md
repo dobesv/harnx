@@ -20,6 +20,7 @@ what you need:
 | `harnx-pkg`             | Package manager for harnx agent configurations                                  | [Package System](docs/packages.md)               |
 | `harnx-bash-tools`      | Native toolset server exposing bash/subprocess execution with safety guards     | [Bash Toolset Server](docs/bash-mcp-server.md)   |
 | `harnx-fs-tools`        | Toolset server exposing filesystem operations with safety guards                 | [README](crates/harnx-fs-tools/README.md)       |
+| `harnx-openapi-tools`   | Native toolset server exposing Swagger 2.0 / OpenAPI 3.0 operations as tools    | [README](crates/harnx-openapi-tools/README.md)   |
 | `harnx-plans-tools`     | Native toolset server exposing NATS-backed plan/task/note management             | [README](crates/harnx-plans-tools/README.md)     |
 | `harnx-time-tools`       | Native toolset server exposing time and timezone utilities                      | [README](crates/harnx-time-tools/README.md) |
 | `harnx-claude-hook-tools` | Run Claude-protocol hook commands from trusted middleware                       | [Claude Hooks](docs/middleware-claude-hooks.md) |

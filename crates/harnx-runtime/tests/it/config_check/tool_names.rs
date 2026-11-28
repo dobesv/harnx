@@ -71,6 +71,37 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
     path.display().to_string()
 }
 
+/// The tool-server yaml that runs `command`.
+#[cfg(unix)]
+fn script_server(command: &str) -> String {
+    format!("command: {command}\n")
+}
+
+/// A script tool server named `long` whose listing is the script `listing`,
+/// plus the tempdir keeping the script on disk for the run.
+#[cfg(unix)]
+fn long_name_server(listing: &str) -> (tempfile::TempDir, String) {
+    let bin = tempfile::tempdir().unwrap();
+    let command = script(bin.path(), "long", listing);
+    (bin, script_server(&command))
+}
+
+/// A server named `long` listing one tool per entry of `names`.
+#[cfg(unix)]
+fn long_name_server_with(names: &[&str]) -> (tempfile::TempDir, String) {
+    let tool = |name: &str| {
+        format!(
+            "{{\"name\":\"{name}\",\"description\":\"\",\"input_schema\":{{\"type\":\"object\"}},\"idempotent_hint\":true,\"read_only_hint\":true}}"
+        )
+    };
+    let tools = names.iter().map(|name| tool(name)).collect::<Vec<_>>();
+    let listing = format!(
+        "echo '{{\"server\":\"long\",\"tools\":[{}]}}'",
+        tools.join(",")
+    );
+    long_name_server(&listing)
+}
+
 /// Check tool server `name`, a script running `body`, with a 2 s listing
 /// timeout, referred to as `<name>_x`; the check must finish well within
 /// 10 s, whatever the script leaves running.
@@ -79,7 +110,7 @@ async fn check_script_server_with_timeout(name: &str, body: &str) -> Report {
     let bin = tempfile::tempdir().unwrap();
     let command = script(bin.path(), name, body);
     let server_file = format!("tool_servers/{name}.yaml");
-    let server = format!("command: {command}\n");
+    let server = script_server(&command);
     let a = agent(&format!("{name}_x"));
     let started = std::time::Instant::now();
 
@@ -173,6 +204,69 @@ async fn same_and_cross_package_names() {
     ])
     .await;
 
+    assert!(tool_findings(&report).is_empty(), "{report:#?}");
+}
+
+/// A script server in package `q` listing one tool whose bare name fits the
+/// 64-character limit exactly (`long_<59>`) and one whose package-qualified
+/// name fits it exactly (`q__long_<54>`). An agent in package `p` sees the
+/// first as `q__long_<59>` — 67 characters — and `harnx validate` warns once
+/// for it, with the package, server and operation in the message, while the
+/// name that lands exactly on the boundary warns not.
+#[cfg(unix)]
+#[tokio::test]
+async fn cross_package_qualified_name_over_64_chars_warns() {
+    let fits = "f".repeat(64 - "long_".len());
+    let exact = "e".repeat(64 - "q__long_".len());
+    let (_bin, server) = long_name_server_with(&[&fits, &exact]);
+    let a = agent(&format!("q__long_{fits}"));
+
+    let report = check_tools(&[
+        ("packages/q/tool_servers/long.yaml", &server),
+        ("packages/p/agents/a.md", &a),
+    ])
+    .await;
+
+    let found = with_code(&report, Code::ToolNameTooLong);
+    assert_eq!(found.len(), 1, "{report:#?}");
+    assert_eq!(found[0].severity, Severity::Warning);
+    assert_eq!(
+        found[0].file.as_deref(),
+        Some(Path::new("packages/q/tool_servers/long.yaml"))
+    );
+    for expected in [
+        "67 characters",
+        "package 'q'",
+        "server 'long'",
+        fits.as_str(),
+    ] {
+        assert!(found[0].message.contains(expected), "{}", found[0].message);
+    }
+    assert!(
+        with_code(&report, Code::UnknownTool).is_empty(),
+        "{report:#?}"
+    );
+}
+
+/// The same boundary server from its own package: `long_<59>` is served bare
+/// and exactly 64 characters, so nothing warns.
+#[cfg(unix)]
+#[tokio::test]
+async fn same_package_view_of_a_boundary_name_does_not_warn() {
+    let fits = "f".repeat(64 - "long_".len());
+    let (_bin, server) = long_name_server_with(&[&fits]);
+    let a = agent(&format!("long_{fits}"));
+
+    let report = check_tools(&[
+        ("packages/q/tool_servers/long.yaml", &server),
+        ("packages/q/agents/a.md", &a),
+    ])
+    .await;
+
+    assert!(
+        with_code(&report, Code::ToolNameTooLong).is_empty(),
+        "{report:#?}"
+    );
     assert!(tool_findings(&report).is_empty(), "{report:#?}");
 }
 
@@ -615,6 +709,13 @@ async fn known_binaries_register_their_default_names() {
         .map(|(binary, _)| {
             let mut server: ToolServerConfig =
                 serde_yaml::from_str(&format!("command: {binary}\n")).unwrap();
+            // The OpenAPI server has no default spec, so a bare listing needs
+            // the pinned Jira fixture; every other binary lists with no args.
+            if *binary == "harnx-openapi-tools" {
+                let spec = env!("CARGO_MANIFEST_DIR").to_owned()
+                    + "/../harnx-openapi-tools/tests/fixtures/jira-swagger-v3.json";
+                server.args = vec!["--spec".into(), spec];
+            }
             server.name = binary.to_string();
             server
         })

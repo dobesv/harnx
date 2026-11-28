@@ -332,6 +332,42 @@ app-owned OTLP telemetry stays active), and configured URLs are never logged.
 See the [harnx-mcp-remote README](../crates/harnx-mcp-remote/README.md) for
 the full flag list.
 
+## OpenAPI tool servers (`harnx-openapi-tools`)
+
+For REST APIs described by Swagger 2.0 or OpenAPI 3.0.x specifications (such as
+Jira Cloud REST v3), `harnx-openapi-tools` runs as a machine-identity tool
+server rather than per-user `harnx-mcp-remote`:
+
+- **Noninteractive OAuth 2.0 (`client_credentials`)**: Shares the same token
+  lifecycle and `--oauth-token-url`, `--oauth-client-id`,
+  `--oauth-client-secret-file` (file-only, trailing CR/LF stripped), repeatable
+  `--oauth-scope`, `--tls-ca`/`--tls-cert`/`--tls-key`, and `--insecure` flags.
+  Tokens stay in memory only, `refresh_token` is ignored, and concurrent calls
+  share acquisition and 60-second pre-expiry renewal.
+- **Static credentials and custom headers**: Alternatively pass `--bearer-token`
+  (or `HARNX_OPENAPI_BEARER_TOKEN`) or repeatable `--header "Name: Value"` (for
+  example `Authorization: Basic ...` or an API-key header). OAuth conflicts with
+  `--bearer-token`, `HARNX_OPENAPI_BEARER_TOKEN`, and fixed `Authorization`
+  headers, while non-`Authorization` `--header` values (such as
+  `X-Atlassian-Token: no-check`) remain usable alongside OAuth.
+- **Spec-credential isolation and destination opt-in**: Spec `security` /
+  `securitySchemes` never pick runtime credentials; header credentials and
+  reserved headers (`Authorization`, `Proxy-Authorization`, `Cookie`) are
+  excluded from model arguments, and query/cookie API-key injection is
+  unsupported and diagnosed at startup. Remote `--spec-url` fetches share only
+  `--tls-ca` and never receive API credentials or `--tls-cert`/`--tls-key`.
+  Private and loopback API, IdP, or spec hosts require explicit
+  `--allow-destination <HOST[:PORT]>`; metadata and special-purpose ranges stay
+  blocked, redirects are never followed, and `--insecure` never disables TLS
+  certificate verification.
+- **401 and redaction boundary**: Read-only `GET`, `HEAD`, and `OPTIONS` calls
+  refresh and replay at most once on an explicit HTTP `401`; mutations never
+  replay. Known credentials, active/retired OAuth tokens, and encoded variants
+  are redacted from returned bodies, allowed headers, and error messages.
+
+See the [harnx-openapi-tools README](../crates/harnx-openapi-tools/README.md) for
+full CLI options, request/response formats, and payload limits.
+
 ## Security model and limits
 
 Native mode (`--credentials-key-file`):

@@ -1,0 +1,214 @@
+# OpenAPI tools (`harnx-openapi-tools`)
+
+Expose operations from Swagger 2.0 and OpenAPI 3.0.x specs as tools through Harnx's `Toolset` interface (NATS toolset by default, plus `--mcp-stdio`, `--mcp-http`, and `--list-tools`).
+
+Raw OpenAPI tools are intended mainly as building blocks for curated [script tools](../../docs/script-tools.md) or narrowed `--include-operation` / `--enable-tool` selections. Don't assume every LLM provider accepts a full 630-operation catalog in one request, and don't treat schema constructibility as proof of live Jira business behavior or authorization across tenant- or app-restricted endpoints.
+
+## Quick start
+
+Inspect a local specification offline (no `--base-url`, no NATS broker, no API/token calls, no secret file reads):
+
+```sh
+harnx-openapi-tools --spec ./openapi.json --list-tools --format json
+```
+
+Serve over NATS (default), MCP stdio, or MCP Streamable HTTP (default port `3011`):
+
+```sh
+harnx-openapi-tools \
+  --spec ./jira-swagger-v3.json \
+  --base-url https://api.atlassian.com/ex/jira/<cloud-id> \
+  --allow-header X-Atlassian-Token \
+  --oauth-token-url https://auth.atlassian.com/oauth/token \
+  --oauth-client-id <client-id> \
+  --oauth-client-secret-file /etc/harnx/jira-client-secret \
+  --oauth-scope read:jira-work
+```
+
+Pass `--mcp-stdio` or `--mcp-http --host 127.0.0.1 --port 3011` to serve MCP instead of NATS (`--mcp-http` defaults to `0.0.0.0:3011` with no inbound auth; see [Trust model](#trust-model)). All value flags accept `--flag VALUE` or `--flag=VALUE`.
+
+## Specification loading and supported subset
+
+- **Sources (`--spec` vs `--spec-url`)**: Provide exactly one of `--spec <FILE>` (local JSON or YAML) or `--spec-url <URL>` (fetched once at startup).
+- **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or TLS client certificates (`--tls-cert` / `--tls-key`). Only `--tls-ca` is shared with `--spec-url`.
+- **Supported spec subset**:
+  - Swagger 2.0 (`swagger: "2.0"`) and OpenAPI 3.0.x (`openapi: "3.0.*"`) in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
+  - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace` (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, configured OAuth, or a request body is present).
+  - Parameter locations and serialization styles: `path`, `query`, `header` (plus Swagger 2.0 `body` / `formData`). Swagger 2.0 supports `collectionFormat: csv` and `multi` for `query`/`formData`, and `csv` for `path`/`header`. OpenAPI 3.0 supports `form` (`query`/`cookie` parser check) and `simple` (`path`/`header`/`query`) with `explode`.
+- **Rejected or diagnosed up front**:
+  - OpenAPI 3.1, unknown spec versions, external/network `$ref`s, cookie parameters, unsupported `collectionFormat`/`style` values, and non-operation path-item keys such as callbacks/webhooks fail before hosting with method/path/ref context — operations are never silently dropped.
+  - Spec `security` / `securityDefinitions` / `securitySchemes` are informational only: they never select authentication or block registration. Query and cookie API-key placements are unsupported, emitted in `Catalog::credential_diagnostics` (scheme and parameter names only, never values), and rejected if configured as model inputs, while operations remain available for operator-supplied auth.
+
+## Source patches, operation selection, and naming
+
+### Ordered `jaq` source patches (`--spec-patch`)
+
+Pass repeatable `--spec-patch <JAQ>` (max `32` stages, `4096` UTF-8 bytes per expression, `8 MiB` / depth `128` per stage) to transform the parsed spec object in order before normalization and selection:
+
+- Each stage runs a trusted operator `jaq` expression and must output a single JSON object.
+- Host-effect builtins (`env`, `now`, `halt`, `halt_error`, `debug`, `stderr`, `localtime`, `strflocaltime`, `strptime`, `input`, `inputs`), globals, and `import`/`include` are disabled.
+- Patch errors report only the 1-based stage index and failure category, never expression text or document content.
+
+**Jira Cloud v3 default vs patched mode:** Default mode preserves the pinned Jira Cloud REST v3 snapshot verbatim: all `630` operations register, and `Catalog::schema_diagnostics` diagnoses the contradictory upstream schemas on `POST /rest/api/3/bulk/issues/move` (`IssueBulkMovePayload` / `targetToSourcesMapping`) and `PUT /rest/api/3/issuesecurityschemes/{schemeId}/level/{levelId}/member` (`SecuritySchemeMembersRequest`). Passing these three ordered `--spec-patch` flags repairs those `required` typos while keeping `additionalProperties: false` and the original spec file untouched, making all `630` operations constructible:
+
+```sh
+--spec-patch '.components.schemas.IssueBulkMovePayload.required[0] = "targetToSourcesMapping"' \
+--spec-patch '.components.schemas.targetToSourcesMapping.required[4] = "issueIdsOrKeys"' \
+--spec-patch '.components.schemas.SecuritySchemeMembersRequest.required[0] = "members"'
+```
+
+### Opt-in operation selectors (`--include-operation`)
+
+Without `--include-operation`, the server publishes the full normalized catalog. Pass repeatable `--include-operation <SEL>` to keep a positive union:
+
+- `id:<glob>`: matches the post-patch, unsanitized `operationId`, case-sensitively. Operations without an `operationId` never match `id:`.
+- `route:<METHOD> <path-glob>`: matches HTTP method (`*` or ASCII method name, case-insensitive) and declared path template (case-sensitive, must start with `/`).
+- `*` matches any sequence of bytes including `/`; there is no regex, `?`, brace, comma, or negation syntax.
+- Every selector must match at least one operation (an unmatched selector fails startup). Raw names are assigned across the full normalized catalog before filtering, so selected tools keep stable names, and excluded operations are absent from both discovery and dispatch.
+- `--include-operation` runs before the shared runner's `--enable-tool <glob>`, which filters by final raw tool name.
+
+### Naming and the package boundary
+
+Raw names are derived deterministically from `operationId` (or `{method}_{path}` when absent), folded to ASCII `[A-Za-z0-9_-]` with an `op_` prefix if starting with a digit, and disambiguated on collision or truncation with `_<8-hex-sha256>` (plus a counter suffix if needed).
+
+The standalone server budgets `<server>_<raw>` within `64` characters using `--name <NAME>` (default `openapi`) and rejects any `--name` that leaves fewer than `24` characters for raw names. When a tool server lives inside a Harnx package and is consumed from another package, Harnx qualifies the model-facing name as `<package>__<server>_<raw>` — a prefix the standalone generator cannot predict. Harnx serves those qualified names unchanged (so wrapper selectors stay bound) and emits a `tool-name-too-long` warning in `harnx validate` and discovery logs when a name exceeds `64` characters; providers that cap tool names at 64 characters will reject those long names.
+
+## Offline listing and lazy startup
+
+- `--list-tools` (optionally `--format json`) prints the advertised tools and exits without connecting to NATS, reading `--oauth-client-secret-file` or `--tls-cert` / `--tls-key`, or contacting `--base-url` / `--oauth-token-url` (`--base-url` is not required). With a local `--spec`, it also reads no `--tls-ca` file and resolves no DNS; with `--spec-url`, it reads `--tls-ca` if set, resolves DNS, and fetches the spec once.
+- With a local `--spec`, `harnx validate` runs `--list-tools --format json` completely offline.
+- When serving, startup checks flags, URL syntax, and destination policy statically (fetching `--spec-url` with `--tls-ca` if configured) and defers reading `--oauth-client-secret-file`, loading `--tls-cert` / `--tls-key`, and acquiring the first OAuth token until the first tool invocation.
+- Library callers using `harnx_openapi_tools::dispatch::Dispatcher` should read `Dispatcher::tools()` (rather than `Catalog::tool_specs()`) for authoritative discovery when `--header` or `--allow-header` alters tool schemas.
+
+## Base URL, request arguments, and headers
+
+### Fixed `--base-url` and prefix preservation
+
+`--base-url <URL>` (required to serve) sets the scheme, host, optional port, and fixed path prefix for every call. It cannot contain embedded `user:pass@`, a query string, or a fragment. Operation paths always append without stripping the configured prefix: for example, `--base-url https://api.atlassian.com/ex/jira/<cloud-id>` plus `/rest/api/3/issue` requests `/ex/jira/<cloud-id>/rest/api/3/issue`. Path parameters are percent-encoded as data; dot-segment escapes, backslashes, and authority replacement are rejected. Spec `servers`, `host`, and `basePath` values are normalized for metadata only and never executed.
+
+### Tool input groups and media encoding
+
+Each tool uses the groups `path`, `query`, `headers`, and `body` shown in its input schema.
+
+For a JSON-only body, `body` is the JSON value directly (including arrays or scalars, such as `{"body": ["a", "b"]}`). For multi-media, wildcard, or non-JSON bodies, use the discriminated `body` object:
+
+| Wire body | Example `body` |
+|---|---|
+| JSON | `{"content_type":"application/json","encoding":"json","value":{"name":"Example"}}` |
+| Text | `{"content_type":"text/plain","encoding":"text","text":"Example"}` |
+| URL-encoded form | `{"content_type":"application/x-www-form-urlencoded","encoding":"form","fields":[{"name":"columns","value":"summary"},{"name":"columns","value":"status"}]}` |
+| Multipart | `{"content_type":"multipart/form-data","encoding":"multipart","parts":[{"name":"file","filename":"note.txt","content_type":"text/plain","base64":"aGkK"},{"name":"comment","text":"Example"}]}` |
+| Binary | `{"content_type":"image/png","encoding":"base64","base64":"iVBORw0KGgo="}` |
+
+- Supply a concrete `content_type`: exact advertised media entries win over `type/*` wildcards, which win over `*/*`.
+- `application/json-patch+json` operations accept an array of JSON Patch operations.
+- `fields` and `parts` preserve order and repeated names; multipart file bytes are inline standard padded `base64` only (no host file paths or URLs, and no `/` or `\` in `filename`). The dispatcher sets `Content-Type` and multipart boundaries.
+
+### Fixed headers and per-call `--allow-header`
+
+- **Fixed operator headers (`--header "Name: Value"`, repeatable)**: Sent on every request, except `TRACE` calls fail at dispatch when any fixed header is configured. May carry credentials (for example `Authorization: Basic <base64>` or `X-Api-Key: ...`) or fixed API headers (for example `X-Atlassian-Token: no-check`). Non-`Authorization` headers remain usable alongside OAuth.
+- **Fixed bearer token (`--bearer-token <TOKEN>` or `HARNX_OPENAPI_BEARER_TOKEN`)**: Sends `Authorization: Bearer <TOKEN>`. When both are set, `--bearer-token` wins; setting `HARNX_OPENAPI_BEARER_TOKEN` keeps the token off the process command line. Conflicts with `--header "Authorization: ..."` and with OAuth.
+- **Per-call model headers (`--allow-header <NAME>`, repeatable)**: Adds extra caller-settable headers (such as `Range` or `X-Atlassian-Token`) to each tool's `headers` group alongside non-protected header parameters declared in the spec.
+- **Protected headers**: `Authorization`, `Proxy-*`, `Cookie`, `Cookie2`, `Set-Cookie`, `Set-Cookie2`, `Host`, framing/hop-by-hop headers (`Content-Type`, `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`, `Expect`, `HTTP2-Settings`), forwarding/override headers (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-HTTP-Method`, `X-Method-Override`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Original-URI`, `X-Rewrite-URL`), spec-declared header API keys, and any header fixed by `--header` are rejected case-insensitively as model inputs.
+
+## Results, errors, wrappers, and limits
+
+### Success and error payloads
+
+A 2xx or 3xx response returns this four-field JSON object:
+
+```json
+{"status":204,"headers":{},"body_encoding":"empty","body":null}
+```
+
+- `body_encoding` is `json`, `text`, `base64`, or `empty` (`body` is `null` when empty). Non-UTF-8 or non-text/non-JSON responses return `base64`.
+- `headers` contains only an allowlist (`content-type`, `content-range`, `location`, `request-id`, `x-request-id`, `x-correlation-id`, `x-arequestid`, `atl-traceid`, `x-amzn-requestid`, `x-ms-request-id`, `traceparent`, `retry-after`).
+- **Redirects (`3xx`) are never followed**: the `3xx` envelope is returned directly. `location` keeps origin and path only (userinfo, query, and fragment are stripped, so signed download URLs are not preserved verbatim; unparseable values become `[invalid location]`).
+- **Response sanitization**: Known configured secrets, active/retired OAuth tokens, and encoded variants are scrubbed by `SecretRedactor` from JSON strings/keys, text/base64 bodies, allowed headers, and error messages. Compressed non-`identity` `Content-Encoding` responses are rejected as `transport_error`.
+
+HTTP `4xx`/`5xx` responses, invalid inputs, budget hits, and transport failures return recoverable tool errors with JSON text payload:
+
+```json
+{"error":{"kind":"http_error","message":"upstream returned HTTP 404","status":404}}
+```
+
+`kind` is `invalid_input`, `http_error`, `limit_exceeded`, or `transport_error`.
+
+### Using raw tools in script wrappers
+
+Native callers receive the four-field JSON object directly, and MCP adapters project it as a JSON text block plus `structuredContent` on Harnx-capable paths. Inside Harnx script environments, keep raw OpenAPI tools out of agent `use_tools` and allowlist only the operations you need in `script_tools`:
+
+- **BashKit (`bash` tool or `bash:` script tool)**: `2xx`/`3xx` prints the four-field JSON object to `stdout` and exits `0` (parse with `jq`). Recoverable errors exit `1` and write the error payload/message to `stderr`, halting `set -e` scripts unless handled with `if`, `||`, or `set +e`.
+- **Monty Python (`python:` script tool or `bash` tool Python)**: `tools.<server>_<op>(...)` returns the four-field `dict` directly on `2xx`/`3xx`, and raises `RuntimeError` on recoverable errors (`try ... except RuntimeError:`) rather than returning `{"error": ...}`.
+
+```yaml
+script_tools:
+  - name: jira_get_issue_bash
+    description: Fetch a Jira issue summary via BashKit.
+    parameters:
+      type: object
+      properties:
+        key: { type: string }
+      required: [key]
+      additionalProperties: false
+    tools: [jira_getIssue]
+    bash: |
+      key=$(tool_input | jq -r .key)
+      if ! out=$(jira_getIssue --json "$(jq -cn --arg k "$key" '{path:{issueIdOrKey:$k}}')" 2>/tmp/err); then
+        cat /tmp/err >&2
+        exit 1
+      fi
+      printf '%s\n' "$out" | jq '{status, summary: .body.fields.summary}'
+
+  - name: jira_get_issue_py
+    description: Fetch a Jira issue summary via Monty Python.
+    parameters:
+      type: object
+      properties:
+        key: { type: string }
+      required: [key]
+      additionalProperties: false
+    tools: [jira_getIssue]
+    python: |
+      key = tool_input()["key"]
+      try:
+          res = tools.jira_getIssue(path={"issueIdOrKey": key})
+          print(res["status"], res["body"]["fields"]["summary"])
+      except RuntimeError as err:
+          print("call failed:", err)
+```
+
+*(Runnable, secret-free examples ship under [`example_config/jira-openapi/`](../../example_config/jira-openapi/): a managed `tool_servers/jira.yaml` for the pinned Jira Cloud catalog, a BashKit and a Monty Python wrapper under `script_tools/`, an agent that selects only the wrappers, and a README with install steps.)*
+
+### Inline limits and `--host-payload-limit`
+
+Defaults are sized for a stock `1 MiB` NATS broker (allowing `16 KiB` for invocation/journal metadata) and the default `128 KiB` MCP result cap:
+
+| Limit | Default | Notes |
+|---|---|---|
+| Serialized tool arguments | `384 KiB` | Checked before HTTP dispatch; depth `64`, max `32,768` JSON values |
+| Encoded HTTP request body | `256 KiB` | Applies after JSON/form/multipart/base64 encoding |
+| HTTP headers | `16 KiB`, `96` headers | Applies to request and response headers |
+| Request target | `16 KiB` | URL path and query bytes |
+| Inline reply ceiling | `120 KiB` | Accounts for compact + pretty JSON, `content` text + `structuredContent` duplication, and JSON escaping |
+| Raw `text/*` response download | `60 KiB` | `reply_limit / 2`, capped at `256 KiB` |
+| Raw binary response download | `45 KiB` | `reply_limit / 8 * 3`, capped at `256 KiB` (base64 expands 3:4 across two copies) |
+| Raw JSON response download | `256 KiB` | Final 4-field envelope must still pass the `120 KiB` inline reply check |
+| Timeouts | `30s` HTTP, `60s` dispatch | `10s` connect timeout; advertised `timeout_secs` is `65s` |
+
+Because serialized bytes include JSON escaping, base64 expansion, and MCP text + `structuredContent` duplication, a request or response can hit `limit_exceeded` before reaching the `256 KiB` raw body ceiling. Over-limit calls fail cleanly with `limit_exceeded` instead of silently truncating payloads. Pass `--host-payload-limit <BYTES>` (or `DispatchLimits::with_host_payload_limit` in Rust) to tighten request and reply budgets for brokers or journal caps below `1 MiB`.
+
+## Transport, OAuth, and destination policy
+
+- **Service-account OAuth (`client_credentials`)**: Configure `--oauth-token-url <URL>`, `--oauth-client-id <ID>`, `--oauth-client-secret-file <FILE>` (file-only, trailing CR/LF stripped, never an env var), and repeatable `--oauth-scope <SCOPE>`. Tokens stay in memory only, `refresh_token` is ignored, and concurrent callers share single-flight acquisition and `60s` pre-expiry renewal (`expires_in: 0` renews on the next request; missing `expires_in` refreshes on `401`). OAuth conflicts with `--bearer-token`, `HARNX_OPENAPI_BEARER_TOKEN`, and fixed `Authorization` headers.
+- **401 and retry policy**: An explicit HTTP `401` rejects only the token generation actually sent. Read-only `GET`, `HEAD`, and `OPTIONS` requests refresh and replay at most once; mutations (`POST`, `PUT`, `PATCH`, `DELETE`) never replay on `401` (the next invocation gets a fresh token). `403`, `5xx`, and network failures never replay, and HTTP client retries and connection reuse across requests are disabled.
+- **TLS isolation**: `--tls-ca <FILE>` trusts an extra CA across API, token, and remote spec fetches. `--tls-cert <FILE>` and `--tls-key <FILE>` (configured together) send client mTLS identity only to `--base-url` and `--oauth-token-url`, never to `--spec-url`.
+- **Destination opt-in and `--insecure`**: All endpoints (`--base-url`, `--oauth-token-url`, `--spec-url`) require `https://` by default (except explicitly permitted loopback) and reject embedded `user:pass@` credentials and fragments. `--allow-destination <HOST[:PORT]>` (repeatable) opts into private or loopback hosts; `--insecure` permits plain `http://` outside loopback and **never** disables TLS certificate verification. DNS answers are re-checked at connect time against rebinding, and cloud metadata hosts and special-purpose IP ranges remain blocked even when `--allow-destination` is set.
+
+## Trust model
+
+- **Operator-trusted specifications**: Specifications come only from static operator configuration (a local `--spec` file or an operator-set `--spec-url`), never from model input, so they are treated as trusted configuration. When using `--spec-url`, that trust extends to the host serving the specification.
+- **Startup materialization budget**: Normalization applies a fixed, non-configurable budget of `256 MiB` of estimated cloned data (`DEFAULT_MATERIALIZATION_BYTE_BUDGET`) and `10,000,000` JSON values (`DEFAULT_MATERIALIZATION_VALUE_BUDGET`). This is a best-effort guard against accidental blowup, not a security boundary. Specs with pathological content (such as extremely long media-type names or large multipart `$defs` projections) can still allocate more memory at startup. Operators who need a hard memory bound should enforce external limits (`cgroups`, `ulimit`, or container memory limits).
+- **Downstream schema inlining**: After registration, the shared core inliner (`RefInliner` in `harnx-core/src/json_schema.rs`) expands every local `$ref`/`$defs` use per reference with no expansion cap, at worker discovery time and for MCP strict-mode conversion. A spec with a deep acyclic definition DAG that fits every upstream budget can still expand excessively there; bounding that expansion is tracked follow-up R9a.
+- **Raw result journaling**: In NATS mode, raw OpenAPI responses (after `SecretRedactor` scrubbing) are written to the invocation journal before any `script_tools` wrapper projects or filters fields, so wrapper filtering does not remove unprojected response fields from NATS journals or transcripts.
+- **Unauthenticated `--mcp-http` listener**: `--mcp-http` serves `/mcp` without inbound authentication and defaults to binding `0.0.0.0:3011` in the shared runner. Pass `--host 127.0.0.1` to restrict it to loopback, or place it behind an authenticating proxy before exposing it on a network; a proxy only protects the endpoint if clients cannot reach the backend port directly.

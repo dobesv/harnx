@@ -7,6 +7,7 @@ use globset::GlobSet;
 use harnx_core::package_namespace::sanitize_for_tool_name;
 
 use super::known_tools::{listed_registration, registration, visible_names, KnownNames};
+use super::name_limits;
 use super::references::{command_missing, tool_server_file};
 use super::tool_listing::{configured_names, list_servers, server_key, ServerListing};
 use super::tool_refs::{collect_tool_refs, reach, ToolRef};
@@ -41,6 +42,7 @@ pub async fn check_tools(
     let names = names.with_listings(config, &listings);
     let checker = Checker::new(context.layout, config, &listings, &names);
     checker.check_tool_refs(&refs, ignore, context.options.check_tools, report);
+    name_limits::check_name_lengths(context.layout, config, &refs, &listings, report);
 }
 
 /// Whether any reference is left that only a server could settle.

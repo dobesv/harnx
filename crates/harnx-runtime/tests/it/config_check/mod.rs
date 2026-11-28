@@ -2,6 +2,8 @@
 //! directories each test creates for itself.
 
 mod agents;
+#[cfg(unix)]
+mod openapi_example;
 mod references;
 mod report;
 mod shipped;

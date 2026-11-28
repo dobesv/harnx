@@ -10,6 +10,7 @@ mod agents;
 mod field_probe;
 mod known_tools;
 mod layout;
+mod name_limits;
 mod references;
 mod report;
 mod settings;

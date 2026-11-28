@@ -1,0 +1,23 @@
+name: jira_issue_summary
+description: >-
+  Fetch one Jira issue by key or id and print a one-line summary of its
+  status and summary. Wraps the raw jira_getIssue tool, which stays hidden
+  from the model when only this wrapper is selected.
+parameters:
+  type: object
+  properties:
+    issue:
+      type: string
+      description: Issue key or id, such as "PROJ-1".
+  required: [issue]
+  additionalProperties: false
+tools: [jira_getIssue]
+output: text
+python: |
+  args = tool_input()
+  # Native NATS tool servers return the four-field result envelope
+  # {status, headers, body_encoding, body} directly as a Python dict.
+  envelope = tools.jira_getIssue(path={"issueIdOrKey": args["issue"]})
+  body = envelope["body"]
+  fields = body["fields"]
+  print(body["key"] + ": " + fields["summary"] + " [" + fields["status"]["name"] + "]")

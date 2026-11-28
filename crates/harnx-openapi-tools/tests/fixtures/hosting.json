@@ -1,0 +1,101 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Hosting acceptance fixtures",
+    "version": "1.0"
+  },
+  "paths": {
+    "/rest/hosting/echo": {
+      "post": {
+        "operationId": "postEcho",
+        "summary": "Echo any JSON body",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "echoed"
+          }
+        }
+      }
+    },
+    "/rest/hosting/bytes": {
+      "post": {
+        "operationId": "postBytes",
+        "summary": "Upload base64 bytes",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "byte"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "stored"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getBytes",
+        "summary": "Return base64-decodable bytes",
+        "responses": {
+          "200": {
+            "description": "bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "byte"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rest/hosting/text": {
+      "post": {
+        "operationId": "postText",
+        "summary": "Upload a text body",
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "stored"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getText",
+        "summary": "Return a text body",
+        "responses": {
+          "200": {
+            "description": "text",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

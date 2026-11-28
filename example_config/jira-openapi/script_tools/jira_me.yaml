@@ -1,0 +1,25 @@
+name: jira_me
+description: >-
+  Fetch the Jira service account's own user profile and print its display name
+  and email when available. Wraps the raw jira_getCurrentUser tool, which stays
+  hidden from the model when only this wrapper is selected.
+parameters:
+  type: object
+  properties: {}
+  additionalProperties: false
+tools: [jira_getCurrentUser]
+output: text
+bash: |
+  set -e
+  # A successful native call prints the four-field result envelope
+  # {status, headers, body_encoding, body} as JSON on stdout.
+  envelope=$(jira_getCurrentUser)
+  printf '%s' "$envelope" | jq -r '
+    .body as $user |
+    (if ($user.displayName | type) == "string" and ($user.displayName | length) > 0
+     then $user.displayName else "Jira user" end) as $display_name |
+    if ($user.emailAddress | type) == "string" and ($user.emailAddress | length) > 0
+    then "\($display_name) <\($user.emailAddress)>"
+    else $display_name
+    end
+  '
