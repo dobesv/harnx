@@ -95,8 +95,20 @@ This deletes the package directory. Session transcripts referencing the package'
     tool_servers/          # .yaml files — tool server configs (native & bridged MCP)
     clients/               # .yaml files — client configs
     script_tools/          # .yaml files — custom script tool definitions (one per file)
+    bash_tools/            # .yaml files — shell command templates loaded by harnx-bash-tools
+    scripts/               # Bundled scripts/assets referenced via $HARNX_PACKAGE_DIR
   my-agents.patch.yaml     # Optional local overrides (sibling to the dir)
 ```
+
+`harnx-pkg` copies all files in the package into its install directory; Harnx
+and individual tool servers decide which subdirectories they load (for example,
+`harnx-bash-tools` loads `bash_tools/*.yaml` from `HARNX_PACKAGE_DIR`). Tool
+servers receive `HARNX_PACKAGE_DIR` pointing to the installed package directory,
+so bundled scripts in directories like `scripts/` can be referenced via
+`$HARNX_PACKAGE_DIR` regardless of install location. See
+[Bash Toolset Server](bash-mcp-server.md#shell-command-templates) and the
+[`harnx-bash-tools` README](../crates/harnx-bash-tools/README.md#shell-command-templates)
+for command template and sandbox grant details.
 
 If package directories resolve to the same canonical path (for example, through
 symlink aliases), Harnx loads tool servers, clients, and script tools from that

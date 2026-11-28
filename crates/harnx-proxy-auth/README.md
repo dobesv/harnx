@@ -2,6 +2,8 @@
 
 `harnx-proxy-auth` is a TLS-intercepting authentication proxy designed to inject credentials and run hooks on outgoing HTTP requests. It allows agents to securely access protected APIs without exposing long-lived credentials to the agent's environment.
 
+> **Note**: Hook matching is host-based in the shipped configs—if a hook matches the target host and credentials are available, `harnx-proxy-auth` injects an `Authorization` header even when the caller did not send one. To make an unauthenticated request (such as checking whether a GitHub repository is public), bypass the proxy (`curl -q --proxy '' --noproxy '*'`) with a clean environment and no netrc.
+
 ## Modes of Operation
 
 `harnx-proxy-auth` operates as a long-lived tool service (over NATS by default, or MCP via `--mcp-stdio` / `--mcp-http`). It exposes the `proxy_auth` toolset containing the `environment` tool (invoked as `proxy_auth_environment` by in-process middleware or queried directly by `harnx-sandbox-run`). In-process tool middleware and sandbox-run query `environment` to obtain proxy defaults and merged environment variables, retaining the proxy process for the command's lifetime.

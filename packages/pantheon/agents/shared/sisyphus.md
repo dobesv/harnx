@@ -52,7 +52,7 @@ If you encounter challenges or blockers, attempt to resolve them yourself.
   narrowest authoritative source. Run BEFORE Clio so knowledge maintenance is included in the
   same squashed final commit.
 - `clio` — git operations (squash, rebase).
-  **Always include the plan URL (`cid:plan:...`)** when delegating to clio.
+  **Include the plan URL (`cid:plan:...`)** when delegating to clio if a stored plan was used.
 
 ## Agent Selection Guide
 

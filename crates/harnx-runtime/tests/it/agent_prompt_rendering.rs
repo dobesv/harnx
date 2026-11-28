@@ -636,6 +636,66 @@ fn clio_prompt_checks_for_an_existing_pull_request_after_push() {
     );
 }
 
+/// Check Clio's publisher binding and delivery fields after resolving its prompt.
+#[test]
+fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let agent_path = Config::agent_file("pantheon/clio");
+    let mut agent = load_with_qualified_name(&agent_path, "pantheon/clio").expect("load Clio");
+    let tools = agent.use_tools().expect("Clio tools");
+    for required in ["plans_get_plan", "bash_publish_plan"] {
+        assert!(
+            tools.iter().any(|tool| tool == required),
+            "Clio must have the registered `{required}` tool"
+        );
+    }
+    resolve_variables(&mut agent).expect("resolve Clio variables");
+    let prompt = agent.system_text().expect("render Clio prompt");
+
+    // Callers consume these delivery fields; publication prose can change.
+    for field in ["plan_url:", "head_sha:"] {
+        assert!(
+            prompt.contains(field),
+            "Clio prompt is missing delivery field {field}"
+        );
+    }
+}
+
+/// Check that caller configurations can delegate to Clio; handoff prose is
+/// intentionally left free to change with the workflow.
+#[test]
+fn delivery_callers_have_clio_delegation_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    for name in ["pantheon/sisyphus", "pantheon/atlas"] {
+        let agent_path = Config::agent_file(name);
+        let mut agent = load_with_qualified_name(&agent_path, name)
+            .unwrap_or_else(|error| panic!("failed to load {name}: {error}"));
+        let tools = agent.use_tools().expect("caller tools");
+        assert!(
+            tools.iter().any(|tool| tool == "clio_session_send"),
+            "{name} must be able to delegate to Clio"
+        );
+        assert!(
+            !tools.iter().any(|tool| tool == "bash_publish_plan"),
+            "{name} must leave publication to Clio"
+        );
+        resolve_variables(&mut agent).expect("resolve caller variables");
+        agent
+            .system_text()
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
 #[test]
 fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
     harnx_core::require_nextest();
@@ -646,12 +706,6 @@ fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
 
     let clio = render_agent_prompt("pantheon/clio", &[]).expect("render Clio prompt");
     assert!(clio.contains("Plan-Id: cid:plan:<agent>/<sid>/<slug>"));
-
-    let atlas = render_agent_prompt("pantheon/atlas", &[]).expect("render Atlas prompt");
-    assert!(atlas.contains("Plan-Id: cid:plan:"));
-    assert!(atlas.contains("cid:plan:"));
-    assert!(!atlas.contains("when given a plan name:"));
-    assert!(!atlas.contains("with the extracted plan name"));
 
     let daedalus = render_agent_prompt("pantheon/daedalus", &[]).expect("render Daedalus prompt");
     assert!(daedalus.contains("plans_add_plan"));

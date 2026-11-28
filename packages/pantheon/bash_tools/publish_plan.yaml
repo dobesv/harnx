@@ -1,0 +1,32 @@
+name: publish_plan
+description: Publish rendered plan Markdown to refs/plans/<branch> on the GitHub origin
+parameters:
+  content:
+    type: string
+    required: true
+    description: Rendered plan Markdown (UTF-8, no NUL bytes, no secrets or emails — the publisher scans and refuses flagged content)
+    min: 1
+    max: 100000
+  branch:
+    type: string
+    required: true
+    description: Delivery branch name; the plan publishes under refs/plans/<branch>
+    pattern: "^[A-Za-z0-9._/-]+$"
+    min: 1
+    max: 255
+  worktree:
+    type: string
+    required: true
+    description: Absolute path of the delivery Git worktree to publish from; the script cd's into it
+    pattern: "^/[A-Za-z0-9._/-]+$"
+    min: 1
+sandbox:
+  read:
+    - "~/.config/gh"
+    - "$HARNX_PACKAGE_DIR/scripts/publish_plan.py"
+  env: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR"]
+template: false
+script: |
+  set -eu
+  cd -P "$WORKTREE"
+  printf '%s' "$CONTENT" | python3 "$HARNX_PACKAGE_DIR/scripts/publish_plan.py" "$BRANCH"
