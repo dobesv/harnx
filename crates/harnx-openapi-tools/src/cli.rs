@@ -10,11 +10,12 @@
 //! filters itself, and the front parser below accepts exactly those shared
 //! flags (both `--flag VALUE` and `--flag=VALUE`) so typos stay errors.
 //!
-//! Offline listing keeps its guarantees: with `--list-tools` the pipeline
+//! Offline listing keeps its guarantees: with a local `--spec --list-tools` the pipeline
 //! never requires `--base-url`, never opens the OAuth secret, TLS identity or
 //! CA files, and never resolves or contacts the API or token endpoints.
-//! Startup validation is static only; first secret read and first network
-//! access happen when an invocation actually executes.
+//! API/token validation is static only; their first secret read and network
+//! access happen when an invocation executes. Remote specs are fetched at
+//! startup using their explicitly configured TLS material.
 
 use std::path::PathBuf;
 
@@ -44,6 +45,8 @@ pub const BEARER_TOKEN_ENV: &str = "HARNX_OPENAPI_BEARER_TOKEN";
 pub struct ServerCli {
     pub spec: Option<PathBuf>,
     pub spec_url: Option<String>,
+    pub spec_tls_cert: Option<PathBuf>,
+    pub spec_tls_key: Option<PathBuf>,
     pub base_url: Option<String>,
     pub spec_patches: Vec<String>,
     pub include_operations: Vec<String>,
@@ -124,6 +127,11 @@ impl ServerCli {
         if self.spec.is_none() && self.spec_url.is_none() {
             bail!("harnx-openapi-tools: one of --spec <file> or --spec-url <url> is required");
         }
+        if self.spec_tls_cert.is_some() != self.spec_tls_key.is_some() {
+            bail!(
+                "harnx-openapi-tools: --spec-tls-cert and --spec-tls-key must be provided together"
+            );
+        }
         Ok(())
     }
 
@@ -147,6 +155,8 @@ impl ServerCli {
             | "--tls-key"
             | "--tls-ca" => self.assign_serving_flag(flag, value),
             "--session-id-header" => self.session_id_header = Some(value),
+            "--spec-tls-cert" => self.spec_tls_cert = Some(PathBuf::from(value)),
+            "--spec-tls-key" => self.spec_tls_key = Some(PathBuf::from(value)),
             "--user-id-header" => self.user_id_header = Some(value),
             "--allow-destination" => self.allow_destinations.push(value),
             "--host-payload-limit" => self.assign_host_payload_limit(value)?,
@@ -214,12 +224,15 @@ impl ServerCli {
         }
     }
 
-    /// Network policy for the one startup spec fetch. It never carries the
-    /// API client identity: a CA may be shared, the client certificate is not.
+    /// Network policy for the one startup spec fetch. API client identity is
+    /// never inherited; the operator must explicitly configure spec identity.
     fn spec_policy(&self) -> SpecFetchPolicy {
         let mut policy = SpecFetchPolicy::new().with_insecure_http(self.insecure);
         if let Some(ca) = &self.tls_ca {
             policy = policy.with_ca(ca.clone());
+        }
+        if let (Some(cert), Some(key)) = (&self.spec_tls_cert, &self.spec_tls_key) {
+            policy = policy.with_identity(cert, key);
         }
         for (host, port) in parsed_destinations(&self.allow_destinations) {
             policy = policy.allow_destination(&host, port);
@@ -272,8 +285,9 @@ impl ServerCli {
     }
 
     /// Load, normalize and compile the operator configuration into a prepared
-    /// [`Dispatcher`]. Static validation only: no DNS, no secret or TLS file
-    /// reads, no API or token endpoint contact.
+    /// [`Dispatcher`]. Remote spec loading reads its configured CA and spec
+    /// identity and fetches once. API/token validation performs no DNS,
+    /// secret or TLS file reads, or endpoint contact.
     ///
     /// Serving modes require `--base-url`; `--list-tools` does not.
     pub async fn build_dispatcher(mut self) -> Result<Dispatcher> {
@@ -405,6 +419,34 @@ mod tests {
         .unwrap();
         let error = cli.validate().unwrap_err().to_string();
         assert!(error.contains("mutually exclusive"), "{error}");
+    }
+
+    #[test]
+    fn spec_identity_requires_both_files() {
+        for flag in ["--spec-tls-cert", "--spec-tls-key"] {
+            let cli = parse(&["--spec-url=https://example.com/spec", flag, "sentinel"]).unwrap();
+            let error = cli.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("--spec-tls-cert and --spec-tls-key"),
+                "{error}"
+            );
+            assert!(!error.contains("sentinel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn spec_identity_does_not_replace_api_identity() {
+        let cli = parse(&[
+            "--spec=a.json",
+            "--tls-cert=api.pem",
+            "--tls-key=api.key",
+            "--spec-tls-cert=spec.pem",
+            "--spec-tls-key=spec.key",
+        ])
+        .unwrap();
+        let config = cli.into_dispatch_config().unwrap();
+        assert_eq!(config.tls_cert, Some(PathBuf::from("api.pem")));
+        assert_eq!(config.tls_key, Some(PathBuf::from("api.key")));
     }
 
     #[test]

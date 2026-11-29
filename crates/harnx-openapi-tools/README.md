@@ -30,7 +30,7 @@ Pass `--mcp-stdio` or `--mcp-http --host 127.0.0.1 --port 3011` to serve MCP ins
 ## Specification loading and supported subset
 
 - **Sources (`--spec` vs `--spec-url`)**: Provide exactly one of `--spec <FILE>` (local JSON or YAML) or `--spec-url <URL>` (fetched once at startup).
-- **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or TLS client certificates (`--tls-cert` / `--tls-key`); caller identity headers (`--session-id-header` / `--user-id-header`) are attached only to API operation requests, not spec fetches. Only `--tls-ca` is shared with `--spec-url`.
+- **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or inherited API client certificates (`--tls-cert` / `--tls-key`); caller identity headers (`--session-id-header` / `--user-id-header`) are attached only to API operation requests, not spec fetches. Only `--tls-ca` is shared with `--spec-url`; use paired `--spec-tls-cert` / `--spec-tls-key` PEM files to explicitly enable mTLS for the spec fetch.
 - **Supported spec subset**:
   - Swagger 2.0 (`swagger: "2.0"`) and OpenAPI 3.0.x (`openapi: "3.0.*"`) in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
   - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace` (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, identity header flag (`--session-id-header` / `--user-id-header`), configured OAuth, or a request body is present).
@@ -75,9 +75,9 @@ The standalone server budgets `<server>_<raw>` within `64` characters using `--n
 
 ## Offline listing and lazy startup
 
-- `--list-tools` (optionally `--format json`) prints the advertised tools and exits without connecting to NATS, reading `--oauth-client-secret-file` or `--tls-cert` / `--tls-key`, or contacting `--base-url` / `--oauth-token-url` (`--base-url` is not required). With a local `--spec`, it also reads no `--tls-ca` file and resolves no DNS; with `--spec-url`, it reads `--tls-ca` if set, resolves DNS, and fetches the spec once.
+- `--list-tools` (optionally `--format json`) prints the advertised tools and exits without connecting to NATS, reading `--oauth-client-secret-file` or `--tls-cert` / `--tls-key`, or contacting `--base-url` / `--oauth-token-url` (`--base-url` is not required). With a local `--spec`, it also reads no `--tls-ca` file and resolves no DNS; with `--spec-url`, it reads `--tls-ca` and `--spec-tls-cert` / `--spec-tls-key` if set, resolves DNS, and fetches the spec once. Local listing reads none of these TLS files.
 - With a local `--spec`, `harnx validate` runs `--list-tools --format json` completely offline.
-- When serving, startup checks flags, URL syntax, and destination policy statically (fetching `--spec-url` with `--tls-ca` if configured) and defers reading `--oauth-client-secret-file`, loading `--tls-cert` / `--tls-key`, and acquiring the first OAuth token until the first tool invocation.
+- When serving, startup checks flags, URL syntax, and destination policy statically (fetching `--spec-url` with its configured CA and spec client identity) and defers reading `--oauth-client-secret-file`, loading `--tls-cert` / `--tls-key`, and acquiring the first OAuth token until the first tool invocation.
 - Library callers using `harnx_openapi_tools::dispatch::Dispatcher` should read `Toolset::tools()` (rather than `Catalog::tool_specs()`) for authoritative discovery when `--header`, `--allow-header`, `--session-id-header`, or `--user-id-header` alters tool schemas.
 
 ## Base URL, request arguments, and headers
@@ -237,8 +237,23 @@ Because serialized bytes include JSON escaping, base64 expansion, and MCP text +
 
 - **Service-account OAuth (`client_credentials`)**: Configure `--oauth-token-url <URL>`, `--oauth-client-id <ID>`, `--oauth-client-secret-file <FILE>` (file-only, trailing CR/LF stripped, never an env var), and repeatable `--oauth-scope <SCOPE>`. Tokens stay in memory only, `refresh_token` is ignored, and concurrent callers share single-flight acquisition and `60s` pre-expiry renewal (`expires_in: 0` renews on the next request; missing `expires_in` refreshes on `401`). OAuth conflicts with `--bearer-token`, `HARNX_OPENAPI_BEARER_TOKEN`, and fixed `Authorization` headers.
 - **401 and retry policy**: An explicit HTTP `401` rejects only the token generation actually sent. Read-only `GET`, `HEAD`, and `OPTIONS` requests refresh and replay at most once (carrying the same prepared headers, including any configured identity headers, with the renewed bearer token); mutations (`POST`, `PUT`, `PATCH`, `DELETE`) never replay on `401` (the next invocation gets a fresh token). `403`, `5xx`, and network failures never replay, and HTTP client retries and connection reuse across requests are disabled. Identity headers are attached only to API operation requests, not to OAuth token acquisition or renewal requests.
-- **TLS isolation**: `--tls-ca <FILE>` trusts an extra CA across API, token, and remote spec fetches. `--tls-cert <FILE>` and `--tls-key <FILE>` (configured together) send client mTLS identity only to `--base-url` and `--oauth-token-url`, never to `--spec-url`.
+- **TLS isolation**: `--tls-ca <FILE>` trusts an extra CA across API, token, and remote spec fetches. `--tls-cert <FILE>` and `--tls-key <FILE>` (configured together) send client mTLS identity only to `--base-url` and `--oauth-token-url`, never automatically to `--spec-url`. Use `--spec-tls-cert <FILE>` and `--spec-tls-key <FILE>` together to send a client identity only to the configured spec URL. Point both pairs at the same files to reuse an identity, or choose separate files when the spec and API use different identities. Remote listing also uses the spec identity; local specs read no TLS files. Redirects are never followed.
 - **Destination opt-in and `--insecure`**: All endpoints (`--base-url`, `--oauth-token-url`, `--spec-url`) require `https://` by default (except explicitly permitted loopback) and reject embedded `user:pass@` credentials and fragments. `--allow-destination <HOST[:PORT]>` (repeatable) opts into private or loopback hosts; `--insecure` permits plain `http://` outside loopback and **never** disables TLS certificate verification. DNS answers are re-checked at connect time against rebinding, and cloud metadata hosts and special-purpose IP ranges remain blocked even when `--allow-destination` is set.
+
+For a schema served by an mTLS-protected API, explicitly reuse the same identity:
+
+```sh
+harnx-openapi-tools \
+  --spec-url https://api.example.com/openapi.json \
+  --base-url https://api.example.com \
+  --spec-tls-cert /etc/harnx/client-cert.pem \
+  --spec-tls-key /etc/harnx/client-key.pem \
+  --tls-cert /etc/harnx/client-cert.pem \
+  --tls-key /etc/harnx/client-key.pem \
+  --tls-ca /etc/harnx/ca.pem
+```
+
+Omit the spec identity flags when the schema is public, even if API operations require mTLS. Library callers can opt in with `SpecFetchPolicy::with_identity(cert, key)`.
 
 ## Trust model
 
