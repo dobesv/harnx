@@ -6,6 +6,7 @@ mod body;
 mod config;
 mod error;
 mod headers;
+mod identity;
 mod limits;
 mod params;
 mod response;
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harnx_toolset::{ToolInvokeError, ToolSpec, Toolset};
+use harnx_toolset::{ToolInvocation, ToolInvokeError, ToolSpec, Toolset};
 use reqwest::{
     header::{HeaderName, HeaderValue, CONTENT_TYPE},
     Method, Request,
@@ -34,6 +35,7 @@ pub use limits::DispatchLimits;
 use self::{
     error::{DispatchError, DispatchResult},
     headers::{canonicalize_headers, check_header_budget, shape_schema, HeaderPolicy},
+    identity::InvocationIdentity,
     transport::{HttpDispatch, INVOCATION_TIMEOUT},
 };
 
@@ -105,11 +107,19 @@ impl Dispatcher {
     /// Validate model input and construct the actual resource request without
     /// I/O. The only missing header is the lazy OAuth token, when configured.
     /// Contains any configured static headers; treat it as sensitive.
+    /// Never carries invocation identity: identity rides only the
+    /// context-aware hosting path.
     pub fn prepare_request(&self, name: &str, args: &Value) -> Result<Request, ToolInvokeError> {
-        self.prepare(name, args).map_err(Into::into)
+        self.prepare(name, args, InvocationIdentity::default())
+            .map_err(Into::into)
     }
 
-    fn prepare(&self, name: &str, args: &Value) -> DispatchResult<Request> {
+    fn prepare(
+        &self,
+        name: &str,
+        args: &Value,
+        identity: InvocationIdentity,
+    ) -> DispatchResult<Request> {
         let operation = self
             .names
             .get(name)
@@ -140,11 +150,17 @@ impl Dispatcher {
         *request.headers_mut() = self
             .headers
             .request_headers(op, args.get("headers").and_then(Value::as_object))?;
+        // Identity is inserted before the TRACE and budget checks, so TRACE
+        // policy sees the configuration and the budget counts the value.
+        self.headers
+            .identity
+            .apply(request.headers_mut(), &identity);
         check_trace_policy(
             request.method(),
             !request.headers().is_empty(),
             self.http.has_oauth(),
             op.body.as_ref().zip(args.get("body")).is_some(),
+            self.headers.identity.configured(),
         )?;
         set_body(&mut request, op, &args)?;
         check_header_budget(request.headers())?;
@@ -209,7 +225,13 @@ fn check_trace_policy(
     has_headers: bool,
     has_oauth: bool,
     has_body: bool,
+    identity_configured: bool,
 ) -> DispatchResult<()> {
+    // Checked before the header-presence predicates: an identity flag blocks
+    // TRACE even for a call whose context carries no identity values.
+    if method == Method::TRACE && identity_configured {
+        return Err(DispatchError::invalid("TRACE cannot send identity headers"));
+    }
     if method == Method::TRACE && (has_headers || has_oauth) {
         return Err(DispatchError::invalid(
             "TRACE cannot send credentialed or caller-supplied headers",
@@ -263,10 +285,52 @@ impl Toolset for Dispatcher {
         args: Value,
         cancel: CancellationToken,
     ) -> Result<Value, ToolInvokeError> {
+        // Plain invoke shares the context-aware path; without a context the
+        // identity slots stay empty and the headers are omitted.
+        self.run(tool, args, cancel, InvocationIdentity::default())
+            .await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        invocation: ToolInvocation,
+    ) -> Result<Value, ToolInvokeError> {
+        let identity = trusted_identity(&invocation.context);
+        let ToolInvocation {
+            tool, args, cancel, ..
+        } = invocation;
+        self.run(&tool, args, cancel, identity).await
+    }
+}
+
+/// Extract the trusted identity values from the invocation context: the
+/// session header value is the caller's local session id
+/// (`invoking_session.session_id`), never the storage key; the user header
+/// value is the transport-stamped user id. Both are omitted when absent.
+fn trusted_identity(context: &harnx_toolset::ToolInvocationContext) -> InvocationIdentity {
+    InvocationIdentity {
+        session: context
+            .invoking_session
+            .as_ref()
+            .map(|session| session.session_id.clone()),
+        user: context.user_id.clone(),
+    }
+}
+
+impl Dispatcher {
+    async fn run(
+        &self,
+        tool: &str,
+        args: Value,
+        cancel: CancellationToken,
+        identity: InvocationIdentity,
+    ) -> Result<Value, ToolInvokeError> {
         if cancel.is_cancelled() {
             return Err(DispatchError::transport("API invocation cancelled").into());
         }
-        let request = self.prepare_request(tool, &args)?;
+        let request = self
+            .prepare(tool, &args, identity)
+            .map_err(ToolInvokeError::from)?;
         // The transport can trace upstream-controlled and credentialed traffic.
         // Keep wire-level diagnostics out of the host subscriber.
         let run = self

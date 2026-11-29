@@ -9,6 +9,7 @@
 // harness that it exercises.
 #![allow(dead_code)]
 
+mod identity_hosting;
 mod mcp_hosting;
 mod nats_hosting;
 

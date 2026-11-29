@@ -5,11 +5,32 @@ use serde::Serialize;
 /// Operator configuration/compilation failure. Never contains credential values.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct DispatchConfigError(pub(super) String);
+pub struct DispatchConfigError(pub(super) String, pub(super) ConfigErrorKind);
+
+/// Whether an operator configuration failure keeps its own diagnostic even
+/// when a caller maps schema/compilation failures to a patch diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfigErrorKind {
+    Operator,
+    IdentityHeader,
+}
 
 impl DispatchConfigError {
     pub(super) fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self(message.into(), ConfigErrorKind::Operator)
+    }
+
+    /// Identity-header configuration failure. The message names the flag and
+    /// the header; it must surface as-is, never masked by a patch mapping.
+    pub(super) fn identity(message: impl Into<String>) -> Self {
+        Self(message.into(), ConfigErrorKind::IdentityHeader)
+    }
+
+    /// Whether this failure is about the `--session-id-header` /
+    /// `--user-id-header` configuration, so callers can keep its diagnostic
+    /// distinct from spec/schema failures.
+    pub fn is_identity_header_config(&self) -> bool {
+        self.1 == ConfigErrorKind::IdentityHeader
     }
 }
 
