@@ -192,7 +192,7 @@ Filesystem and bash tool servers deny filesystem access when no allow inputs are
 
 ### OpenAPI / Swagger Tool Servers (`harnx-openapi-tools`)
 
-`harnx-openapi-tools` turns a Swagger 2.0 or OpenAPI 3.0.x document (JSON or YAML) into a native NATS tool server under `tool_servers/`. Here is a service-account Jira Cloud example (no inline secrets):
+`harnx-openapi-tools` turns a Swagger 2.0 or OpenAPI 3.0.x–3.2.x document (JSON or YAML) into a native NATS tool server under `tool_servers/`. Here is a service-account Jira Cloud example (no inline secrets):
 
 ```yaml
 command: harnx-openapi-tools

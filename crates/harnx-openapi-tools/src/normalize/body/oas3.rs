@@ -1,4 +1,4 @@
-//! OpenAPI 3.0 request-body resolution and media-branch construction.
+//! OpenAPI 3.x request-body resolution and media-branch construction.
 
 use std::collections::BTreeMap;
 
@@ -96,6 +96,7 @@ fn build_branch<'a>(
     compactor: &mut SchemaCompactor<'_>,
     advertised: &mut BTreeMap<String, &'a str>,
 ) -> SpecResult<MediaBranch> {
+    validate_media_entry(media_type, entry, context)?;
     let schema = compactor.compact(entry.get("schema").unwrap_or(&json!({})))?;
     let encoding = entry
         .get("encoding")
@@ -105,4 +106,29 @@ fn build_branch<'a>(
     let branch = MediaBranch::new(media_type, schema, encoding, context)?;
     check_media_key(advertised, media_type, &branch, context)?;
     Ok(branch)
+}
+
+fn validate_media_entry(media_type: &str, entry: &Value, context: &str) -> SpecResult<()> {
+    if !entry.is_object() {
+        return Err(SpecError::invalid(
+            context,
+            format!("request media {media_type:?} must be an object"),
+        ));
+    }
+    if entry.get("$ref").is_some() {
+        return Err(SpecError::unsupported(
+            context,
+            format!(
+            "request media {media_type:?} uses unsupported `$ref`; inline the media type object"
+        ),
+        ));
+    }
+    for key in ["itemSchema", "prefixEncoding", "itemEncoding"] {
+        if entry.get(key).is_some() {
+            return Err(SpecError::unsupported(context, format!(
+                "request media {media_type:?} uses unsupported `{key}`; streaming and positional request encoding are not supported"
+            )));
+        }
+    }
+    Ok(())
 }

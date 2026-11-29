@@ -132,7 +132,7 @@ impl Dispatcher {
         self.limits.check_args(args)?;
         let args = operation.validated_args(args)?;
         let op = &operation.operation;
-        let method = Method::from_bytes(op.method.to_ascii_uppercase().as_bytes())
+        let method = Method::from_bytes(op.wire_method().as_bytes())
             .map_err(|_| DispatchError::invalid("unsupported HTTP method"))?;
         let mut url = params::route(
             &api.url,

@@ -27,7 +27,7 @@ pub struct Catalog {
     /// `info.version`, informational.
     pub info_version: String,
     /// Normalized server URLs (Swagger 2.0 `host`/`basePath`/`schemes`,
-    /// OpenAPI 3.0 `servers[].url`) — documentation only. The configured
+    /// OpenAPI 3.x `servers[].url`) — documentation only. The configured
     /// `--base-url` controls execution and is never taken from here.
     pub server_metadata: Vec<String>,
     /// Startup diagnostics for credential placements this release cannot
@@ -183,7 +183,7 @@ impl NormalizedOperation {
     fn is_idempotent(&self) -> bool {
         matches!(
             self.method.as_str(),
-            "get" | "head" | "options" | "put" | "delete"
+            "get" | "head" | "options" | "query" | "put" | "delete"
         )
     }
 }

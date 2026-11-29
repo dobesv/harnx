@@ -7,7 +7,7 @@
 mod body;
 mod input;
 mod params;
-mod sites;
+pub(crate) mod sites;
 
 use serde_json::{Map, Value};
 
@@ -26,10 +26,9 @@ pub use body::{BodySpec, FormField};
 pub use input::path_template_names;
 pub use params::{MergedParam, ParamSpec, ParamStyle};
 
-/// The HTTP methods an operation can use: every method OpenAPI 3.0
-/// advertises, so no advertised method is skipped.
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "patch", "head", "options", "trace",
+/// Fixed operation fields; QUERY was added in OpenAPI 3.2.
+pub(crate) const METHODS: [&str; 9] = [
+    "get", "put", "post", "delete", "patch", "head", "options", "trace", "query",
 ];
 
 /// Path-item fields that are not operations. Any other path-item key that is
@@ -40,7 +39,7 @@ const PATH_ITEM_FIELDS: [&str; 4] = ["summary", "description", "servers", "param
 /// One normalized API operation: the T2 deliverable consumed by dispatch.
 #[derive(Clone, Debug)]
 pub struct NormalizedOperation {
-    /// Lowercased HTTP method (`get`, `post`, ...).
+    /// HTTP method: lowercase fixed fields, verbatim `additionalOperations` keys.
     pub method: String,
     /// The path template exactly as declared (`/rest/api/3/issue/{issueIdOrKey}`).
     pub path: String,
@@ -64,13 +63,22 @@ pub struct NormalizedOperation {
 }
 
 impl NormalizedOperation {
+    /// Fixed OpenAPI fields are lowercase; extension method tokens are case-sensitive.
+    pub(crate) fn wire_method(&self) -> String {
+        if METHODS.contains(&self.method.as_str()) {
+            self.method.to_ascii_uppercase()
+        } else {
+            self.method.clone()
+        }
+    }
+
     /// `OPERATION /path` context for diagnostics.
     pub fn context(&self) -> String {
         format!("{} {}", self.method.to_uppercase(), self.path)
     }
 
     pub fn is_read_only(&self) -> bool {
-        matches!(self.method.as_str(), "get" | "head" | "options")
+        matches!(self.method.as_str(), "get" | "head" | "options" | "query")
     }
 }
 
@@ -116,6 +124,9 @@ fn normalize_document_with_budget(
     schema_diagnostics: &mut Vec<String>,
     mut materialization_budget: MaterializationBudget,
 ) -> SpecResult<(Vec<NormalizedOperation>, MaterializationCost)> {
+    if let Some(dialect) = document.root.get("jsonSchemaDialect") {
+        crate::compact::dialect::validate_dialect(dialect, "document jsonSchemaDialect")?;
+    }
     let mut operations = Vec::new();
     for site in operation_sites(document)? {
         let state = NormalizeState {

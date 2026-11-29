@@ -1,6 +1,6 @@
 # OpenAPI tools (`harnx-openapi-tools`)
 
-Expose operations from Swagger 2.0 and OpenAPI 3.0.x specs as tools through Harnx's `Toolset` interface (NATS toolset by default, plus `--mcp-stdio`, `--mcp-http`, and `--list-tools`).
+Expose operations from Swagger 2.0 and OpenAPI 3.0.x, 3.1.x, and 3.2.x specs as tools through Harnx's `Toolset` interface (NATS toolset by default, plus `--mcp-stdio`, `--mcp-http`, and `--list-tools`).
 
 Raw OpenAPI tools are intended mainly as building blocks for curated [script tools](../../docs/script-tools.md) or narrowed `--include-operation` / `--enable-tool` selections. Don't assume every LLM provider accepts a full 630-operation catalog in one request, and don't treat schema constructibility as proof of live Jira business behavior or authorization across tenant- or app-restricted endpoints.
 
@@ -32,12 +32,33 @@ Pass `--mcp-stdio` or `--mcp-http --host 127.0.0.1 --port 3011` to serve MCP ins
 - **Sources (`--spec` vs `--spec-url`)**: Provide exactly one of `--spec <FILE>` (local JSON or YAML) or `--spec-url <URL>` (fetched once at startup).
 - **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or inherited API client certificates (`--tls-cert` / `--tls-key`); caller identity headers (`--session-id-header` / `--user-id-header`) are attached only to API operation requests, not spec fetches. Only `--tls-ca` is shared with `--spec-url`; use paired `--spec-tls-cert` / `--spec-tls-key` PEM files to explicitly enable mTLS for the spec fetch.
 - **Supported spec subset**:
-  - Swagger 2.0 (`swagger: "2.0"`) and OpenAPI 3.0.x (`openapi: "3.0.*"`) in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
-  - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace` (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, identity header flag (`--session-id-header` / `--user-id-header`), configured OAuth, or a request body is present).
-  - Parameter locations and serialization styles: `path`, `query`, `header` (plus Swagger 2.0 `body` / `formData`). Swagger 2.0 supports `collectionFormat: csv` and `multi` for `query`/`formData`, and `csv` for `path`/`header`. OpenAPI 3.0 supports `form` (`query`/`cookie` parser check) and `simple` (`path`/`header`/`query`) with `explode`.
+  - Swagger 2.0 (`swagger: "2.0"`) and stable OpenAPI 3.0.x, 3.1.x, and 3.2.x in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
+  - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace`, plus OpenAPI 3.2 `query` and `additionalOperations` (custom HTTP tokens, preserving capitalization). `QUERY` is read-only and eligible for the same conservative OAuth 401 replay as GET/HEAD/OPTIONS (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, identity header flag (`--session-id-header` / `--user-id-header`), configured OAuth, or a request body is present).
+  - Parameter locations and serialization styles: `path`, `query`, `header` (plus Swagger 2.0 `body` / `formData`). Swagger 2.0 supports `collectionFormat: csv` and `multi` for `query`/`formData`, and `csv` for `path`/`header`. OpenAPI 3.x supports `form` (`query`/`cookie` parser check) and `simple` (`path`/`header`/`query`) with `explode`.
 - **Rejected or diagnosed up front**:
-  - OpenAPI 3.1, unknown spec versions, external/network `$ref`s, cookie parameters, unsupported `collectionFormat`/`style` values, and non-operation path-item keys such as callbacks/webhooks fail before hosting with method/path/ref context — operations are never silently dropped.
+  - Unknown, malformed, or prerelease spec versions, external/network or anchor `$ref`s, path-item or request media-entry `$ref`s (inline media entries instead of using 3.2 `components.mediaTypes`), cookie parameters (including 3.2 `style: cookie`), 3.2 `querystring` parameters, unsupported `collectionFormat`/`style` values, and unknown path-item keys fail before hosting with method/path/ref context. Request media using 3.2 `itemSchema`, `prefixEncoding`, or `itemEncoding` also fail up front; streaming and positional request encoding are not implemented.
+  - Custom JSON Schema dialects and schema `$id`, `$anchor`, `$dynamicAnchor`, and `$dynamicRef` are rejected for reachable 3.1/3.2 input schemas because their reference scopes cannot be preserved by the local-pointer compactor. `$self` is metadata for the supported document-local pointer references; it never enables remote resolution.
+  - Only outbound operations under `paths` become tools. Callback and webhook declarations, response schemas (including streaming response `itemSchema`), and tag metadata do not create tools or install inbound HTTP handlers. Response bodies retain the existing bounded JSON/text/base64 handling; there is no incremental streaming API.
   - Spec `security` / `securityDefinitions` / `securitySchemes` are informational only: they never select authentication or block registration. Query and cookie API-key placements are unsupported, emitted in `Catalog::credential_diagnostics` (scheme and parameter names only, never values), and rejected if configured as model inputs, while operations remain available for operator-supplied auth.
+
+### Version compatibility
+
+The supported stable lines are Swagger **2.0**, OpenAPI **3.0.x** (through **3.0.4**),
+**3.1.x** (through **3.1.2**), and **3.2.x** (through **3.2.1**).
+The latest stable release was checked against the [OpenAPI Initiative publications](https://spec.openapis.org/oas/)
+on 2026-11-29. Patch versions within these minor lines share a format; future minor
+versions and prereleases require an explicit compatibility update. Both JSON and YAML
+load through the same normalization pipeline. This is support for the subset above,
+not a full OpenAPI document validator or an implementation of every feature.
+
+OpenAPI 3.1/3.2 schemas use JSON Schema 2020-12: null types and type unions,
+boolean schemas, numeric exclusive bounds, `const`, `prefixItems`,
+`dependentSchemas`, `unevaluatedProperties`/`unevaluatedItems`, and local recursive
+references are preserved. Constraints beside `$ref` apply together with the target's
+constraints. The default OAS dialects (including published dated 3.1/3.2 dialects)
+and `https://json-schema.org/draft/2020-12/schema` are accepted. OpenAPI 3.0's
+`nullable: true` widens its declared type; it has no special meaning in 3.1/3.2,
+where nullability must be explicit, such as `type: [string, "null"]`.
 
 ## Source patches, operation selection, and naming
 
@@ -62,7 +83,7 @@ Pass repeatable `--spec-patch <JAQ>` (max `32` stages, `4096` UTF-8 bytes per ex
 Without `--include-operation`, the server publishes the full normalized catalog. Pass repeatable `--include-operation <SEL>` to keep a positive union:
 
 - `id:<glob>`: matches the post-patch, unsanitized `operationId`, case-sensitively. Operations without an `operationId` never match `id:`.
-- `route:<METHOD> <path-glob>`: matches HTTP method (`*` or ASCII method name, case-insensitive) and declared path template (case-sensitive, must start with `/`).
+- `route:<METHOD> <path-glob>`: matches HTTP method (`*` or HTTP token, case-insensitive) and declared path template (case-sensitive, must start with `/`).
 - `*` matches any sequence of bytes including `/`; there is no regex, `?`, brace, comma, or negation syntax.
 - Every selector must match at least one operation (an unmatched selector fails startup). Raw names are assigned across the full normalized catalog before filtering, so selected tools keep stable names, and excluded operations are absent from both discovery and dispatch.
 - `--include-operation` runs before the shared runner's `--enable-tool <glob>`, which filters by final raw tool name.

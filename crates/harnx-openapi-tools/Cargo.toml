@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Swagger 2.0 / OpenAPI 3.0 normalization and compact tool catalogs for the harnx OpenAPI tool server"
+description = "Swagger 2.0 / OpenAPI 3.0–3.2 normalization and compact tool catalogs for the harnx OpenAPI tool server"
 
 [dependencies]
 async-trait.workspace = true

@@ -334,7 +334,7 @@ the full flag list.
 
 ## OpenAPI tool servers (`harnx-openapi-tools`)
 
-For REST APIs described by Swagger 2.0 or OpenAPI 3.0.x specifications (such as
+For REST APIs described by Swagger 2.0 or OpenAPI 3.0.x–3.2.x specifications (such as
 Jira Cloud REST v3), `harnx-openapi-tools` runs as a machine-identity tool
 server rather than per-user `harnx-mcp-remote`:
 

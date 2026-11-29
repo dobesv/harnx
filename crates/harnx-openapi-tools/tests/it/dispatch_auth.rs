@@ -33,7 +33,11 @@ fn custom_auth_header() -> String {
 }
 
 fn test_catalog() -> Catalog {
-    let doc = SpecDocument::from_value(json!({
+    auth_catalog(false)
+}
+
+fn auth_catalog(with_query: bool) -> Catalog {
+    let mut root = json!({
         "openapi": "3.0.3",
         "info": {"title": "Dispatch Auth Test API", "version": "1.0.0"},
         "paths": {
@@ -101,8 +105,12 @@ fn test_catalog() -> Catalog {
                 }
             }
         }
-    }))
-    .unwrap();
+    });
+    if with_query {
+        root["openapi"] = json!("3.2.1");
+        root["paths"]["/items/{id}"]["query"] = json!({"operationId": "queryItem"});
+    }
+    let doc = SpecDocument::from_value(root).unwrap();
     Catalog::build(&doc, "authapi").unwrap()
 }
 
@@ -416,18 +424,19 @@ async fn oauth_conflicts_and_incomplete_config_fail_before_network_io() {
 }
 
 #[tokio::test]
-async fn safe_reads_get_head_options_replay_at_most_once_after_401() {
+async fn safe_reads_get_head_options_query_replay_at_most_once_after_401() {
     harnx_core::require_nextest();
     for (tool, expected_method) in [
         ("getItem", "GET"),
         ("headItem", "HEAD"),
         ("optionsItem", "OPTIONS"),
+        ("queryItem", "QUERY"),
     ] {
         let token_srv = MockRecorder::spawn_http(sequential_token_responder("safe-", None)).await;
         let api_srv = MockRecorder::spawn_http(Arc::new(ok_json_echo)).await;
         let (_dir, secret_path) = write_secret_file(CLIENT_SECRET);
         let dispatcher = Dispatcher::new(
-            test_catalog(),
+            auth_catalog(expected_method == "QUERY"),
             oauth_config(&token_srv, &api_srv, secret_path),
         )
         .unwrap();

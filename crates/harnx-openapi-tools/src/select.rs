@@ -19,7 +19,7 @@
 //!   them. Duplicate IDs select every operation carrying that ID.
 //! * `route:<METHOD> <path-glob>` matches the declared path template
 //!   case-sensitively; `<METHOD>` is `*` or compared ASCII
-//!   case-insensitively against the operation's lowercased method.
+//!   case-insensitively against the operation's declared method.
 //! * The only wildcard is the whole-string `*`, which also spans `/`.
 //!   There is no regexp, brace, comma, `?`, or negation syntax: those
 //!   characters are literal bytes (and so almost always fail to match).
@@ -45,11 +45,6 @@ use serde_json::Value;
 use crate::catalog::Catalog;
 use crate::document::SpecDocument;
 use crate::error::{SpecError, SpecResult};
-
-/// The HTTP methods a `route:` selector may name.
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "patch", "head", "options", "trace",
-];
 
 /// One parsed `--include-operation` selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +75,7 @@ impl OperationSelector {
             } => {
                 let method_ok = match selector_method {
                     None => true,
-                    Some(expected) => expected == method,
+                    Some(expected) => expected.eq_ignore_ascii_case(method),
                 };
                 method_ok && glob_matches(selector_path, path)
             }
@@ -128,7 +123,7 @@ impl OperationSelection {
     /// Parse and validate a `--include-operation` value list.
     ///
     /// Errors name the offending selector: empty values, unknown prefixes,
-    /// empty glob/method/path parts, non-alphabetic methods, and paths that
+    /// empty glob/method/path parts, invalid HTTP tokens, and paths that
     /// do not start with `/` are all invalid before any catalog exists, so
     /// the server can reject configuration offline.
     pub fn parse(selectors: &[String]) -> SpecResult<Self> {
@@ -172,11 +167,11 @@ fn parse_selector(selector: &str) -> SpecResult<OperationSelector> {
         }
         let method = if method == "*" {
             None
-        } else if method.chars().all(|c| c.is_ascii_alphabetic()) {
+        } else if reqwest::Method::from_bytes(method.as_bytes()).is_ok() {
             Some(method.to_ascii_lowercase())
         } else {
             return invalid(format!(
-                "the method {method:?} must be `*` or ASCII letters"
+                "the method {method:?} must be `*` or an HTTP token"
             ));
         };
         return Ok(OperationSelector::Route {
@@ -188,33 +183,27 @@ fn parse_selector(selector: &str) -> SpecResult<OperationSelector> {
 }
 
 /// The unsanitized source `operationId` of every operation, keyed by the
-/// lowercased method and the declared path template.
+/// declared method and the declared path template.
 ///
 /// The caller must pass the effective source document — the one the catalog
 /// was normalized from (after patches) — so `id:` selectors match what the
 /// patched source actually declares.
-fn source_operation_ids(document: &SpecDocument) -> HashMap<(String, String), Option<String>> {
+fn source_operation_ids(
+    document: &SpecDocument,
+) -> SpecResult<HashMap<(String, String), Option<String>>> {
     let mut ids = HashMap::new();
-    let Some(paths) = document.root.get("paths").and_then(Value::as_object) else {
-        return ids;
-    };
-    for (path, path_item) in paths {
-        let Some(path_item) = path_item.as_object() else {
-            continue;
-        };
-        for (key, operation) in path_item {
-            let method = key.to_ascii_lowercase();
-            if !METHODS.contains(&method.as_str()) || !operation.is_object() {
-                continue;
-            }
-            let operation_id = operation
-                .get("operationId")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            ids.insert((method, path.clone()), operation_id);
-        }
+    for site in crate::normalize::sites::operation_sites(document)? {
+        let operation_id = site
+            .operation
+            .get("operationId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        ids.insert(
+            (site.method.to_string(), site.path.to_string()),
+            operation_id,
+        );
     }
-    ids
+    Ok(ids)
 }
 
 /// Select the operations of a catalog by a positive union of selectors.
@@ -237,7 +226,7 @@ pub fn select_operations(
     if selection.is_empty() {
         return Ok(catalog.clone());
     }
-    let ids = source_operation_ids(document);
+    let ids = source_operation_ids(document)?;
     let mut per_selector_matches = vec![0usize; selection.selectors.len()];
     let mut operations = Vec::new();
     for operation in &catalog.operations {
@@ -407,8 +396,8 @@ mod tests {
             "route:GET",
             "route: /x",
             "route:GET  x",
-            "route:G3T /x",
-            "route:get|post /x",
+            "route:G@T /x",
+            "route:get/post /x",
         ] {
             let error = parse(&[bad]).unwrap_err().to_string();
             assert!(
@@ -430,7 +419,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let ids = source_operation_ids(&document);
+        let ids = source_operation_ids(&document).unwrap();
         assert_eq!(
             ids.get(&("get".to_string(), "/a".to_string())),
             Some(&Some("getA".to_string()))
