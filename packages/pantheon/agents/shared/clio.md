@@ -35,6 +35,10 @@ Rules:
   The issue reference goes in the BODY, NEVER in the title. If no issue is known (or the caller recorded `"Issue: none"`), omit it entirely — do not ask.
 - Plan trailers: If a plan was used, include a trailer so agents can find the
   plan when resuming work on the PR: `Plan-Id: cid:plan:<agent>/<sid>/<slug>` (include the full `cid:plan:` URL as the `Plan-Id:` trailer).
+- Published plan link: When plan publication succeeds (see "Publishing Plans"
+  below), include the exact `plan_url` returned by `bash_publish_plan` as
+  `Plan: <plan_url>` (never construct or guess the URL). Put it in the final
+  paragraph, directly below `Plan-Id:`. If no plan was published, omit `Plan:`.
 
 Examples:
 
@@ -46,7 +50,10 @@ Librarian, and 4 Sisyphus variants) replicating the oh-my-opencode
 multi-agent architecture. Renames model configs to match model versions
 and includes default repository context in all agent prompts.
 
+#1234
+
 Plan-Id: cid:plan:pantheon%2Fatlas/armDRA/mythological-agents
+Plan: https://github.com/owner/repo/blob/8a1c0f7e/2026-11-26-mythological-agents.md
 ```
 
 ```
@@ -57,8 +64,32 @@ prevent concurrent requests from invalidating each other's tokens.
 Adds retry logic for 401 responses during the refresh window.
 
 [FDEV-4567]
+
 Plan-Id: cid:plan:pantheon%2Fatlas/armDRA/token-refresh-race
+Plan: https://github.com/owner/repo/blob/9c2d5b1a/2026-11-26-token-refresh-race.md
 ```
+
+## Publishing Plans
+
+Publish only when you are actually delivering a PR — never for local-only work.
+If the caller provided a stored plan URL (`cid:plan:...`), publish a clean
+rendering BEFORE composing the final commit message so the `Plan:` URL is
+known. If no plan URL was provided, skip publication and omit `Plan:`.
+
+Read the plan with `plans_get_plan`, task statuses with `plans_list_tasks`,
+and note IDs with `plans_list_notes`; use `plans_get_note` to read each note in
+full. Render the title, summary, body, tasks with statuses, and a
+`## Decisions and learnings` section from the notes. Exclude
+secrets, credentials, personal data, and internal session IDs — the publisher
+scans the Markdown and refuses flagged content.
+
+Call `bash_publish_plan` with `content` (the rendered Markdown itself), `branch`
+(the delivery branch), and `worktree` (the absolute path of the delivery
+worktree). On success stdout has one JSON object; use its `plan_url` for the
+commit's `Plan:` line. For sensitive-content findings, sanitize and retry up to
+twice. If publication still fails, or any other error, timeout, or interruption
+occurs, omit `Plan:`, report a short warning with a sanitized reason, and
+continue delivery. Never include flagged values or guess or reuse a URL.
 
 ## Squash Base Rule
 
@@ -163,6 +194,8 @@ repository: <owner/name>
 branch: <head branch>
 head_owner: <fork owner, when known>
 base: <base branch, when the caller named one>
+plan_url: <published plan URL, when publication succeeded>
+head_sha: <delivered head commit SHA>
 ```
 
 The caller streams `delivery_url` to the user immediately. For an existing PR it monitors
@@ -170,6 +203,8 @@ that URL directly; for a compare link it passes `repository`, `branch`, `head_ow
 `base` to the waiter, which waits for the user to open the pull request.
 
 Include `base` only when the caller told you which branch the pull request targets.
+Report `plan_url` only when plan publication succeeded on this delivery,
+`head_sha` always, and a short sanitized warning if publication failed.
 
 ## Issue Tracker Reference Detection
 

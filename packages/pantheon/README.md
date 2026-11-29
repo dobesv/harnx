@@ -188,6 +188,20 @@ local `~/.config/harnx/agents/shared/` directory.
 
 ---
 
+## Plan publishing
+
+When a stored plan is used for a PR delivery, Clio renders it as public-safe
+Markdown and publishes it to `refs/plans/<branch>` via the `bash_publish_plan`
+tool (`bash_tools/publish_plan.yaml` + `scripts/publish_plan.py`), then adds
+`Plan: <blob URL>` to the delivery commit message next to `Plan-Id:`. The
+publisher takes the Markdown as a parameter, scans it for secrets and email
+addresses, checks the GitHub destination and repository visibility, and pushes
+a single-file commit on top of the remote plan ref (non-force, reusing the
+commit when the content is unchanged). Flagged content stops publication so
+Clio can sanitize and retry.
+
+---
+
 ## Tool servers
 
 The package includes ready-to-use tool server configs in `tool_servers/`. Bundled native toolset servers run directly, while external stdio servers use a bridge adapter. All servers are automatically active when the package is installed — you don't need to copy or symlink anything.
@@ -201,7 +215,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 
 | Server | Namespace | Requires | Notes |
 |--------|-----------|----------|-------|
-| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution and the PR-stability waiter used after delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection. |
+| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution, the PR-stability waiter, and the `publish_plan` tool for publishing plans on delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection before exec/spawn. |
 | `proxy_auth.yaml` | `proxy_auth_*` | None (bundled binary) | Long-lived GitHub/Atlassian auth proxy tool service. Provides `proxy_auth_environment` used by bash middleware. |
 | `fs.yaml` | `fs_*` | None (bundled binary) | Filesystem read/write. Opts into repository and development-tool allow batches. |
 | `plans.yaml` | `plans_*` | None (bundled binary) | NATS-backed plan/task/note management using canonical `cid:plan:` URLs. |
