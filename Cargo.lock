@@ -38,13 +38,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "a2a-pb"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331267ee0dafe9e24927cbeb8bea39f88d77ff80c8e17db8de382956be5344c7"
+dependencies = [
+ "a2a-lf",
+ "chrono",
+ "pbjson",
+ "pbjson-build",
+ "pbjson-types",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "a2a-server-lf"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d98a2aa231797557d88f858a6a4975235dbf7fc5e1b6b8b6b644da47de99bcf"
 dependencies = [
  "a2a-lf",
- "a2a-pb",
+ "a2a-pb 0.3.2",
  "async-trait",
  "axum",
  "axum-server",
@@ -4359,7 +4380,7 @@ name = "harnx-a2a-server"
 version = "0.36.0"
 dependencies = [
  "a2a-lf",
- "a2a-pb",
+ "a2a-pb 0.4.0",
  "a2a-server-lf",
  "anyhow",
  "async-nats",
