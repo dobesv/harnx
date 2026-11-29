@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.36.1 (2026-11-29)
+
+### Features
+
+- support mTLS for schema fetching (#3090)
+- support stable OpenAPI 3.1 and 3.2 specifications (#3091)
+- Add opt-in mTLS for OpenAPI schema fetching with paired `--spec-tls-cert` and `--spec-tls-key` PEM files, independent of API client identity.
+- Support stable OpenAPI 3.1.x and 3.2.x specifications alongside Swagger 2.0 and OpenAPI 3.0.x, including JSON Schema 2020-12 input constraints and OpenAPI 3.2 QUERY and custom HTTP methods. Document the supported subset and reject unsupported schema scopes, dialects, and streaming request encodings before hosting.
+
+### Fixes
+
+- update rust crate a2a_lf to v0.4.3 (#3079)
+- update rust crate a2a_pb to v0.4.0 (#3083)
+- update rust crate a2a_server_lf to v0.6.0 (#3086)
+
 ## 0.36.0 (2026-11-29)
 
 ### Breaking Changes

@@ -1,6 +1,19 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.5.1 (2026-11-29)
+
+### Features
+
+- support mTLS for schema fetching (#3090)
+- support stable OpenAPI 3.1 and 3.2 specifications (#3091)
+
+### Fixes
+
+- update rust crate a2a_lf to v0.4.3 (#3079)
+- update rust crate a2a_pb to v0.4.0 (#3083)
+- update rust crate a2a_server_lf to v0.6.0 (#3086)
+
 ## 0.5.0 (2026-11-29)
 
 ### Breaking Changes
