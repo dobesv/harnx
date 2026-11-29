@@ -34,6 +34,7 @@ mod compactor_helpers;
 mod definition_names;
 #[path = "compact/diagnostics.rs"]
 mod diagnostics;
+pub(crate) mod dialect;
 pub(crate) mod materialization;
 mod nullable;
 
@@ -53,46 +54,47 @@ pub fn short_hash(input: &str) -> String {
     digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Follow up to [`MAX_REF_CHAIN`] leading `#/$defs/…` references.
-pub(crate) fn resolve_def_chain<'a>(schema: &'a Value, defs: &'a Map<String, Value>) -> &'a Value {
-    let mut current = schema;
-    for _ in 0..MAX_REF_CHAIN {
-        let Some(reference) = current.get("$ref").and_then(Value::as_str) else {
-            break;
-        };
-        let Some(name) = reference.strip_prefix("#/$defs/") else {
-            break;
-        };
-        match defs.get(name) {
-            Some(next) => current = next,
-            None => break,
+/// Visit a schema and its leading references without discarding sibling keywords.
+/// Borrowing each node avoids materializing merged schemas just for inspection.
+/// Wire-envelope builders must inspect every node: a 3.1/3.2 `$ref` does not
+/// replace sibling `format`, `properties`, `required`, or `type` keywords.
+pub(crate) fn schema_chain<'a>(
+    schema: &'a Value,
+    defs: &'a Map<String, Value>,
+) -> impl Iterator<Item = &'a Value> + Clone {
+    std::iter::successors(Some(schema), move |current| {
+        current
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/$defs/"))
+            .and_then(|name| defs.get(name))
+    })
+    .take(MAX_REF_CHAIN + 1)
+}
+
+/// Named properties across the leading reference chain, including siblings.
+pub fn object_property_names(schema: &Value, defs: &Map<String, Value>) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for schema in schema_chain(schema, defs) {
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for name in properties.keys() {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
         }
     }
-    current
+    (!names.is_empty()).then_some(names)
 }
 
-/// Property names of an object-shaped schema, resolving one or more leading
-/// `#/$defs/…` references through the operation's collected definitions.
-///
-/// Returns `None` unless the schema (after reference resolution) is a JSON
-/// object with named properties; that is the only shape from which wire field
-/// names may soundly be derived.
-pub fn object_property_names(schema: &Value, defs: &Map<String, Value>) -> Option<Vec<String>> {
-    let current = resolve_def_chain(schema, defs);
-    current
-        .get("properties")
-        .and_then(Value::as_object)
-        .filter(|properties| !properties.is_empty())
-        .map(|properties| properties.keys().cloned().collect())
-}
-
-/// Whether a media-entry source schema describes raw bytes and therefore must
-/// not be offered as a JSON `value` payload. Binary declarations behind a
-/// local `$ref` are detected through the operation's collected definitions.
+/// A binary declaration at any point in the reference chain requires raw bytes.
 pub fn is_binary_schema(schema: &Value, defs: &Map<String, Value>) -> bool {
-    let current = resolve_def_chain(schema, defs);
-    let format = current.get("format").and_then(Value::as_str);
-    format.is_some_and(|format| format == "binary" || format == "byte")
+    schema_chain(schema, defs).any(|schema| {
+        schema
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|format| format == "binary" || format == "byte")
+    })
 }
 
 #[cfg(test)]

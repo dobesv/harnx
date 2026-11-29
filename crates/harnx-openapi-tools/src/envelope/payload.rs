@@ -2,15 +2,20 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::compact::{is_binary_schema, object_property_names, resolve_def_chain};
+use crate::compact::{is_binary_schema, object_property_names, schema_chain};
 
 pub(super) fn text_schema(source: &Value, defs: &Map<String, Value>) -> Value {
-    let resolved = resolve_def_chain(source, defs);
-    if resolved["type"] == "string" && !is_binary_schema(resolved, defs) {
+    let mut types = schema_chain(source, defs).filter_map(|schema| schema.get("type"));
+    if !is_binary_schema(source, defs) && types.clone().any(|kind| kind == "string") {
         // Plain text with a string source has the same shape. Object and
         // binary sources on a wildcard cannot describe the text payload.
         source.clone()
-    } else if resolved["type"] == json!(["string", "null"]) && !is_binary_schema(resolved, defs) {
+    } else if !is_binary_schema(source, defs)
+        && types.any(|kind| {
+            kind.as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "string"))
+        })
+    {
         json!({"type": "string", "allOf": [source]})
     } else {
         json!({"type": "string"})
@@ -69,15 +74,15 @@ fn named_items(
 ) -> Value {
     let mut array =
         json!({"type": "array", "minItems": 1, "items": items, "description": description});
-    let source = resolve_def_chain(source, defs);
-    let required = source["required"]
-        .as_array()
-        .into_iter()
+    let required: std::collections::BTreeSet<_> = schema_chain(source, defs)
+        .filter_map(|schema| schema.get("required").and_then(Value::as_array))
         .flatten()
-        .filter_map(Value::as_str);
+        .filter_map(Value::as_str)
+        .collect();
     // Express required object fields as presence in the ordered list. Do not
     // use uniqueness: repeated names are needed for collections and uploads.
     let constraints: Vec<_> = required
+        .into_iter()
         .map(|name| {
             json!({
                 "contains": {"properties": {"name": {"const": name}}}

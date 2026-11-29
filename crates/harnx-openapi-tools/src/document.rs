@@ -1,7 +1,7 @@
 //! Parsed specification document: version detection and byte parsing.
 //!
-//! Supports Swagger 2.0 and OpenAPI 3.0.x from JSON or YAML. OpenAPI 3.1 and
-//! everything else are rejected with an actionable message. This module is
+//! Supports Swagger 2.0 and OpenAPI 3.0.x–3.2.x from JSON or YAML. Other
+//! versions are rejected with an actionable message. This module is
 //! pure: it turns bytes into a [`SpecDocument`] and never touches the
 //! network. Bounded local reads and policy-gated remote fetches live in
 //! [`crate::load`], which hands the loaded bytes to the same parser with
@@ -26,7 +26,7 @@ const MAX_YAML_VALUES: usize = 256 * 1024;
 pub enum SpecKind {
     /// `swagger: "2.0"`.
     Swagger2,
-    /// `openapi: "3.0.x"`.
+    /// `openapi: "3.0.x"`, `"3.1.x"` or `"3.2.x"`.
     OpenApi3,
 }
 
@@ -49,22 +49,15 @@ impl SpecDocument {
         let openapi = root.get("openapi").and_then(Value::as_str);
         let swagger = root.get("swagger").and_then(Value::as_str);
         let (kind, version) = match (openapi, swagger) {
-            (Some(version), _) if version.starts_with("3.1") => {
-                return Err(SpecError::unsupported(
-                    "document",
-                    format!(
-                        "OpenAPI {version} is not supported; this server normalizes Swagger 2.0 \
-                         and OpenAPI 3.0.x only. Re-export the document as OpenAPI 3.0."
-                    ),
-                ));
+            (Some(version), _) if supported_openapi_version(version) => {
+                (SpecKind::OpenApi3, version)
             }
-            (Some(version), _) if version.starts_with("3.0") => (SpecKind::OpenApi3, version),
             (Some(version), _) => {
                 return Err(SpecError::unsupported(
                     "document",
                     format!(
                         "unknown OpenAPI version {version:?}; supported versions are Swagger 2.0 \
-                         and OpenAPI 3.0.x"
+                         and OpenAPI 3.0.x, 3.1.x, 3.2.x (stable versions only)"
                     ),
                 ));
             }
@@ -74,15 +67,14 @@ impl SpecDocument {
                     "document",
                     format!(
                         "unknown Swagger version {version:?}; supported versions are Swagger 2.0 \
-                         and OpenAPI 3.0.x"
+                         and OpenAPI 3.0.x, 3.1.x, 3.2.x (stable versions only)"
                     ),
                 ));
             }
             (None, None) => {
                 return Err(SpecError::unsupported(
                     "document",
-                    "neither an `openapi` (3.0.x) nor a `swagger: \"2.0\"` field was found; this \
-                     is not a Swagger 2.0 or OpenAPI 3.0 document",
+                    "neither an `openapi` (3.0.x–3.2.x) nor a `swagger: \"2.0\"` field was found",
                 ));
             }
         };
@@ -154,10 +146,17 @@ impl SpecDocument {
     }
 }
 
+fn supported_openapi_version(version: &str) -> bool {
+    let parts: Vec<_> = version.split('.').collect();
+    matches!(parts.as_slice(), ["3", "0" | "1" | "2", patch]
+        if !patch.is_empty()
+            && patch.bytes().all(|byte| byte.is_ascii_digit())
+            && (patch.len() == 1 || !patch.starts_with('0')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::SpecError;
 
     fn parse(text: &str) -> SpecResult<SpecDocument> {
         SpecDocument::parse(text.as_bytes())
@@ -213,14 +212,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_openapi_3_1_with_guidance() {
+    fn detects_all_stable_openapi_lines_in_json_and_yaml() {
         harnx_core::require_nextest();
-        let error = parse(r#"{"openapi": "3.1.0", "paths": {}}"#).unwrap_err();
-        let SpecError::Unsupported { message, .. } = error else {
-            panic!("expected Unsupported, got {error:?}");
-        };
-        assert!(message.contains("3.1"), "{message}");
-        assert!(message.contains("3.0"), "{message}");
+        for version in [
+            "3.0.0", "3.0.4", "3.1.0", "3.1.1", "3.1.2", "3.2.0", "3.2.1",
+        ] {
+            for source in [
+                format!(r#"{{"openapi":"{version}","paths":{{}}}}"#),
+                format!("openapi: {version}\npaths: {{}}\n"),
+            ] {
+                let document = parse(&source).unwrap();
+                assert_eq!(document.kind, SpecKind::OpenApi3);
+                assert_eq!(document.version, version);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_future_and_prerelease_versions() {
+        harnx_core::require_nextest();
+        for version in [
+            "3.0",
+            "3.00.1",
+            "3.0.01",
+            "3.0.1.2",
+            "3.01.0",
+            "3.1",
+            "3.10.0",
+            "3.2.0-rc1",
+            "3.2.1+build",
+            "3.3.0",
+            "4.0.0",
+        ] {
+            let error = parse(&format!(r#"{{"openapi":"{version}","paths":{{}}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("supported versions"), "{version}: {error}");
+        }
     }
 
     #[test]

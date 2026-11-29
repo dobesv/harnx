@@ -5,7 +5,7 @@ use super::BEARER_TOKEN_ENV;
 use crate::DEFAULT_SERVER_NAME;
 
 pub fn print_help() {
-    eprintln!("harnx-openapi-tools - Swagger 2.0 / OpenAPI 3.0 tool server");
+    eprintln!("harnx-openapi-tools - Swagger 2.0 / OpenAPI 3.0–3.2 tool server");
     eprintln!();
     eprintln!(
         "Usage: harnx-openapi-tools --spec <file>|--spec-url <url> --base-url <url> [OPTIONS]"
@@ -13,7 +13,7 @@ pub fn print_help() {
     eprintln!();
     eprintln!("Specification (exactly one source is required):");
     eprintln!(
-        "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0 document (JSON or YAML)"
+        "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0–3.2 document (JSON or YAML)"
     );
     eprintln!("  --spec-url <URL>             Fetch the specification once at startup (bounded,");
     eprintln!("                              no redirects, no API credentials or client identity)");
