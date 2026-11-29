@@ -4814,6 +4814,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "harnx-http-auth"
+version = "0.35.1"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "ipnet",
+ "percent-encoding",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "urlencoding",
+]
+
+[[package]]
 name = "harnx-k8s-creds"
 version = "0.35.1"
 dependencies = [
@@ -4939,6 +4959,7 @@ dependencies = [
  "harnx-core",
  "harnx-credentials",
  "harnx-healthz",
+ "harnx-http-auth",
  "harnx-metrics",
  "harnx-nats-common",
  "harnx-script",
@@ -4946,7 +4967,6 @@ dependencies = [
  "harnx-test-bins",
  "harnx-toolset",
  "harnx-toolset-server",
- "ipnet",
  "log",
  "oauth2",
  "opentelemetry",
@@ -5032,6 +5052,44 @@ dependencies = [
  "tokio",
  "tokio-util",
  "which",
+]
+
+[[package]]
+name = "harnx-openapi-tools"
+version = "0.35.1"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "async-trait",
+ "base64 0.23.1",
+ "futures-util",
+ "harnx-core",
+ "harnx-http-auth",
+ "harnx-test-bins",
+ "harnx-toolset",
+ "harnx-toolset-server",
+ "jaq-core",
+ "jaq-json",
+ "jaq-std",
+ "jsonschema",
+ "libc",
+ "mime",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.11.2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

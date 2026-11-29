@@ -1,0 +1,29 @@
+# Jira Cloud REST v3 as native NATS tools, generated from the pinned Swagger
+# document at https://dac-static.atlassian.com/cloud/jira/platform/swagger-v3.v3.json
+# (630 operations). No secrets live in this file: the OAuth client secret stays
+# in a root-readable file the server reads only at the first authenticated
+# call, and no secret is needed to list the catalog offline.
+#
+# The full default catalog registers (630 tools). Hide raw tools from models by
+# listing only the curated script tools in `../script_tools/` under the agent's
+# `use_tools`; the wrappers' `tools:` allowlists still call the raw tools.
+command: harnx-openapi-tools
+enabled: true
+description: "Jira Cloud REST v3 service-account tools"
+args:
+  - --name
+  - jira
+  - --spec
+  - /etc/harnx/specs/jira-swagger-v3.json
+  - --base-url
+  - https://api.atlassian.com/ex/jira/<cloud-id>
+  - --allow-header
+  - X-Atlassian-Token
+  - --oauth-token-url
+  - https://auth.atlassian.com/oauth/token
+  - --oauth-client-id
+  - <client-id>
+  - --oauth-client-secret-file
+  - /etc/harnx/jira-client-secret
+  - --oauth-scope
+  - read:jira-work

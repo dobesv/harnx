@@ -11,6 +11,10 @@ process and can call allowlisted tools directly. Unlike lifecycle event hooks
 and tool middleware (which intercept session events or wrap tool dispatches),
 script tools are purpose-built tools exposed directly to the model.
 
+A complete shipped example — BashKit and Monty Python wrappers over a
+`harnx-openapi-tools` Jira server — lives in
+[`example_config/jira-openapi/`](../example_config/jira-openapi/README.md).
+
 ## Configuration
 
 Script tools can be defined in two locations:

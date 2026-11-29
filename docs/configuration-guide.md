@@ -158,7 +158,7 @@ patches:
 
 ## Tool Servers (`tool_servers/`)
 
-Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
+Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-openapi-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
 
 The **filename** (without `.yaml`) is used as the server name.
 
@@ -189,6 +189,46 @@ description: "Filesystem access tools"
 ```
 
 Filesystem and bash tool servers deny filesystem access when no allow inputs are configured. Use `--allow-read`, `--allow-write`, `--allow-exec`, or `--allow-rwx` for explicit paths, or opt into `--allow-common-default`, `--allow-dev-tools`, `--allow-repo-work`, or `--allow-all`. Filesystem tools enforce read and write access separately. See [Allowlist migration](migration-allowlist.md) for removed settings.
+
+### OpenAPI / Swagger Tool Servers (`harnx-openapi-tools`)
+
+`harnx-openapi-tools` turns a Swagger 2.0 or OpenAPI 3.0.x document (JSON or YAML) into a native NATS tool server under `tool_servers/`. Here is a service-account Jira Cloud example (no inline secrets):
+
+```yaml
+command: harnx-openapi-tools
+enabled: true
+description: "Jira Cloud REST v3 service-account tools"
+args:
+  - --name
+  - jira
+  - --spec
+  - /etc/harnx/specs/jira-swagger-v3.json
+  - --base-url
+  - https://api.atlassian.com/ex/jira/<cloud-id>
+  - --allow-header
+  - X-Atlassian-Token
+  - --oauth-token-url
+  - https://auth.atlassian.com/oauth/token
+  - --oauth-client-id
+  - <client-id>
+  - --oauth-client-secret-file
+  - /etc/harnx/jira-client-secret
+  - --oauth-scope
+  - read:jira-work
+  - --include-operation
+  - "id:getIssue"
+  - --include-operation
+  - "route:POST /rest/api/3/issue/*/attachments"
+```
+
+Key options when wiring `harnx-openapi-tools`:
+
+- **Specification and prefix**: Pass `--spec <FILE>` (local offline load) or `--spec-url <URL>` (startup-only bounded fetch, never forwarded API auth or `--tls-cert`/`--tls-key`). `--base-url` sets the API origin and fixed path prefix (such as `/ex/jira/<cloud-id>`), which is preserved when appending operation paths.
+- **Credentials**: Use `--oauth-token-url`, `--oauth-client-id`, `--oauth-client-secret-file` (file-only), and repeatable `--oauth-scope`, or pass static credentials via `--bearer-token` / `HARNX_OPENAPI_BEARER_TOKEN` (`env:`) or repeatable `--header "Name: Value"` (such as `Authorization: Basic ...` or an API-key header). See [Tool Server Credentials](tool-credentials.md#openapi-tool-servers-harnx-openapi-tools).
+- **Patches and selectors**: Use repeatable `--spec-patch <JAQ>` for ordered pre-normalization fixes and `--include-operation <SEL>` (`id:<glob>` or `route:<METHOD> <path-glob>`, positive union) to narrow the catalog while keeping stable raw names. You can also omit raw tools from agent `use_tools` and wrap only selected operations in [script tools](script-tools.md).
+- **Private destinations and payload limits**: Pass `--allow-destination <HOST[:PORT]>` for private or loopback APIs, IdPs, or spec hosts (`--insecure` allows plain HTTP outside loopback without disabling TLS certificate checks), and `--host-payload-limit <BYTES>` if your NATS broker or journal cap is smaller than 1 MiB.
+
+See the [harnx-openapi-tools README](../crates/harnx-openapi-tools/README.md) for the supported spec subset, media encoding, four-field result envelope, recoverable errors, and finite limits. A complete, secret-free example package — the service-account Jira server above plus BashKit and Monty Python wrappers over selected operations — ships at [`example_config/jira-openapi/`](../example_config/jira-openapi/); see its [README](../example_config/jira-openapi/README.md) for install steps and the wrapper pattern.
 
 ### External MCP Server Example (`harnx-mcp-bridge`)
 
@@ -478,6 +518,7 @@ and `--allow` can match on it:
 | `env-var-unset` | warning | A `nats_servers/*.yaml` value uses `${VAR}` and `VAR` isn't set where the check runs. |
 | `command-not-found` | warning | An enabled tool server's command isn't next to `harnx` or on `PATH`. |
 | `tool-unverified` | warning | A tool server couldn't list its tools, so the references to it can't be checked. Reported once per server, with the reason. |
+| `tool-name-too-long` | warning | A listed tool's final model-facing name is over the 64-character portable limit, as one of the checked package views qualifies it (`package__server_tool` when the server sits in another package). Reported once per name, with the package, server and operation. harnx serves the name unchanged so wrapper selectors keep binding; providers that cap tool names at 64 characters will reject it. |
 | `glob-matches-nothing` | warning | A tool glob matches no known tool. |
 | `front-matter-not-at-start` | warning | An agent file has a `---` block near the top that harnx reads as prompt text, because it doesn't start at the first byte. |
 | `models-override-version` | warning | `models-override.yaml` is for another harnx version, so harnx ignores it. |
@@ -494,12 +535,15 @@ references `tool-unverified` warnings rather than errors: its command is
 missing, it failed or timed out, or a bridged server's `npx` or `uvx` isn't
 installed. `harnx-mcp-remote` servers need each user's credentials and
 `harnx-k8s-sandbox-tools` needs a cluster, so neither is run and their tools
-are always unverified.
+are always unverified. By contrast, `harnx-openapi-tools` with a local `--spec`
+lists tools offline via `--list-tools --format json` without contacting `--base-url`,
+`--oauth-token-url`, or reading `--oauth-client-secret-file` / `--tls-*` files.
 
 A server that can't be listed leaves only the names under its own prefixes
 unverified. The check reads those prefixes from the server's configuration:
 the `--name` of a harnx tool server, a bridge or `harnx-mcp-remote`, else a
-harnx tool server's default name (`grep` for `harnx-grep-tools`), and the
+harnx tool server's default name (`grep` for `harnx-grep-tools`, `openapi` for
+`harnx-openapi-tools`), and the
 `--bash-name`, `--fs-name` and `--sandbox-name` of
 `harnx-k8s-sandbox-tools`. Other names are still `unknown-tool` errors. Only
 a command the check doesn't know, whose prefix it can't tell, leaves every

@@ -226,6 +226,7 @@ on-affected = [
     "harnx-grep-tools",
     "harnx-k8s-creds",
     "harnx-mcp-bridge",
+    "harnx-openapi-tools",
     "harnx-plans-tools",
     "harnx-proxy-auth",
     "harnx-time-tools",

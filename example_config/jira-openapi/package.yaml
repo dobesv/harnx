@@ -1,0 +1,10 @@
+name: jira-openapi
+version: v0.1.0
+description: >
+  Jira Cloud REST v3 tools generated from a pinned Swagger document by
+  harnx-openapi-tools, plus curated BashKit and Monty Python script-tool
+  wrappers that call selected raw tools while keeping them hidden from the
+  model's tool list.
+harnx_min_version: "0.35.1"
+homepage: https://github.com/dobesv/harnx
+license: MIT OR Apache-2.0

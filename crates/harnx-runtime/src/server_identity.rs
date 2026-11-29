@@ -1,5 +1,68 @@
 use harnx_core::package_namespace::{mcp_tool_prefix, sanitize_for_tool_name};
+use harnx_core::script_tool::MAX_SCRIPT_TOOL_NAME_LEN;
 use harnx_toolset::{server_identity_token, Registration};
+
+/// The portable limit on a final model-facing tool name. Script tools already
+/// reject longer names ([`MAX_SCRIPT_TOOL_NAME_LEN`]); servers such as the
+/// OpenAPI tool server budget their own `<server>_<raw>` names against it, but
+/// a package consumer qualifies names to `package__server_<raw>`, a prefix the
+/// standalone generator cannot foresee. Names over the limit are reported at
+/// the qualification boundary, never renamed: wrapper selectors are already
+/// bound to the exact string.
+pub const MAX_MODEL_TOOL_NAME_LEN: usize = MAX_SCRIPT_TOOL_NAME_LEN;
+
+/// A final model-facing tool name over [`MAX_MODEL_TOOL_NAME_LEN`], with the
+/// context a diagnostic needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameLimitViolation {
+    /// The package whose view produced `name`, `None` for the top level.
+    pub agent_package: Option<String>,
+    /// The owning registration's package, `None` for a top-level server.
+    pub package: Option<String>,
+    pub server: String,
+    /// The raw tool name, as the server registered it.
+    pub operation: String,
+    /// The over-long name itself, exactly as it is served.
+    pub name: String,
+}
+
+impl NameLimitViolation {
+    /// The violation for `name` — the model-facing name a consumer in
+    /// `agent_package` sees — or `None` when it fits the limit.
+    fn for_name(
+        name: String,
+        agent_package: Option<&str>,
+        registration: &Registration,
+        raw_tool: &str,
+    ) -> Option<Self> {
+        (name.chars().count() > MAX_MODEL_TOOL_NAME_LEN).then(|| Self {
+            agent_package: agent_package.map(str::to_string),
+            package: registration.package.clone(),
+            server: registration.server.clone(),
+            operation: raw_tool.to_string(),
+            name,
+        })
+    }
+
+    pub fn message(&self) -> String {
+        let view = match &self.agent_package {
+            Some(package) => format!("as seen from package '{package}'"),
+            None => "as seen from the top level".to_string(),
+        };
+        format!(
+            "model-facing tool name '{}' is {} characters, over the \
+             {MAX_MODEL_TOOL_NAME_LEN}-character limit {view} (package '{}', server '{}', \
+             operation '{}'); harnx serves the name unchanged so existing wrapper \
+             selectors keep binding, but providers that cap tool names at \
+             {MAX_MODEL_TOOL_NAME_LEN} characters will reject it",
+            self.name,
+            self.name.chars().count(),
+            self.package.as_deref().unwrap_or("<top level>"),
+            self.server,
+            self.operation,
+        )
+    }
+}
 
 /// Worker-side source of truth for NATS tool names and route identities.
 pub struct ServerIdentity;
@@ -30,6 +93,24 @@ impl ServerIdentity {
             _ => server,
         };
         format!("{prefix}_{raw_tool}")
+    }
+
+    /// The qualification-boundary check on [`agent_visible_name`]: the name a
+    /// model in `agent_package` sees, when it exceeds
+    /// [`MAX_MODEL_TOOL_NAME_LEN`]. Returns the violation for a diagnostic;
+    /// callers must report it, never rename — `parse_agent_tool_name` and
+    /// wrapper selectors are bound to the exact string the name produces.
+    pub fn name_limit_violation(
+        agent_package: Option<&str>,
+        registration: &Registration,
+        raw_tool: &str,
+    ) -> Option<NameLimitViolation> {
+        NameLimitViolation::for_name(
+            Self::agent_visible_name(agent_package, registration, raw_tool),
+            agent_package,
+            registration,
+            raw_tool,
+        )
     }
 
     /// Resolve an agent-visible name to `(identity token, raw tool name)`.
@@ -121,7 +202,7 @@ impl ServerIdentity {
 
 #[cfg(test)]
 mod tests {
-    use super::ServerIdentity;
+    use super::{ServerIdentity, MAX_MODEL_TOOL_NAME_LEN};
     use harnx_toolset::{Registration, ToolSpec};
     use serde_json::json;
 
@@ -175,6 +256,89 @@ mod tests {
         assert_eq!(
             ServerIdentity::agent_visible_name(Some("p"), &registration, "read"),
             "fs_read"
+        );
+    }
+
+    /// One registration whose bare `<server>_<raw>` name is exactly at the
+    /// 64-character limit: the same-package view fits; every other view,
+    /// the top level included, qualifies to `q__server_<raw>` and goes over.
+    fn boundary_registration() -> Registration {
+        let mut registration = registration(Some("q"));
+        registration.server = "srv".to_string();
+        registration.tools = vec![ToolSpec {
+            name: "o".repeat(MAX_MODEL_TOOL_NAME_LEN - "srv_".len()),
+            ..registration.tools.into_iter().next().unwrap()
+        }];
+        registration
+    }
+
+    #[test]
+    fn same_package_boundary_name_does_not_violate() {
+        harnx_core::require_nextest();
+        let registration = boundary_registration();
+
+        let name = ServerIdentity::agent_visible_name(
+            Some("q"),
+            &registration,
+            &registration.tools[0].name,
+        );
+        assert_eq!(name.chars().count(), MAX_MODEL_TOOL_NAME_LEN);
+        assert_eq!(
+            ServerIdentity::name_limit_violation(
+                Some("q"),
+                &registration,
+                &registration.tools[0].name
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cross_package_qualification_over_the_boundary_violates() {
+        harnx_core::require_nextest();
+        let registration = boundary_registration();
+        let raw = registration.tools[0].name.clone();
+        let violation = ServerIdentity::name_limit_violation(Some("p"), &registration, &raw)
+            .expect("qualified view goes over the limit");
+
+        assert_eq!(violation.agent_package.as_deref(), Some("p"));
+        assert_eq!(violation.package.as_deref(), Some("q"));
+        assert_eq!(violation.server, "srv");
+        assert_eq!(violation.operation, raw);
+        assert_eq!(
+            violation.name,
+            ServerIdentity::agent_visible_name(Some("p"), &registration, &raw)
+        );
+        assert_eq!(violation.name.chars().count(), MAX_MODEL_TOOL_NAME_LEN + 3);
+    }
+
+    #[test]
+    fn a_bare_name_one_over_the_boundary_violates_from_top_level() {
+        harnx_core::require_nextest();
+        let mut registration = registration(None);
+        registration.server = "srv".to_string();
+        registration.tools = vec![ToolSpec {
+            name: "o".repeat(MAX_MODEL_TOOL_NAME_LEN + 1 - "srv_".len()),
+            ..registration.tools.into_iter().next().unwrap()
+        }];
+        let raw = registration.tools[0].name.clone();
+
+        let name = ServerIdentity::agent_visible_name(None, &registration, &raw);
+        assert_eq!(name.chars().count(), MAX_MODEL_TOOL_NAME_LEN + 1);
+        let violation = ServerIdentity::name_limit_violation(None, &registration, &raw)
+            .expect("bare name over the limit");
+        assert_eq!(violation.package, None);
+        for expected in ["65 characters", "package '<top level>'", "server 'srv'"] {
+            assert!(
+                violation.message().contains(expected),
+                "{}",
+                violation.message()
+            );
+        }
+        assert!(
+            violation.message().contains(&violation.operation),
+            "{}",
+            violation.message()
         );
     }
 

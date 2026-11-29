@@ -44,6 +44,7 @@ pub enum Code {
     CommandNotFound,
     UnknownTool,
     ToolUnverified,
+    ToolNameTooLong,
     GlobMatchesNothing,
     AgentNotFound,
     FrontMatterNotAtStart,
@@ -53,7 +54,7 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order the documentation lists them.
-    pub const ALL: [Code; 18] = [
+    pub const ALL: [Code; 19] = [
         Self::ParseError,
         Self::UnknownKey,
         Self::UnknownClientType,
@@ -67,6 +68,7 @@ impl Code {
         Self::EnvVarUnset,
         Self::CommandNotFound,
         Self::ToolUnverified,
+        Self::ToolNameTooLong,
         Self::GlobMatchesNothing,
         Self::FrontMatterNotAtStart,
         Self::ModelsOverrideVersion,
@@ -90,6 +92,7 @@ impl Code {
             Self::CommandNotFound => "command-not-found",
             Self::UnknownTool => "unknown-tool",
             Self::ToolUnverified => "tool-unverified",
+            Self::ToolNameTooLong => "tool-name-too-long",
             Self::GlobMatchesNothing => "glob-matches-nothing",
             Self::AgentNotFound => "agent-not-found",
             Self::FrontMatterNotAtStart => "front-matter-not-at-start",
@@ -117,6 +120,7 @@ impl Code {
             | Self::EnvVarUnset
             | Self::CommandNotFound
             | Self::ToolUnverified
+            | Self::ToolNameTooLong
             | Self::GlobMatchesNothing
             | Self::FrontMatterNotAtStart
             | Self::ModelsOverrideVersion

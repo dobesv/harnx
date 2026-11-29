@@ -100,7 +100,7 @@ pub(crate) fn time_server_binary() -> Result<PathBuf> {
 /// against a stale binary and hide the edit's effect. Rebuild the spawned
 /// packages explicitly (`cargo build -p <pkg>`) before judging local e2e
 /// results; CI is immune because its archive carries fresh bins.
-fn workspace_binary(package: &str) -> Result<PathBuf> {
+pub(crate) fn workspace_binary(package: &str) -> Result<PathBuf> {
     let mut path = std::env::current_exe().context("resolve test executable")?;
     path = harnx_core::bin_dir_of_exe(&path);
     path.push(if cfg!(windows) {

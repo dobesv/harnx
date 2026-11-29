@@ -76,6 +76,8 @@ mod nats_worker_sigterm_e2e;
 mod nats_worker_subagent_principals;
 mod nats_worker_web_session_url;
 mod non_modal_surfaces;
+#[cfg(unix)]
+mod openapi_wrappers;
 mod package_loading;
 mod package_tool_naming_e2e;
 mod scope_discovery;

@@ -901,11 +901,12 @@ async fn publish_registration(
     );
     let key = registration_key(instance_id, &identity_token);
     let payload = serde_json::to_vec(registration).context("encode tool registration")?;
+    let size = payload.len();
     registry
         .put(&key, payload.into())
         .await
         .map_err(anyhow::Error::from)
-        .with_context(|| format!("publish tool registration '{key}'"))
+        .with_context(|| format!("publish tool registration '{key}' of {size} bytes"))
 }
 
 #[cfg(test)]

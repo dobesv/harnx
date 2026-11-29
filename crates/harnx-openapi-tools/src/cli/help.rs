@@ -1,0 +1,66 @@
+//! The `--help` text: this server's flags, then the shared runner flags
+//! the binary also accepts.
+
+use super::BEARER_TOKEN_ENV;
+use crate::DEFAULT_SERVER_NAME;
+
+pub fn print_help() {
+    eprintln!("harnx-openapi-tools - Swagger 2.0 / OpenAPI 3.0 tool server");
+    eprintln!();
+    eprintln!(
+        "Usage: harnx-openapi-tools --spec <file>|--spec-url <url> --base-url <url> [OPTIONS]"
+    );
+    eprintln!();
+    eprintln!("Specification (exactly one source is required):");
+    eprintln!(
+        "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0 document (JSON or YAML)"
+    );
+    eprintln!("  --spec-url <URL>             Fetch the specification once at startup (bounded,");
+    eprintln!("                              no redirects, no API credentials or client identity)");
+    eprintln!("  --spec-patch <JAQ>           Ordered trusted jaq source patch, applied before");
+    eprintln!("                              normalization. Repeatable (max 32).");
+    eprintln!("  --include-operation <SEL>    Keep only matching operations: 'id:<glob>' against");
+    eprintln!(
+        "                              operationId or 'route:<METHOD> <path-glob>'. Repeatable;"
+    );
+    eprintln!("                              selectors union. No selectors = full catalog.");
+    eprintln!();
+    eprintln!("Serving:");
+    eprintln!("  --base-url <URL>             API origin every request is sent to. Required to");
+    eprintln!("                              serve; not needed for --list-tools.");
+    eprintln!(
+        "  --header <NAME: VALUE>       Fixed header on every request (credentials allowed)."
+    );
+    eprintln!("                              Repeatable.");
+    eprintln!("  --allow-header <NAME>        Let calls supply this extra header (e.g. Range,");
+    eprintln!("                              X-Atlassian-Token). Repeatable.");
+    eprintln!("  --bearer-token <TOKEN>       Fixed bearer token (or {BEARER_TOKEN_ENV}).");
+    eprintln!("  --oauth-token-url <URL>      OAuth2 client_credentials token endpoint.");
+    eprintln!("  --oauth-client-id <ID>       OAuth client ID.");
+    eprintln!("  --oauth-client-secret-file <FILE>  OAuth client secret (read from file only).");
+    eprintln!("  --oauth-scope <SCOPE>        Requested OAuth scope. Repeatable.");
+    eprintln!("  --tls-cert <FILE>            Client certificate for API/token requests.");
+    eprintln!("  --tls-key <FILE>             Client key for API/token requests.");
+    eprintln!("  --tls-ca <FILE>              Extra CA bundle (also trusted for spec fetches).");
+    eprintln!("  --insecure                   Allow plain HTTP for non-loopback API, token and");
+    eprintln!("                              spec destinations. Never disables TLS verification.");
+    eprintln!("  --allow-destination <HOST[:PORT]>  Permit a private/loopback destination for");
+    eprintln!("                              self-hosted APIs, IdPs or spec servers. Repeatable.");
+    eprintln!("  --host-payload-limit <BYTES> Tighten inline request/result budgets from a known");
+    eprintln!("                              broker max-payload or journal row cap.");
+    eprintln!();
+    eprintln!("Shared tool-server options (see the harnx toolset runner):");
+    eprintln!("  --mcp-stdio                  Serve MCP over stdio instead of NATS");
+    eprintln!("  --mcp-http                   Serve MCP Streamable HTTP instead of NATS");
+    eprintln!("  --host <HOST>                MCP HTTP bind host (default: 0.0.0.0)");
+    eprintln!("  --port <PORT>                MCP HTTP bind port (default: 3011)");
+    eprintln!("  --name <NAME>                Standalone server name tools are budgeted against");
+    eprintln!("                              (default: {DEFAULT_SERVER_NAME})");
+    eprintln!("  --list-tools                 Print the advertised tools and exit (no NATS, no");
+    eprintln!("                              API, no secret reads; --base-url not required)");
+    eprintln!("  --format <text|json>         Output shape for --list-tools (default: text)");
+    eprintln!("  --enable-tool <glob>         Enable only tools matching the glob. Repeatable.");
+    eprintln!("  --metrics-addr <ADDR>        Prometheus metrics endpoint (unset disables).");
+    eprintln!("  --healthz-addr <ADDR>        Readiness endpoint (unset disables).");
+    eprintln!("  --help, -h                   Show this help message");
+}

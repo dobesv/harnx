@@ -49,7 +49,6 @@ impl<'a> FieldProbe<'a> {
 
 /// Every probe ends in an error: once the fields are recorded, or as soon as
 /// the walk can't go on.
-// qual:allow(test_quality, untested) reason: "reached through serde's Deserializer methods, which the call graph doesn't follow; the module's tests cover it"
 fn probe_end() -> ProbeEnd {
     de::Error::custom("field probe finished")
 }
@@ -201,5 +200,10 @@ mod tests {
     fn non_struct_levels_have_no_fields() {
         assert!(fields_of_outer(&["by_name"]).is_empty());
         assert!(fields_of_outer(&["first"]).is_empty());
+    }
+
+    #[test]
+    fn probe_end_is_the_walk_termination_signal() {
+        assert_eq!(probe_end().to_string(), "field probe finished");
     }
 }

@@ -162,6 +162,13 @@ fn inline_local_refs(root: &mut Value) {
     }
 }
 
+// Inlines every `$ref` use in place, with no memoization and no expansion
+// cap: a schema that references the same definition from two subschemas per
+// level doubles its retained output each level, so a small spec with a deep
+// acyclic `$defs` DAG can expand far beyond any upstream size cap. Runs for
+// every NATS-registered tool schema at worker discovery time and for MCP
+// strict-mode conversion. Bounding the expansion is tracked follow-up R9a
+// from the harnx#3044 review.
 struct RefInliner<'a> {
     definitions: &'a Map<String, Value>,
     expanding: Vec<String>,
