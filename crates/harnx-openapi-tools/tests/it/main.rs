@@ -17,4 +17,5 @@ mod media_fixture;
 mod name_collisions;
 mod operation_selection;
 mod spec_loading;
+mod spec_mtls;
 mod spec_patch;

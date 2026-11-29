@@ -32,6 +32,9 @@ fn command(args: &[&str]) -> Command {
     for variable in ENV_TO_REMOVE {
         command.env_remove(variable);
     }
+    // Assert ordinary CLI diagnostics even when nextest enables backtraces
+    // for the test process. Anyhow otherwise appends one to expected errors.
+    command.env("RUST_LIB_BACKTRACE", "0");
     command.args(args);
     command
 }
@@ -435,6 +438,8 @@ async fn help_lists_operator_flags() {
     for expected in [
         "--spec",
         "--spec-url",
+        "--spec-tls-cert",
+        "--spec-tls-key",
         "--base-url",
         "--spec-patch",
         "--include-operation",

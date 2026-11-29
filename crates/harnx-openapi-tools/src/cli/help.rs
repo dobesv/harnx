@@ -16,7 +16,9 @@ pub fn print_help() {
         "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0 document (JSON or YAML)"
     );
     eprintln!("  --spec-url <URL>             Fetch the specification once at startup (bounded,");
-    eprintln!("                              no redirects, no API credentials or client identity)");
+    eprintln!("                              no redirects, no inherited API credentials)");
+    eprintln!("  --spec-tls-cert <FILE>       Client certificate PEM for spec fetching only.");
+    eprintln!("  --spec-tls-key <FILE>        Client private key PEM (requires --spec-tls-cert).");
     eprintln!("  --spec-patch <JAQ>           Ordered trusted jaq source patch, applied before");
     eprintln!("                              normalization. Repeatable (max 32).");
     eprintln!("  --include-operation <SEL>    Keep only matching operations: 'id:<glob>' against");
@@ -95,7 +97,9 @@ pub fn print_help() {
     eprintln!("  --name <NAME>                Standalone server name tools are budgeted against");
     eprintln!("                              (default: {DEFAULT_SERVER_NAME})");
     eprintln!("  --list-tools                 Print the advertised tools and exit (no NATS, no");
-    eprintln!("                              API, no secret reads; --base-url not required)");
+    eprintln!(
+        "                              API; local --spec reads no secrets; no --base-url needed)"
+    );
     eprintln!("  --format <text|json>         Output shape for --list-tools (default: text)");
     eprintln!("  --enable-tool <glob>         Enable only tools matching the glob. Repeatable.");
     eprintln!("  --metrics-addr <ADDR>        Prometheus metrics endpoint (unset disables).");

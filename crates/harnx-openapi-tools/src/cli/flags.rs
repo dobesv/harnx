@@ -14,6 +14,8 @@ const SHARED_VALUE_FLAGS: &[&str] = &[
 const OWN_VALUE_FLAGS: &[&str] = &[
     "--spec",
     "--spec-url",
+    "--spec-tls-cert",
+    "--spec-tls-key",
     "--base-url",
     "--spec-patch",
     "--include-operation",
