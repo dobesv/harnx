@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-const CLIENT_ID: &str = "svc-dispatch-client";
-const CLIENT_SECRET: &str = "sec-client-9a1f +/ä";
+pub(crate) const CLIENT_ID: &str = "svc-dispatch-client";
+pub(crate) const CLIENT_SECRET: &str = "sec-client-9a1f +/ä";
 const TOKEN_CURRENT: &str = "tok-current-8b2e+/=";
 const TOKEN_RETIRED: &str = "tok-retired-7c3d+/=";
 const CUSTOM_HEADER_NAME: &str = "X-Custom-Auth";
@@ -106,14 +106,18 @@ fn test_catalog() -> Catalog {
     Catalog::build(&doc, "authapi").unwrap()
 }
 
-fn write_secret_file(secret: &str) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn write_secret_file(secret: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("client-secret");
     std::fs::write(&path, format!("{secret}\r\n")).unwrap();
     (dir, path)
 }
 
-fn oauth_config(token: &MockRecorder, api: &MockRecorder, secret_file: PathBuf) -> DispatchConfig {
+pub(crate) fn oauth_config(
+    token: &MockRecorder,
+    api: &MockRecorder,
+    secret_file: PathBuf,
+) -> DispatchConfig {
     let mut config = DispatchConfig {
         base_url: Some(api.url("/api")),
         oauth_token_url: Some(token.url("/token")),
@@ -126,7 +130,7 @@ fn oauth_config(token: &MockRecorder, api: &MockRecorder, secret_file: PathBuf) 
     config
 }
 
-fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
+pub(crate) fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
     let mut body = json!({
         "access_token": token,
         "token_type": "Bearer",
@@ -138,7 +142,7 @@ fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
     PlannedResponse::json("200 OK", vec![], body.to_string())
 }
 
-fn sequential_token_responder(
+pub(crate) fn sequential_token_responder(
     prefix: &'static str,
     expires_in: Option<u64>,
 ) -> crate::dispatch_recorder::DefaultResponder {
@@ -149,18 +153,18 @@ fn sequential_token_responder(
     })
 }
 
-fn ok_json_echo(_req: &RecordedRequest) -> PlannedResponse {
+pub(crate) fn ok_json_echo(_req: &RecordedRequest) -> PlannedResponse {
     PlannedResponse::json("200 OK", vec![("X-Request-Id", "req-ok")], r#"{"ok":true}"#)
 }
 
-async fn invoke_ok(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
+pub(crate) async fn invoke_ok(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
     dispatcher
         .invoke(tool, args, CancellationToken::new())
         .await
         .unwrap_or_else(|err| panic!("{tool} unexpectedly failed: {err}"))
 }
 
-async fn invoke_recoverable(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
+pub(crate) async fn invoke_recoverable(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
     let err = dispatcher
         .invoke(tool, args, CancellationToken::new())
         .await

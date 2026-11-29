@@ -16,6 +16,17 @@ pub struct DispatchConfig {
     /// Repeatable HTTP header `name: value` strings.
     pub headers: Vec<String>,
     pub allow_headers: Vec<String>,
+    /// Opt-in trusted identity headers. The session header carries the
+    /// invoking session's local id
+    /// (`ToolInvocationContext.invoking_session.session_id`), a correlation
+    /// label — not proof of identity; the user header carries
+    /// `ToolInvocationContext.user_id`, the user the transport attests for
+    /// the session (an owner or operator, not necessarily the prompt's
+    /// sender). Values come from the transport-attested invocation context,
+    /// never from model arguments, and are omitted when the context has no
+    /// value.
+    pub session_id_header: Option<String>,
+    pub user_id_header: Option<String>,
     pub oauth_token_url: Option<String>,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret_file: Option<PathBuf>,

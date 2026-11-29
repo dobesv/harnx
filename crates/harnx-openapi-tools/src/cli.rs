@@ -49,6 +49,8 @@ pub struct ServerCli {
     pub include_operations: Vec<String>,
     pub allow_headers: Vec<String>,
     pub headers: Vec<String>,
+    pub session_id_header: Option<String>,
+    pub user_id_header: Option<String>,
     pub bearer_token: Option<String>,
     pub oauth_token_url: Option<String>,
     pub oauth_client_id: Option<String>,
@@ -144,6 +146,8 @@ impl ServerCli {
             | "--tls-cert"
             | "--tls-key"
             | "--tls-ca" => self.assign_serving_flag(flag, value),
+            "--session-id-header" => self.session_id_header = Some(value),
+            "--user-id-header" => self.user_id_header = Some(value),
             "--allow-destination" => self.allow_destinations.push(value),
             "--host-payload-limit" => self.assign_host_payload_limit(value)?,
             "--name" => self.name = Some(value),
@@ -232,6 +236,8 @@ impl ServerCli {
             bearer_token,
             headers,
             allow_headers,
+            session_id_header,
+            user_id_header,
             oauth_token_url,
             oauth_client_id,
             oauth_client_secret_file,
@@ -249,6 +255,8 @@ impl ServerCli {
             bearer_token: bearer_token.or_else(env_bearer_token),
             headers,
             allow_headers,
+            session_id_header,
+            user_id_header,
             oauth_token_url,
             oauth_client_id,
             oauth_client_secret_file,
@@ -294,7 +302,10 @@ impl ServerCli {
         let credential_diagnostics = std::mem::take(&mut catalog.credential_diagnostics);
         let config = self.into_dispatch_config()?;
         let dispatcher = Dispatcher::new(catalog, config).map_err(|error| {
-            let error = if patched {
+            // Identity-header configuration errors keep their own diagnostic —
+            // they name the flag and header an operator must fix, and the
+            // sanitized patch mapping would hide both behind a patch index.
+            let error = if patched && !error.is_identity_header_config() {
                 crate::spec_patch::post_patch_failure(
                     &spec_patches,
                     crate::error::SpecError::invalid("dispatcher", "schema compilation failed"),
@@ -580,6 +591,23 @@ mod tests {
             .expect("impossible cap must fail")
             .to_string();
         assert!(error.contains("harnx-openapi-tools"), "{error}");
+    }
+
+    #[test]
+    fn identity_header_flags_parse_into_the_dispatch_config() {
+        let cli = parse(&[
+            "--spec",
+            "a.json",
+            "--session-id-header",
+            "X-Session",
+            "--user-id-header=X-User",
+        ])
+        .unwrap();
+        assert_eq!(cli.session_id_header.as_deref(), Some("X-Session"));
+        assert_eq!(cli.user_id_header.as_deref(), Some("X-User"));
+        let config = cli.into_dispatch_config().unwrap();
+        assert_eq!(config.session_id_header.as_deref(), Some("X-Session"));
+        assert_eq!(config.user_id_header.as_deref(), Some("X-User"));
     }
 
     #[tokio::test]

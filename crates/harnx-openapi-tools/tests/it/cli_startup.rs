@@ -439,6 +439,8 @@ async fn help_lists_operator_flags() {
         "--spec-patch",
         "--include-operation",
         "--allow-header",
+        "--session-id-header",
+        "--user-id-header",
         "--oauth-client-secret-file",
         "--tls-cert",
         "--insecure",
@@ -562,4 +564,93 @@ async fn tiny_host_payload_limit_fails() {
     .await;
     assert!(!status.success());
     assert!(stderr.contains("too little room"), "{stderr}");
+}
+
+/// Identity-header configuration errors name the flag and the header, and a
+/// `--spec-patch` on the same command line does not mask them behind the
+/// sanitized patch diagnostic.
+#[tokio::test]
+async fn identity_header_config_error_is_not_masked_by_spec_patch() {
+    const BAD_NAME: &str = "Bad Header Name!";
+    let spec = common::fixture_path("oas3.json")
+        .to_string_lossy()
+        .into_owned();
+    let (status, stdout, stderr) = run(&[
+        "--spec",
+        &spec,
+        "--list-tools",
+        "--spec-patch",
+        ".info.title = \"patched-title\"",
+        "--session-id-header",
+        BAD_NAME,
+    ])
+    .await;
+    assert!(
+        !status.success(),
+        "invalid identity header must fail startup"
+    );
+    assert!(stdout.is_empty(), "failed listing wrote stdout: {stdout:?}");
+    assert!(stderr.contains("--session-id-header"), "{stderr}");
+    assert!(stderr.contains("valid HTTP header name"), "{stderr}");
+    assert!(
+        !stderr.contains(BAD_NAME),
+        "malformed-name diagnostic leaked the raw flag value: {stderr}"
+    );
+    assert!(
+        !stderr.contains("spec patch failed"),
+        "identity config errors must keep their own diagnostic: {stderr}"
+    );
+}
+
+/// The same-name identity pair is rejected with both flags in the message.
+#[tokio::test]
+async fn identity_header_same_name_fails_with_both_flags_named() {
+    let spec = common::fixture_path("oas3.json")
+        .to_string_lossy()
+        .into_owned();
+    let (status, _, stderr) = run(&[
+        "--spec",
+        &spec,
+        "--list-tools",
+        "--session-id-header",
+        "X-Id",
+        "--user-id-header",
+        "x-id",
+    ])
+    .await;
+    assert!(!status.success());
+    assert!(stderr.contains("--session-id-header"), "{stderr}");
+    assert!(stderr.contains("--user-id-header"), "{stderr}");
+    assert!(stderr.contains("x-id"), "{stderr}");
+}
+
+/// Client-owned names (`accept`, `accept-encoding`) are rejected through the
+/// spawned binary, not only in-process: reqwest fills `accept` when vacant,
+/// so an ID-less call would carry a client default under the identity slot.
+#[tokio::test]
+async fn identity_header_client_owned_name_fails_startup() {
+    let spec = common::fixture_path("oas3.json")
+        .to_string_lossy()
+        .into_owned();
+    for client_owned in ["Accept", "accept-encoding"] {
+        let (status, stdout, stderr) = run(&[
+            "--spec",
+            &spec,
+            "--list-tools",
+            "--user-id-header",
+            client_owned,
+        ])
+        .await;
+        assert!(
+            !status.success(),
+            "client-owned identity header must fail startup"
+        );
+        assert!(stdout.is_empty(), "failed listing wrote stdout: {stdout:?}");
+        assert!(stderr.contains("--user-id-header"), "{stderr}");
+        assert!(
+            stderr.contains(client_owned.to_ascii_lowercase().as_str()),
+            "{stderr}"
+        );
+        assert!(stderr.contains("HTTP client"), "{stderr}");
+    }
 }

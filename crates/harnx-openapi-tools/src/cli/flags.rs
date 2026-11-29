@@ -19,6 +19,8 @@ const OWN_VALUE_FLAGS: &[&str] = &[
     "--include-operation",
     "--allow-header",
     "--header",
+    "--session-id-header",
+    "--user-id-header",
     "--bearer-token",
     "--oauth-token-url",
     "--oauth-client-id",

@@ -364,6 +364,56 @@ server rather than per-user `harnx-mcp-remote`:
   refresh and replay at most once on an explicit HTTP `401`; mutations never
   replay. Known credentials, active/retired OAuth tokens, and encoded variants
   are redacted from returned bodies, allowed headers, and error messages.
+- **Caller identity headers (opt-in)**: Pass `--user-id-header <NAME>` and/or
+  `--session-id-header <NAME>` to attach opaque labels from Harnx's trusted
+  NATS invocation context on API operation requests alongside machine
+  credentials (no defaults): the stamped session owner/operator `user_id` (from
+  HTTP ingress, parent-session inheritance, or a `config.yaml`/cluster default—not
+  necessarily the individual prompt sender) and the session's local correlation
+  ID (never the storage key or agent name; 6 characters when server-generated,
+  though client-chosen IDs can be longer and local IDs are not unique across
+  agents or session reuse). Missing, empty, or non-header-safe values (non-ASCII,
+  control/CR/LF, or leading/trailing whitespace) are omitted without error
+  (non-header-safe values log a value-free warning naming the header), and
+  MCP-hosted calls (`--mcp-stdio`, `--mcp-http`) carry no identity so neither
+  header is sent.
+  - *Trust prerequisite*: NATS publish ACLs only limit who may send tool calls
+    (trusted dispatchers); anyone able to publish to the server's tool-call
+    subjects can assert values forwarded alongside machine credentials. Whenever
+    HTTP input supplies a forwarded identity (for example, `harnx-serve` or
+    `harnx-a2a-server` requests, whether direct or proxied), require verified
+    identity sources with no route around that check—such as authenticated
+    caller checks that strip or replace client-supplied headers rather than
+    trusting unverified request inputs (see
+    [Session User Identity](configuration-guide.md#session-user-identity)).
+  - *Scope and boundaries*: Configured names are reserved from model-facing
+    schemas, model-supplied values fail before any API request, startup rejects
+    invalid names and collisions (`--header`, `--allow-header`, blocked
+    transport headers, client-owned `Accept`/`Accept-Encoding`, or spec
+    credential slots), `TRACE` is blocked while either flag is configured, and
+    identity headers are added only to API operation requests (including
+    unchanged on OAuth `401` `GET`/`HEAD`/`OPTIONS` replays, never on startup
+    spec fetches or OAuth token acquisition/renewal).
+    Operator opt-in is server-wide configuration rather than end-user consent
+    and sends user-correlated data to `--base-url`; recipients and
+    intermediaries may retain logged IDs, and disabling forwarding does not
+    remove copies already sent (use `https://`, configure only the header(s)
+    needed; redirects are not followed). These IDs supplement
+    machine authentication rather than replacing it, the local session ID is a
+    correlation label rather than proof of identity, and values are not redacted
+    from responses so echoed IDs can reappear in both success and error tool
+    results and NATS invocation journals even if a `script_tools` wrapper
+    filters output:
+
+  ```yaml
+  # tool_servers/*.yaml
+  args:
+    # ... --spec, --base-url, and auth flags ...
+    - --user-id-header
+    - X-Harnx-User
+    - --session-id-header
+    - X-Harnx-Session
+  ```
 
 See the [harnx-openapi-tools README](../crates/harnx-openapi-tools/README.md) for
 full CLI options, request/response formats, and payload limits.

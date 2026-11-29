@@ -3,6 +3,7 @@ mod cli_startup;
 mod common;
 mod credential_classification;
 mod dispatch_auth;
+mod dispatch_identity;
 mod dispatch_jira;
 mod dispatch_limits;
 mod dispatch_params;

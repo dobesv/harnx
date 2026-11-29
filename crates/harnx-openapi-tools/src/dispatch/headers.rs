@@ -8,6 +8,7 @@ use crate::normalize::NormalizedOperation;
 use super::{
     config::DispatchConfig,
     error::{DispatchConfigError, DispatchError, DispatchResult},
+    identity::{identity_headers, IdentityHeaders},
     limits::{HEADER_BYTES, HEADER_COUNT},
     params,
 };
@@ -16,6 +17,7 @@ pub(super) struct HeaderPolicy {
     pub(super) fixed: HeaderMap,
     additional: HashSet<HeaderName>,
     protected: HashSet<String>,
+    pub(super) identity: IdentityHeaders,
 }
 
 impl HeaderPolicy {
@@ -24,7 +26,14 @@ impl HeaderPolicy {
         protected: Vec<String>,
     ) -> Result<Self, DispatchConfigError> {
         let fixed = fixed_headers(config)?;
-        let protected: HashSet<_> = protected.into_iter().collect();
+        let credential_names = &protected;
+        let identity = identity_headers(config, &fixed, credential_names)?;
+        let mut protected: HashSet<_> = protected.into_iter().collect();
+        // Reserve the identity names before validating --allow-header so the
+        // model-facing schema drops them and a supplied one is rejected.
+        for name in identity.names() {
+            protected.insert(name.as_str().to_string());
+        }
         let additional = config
             .allow_headers
             .iter()
@@ -34,6 +43,7 @@ impl HeaderPolicy {
             fixed,
             additional,
             protected,
+            identity,
         })
     }
 
@@ -245,7 +255,7 @@ fn allowed_name(
     Ok(name)
 }
 
-fn blocked_model_header(name: &str) -> bool {
+pub(super) fn blocked_model_header(name: &str) -> bool {
     matches!(
         name,
         "authorization"
