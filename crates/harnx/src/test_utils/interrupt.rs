@@ -603,18 +603,37 @@ fn one_shot_command(
     prompt: &str,
     extra_args: &[&str],
 ) -> Command {
+    let mut command = prompt_command(paths, harnx_bin);
+    command
+        .args(extra_args)
+        .arg("--")
+        .arg(prompt)
+        .stdin(Stdio::null());
+    command
+}
+
+/// Spawns `harnx prompt` with `args` and stdin as a pipe the caller holds,
+/// so a test can write a prompt to it or keep it open without writing.
+pub fn spawn_prompt_with_piped_stdin(
+    paths: &ConfigPaths,
+    harnx_bin: &Path,
+    args: &[&str],
+) -> Result<std::process::Child> {
+    harnx_core::require_nextest();
+    let mut command = prompt_command(paths, harnx_bin);
+    command.args(args).stdin(Stdio::piped());
+    command.spawn().context("failed to spawn harnx prompt")
+}
+
+fn prompt_command(paths: &ConfigPaths, harnx_bin: &Path) -> Command {
     // --agent default is required since chat activity needs an active agent.
     // The "default" agent is written by write_minimal_config.
     let mut command = Command::new(harnx_bin);
     command
         .args(["prompt", "--agent", "default"])
-        .args(extra_args)
-        .arg("--")
-        .arg(prompt)
         .env("HARNX_CONFIG_DIR", &paths.harnx_config_dir)
         .env("HARNX_DATA_DIR", &paths.harnx_data_dir)
         .env("HARNX_STATE_DIR", &paths.harnx_state_dir)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
