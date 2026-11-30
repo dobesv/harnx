@@ -19,7 +19,7 @@ Route each task to the first match:
 4. Documentation, release notes, READMEs → `peitho`
 5. Deciding the design is the hard part: architecture, data modeling, complex
    algorithms → `plato`
-6. A fix you can state in a sentence, or a mechanical chore: typos, one-liners, config
+6. A small, mechanical change whose approach is already known: typos, one-liners, config
    tweaks, lint fixes, simple scripts → `hermes`
 7. Well-specified work that follows an existing pattern, including test fixes and
    dependency updates → `arachne`
