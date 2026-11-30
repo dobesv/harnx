@@ -1,0 +1,38 @@
+# Tighten the Pantheon agent prompts: work summary
+
+Written at delivery from the working session's conversation and the branch's commits and diff; no plan was written before the work.
+
+## Goal
+
+The developer asked for a review of the Pantheon prompts for bloat and waste: tighter language, less redundancy (within the prompts and between the prompts and the tool descriptions the model already receives), and no instructions that are general knowledge or easy to look up.
+
+## What was done
+
+- The widely included shared fragments were rewritten first: shell execution, async delegation, both ast-grep guides, repository documentation discovery, the research protocol, natural writing, the reviewers' read-only and review-economy rules, the muse output format and the issue tracker lookup. They now carry only policy the tool descriptions don't state.
+- The GitHub lookup fragment was merged into the issue tracker fragment, an unused finding-categories fragment was deleted, and Sisyphus's five small fragments were folded into its core. Delivery (Mnemosyne, Clio, waiting for the pull request to settle) is written once in `quality-review.md`, which Sisyphus and Atlas both include.
+- Each agent's core fragment was tightened: persona filler, generic checklists, repeated agent lists and repeats of included fragments were removed; stale tool names were corrected.
+- Aristarchus no longer tries to post reviews to GitHub, its report layout is defined once with a plain caller summary, and its prior-bot-round delta and retirement logic is gone.
+- The Pantheon README describes the current fragments and notes how to edit them.
+
+Rendered prompts shrank by about 48% overall (Sisyphus 51.6 KB → 26.5 KB, Atlas 46.0 KB → 24.1 KB, workers about 30 KB → 13 KB).
+
+## Verification
+
+The repository pipeline: workspace build, `cargo fmt`, workspace Clippy with warnings denied, the tests of every affected package (6,820 passed before the rebase), the rustqual quality gate (nothing added or made worse) and the changeset check. The prompt-rendering tests were re-run after each later Aristarchus change. The independent Gemini review was skipped because Open Code Review excludes every changed file (Markdown, plus one test file on its skip list).
+
+## Decisions
+
+- **Keep the compaction prompts out of scope.** They are near-identical, tuned for a cheap model and pinned by tests. Decided by the agent. Reason: little saving for the risk to compaction quality.
+- **Leave the `coding` package unchanged.** The agent kept to the package the developer named. Its coder prompt carries similar ast-grep text and could get the same treatment later.
+- **Relax two async-delegation test pins.** The phrases about repeated waits and transcript paging only repeated the `session_wait` and `session_load` tool descriptions; the other seven pins stay. Decided by the agent, in line with the developer's request to remove duplication with tool descriptions.
+- **Split the per-agent work across five parallel subagents** after the agent rewrote the shared fragments itself, so each subagent could avoid repeating them. Decided by the agent. Reason: about 350 KB of prompt source.
+- **Remove Aristarchus's GitHub review posting rather than make it conditional on a review tool.** Alternatives considered: keep it, or post through a `github_create_pull_request_review` tool when present. Decided by the developer. Reason: the step was broken (it delegated to Hermes, which Aristarchus can't call), the package targets local work, and the cloud environment uses different prompts.
+- **Remove the prior-bot-round delta logic.** Decided by the developer, after the agent pointed out it depended on reviews nothing posts any more.
+- **Leave the remaining contradictions for later.** Clio's "no conventional commit prefixes", muses setting categories despite the output format saying the coordinator does, Aristarchus and the coverage policy disagreeing on where an opt-out may live, and Laocoön's two output formats were reported, not resolved. Decided by the agent, to avoid changing behavior in a tightening pass.
+
+## Learnings
+
+- The prompt tests pin phrases with raw substring matches, so hard-wrapping a pinned sentence fails them even though the rendered meaning is unchanged.
+- The biggest remaining waste isn't in the prompts: every delegation target adds four `session_*` tools with near-identical descriptions, about 70 of them on Sisyphus.
+- Several prompts named tools that no longer exist (`Grep`, `Glob`, `Read`, `start_agent_session`, older Oracle and Librarian tool names), and Pytheas's shared research fragment told it to delegate to itself; prompt fragments drift silently because nothing checks tool names in prose.
+- Open Code Review can't review prompt changes: it skips Markdown entirely.
