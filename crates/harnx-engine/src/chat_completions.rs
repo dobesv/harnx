@@ -59,7 +59,8 @@ pub async fn chat_completions_streaming_with_data(
     ctx: &ClientCallContext<'_>,
 ) -> Result<()> {
     let abort_signal = handler.abort();
-    let request = RequestSpan::start(client, true);
+    let mut request = RequestSpan::start(client, true);
+    request.watch_usage(handler.shared_usage());
     let schemas = DeclaredSchemas::of(&data);
     let result = async {
         tokio::select! {
@@ -96,12 +97,7 @@ pub async fn chat_completions_streaming_with_data(
     };
     // A cancelled request isn't an error, whatever the transport said.
     let error = result.as_ref().err().filter(|_| ended == outcome::ERROR);
-    request.finish(
-        client,
-        ended,
-        ReportedUsage::from_streaming(handler.usage()),
-        error,
-    );
+    request.finish(ended, ReportedUsage::from_streaming(handler.usage()), error);
 
     result
 }
@@ -260,15 +256,10 @@ pub async fn chat_completions_with_data(
                 cache_read: output.cached_tokens,
                 cache_write: output.cache_write_tokens,
             };
-            request.finish(client, outcome::OK, usage, None);
+            request.finish(outcome::OK, usage, None);
         }
         Err(error) => {
-            request.finish(
-                client,
-                outcome::ERROR,
-                ReportedUsage::default(),
-                Some(error),
-            );
+            request.finish(outcome::ERROR, ReportedUsage::default(), Some(error));
         }
     }
 

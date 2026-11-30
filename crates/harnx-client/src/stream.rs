@@ -5,9 +5,11 @@ use harnx_core::loop_guard::{OutputChannel, OutputRepeatDetector, RepetitiveOutp
 use anyhow::{anyhow, bail, Context, Result};
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
+use parking_lot::Mutex;
 use reqwest::RequestBuilder;
 use reqwest_eventsource::{Error as EventSourceError, Event, RequestBuilderExt};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,6 +21,28 @@ pub struct StreamingUsage {
     pub cache_write_tokens: Option<u64>,
 }
 
+impl StreamingUsage {
+    /// Fill in the fields `newer` reports, keeping the rest.
+    pub fn merge(&mut self, newer: StreamingUsage) {
+        self.input_tokens = newer.input_tokens.or(self.input_tokens);
+        self.output_tokens = newer.output_tokens.or(self.output_tokens);
+        self.cached_tokens = newer.cached_tokens.or(self.cached_tokens);
+        self.cache_write_tokens = newer.cache_write_tokens.or(self.cache_write_tokens);
+    }
+}
+
+/// The usage a stream has reported so far, readable by others while the
+/// stream runs. Telemetry holds a clone so a request whose future is dropped
+/// mid-stream can still record the usage the provider had sent.
+#[derive(Debug, Clone, Default)]
+pub struct SharedUsage(Arc<Mutex<StreamingUsage>>);
+
+impl SharedUsage {
+    pub fn get(&self) -> StreamingUsage {
+        *self.0.lock()
+    }
+}
+
 pub struct SseHandler {
     sender: UnboundedSender<SseEvent>,
     abort_signal: AbortSignal,
@@ -26,10 +50,7 @@ pub struct SseHandler {
     thought_buffer: String,
     thought_closed: bool,
     tool_calls: Vec<ToolCall>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cached_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
+    usage: SharedUsage,
     /// When the first answer, thought or tool call arrived, for measuring
     /// time to first token.
     first_output_at: Option<Instant>,
@@ -47,10 +68,7 @@ impl SseHandler {
             thought_buffer: String::new(),
             thought_closed: false,
             tool_calls: Vec::new(),
-            input_tokens: None,
-            output_tokens: None,
-            cached_tokens: None,
-            cache_write_tokens: None,
+            usage: SharedUsage::default(),
             first_output_at: None,
             answer_guard: Some(OutputRepeatDetector::default()),
             thought_guard: Some(OutputRepeatDetector::default()),
@@ -189,15 +207,16 @@ impl SseHandler {
             .map(|at| at.saturating_duration_since(start))
     }
 
+    /// A handle that keeps reading this stream's reported usage, even after
+    /// the handler itself is out of reach.
+    pub fn shared_usage(&self) -> SharedUsage {
+        self.usage.clone()
+    }
+
     /// The usage the provider has reported so far. Fields it never reported
     /// stay `None`, unlike the zeros [`take`](Self::take) fills in.
     pub fn usage(&self) -> StreamingUsage {
-        StreamingUsage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            cached_tokens: self.cached_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-        }
+        self.usage.get()
     }
 
     pub fn abort(&self) -> AbortSignal {
@@ -237,16 +256,17 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return;
         }
-        self.input_tokens = usage.input_tokens.or(self.input_tokens);
-        self.output_tokens = usage.output_tokens.or(self.output_tokens);
-        self.cached_tokens = usage.cached_tokens.or(self.cached_tokens);
-        self.cache_write_tokens = usage.cache_write_tokens.or(self.cache_write_tokens);
+        self.usage.0.lock().merge(usage);
     }
 
     pub fn take(self) -> (String, Option<String>, Vec<ToolCall>, CompletionTokenUsage) {
-        let mut usage =
-            CompletionTokenUsage::new(self.input_tokens, self.output_tokens, self.cached_tokens);
-        usage.cache_write_tokens = self.cache_write_tokens.unwrap_or_default();
+        let reported = self.usage.get();
+        let mut usage = CompletionTokenUsage::new(
+            reported.input_tokens,
+            reported.output_tokens,
+            reported.cached_tokens,
+        );
+        usage.cache_write_tokens = reported.cache_write_tokens.unwrap_or_default();
         let thought = if self.thought_buffer.is_empty() {
             None
         } else {

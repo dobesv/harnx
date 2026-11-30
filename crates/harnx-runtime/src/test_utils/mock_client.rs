@@ -166,11 +166,20 @@ impl MockResponseEvent {
     }
 }
 
+/// Merge a usage report into the non-streaming output, as a provider's later
+/// usage chunk fills in what earlier ones left out.
 fn apply_usage(output: &mut ChatCompletionsOutput, usage: &StreamingUsage) {
-    output.input_tokens = usage.input_tokens.or(output.input_tokens);
-    output.output_tokens = usage.output_tokens.or(output.output_tokens);
-    output.cached_tokens = usage.cached_tokens.or(output.cached_tokens);
-    output.cache_write_tokens = usage.cache_write_tokens.or(output.cache_write_tokens);
+    let mut total = StreamingUsage {
+        input_tokens: output.input_tokens,
+        output_tokens: output.output_tokens,
+        cached_tokens: output.cached_tokens,
+        cache_write_tokens: output.cache_write_tokens,
+    };
+    total.merge(*usage);
+    output.input_tokens = total.input_tokens;
+    output.output_tokens = total.output_tokens;
+    output.cached_tokens = total.cached_tokens;
+    output.cache_write_tokens = total.cache_write_tokens;
 }
 
 /// A single turn in a mock conversation.

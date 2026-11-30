@@ -206,7 +206,9 @@ fn failed_stream_keeps_usage_reported_before_the_failure() {
     ));
     assert_attribute(request, "gen_ai.usage.input_tokens", 500_i64);
     assert!(attribute(request, "gen_ai.usage.output_tokens").is_none());
-    assert_attribute(request, "harnx.gen_ai.cost.status", "priced");
+    // Output never arrived, so the cost covers only the input.
+    assert_attribute(request, "harnx.gen_ai.cost.status", "partial");
+    assert!(attribute(request, "harnx.gen_ai.cost.usd").is_some());
 }
 
 #[test]
@@ -216,8 +218,13 @@ fn dropped_request_and_call_are_recorded_as_cancelled() {
         block_on(async {
             let reached = Arc::new(Notify::new());
             let client = MockClient::builder()
+                .model(priced_model())
                 .add_turn(
                     MockTurnBuilder::new()
+                        .add_usage(StreamingUsage {
+                            input_tokens: Some(700),
+                            ..Default::default()
+                        })
                         .add_gate(reached.clone(), Arc::new(Notify::new()))
                         .build(),
                 )
@@ -234,7 +241,10 @@ fn dropped_request_and_call_are_recorded_as_cancelled() {
 
     let request = named(&spans, "llm_request");
     assert_attribute(request, "harnx.llm.outcome", "cancelled");
-    assert_attribute(request, "harnx.gen_ai.usage.reported", false);
+    // Usage that arrived before the drop is kept.
+    assert_attribute(request, "harnx.gen_ai.usage.reported", true);
+    assert_attribute(request, "gen_ai.usage.input_tokens", 700_i64);
+    assert_attribute(request, "harnx.gen_ai.cost.status", "partial");
     let call = named(&spans, "llm_call");
     assert_attribute(call, "harnx.llm.outcome", "cancelled");
     assert_attribute(call, "harnx.llm.call.attempts", 1_i64);

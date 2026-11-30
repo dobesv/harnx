@@ -2,7 +2,7 @@
 //! own usage, cost and outcome.
 
 use crate::llm_call::AttemptIdentity;
-use harnx_client::{Client, CompletionTokenUsage, SseHandler, StreamingUsage};
+use harnx_client::{Client, CompletionTokenUsage, Model, SharedUsage, SseHandler, StreamingUsage};
 use std::time::Instant;
 
 /// How a provider request ended, as recorded in `harnx.llm.outcome`.
@@ -39,6 +39,13 @@ impl ReportedUsage {
             .all(Option::is_none)
     }
 
+    /// Whether input or output went unreported, so a cost computed from
+    /// these counts misses part of the request. Cache counts are optional:
+    /// providers without prompt caching never report them.
+    fn is_partial(&self) -> bool {
+        self.input.is_none() || self.output.is_none()
+    }
+
     /// The totals cost estimation works on, with unreported fields as zero.
     fn totals(&self) -> CompletionTokenUsage {
         let mut usage = CompletionTokenUsage::new(self.input, self.output, self.cache_read);
@@ -48,10 +55,13 @@ impl ReportedUsage {
 }
 
 /// An open `llm_request` span. Dropping it unfinished records the request as
-/// cancelled, which is what happens when a caller drops the future.
+/// cancelled, which is what happens when a caller drops the future, along
+/// with any usage a watched stream had reported by then.
 pub(crate) struct RequestSpan {
     span: tracing::Span,
+    model: Model,
     started: Instant,
+    watched: Option<SharedUsage>,
     finished: bool,
 }
 
@@ -89,9 +99,17 @@ impl RequestSpan {
         }
         Self {
             span,
+            model: model.clone(),
             started: Instant::now(),
+            watched: None,
             finished: false,
         }
+    }
+
+    /// Read `usage` if the request is dropped before it finishes, so usage
+    /// the provider reported mid-stream isn't lost with the future.
+    pub(crate) fn watch_usage(&mut self, usage: SharedUsage) {
+        self.watched = Some(usage);
     }
 
     pub(crate) fn span(&self) -> &tracing::Span {
@@ -113,7 +131,6 @@ impl RequestSpan {
     /// for work it did before the failure.
     pub(crate) fn finish(
         mut self,
-        client: &dyn Client,
         outcome: &'static str,
         usage: ReportedUsage,
         error: Option<&anyhow::Error>,
@@ -127,7 +144,7 @@ impl RequestSpan {
             // cause chain can carry a provider's response body.
             span.record("otel.status_description", error.to_string());
         }
-        record_usage(span, client, usage);
+        record_usage(span, &self.model, usage);
     }
 }
 
@@ -135,13 +152,17 @@ impl Drop for RequestSpan {
     fn drop(&mut self) {
         if !self.finished {
             self.span.record("harnx.llm.outcome", outcome::CANCELLED);
-            self.span.record("harnx.gen_ai.usage.reported", false);
-            self.span.record("harnx.gen_ai.cost.status", "no_usage");
+            let usage = self
+                .watched
+                .as_ref()
+                .map(|usage| ReportedUsage::from_streaming(usage.get()))
+                .unwrap_or_default();
+            record_usage(&self.span, &self.model, usage);
         }
     }
 }
 
-fn record_usage(span: &tracing::Span, client: &dyn Client, usage: ReportedUsage) {
+fn record_usage(span: &tracing::Span, model: &Model, usage: ReportedUsage) {
     if usage.is_empty() {
         span.record("harnx.gen_ai.usage.reported", false);
         span.record("harnx.gen_ai.cost.status", "no_usage");
@@ -160,10 +181,16 @@ fn record_usage(span: &tracing::Span, client: &dyn Client, usage: ReportedUsage)
         }
     }
     // `cost_usd` refuses a partial price rather than under-report, so a
-    // missing price is recorded as such instead of as a zero cost.
-    match client.model().cost_usd(&usage.totals()) {
+    // missing price is recorded as such instead of as a zero cost. Partial
+    // usage still gets the cost of what was reported, as a lower bound.
+    match model.cost_usd(&usage.totals()) {
         Some(cost) => {
-            span.record("harnx.gen_ai.cost.status", "priced");
+            let status = if usage.is_partial() {
+                "partial"
+            } else {
+                "priced"
+            };
+            span.record("harnx.gen_ai.cost.status", status);
             span.record("harnx.gen_ai.cost.usd", cost);
         }
         None => {
