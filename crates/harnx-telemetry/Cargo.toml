@@ -22,7 +22,6 @@ log = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 opentelemetry-otlp = { workspace = true, default-features = false, features = ["http-proto", "reqwest-client", "grpc-tonic", "tls-ring", "tls-webpki-roots", "trace"] }
-opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"] }
 reqwest = { workspace = true }
 rmcp = { workspace = true, optional = true }
