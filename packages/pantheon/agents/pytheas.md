@@ -7,6 +7,7 @@ model_fallbacks:
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-researcher
 use_tools:
+- bash_review_snapshot
 - bash_exec
 - bash_read_exec_log
 - bash_spawn

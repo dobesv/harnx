@@ -29,6 +29,9 @@ use_tools:
 description: "Coding conventions specialist — validates adherence to project patterns, naming conventions, file organization, import ordering, type safety, and documentation standards. Named after Euterpe (yoo-TUR-pee), the Muse of music and harmony.\n"
 version: '0.5.1'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -65,3 +68,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

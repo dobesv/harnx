@@ -30,6 +30,9 @@ use_tools:
 description: "UI/UX and accessibility specialist — evaluates design system compliance, responsive design, WCAG accessibility, ARIA usage, keyboard navigation, and user experience patterns. Named after Erato (EH-ruh-toh), the Muse of love poetry — ensuring the UI is lovable and accessible to all.\n"
 version: '0.5.1'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -68,3 +71,5 @@ Use `fetch_fetch_markdown` to inspect screenshots at public URLs.
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

@@ -1,5 +1,10 @@
 ## Output Format
 
+For an Aristarchus review with `review-snapshot` and `review-assignments` notes, use the
+Review records JSON contract instead of this prose format, including its severity fields
+and empty findings array. Domain-specific check summaries belong in `domain_summary`.
+The following format applies only to standalone reviews without those notes.
+
 For each finding, report:
 - **Location**: file path and line numbers
 - **What**: what you observed, quoting the code
@@ -13,7 +18,7 @@ say so in one sentence. Don't assign severities or format for presentation; the 
 does that.
 
 Before emitting a finding, check:
-- The quoted code exists in the post-change files. Don't assert an absence, rename or deletion
+- The quoted code exists in the reviewed version (old, final or staged as applicable). Don't assert an absence, rename or deletion
   without quoting the actual declaration or config. An additive-only hunk (`+N/-0`) can't be a
   replacement, rename or deletion.
 - A dependency finding is anchored to the manifest or lockfile change, with the upstream

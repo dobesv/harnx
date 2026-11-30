@@ -32,6 +32,9 @@ description: "Skeptical investigator \u2014 pressure-tests code review findings 
   \ the Underworld.\n"
 version: '0.5.1'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -63,3 +66,5 @@ variables:
 {{review_read_only}}
 
 {{output_style}}
+
+{{review_records}}

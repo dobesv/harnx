@@ -37,6 +37,9 @@ description: "Privacy and compliance specialist \u2014 evaluates PII handling, d
   \ \u2014 guardian of sacred personal data.\n"
 version: '0.5.1'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -78,3 +81,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}
