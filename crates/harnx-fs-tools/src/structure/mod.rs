@@ -3,6 +3,12 @@
 
 mod cache;
 mod code;
+mod data;
+mod data_pointer;
+mod data_syntax;
+#[cfg(test)]
+mod data_tests;
+mod data_values;
 mod markdown;
 #[cfg(test)]
 mod tests;
@@ -21,7 +27,7 @@ const MAX_LABEL_BYTES: usize = 240;
 const MAX_QUALIFIED_BYTES: usize = 1024;
 // Bump when extraction rules change. Dependency versions are pinned in Cargo.lock;
 // the cache is in-process and cannot survive a binary/grammar upgrade.
-const INDEX_VERSION: &str = "v1";
+const INDEX_VERSION: &str = "v2";
 const ID_HASH_HEX: usize = 32;
 const ID_PREFIX_BYTES: usize = INDEX_VERSION.len() + 1 + ID_HASH_HEX;
 
@@ -32,6 +38,8 @@ pub(crate) enum Format {
     TypeScript,
     Tsx,
     Python,
+    Json,
+    Yaml,
 }
 
 impl Format {
@@ -42,7 +50,9 @@ impl Format {
             "ts" | "mts" | "cts" => Ok(Self::TypeScript),
             "tsx" => Ok(Self::Tsx),
             "py" | "pyi" => Ok(Self::Python),
-            _ => Err("Structural reads support Markdown, Rust, TypeScript/TSX and Python extensions. Use an ordinary content read for this file.".into()),
+            "json" => Ok(Self::Json),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            _ => Err("Structural reads support Markdown, Rust, TypeScript/TSX, Python, JSON and YAML extensions. Use an ordinary content read for this file.".into()),
         }
     }
 
@@ -53,6 +63,8 @@ impl Format {
             Self::TypeScript => "typescript",
             Self::Tsx => "tsx",
             Self::Python => "python",
+            Self::Json => "json",
+            Self::Yaml => "yaml",
         }
     }
 
@@ -63,7 +75,13 @@ impl Format {
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Json => tree_sitter_json::LANGUAGE.into(),
+            Self::Yaml => tree_sitter_yaml::LANGUAGE.into(),
         }
+    }
+
+    pub(crate) fn is_data(self) -> bool {
+        matches!(self, Self::Json | Self::Yaml)
     }
 }
 
@@ -110,10 +128,11 @@ pub(crate) fn parse(format: Format, source: &str, snapshot: String) -> Result<In
         .set_language(&format.language())
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
+    let parser_source = data_syntax::parser_source(format, source);
     let mut progress = |_: &tree_sitter::ParseState| start.elapsed() > Duration::from_secs(2);
     let tree = parser
         .parse_with_options(
-            &mut |offset, _| &source.as_bytes()[offset..],
+            &mut |offset, _| &parser_source[offset..],
             None,
             Some(ParseOptions::new().progress_callback(&mut progress)),
         )
@@ -131,7 +150,11 @@ pub(crate) fn parse(format: Format, source: &str, snapshot: String) -> Result<In
     if !index.complete {
         index.notes.push("Incomplete syntax: outline is partial; selection is disabled. Use an ordinary content read.".into());
     }
-    extract(tree.root_node(), source, &mut index);
+    if format.is_data() {
+        data::extract(tree.root_node(), source, &mut index);
+    } else {
+        extract(tree.root_node(), source, &mut index);
+    }
     if format == Format::Markdown {
         markdown::finish_sections(source, &mut index.entries);
     }
@@ -225,6 +248,9 @@ impl Index {
                 return Err("Stale outline ID: file content or index version changed; request a new outline".into());
             }
             return Ok(self.entries.iter().filter(|e| e.id == selector).collect());
+        }
+        if self.format.is_data() {
+            return data_pointer::matches(self, selector);
         }
         let separator = match self.format {
             Format::Markdown => " > ",

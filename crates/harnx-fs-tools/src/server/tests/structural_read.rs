@@ -1,6 +1,6 @@
 use super::*;
 
-async fn read(server: &FsServer, path: &Path, mut args: Value) -> CallToolResult {
+pub(super) async fn read(server: &FsServer, path: &Path, mut args: Value) -> CallToolResult {
     args["path"] = json!(path_string(path));
     server
         .read_file_impl(serde_json::from_value(args).unwrap(), ResultStyle::Script)
