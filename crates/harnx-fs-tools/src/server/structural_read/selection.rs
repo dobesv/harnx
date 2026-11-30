@@ -21,7 +21,7 @@ pub(super) fn read(
     };
     if matches.is_empty() {
         return tool_error(
-            "No section or symbol matches select. Request view=outline to discover candidates.",
+            "No section, symbol or data path matches select. Request view=outline to discover candidates.",
         );
     }
     if matches.len() > 1 {
