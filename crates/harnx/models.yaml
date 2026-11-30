@@ -4,7 +4,7 @@
 - provider: openai
   models:
     - name: chat-latest
-      max_input_tokens: 400000
+      max_input_tokens: 272000
       max_output_tokens: 128000
       input_price: 5
       output_price: 30
@@ -2213,55 +2213,11 @@
       cache_read_price: 0.007
       supports_vision: true
       supports_tool_use: true
-    - name: devstral-latest
-      max_input_tokens: 256000
-      max_output_tokens: 256000
-      input_price: 0.4
-      output_price: 2
-      cache_read_price: 0.04
-      supports_tool_use: true
-    - name: devstral-medium-latest
-      max_input_tokens: 256000
-      max_output_tokens: 256000
-      input_price: 0.4
-      output_price: 2
-      cache_read_price: 0.04
-      supports_tool_use: true
-    - name: devstral-small-latest
-      max_input_tokens: 256000
-      max_output_tokens: 256000
-      input_price: 0.1
-      output_price: 0.3
-      cache_read_price: 0.01
-      supports_tool_use: true
-    - name: glm-5-2
-      max_input_tokens: 1048576
-      max_output_tokens: 131072
-      input_price: 1.4
-      output_price: 4.4
-      cache_read_price: 0.14
-      supports_tool_use: true
     - name: labs-leanstral-1-5-1
       max_input_tokens: 262144
       max_output_tokens: 131072
       input_price: 0
       output_price: 0
-      supports_vision: true
-      supports_tool_use: true
-    - name: magistral-medium-latest
-      max_input_tokens: 262144
-      max_output_tokens: 262144
-      input_price: 1.5
-      output_price: 7.5
-      cache_read_price: 0.15
-      supports_vision: true
-      supports_tool_use: true
-    - name: magistral-small-latest
-      max_input_tokens: 262144
-      max_output_tokens: 262144
-      input_price: 0.15
-      output_price: 0.6
-      cache_read_price: 0.015
       supports_vision: true
       supports_tool_use: true
     - name: ministral-14b-2512
@@ -2506,20 +2462,6 @@
       input_price: 1.5
       output_price: 7.5
       cache_read_price: 0.15
-      supports_vision: true
-      supports_tool_use: true
-    - name: open-mistral-nemo
-      max_input_tokens: 128000
-      max_output_tokens: 128000
-      input_price: 0.3
-      output_price: 0.3
-      cache_read_price: 0.03
-    - name: pixtral-large-latest
-      max_input_tokens: 128000
-      max_output_tokens: 128000
-      input_price: 2
-      output_price: 6
-      cache_read_price: 0.2
       supports_vision: true
       supports_tool_use: true
     - name: voxtral-small-2507
@@ -3030,7 +2972,23 @@
       cache_read_price: 0.5
       supports_vision: true
       supports_tool_use: true
+    - name: grok-4.6-latest
+      max_input_tokens: 500000
+      max_output_tokens: 500000
+      input_price: 2
+      output_price: 6
+      cache_read_price: 0.5
+      supports_vision: true
+      supports_tool_use: true
     - name: grok-4.7
+      max_input_tokens: 500000
+      max_output_tokens: 500000
+      input_price: 2
+      output_price: 6
+      cache_read_price: 0.5
+      supports_vision: true
+      supports_tool_use: true
+    - name: grok-4.7-latest
       max_input_tokens: 500000
       max_output_tokens: 500000
       input_price: 2
@@ -3044,22 +3002,6 @@
       input_price: 2
       output_price: 6
       cache_read_price: 0.3
-      supports_vision: true
-      supports_tool_use: true
-    - name: grok-code-fast
-      max_input_tokens: 256000
-      max_output_tokens: 256000
-      input_price: 1
-      output_price: 2
-      cache_read_price: 0.2
-      supports_vision: true
-      supports_tool_use: true
-    - name: grok-code-fast-1-0825
-      max_input_tokens: 256000
-      max_output_tokens: 256000
-      input_price: 1
-      output_price: 2
-      cache_read_price: 0.2
       supports_vision: true
       supports_tool_use: true
 
@@ -3206,6 +3148,15 @@
       max_output_tokens: 512
       input_price: 0.04
       output_price: 0.04
+    - name: meta-models/muse-spark-open
+      max_input_tokens: 131072
+      max_output_tokens: 131072
+      supports_vision: true
+      supports_tool_use: true
+    - name: minimaxai/minimax-m2.7
+      max_input_tokens: 196608
+      max_output_tokens: 131072
+      supports_tool_use: true
     - name: openai/gpt-oss-120b
       max_input_tokens: 131072
       max_output_tokens: 65536
@@ -3561,6 +3512,52 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-haiku-4-5
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+      require_max_tokens: true
+      input_price: 1
+      output_price: 5
+      cache_read_price: 0.1
+      cache_write_price: 1.25
+      supports_vision: true
+      supports_tool_use: true
+    - name: claude-haiku-4-5:thinking
+      real_name: claude-haiku-4-5
+      max_input_tokens: 200000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 1
+      output_price: 5
+      cache_read_price: 0.1
+      cache_write_price: 1.25
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"enabled","budget_tokens":16000,"display":"summarized"}
+    - name: claude-haiku-4-5@20251001
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+      require_max_tokens: true
+      input_price: 1
+      output_price: 5
+      cache_read_price: 0.1
+      cache_write_price: 1.25
+      supports_vision: true
+      supports_tool_use: true
+    - name: claude-haiku-4-5@20251001:thinking
+      real_name: claude-haiku-4-5@20251001
+      max_input_tokens: 200000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 1
+      output_price: 5
+      cache_read_price: 0.1
+      cache_write_price: 1.25
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"enabled","budget_tokens":16000,"display":"summarized"}
     - name: claude-haiku-5-5
       max_input_tokens: 1000000
       max_output_tokens: 128000
@@ -4289,6 +4286,52 @@
       supports_tool_use: true
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"adaptive","display":"summarized"} | .body.output_config = {"effort":"xhigh"}
+    - name: claude-sonnet-4-5
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+      require_max_tokens: true
+      input_price: 3
+      output_price: 15
+      cache_read_price: 0.3
+      cache_write_price: 3.75
+      supports_vision: true
+      supports_tool_use: true
+    - name: claude-sonnet-4-5:thinking
+      real_name: claude-sonnet-4-5
+      max_input_tokens: 200000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 3
+      output_price: 15
+      cache_read_price: 0.3
+      cache_write_price: 3.75
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"enabled","budget_tokens":16000,"display":"summarized"}
+    - name: claude-sonnet-4-5@20250929
+      max_input_tokens: 200000
+      max_output_tokens: 64000
+      require_max_tokens: true
+      input_price: 3
+      output_price: 15
+      cache_read_price: 0.3
+      cache_write_price: 3.75
+      supports_vision: true
+      supports_tool_use: true
+    - name: claude-sonnet-4-5@20250929:thinking
+      real_name: claude-sonnet-4-5@20250929
+      max_input_tokens: 200000
+      max_output_tokens: 24000
+      require_max_tokens: true
+      input_price: 3
+      output_price: 15
+      cache_read_price: 0.3
+      cache_write_price: 3.75
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - del(.body.temperature) | del(.body.top_p) | .body.thinking = {"type":"enabled","budget_tokens":16000,"display":"summarized"}
     - name: claude-sonnet-4-6
       max_input_tokens: 1000000
       max_output_tokens: 64000
@@ -4804,6 +4847,16 @@
       supports_tool_use: true
       patches:
       - .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true})
+    - name: gemini-4-neon-cyber-permissive
+      max_input_tokens: 1048576
+      max_output_tokens: 1048576
+      input_price: 3
+      output_price: 15
+      cache_read_price: 0.15
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.generationConfig.thinkingConfig = ((.body.generationConfig.thinkingConfig // {}) + {"includeThoughts":true})
     - name: gemini-embedding-001
       max_input_tokens: 2048
       input_price: 0.15
@@ -4977,16 +5030,6 @@
       max_output_tokens: 8191
       input_price: 18.8
       output_price: 18.8
-    - name: ai21.jamba-1-5-large-v1:0
-      max_input_tokens: 256000
-      max_output_tokens: 4096
-      input_price: 2
-      output_price: 8
-    - name: ai21.jamba-1-5-mini-v1:0
-      max_input_tokens: 256000
-      max_output_tokens: 4096
-      input_price: 0.2
-      output_price: 0.4
     - name: ai21.jamba-instruct-v1:0
       max_input_tokens: 70000
       max_output_tokens: 4096
