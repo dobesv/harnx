@@ -182,6 +182,7 @@ async fn script(script: &str, executor: Arc<ScriptInnerExecutor>) -> ScriptRun {
         .collect();
     BashKitBackend
         .run(harnx_script::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits {

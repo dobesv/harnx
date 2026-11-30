@@ -13,6 +13,7 @@ use crate::{
     ScriptCommandContext, ScriptCommandOutput, ScriptLimits, ScriptRun, ScriptStatus,
 };
 
+mod env;
 mod host;
 mod nesting;
 mod python;
@@ -21,6 +22,7 @@ mod worker;
 async fn run(script: &str) -> ScriptRun {
     BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -51,6 +53,7 @@ async fn mounts_are_binary_safe_and_can_be_read_only() {
         .unwrap();
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "base64 -w0 /attachments/blob; echo; echo fail > /attachments/blob",
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -87,6 +90,7 @@ async fn each_run_has_fresh_shell_files_and_cancel_flag() {
     token.cancel();
     let cancelled = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo should-not-run",
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -146,6 +150,7 @@ fn wall_time_overrides_bashkit_default_and_zero_disables_it() {
 async fn command_limit_is_reported_with_partial_output() {
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo before\necho middle\necho after",
             python_functions: None,
             limits: ScriptLimits {
@@ -167,6 +172,7 @@ async fn command_limit_is_reported_with_partial_output() {
 async fn output_caps_report_truncation_and_keep_utf8_valid() {
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "printf 'éééé'; printf 'abcdef' >&2",
             python_functions: None,
             limits: ScriptLimits {
@@ -312,6 +318,7 @@ async fn background_wait_registered_async_commands_overlap() {
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "probe --flag & probe --flag & wait",
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -336,6 +343,7 @@ async fn cancel_mid_loop_stops_within_one_second_without_orphan_jobs() {
     let task = tokio::spawn(async move {
         BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script: "probe & probe & while true; do sleep 0.01; done",
                 python_functions: None,
                 limits: ScriptLimits::default(),
@@ -371,6 +379,7 @@ async fn start_probe(
     let task = tokio::spawn(async move {
         BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script,
                 python_functions: None,
                 limits: ScriptLimits::default(),
@@ -409,6 +418,7 @@ async fn timeout_reports_limit_and_drops_background_jobs() {
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo before; probe & sleep 100; wait",
             python_functions: None,
             limits: ScriptLimits {
@@ -457,6 +467,7 @@ async fn fatal_registered_command_stops_even_with_errexit_disabled() {
     ] {
         let result = BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script,
                 python_functions: None,
                 limits: ScriptLimits::default(),
@@ -512,7 +523,7 @@ impl ScriptCommand for InspectCommand {
 async fn registered_command_receives_args_stdin_env_and_vfs_in_a_pipeline() {
     // Exercise the object-safe backend interface used by runtime callers too.
     let backend: &dyn ScriptBackend = &BashKitBackend;
-    let result = backend.run(crate::ScriptRequest { script: "export MODE=inspect\necho fixture > input.txt\nprintf 'one\\ntwo\\n' | inspect 'two words' | jq -r '.value'", python_functions: None, limits: ScriptLimits::default(), commands: vec![Arc::new(InspectCommand)], fs_mounts: vec![], cancel: CancellationToken::new() }).await;
+    let result = backend.run(crate::ScriptRequest { env: Default::default(), script: "export MODE=inspect\necho fixture > input.txt\nprintf 'one\\ntwo\\n' | inspect 'two words' | jq -r '.value'", python_functions: None, limits: ScriptLimits::default(), commands: vec![Arc::new(InspectCommand)], fs_mounts: vec![], cancel: CancellationToken::new() }).await;
     assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
     assert_eq!(result.stdout, "two words\n");
     assert!(result.stderr.is_empty());
@@ -522,6 +533,7 @@ async fn registered_command_receives_args_stdin_env_and_vfs_in_a_pipeline() {
 async fn registered_command_nonzero_exit_is_recoverable_with_set_plus_e() {
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "set +e; inspect --fail; echo $?",
             python_functions: None,
             limits: ScriptLimits::default(),

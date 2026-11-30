@@ -178,6 +178,12 @@ When writing result templates:
 - be null-safe for the error-result shape (`result.content` may be absent)
 - `| default(...)` only works because Chainable makes missing intermediate
   paths evaluate to undefined; syntax errors and unknown filters still error
+- `args.x is not none` is true when `x` is missing, because undefined is not
+  `none`, so a guard written that way prints its label with an empty value
+  for an argument the model left out. Test what the value must be instead
+  (`is number`, `is string`), or check truthiness when `0` and `""` don't
+  need showing. The script `bash` call template
+  (`crates/harnx-runtime/src/config/bash_declaration.rs`) does this.
 
 ### Native toolset error mapping
 

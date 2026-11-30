@@ -103,6 +103,7 @@ impl ScriptPythonHandler for Host {
 async fn host_run(script: &str, host: Arc<Host>) -> ScriptRun {
     BashKitBackend
         .run(ScriptRequest {
+            env: Default::default(),
             script,
             limits: ScriptLimits::default(),
             commands: vec![host.clone()],
@@ -197,6 +198,7 @@ async fn bash_host_stop_ignores_errexit_and_drains_background_jobs() {
         let result = tokio::time::timeout(
             Duration::from_secs(3),
             BashKitBackend.run(ScriptRequest {
+                env: Default::default(),
                 script: &format!("set +e; {script}"),
                 limits: ScriptLimits {
                     max_stderr_bytes: 0,
@@ -250,6 +252,7 @@ async fn python_host_wait_observes_inclusive_deadline_and_cancellation() {
         let task = tokio::spawn(async move {
             BashKitBackend
                 .run(ScriptRequest {
+                    env: Default::default(),
                     script: "echo before; python3 -c 'host_wait()'; echo after",
                     limits: ScriptLimits {
                         timeout_secs: 1,
@@ -289,9 +292,14 @@ async fn python_host_wait_observes_inclusive_deadline_and_cancellation() {
 }
 
 async fn prelude_run(prelude: &str, script: &str) -> ScriptRun {
+    prelude_run_with_env(prelude, script, crate::ScriptEnv::default()).await
+}
+
+async fn prelude_run_with_env(prelude: &str, script: &str, env: crate::ScriptEnv) -> ScriptRun {
     let host = Arc::new(Host::default());
     BashKitBackend
         .run(ScriptRequest {
+            env,
             script,
             limits: ScriptLimits::default(),
             commands: vec![],
@@ -461,6 +469,7 @@ async fn run_with_tools(names: &[String], python: &str) -> (ScriptRun, Vec<Strin
     let recorder = Arc::new(NameRecorder::default());
     let result = BashKitBackend
         .run(ScriptRequest {
+            env: Default::default(),
             script: &format!("python3 - <<'PY'\n{python}\nPY"),
             limits: ScriptLimits::default(),
             commands: vec![],
@@ -514,4 +523,14 @@ async fn an_unknown_tool_names_the_tools_object() {
     )
     .await;
     assert_eq!(result.stdout, "'tools' object has no attribute 'nope'\n");
+}
+
+#[tokio::test]
+async fn prelude_python_reads_caller_env() {
+    let env =
+        crate::ScriptEnv::new([("NOTE".to_string(), "it's \"quoted\"\n$x".to_string())]).unwrap();
+    let script = "python3 -c 'import os; print(repr(os.getenv(\"NOTE\")))'";
+    let result = prelude_run_with_env("a = 1", script, env).await;
+    assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
+    assert_eq!(result.stdout, "'it\\'s \"quoted\"\\n$x'\n", "{result:?}");
 }

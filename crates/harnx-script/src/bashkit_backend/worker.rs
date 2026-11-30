@@ -151,6 +151,7 @@ fn spawn(
         commands,
         python_functions,
         fs_mounts,
+        env,
         cancel: _,
     } = request;
     let script = script.to_owned();
@@ -161,6 +162,7 @@ fn spawn(
             control.child_depth,
             BashKitBackend.execute(
                 crate::ScriptRequest {
+                    env,
                     script: &script,
                     limits,
                     commands,

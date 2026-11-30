@@ -222,6 +222,7 @@ mod tests {
         let functions = with_tools(inner, &[fs_read()], recorder.clone());
         let result = BashKitBackend
             .run(ScriptRequest {
+                env: Default::default(),
                 script: &format!("python3 <<'PY'\n{python}\nPY\n"),
                 limits: ScriptLimits::default(),
                 commands: vec![],

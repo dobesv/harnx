@@ -225,6 +225,7 @@ async fn run_one(
     let script = source(&hook.source);
     // qual:allow(dry, fragment) reason: "Interpreter admission mirrors the middleware runner by design (plan D7 reuses the same runtime); a shared constructor would couple the two policy layers."
     let run = BashKitBackend.run(ScriptRequest {
+        env: Default::default(),
         script: &script,
         limits: ScriptLimits {
             timeout_secs: hook.timeout.as_secs().saturating_add(1),

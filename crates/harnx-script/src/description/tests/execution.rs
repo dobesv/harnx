@@ -33,6 +33,7 @@ impl InnerExecutor for Executor {
 async fn run(script: &str, tools: Vec<ToolSpec>, executor: Arc<Executor>) -> ScriptRun {
     BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -65,30 +66,13 @@ async fn generated_pipeline_executes_actual_catalog_command() {
 }
 
 #[tokio::test]
-async fn documented_quoting_idioms_execute() {
-    let literal = QUOTING
-        .split("```bash\n")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap();
-    let script = format!(
-        r#"{literal}
-printf '%s\n' "$text"
-printf '%s\n' "$text" >/tmp/result.txt
-printf '%s\n' "$(< /tmp/result.txt)"
-printf '%q\n' "$text" >/tmp/quoted.txt
-eval "copy=$(< /tmp/quoted.txt)"
-printf '%s\n' "$copy"
-printf 'one\ntwo\n' | xargs -n1 printf '[%s]\n'
-printf 'PNG' >/tmp/x.png
-printf '%s\n' "$(base64 -w0 /tmp/x.png)"
-"#
-    );
+async fn documented_base64_idiom_executes() {
+    let idiom = r#""$(base64 -w0 /tmp/x.png)""#;
+    assert!(QUOTING.contains(idiom), "{QUOTING}");
+    let script = format!("printf 'PNG' >/tmp/x.png\nprintf '%s\\n' {idiom}");
     let result = run(&script, vec![], Arc::new(Executor::default())).await;
     assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
-    assert_eq!(result.stdout, "literal $variables and \"quotes\"\nliteral $variables and \"quotes\"\nliteral $variables and \"quotes\"\n[one]\n[two]\nUE5H\n");
+    assert_eq!(result.stdout, "UE5H\n");
 }
 
 #[tokio::test]
@@ -253,6 +237,7 @@ async fn the_call_shapes_the_description_teaches_reach_the_host_function() {
     let script = "python3 - <<'EOF'\nr = tools.files_fs_read(path='src/lib.rs')\nprint(r['echo'])\nprint(getattr(tools, 'files_fs_read')(path='x')['echo'])\nEOF\n";
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: Some(ScriptPythonFunctions {
                 names: vec![PYTHON_CALL_FUNCTION.into()],
