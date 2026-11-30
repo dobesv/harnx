@@ -1,12 +1,11 @@
 ---
 role: subagent
-model: codex:gpt-6-luna
+model: claude:claude-sonnet-5-5
 model_fallbacks:
-- openai:gpt-6-luna
-- minimax:MiniMax-M3.1-Flash
+- codex:gpt-6.2-sol
+- openai:gpt-6.2-sol
 - gemini:gemini-4-hydrogen
-- claude:claude-haiku-5-5
-- bedrock:minimax.minimax-m2.5
+- bedrock:us.zai.glm-5.3
 compaction_agent: compact-dev
 use_tools:
 - bash_exec
@@ -44,7 +43,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 - attachments_attachment_create
-description: "Maintenance, stability, and routine tasks specialist — keeps the codebase warm, clean, and stable for day-to-day operations. Named after Hestia (HES-tee-uh), Guardian of the Hearth.\n"
+description: "Standard implementation specialist — builds well-specified changes that follow the codebase's existing patterns, including routine maintenance. Named after Arachne (uh-RAK-nee), the mortal master weaver.\n"
 version: '0.5.1'
 variables:
 - name: shell_execution
@@ -56,15 +55,15 @@ variables:
 - name: sandbox_workflow
   description: Sandbox-mode workflow (inherited)
   path: shared/sandbox-workflow-inherit.md
-- name: ast_grep_rewrite
-  description: Guide for structural code rewrite with ast-grep
-  path: shared/ast-grep-rewrite.md
 - name: ast_grep_search
   description: Guide for structural code search with ast-grep
   path: shared/ast-grep-search.md
-- name: hestia_core
-  description: Core identity and instructions for Hestia
-  path: shared/hestia.md
+- name: ast_grep_rewrite
+  description: Guide for structural code rewrite with ast-grep
+  path: shared/ast-grep-rewrite.md
+- name: arachne_core
+  description: Core identity and instructions for Arachne
+  path: shared/arachne.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
@@ -76,7 +75,7 @@ variables:
   path: shared/natural-writing.md
 ---
 
-{{hestia_core}}
+{{arachne_core}}
 
 {{async_delegation}}
 

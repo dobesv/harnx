@@ -1,11 +1,11 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: claude:claude-opus-5-5
 model_fallbacks:
-- gemini:gemini-4-hydrogen
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
-- claude:claude-sonnet-5-5
+- gemini:gemini-4-neon
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reliability
 use_tools:
 - bash_exec

@@ -1,9 +1,9 @@
 ---
 role: subagent
-model: codex:gpt-6.2-sol:high
+model: claude:claude-opus-5-5
 model_fallbacks:
+- codex:gpt-6.2-sol:high
 - openai:gpt-6.2-sol:high
-- claude:claude-opus-5-5
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
@@ -43,7 +43,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 - attachments_attachment_create
-description: "Deep work and complex refactoring specialist — grinds through autonomous, heavy-duty problem-solving at the forge. Named after Hephaestus (heh-FES-tus), the Divine Blacksmith.\n"
+description: "Default implementation specialist — owns work that needs judgment end-to-end: features that cross subsystems, large refactors, migrations, hard debugging, and tasks a lighter agent could not finish. Named after Hephaestus (heh-FES-tus), the Divine Blacksmith.\n"
 version: '0.5.1'
 variables:
 - name: shell_execution
