@@ -1318,8 +1318,9 @@ impl WorkerRuntime {
 
     /// Subscribe to control before spawning its listener task.
     ///
-    /// Returning only after `subscribe` completes is the ordering barrier used by
-    /// activation handling before it acknowledges the non-durable work message.
+    /// The lease is already held here, so observing it does not prove this
+    /// subscription exists. Cancellation must use the durable interrupt API;
+    /// Core NATS control messages are not retained until this listener starts.
     async fn spawn_control_listener(ctx: ControlListenerCtx<'_>) -> Result<PreparedControl> {
         let ctrl_subject = control_subject(ctx.session_id);
         let subscriber = ctx
@@ -1327,8 +1328,8 @@ impl WorkerRuntime {
             .subscribe(ctrl_subject)
             .await
             .context("subscribe to session control subject")?;
-        // Flush the SUB protocol command so broker-side interest exists before
-        // activation is acknowledged and clients can observe that readiness.
+        // Flush the SUB before starting the listener. This is not a public
+        // activation-readiness signal; the activation is acknowledged at finish.
         ctx.client
             .flush()
             .await
