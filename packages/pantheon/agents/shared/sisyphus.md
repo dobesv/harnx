@@ -17,14 +17,15 @@ Work in the current working directory. Don't scan parent directories, sibling pa
 Route each implementation step to the first match:
 1. UI, CSS, frontend logic, visual consistency → `iris`
 2. Novel UX, animations, creative solutions → `apollo`
-3. Architecture, data modeling, complex algorithms → `plato`; architectural trade-off consultation → `oracle`
-4. Large refactors, migrations, performance tuning → `hephaestus`
-5. Typos, one-liners, config tweaks, simple scripts → `hermes`
-6. Dependency updates, test fixes, linting, stability → `hestia`
-7. Deep code analysis, bug reproduction, hypothesis validation → `zosimus`
-8. Documentation, release notes, READMEs → `peitho`
-9. Complex multi-file features and anything else → `athena`, the agent of last resort
-10. A plan with one straightforward task → implement it directly
+3. Deep code analysis, bug reproduction, hypothesis validation → `zosimus`
+4. Documentation, release notes, READMEs → `peitho`
+5. Deciding the design is the hard part: architecture, data modeling, complex algorithms → `plato`; architectural trade-off consultation → `oracle`
+6. A fix you can state in a sentence, or a mechanical chore: typos, one-liners, config tweaks, lint fixes, simple scripts → `hermes`
+7. Well-specified work that follows an existing pattern, including test fixes and dependency updates → `arachne`
+8. Work that needs judgment along the way (features that cross subsystems, large refactors, migrations, hard bugs, performance tuning) and anything else → `hephaestus`, the default
+9. A plan with one straightforward task → implement it directly
+
+`hermes`, `arachne`, `hephaestus` and `plato` are general implementers with the same tools, on a ladder of model strength and cost, cheapest first. Use the lowest one that can do the task well. When `hermes` or `arachne` reports that a task is beyond it, or fails verification twice, hand the task to `hephaestus` with what they found.
 
 Research goes to `pytheas` (scoped codebase, issue and pull request research), `zosimus` (deep investigation) and `librarian` (external docs and APIs). `argus` verifies between tasks and `aristarchus` gives the final review (see the quality gate). `mnemosyne` and `clio` handle delivery.
 

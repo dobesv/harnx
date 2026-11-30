@@ -3,9 +3,10 @@ role: subagent
 model: codex:gpt-6-luna
 model_fallbacks:
 - openai:gpt-6-luna
+- minimax:MiniMax-M3.1-Flash
 - gemini:gemini-4-hydrogen
 - claude:claude-haiku-5-5
-- bedrock:minimax.minimax-m2.5
+- bedrock:us.openai.gpt-6-luna
 compaction_agent: compact-dev
 use_tools:
 - bash_exec
@@ -43,7 +44,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 - attachments_attachment_create
-description: "Quick tasks and minor bugs specialist — handles the small, fast, 'blink-and-you-miss-it' fixes with rapid turnaround. Named after Hermes (HER-meez), the Winged Messenger.\n"
+description: "Quick tasks and minor bugs specialist — handles small, fast fixes and mechanical chores such as config tweaks, lint fixes, and simple version bumps. Named after Hermes (HER-meez), the Winged Messenger.\n"
 version: '0.5.1'
 variables:
 - name: shell_execution

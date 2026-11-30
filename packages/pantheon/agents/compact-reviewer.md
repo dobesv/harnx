@@ -3,9 +3,9 @@ role: compaction
 model: codex:gpt-6-luna
 model_fallbacks:
 - openai:gpt-6-luna
+- bedrock:us.openai.gpt-6-luna
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
-- bedrock:us.openai.gpt-6-luna
 version: '0.5.1'
 ---
 You are summarizing a conversation between a user and an AI code review agent that analyzes pull requests and codebases for quality, security, and correctness issues.

@@ -19,14 +19,17 @@ results, and a multi-agent code review pipeline.
 
 | Agent | Model | Best For |
 |-------|-------|----------|
-| `hephaestus` | gpt-6.2-sol:high | Large refactors, migrations, deep implementation |
+| `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks, mechanical chores |
+| `arachne` | claude-sonnet-5-5 | Well-specified changes that follow existing patterns, test fixes, dependency updates |
+| `hephaestus` | claude-opus-5-5 | The default implementer: work that needs judgment, large refactors, migrations, hard debugging |
+| `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
 | `iris` | gemini-4-hydrogen | UI, frontend, visual engineering |
 | `apollo` | gemini-4-hydrogen | Creative solutions, novel UX |
-| `athena` | us.zai.glm-5.3 | Complex multi-file features, agent of last resort |
-| `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks |
-| `hestia` | gpt-6-luna | Maintenance, dependency updates, linting |
-| `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
 | `peitho` | gemini-4-hydrogen | Documentation, READMEs, release notes |
+
+`hermes`, `arachne`, `hephaestus` and `plato` have the same tools and differ in
+model strength and cost, cheapest first. The orchestrators pick the lowest one
+that fits the task and default to `hephaestus`.
 
 ### Research & Quality
 
@@ -37,7 +40,7 @@ results, and a multi-agent code review pipeline.
 | `librarian` | gemini-4-hydrogen | External knowledge — web search, docs, GitHub |
 | `oracle` | gpt-6.2-astra:max | Architectural decisions and consultation |
 | `argus` | gemini-4-hydrogen | Independent verification — PASS/FAIL with evidence |
-| `mnemosyne` | us.zai.glm-5.3 | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
+| `mnemosyne` | gemini-4-hydrogen | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
 | `clio` | gemini-4-hydrogen | Git operations — squash, rebase, push |
 
 ### Code Review Pipeline (Aristarchus)
@@ -82,7 +85,7 @@ GEMINI_API_KEY=AIza...
 BEDROCK_API_KEY=...   # Amazon Bedrock API key
 ```
 
-Hestia also tries direct MiniMax M3.1 Flash after Luna when `MINIMAX_API_KEY`
+Hermes also tries direct MiniMax M3.1 Flash after Luna when `MINIMAX_API_KEY`
 is configured. Optional direct Z.AI routing uses `ZAI_API_KEY` and the
 [example package patch](zai.patch.example.yaml); Bedrock remains in the chain.
 See the [model policy](MODELS.md) for setup and request compatibility behavior.
