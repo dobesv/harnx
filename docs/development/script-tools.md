@@ -64,8 +64,9 @@ three things a tool declares decide how well it works there.
   The tools that report a history change (`bash_exec`, `bash_spawn`,
   `bash_wait`, `bash_status`, `fs_write`, `fs_edit`, `fs_insert`,
   `fs_re_replace`) take `diff` with a `DiffLevel` from `harnx-git-history`
-  (`none`, `summary`, `files`, `full`), default to `summary` in a script and
-  `full` in a direct call, and put the text in a `diff` field mapped there.
+  (`none`, `summary`, `files`, `full`) and put the text in a `diff` field mapped
+  there. File mutations default to `summary` in both direct calls and scripts;
+  bash tools default to `summary` in a script and `full` in a direct call.
   `harnx-bash-tools` (`server/diff_option.rs`) and `harnx-fs-tools`
   (`server/mutation_result.rs`) are the references. Command templates take no
   `diff` and follow the defaults. The two ids on a summary line are the
@@ -83,6 +84,13 @@ three things a tool declares decide how well it works there.
   in the k8s sandbox gets its shell form; a server older than this answers in
   model style and the command prints that text. A bridged script-style result
   over the bridge's result limit is an error that says how to page.
+
+Plan mutations return line counts instead of document diffs. Their update
+confirmations include the stored KV revision: `ToolRepeatGuard` keys executions
+by tool name and arguments, then compares results. Repeating the same append
+can change a document while producing identical counts, so the revision keeps
+those successful updates distinct. See
+`harnx-plans-tools/tests/it/mutation_output.rs` for coverage through the guard.
 
 The `bash` tool's own result has two shapes, chosen by
 `BashProviderConfig::full_payload`. A model round gets `status`, `exit_code`,

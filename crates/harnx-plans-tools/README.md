@@ -94,8 +94,10 @@ Deleted and purged keys are excluded; concurrent deletions can shorten a page.
 Direct list calls return one pretty-printed JSON block. The getters return
 pretty-printed JSON plus Markdown cross-links (`[title](url)`) and MCP
 `ContentBlock::resource_link` entries for the plan index and affected item, with
-MIME `text/markdown; charset=utf-8`. Mutation responses retain their links and
-diff blocks.
+MIME `text/markdown; charset=utf-8`. Mutation responses return a confirmation, the
+document URL and line counts (added and removed), without repeating document content. Add and update responses
+include the same resource links as getters. Use the matching getter to re-read a
+document. Update confirmations also include the stored document revision.
 
 Inside the `bash` tool, `plans_get_*` print the document as JSON without extra
 link blocks, and `plans_list_*` print a page as `{items, next_cursor}` JSON. Both

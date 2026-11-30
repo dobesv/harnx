@@ -337,39 +337,40 @@ fn markdown_label(label: &str) -> String {
         .replace(']', "\\]")
 }
 
-pub(crate) struct DiffResult {
+pub(crate) struct ChangeResult {
     pub message: String,
-    pub diff: String,
+    pub summary: String,
 }
 
-pub(crate) fn result_with_diff(input: DiffResult) -> Result<CallToolResult, ErrorData> {
-    if input.diff.is_empty() {
-        result_text(input.message)
-    } else {
-        result_text(format!("{}\n\n{}", input.message, input.diff))
+impl ChangeResult {
+    fn into_text(self) -> String {
+        if self.summary.is_empty() {
+            self.message
+        } else {
+            format!("{}\n\n{}", self.message, self.summary)
+        }
     }
 }
 
-pub(crate) fn result_with_diff_and_resources(
-    input: DiffResult,
-    resources: Vec<ResponseResource>,
-) -> Result<CallToolResult, ErrorData> {
-    let text = if input.diff.is_empty() {
-        input.message
-    } else {
-        format!("{}\n\n{}", input.message, input.diff)
-    };
-    result_text_with_resources(text, resources)
+pub(crate) fn result_with_change(input: ChangeResult) -> Result<CallToolResult, ErrorData> {
+    result_text(input.into_text())
 }
 
-pub(crate) struct DiffText<'a> {
+pub(crate) fn result_with_change_and_resources(
+    input: ChangeResult,
+    resources: Vec<ResponseResource>,
+) -> Result<CallToolResult, ErrorData> {
+    result_text_with_resources(input.into_text(), resources)
+}
+
+pub(crate) struct DocumentChange<'a> {
     pub before: &'a str,
     pub after: &'a str,
     pub path: &'a str,
 }
 
-pub(crate) fn diff_text(input: DiffText<'_>) -> String {
-    let DiffText {
+pub(crate) fn change_summary(input: DocumentChange<'_>) -> String {
+    let DocumentChange {
         before,
         after,
         path,
@@ -377,25 +378,59 @@ pub(crate) fn diff_text(input: DiffText<'_>) -> String {
     if before == after {
         return String::new();
     }
-    let diff = TextDiff::from_lines(before, after);
-    let mut output = format!("--- a/{path}\n+++ b/{path}\n");
-    for operation in diff.ops() {
-        for change in diff.iter_changes(operation) {
-            let sign = match change.tag() {
-                ChangeTag::Delete => '-',
-                ChangeTag::Insert => '+',
-                ChangeTag::Equal => ' ',
-            };
-            output.push(sign);
-            output.push_str(change.value());
-            if !change.value().ends_with('\n') {
-                output.push('\n');
-            }
+    let changes = TextDiff::from_lines(before, after);
+    let mut added = 0;
+    let mut removed = 0;
+    for change in changes.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => added += 1,
+            ChangeTag::Delete => removed += 1,
+            ChangeTag::Equal => {}
         }
     }
-    format!("```diff\n{output}```")
+    format!("{path}: {added} lines added, {removed} lines removed")
 }
 
 pub(crate) fn map_internal(error: anyhow::Error) -> ErrorData {
     ErrorData::internal_error(error.to_string(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_count_changed_lines_without_echoing_content() {
+        for (before, after, expected) in [
+            ("", "", ""),
+            ("same", "same", ""),
+            ("", "new\n文🙂", "doc: 2 lines added, 0 lines removed"),
+            ("old\ntext\n", "", "doc: 0 lines added, 2 lines removed"),
+            (
+                "keep\nold\nend\n",
+                "keep\nnew\nend\n",
+                "doc: 1 lines added, 1 lines removed",
+            ),
+            ("line", "line\n", "doc: 1 lines added, 1 lines removed"),
+        ] {
+            assert_eq!(
+                change_summary(DocumentChange {
+                    before,
+                    after,
+                    path: "doc"
+                }),
+                expected
+            );
+        }
+        let before = "unchanged\n".repeat(10_000);
+        let after = format!("{before}new\n");
+        assert_eq!(
+            change_summary(DocumentChange {
+                before: &before,
+                after: &after,
+                path: "doc"
+            }),
+            "doc: 1 lines added, 0 lines removed"
+        );
+    }
 }
