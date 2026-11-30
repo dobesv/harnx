@@ -101,3 +101,35 @@ async fn read_response(mut response: reqwest::Response, deadline: Instant) -> Re
     }
     Ok(body)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream::{self, StreamExt as _};
+
+    #[tokio::test(start_paused = true)]
+    async fn response_body_uses_remaining_total_exchange_deadline() {
+        let started = Instant::now();
+        let deadline = exchange_deadline();
+        // Model time spent waiting for headers without real TCP I/O: a paused
+        // runtime can auto-advance past socket readiness to the exchange timeout.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let chunks = stream::iter([Ok::<_, std::io::Error>(
+            br#"{"access_token":"tok","token_type":"Bea"#.as_slice(),
+        )])
+        .chain(stream::pending());
+        let response = http::Response::builder()
+            .status(503)
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap()
+            .into();
+
+        let error = read_response(response, deadline).await.unwrap_err();
+
+        assert_eq!(Instant::now() - started, EXCHANGE_TIMEOUT);
+        assert_eq!(
+            error.to_string(),
+            "token endpoint returned HTTP 503 Service Unavailable; response body timed out"
+        );
+    }
+}

@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::time::Instant;
 use url::{form_urlencoded, Url};
 
 use axum::{
@@ -24,7 +23,6 @@ use tokio::{
 
 const PRE_EXPIRY_WINDOW: Duration = Duration::from_secs(60);
 const RETIRED_SECRET_GENERATIONS: usize = 4;
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn lock<T>(lockable: &Mutex<T>) -> MutexGuard<'_, T> {
     lockable
@@ -60,11 +58,6 @@ enum Step {
     /// A complete valid JSON prefix, then a mid-body connection reset.
     BodyReset {
         status: u16,
-    },
-    /// Delay response headers before returning a body that stalls.
-    DelayedBodyStall {
-        status: u16,
-        delay: Duration,
     },
     Stall,
 }
@@ -139,7 +132,6 @@ fn respond(step: &Step) -> Response {
                 .body(Body::from_stream(stream))
                 .expect("body response")
         }
-        Step::DelayedBodyStall { .. } => unreachable!("delay must be awaited in the handler"),
         Step::Stall => unreachable!("stall must be awaited in the handler"),
     }
 }
@@ -176,10 +168,6 @@ async fn token_endpoint(
         Step::Held { release, then } => {
             release.wait().await;
             respond(&then)
-        }
-        Step::DelayedBodyStall { status, delay } => {
-            tokio::time::sleep(delay).await;
-            respond(&Step::BodyStall { status })
         }
         Step::Stall => std::future::pending::<Response>().await,
         step => respond(&step),
@@ -830,32 +818,6 @@ async fn stalled_body_hits_the_same_token_timeout_then_recovers() {
     assert_eq!(
         auth.ensure_fresh().await.unwrap_err().to_string(),
         "token exchange timed out"
-    );
-    assert_eq!(lock(&fixture.state.requests).len(), 1);
-    assert_eq!(ensure_ok(&auth).await, bearer("recovered"));
-    assert_eq!(lock(&fixture.state.requests).len(), 2);
-}
-
-#[tokio::test(start_paused = true)]
-async fn response_body_uses_remaining_total_exchange_deadline() {
-    let (fixture, _arrived) = token_server(vec![
-        Step::DelayedBodyStall {
-            status: 503,
-            delay: Duration::from_secs(20),
-        },
-        Step::Token {
-            token: "recovered".into(),
-            expires_in: Some(3600),
-        },
-    ])
-    .await;
-    let auth = make_auth(&fixture.endpoint, &[]);
-    let started = Instant::now();
-    let error = auth.ensure_fresh().await.unwrap_err().to_string();
-    assert_eq!(Instant::now() - started, EXCHANGE_TIMEOUT);
-    assert_eq!(
-        error,
-        "token endpoint returned HTTP 503 Service Unavailable; response body timed out"
     );
     assert_eq!(lock(&fixture.state.requests).len(), 1);
     assert_eq!(ensure_ok(&auth).await, bearer("recovered"));
