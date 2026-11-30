@@ -5,7 +5,7 @@ model_fallbacks:
 - codex:gpt-6.1-terra
 - openai:gpt-6.1-terra
 - claude:claude-sonnet-5-5
-- bedrock:us.zai.glm-5.3
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
 use_tools:
 - bash_exec

@@ -316,13 +316,13 @@ fn agent_prompt_rendering_renders_all_shipped_agents() {
     );
 }
 
-const ELIGIBLE_SHELL_AGENTS: [&str; 34] = [
+const ELIGIBLE_SHELL_AGENTS: [&str; 33] = [
     "coding/coder",
     "pantheon/aeacus",
     "pantheon/apollo",
+    "pantheon/arachne",
     "pantheon/argus",
     "pantheon/aristarchus",
-    "pantheon/athena",
     "pantheon/atlas",
     "pantheon/calliope",
     "pantheon/clio",
@@ -330,7 +330,6 @@ const ELIGIBLE_SHELL_AGENTS: [&str; 34] = [
     "pantheon/euterpe",
     "pantheon/hephaestus",
     "pantheon/hermes",
-    "pantheon/hestia",
     "pantheon/iris",
     "pantheon/laocoon",
     "pantheon/melpomene",
@@ -583,7 +582,7 @@ async fn optional_zai_patch_prefers_direct_glm_and_retains_bedrock() {
     }
     let config = Config::load_from_file(&temp.path().join("config.yaml")).unwrap();
     for (name, expected) in [
-        ("pantheon/athena", true),
+        ("pantheon/arachne", true),
         ("pantheon/mnemosyne", true),
         ("pantheon/atlas", true),
         ("coding/coder", true),
@@ -1014,13 +1013,12 @@ fn daedalus_research_and_review_tools_keep_the_execution_approval_middleware() {
 }
 
 /// Target agents that should declare `sandbox_connect` in their front-matter `use_tools`.
-const TARGET_AGENTS: [&str; 11] = [
+const TARGET_AGENTS: [&str; 10] = [
     "atlas",
     "apollo",
-    "athena",
+    "arachne",
     "hephaestus",
     "hermes",
-    "hestia",
     "iris",
     "peitho",
     "plato",
@@ -1087,10 +1085,10 @@ fn target_agents_declare_sandbox_connect_in_use_tools() {
     );
 }
 
-/// All 22 test cases for sandbox branching behavior verification.
+/// All 20 test cases for sandbox branching behavior verification.
 /// Categories:
 /// - CREATE: atlas (2 test cases)
-/// - INHERIT/Workers: apollo, athena, hephaestus, hermes, hestia, iris, peitho, plato (16 test cases)
+/// - INHERIT/Workers: apollo, arachne, hephaestus, hermes, iris, peitho, plato (14 test cases)
 /// - DUAL/Research: pytheas, zosimus (4 test cases)
 fn branch_test_cases() -> Vec<BranchTestCase> {
     let mut cases = vec![
@@ -1109,12 +1107,11 @@ fn branch_test_cases() -> Vec<BranchTestCase> {
         },
     ];
 
-    const WORKERS: [&str; 8] = [
+    const WORKERS: [&str; 7] = [
         "pantheon/apollo",
-        "pantheon/athena",
+        "pantheon/arachne",
         "pantheon/hephaestus",
         "pantheon/hermes",
-        "pantheon/hestia",
         "pantheon/iris",
         "pantheon/peitho",
         "pantheon/plato",
@@ -1280,15 +1277,14 @@ fn compaction_prompts_contain_shared_request_reply_instruction() {
 /// Agents that integrate the shared async-delegation policy. Every one of
 /// them must resolve the `{{async_delegation}}` include and select the
 /// send/wait/load tools for each of its delegation targets.
-const ASYNC_DELEGATION_AGENTS: [&str; 16] = [
+const ASYNC_DELEGATION_AGENTS: [&str; 15] = [
     "apollo",
+    "arachne",
     "aristarchus",
-    "athena",
     "atlas",
     "daedalus",
     "hephaestus",
     "hermes",
-    "hestia",
     "iris",
     "melpomene",
     "metis",

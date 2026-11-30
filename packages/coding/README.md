@@ -48,7 +48,7 @@ OpenAI API model:
 | Agent | Ordered model chain |
 |-------|---------------------|
 | `coder` | Sonnet 5.5 → Codex Sol 6.2 → OpenAI Sol 6.2 → Gemini 4 Hydrogen → Bedrock GLM 5.3 |
-| `compact-coder` | Codex Luna → OpenAI Luna → Gemini 3.5 Flash-Lite → Haiku 5.5 → Bedrock Luna |
+| `compact-coder` | Codex Luna → OpenAI Luna → Bedrock Luna → Gemini 3.5 Flash-Lite → Haiku 5.5 |
 
 Sol 6.2 preserves coding quality when Sonnet is unavailable; Luna and Flash-Lite
 keep compaction inexpensive. Haiku 5.5 supplies a lower-cost Claude compaction

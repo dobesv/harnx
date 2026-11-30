@@ -3,9 +3,9 @@ role: compaction
 model: codex:gpt-6-luna
 model_fallbacks:
 - openai:gpt-6-luna
+- bedrock:us.openai.gpt-6-luna
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
-- bedrock:us.openai.gpt-6-luna
 version: '0.5.1'
 ---
 You are summarizing a conversation between a user and an AI deployment verification agent that assesses deployment readiness and produces Go/No-Go checklists for pull requests.
