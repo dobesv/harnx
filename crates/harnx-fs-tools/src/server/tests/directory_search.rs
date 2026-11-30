@@ -105,6 +105,7 @@ async fn test_read_file_summary_limited_on_pagination() {
                 tail_lines: None,
                 max_output_bytes: None,
                 line_numbers: None,
+                ..Default::default()
             },
             ResultStyle::Model,
         )

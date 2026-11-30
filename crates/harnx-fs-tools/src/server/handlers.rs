@@ -52,6 +52,7 @@ impl FsServer {
             history: Arc::new(HistoryManager::new()),
             repo_locks: Arc::new(Mutex::new(HashMap::new())),
             file_locks: Arc::new(Mutex::new(HashMap::new())),
+            structure_cache: Arc::default(),
         }
     }
 
@@ -459,6 +460,10 @@ impl FsServer {
             ));
         }
 
+        if params.is_structural() && metadata.len() > crate::structure::MAX_SOURCE_BYTES as u64 {
+            return tool_error("Structural reads are limited to 4 MiB files. Use ordinary content reads or search.");
+        }
+
         if metadata.len() > READ_MAX_FILE_BYTES {
             return tool_error(format!(
                 "File too large ({} bytes, max {}). Use offset/limit, tail, or search_files.",
@@ -470,6 +475,15 @@ impl FsServer {
         let bytes = std::fs::read(&path)
             .map_err(|err| internal_error(format!("failed to read '{}': {err}", params.path)))?;
 
+        if params.is_structural() {
+            return self.structural_read(&path, bytes, &params, style).await;
+        }
+        if params.max_depth.is_some() || params.byte_offset.is_some() {
+            return Err(invalid_params(
+                "max_depth requires view=outline; byte_offset requires select",
+            ));
+        }
+
         if let Some(result) = Self::try_read_image_content(&path, &bytes, &params.path) {
             return result;
         }
@@ -478,7 +492,16 @@ impl FsServer {
             return tool_error(format!("'{}' appears to be a binary file.", params.path));
         }
 
-        let text = Self::decode_file(&bytes, style);
+        Self::read_text_result(&bytes, &params, style)
+    }
+
+    // qual:allow(iosp) — Read orchestration preserves the existing common selection pipeline for both result styles.
+    fn read_text_result(
+        bytes: &[u8],
+        params: &ReadFileParams,
+        style: ResultStyle,
+    ) -> Result<CallToolResult, ErrorData> {
+        let text = Self::decode_file(bytes, style);
         let all_lines = Self::split_file_lines(&text, style);
 
         if all_lines.is_empty() {
@@ -496,11 +519,11 @@ impl FsServer {
         let mut notices = Vec::new();
 
         let (numbered_lines, shown_line_start, shown_line_end) =
-            Self::paginate_read_lines(&params, numbered_lines, &mut notices)?;
+            Self::paginate_read_lines(params, numbered_lines, &mut notices)?;
 
         if style == ResultStyle::Script {
             return Ok(script_read_result(
-                &params,
+                params,
                 ReadSelection {
                     lines: numbered_lines,
                     total_lines: total_matching_lines,
@@ -514,7 +537,7 @@ impl FsServer {
         }
 
         render_read_result(
-            &params,
+            params,
             numbered_lines,
             total_matching_lines,
             shown_line_start,

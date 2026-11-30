@@ -138,6 +138,7 @@ mod regex_replace;
 mod rollback;
 #[cfg(unix)]
 mod script_mutation;
+mod structural_read;
 mod write_attachment;
 mod write_bytes;
 mod write_ops;

@@ -222,7 +222,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec::<ReadFileParams>(
             "read",
-            "Read a text file with line numbers, pagination, grep filtering, and smart truncation. Prefer this tool over shell commands like sed, cat, head, tail. Use offset+limit to read specific line ranges instead of sed -n. Also reads local image files (PNG, JPEG, GIF, WebP, up to 5MB) and returns them as viewable images for vision-capable models — use this to view/inspect an image file by its path.",
+            "Read text with line pagination, regex filtering and output limits, or view local images (PNG/JPEG/GIF/WebP, up to 5 MiB). Use view=outline to discover sections/symbols and select to read one. Prefer this tool over shell cat/sed/head/tail.",
             true,
             tool_templates::READ_CALL,
         )

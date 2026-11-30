@@ -1,6 +1,6 @@
 //! The fields of each mapped tool's script-style result, for `help <tool>`.
 
-use harnx_toolset::output_field;
+use harnx_toolset::{output_field, output_nullable_field};
 use harnx_toolset::{ScriptOutput, ToolSpec};
 use serde_json::{json, Value};
 
@@ -67,6 +67,17 @@ pub(crate) fn read_schema() -> Value {
             "total_lines": output_field("integer", "lines in the whole file"),
             "start_line": output_field("integer", "first line returned, 1-based"),
             "end_line": output_field("integer", "last line returned"),
+            "language": output_field("string", "structural grammar used by an outline"),
+            "snapshot": output_field("string", "content and extraction version hash"),
+            "parse_complete": output_field("boolean", "whether syntax parsing and indexing completed; not semantic completeness"),
+            "complete": output_field("boolean", "whether this structural result is complete without omitted entries or bytes"),
+            "entries": list_of("object", "outline entries: id, name, qualified, kind, signature, depth, start/end_line, start/end_byte (end byte exclusive)"),
+            "total_entries": output_field("integer", "total indexed entries before depth and output limits"),
+            "omitted_entries": output_field("integer", "indexed entries outside this outline page, including depth exclusions"),
+            "next_offset": output_nullable_field("integer", "next outline entry offset, or null at end"),
+            "cache_hit": output_field("boolean", "whether an outline reused the in-process content index"),
+            "selected_id": output_field("string", "snapshot-bound identifier for the selected unit"),
+            "next_byte_offset": output_nullable_field("integer", "continue with select and byte_offset; null at end"),
         }
     })
 }
