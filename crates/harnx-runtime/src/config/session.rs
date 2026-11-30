@@ -10,6 +10,7 @@ pub use replay::{
     INTERRUPTED_TOOL_RESPONSE_ERROR, RUNTIME_NOTE_PREFIX,
 };
 
+mod earlier_results;
 mod input_append;
 pub(crate) use input_append::prepare_input;
 use input_append::{append_session_message, begin_turn};
@@ -551,12 +552,29 @@ pub fn echo_messages(session: &Session, input: &Input) -> String {
 /// back into inline `data:` URIs for transmission. Expansion is transient —
 /// it affects only the returned messages, never the stored session.
 pub fn build_messages(session: &Session, input: &Input) -> Result<Vec<Message>> {
+    build_request_messages(session, input, None)
+}
+
+/// [`build_messages`], with the large tool results compaction removed listed
+/// after the summary when `list_results` is set. Its value says whether the
+/// agent has the tool that reads one back.
+pub(crate) fn build_request_messages(
+    session: &Session,
+    input: &Input,
+    list_results: Option<bool>,
+) -> Result<Vec<Message>> {
     let mut messages = build_messages_inner(session, input)?;
     if let Some(summary) = session
         .compaction_summary
         .as_deref()
         .filter(|s| !s.is_empty())
     {
+        let earlier = list_results
+            .and_then(|history_tool| {
+                earlier_results::earlier_results_note(&session.compressed_messages, history_tool)
+            })
+            .map(|note| format!("\n\n{note}"))
+            .unwrap_or_default();
         // Request-only context, before the exact live suffix, including edit modes.
         // Archived rows differ before/after replay and must never be resurrected.
         let index = messages
@@ -568,7 +586,7 @@ pub fn build_messages(session: &Session, input: &Input) -> Result<Vec<Message>> 
             Message::new(
                 MessageRole::User,
                 MessageContent::Text(format!(
-                    "{RUNTIME_NOTE_PREFIX}Earlier conversation summary:\n\n{summary}"
+                    "{RUNTIME_NOTE_PREFIX}Earlier conversation summary:\n\n{summary}{earlier}"
                 )),
             ),
         );
@@ -2476,6 +2494,61 @@ type: clear
                 (MessageRole::User, "live question".into()),
                 (MessageRole::User, "next question".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn a_request_lists_archived_large_results_after_the_summary() {
+        let large = "x".repeat(harnx_core::loop_guard::RESULT_REPEAT_MIN_BYTES);
+        let call = crate::tool::ToolCall::new(
+            "fetch".to_string(),
+            serde_json::json!({"url": "https://example.test/a"}),
+            Some("call-1".to_string()),
+            None,
+        );
+        let round = crate::client::MessageContentToolCalls::new(
+            vec![crate::tool::ToolResult::new(call, serde_json::json!(large))],
+            String::new(),
+            None,
+        );
+        let mut session = test_session();
+        session.compressed_messages =
+            vec![Message::new(MessageRole::Tool, MessageContent::ToolCalls(round)).with_log_seq(7)];
+        session.compaction_summary = Some("PRIOR WORK SUMMARY".to_string());
+        let input = Input::new(
+            "next question".to_string(),
+            ("next question".to_string(), vec![]),
+            harnx_core::agent_config::AgentConfig::from_prompt(""),
+        );
+        let first_text = |list_results| {
+            let messages = super::build_request_messages(&session, &input, list_results).unwrap();
+            messages[0].content.to_text()
+        };
+
+        let listed = first_text(Some(true));
+        assert!(
+            listed.starts_with(&format!(
+                "{RUNTIME_NOTE_PREFIX}Earlier conversation summary:\n\nPRIOR WORK SUMMARY\n\n\
+                 Large tool results from before this summary"
+            )),
+            "{listed}"
+        );
+        assert!(
+            listed.contains(r#"read with {"index_min":6,"limit":2,"call_id":"call-1"}"#),
+            "{listed}"
+        );
+        // The same archive gives the same text, so the prompt cache holds.
+        assert_eq!(listed, first_text(Some(true)));
+        // With the setting off the summary stands alone, as before.
+        assert_eq!(
+            first_text(None),
+            format!("{RUNTIME_NOTE_PREFIX}Earlier conversation summary:\n\nPRIOR WORK SUMMARY")
+        );
+        assert_eq!(
+            first_text(None),
+            super::build_messages(&session, &input).unwrap()[0]
+                .content
+                .to_text()
         );
     }
 

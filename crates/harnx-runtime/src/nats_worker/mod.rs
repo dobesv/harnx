@@ -53,6 +53,7 @@ mod tool_result_budget;
 pub(crate) mod tool_supervisor;
 pub(crate) use daemon_background::tool_servers_for_view;
 pub(crate) use subagent_toolset::offline_registration as subagent_registration;
+pub(crate) use subagent_toolset::session_read;
 mod web_session_url;
 mod wind_up;
 

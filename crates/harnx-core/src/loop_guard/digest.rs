@@ -9,8 +9,78 @@ pub(crate) type Fingerprint = [u8; 32];
 /// workspace builds serde_json with `preserve_order`, and models emit the same
 /// arguments with their keys in a different order from call to call.
 pub(crate) fn fingerprint(value: &Value) -> Fingerprint {
-    let bytes = serde_json::to_vec(&sorted(value)).expect("a JSON value always serializes");
-    Sha256::digest(&bytes).into()
+    fingerprint_sized(value).0
+}
+
+/// A hasher that also counts what it is fed.
+#[derive(Default)]
+struct SizedHasher {
+    hasher: Sha256,
+    bytes: usize,
+}
+
+impl std::io::Write for SizedHasher {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(bytes);
+        self.bytes += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`fingerprint`] plus the size of the canonical JSON it hashed, which is
+/// how large the value is wherever its key order lands. The JSON is hashed
+/// as it is written, so a large result is never held a second time.
+pub(crate) fn fingerprint_sized(value: &Value) -> (Fingerprint, usize) {
+    let mut sized = SizedHasher::default();
+    // A JSON value always serializes and this writer never fails, so there
+    // is no error to act on.
+    serde_json::to_writer(&mut sized, &sorted(value)).ok();
+    (sized.hasher.finalize().into(), sized.bytes)
+}
+
+/// A tool call's identity: its name and its arguments, whatever their key
+/// order.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct CallKey {
+    name: String,
+    arguments: Fingerprint,
+}
+
+impl CallKey {
+    pub(crate) fn of(call: &crate::tool::ToolCall) -> Self {
+        Self {
+            name: call.name.clone(),
+            arguments: fingerprint(&call.arguments),
+        }
+    }
+}
+
+pub(crate) fn to_hex(fingerprint: &Fingerprint) -> String {
+    fingerprint
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+const HEX_RADIX: u32 = 16;
+const HEX_DIGITS_PER_BYTE: usize = 2;
+
+pub(crate) fn from_hex(hex: &str) -> Option<Fingerprint> {
+    let mut out = Fingerprint::default();
+    if hex.len() != out.len() * HEX_DIGITS_PER_BYTE || !hex.is_ascii() {
+        return None;
+    }
+    for (byte, pair) in out
+        .iter_mut()
+        .zip(hex.as_bytes().chunks(HEX_DIGITS_PER_BYTE))
+    {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, HEX_RADIX).ok()?;
+    }
+    Some(out)
 }
 
 fn sorted(value: &Value) -> Value {
@@ -60,6 +130,19 @@ mod tests {
         let a = json!({"outer": {"b": 1, "a": [{"y": 2, "x": 1}]}});
         let b: Value = serde_json::from_str(r#"{"outer":{"a":[{"x":1,"y":2}],"b":1}}"#).unwrap();
         assert_eq!(fingerprint(&a), fingerprint(&b));
+    }
+
+    #[test]
+    fn hex_round_trips_and_rejects_other_text() {
+        let print = fingerprint(&json!({"a": 1}));
+        assert_eq!(from_hex(&to_hex(&print)), Some(print));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn the_size_is_that_of_the_canonical_json() {
+        assert_eq!(fingerprint_sized(&json!({"b": 1, "a": "xy"})).1, 16);
     }
 
     #[test]

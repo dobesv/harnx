@@ -172,6 +172,7 @@ impl Config {
         if let Some(Some(v)) = read_env_bool(&get_env_name("loop_detection")) {
             self.loop_detection.tool_calls = v;
             self.loop_detection.output = v;
+            self.loop_detection.repeated_results = v;
         }
     }
 }
@@ -400,6 +401,7 @@ mod tests {
 
         assert!(!config.loop_detection.tool_calls);
         assert!(!config.loop_detection.output);
+        assert!(!config.loop_detection.repeated_results);
     }
 
     #[test]
@@ -412,5 +414,6 @@ mod tests {
 
         assert!(config.loop_detection.tool_calls);
         assert!(config.loop_detection.output);
+        assert!(config.loop_detection.repeated_results);
     }
 }

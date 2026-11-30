@@ -297,8 +297,11 @@ hook, each returns the tool's direct-call result, a dict with a `content` list.
 
 For a structured result, a call returns what the tool's Bash command prints
 with `-o json` as a Python value. For example,
-`tools.harnx_agent_session_history_read()` returns a list of rows, or the
-value selected by `jaq` when supplied. `tools.harnx_read_session_meta()` and
+`tools.harnx_agent_session_history_read()` returns a dict holding one bounded
+page of the session's log: the matching entries under `events` (the `jaq`
+output instead, when one is given), with `truncated`, `next_index` and
+`omitted_ranges` saying what the page left out and where to continue.
+`tools.harnx_read_session_meta()` and
 `tools.harnx_write_session_meta(...)` return dicts. Run `help <tool>` to see
 the declared fields under `FIELDS (-o json)`.
 

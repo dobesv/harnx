@@ -1,12 +1,13 @@
-//! The `ToolProvider` half of the session-history tool: its declaration,
-//! argument parsing and the provider that resolves the active session's
-//! NATS log at call time. Pure query core lives in the parent module.
+//! The `ToolProvider` half of the session-history tool: its declaration and
+//! the provider that reads the active session's NATS log at call time. The
+//! request itself is parsed and fitted in the sibling `read` module.
 
-use super::{query_entries_with_jaq, HistoryQuery, TOOL_NAME};
+use super::read::HistoryRead;
+use super::TOOL_NAME;
+use crate::nats_worker::session_read::{self, LoadedWindow, ResolvedRead};
 use crate::{config::GlobalConfig, tool::session_json_output, ScriptShape};
 use async_trait::async_trait;
 use harnx_core::abort::AbortSignal;
-use harnx_core::session::SessionLogEntry;
 use harnx_core::tool::{
     JsonSchema, NoopToolProgress, ToolCallOrigin, ToolDeclaration, ToolError, ToolProgress,
     ToolProvider, ToolProviderOutput,
@@ -14,30 +15,23 @@ use harnx_core::tool::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+const DESCRIPTION: &str = "Read this session's own history log, including detail dropped by \
+compaction. Filter by entry index range, types, tool name or a text regex, or pass call_id to read \
+one earlier tool call or its result on its own; jaq can reshape the page's events. The result is \
+bounded: one page {events: [{index, type, text, complete}], truncated, next_index, omitted_ranges, \
+...} that fits max_output_bytes, where text is the entry as YAML and a long entry is cut to its \
+first and last lines. When truncated is true, continue with index_min set to next_index. To read \
+text an entry left out, pass entry_index and byte_offset from an omitted_ranges item (its \
+entry_index and start) or from continuation, with the same call_id if the page was read with one.";
+
 // qual:api — re-exported as crate::session_history::tool_declaration for callers building the tool's declaration (tests and the tool wiring).
 /// Build the tool declaration (name, description, JSON-schema parameters).
 pub fn tool_declaration() -> ToolDeclaration {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "index_min": {"type": "integer", "description": "Minimum log entry seq (inclusive)."},
-            "index_max": {"type": "integer", "description": "Maximum log entry seq (inclusive)."},
-            "type": {"type": "string", "description": "Filter by entry type: message, tool_calls, tool_results, sub_agent_started, handoff_committed, hitl_approval_requested, hitl_approval_decision, compress, data_urls, clear, cancel, error, turn_end, admission_closed, edit_entries, rewind, unknown."},
-            "tool_name": {"type": "string", "description": "Keep only entries referencing this tool name."},
-            "text_regex": {"type": "string", "description": "Keep entries whose rendered text matches this regular expression."},
-            "limit": {"type": "integer", "description": "Maximum number of rows to return."},
-            "jaq": {"type": "string", "description": "Optional jq/jaq expression applied to the array of matched rows for arbitrary filtering or projection. Invalid expressions return an error."}
-        }
-    });
     ToolDeclaration {
         prompt: None,
         name: TOOL_NAME.to_string(),
-        description: "Search this session's own history log, including detail dropped by compaction. \
-Filter by entry index range, type, tool name, or a text regex; optionally refine with a jaq expression. \
-Returns a JSON array of matching log entries (seq, type, text, tool names)."
-            .to_string(),
-        parameters: serde_json::from_value::<JsonSchema>(schema)
-            .expect("session-history tool schema is valid"),
+        description: DESCRIPTION.to_string(),
+        parameters: JsonSchema::new(parameters_schema()),
         mcp_tool_name: None,
         mcp_server_name: None,
         call_template: None,
@@ -48,29 +42,34 @@ Returns a JSON array of matching log entries (seq, type, text, tool names)."
     }
 }
 
-/// Parse the tool-call arguments JSON into a `HistoryQuery`.
-pub(super) fn parse_query(arguments: &Value) -> HistoryQuery {
-    let s = |k: &str| {
-        arguments
-            .get(k)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    };
-    let u = |k: &str| {
-        arguments
-            .get(k)
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-    };
-    HistoryQuery {
-        index_min: u("index_min"),
-        index_max: u("index_max"),
-        entry_type: s("type"),
-        tool_name: s("tool_name"),
-        text_regex: s("text_regex"),
-        limit: u("limit"),
-        jaq: s("jaq"),
-    }
+/// The reader's own properties, flat, plus the two this tool adds. Scalars
+/// and arrays of scalars only, so the schema has a strict-mode form and every
+/// parameter is a plain flag in a script.
+fn parameters_schema() -> Value {
+    let mut properties = session_read::read_properties();
+    properties.insert(
+        "call_id".to_string(),
+        json!({
+            "type": "string",
+            "description": "Keep only the tool_calls and tool_results entries that reference \
+this tool call id, each reduced to that one call or result. Pass index_min as well when you know \
+where the call is. With entry_index and byte_offset, the offset refers to the reduced entry's text."
+        }),
+    );
+    properties.insert(
+        "jaq".to_string(),
+        json!({
+            "type": "string",
+            "description": "jq/jaq expression applied to the page's events array; its output \
+replaces events. An invalid expression is an error, and so is output that takes the result over \
+max_output_bytes. Cannot be combined with entry_index and byte_offset."
+        }),
+    );
+    json!({
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": false
+    })
 }
 
 /// `ToolProvider` for the session-history tool. Resolves the active session's
@@ -85,12 +84,15 @@ impl SessionHistoryProvider {
     }
 
     pub(crate) fn script_shape() -> ScriptShape {
-        // A jaq projection can return any JSON value, not just an array.
+        // No field list: a jaq projection can put any JSON value in `events`,
+        // and a continuation returns one entry's text instead of a page.
         ScriptShape {
             output: Some(harnx_toolset::ScriptOutput {
                 summary: Some(
-                    "JSON array of matching entries (seq, type, optional text, tool_names, role), \
-                     or the JSON value produced by --jaq."
+                    "JSON object: one bounded page of matching entries, with events (index, \
+                     type, text, complete), truncated, next_index and omitted_ranges. --jaq \
+                     replaces events with its output. With --entry-index and --byte-offset, \
+                     one entry's text and where to continue."
                         .to_string(),
                 ),
                 ..Default::default()
@@ -99,10 +101,13 @@ impl SessionHistoryProvider {
         }
     }
 
-    async fn load_entries(
+    /// Load only the part of the active session's log the request addresses:
+    /// one physically capped scan, or the single entry a continuation names.
+    async fn load_window(
         &self,
+        read: &ResolvedRead,
         abort: &AbortSignal,
-    ) -> Result<Vec<(u64, SessionLogEntry)>, ToolError> {
+    ) -> Result<LoadedWindow, ToolError> {
         let (config, name, cluster) = {
             let guard = self.config.read();
             let session = guard
@@ -118,9 +123,10 @@ impl SessionHistoryProvider {
         };
         let operation = async {
             let jetstream = config.nats_jetstream(&cluster).await?;
-            crate::nats_session_log::NatsSessionLog::new(jetstream, name)
-                .load_events_async()
+            let log = crate::nats_session_log::NatsSessionLog::new(jetstream, name);
+            session_read::load_read_window(&log, read)
                 .await
+                .map_err(|message| anyhow::anyhow!(message))
         };
         tokio::select! {
             _ = harnx_core::abort::wait_abort_signal(abort) => {
@@ -133,6 +139,10 @@ impl SessionHistoryProvider {
             }
         }
     }
+}
+
+fn recoverable(message: String) -> ToolError {
+    ToolError::Recoverable(anyhow::anyhow!(message))
 }
 
 #[async_trait]
@@ -169,15 +179,10 @@ impl ToolProvider for SessionHistoryProvider {
         abort: &AbortSignal,
         _progress: Arc<dyn ToolProgress>,
     ) -> Result<ToolProviderOutput, ToolError> {
-        let entries: Vec<_> = self
-            .load_entries(abort)
-            .await?
-            .into_iter()
-            .map(|(seq, entry)| (seq as usize, entry))
-            .collect();
-        let rows = query_entries_with_jaq(&entries, &parse_query(&arguments))
-            .map_err(ToolError::Recoverable)?;
-        Ok(session_json_output(rows, origin.structured_result))
+        let request = HistoryRead::parse(arguments).map_err(recoverable)?;
+        let window = self.load_window(request.resolved(), abort).await?;
+        let page = request.page(window).map_err(recoverable)?;
+        Ok(session_json_output(page, origin.structured_result))
     }
 }
 

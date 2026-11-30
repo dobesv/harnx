@@ -1,10 +1,15 @@
 //! Applies the tool-repetition guard to one tool round: decides which calls
-//! run, notes results that repeat, and reports a stop.
+//! run, notes results that repeat, replaces a result the model already has
+//! from before a compaction with a pointer to it, and reports a stop.
 
 use crate::config::{GlobalConfig, Input};
 use crate::tool::{ToolCall, ToolEvalContext, ToolResult};
 use harnx_core::event::{AgentEvent, NoticeEvent};
-use harnx_core::loop_guard::{append_note, RepetitionTerminal, ToolRepeatGuard, ToolRepeatVerdict};
+use harnx_core::loop_guard::{
+    append_note, EarlierResult, GuardModes, RepetitionTerminal, ResultVerdict, ToolRepeatGuard,
+    ToolRepeatVerdict,
+};
+use harnx_core::message::{Message, MessageContent};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
@@ -26,16 +31,27 @@ pub(crate) fn begin_round<'a>(
     guard: Option<&'a Mutex<ToolRepeatGuard>>,
     config: &GlobalConfig,
     input: &Input,
+    eval: &ToolEvalContext,
 ) -> Option<&'a Mutex<ToolRepeatGuard>> {
-    let enabled = config
+    let detection = config
         .read()
         .loop_detection
-        .resolve(input.agent().loop_detection())
-        .tool_calls;
-    let guard = guard.filter(|_| enabled)?;
+        .resolve(input.agent().loop_detection());
+    let modes = GuardModes {
+        tool_calls: detection.tool_calls,
+        repeated_results: detection.repeated_results,
+        // A pointer is only an answer for an agent that can follow it.
+        pointers: eval
+            .allowed_tool_names
+            .contains(crate::session_history::TOOL_NAME),
+    };
+    let guard = guard.filter(|_| modes.tool_calls || modes.repeated_results)?;
     let user_message_arrived = input.injected_user_text().is_some();
     let marker = compaction_marker(config);
-    guard.lock().begin_round(user_message_arrived, marker);
+    let mut state = guard.lock();
+    state.configure(modes);
+    state.begin_round(user_message_arrived, marker);
+    drop(state);
     Some(guard)
 }
 
@@ -78,22 +94,32 @@ pub(crate) fn screen_round(
     Screened::Proceed { to_eval, refused }
 }
 
+/// A finished round: its results, and the stop when the round was one too
+/// many that returned only results the model already has.
+pub(crate) struct FinishedRound {
+    pub(crate) results: Vec<ToolResult>,
+    pub(crate) stop: Option<RepetitionTerminal>,
+}
+
 /// Record executed results, note the ones that repeat, and merge in the
 /// refusals in the order the model requested the calls.
 pub(crate) fn finish_round(
     guard: Option<&Mutex<ToolRepeatGuard>>,
+    config: &GlobalConfig,
     mut results: Vec<ToolResult>,
     refused: Vec<ToolResult>,
     calls: &[ToolCall],
-) -> Vec<ToolResult> {
-    if let Some(guard) = guard {
-        note_repeats(&mut guard.lock(), &mut results);
+) -> FinishedRound {
+    let stop = guard.and_then(|guard| {
+        let mut guard = guard.lock();
+        note_repeats(&mut guard, config, &mut results);
+        guard.end_round()
+    });
+    if !refused.is_empty() {
+        results.extend(refused);
+        results = order_by_calls(results, calls);
     }
-    if refused.is_empty() {
-        return results;
-    }
-    results.extend(refused);
-    order_by_calls(results, calls)
+    FinishedRound { results, stop }
 }
 
 /// The result every call in a stopped round gets.
@@ -105,20 +131,66 @@ pub(crate) fn stopped_output(terminal: &RepetitionTerminal) -> serde_json::Value
     })
 }
 
-fn note_repeats(guard: &mut ToolRepeatGuard, results: &mut [ToolResult]) {
+fn note_repeats(guard: &mut ToolRepeatGuard, config: &GlobalConfig, results: &mut [ToolResult]) {
     let now = chrono::Utc::now();
     for result in results {
-        let Some(note) = guard.record(&result.call, &result.output, now) else {
-            continue;
+        // Both judge the result as the tool returned it.
+        let note = guard.record(&result.call, &result.output, now);
+        let verdict = guard.record_result(&result.call, &result.output);
+        let text = match verdict {
+            ResultVerdict::Pointer(earlier) => {
+                let pointer = earlier.pointer_output(entry_of(config, &earlier));
+                let text = harnx_core::loop_guard::pointer_note(&pointer)
+                    .unwrap_or_default()
+                    .to_string();
+                result.output = pointer;
+                // The body's images and other parts go with it.
+                result.content.clear();
+                text
+            }
+            ResultVerdict::Reread(earlier) => {
+                let text = earlier.reread_note(entry_of(config, &earlier), guard.pointers());
+                append_note(&mut result.output, &text);
+                text
+            }
+            _ => match note {
+                Some(note) => {
+                    let text = note.text();
+                    append_note(&mut result.output, &text);
+                    text
+                }
+                None => continue,
+            },
         };
-        let text = note.text();
         // The engine already emitted this result to the UI, so show the note
         // live as a notice; the persisted result carries it too.
         harnx_core::sink::emit_agent_event(AgentEvent::Notice(NoticeEvent::Warning(format!(
             "{}: {text}",
             result.call.name
         ))));
-        append_note(&mut result.output, &text);
+    }
+}
+
+// The log entry holding the earlier call, so the model can read from there.
+fn entry_of(config: &GlobalConfig, earlier: &EarlierResult) -> Option<usize> {
+    let id = earlier.call_id.as_deref()?;
+    let guard = config.read();
+    let session = guard.session.as_ref()?;
+    session
+        .compressed_messages
+        .iter()
+        .chain(&session.messages)
+        .find(|message| holds_call(message, id))
+        .and_then(|message| message.log_seq)
+}
+
+fn holds_call(message: &Message, id: &str) -> bool {
+    match &message.content {
+        MessageContent::ToolCalls(round) => round
+            .tool_results
+            .iter()
+            .any(|result| result.call.id.as_deref() == Some(id)),
+        _ => false,
     }
 }
 
@@ -163,8 +235,12 @@ mod tests {
             ToolResult::new(call("a"), json!("a")),
         ];
         let refused = vec![ToolResult::new(call("b"), json!({"loop_guard": "refused"}))];
-        let merged = finish_round(None, executed, refused, &calls);
-        let ids: Vec<_> = merged.iter().map(|r| r.call.id.clone().unwrap()).collect();
+        let merged = finish_round(None, &GlobalConfig::default(), executed, refused, &calls);
+        let ids: Vec<_> = merged
+            .results
+            .iter()
+            .map(|r| r.call.id.clone().unwrap())
+            .collect();
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
@@ -175,9 +251,83 @@ mod tests {
             ToolResult::new(call("b"), json!("b")),
             ToolResult::new(call("a"), json!("a")),
         ];
-        let kept = finish_round(None, executed, vec![], &calls);
-        let ids: Vec<_> = kept.iter().map(|r| r.call.id.clone().unwrap()).collect();
+        let kept = finish_round(None, &GlobalConfig::default(), executed, vec![], &calls);
+        let ids: Vec<_> = kept
+            .results
+            .iter()
+            .map(|r| r.call.id.clone().unwrap())
+            .collect();
         assert_eq!(ids, ["b", "a"]);
+    }
+
+    /// A large result, as a tool would return it.
+    fn body() -> serde_json::Value {
+        json!("x".repeat(harnx_core::loop_guard::RESULT_REPEAT_MIN_BYTES))
+    }
+
+    /// Run one response holding `call` through `finish_round`.
+    fn finish_one(
+        guard: &Mutex<ToolRepeatGuard>,
+        config: &GlobalConfig,
+        id: &str,
+    ) -> FinishedRound {
+        let executed = vec![ToolResult::new(call(id), body())];
+        finish_round(Some(guard), config, executed, vec![], &[call(id)])
+    }
+
+    #[test]
+    fn a_result_from_before_a_compaction_is_noted_then_pointed_to_then_stops_the_turn() {
+        let config = GlobalConfig::default();
+        let guard = Mutex::new(ToolRepeatGuard::default());
+        guard.lock().configure(GuardModes {
+            pointers: true,
+            ..GuardModes::default()
+        });
+        guard.lock().begin_round(false, 0);
+        assert_eq!(finish_one(&guard, &config, "a").results[0].output, body());
+
+        guard.lock().begin_round(false, 3);
+        let reread = finish_one(&guard, &config, "b");
+        let note = reread.results[0].output.as_str().unwrap();
+        assert!(note.starts_with(body().as_str().unwrap()));
+        assert!(
+            note.contains("[harnx] Same result as before compaction"),
+            "{note}"
+        );
+        assert!(reread.stop.is_none());
+
+        guard.lock().begin_round(false, 6);
+        // The first pointer, then two more requests for the same result.
+        for id in ["c", "d", "e"] {
+            let pointed = finish_one(&guard, &config, id);
+            assert_eq!(pointed.results[0].output["loop_guard"], json!("unchanged"));
+            assert_eq!(pointed.results[0].output["earlier_call_id"], json!("b"));
+            assert!(pointed.stop.is_none());
+        }
+        let stop = finish_one(&guard, &config, "f")
+            .stop
+            .expect("asking a third time for a pointed result stops");
+        assert_eq!(
+            stop.source,
+            harnx_core::loop_guard::RepetitionSource::RepeatedResults
+        );
+    }
+
+    #[test]
+    fn with_repeated_results_off_the_result_is_left_alone() {
+        let config = GlobalConfig::default();
+        let guard = Mutex::new(ToolRepeatGuard::default());
+        guard.lock().configure(GuardModes {
+            tool_calls: false,
+            repeated_results: false,
+            pointers: true,
+        });
+        for marker in [0, 3, 6, 9, 12] {
+            guard.lock().begin_round(false, marker);
+            let finished = finish_one(&guard, &config, "a");
+            assert_eq!(finished.results[0].output, body());
+            assert!(finished.stop.is_none());
+        }
     }
 
     async fn eval_context(config: &GlobalConfig) -> ToolEvalContext {
