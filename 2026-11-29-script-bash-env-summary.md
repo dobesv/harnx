@@ -20,7 +20,8 @@ Issue #3103: any text an inner tool needs had to be written inside the `bash` sc
 - `cargo nextest run` over the 19 packages `cargo xtask affected` selected, after rebasing onto `main`: all 7,283 passed. An earlier run before the rebase failed once on `bashkit_backend::tests::host::python_host_wait_observes_inclusive_deadline_and_cancellation`, a 2–3 s deadline test whose only change was an added `env: Default::default()` line; it passed 20/20 under `--stress-count=20` and in the later full run.
 - The 17 added or changed tests: 20/20 under `--stress-count=20`.
 - `cargo xtask quality` against the base: no findings added. `scripts/check_changesets.py`: OK.
-- Independent review by Gemini (`gemini-4-hydrogen`) through Open Code Review over the 14 production files: no findings.
+- Independent review by Gemini (`gemini-4-hydrogen`) through Open Code Review over the 14 production files: no findings. It ran before the #3110 re-integration, whose edits were small and were not re-reviewed.
+- After rebasing onto #3110: build, fmt, clippy clean; all 7,304 tests in the 19 affected packages passed; the quality gate added no findings and resolved one.
 - New tests: `ScriptEnv` validation; values with quotes, backticks, `$`, newlines reach Bash, plain Python and the tool-prelude Python unchanged; the provider passes values to inner tool arguments and rejects bad env before running anything; the call template shows names and sizes; the env schema stays strict in `openai_strict`.
 
 ## Decisions
@@ -33,6 +34,7 @@ Issue #3103: any text an inner tool needs had to be written inside the `bash` sc
 - **The call template replaces the YAML fallback for every `bash` call, not just calls with env.** Decided by the agent; the template shows the script as code plus the output options, following `bash_exec`'s template.
 - **Reloaded TUI history keeps the YAML fallback.** Frontends never synthesize the `bash` declaration, so history rows don't get the template; this predates the change and was left out of scope by the agent.
 - **The guide was trimmed by leaning on what a model already knows about Bash.** Asked for by the developer after the env line pushed the guide over its token cap; the cuts were chosen by the agent. The builtin list, added on purpose in #2621, is the largest cut; a missing command costs the model an exit 127. The test cap went from 1,500 to 1,100.
+- **Waited for #3110 and re-integrated on top of it rather than opening the PR first.** Decided by the developer, since #3110 moved the script guide into system-prompt instructions and edited the same declaration. After the rebase the agent renamed the guide's "this tool's env" to "the bash tool's env parameter", pointed the `script` parameter's description at the code mode instructions instead of "this tool's description", corrected the agent docs on where the guide now lives, and moved the parameter schema into `bash_parameters()` to keep `synthesize_bash_declaration` under rustqual's function-length limit.
 - **Out of scope:** flat scalar inputs for the session tools' object parameters (`--wait` and similar), whether the model learns user-supplied attachment CIDs, and mounting plan documents. Deferred by the agent.
 
 ## Learnings
