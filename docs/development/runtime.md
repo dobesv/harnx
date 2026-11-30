@@ -36,9 +36,11 @@ escalates:
   call's third refusal. A model sends a response's calls before it sees any
   of their results, so two refusals within one response do not end the turn
   (`ToolRepeatGuard::begin_batch`).
-- The guard lives on `AgentLoopContext`, one per turn, and resets when a user
-  or parent message arrives mid-loop (`input.injected_user_text()`) or the
-  session is compacted (the length of `compressed_messages` changes). It never
+- The guard lives on `AgentLoopContext`, one per turn. A user or parent message
+  arriving mid-loop (`input.injected_user_text()`) resets all of it. A
+  compaction (the length of `compressed_messages` changes) resets the count of
+  identical calls only (`ToolRepeatGuard::compacted`); the record of results
+  described under "Results repeated across compactions" carries on. It never
   reads the log.
 - A call refused in a round that also defers for human (HITL) approval is not
   persisted as refused, and the continuation starts with a fresh guard, so
@@ -50,8 +52,9 @@ escalates:
   marker and then that one. The sub-agent tool and the CLI one-shot turn the
   result into `TerminationKind::Repetition`.
 - `loop_detection.tool_calls` (global or agent front matter) and
-  `HARNX_LOOP_DETECTION=0` turn it off. The variable sets both global values,
-  `tool_calls` and `output`, and an agent's front matter can override either,
+  `HARNX_LOOP_DETECTION=0` turn it off. The variable sets all three global
+  values, `tool_calls`, `output` and `repeated_results`, and an agent's front
+  matter can override each,
   so an agent whose front matter sets `tool_calls: true` still has this guard
   on. `harnx dump session <agent> <id> --check-loop-detection` replays a stored
   session through the same guard, and also reports the saved replies the
@@ -80,6 +83,81 @@ escalates:
   more characters of one repeated unit trips the output guard, described
   below, in the same way: vary the text, or set
   `loop_detection.output = false` in the test's config.
+
+#### Results repeated across compactions
+
+A summary keeps little of a large tool result, so an agent asks for it again
+after compaction, the context fills, and the session compacts again. Librarian
+sessions did this 6 to 14 times in ten minutes. The count of identical calls
+cannot see it, because it starts over at each compaction. `ResultRepeatGuard`
+(`harnx_core::loop_guard::result_repeat`), a field of `ToolRepeatGuard`, keeps
+its state through a compaction instead. `loop_detection.repeated_results`
+switches it and the list below.
+
+- Results are compared by content alone (`fingerprint_sized` of the output),
+  not by call. The repeats in real sessions used different arguments for the
+  same content, such as another `max_length` on the same URL.
+- Only results of `RESULT_REPEAT_MIN_BYTES` (8 KiB) or more are tracked, at
+  most `RESULT_REPEAT_MAX_TRACKED` per turn, so status polls and small reads
+  are never touched. A result this turn has not seen since the last compaction
+  is `Fresh`, even when it repeats: that is the call guard's business.
+- The first time content from before a compaction comes back, it is returned
+  in full with a note (`ResultVerdict::Reread`). After that it is replaced by
+  a pointer (`EarlierResult::pointer_output`, `"loop_guard": "unchanged"`)
+  carrying the arguments that read the earlier result with
+  `harnx_agent_session_history_read`. `tool_loop_guard::begin_round` allows
+  pointers only when that tool is in the round's `allowed_tool_names`; an agent
+  without it always gets the body, because a pointer it cannot follow is a
+  refusal.
+- Three responses in a row that only ask again for results already pointed to
+  end the turn (`POINTER_ROUNDS_BEFORE_STOP`, `RepetitionSource::RepeatedResults`).
+  A first pointer does not count. Counting every pointer ended a replayed
+  review session after three first-time pointers to three different notes,
+  before the agent had been told anything twice. The stop is raised after the
+  round's results are persisted (`FinishedRound::stop` in
+  `execute_tool_round_with_persistence`), so the transcript holds the pointers
+  it follows.
+- A stored pointer carries `sha256` and `bytes` so the replay knows which
+  content the tool returned. Keep both when changing the pointer's shape.
+- Each request after a compaction lists the large archived results after the
+  summary (`config/session/earlier_results.rs`, called from
+  `config::input::build_messages`). The list is derived from
+  `compressed_messages` on every request and never written to the log. It must
+  come out the same for every request of a turn, or the provider's prompt
+  cache breaks at the summary: it dedupes by call id, because a round one
+  compaction keeps is archived again by the next, and `lists_earlier_results`
+  answers "has the history tool" from the same tool selection each time.
+- `harnx_agent_session_history_read` reads through the reader `session_load`
+  uses for a child session (`session_history/read.rs` over
+  `nats_worker::session_read`), so one call returns a page that fits
+  `max_output_bytes` and scans one capped window of the log. It used to cap
+  rows only and return every matching entry in full: 250 to 830 KB a call,
+  which forced the next compaction, whose note then sent the agent back to the
+  same tool. Its `call_id` parameter is a pre-pass that reduces each matching
+  entry to one call or result before the fit, so byte ranges and continuation
+  offsets refer to the reduced text. Keep the tool's parameters the reader's
+  own property definitions (`read_properties`), and keep any new way of
+  returning log text behind the same byte budget.
+- The arguments a pointer or list line gives start one entry before
+  `Message::log_seq` (`read_arguments`), and select by `call_id`. A live
+  message records the log's entry count before its own append.
+- The replay (`--check-loop-detection`) runs the same guard and has to start
+  over only where a live turn does. It skips `ToolCalls` entries whose call ids
+  were all seen, because compaction logs kept rounds again and every kept
+  round would otherwise read as a repeat after its own compaction. Of the
+  user-role rows only a new prompt resets it: a re-logged prompt and a
+  runtime-note row (reserved id) are ignored, as the live guard never sees
+  them as messages. `Compress` is the compaction; a manual compaction's
+  `CompactRequest` and `CompactResult` restart only the count of identical
+  calls. A stored pointer counts as an execution of its call with the content
+  it names (`record_stored_pointer`), and a result that got a pointer or a
+  repeated-result note reports no call-repeat note, matching `note_repeats`.
+- The guard sees the model's own tool calls. A fetch inside a `bash` script
+  is an inner call it never sees, and the script's result differs every time,
+  so re-fetching through scripts is not caught.
+- A mock tool in a test that returns the same 8 KiB or more across a
+  compaction gets a note and then pointers. Vary the result or set
+  `loop_detection.repeated_results = false`.
 
 #### Output guard
 

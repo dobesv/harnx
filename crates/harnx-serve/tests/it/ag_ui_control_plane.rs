@@ -569,7 +569,7 @@ async fn e2e_success_criterion_10_sse_stream_includes_tool_call_events() {
                         None,
                         vec![ToolCall::new(
                             "harnx_agent_session_history_read".to_string(),
-                            json!({"entry_type": "message", "limit": 5}),
+                            json!({"types": ["message"], "limit": 5}),
                             Some("history-1".to_string()),
                             None,
                         )],
@@ -647,7 +647,7 @@ async fn e2e_success_criterion_10_sse_stream_includes_tool_call_events() {
         "expected one executed tool result"
     );
     assert!(
-        seen_tool_results[0].contains("[]"),
+        seen_tool_results[0].contains(r#"\"events\":[]"#),
         "new NATS session history should initially be empty: {}",
         seen_tool_results[0]
     );
@@ -685,7 +685,7 @@ async fn e2e_success_criterion_10_sse_stream_includes_tool_call_events() {
     assert_eq!(args["toolCallId"], "history-1");
     assert_eq!(
         args["delta"],
-        json!({"entry_type": "message", "limit": 5}).to_string()
+        json!({"types": ["message"], "limit": 5}).to_string()
     );
     assert_eq!(end["toolCallId"], "history-1");
     assert_eq!(result["toolCallId"], "history-1");
@@ -694,7 +694,7 @@ async fn e2e_success_criterion_10_sse_stream_includes_tool_call_events() {
         result["content"]
             .as_str()
             .unwrap_or_default()
-            .contains("[]"),
+            .contains(r#"\"events\":[]"#),
         "tool result should surface built-in tool execution output: {result}"
     );
 }

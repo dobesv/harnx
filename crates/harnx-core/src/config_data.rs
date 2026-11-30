@@ -39,6 +39,10 @@ pub struct LoopDetectionConfig {
     /// Stop, retry and finally end a response, streamed or not, whose answer
     /// or thinking keeps repeating the same text.
     pub output: bool,
+    /// After a compaction, list the large tool results it removed, return a
+    /// result the model was already sent again as a pointer to the earlier
+    /// one, and end a turn that keeps asking only for such results.
+    pub repeated_results: bool,
 }
 
 impl Default for LoopDetectionConfig {
@@ -46,6 +50,7 @@ impl Default for LoopDetectionConfig {
         Self {
             tool_calls: true,
             output: true,
+            repeated_results: true,
         }
     }
 }
@@ -57,6 +62,7 @@ impl LoopDetectionConfig {
         Self {
             tool_calls: agent.tool_calls.unwrap_or(self.tool_calls),
             output: agent.output.unwrap_or(self.output),
+            repeated_results: agent.repeated_results.unwrap_or(self.repeated_results),
         }
     }
 }
@@ -70,6 +76,8 @@ pub struct LoopDetectionOverride {
     pub tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeated_results: Option<bool>,
 }
 
 // =============================================================================
@@ -536,22 +544,19 @@ mod loop_detection_tests {
     fn an_agent_override_wins_field_by_field() {
         let global = LoopDetectionConfig {
             tool_calls: false,
-            output: true,
+            ..LoopDetectionConfig::default()
         };
         assert!(
             global
                 .resolve(Some(&LoopDetectionOverride {
                     tool_calls: Some(true),
-                    output: None,
+                    ..LoopDetectionOverride::default()
                 }))
                 .tool_calls
         );
         assert!(
             !global
-                .resolve(Some(&LoopDetectionOverride {
-                    tool_calls: None,
-                    output: None,
-                }))
+                .resolve(Some(&LoopDetectionOverride::default()))
                 .tool_calls
         );
         assert!(!global.resolve(None).tool_calls);
@@ -565,8 +570,8 @@ mod loop_detection_tests {
         assert!(data.loop_detection.tool_calls);
         assert!(!data.loop_detection.output);
         let resolved = global.resolve(Some(&LoopDetectionOverride {
-            tool_calls: None,
             output: Some(false),
+            ..LoopDetectionOverride::default()
         }));
         assert!(resolved.tool_calls);
         assert!(!resolved.output);

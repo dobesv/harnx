@@ -1207,6 +1207,7 @@ mod tests {
     mod input_persistence_tests;
     mod overflow_tests;
     mod preflight_failure_tests;
+    mod repeated_results_tests;
     mod tool_loop_guard_tests;
 
     use super::*;

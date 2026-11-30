@@ -3,14 +3,17 @@
 //! tool-call guard and its saved replies through the repeated-output rule.
 
 use super::output_repeat::{detect_in_text, OutputChannel, RepeatedTail};
-use super::tool_repeat::{strip_note, ToolRepeatGuard, ToolRepeatVerdict};
+use super::result_repeat::ResultVerdict;
+use super::tool_repeat::{strip_note, GuardModes, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict};
 use crate::message::MessageRole;
+use crate::runtime_note::is_reserved_message_id;
+use crate::safety::format_size;
 use crate::session::{SessionLogEntry, ToolOutput};
 use crate::tool::ToolCall;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// How the live guard would have reacted to a call.
@@ -24,6 +27,16 @@ pub enum LoopCheckEventKind {
     Refusal,
     /// The live run would have ended the turn at this call.
     Stop,
+    /// The call returned a large result the model already had from before a
+    /// compaction. The live run returns it in full once more, with a note.
+    RepeatedResult,
+    /// The same again later: the live run returns a pointer to the earlier
+    /// result instead of the body.
+    Pointer,
+    /// The live run would have ended the turn after this call, because
+    /// several responses in a row only asked again for results it had
+    /// already pointed to.
+    NoProgressStop,
 }
 
 /// One call the live guard would have reacted to.
@@ -37,8 +50,29 @@ pub struct LoopCheckEvent {
     pub tool: String,
     pub arguments: Value,
     /// Identical calls with identical results the guard counted in its window
-    /// when it reacted.
+    /// when it reacted. For a no-progress stop, the responses in a row that
+    /// only asked again for results already pointed to.
     pub count: usize,
+    /// Size of the repeated result, for the events about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+}
+
+/// What the session's large tool results did across its compactions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ResultStats {
+    pub compactions: usize,
+    /// Results large enough to be compared across compactions.
+    pub tracked: usize,
+    /// Results the model already had from before a compaction, returned in
+    /// full again.
+    pub repeated: usize,
+    pub repeated_bytes: usize,
+    /// Results a live run returns as pointers, and the bytes it leaves out.
+    pub pointers: usize,
+    pub pointer_bytes: usize,
+    /// Calls that returned different content than before a compaction.
+    pub changed: usize,
 }
 
 /// A saved reply the live output guard would have stopped.
@@ -121,6 +155,7 @@ pub struct LoopCheckReport {
     /// Saved replies the output guard would have stopped. A stream the live
     /// guard stopped was never saved, so it cannot appear here.
     pub output_events: Vec<OutputCheckEvent>,
+    pub results: ResultStats,
 }
 
 impl LoopCheckReport {
@@ -145,10 +180,20 @@ impl LoopCheckReport {
             let time = format_time(event.timestamp);
             let what = kind_label(event.kind);
             let arguments: String = event.arguments.to_string().chars().take(120).collect();
+            let detail = match (event.kind, event.bytes) {
+                (LoopCheckEventKind::NoProgressStop, _) => {
+                    format!(
+                        "{} responses in a row only asked again for results already pointed to",
+                        event.count
+                    )
+                }
+                (_, Some(bytes)) => format!("{} already sent", format_size(bytes)),
+                (_, None) => format!("{} identical", event.count),
+            };
             let _ = writeln!(
                 out,
-                "seq {} {time} {what}: {} {arguments} ({} identical)",
-                event.seq, event.tool, event.count
+                "seq {} {time} {what}: {} {arguments} ({detail})",
+                event.seq, event.tool
             );
         }
     }
@@ -174,6 +219,20 @@ impl LoopCheckReport {
             self.count(LoopCheckEventKind::Refusal),
             self.count(LoopCheckEventKind::Stop),
         );
+        let results = &self.results;
+        let _ = writeln!(
+            out,
+            "{} large results over {} compactions: {} repeated from before a compaction ({}), \
+             {} of them as pointers ({} left out), {} changed, {} no-progress stops.",
+            results.tracked,
+            results.compactions,
+            results.repeated + results.pointers,
+            format_size(results.repeated_bytes + results.pointer_bytes),
+            results.pointers,
+            format_size(results.pointer_bytes),
+            results.changed,
+            self.count(LoopCheckEventKind::NoProgressStop),
+        );
         let answers = self
             .output_events
             .iter()
@@ -192,7 +251,9 @@ impl LoopCheckReport {
             "Replay limits: after a refusal the real session may have run the call and gone on, \
              so later events may differ from a live run; after a stop the replay skips to the \
              next turn; a response stopped for repeating itself was never saved, so only saved \
-             replies are checked for repeated output.\n",
+             replies are checked for repeated output; repeated results are judged as if the \
+             agent could read earlier results back, and results inside a `bash` script are not \
+             seen.\n",
         );
     }
 }
@@ -209,7 +270,9 @@ fn kind_label(kind: LoopCheckEventKind) -> &'static str {
     match kind {
         LoopCheckEventKind::Note => "note",
         LoopCheckEventKind::Refusal => "refused",
-        LoopCheckEventKind::Stop => "turn stopped",
+        LoopCheckEventKind::Stop | LoopCheckEventKind::NoProgressStop => "turn stopped",
+        LoopCheckEventKind::RepeatedResult => "repeated result",
+        LoopCheckEventKind::Pointer => "pointer",
     }
 }
 
@@ -222,10 +285,15 @@ fn channel_label(channel: OutputChannel) -> &'static str {
 }
 
 /// Replay `entries` (as returned by `apply_log_mutations_nats`). The guard
-/// resets where the live one does: each user message, each compaction, and
-/// each turn end.
+/// resets where the live one does: each user message and each turn end. A
+/// compaction starts the count of identical calls over and keeps the record
+/// of which results the model was sent.
 pub fn check_session(entries: &[(u64, SessionLogEntry)]) -> LoopCheckReport {
     let mut replay = Replay::default();
+    replay.guard.configure(GuardModes {
+        pointers: true,
+        ..GuardModes::default()
+    });
     for (seq, entry) in entries {
         replay.apply(*seq, entry);
     }
@@ -256,6 +324,9 @@ struct Replay {
     guard: ToolRepeatGuard,
     // Calls the guard let through, waiting for their result by call id.
     pending: HashMap<String, LoggedCall>,
+    // Compaction logs the messages it keeps a second time, with their ids.
+    seen_messages: HashSet<String>,
+    seen_calls: HashSet<String>,
     stopped: bool,
     clock: Option<DateTime<Utc>>,
     report: LoopCheckReport,
@@ -266,14 +337,19 @@ impl Replay {
         match entry {
             SessionLogEntry::Message {
                 role: MessageRole::User,
+                id,
                 ..
-            }
-            | SessionLogEntry::TurnEnd { .. }
+            } => self.user_message(id.as_deref()),
+            SessionLogEntry::TurnEnd { .. }
             | SessionLogEntry::Error { .. }
-            | SessionLogEntry::Cancel { .. }
-            | SessionLogEntry::Compress { .. }
-            | SessionLogEntry::CompactRequest { .. }
-            | SessionLogEntry::CompactResult { .. } => self.restart(),
+            | SessionLogEntry::Cancel { .. } => self.restart(),
+            SessionLogEntry::Compress { .. } => self.compacted(),
+            // A manual compaction's request and receipt sit around its
+            // `Compress`. The live guard sees one compaction, which keeps
+            // the record of results.
+            SessionLogEntry::CompactRequest { .. } | SessionLogEntry::CompactResult { .. } => {
+                self.restart_calls()
+            }
             SessionLogEntry::Message {
                 role: MessageRole::Assistant,
                 content,
@@ -296,10 +372,53 @@ impl Replay {
         }
     }
 
+    fn user_message(&mut self, id: Option<&str>) {
+        if self.is_new_prompt(id) {
+            self.restart();
+        }
+    }
+
+    fn compacted(&mut self) {
+        self.report.results.compactions += 1;
+        self.guard.compacted();
+        self.restart_round();
+    }
+
     fn restart(&mut self) {
         self.guard.reset();
+        self.restart_round();
+    }
+
+    // The count of identical calls starts over; the record of results stays.
+    fn restart_calls(&mut self) {
+        self.guard.restart_calls();
+        self.restart_round();
+    }
+
+    fn restart_round(&mut self) {
         self.pending.clear();
         self.stopped = false;
+    }
+
+    // Whether a user-role entry is the user or a parent saying something
+    // new, the only kind the live guard starts over for. A message compaction
+    // kept and logged again is not, and neither is a note harnx added. An
+    // entry without an id is from a log too old to tell, and counts as a
+    // prompt, as it always did.
+    fn is_new_prompt(&mut self, id: Option<&str>) -> bool {
+        let Some(id) = id else {
+            return true;
+        };
+        self.seen_messages.insert(id.to_string()) && !is_reserved_message_id(id)
+    }
+
+    // A round compaction kept is logged again under the ids it already had.
+    fn relogged(&mut self, calls: &[ToolCall]) -> bool {
+        let mut fresh = false;
+        for id in calls.iter().filter_map(|call| call.id.as_ref()) {
+            fresh |= self.seen_calls.insert(id.clone());
+        }
+        !fresh && calls.iter().any(|call| call.id.is_some())
     }
 
     // An entry without a timestamp takes the previous one, so a gap in the log
@@ -311,6 +430,9 @@ impl Replay {
     }
 
     fn calls(&mut self, seq: u64, calls: &[ToolCall], timestamp: Option<DateTime<Utc>>) {
+        if self.relogged(calls) {
+            return;
+        }
         let at = self.now(timestamp);
         self.report.tool_calls += calls.len();
         // One entry holds the calls of one model response.
@@ -335,14 +457,11 @@ impl Replay {
         match verdict {
             ToolRepeatVerdict::Run => self.await_result(logged),
             ToolRepeatVerdict::Refuse(refusal) => {
-                self.push(logged, LoopCheckEventKind::Refusal, refusal.count)
+                self.push(&logged, LoopCheckEventKind::Refusal, refusal.count, None)
             }
             ToolRepeatVerdict::Stop(terminal) => {
-                self.push(
-                    logged,
-                    LoopCheckEventKind::Stop,
-                    terminal.count.unwrap_or_default(),
-                );
+                let count = terminal.count.unwrap_or_default();
+                self.push(&logged, LoopCheckEventKind::Stop, count, None);
                 // The live guard runs no call of a stopped round, not even
                 // those decided before the stop.
                 self.pending.clear();
@@ -360,27 +479,91 @@ impl Replay {
     }
 
     fn results(&mut self, results: &[ToolOutput]) {
+        let mut last = None;
         for result in results {
             let Some(logged) = result.id.as_ref().and_then(|id| self.pending.remove(id)) else {
                 continue;
             };
-            let Some(output) = tool_output(&result.output) else {
+            let Some((note, verdict)) = self.record(&logged, &result.output) else {
                 continue;
             };
-            if let Some(note) = self.guard.record(&logged.call, &output, logged.at) {
-                self.push(logged, LoopCheckEventKind::Note, note.count);
+            // A live run sends one thing about a result: the pointer or the
+            // repeated-result note when there is one, else the repeat note.
+            let replaced = matches!(
+                verdict,
+                ResultVerdict::Pointer(_) | ResultVerdict::Reread(_)
+            );
+            if let Some(note) = note.filter(|_| !replaced) {
+                self.push(&logged, LoopCheckEventKind::Note, note.count, None);
+            }
+            self.result_verdict(&logged, verdict);
+            last = Some(logged);
+        }
+        let stop = self.guard.end_round();
+        if let (Some(terminal), Some(logged)) = (stop, last) {
+            let rounds = terminal.count.unwrap_or_default();
+            self.push(&logged, LoopCheckEventKind::NoProgressStop, rounds, None);
+            self.pending.clear();
+            self.stopped = true;
+        }
+    }
+
+    // Both guards' view of one stored result. `None` for a call the live
+    // guard refused or stopped: it never ran. A stored pointer says which
+    // content the tool returned.
+    fn record(
+        &mut self,
+        logged: &LoggedCall,
+        stored: &Value,
+    ) -> Option<(Option<RepeatNote>, ResultVerdict)> {
+        match tool_output(stored) {
+            Some(output) => {
+                let note = self.guard.record(&logged.call, &output, logged.at);
+                Some((note, self.guard.record_result(&logged.call, &output)))
+            }
+            None => self
+                .guard
+                .record_stored_pointer(&logged.call, stored, logged.at),
+        }
+    }
+
+    fn result_verdict(&mut self, logged: &LoggedCall, verdict: ResultVerdict) {
+        let stats = &mut self.report.results;
+        if verdict != ResultVerdict::Untracked {
+            stats.tracked += 1;
+        }
+        match verdict {
+            ResultVerdict::Untracked | ResultVerdict::Fresh => {}
+            ResultVerdict::Changed => stats.changed += 1,
+            ResultVerdict::Reread(earlier) => {
+                stats.repeated += 1;
+                stats.repeated_bytes += earlier.bytes;
+                let kind = LoopCheckEventKind::RepeatedResult;
+                self.push(logged, kind, 0, Some(earlier.bytes));
+            }
+            ResultVerdict::Pointer(earlier) => {
+                stats.pointers += 1;
+                stats.pointer_bytes += earlier.bytes;
+                self.push(logged, LoopCheckEventKind::Pointer, 0, Some(earlier.bytes));
             }
         }
     }
 
-    fn push(&mut self, logged: LoggedCall, kind: LoopCheckEventKind, count: usize) {
+    fn push(
+        &mut self,
+        logged: &LoggedCall,
+        kind: LoopCheckEventKind,
+        count: usize,
+        bytes: Option<usize>,
+    ) {
         self.report.events.push(LoopCheckEvent {
             seq: logged.seq,
             timestamp: (logged.at != DateTime::<Utc>::MIN_UTC).then_some(logged.at),
             kind,
-            tool: logged.call.name,
-            arguments: logged.call.arguments,
+            tool: logged.call.name.clone(),
+            arguments: logged.call.arguments.clone(),
             count,
+            bytes,
         });
     }
 
@@ -524,11 +707,17 @@ mod tests {
         assert!(text.contains("refused: fs_read"));
         assert!(text.contains("6 tool calls: 3 notes, 1 refusals, 1 stops."));
         // A session recorded with the guard on did not run its refused calls.
+        assert!(text.contains(
+            "0 large results over 0 compactions: 0 repeated from before a compaction (0B), \
+             0 of them as pointers (0B left out), 0 changed, 0 no-progress stops.\n"
+        ));
         assert!(text.ends_with(
             "Replay limits: after a refusal the real session may have run the call and gone on, \
              so later events may differ from a live run; after a stop the replay skips to the \
              next turn; a response stopped for repeating itself was never saved, so only saved \
-             replies are checked for repeated output.\n"
+             replies are checked for repeated output; repeated results are judged as if the \
+             agent could read earlier results back, and results inside a `bash` script are not \
+             seen.\n"
         ));
     }
 
@@ -877,6 +1066,7 @@ mod tests {
                 tool: "fs_read".into(),
                 arguments: json!({"path": "x".repeat(500)}),
                 count: 2,
+                bytes: None,
             }],
             ..Default::default()
         };
@@ -1003,5 +1193,193 @@ mod tests {
         assert!(report
             .render_text()
             .contains("0 repeated outputs (0 answer, 0 thinking)."));
+    }
+    fn prompt(id: &str) -> SessionLogEntry {
+        SessionLogEntry::Message {
+            id: Some(id.to_string()),
+            role: MessageRole::User,
+            content: MessageContent::Text("research it".to_string()),
+            timestamp: at(0),
+            fence_token: None,
+        }
+    }
+
+    /// A source large enough for the result guard to track.
+    fn source(seed: &str) -> Value {
+        let text = seed.repeat(crate::loop_guard::RESULT_REPEAT_MIN_BYTES);
+        json!({"content": [{"type": "text", "text": text}]})
+    }
+
+    fn compress() -> SessionLogEntry {
+        SessionLogEntry::Compress {
+            prompt: "summary".into(),
+        }
+    }
+
+    /// A turn that reads the same source again after each of two compactions,
+    /// then keeps asking. `stored` is what the log holds for the reads after
+    /// the second compaction.
+    fn research_loop(stored: impl Fn(&str) -> Value) -> Vec<(u64, SessionLogEntry)> {
+        let mut entries = vec![(0, prompt("u1"))];
+        push_read(&mut entries, "c1", 0, source("a"));
+        push_entry(&mut entries, compress());
+        // Compaction logs what it keeps again: the prompt and the last round.
+        push_entry(&mut entries, prompt("u1"));
+        push_read(&mut entries, "c1", 0, source("a"));
+        push_read(&mut entries, "c2", 700, source("a"));
+        push_entry(&mut entries, compress());
+        for (i, id) in ["c3", "c4", "c5", "c6", "c7"].into_iter().enumerate() {
+            push_read(&mut entries, id, 1400 + 700 * i as i64, stored(id));
+        }
+        entries
+    }
+
+    #[test]
+    fn a_source_read_again_after_each_compaction_becomes_a_pointer_and_then_a_stop() {
+        let report = check_session(&research_loop(|_| source("a")));
+        assert_eq!(
+            kinds(&report),
+            [
+                LoopCheckEventKind::RepeatedResult,
+                // The first pointer tells the model where the body is.
+                LoopCheckEventKind::Pointer,
+                LoopCheckEventKind::Pointer,
+                LoopCheckEventKind::Pointer,
+                LoopCheckEventKind::Pointer,
+                LoopCheckEventKind::NoProgressStop,
+            ]
+        );
+        // The re-logged round is not a second call, and nothing after the
+        // stop is judged.
+        assert_eq!(report.tool_calls, 7);
+        let bytes = report.events[0].bytes.unwrap();
+        assert_eq!(
+            report.results,
+            ResultStats {
+                compactions: 2,
+                tracked: 6,
+                repeated: 1,
+                repeated_bytes: bytes,
+                pointers: 4,
+                pointer_bytes: 4 * bytes,
+                changed: 0,
+            }
+        );
+        let text = report.render_text();
+        assert!(text.contains("pointer: fs_read"), "{text}");
+        assert!(
+            text.contains("(3 responses in a row only asked again for results already pointed to)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("6 large results over 2 compactions: 5 repeated"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_log_that_already_holds_pointers_replays_the_same_way() {
+        let plain = check_session(&research_loop(|_| source("a")));
+        let earlier = crate::loop_guard::EarlierResult {
+            call_id: Some("c2".into()),
+            tool: "fs_read".into(),
+            bytes: plain.events[0].bytes.unwrap(),
+            sha256: crate::loop_guard::digest::to_hex(
+                &crate::loop_guard::digest::fingerprint_sized(&source("a")).0,
+            ),
+        };
+        let guarded = check_session(&research_loop(|_| earlier.pointer_output(Some(7))));
+        assert_eq!(kinds(&guarded), kinds(&plain));
+        assert_eq!(guarded.results, plain.results);
+    }
+
+    #[test]
+    fn a_changed_source_and_a_new_prompt_are_not_repeats() {
+        let mut entries = vec![(0, prompt("u1"))];
+        push_read(&mut entries, "c1", 0, source("a"));
+        push_entry(&mut entries, compress());
+        push_read(&mut entries, "c2", 700, source("b"));
+        // A note harnx adds mid-turn is not a new instruction.
+        push_entry(
+            &mut entries,
+            prompt(&crate::runtime_note::new_runtime_note_message_id()),
+        );
+        push_read(&mut entries, "c3", 1400, source("a"));
+        push_entry(&mut entries, compress());
+        push_entry(&mut entries, prompt("u2"));
+        push_read(&mut entries, "c4", 2100, source("a"));
+        let report = check_session(&entries);
+        assert_eq!(kinds(&report), [LoopCheckEventKind::RepeatedResult]);
+        assert_eq!(report.events[0].seq, 7);
+        assert_eq!(report.results.changed, 1);
+        assert_eq!(report.results.tracked, 4);
+    }
+    #[test]
+    fn a_manual_compaction_keeps_the_record_of_results() {
+        let mut entries = vec![(0, prompt("u1"))];
+        push_read(&mut entries, "c1", 0, source("a"));
+        push_entry(&mut entries, SessionLogEntry::compact_request("m1", None));
+        push_entry(&mut entries, compress());
+        push_entry(
+            &mut entries,
+            SessionLogEntry::compact_result("m1", CompactOutcome::Compacted),
+        );
+        push_read(&mut entries, "c2", 700, source("a"));
+        let report = check_session(&entries);
+        assert_eq!(kinds(&report), [LoopCheckEventKind::RepeatedResult]);
+        assert_eq!(report.results.compactions, 1);
+    }
+
+    #[test]
+    fn a_runtime_note_does_not_start_the_count_of_identical_calls_over() {
+        let mut entries = vec![(0, prompt("u1"))];
+        push_rounds(&mut entries, "before", 3, Some(0));
+        // The live guard never sees a note harnx adds as a message.
+        let note = prompt(&crate::runtime_note::new_runtime_note_message_id());
+        push_entry(&mut entries, note);
+        push_rounds(&mut entries, "after", 3, Some(6));
+        let report = check_session(&entries);
+        assert_eq!(report.count(LoopCheckEventKind::Refusal), 1);
+        assert_eq!(report.count(LoopCheckEventKind::Stop), 1);
+    }
+
+    #[test]
+    fn a_pointer_replaces_the_repeat_note_and_still_counts_as_an_execution() {
+        let print = crate::loop_guard::digest::fingerprint_sized(&source("a"));
+        let earlier = crate::loop_guard::EarlierResult {
+            call_id: Some("c2".into()),
+            tool: "fs_read".into(),
+            bytes: print.1,
+            sha256: crate::loop_guard::digest::to_hex(&print.0),
+        };
+        // The log of a guarded turn: after the second compaction every read
+        // of a.rs is stored as a pointer, and a small read of another file
+        // sits between them, so no three responses in a row are only pointers.
+        let mut entries = vec![(0, prompt("u1"))];
+        push_read(&mut entries, "c1", 0, source("a"));
+        push_entry(&mut entries, compress());
+        push_read(&mut entries, "c2", 10, source("a"));
+        push_entry(&mut entries, compress());
+        for i in 0..6i64 {
+            let id = format!("p{i}");
+            push_read(&mut entries, &id, 20 + 4 * i, earlier.pointer_output(None));
+            let other = format!("o{i}");
+            push_response(
+                &mut entries,
+                vec![read_of(&other, &format!("b{i}.rs"))],
+                22 + 4 * i,
+                vec![(&other, json!("small"))],
+            );
+        }
+        let report = check_session(&entries);
+        // The pointers carry no repeat note, as live, but each is an
+        // execution of the same call with the same result, so the fifth and
+        // sixth are refused. Another call ran between them, so the second
+        // refusal does not end the turn.
+        assert_eq!(report.count(LoopCheckEventKind::Note), 0);
+        assert_eq!(report.count(LoopCheckEventKind::Pointer), 4);
+        assert_eq!(report.count(LoopCheckEventKind::Refusal), 2);
+        assert_eq!(report.count(LoopCheckEventKind::Stop), 0);
+        assert_eq!(report.count(LoopCheckEventKind::NoProgressStop), 0);
     }
 }

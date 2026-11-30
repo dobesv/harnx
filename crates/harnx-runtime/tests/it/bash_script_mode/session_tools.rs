@@ -87,11 +87,11 @@ async fn bash_session_tools_pipe_payloads_in_all_output_modes() -> Result<()> {
     let stdout = session
         .stdout(
             r#"set -o pipefail
-harnx_agent_session_history_read | jq -r '.[0].text'
-harnx_agent_session_history_read -o text | jq -r '.[0].role'
-harnx_agent_session_history_read -o json | jq -r '.[0].type'
-harnx_agent_session_history_read --jaq '.[0].text' -o json | jq -r .
-harnx_agent_session_history_read --jaq null -o json
+harnx_agent_session_history_read | jq -r '.events[0].text' | grep -c 'content: seeded message'
+harnx_agent_session_history_read -o text | jq -r '.events[0].index'
+harnx_agent_session_history_read --types message --limit 1 -o json | jq -r '.events[0].type'
+harnx_agent_session_history_read --jaq '.[0].type' -o json | jq -r .events
+harnx_agent_session_history_read --jaq null -o json | jq -c '[.events, .truncated]'
 harnx_read_session_meta | jq -r .session_id
 harnx_read_session_meta -o text | jq -r .session_id
 harnx_read_session_meta -o json | jq -r .session_id
@@ -104,11 +104,11 @@ harnx_read_session_meta | jq -r '.properties.labels.value | join(",")'"#,
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            "seeded message",
-            "user",
+            "1",
+            "1",
             "message",
-            "seeded message",
-            "null",
+            "message",
+            "[null,false]",
             SESSION_ID,
             SESSION_ID,
             SESSION_ID,
@@ -127,11 +127,14 @@ async fn bash_python_session_tools_return_lists_and_dicts() -> Result<()> {
     let stdout = session
         .stdout(
             r#"python3 - <<'PY'
-rows = tools.harnx_agent_session_history_read()
-assert isinstance(rows, list)
-assert rows[0]['text'] == 'seeded message'
-assert tools.harnx_agent_session_history_read(jaq='length') == 1
-assert tools.harnx_agent_session_history_read(jaq='null') is None
+page = tools.harnx_agent_session_history_read()
+assert isinstance(page, dict)
+assert page['truncated'] is False
+assert [event['index'] for event in page['events']] == [1]
+assert 'content: seeded message' in page['events'][0]['text']
+assert tools.harnx_agent_session_history_read(jaq='length')['events'] == 1
+assert tools.harnx_agent_session_history_read(jaq='null')['events'] is None
+assert tools.harnx_agent_session_history_read(types=['tool_calls'])['events'] == []
 written = tools.harnx_write_session_meta(add_labels=['python'])
 assert isinstance(written, dict)
 assert written['properties']['labels']['value'] == ['python']
@@ -177,7 +180,7 @@ async fn bash_help_describes_session_tool_results() -> Result<()> {
         .split_once("\nOUTPUT\n")
         .context("history help output")?;
     assert!(
-        output.contains("JSON array") && output.contains("--jaq"),
+        output.contains("JSON object") && output.contains("--jaq"),
         "{stdout}"
     );
     assert!(!output.contains("FIELDS (-o json)"), "{stdout}");
