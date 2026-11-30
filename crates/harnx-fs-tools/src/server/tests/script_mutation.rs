@@ -276,21 +276,28 @@ async fn a_script_write_outside_a_repository_has_no_diff_field() {
 #[tokio::test]
 async fn a_direct_write_reports_the_level_it_was_asked_for() {
     let table = [
+        (None, 2, Some("1 file changed")),
         (Some(DiffLevel::None), 1, None),
         (Some(DiffLevel::Summary), 2, Some("1 file changed")),
         (Some(DiffLevel::Files), 2, Some("tracked.txt")),
         (Some(DiffLevel::Full), 2, Some("```diff")),
     ];
     for (level, blocks, expect) in table {
-        let dir = committed_repo("old value\n");
-        let path = path_string(&dir.path().join("tracked.txt"));
-        let server = make_server(dir.path());
-        let result = call_write_tool(&server, "edit", &path, level, ResultStyle::Model).await;
-        assert_eq!(result.content.len(), blocks, "{level:?}");
-        assert!(result.structured_content.is_none());
-        if let Some(expect) = expect {
-            let diff = &result.content[1].as_text().unwrap().text;
-            assert!(diff.contains(expect), "{level:?}: {diff}");
+        for tool in ["write", "edit", "insert", "re_replace"] {
+            let dir = committed_repo("old value\n");
+            let path = path_string(&dir.path().join("tracked.txt"));
+            let server = make_server(dir.path());
+            let result = call_write_tool(&server, tool, &path, level, ResultStyle::Model).await;
+            assert_eq!(result.content.len(), blocks, "{tool}: {level:?}");
+            assert!(result.structured_content.is_none());
+            if let Some(expect) = expect {
+                let diff = &result.content[1].as_text().unwrap().text;
+                assert!(diff.contains(expect), "{tool}: {level:?}: {diff}");
+                if level.is_none() {
+                    assert_eq!(diff.lines().count(), 1, "{tool}: {diff}");
+                    assert!(!diff.contains("new value"), "{tool}: {diff}");
+                }
+            }
         }
     }
 }
@@ -402,4 +409,25 @@ async fn a_binary_change_is_undone_with_a_binary_patch() {
         String::from_utf8_lossy(&undo.stderr)
     );
     assert_eq!(std::fs::read(&binary).unwrap(), original);
+}
+
+#[tokio::test]
+async fn a_direct_large_write_from_empty_does_not_echo_the_file() {
+    let dir = committed_repo("");
+    let server = make_server(dir.path());
+    let path = path_string(&dir.path().join("tracked.txt"));
+    let body = "new file payload\n".repeat(2_000);
+    let result = server
+        .invoke_tool_value(
+            "write",
+            json!({"path": path, "content": body}),
+            ResultStyle::Model,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    let encoded = serde_json::to_string(&result).unwrap();
+    assert!(!encoded.contains("new file payload"), "{encoded}");
+    assert!(encoded.len() < 2_000, "{encoded}");
+    assert!(encoded.contains("2000 insertions(+)"), "{encoded}");
 }
