@@ -95,6 +95,13 @@ distinct from CLI subcommands. Use `prompt` as the canonical syntax for piped
 stdin and file-only input as well. Bare stdin and file-only forms remain
 supported for compatibility.
 
+Harnx reads stdin only when no prompt text is given. Prompt arguments leave
+stdin unread, so a caller that keeps stdin open, such as an agent's shell tool,
+a CI step or `ssh`, doesn't block. It also means `cat data.txt | harnx prompt
+explain` sends just `explain`; attach data with `-f` instead. When harnx does
+read the prompt from stdin and nothing arrives within five seconds, it says on
+stderr what it is waiting for.
+
 For a normal one-shot prompt, Harnx writes the root agent and session heading
 to stderr after creating the session. Delegations also write a start line, a
 running status line every 10 seconds, and an immediate done or failed line.
