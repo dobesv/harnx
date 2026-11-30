@@ -808,6 +808,7 @@ mod tests {
 
     fn declaration(name: &str, template: Option<&str>) -> ToolDeclaration {
         ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: String::new(),
             parameters: Default::default(),

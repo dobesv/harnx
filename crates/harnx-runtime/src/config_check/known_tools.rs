@@ -111,6 +111,7 @@ pub(super) fn registration(
     tools: Vec<ToolSpec>,
 ) -> Registration {
     Registration {
+        instructions_template: None,
         package: server.package.clone(),
         config: server.name.clone(),
         server: name.to_string(),

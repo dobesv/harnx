@@ -40,6 +40,7 @@ Existing section links are kept here; each link opens the topic page.
   - <a id="script-mode-tools-bash_tools"></a>[Script Mode Tools (`bash_tools`)](agents/tools.md#script-mode-tools-bash_tools)
     - <a id="configuration-and-semantics"></a>[Configuration and Semantics](agents/tools.md#configuration-and-semantics)
     - <a id="execution-environment"></a>[Execution Environment](agents/tools.md#execution-environment)
+  - <a id="shared-tool-instructions"></a>[Shared Tool Instructions](agents/tools.md#shared-tool-instructions)
   - <a id="attachment-tools"></a>[Attachment Tools](agents/tools.md#attachment-tools)
   - <a id="session-metadata-tools"></a>[Session Metadata Tools](agents/tools.md#session-metadata-tools)
 - <a id="agent-patches-patches"></a>[Agent Patches (`patches`)](agents/patches.md#agent-patches-patches)

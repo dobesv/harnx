@@ -178,6 +178,7 @@ fn history(
     result_template: Option<String>,
 ) -> Vec<TranscriptItem> {
     let declaration = ToolDeclaration {
+        prompt: None,
         name: "lookup".into(),
         description: String::new(),
         parameters: Default::default(),

@@ -1031,6 +1031,7 @@ const TARGET_AGENTS: [&str; 11] = [
 /// Synthetic sandbox_connect tool declaration for testing.
 fn sandbox_connect_tool() -> ToolDeclaration {
     ToolDeclaration {
+        prompt: None,
         name: "sandbox_connect".to_string(),
         description: "Connect to sandbox".to_string(),
         parameters: Default::default(),
@@ -1276,7 +1277,7 @@ fn compaction_prompts_contain_shared_request_reply_instruction() {
         .for_each(|path| assert_compaction_prompt_contains_phrases(path));
 }
 
-/// Agents that integrate the shared async-delegation protocol. Every one of
+/// Agents that integrate the shared async-delegation policy. Every one of
 /// them must resolve the `{{async_delegation}}` include and select the
 /// send/wait/load tools for each of its delegation targets.
 const ASYNC_DELEGATION_AGENTS: [&str; 16] = [
@@ -1302,23 +1303,17 @@ const ASYNC_DELEGATION_AGENTS: [&str; 16] = [
 /// that resolves the include contains it exactly once; a duplicate include
 /// renders it twice, and an unresolved one (or a missing protocol) renders it
 /// zero times.
-const ASYNC_DELEGATION_HEADING: &str = "Async Sub-Agent Delegation (session_send / session_wait)";
+const ASYNC_DELEGATION_HEADING: &str = "# Async Sub-Agent Delegation";
 
-/// Semantic phrases the shared async-delegation protocol must contribute to
-/// every integrating agent's rendered prompt: preferred 240-second soft wait,
-/// inherited hard policy, durable handle, re-wait safety, explicit
-/// next_index→read.index_min paging, and cancellation only when the tool is
-/// available.
-const ASYNC_DELEGATION_PHRASES: [&str; 9] = [
+/// Pantheon owns orchestration preferences; the runtime owns the shared tool
+/// contract (covered by nats_tool_provider::prompt_tests against native specs).
+const ASYNC_DELEGATION_PHRASES: [&str; 6] = [
     "Send with `wait: {}` to wait up to 240 seconds",
-    "hard execution deadline stays inherited from the target agent's policy",
-    "durable handle: `session_id` + `prompt_id`",
-    "the child's final reply is in `response`",
-    "Repeated waits recover the same result and never consume it",
-    "returned `next_index` as `read.index_min`",
-    "If a `{agent}_session_cancel` tool is available to you",
-    "Soft wait expiry alone never stops the child",
-    "`{agent}_session_prompt` remains fully supported for synchronous delegation",
+    "Harnx supplies the session-tool contract once in the system prompt",
+    "Never invent a shortened run limit",
+    "repeat 240-second waits until it finishes",
+    "Read new messages before waiting again",
+    "through its own endpoint",
 ];
 
 /// Every session tool name the pantheon worker registers per configured agent,
@@ -1433,6 +1428,7 @@ fn worker_session_declarations(agents_dir: &Path) -> Vec<ToolDeclaration> {
     for stem in agent_stems(agents_dir, &mut scratch) {
         for tool in SESSION_TOOL_SUFFIXES {
             declarations.push(ToolDeclaration {
+                prompt: None,
                 name: format!("{stem}_{tool}"),
                 description: "subagent session tool".to_string(),
                 parameters: Default::default(),
@@ -1453,7 +1449,7 @@ fn worker_session_declarations(agents_dir: &Path) -> Vec<ToolDeclaration> {
 /// delegation guidance (review B1): for every integrating agent, the
 /// production selector must pick send/wait/load for each declared prompt
 /// target without granting unrequested cancellation, and the production
-/// renderer must expand the shared protocol with no unresolved or
+/// renderer must expand the package policy with no unresolved or
 /// duplicated include.
 #[test]
 fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agents() {
@@ -1514,9 +1510,8 @@ fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agent
 /// Fragment hygiene for the shared async-delegation include (review B1):
 /// like the sandbox fragments it must stay pure markdown — no Jinja tags —
 /// and keep the policy anchors the integrating agents inherit verbatim.
-/// The sandbox fragment's forbidden-term list does not apply here: this
-/// fragment must say the wait never *extends* the deadline and that a soft
-/// *expiry* never cancels the child, so async-specific checks replace it.
+/// The runtime now supplies protocol details, so this fragment checks only
+/// Pantheon's orchestration preferences and avoids repeating that contract.
 #[test]
 fn shared_async_delegation_fragment_is_pure_markdown_and_policy_aligned() {
     let Some(workspace_root) = workspace_root() else {

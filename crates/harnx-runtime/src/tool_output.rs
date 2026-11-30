@@ -28,6 +28,7 @@ impl ToolOutputFormat {
 pub fn tool_declaration_value(tool: &ToolDeclaration) -> Value {
     // Exhaustive destructuring makes new declaration fields a compile error here.
     let ToolDeclaration {
+        prompt: _,
         name,
         description,
         parameters,
@@ -111,6 +112,7 @@ mod tests {
 
     fn declaration() -> ToolDeclaration {
         ToolDeclaration {
+            prompt: None,
             name: "fs.inspect".into(),
             description: "Inspect nested input.\nKeeps the complete schema.".into(),
             parameters: JsonSchema::new(json!({

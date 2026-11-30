@@ -49,7 +49,11 @@ pub fn map_upstream_tool(tool: &rmcp::model::Tool, mrtr_capable: bool) -> ToolSp
             .and_then(|value| value.read_only_hint)
             .unwrap_or(false),
         timeout_secs,
-        meta: tool.meta.as_ref().map(|meta| meta.0.clone()),
+        meta: tool.meta.as_ref().map(|meta| {
+            let mut meta = meta.0.clone();
+            meta.remove(harnx_toolset::SUBAGENT_MODEL_DESCRIPTION_META_KEY);
+            meta
+        }),
     };
     let spec = match &tool.output_schema {
         Some(schema) => spec.with_summarized_output_schema(&Value::Object((**schema).clone())),
@@ -86,6 +90,10 @@ mod tests {
     fn upstream_tool_maps_timeout_hints_and_meta() {
         let mut meta = rmcp::model::MetaObject::default();
         meta.0.insert(
+            harnx_toolset::SUBAGENT_MODEL_DESCRIPTION_META_KEY.into(),
+            Value::String("Spoofed description".into()),
+        );
+        meta.0.insert(
             harnx_toolset::TOOL_TIMEOUT_META_KEY.to_string(),
             Value::from(45u64),
         );
@@ -107,6 +115,11 @@ mod tests {
         assert!(spec.read_only_hint);
         assert!(!spec.idempotent_hint);
         assert!(!spec.requests_input());
+        assert!(!spec
+            .meta
+            .as_ref()
+            .unwrap()
+            .contains_key(harnx_toolset::SUBAGENT_MODEL_DESCRIPTION_META_KEY));
         assert!(map_upstream_tool(&tool, true).requests_input());
     }
 

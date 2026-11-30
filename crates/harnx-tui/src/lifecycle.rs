@@ -1746,6 +1746,7 @@ mod tests {
     fn messages_to_transcript_uses_markdown_when_template_exists() {
         let mut decl_map: HashMap<String, ToolDeclaration> = HashMap::new();
         let decl = ToolDeclaration {
+            prompt: None,
             name: "bash_exec".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1804,6 +1805,7 @@ mod tests {
     #[test]
     fn messages_to_transcript_falls_back_to_yaml_when_no_template() {
         let decl = ToolDeclaration {
+            prompt: None,
             name: "no_template_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),

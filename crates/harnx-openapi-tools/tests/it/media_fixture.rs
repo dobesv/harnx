@@ -78,6 +78,7 @@ fn jira_avatar_envelopes_accept_concrete_image_and_require_bytes() {
 
 fn registration(catalog: &Catalog) -> Registration {
     Registration {
+        instructions_template: None,
         package: None,
         config: String::new(),
         server: "jira".into(),

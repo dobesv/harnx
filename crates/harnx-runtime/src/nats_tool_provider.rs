@@ -28,6 +28,9 @@ mod cancellation;
 #[path = "nats_tool_provider/cancellation_races.rs"]
 mod cancellation_races;
 mod in_flight;
+#[cfg(test)]
+#[path = "nats_tool_provider/prompt_tests.rs"]
+mod prompt_tests;
 pub use cancellation::publish_tool_cancel;
 use in_flight::InFlightFailure;
 pub(crate) use in_flight::InFlightRegistration;
@@ -887,6 +890,7 @@ fn registered_tool(
     let requests_input = spec.requests_input();
     let script_output = spec.script_output();
     let output_schema = spec.output_schema().cloned();
+    let prompt = registered_tool_prompt(registration, &spec);
     let parameters = match JsonSchema::from_tool_schema(spec.input_schema) {
         Ok(parameters) => parameters,
         Err(error) => {
@@ -914,6 +918,7 @@ fn registered_tool(
         output_schema,
     };
     let declaration = ToolDeclaration {
+        prompt,
         name: name.clone(),
         description: spec.description,
         parameters,
@@ -926,6 +931,35 @@ fn registered_tool(
         kind,
     };
     Some((name, route, declaration))
+}
+
+fn registered_tool_prompt(
+    registration: &Registration,
+    spec: &ToolSpec,
+) -> Option<harnx_core::tool_prompt::ToolPrompt> {
+    let native_subagent = registration.config.is_empty()
+        && registration.instructions_template.is_none()
+        && matches!(
+            spec.name.as_str(),
+            "session_new"
+                | "session_prompt"
+                | "session_send"
+                | "session_wait"
+                | "session_load"
+                | "session_cancel"
+        );
+    native_subagent
+        .then(|| crate::nats_worker::subagent_tool_prompt(spec))
+        .flatten()
+        .or_else(|| {
+            registration.instructions_template.as_ref().map(|template| {
+                harnx_core::tool_prompt::ToolPrompt {
+                    server: format!("server:{}", ServerIdentity::identity_token(registration)),
+                    template: template.clone(),
+                    ..Default::default()
+                }
+            })
+        })
 }
 
 fn request_timeout(timeout_secs: Option<u64>) -> Option<Duration> {
@@ -1224,6 +1258,7 @@ mod tests {
     /// `tools`; every other wire field keeps its default shape.
     fn global_registration(server: &str, tools: Vec<ToolSpec>) -> Registration {
         Registration {
+            instructions_template: None,
             user_id: None,
             ownerless_only: false,
             connection_id: None,
@@ -1263,6 +1298,7 @@ mod tests {
         }
         fn registration(user_id: Option<&str>, tools: &[&str]) -> Registration {
             Registration {
+                instructions_template: None,
                 package: None,
                 config: String::new(),
                 server: "creds".to_string(),

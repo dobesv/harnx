@@ -32,6 +32,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 fn declaration(name: &str, description: String, parameters: Value) -> ToolDeclaration {
     let reads = name == READ_TOOL_NAME;
     ToolDeclaration {
+        prompt: None,
         name: name.to_string(),
         description,
         parameters: serde_json::from_value::<JsonSchema>(parameters)

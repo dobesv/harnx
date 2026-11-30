@@ -192,6 +192,7 @@ async fn add_collision_registration(
     let jetstream = async_nats::jetstream::new(client.clone());
     let store = jetstream.get_key_value(TOOL_REGISTRY_BUCKET).await?;
     let registration = Registration {
+        instructions_template: None,
         user_id: None,
         ownerless_only: false,
         connection_id: None,
@@ -232,6 +233,7 @@ async fn add_duplicate_registrations(
         .await?;
     for server in ["alpha", "beta"] {
         let registration = Registration {
+            instructions_template: None,
             user_id: None,
             ownerless_only: false,
             connection_id: None,
