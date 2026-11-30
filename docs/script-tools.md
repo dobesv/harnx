@@ -204,7 +204,8 @@ same CLI flags, output and exit codes as in the `bash` tool's script mode:
   option: `none` takes no snapshot and prints nothing (and leaves nothing to
   roll back to), `summary` prints one line, `files` adds git's `--stat` lines
   for up to 50 files, and `full` prints the diff. A script defaults to
-  `summary`, where a direct call defaults to `full`. The report goes to stderr
+  `summary`. Direct file-tool calls also default to `summary`; direct bash-tool
+  calls default to `full`. The report goes to stderr
   after the tool's notes, so it never enters a pipe. A summary line is git's
   shortstat and the command that shows the change, with the first 12 digits of
   the snapshot ids. The first id is the snapshot before the change and the
