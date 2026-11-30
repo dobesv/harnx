@@ -94,16 +94,16 @@ pub(crate) async fn add(
         .ok_or_else(|| ErrorData::internal_error("new task was not stored", None))?;
     let task = parse_task(&stored.content).map_err(map_internal)?;
     let path = format!("{url}.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: "",
         after: &stored.content,
         path: &path,
     });
     context.touch(&plan).await;
-    result_with_diff_and_resources(
-        DiffResult {
+    result_with_change_and_resources(
+        ChangeResult {
             message: format!("added task {url} to plan {plan}"),
-            diff,
+            summary,
         },
         item_resources(&plan, &task_url, "task", &task_label(&task, &task_url)),
     )
@@ -198,16 +198,16 @@ pub(crate) async fn update(
     .map_err(map_internal)?;
     let task = parse_task(&stored.content).map_err(map_internal)?;
     let path = format!("{url}.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: &before_body,
         after: &task.body,
         path: &path,
     });
     context.touch(&plan).await;
-    result_with_diff_and_resources(
-        DiffResult {
-            message: format!("updated task {url}"),
-            diff,
+    result_with_change_and_resources(
+        ChangeResult {
+            message: format!("updated task {url} (revision {})", stored.revision),
+            summary,
         },
         item_resources(&plan, &url, "task", &task_label(&task, &url)),
     )
@@ -249,15 +249,15 @@ pub(crate) async fn delete(
         .map_err(map_internal)?
         .ok_or_else(|| ErrorData::invalid_params(format!("task not found: {url}"), None))?;
     let path = format!("{url}.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: &content,
         after: "",
         path: &path,
     });
     context.touch(&plan).await;
-    result_with_diff(DiffResult {
+    result_with_change(ChangeResult {
         message: format!("deleted task {url}"),
-        diff,
+        summary,
     })
 }
 

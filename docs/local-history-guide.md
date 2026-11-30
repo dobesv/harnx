@@ -41,7 +41,7 @@ That SHA is the snapshot just after the change.
 - `files`: the summary line, then git's `--stat` lines for up to 50 files.
 - `full`: the diff, headed by the `commit <sha>` line shown above.
 
-A direct tool call defaults to `full`. Inside a `bash` script the default is `summary`, printed on stderr.
+File tools default to `summary` for direct calls and scripts. Bash tools default to `full` for direct calls and `summary` inside a script. Scripts print the report on stderr. Request `diff: "full"` to see the diff body.
 
 A summary line is git's shortstat, then the command that shows the change:
 

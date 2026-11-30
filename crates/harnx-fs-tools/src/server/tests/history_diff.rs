@@ -52,7 +52,7 @@ async fn edit_file_emits_unaudienced_diff_content() {
                 old_text: "old value".into(),
                 new_text: "new value".into(),
                 replace_all: None,
-                diff: None,
+                diff: Some(DiffLevel::Full),
             },
             ResultStyle::Model,
         )
