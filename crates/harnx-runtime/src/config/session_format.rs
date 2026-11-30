@@ -464,6 +464,7 @@ mod tests {
                 timestamp: None,
             },
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 7,
                 timestamp: None,

@@ -558,6 +558,7 @@ mod tests {
         vec![
             user("go on"),
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 0,
                 fence_token: 0,
                 timestamp: None,

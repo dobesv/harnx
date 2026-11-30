@@ -195,6 +195,9 @@ pub enum SessionLogEntry {
         timestamp: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<CompletionTokenUsage>,
+        /// Latest response's context size, independent of cumulative turn usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<ContextTokens>,
     },
     /// Legacy entry that named the child session a sub-agent call started. It
     /// is kept so transcripts written before partial results still load;
@@ -507,6 +510,8 @@ pub struct Session {
     pub tokens: usize,
     #[serde(skip)]
     pub completion_usage: CompletionTokenUsage,
+    #[serde(skip)]
+    pub context_tokens: Option<ContextTokens>,
     /// Non-fatal problems encountered while reconstructing an append-only log.
     /// Callers should surface these while continuing to render the recovered
     /// transcript.
@@ -521,8 +526,8 @@ pub const COMPRESS_THRESHOLD_MODEL_LIMIT_PERCENT: usize = 90;
 
 /// Resolve configured compaction threshold against model context window.
 ///
-/// The remaining 10% is the only buffer for system prompts, tool schemas, and
-/// images, since session token counts include messages only.
+/// The remaining 10% leaves room for additions since the last provider count
+/// and error in the fallback estimator.
 pub fn effective_compress_threshold(
     model: &Model,
     configured: Option<usize>,
@@ -570,7 +575,12 @@ impl Session {
     }
 
     pub fn update_tokens(&mut self) {
-        self.tokens = self.model().total_tokens(&self.messages);
+        let estimate = self.model().total_tokens(&self.messages);
+        self.tokens = self
+            .context_tokens
+            .as_ref()
+            .filter(|count| count.session_model == self.model().id())
+            .map_or(estimate, |count| count.with_message_delta(estimate));
     }
 
     pub fn completion_usage(&self) -> &CompletionTokenUsage {
@@ -651,6 +661,9 @@ impl Session {
         // Render the template first so a failure leaves session state unchanged.
         let new_prompt = agent.interpolated_instructions()?;
         let new_variables = agent.variables().clone();
+        if self.agent_prompt != new_prompt || self.model().id() != agent.model().id() {
+            self.context_tokens = None;
+        }
         self.model_id = agent.model().id();
         self.temperature = agent.temperature();
         self.top_p = agent.top_p();
@@ -807,6 +820,34 @@ impl Session {
     }
 }
 
+/// A provider-counted context plus estimates at the same transcript boundary.
+/// Only growth after this boundary is estimated; historical content is never
+/// re-tokenized to replace the provider's input/output count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextTokens {
+    /// Answering model, which can differ from the configured model on fallback.
+    pub model: String,
+    /// Configured model at capture, to invalidate status after an explicit switch.
+    pub session_model: String,
+    pub tokens: usize,
+    pub message_estimate: usize,
+    pub request_estimate: usize,
+}
+
+impl ContextTokens {
+    pub fn with_message_delta(&self, estimate: usize) -> usize {
+        self.tokens
+            .saturating_add(estimate.saturating_sub(self.message_estimate))
+    }
+
+    pub fn request_tokens(&self, model: &Model, estimate: usize) -> Option<usize> {
+        (self.model == model.id()).then(|| {
+            self.tokens
+                .saturating_add(estimate.saturating_sub(self.request_estimate))
+        })
+    }
+}
+
 impl Session {
     pub fn to_agent_config(&self) -> Result<AgentConfig> {
         let agent_name = self.agent_name.as_deref().unwrap_or(TEMP_AGENT_NAME);
@@ -850,6 +891,7 @@ impl Session {
 
     pub fn set_model(&mut self, model: Model) {
         if self.model().id() != model.id() {
+            self.context_tokens = None;
             self.model_id = model.id();
             self.model = model;
             self.dirty = true;
@@ -959,6 +1001,7 @@ mod tests {
     #[test]
     fn session_log_entry_timestamp_is_none_when_the_writer_stamped_none() {
         let turn_end = SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 3,
             fence_token: 1,
             timestamp: None,
@@ -1361,7 +1404,15 @@ field: value
             cached_tokens: 30,
             cache_write_tokens: 10,
         };
+        let expected_context = ContextTokens {
+            model: "test:model".into(),
+            session_model: "test:model".into(),
+            tokens: 120,
+            message_estimate: 40,
+            request_estimate: 60,
+        };
         let entry = SessionLogEntry::TurnEnd {
+            context_tokens: Some(expected_context.clone()),
             through_seq: 42,
             fence_token: 7,
             timestamp: None,
@@ -1372,8 +1423,13 @@ field: value
         let round_tripped: SessionLogEntry = serde_yaml::from_str(&yaml).unwrap();
 
         match round_tripped {
-            SessionLogEntry::TurnEnd { usage, .. } => {
+            SessionLogEntry::TurnEnd {
+                usage,
+                context_tokens,
+                ..
+            } => {
                 assert_eq!(usage, Some(expected_usage));
+                assert_eq!(context_tokens, Some(expected_context));
             }
             other => panic!("expected turn_end, got {other:?}"),
         }
@@ -1384,7 +1440,11 @@ field: value
         .unwrap();
         assert!(matches!(
             old_row,
-            SessionLogEntry::TurnEnd { usage: None, .. }
+            SessionLogEntry::TurnEnd {
+                usage: None,
+                context_tokens: None,
+                ..
+            }
         ));
     }
 

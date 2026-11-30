@@ -3834,6 +3834,7 @@ fn control_snapshot_events_emits_usage_on_turn_end_with_usage() {
     let entries = vec![(
         1,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,
@@ -3868,6 +3869,7 @@ fn control_snapshot_events_usage_includes_context_fields_when_provided() {
         (
             1,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -3882,6 +3884,7 @@ fn control_snapshot_events_usage_includes_context_fields_when_provided() {
         (
             2,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 9,
                 fence_token: 42,
                 timestamp: None,
@@ -3934,6 +3937,7 @@ fn control_snapshot_events_skips_turn_end_without_usage() {
     let entries = vec![(
         1,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,
@@ -4007,6 +4011,7 @@ fn control_snapshot_events_processes_multiple_control_entries_in_order() {
         (
             2,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -4282,6 +4287,7 @@ async fn promptless_idle_attach_uses_durable_tail_for_boundary() {
         (
             9u64,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -4348,6 +4354,7 @@ async fn promptless_idle_attach_emits_hydrated_usage() {
     let log_entries = vec![(
         2u64,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,

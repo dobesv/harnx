@@ -181,6 +181,7 @@ async fn finish_remote_turn_record(
     }).map(|(seq, _)| *seq).unwrap_or(1);
     session.lease.release().await.expect("lease release");
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: user_msg_seq,
         fence_token: 1,
         timestamp: None,

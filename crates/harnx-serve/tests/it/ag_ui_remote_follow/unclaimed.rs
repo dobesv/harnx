@@ -101,6 +101,7 @@ impl Unclaimed {
             .unwrap();
         self.log
             .append_event_async(&SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: seq,
                 fence_token: 1,
                 timestamp: None,

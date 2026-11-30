@@ -18,6 +18,7 @@ fn user_row(id: Option<&str>, text: &str) -> SessionLogEntry {
 
 fn turn_end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: None,

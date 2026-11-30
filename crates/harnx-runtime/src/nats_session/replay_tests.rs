@@ -305,6 +305,7 @@ fn replay_marks_image_attachments_in_user_and_assistant_messages() {
 fn replay_control_entries_emit_nothing() {
     let entries: Vec<_> = vec![
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 7,
             timestamp: None,

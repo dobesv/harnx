@@ -245,6 +245,7 @@ async fn queue_completed_handoff(
         .unwrap();
     client.flush().await.unwrap();
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: user_seq,
         fence_token: 1,
         timestamp: None,

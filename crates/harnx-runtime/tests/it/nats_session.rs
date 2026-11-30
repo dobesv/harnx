@@ -106,6 +106,7 @@ async fn append_new_reply_after_current_turn_user(
     // Unstamped legacy advisories no longer authorize live completion. The
     // resumed-turn outcome comes from a durable boundary, even with no events.
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: None,

@@ -165,6 +165,7 @@ pub fn to_agent(session: &Session) -> Agent {
 }
 
 pub fn compress(session: &mut Session, prompt: String) {
+    session.context_tokens = None;
     session.compressed_messages.append(&mut session.messages);
     session.compaction_summary = Some(prompt.clone());
     session.update_tokens();
@@ -307,6 +308,7 @@ impl AppendedCompaction {
             }
         }
         session.compaction_summary = Some(self.summary);
+        session.context_tokens = None;
         for (message, seq) in session.messages.iter_mut().zip(self.entry_seqs) {
             message.log_seq = Some(seq);
         }
@@ -519,6 +521,7 @@ pub fn append_message(session: &mut Session, role: MessageRole, content: Message
 }
 
 fn clear_messages_in_memory(session: &mut Session) {
+    session.context_tokens = None;
     session.messages.clear();
     session.compressed_messages.clear();
     session.data_urls.clear();

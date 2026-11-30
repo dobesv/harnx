@@ -5,7 +5,7 @@
 
 use crate::api_types::CompletionTokenUsage;
 use crate::message::{Message, MessageContent, MessageContentPart, MessageContentToolCalls};
-use crate::text::{estimate_token_length, strip_think_tag};
+use crate::text::{estimate_context_token_length, strip_think_tag};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -259,28 +259,35 @@ impl Model {
             .map(|(i, v)| match &v.content {
                 MessageContent::Text(text) => {
                     if v.role.is_assistant() && i != messages_len - 1 {
-                        estimate_token_length(&strip_think_tag(text))
+                        estimate_context_token_length(&strip_think_tag(text))
                     } else {
-                        estimate_token_length(text)
+                        estimate_context_token_length(text)
                     }
                 }
                 MessageContent::Array(list) => list
                     .iter()
                     .map(|v| match v {
-                        MessageContentPart::Text { text } => estimate_token_length(text),
+                        MessageContentPart::Text { text } => estimate_context_token_length(text),
                         MessageContentPart::ImageUrl { .. } => 0,
                     })
                     .sum(),
                 MessageContent::ToolCalls(MessageContentToolCalls {
-                    tool_results, text, ..
+                    tool_results,
+                    text,
+                    thought,
+                    ..
                 }) => {
-                    estimate_token_length(text)
+                    estimate_context_token_length(text)
+                        // Conservative fallback: clients decide which reasoning
+                        // is replayable; a provider count supersedes this estimate.
+                        + thought.as_deref().map_or(0, estimate_context_token_length)
                         + tool_results
                             .iter()
                             .map(|v| {
-                                serde_json::to_string(v)
-                                    .map(|v| estimate_token_length(&v))
+                                serde_json::to_string(&v.call)
+                                    .map(|v| estimate_context_token_length(&v))
                                     .unwrap_or_default()
+                                    + estimate_tool_output_tokens(v)
                             })
                             .sum::<usize>()
                 }
@@ -300,10 +307,18 @@ impl Model {
     ) -> usize {
         let images = messages
             .iter()
-            .map(|message| request_image_count(&message.content))
+            .filter_map(|message| match &message.content {
+                MessageContent::Array(parts) => Some(
+                    parts
+                        .iter()
+                        .filter(|part| matches!(part, MessageContentPart::ImageUrl { .. }))
+                        .count(),
+                ),
+                _ => None,
+            })
             .sum::<usize>();
         let tools = serde_json::to_string(tools)
-            .map(|json| estimate_token_length(&json))
+            .map(|json| estimate_context_token_length(&json))
             .unwrap_or_default();
         let tokens = self
             .messages_tokens(messages)
@@ -638,6 +653,20 @@ pub fn request_image_count(content: &MessageContent) -> usize {
             .map(|result| count(&result.content))
             .sum(),
     }
+}
+
+/// Estimate only newly appended tool output, excluding calls and their reasoning
+/// signatures (already covered by the preceding response's provider usage).
+pub fn estimate_tool_output_tokens(result: &crate::tool::ToolResult) -> usize {
+    estimate_context_token_length(&result.output.to_string())
+        + result
+            .content
+            .iter()
+            .map(|part| match part {
+                MessageContentPart::Text { text } => estimate_context_token_length(text),
+                MessageContentPart::ImageUrl { .. } => ESTIMATED_IMAGE_TOKENS,
+            })
+            .sum::<usize>()
 }
 
 #[cfg(test)]

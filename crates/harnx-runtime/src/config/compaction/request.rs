@@ -8,7 +8,7 @@ use anyhow::Result;
 use harnx_core::agent_config::AgentConfig;
 use harnx_core::model::Model;
 use harnx_core::session::COMPRESS_THRESHOLD_MODEL_LIMIT_PERCENT;
-use harnx_core::text::{estimate_token_length, strip_think_tag};
+use harnx_core::text::{estimate_context_token_length, strip_think_tag};
 
 /// Covers message framing and small provider/retry additions, not exact tokenization.
 const REQUEST_OVERHEAD: usize = 1024;
@@ -48,7 +48,7 @@ fn prepare_request(
     input.set_text(String::new());
     let base = request_messages(input, config, model)?;
     let definitions = functions.as_ref().map_or(0, |tools| {
-        estimate_token_length(&serde_json::to_string(tools).unwrap_or_default())
+        estimate_context_token_length(&serde_json::to_string(tools).unwrap_or_default())
     });
     let overhead = REQUEST_OVERHEAD.saturating_add(definitions);
     let limit = input_budget(model);

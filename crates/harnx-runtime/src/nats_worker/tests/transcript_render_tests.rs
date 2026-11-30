@@ -37,6 +37,7 @@ async fn append_completed_transcript_fixture(config: &Config, session_id: &str) 
     .await
     .expect("append fixture assistant message");
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 2,
         fence_token: 1,
         timestamp: None,

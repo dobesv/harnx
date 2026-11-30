@@ -172,7 +172,23 @@ fn replay_log_entries_into_session(
             replay.apply_entry(seq, entry, options.allow_embedded_metadata)?;
         }
     }
-    replay.finish(options.trailing_tool_calls)
+    let mut session = replay.finish(options.trailing_tool_calls)?;
+    // Mutation resolution drops TurnEnd because it is not a logical transcript
+    // row. Read its accounting from the raw log, stopping at any window rewrite.
+    session.context_tokens = raw_entries
+        .iter()
+        .rev()
+        .find_map(|(_, entry)| match entry {
+            SessionLogEntry::TurnEnd { context_tokens, .. } => Some(context_tokens.clone()),
+            SessionLogEntry::Compress { .. }
+            | SessionLogEntry::Clear
+            | SessionLogEntry::EditEntries { .. }
+            | SessionLogEntry::Rewind { .. } => Some(None),
+            _ => None,
+        })
+        .flatten();
+    session.update_tokens();
+    Ok(session)
 }
 
 struct ReplayState<'a> {
@@ -359,6 +375,7 @@ impl<'a> ReplayState<'a> {
     }
 
     fn compress(&mut self, prompt: String) -> Result<()> {
+        self.session.context_tokens = None;
         self.finish_orphaned_tool_round()?;
         self.session
             .compressed_messages
@@ -368,6 +385,7 @@ impl<'a> ReplayState<'a> {
     }
 
     fn clear(&mut self) {
+        self.session.context_tokens = None;
         self.pending = None;
         self.messages_queued_during_tool.clear();
         self.completed_tool_call_ids.clear();

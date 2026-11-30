@@ -57,6 +57,7 @@ mod nats_test {
         })
         .await?;
         log.append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

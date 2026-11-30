@@ -52,6 +52,7 @@ fn tool_results(results: Vec<ToolOutput>) -> SessionLogEntry {
 
 fn turn_end(at: Option<DateTime<Utc>>, usage: Option<CompletionTokenUsage>) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 0,
         fence_token: 0,
         timestamp: at,

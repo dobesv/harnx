@@ -167,6 +167,7 @@ pub(super) async fn verify_terminal_precedence_at_append(
     let terminal = fixture
         .backend
         .append_event(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: fixture.lease.fence_token(),
             timestamp: None,

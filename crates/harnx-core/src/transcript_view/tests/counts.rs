@@ -13,6 +13,7 @@ fn immediate_turn_end_proves_zero_kept_messages() {
     entries.push((
         6,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

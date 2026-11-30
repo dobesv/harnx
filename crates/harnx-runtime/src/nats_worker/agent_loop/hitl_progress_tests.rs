@@ -197,6 +197,7 @@ fn hitl_progress_request_after_prompt_cannot_claim_round_before_prompt() {
 fn hitl_progress_terminal_wins_over_pending_and_later_invocations() {
     let terminators = [
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 7,
             timestamp: None,
@@ -283,6 +284,7 @@ fn hitl_progress_rewind_removes_decision_but_cannot_erase_raw_terminal() {
     entries.push((
         6,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 7,
             timestamp: None,
