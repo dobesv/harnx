@@ -182,7 +182,7 @@ fn record_usage(span: &tracing::Span, model: &Model, usage: ReportedUsage) {
     }
     // `cost_usd` refuses a partial price rather than under-report, so a
     // missing price is recorded as such instead of as a zero cost. Partial
-    // usage still gets the cost of what was reported, as a lower bound.
+    // usage still gets a cost built from what was reported, marked partial.
     match model.cost_usd(&usage.totals()) {
         Some(cost) => {
             let status = if usage.is_partial() {

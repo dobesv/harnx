@@ -98,7 +98,7 @@ On `llm_request`:
 - `gen_ai.usage.cache_write.input_tokens`: Input tokens written to the cache.
 - `harnx.gen_ai.usage.cached_tokens`: Legacy alias for cache reads; not an extra bucket.
 - `harnx.gen_ai.cost.status`: `priced`; `partial` (input or output was never reported, typically because the request failed or was cancelled mid-stream, so the cost covers only the counts that were); `unpriced` (usage reported, but the model catalog lacks a price the usage needs); or `no_usage`.
-- `harnx.gen_ai.cost.usd`: Estimated cost of this request in dollars, present when the status is `priced`, and a lower bound when it is `partial`.
+- `harnx.gen_ai.cost.usd`: Estimated cost of this request in dollars, present when the status is `priced` or `partial`. A `partial` cost is built from the reported counts only: a missing output count makes it too low, and a missing cache-read count prices cached tokens at the uncached rate, which makes it too high.
 
 Each token attribute is present only when the provider reported that count. A request that failed or was cancelled keeps the usage reported before it ended, because the provider may bill for it. Reasoning tokens aren't reported separately; providers that count them include them in the output tokens.
 
@@ -201,7 +201,7 @@ GROUP BY harnx_agent_name, harnx_session_id
 ORDER BY cost_usd DESC
 ```
 
-A non-zero `requests_without_cost` means `cost_usd` undercounts: it counts `partial` requests, whose cost is only a lower bound, along with those that have none.
+A non-zero `requests_without_cost` means `cost_usd` is incomplete: it counts `partial` requests, whose cost is approximate, along with those that have none.
 
 Requests, retries, failures and latency per model and purpose (`duration` is in microseconds):
 
