@@ -325,6 +325,7 @@ impl ScriptHarness {
             .expect("register tool commands");
         BashKitBackend
             .run(ScriptRequest {
+                env: Default::default(),
                 script,
                 python_functions: None,
                 limits: ScriptLimits {
@@ -353,6 +354,7 @@ impl ScriptHarness {
         let script = format!("python3 <<'PY'\n{code}\nPY\n");
         BashKitBackend
             .run(ScriptRequest {
+                env: Default::default(),
                 script: &script,
                 python_functions: Some(functions),
                 limits: ScriptLimits {

@@ -115,6 +115,7 @@ async fn run(script: &str, executor: Arc<FakeExecutor>) -> ScriptRun {
     let commands = tool_commands(specs(), executor).unwrap();
     BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits {

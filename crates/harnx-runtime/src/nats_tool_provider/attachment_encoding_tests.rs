@@ -90,7 +90,7 @@ fn idiom(description: &str) -> &str {
     description
         .lines()
         .find_map(|line| {
-            line.strip_prefix("- Create a PNG attachment from VFS bytes: `")?
+            line.strip_prefix("- Create a PNG attachment from a file: `")?
                 .strip_suffix("`.")
         })
         .expect("real attachment_create schema must enable the base64 idiom")
@@ -188,6 +188,7 @@ async fn generated_attachment_idiom_roundtrips_png_through_native_toolset() {
         let script = format!("printf '%s' '{PNG}' | base64 -d >/tmp/x.png\n{command}");
         let result = BashKitBackend
             .run(harnx_script::ScriptRequest {
+                env: Default::default(),
                 script: &script,
                 python_functions: None,
                 limits: ScriptLimits::default(),

@@ -272,6 +272,7 @@ mod tests {
             .build()
             .unwrap();
         let result = runtime.block_on(BashKitBackend.run(ScriptRequest {
+            env: Default::default(),
             script: "python3 -c 'print(6 * 7)'",
             limits: ScriptLimits::default(),
             commands: vec![],
