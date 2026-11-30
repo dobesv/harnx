@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Toolset server that exposes filesystem operations with safety guards (also supports MCP stdio via --mcp-stdio)"
 
 [dependencies]
+harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }
@@ -25,15 +26,6 @@ rmcp = { workspace = true }
 serde = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-sha2 = { workspace = true }
-tree-sitter = { workspace = true }
-tree-sitter-md = { workspace = true }
-tree-sitter-rust = { workspace = true }
-tree-sitter-typescript = { workspace = true }
-tree-sitter-python = { workspace = true }
-tree-sitter-json = { workspace = true }
-tree-sitter-yaml = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true }
 

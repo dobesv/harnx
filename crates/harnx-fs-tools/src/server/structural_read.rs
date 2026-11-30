@@ -1,18 +1,14 @@
 use super::{internal_error, invalid_params, tool_error, FsServer, ReadFileParams, ReadView};
 use crate::script_result::ResultStyle;
-use crate::structure::{self, Entry, Format, Index};
+use crate::structure::{self, Format, Index};
 use harnx_core::safety::sanitize_output_text;
+use harnx_structure::navigation::{self, NavigationError, NavigationOptions};
 use harnx_toolset_server::content::WithAudience;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, Role};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
-
-mod outline;
-mod selection;
-
-const OUTPUT_CAP: usize = 120 * 1024;
 
 impl FsServer {
     pub(super) async fn structural_read(
@@ -35,10 +31,29 @@ impl FsServer {
             _ => return tool_error("Structural reads require UTF-8 text without NUL bytes. Use an ordinary content read."),
         };
         let (source, index, hit) = self.structural_index(format, source).await?;
-        if let Some(selector) = &params.select {
-            return selection::read(&source, &index, selector, params, style);
+        let options = NavigationOptions {
+            source_name: params.path.clone(),
+            offset: params.offset,
+            limit: params.limit,
+            max_depth: params.max_depth,
+            max_output_bytes: params.max_output_bytes,
+            byte_offset: params.byte_offset,
+            line_numbers: params.line_numbers,
+        };
+        let page = if let Some(selector) = &params.select {
+            navigation::select(&source, &index, selector, &options)
+        } else {
+            navigation::outline(&index, hit, &options, style == ResultStyle::Script)
+        };
+        match page {
+            Ok(mut page) => {
+                page.fields["path"] = params.path.clone().into();
+                Ok(result(page.fields, page.summary, style))
+            }
+            Err(NavigationError::InvalidOptions(message)) => Err(invalid_params(message)),
+            Err(NavigationError::Content(message)) => tool_error(message),
+            Err(NavigationError::Internal(message)) => Err(internal_error(message)),
         }
-        outline::read(&index, hit, params, style)
     }
 
     async fn structural_index(
@@ -125,18 +140,4 @@ fn result(fields: Value, summary: String, style: ResultStyle) -> CallToolResult 
         ContentBlock::text(sanitize_output_text(&text)).with_audience(vec![Role::Assistant]),
         ContentBlock::text(sanitize_output_text(&summary)).with_audience(vec![Role::User]),
     ])
-}
-
-fn entry_row(entry: &Entry) -> String {
-    // JSON quoting keeps data paths (including empty keys and control characters)
-    // on one row without changing the exact pointer stored in structured output.
-    let qualified = if entry.qualified.is_empty() || entry.qualified.starts_with('/') {
-        serde_json::to_string(&entry.qualified).unwrap_or_default()
-    } else {
-        entry.qualified.clone()
-    };
-    format!(
-        "{} {} {} [{}:{}] {}\n",
-        entry.id, entry.kind, qualified, entry.start_line, entry.end_line, entry.signature
-    )
 }

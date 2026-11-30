@@ -42,6 +42,18 @@ const TEXT_MIME_TYPES: &[&str] = &[
 pub struct AttachmentReadParams {
     /// The cid: URL to read.
     pub url: String,
+    /// Read content (default) or a structural outline.
+    #[serde(default)]
+    pub view: Option<AttachmentView>,
+    /// Section/symbol/data pointer or content-bound outline ID.
+    #[serde(default)]
+    pub select: Option<String>,
+    /// Explicit parser language for text with insufficient MIME metadata.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Maximum outline nesting depth.
+    #[serde(default)]
+    pub max_depth: Option<usize>,
     /// Start reading at this line number (1-indexed).
     #[serde(default)]
     pub offset: Option<usize>,
@@ -69,6 +81,20 @@ pub struct AttachmentReadParams {
     /// Defaults to 128 KiB when byte_offset is provided without byte_limit.
     #[serde(default)]
     pub byte_limit: Option<usize>,
+}
+
+/// The default read returns content; outlines are opt-in.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentView {
+    Content,
+    Outline,
+}
+
+impl AttachmentReadParams {
+    pub(crate) fn is_structural(&self) -> bool {
+        self.view == Some(AttachmentView::Outline) || self.select.is_some()
+    }
 }
 
 /// Check if any line-based selectors are used.
@@ -107,14 +133,22 @@ pub async fn attachment_read(
     // Check for conflicting selectors
     let has_line = has_line_selectors(&params);
     let has_byte = has_byte_selectors(&params);
-    if has_line && has_byte {
+    if !params.is_structural() && has_line && has_byte {
         return Ok(CallToolResult::error(vec![ContentBlock::text(
             "cannot combine line selectors (offset, limit, head_lines, tail_lines, grep) with byte selectors (byte_offset, byte_limit)"
         )]));
     }
 
+    if let Err(message) = crate::structural_read::validate_request(&params) {
+        return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+    }
+
     let url = CidUrl::parse(&params.url).context("parse cid: URL")?;
-    let resolved = match resolve(jetstream, &url).await {
+    let resolved = match if params.is_structural() {
+        harnx_blob_store::resolve_bounded(jetstream, &url, harnx_structure::MAX_SOURCE_BYTES).await
+    } else {
+        resolve(jetstream, &url).await
+    } {
         Ok(resolved) => resolved,
         Err(error) => {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -123,9 +157,19 @@ pub async fn attachment_read(
         }
     };
 
-    // Normalize MIME base type for dispatch while preserving original
-    let normalized_mime = normalize_mime_base(&resolved.mime_type);
+    if params.is_structural() {
+        return crate::structural_read::read(resolved, &params, style).await;
+    }
+    content_attachment_result(resolved, params, style)
+}
 
+fn content_attachment_result(
+    resolved: harnx_blob_store::ResolvedBlob,
+    params: AttachmentReadParams,
+    style: ResultStyle,
+) -> Result<CallToolResult> {
+    let normalized_mime = normalize_mime_base(&resolved.mime_type);
+    let has_byte = has_byte_selectors(&params);
     if IMAGE_MIME_TYPES.iter().any(|mime| normalized_mime == *mime) {
         let data =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &resolved.bytes);

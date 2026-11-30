@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Toolset server for reading and creating NATS-backed attachments via cid: URLs"
 
 [dependencies]
+harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }

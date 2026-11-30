@@ -12,13 +12,9 @@ use harnx_toolset::{SessionRef as ToolSessionRef, ToolInvocation, ToolInvocation
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-#[path = "integration/base64_bounds.rs"]
 mod base64_bounds;
-#[path = "integration/base64_text.rs"]
 mod base64_text;
-#[path = "integration/paging_fixture.rs"]
 mod paging_fixture;
-#[path = "integration/script_results.rs"]
 mod script_results;
 use paging_fixture::{assert_page, metadata, StoredAttachment};
 
@@ -615,3 +611,5 @@ async fn attachment_read_empty_byte_page_marks_end() {
     assert_page(&result, "", None);
     assert!(metadata(&result).contains("offset 0 to 0/0"));
 }
+
+mod nats_structural_reads;

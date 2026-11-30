@@ -48,6 +48,9 @@ Path lists can also come from `HARNX_TOOLS_ALLOW_READ`, `HARNX_TOOLS_ALLOW_WRITE
 
 ### Outlines and section/symbol reads
 
+The parser and navigation rules live in [harnx-structure](../harnx-structure/README.md),
+shared with [text attachment reads](../harnx-attachment-tools/README.md#structural-outlines-and-selected-source).
+
 ```text
 fs_read(path="/repo/AGENTS.md", view="outline", max_depth=3)
 fs_read(path="/repo/AGENTS.md", select="Verifying Changes")

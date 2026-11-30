@@ -3,7 +3,7 @@ mod script_result;
 mod script_schema;
 mod script_search;
 mod server;
-mod structure;
+pub(crate) use harnx_structure as structure;
 mod summary;
 mod tool_templates;
 mod toolset;

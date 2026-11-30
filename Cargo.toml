@@ -22,6 +22,7 @@ members = [
     "crates/harnx-tool-allow",
     "crates/harnx-sandbox-run",
     "crates/harnx-fs-tools",
+    "crates/harnx-structure",
     "crates/harnx-metrics",
     "crates/harnx-healthz",
     "crates/harnx-grep-tools",
