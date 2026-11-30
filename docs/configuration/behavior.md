@@ -74,7 +74,8 @@ the same error each time and does count.
   [Limit Exhaustion Behavior](../cli/run-limits.md#limit-exhaustion-behavior)).
 
 The count covers one turn. It starts over when a message arrives mid-turn or the
-session is compacted.
+session is compacted. [Results repeated across
+compactions](#results-repeated-across-compactions) are handled separately.
 
 The guard is on by default. To turn it off everywhere, set this in
 `config.yaml`:
@@ -111,6 +112,49 @@ harnx dump session <agent> <session-id> --check-loop-detection
 The [Command Line Guide](../command-line-guide.md) describes the output and its
 limits.
 
+#### Results repeated across compactions
+
+Compaction replaces old messages with a summary, and a summary keeps little of
+a large tool result. An agent that needs the result again asks for it again,
+the context fills, and the session compacts again. The count of identical
+calls can't catch this, because it starts over at each compaction. A second
+guard, `repeated_results`, keeps a record for the whole turn of the large
+results the agent was sent, and compares results by content, so the same file
+fetched with a different length limit still matches. It has three parts.
+
+- **A list after the summary.** Each request after a compaction lists the
+  large results the compaction removed, with the tool, its arguments, the size
+  and the arguments that read that result back with
+  `harnx_agent_session_history_read`. The list holds at most 40 results and
+  6 KiB, the most recent ones, and is built from the archived messages for each
+  request, so nothing is added to the session log.
+- **A pointer instead of the body.** The first time a call returns a large
+  result the agent already had before a compaction, the result comes back in
+  full with a `[harnx]` note. After that, the same content comes back as a
+  short pointer to the earlier result in the session log, with the arguments
+  that read it. An agent without `harnx_agent_session_history_read` in its
+  `use_tools` could not follow a pointer, so it always gets the body and the
+  note.
+- **A stop.** The first pointer to a result tells the agent where it is. If
+  three responses in a row only ask again for results harnx has already
+  pointed to, harnx ends the turn. A parent agent receives a `termination` of
+  kind `"repetition"` with `source` set to `"repeated_results"`.
+
+Only results of 8 KiB or more are tracked, so a status poll is never touched,
+and a call whose result changed is returned in full. The record covers one
+turn and at most 2,000 results. A message arriving mid-turn clears it. It is
+not rebuilt when a turn continues after a worker restart or an approval. The
+guard sees each tool call the model makes, so a fetch made inside a `bash`
+script is not tracked; only the script's own result is.
+
+This guard is on by default. To turn it off, set `repeated_results: false` in
+`config.yaml` or in an agent's front matter:
+
+```yaml
+loop_detection:
+  repeated_results: false
+```
+
 #### Repeated output
 
 Harnx also stops a model that streams the same text over and over, which some
@@ -138,7 +182,7 @@ such as a zero-filled matrix or array initializer, an empty table or grid
 template with identical rows, or identical log lines pasted into an answer. An
 agent that writes output like that needs this guard turned off.
 
-This guard is on by default too. `HARNX_LOOP_DETECTION=0` turns off both
+This guard is on by default too. `HARNX_LOOP_DETECTION=0` turns off all three
 guards. To turn off only this one, set `output: false`, in `config.yaml` or in
 an agent's front matter:
 

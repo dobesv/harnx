@@ -199,7 +199,8 @@ pub fn build_messages(input: &Input, config: &GlobalConfig) -> Result<Vec<Messag
     let session = session_of(input, &guard.session);
     let with_session = session.is_some();
     let mut messages = if let Some(session) = session {
-        crate::config::session::build_messages(session, input)?
+        let list_results = lists_earlier_results(input, &guard);
+        crate::config::session::build_request_messages(session, input, list_results)?
     } else {
         input.agent().build_messages(input)?
     };
@@ -207,6 +208,30 @@ pub fn build_messages(input: &Input, config: &GlobalConfig) -> Result<Vec<Messag
     request_context::append(input, &mut messages, with_session);
     strip_user_surfaces(&mut messages);
     Ok(messages)
+}
+
+/// Whether the request lists the large tool results compaction removed, and
+/// if so whether the agent has the tool that reads one back. The answer has
+/// to be the same for every request of a turn, or the list's wording would
+/// change and break the provider's prompt cache.
+fn lists_earlier_results(input: &Input, config: &Config) -> Option<bool> {
+    let detection = config
+        .loop_detection
+        .resolve(input.agent().loop_detection());
+    if !detection.repeated_results {
+        return None;
+    }
+    let has_history_tool = |tools: &[ToolDeclaration]| {
+        tools
+            .iter()
+            .any(|tool| tool.name == crate::session_history::TOOL_NAME)
+    };
+    Some(match &input.resolved_tools {
+        Some(tools) => has_history_tool(tools),
+        None => config
+            .select_tools(input.agent())
+            .is_some_and(|tools| has_history_tool(&tools)),
+    })
 }
 
 /// User-audience A2UI surfaces ride tool results for durability and frontends

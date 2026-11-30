@@ -1337,6 +1337,7 @@ You are a compaction agent.\n";
             Some(&crate::config_data::LoopDetectionOverride {
                 tool_calls: Some(false),
                 output: None,
+                repeated_results: None,
             })
         );
         assert_eq!(
@@ -1366,6 +1367,7 @@ You are a compaction agent.\n";
             Some(&crate::config_data::LoopDetectionOverride {
                 tool_calls: Some(false),
                 output: None,
+                repeated_results: None,
             })
         );
     }

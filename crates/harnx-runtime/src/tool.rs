@@ -128,7 +128,8 @@ pub async fn execute_tool_round_with_persistence(
     .await?;
     let eval_ctx = build_round_eval_context(&params, tool_round, durable.as_ref()).await;
     let tool_loop_guard = params.tool_loop_guard;
-    let guard = crate::tool_loop_guard::begin_round(tool_loop_guard.as_deref(), config, input);
+    let guard =
+        crate::tool_loop_guard::begin_round(tool_loop_guard.as_deref(), config, input, &eval_ctx);
     let (to_eval, refused) =
         screen_round_with_saved_denials(guard, config, &tool_calls, &eval_ctx, legacy_denied)
             .await?;
@@ -145,10 +146,16 @@ pub async fn execute_tool_round_with_persistence(
     )
     .await?;
     anyhow::ensure!(!abort_signal.aborted(), "interrupted during tool execution");
-    let results = crate::tool_loop_guard::finish_round(guard, results, refused, &tool_calls);
-    let mut results = populate_result_markdown(results, &eval_ctx);
+    let finished =
+        crate::tool_loop_guard::finish_round(guard, config, results, refused, &tool_calls);
+    let mut results = populate_result_markdown(finished.results, &eval_ctx);
     persist_tool_results(config, &mut results, dry_run, durable.as_ref()).await?;
-    Ok(results)
+    // The round's results are in the transcript, pointers included, so the
+    // stop reads as what followed them.
+    match finished.stop {
+        Some(terminal) => Err(repetition_stop_error(terminal, Ok(()))),
+        None => Ok(results),
+    }
 }
 
 /// Whether any call in the round targets a NATS tool that declared

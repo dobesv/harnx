@@ -21,7 +21,9 @@ mod child_metadata_tests;
 // both wait and session_load.
 pub(crate) mod async_session;
 
-mod session_read;
+// Also the reader behind the session-history built-in, which reads the
+// active session's own log under the same contract.
+pub(crate) mod session_read;
 
 #[cfg(test)]
 mod interrupt_tests;

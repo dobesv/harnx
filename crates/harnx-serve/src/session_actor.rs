@@ -1775,7 +1775,7 @@ mod tests {
                             None,
                             vec![ToolCall::new(
                                 "harnx_agent_session_history_read".to_string(),
-                                json!({"entry_type": "message", "limit": 5}),
+                                json!({"types": ["message"], "limit": 5}),
                                 Some("history-1".to_string()),
                                 None,
                             )],
@@ -1793,7 +1793,7 @@ mod tests {
                                 "harnx_agent_session_history_read"
                             );
                             assert!(
-                                outputs[0].contains("[]"),
+                                outputs[0].contains(r#"\"events\":[]"#),
                                 "new NATS session history should initially be empty: {}",
                                 outputs[0]
                             );
