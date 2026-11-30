@@ -222,7 +222,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     vec![
         spec::<ReadFileParams>(
             "read",
-            "Read text with line pagination, regex filtering and output limits, or view local images (PNG/JPEG/GIF/WebP, up to 5 MiB). Use view=outline to discover sections/symbols and select to read one. Prefer this tool over shell cat/sed/head/tail.",
+            "Read text with line pagination, regex filtering and output limits, or view local images (PNG/JPEG/GIF/WebP, up to 5 MiB). Use view=outline to discover sections, symbols or JSON/YAML structure and select to read one. Prefer this tool over shell cat/sed/head/tail.",
             true,
             tool_templates::READ_CALL,
         )

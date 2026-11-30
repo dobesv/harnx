@@ -53,10 +53,14 @@ fs_read(path="/repo/AGENTS.md", view="outline", max_depth=3)
 fs_read(path="/repo/AGENTS.md", select="Verifying Changes")
 fs_read(path="/repo/src/config.rs", view="outline")
 fs_read(path="/repo/src/config.rs", select="Config::select_tools")
+fs_read(path="/repo/config.json", view="outline", max_depth=3)
+fs_read(path="/repo/config.json", select="/services/api")
+fs_read(path="/repo/config.yaml", select="/0/services/api")
 ```
 
 The same interface supports Markdown (`.md`, `.markdown`, `.mdown`), Rust (`.rs`),
-TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), and Python (`.py`, `.pyi`).
+TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), Python (`.py`, `.pyi`), JSON
+(`.json`) and YAML (`.yaml`, `.yml`), with case-insensitive extensions.
 Unsupported extensions return an explicit error directing callers to ordinary
 content reads. Structural reads require UTF-8 text without NULs, at most 4 MiB.
 Existing ordinary text/image reads keep their behavior and permissions.
@@ -82,6 +86,54 @@ compiler name resolution, macro expansion, import resolution or language server.
   destructured names and anonymous default exports aren't resolved.
 - Python includes classes, functions/methods and nested definitions. Paths use
   `.`. Selection includes decorators and original docstrings.
+- JSON and YAML include containers, scalar-valued keys and sequence items.
+  Signatures show names and value kinds, without scalar values or container
+  bodies. Paths use the exact JSON Pointer syntax described below.
+
+#### JSON and YAML paths
+
+Data selection accepts an outline ID or an exact JSON Pointer, with no suffix
+or unique-name fallback. The empty string (`select=""`) selects the JSON root
+value or the entire YAML stream. `/` selects an empty JSON object key; `/items/0`
+selects the first array item. Escape `~` as `~0` and `/` as `~1` within keys:
+the key `a/b` has path `/a~1b`. Keys are decoded before escaping, so JSON
+`"a\u002fb"` has the same path as `"a/b"`. Paths are case-sensitive. These are
+plain pointers, not URI fragments; `#` and percent decoding aren't supported.
+Text outlines JSON-quote data paths to keep empty paths and control characters
+unambiguous on one row. The structured `qualified` field contains the pointer
+itself, without those display quotes.
+
+A YAML stream is a virtual array of documents, even when it contains just one.
+`/0` selects the first document including its `---`/`...` markers when present;
+`/0/items/0` selects its first `items` sequence item. Stream, document and child
+entries start at depths 1, 2 and 3. Empty documents and omitted values are null.
+YAML scalar keys use decoded strings; other scalar keys use their source spelling
+(e.g. `/0/1` for `1: one`). Complex, tagged and aliased mapping keys make the
+outline explicitly partial and disable selection. Duplicate keys, including
+quoted/escaped spellings of the same string, produce ambiguous paths. A path
+through a duplicate ancestor is also ambiguous. Use the desired entry's ID.
+
+JSON object members and YAML mapping entries select the key and its value;
+JSON commas are excluded. Sequence items select the value and YAML's `-`
+marker when present. Formatting, contained comments, anchors, tags and block
+scalar text remain original source. YAML block selections also keep indentation,
+trailing comments on their final line and line endings. Aliases and `<<` merge keys are
+literal source nodes: their targets aren't expanded or fetched. These are
+syntactic outlines, not YAML schema validation or resolved object graphs.
+
+JSON must be strict: comments, multiple roots, invalid strings/numbers and
+syntax errors make an outline partial and disable selection; `.jsonc` and
+`.json5` aren't supported. The bundled JSON grammar's missing positive exponent
+sign support is bridged with a byte-width-preserving parser-input substitution;
+validation, hashes, ranges and returned source always use original bytes.
+Data paths over 1024 UTF-8 bytes likewise make an outline partial rather than
+allow selection through a shortened path. The existing source, entry, node,
+cache and output budgets apply to both formats.
+Start with a shallow `max_depth` and increase it when more detail is needed:
+listing every leaf can cost more output than a compact JSON file. Depth limits
+filter presentation; they don't bypass the full-index parsing/entry budgets.
+
+#### Selection and limits
 
 Code selections include associated adjacent documentation and attributes,
 export/declaration wrappers when they own one binding, indentation and trailing
@@ -90,8 +142,8 @@ Script results preserve source bytes unless line numbers were requested. Model
 calls number lines by default and retain ordinary read sanitization of control
 characters. IDs and byte continuations always refer to original source bytes.
 
-`select` accepts a returned ID, a qualified path (a qualified suffix is allowed),
-or a unique name. Duplicate names/paths return up to 20 candidates rather than
+For Markdown and code, `select` accepts a returned ID, a qualified path (a
+qualified suffix is allowed), or a unique name. Duplicate names/paths return up to 20 candidates rather than
 guessing; page the outline for the rest. IDs contain a 128-bit hash of content,
 language and extraction version and an entry ordinal. They are validated against
 the current file, including uncommitted edits; stale IDs require a new outline.
@@ -99,7 +151,7 @@ Names deliberately resolve against current content, so use IDs for snapshot
 consistency, including when continuing a truncated selection.
 
 For outlines, `offset` is a 1-based entry index **after** `max_depth` filtering
-(Markdown heading levels, or code definition nesting);
+(Markdown heading levels, code definition nesting, or data hierarchy depth);
 `limit` defaults to 200 and caps at 1000. `next_offset` continues the same view.
 `omitted_entries` counts all indexed entries outside this page, including depth
 exclusions and earlier pages. Increase `max_depth` to reveal depth exclusions.
@@ -131,7 +183,7 @@ entries. Syntax traversal is iterative, so deep expressions do not consume Rust
 call-stack space or hide subsequent definitions. `cache_hit` reports reuse on outline calls. No file
 contents or indexes are persisted. Concurrent cold reads may parse independently.
 
-The backend uses `tree-sitter` and four grammar crates, locked in `Cargo.lock`
+The backend uses `tree-sitter` and six grammar crates, locked in `Cargo.lock`
 and compiled into the binary. [Upstream tags](https://docs.rs/tree-sitter-tags/)
 provide definitions but don't cover the required impl/component hierarchy and
 selection boundaries, so adapters walk syntax nodes directly. The higher-level
@@ -190,6 +242,47 @@ experiment was run. Provider usage and provider turns are unmeasured (`null` in
 the harness). Outline byte reduction is not a measured token/billing reduction;
 required section reads, tool schemas, model turn overhead, cache pricing and
 already-injected instructions still count.
+
+#### JSON/YAML retrieval samples
+
+Linux / Rust 1.100.1 debug samples on 2026-11-30, with workspace verification
+running concurrently. `--max-depth` filters discovery output; selection remains
+an exact original-source substring. Every sample had a complete syntax index,
+a cold cache miss and a warm hit.
+
+| File / selection | Depth | Source bytes | Outline bytes | Selected bytes | Outline calls | Cold / warm / selection ms |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Synthetic 500-service JSON / `/services/service-250` | 3 | 687,413 | 52,221 | 1,369 | 3 | 56.3 / 11.6 / 8.0 |
+| `oas3.json` / `/components/schemas` | 3 | 7,844 | 2,220 | 1,213 | 1 | 4.4 / 0.4 / 0.2 |
+| `ci.yaml` / `/0/jobs/changes` | 4 | 7,760 | 2,191 | 1,663 | 1 | 3.8 / 0.5 / 0.3 |
+
+Each selection took one call; the extra warm outline call is for measurement.
+For comparison, exhaustive outlines of `oas3.json` and `ci.yaml` were 40,388 and
+17,209 bytes respectively, larger than either source file. The 391,765-byte
+model catalog (`crates/harnx/models.yaml`) reached the 10,000-entry index budget:
+its outline was explicitly partial and selection was refused, even at shallow
+display depth. Use ordinary bounded reads for files beyond the index budget.
+No model/provider requests or token/billing measurements were made.
+
+Reproduce the synthetic input and the depth-limited measurements:
+
+```sh
+python3 - <<'PYGEN'
+import json
+from pathlib import Path
+config = {"services": {
+    f"service-{i}": {"enabled": True, "retries": 3,
+                      "description": "configuration notes " * 64}
+    for i in range(500)
+}}
+Path("/tmp/harnx-3122-large-config.json").write_text(json.dumps(config, indent=2) + "\n")
+PYGEN
+cargo run -p harnx-fs-tools --example outline_eval -- --max-depth 3 \
+  /tmp/harnx-3122-large-config.json /services/service-250 \
+  crates/harnx-openapi-tools/tests/fixtures/oas3.json /components/schemas
+cargo run -p harnx-fs-tools --example outline_eval -- --max-depth 4 \
+  .github/workflows/ci.yaml /0/jobs/changes
+```
 
 ### Output in `bash` scripts
 

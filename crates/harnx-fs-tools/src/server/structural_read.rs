@@ -128,8 +128,15 @@ fn result(fields: Value, summary: String, style: ResultStyle) -> CallToolResult 
 }
 
 fn entry_row(entry: &Entry) -> String {
+    // JSON quoting keeps data paths (including empty keys and control characters)
+    // on one row without changing the exact pointer stored in structured output.
+    let qualified = if entry.qualified.is_empty() || entry.qualified.starts_with('/') {
+        serde_json::to_string(&entry.qualified).unwrap_or_default()
+    } else {
+        entry.qualified.clone()
+    };
     format!(
         "{} {} {} [{}:{}] {}\n",
-        entry.id, entry.kind, entry.qualified, entry.start_line, entry.end_line, entry.signature
+        entry.id, entry.kind, qualified, entry.start_line, entry.end_line, entry.signature
     )
 }

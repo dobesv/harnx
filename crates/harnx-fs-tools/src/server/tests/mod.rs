@@ -127,6 +127,7 @@ fn tool_args(value: Value) -> Map<String, Value> {
 
 mod allowlist;
 mod concurrency;
+mod data_read;
 mod directory_search;
 mod edit_ops;
 #[cfg(unix)]

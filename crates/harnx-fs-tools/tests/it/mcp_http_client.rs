@@ -93,37 +93,55 @@ async fn connect_client(port: u16) -> rmcp::service::RunningService<rmcp::RoleCl
 #[tokio::test]
 async fn fs_tools_http_structural_script_results_and_model_selection() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("guide.md");
-    std::fs::write(&file, "# Guide\n## Setup\nscoped instructions\n").unwrap();
     let port = pick_port().await;
     let _child = spawn_fs_server(port, &["--allow-read", dir.path().to_str().unwrap()], false);
     let service = connect_client(port).await;
-    let mut request = CallToolRequestParams::new("read").with_arguments(
-        serde_json::json!({"path":file, "view":"outline"})
-            .as_object()
+    for (name, source, qualified, expected) in [
+        (
+            "guide.md",
+            "# Guide\n## Setup\nscoped instructions\n",
+            "Guide > Setup",
+            "2: ## Setup\n3: scoped instructions\n",
+        ),
+        ("config.json", "{\"items\": [42]}", "/items/0", "1: 42"),
+        (
+            "config.yaml",
+            "---\nitems:\n  - 42\n",
+            "/0/items/0",
+            "3:   - 42\n",
+        ),
+    ] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, source).unwrap();
+        let mut request = CallToolRequestParams::new("read").with_arguments(
+            serde_json::json!({"path":file, "view":"outline"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        request
+            .meta_mut()
+            .get_or_insert_with(rmcp::model::RequestMetaObject::new)
+            .insert("harnx:structured_result".into(), serde_json::json!(true));
+        let outline = service.peer().call_tool(request).await.unwrap();
+        let fields = outline.structured_content.unwrap();
+        assert_eq!(fields["parse_complete"], true);
+        let entry = fields["entries"]
+            .as_array()
             .unwrap()
-            .clone(),
-    );
-    request
-        .meta_mut()
-        .get_or_insert_with(rmcp::model::RequestMetaObject::new)
-        .insert("harnx:structured_result".into(), serde_json::json!(true));
-    let outline = service.peer().call_tool(request).await.unwrap();
-    let fields = outline.structured_content.unwrap();
-    assert_eq!(fields["parse_complete"], true);
-    assert_eq!(fields["entries"][1]["qualified"], "Guide > Setup");
-    let request = CallToolRequestParams::new("read").with_arguments(
-        serde_json::json!({"path":file, "select":fields["entries"][1]["id"]})
-            .as_object()
-            .unwrap()
-            .clone(),
-    );
-    let selected = service.peer().call_tool(request).await.unwrap();
-    assert!(selected.structured_content.is_none());
-    assert_eq!(
-        selected.content[0].as_text().unwrap().text,
-        "2: ## Setup\n3: scoped instructions\n"
-    );
+            .iter()
+            .find(|e| e["qualified"] == qualified)
+            .unwrap();
+        let request = CallToolRequestParams::new("read").with_arguments(
+            serde_json::json!({"path":file, "select":entry["id"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let selected = service.peer().call_tool(request).await.unwrap();
+        assert!(selected.structured_content.is_none());
+        assert_eq!(selected.content[0].as_text().unwrap().text, expected);
+    }
     service.cancel().await.unwrap();
 }
 

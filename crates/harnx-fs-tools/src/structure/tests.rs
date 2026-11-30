@@ -219,7 +219,10 @@ fn index_versions_recognize_and_reject_old_and_longer_version_ids() {
     let index = build_index(Format::Markdown, "# Heading\n");
     let current = &index.entries[0].id;
     assert_eq!(index.matches(current).unwrap().len(), 1);
-    for version in ["v0", "v2", "v10"] {
+    for version in ["v0", "v1", "v2", "v10"]
+        .into_iter()
+        .filter(|&version| version != INDEX_VERSION)
+    {
         let old = current.replacen(INDEX_VERSION, version, 1);
         assert!(id_snapshot(&old).is_some());
         assert!(index.matches(&old).unwrap_err().contains("index version"));
