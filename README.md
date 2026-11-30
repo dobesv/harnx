@@ -135,6 +135,8 @@ Accept diverse input forms such as stdin, local files and directories, and remot
 | External commands | ```harnx prompt -f '`git diff`'```          | ```.file `git diff` ```          |
 | Combine Inputs    | `harnx prompt -f dir/ -f data.txt explain` | `.file dir/ data.txt -- explain` |
 
+harnx reads stdin only when no prompt arguments are given, so `cat data.txt | harnx prompt explain` sends just `explain`. Pass the data with `-f` instead.
+
 ### Agents
 
 Customize agents to tailor LLM behavior, enhancing interaction efficiency and boosting productivity.

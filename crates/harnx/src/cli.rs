@@ -1,9 +1,9 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use harnx_runtime::config::SessionFormat;
-use is_terminal::IsTerminal;
-use std::io::{stdin, Read};
 use std::path::PathBuf;
+
+mod stdin_prompt;
 
 mod compaction_selector;
 pub use compaction_selector::CompactionSelector;
@@ -411,27 +411,25 @@ pub struct InfoSessionsArgs {
 }
 
 impl Cli {
+    /// The prompt text from the arguments, or else from a non-terminal stdin.
     pub fn text(&self) -> Result<Option<String>> {
-        let mut stdin_text = String::new();
-        if !stdin().is_terminal() {
-            let _ = stdin()
-                .read_to_string(&mut stdin_text)
-                .context("Invalid stdin pipe")?;
-        };
+        self.text_or_else(stdin_prompt::read_non_terminal_stdin)
+    }
+
+    /// Prompt arguments win and leave stdin unread: a caller that passes the
+    /// prompt as arguments often leaves stdin an open pipe that never reaches
+    /// EOF (agent shell tools, CI steps, `ssh host harnx ...`).
+    fn text_or_else(&self, read_stdin: impl FnOnce() -> Result<String>) -> Result<Option<String>> {
         let text_args = match &self.command {
             Some(Commands::Prompt(args)) => &args.text,
             _ => &self.text,
         };
-        if text_args.is_empty() {
-            let trimmed = stdin_text.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_string()))
-            }
-        } else {
-            Ok(Some(text_args.join(" ")))
+        if !text_args.is_empty() {
+            return Ok(Some(text_args.join(" ")));
         }
+        let stdin_text = read_stdin()?;
+        let trimmed = stdin_text.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
     }
 }
 
@@ -1139,6 +1137,10 @@ mod interact_command_tests;
 #[cfg(test)]
 #[path = "cli/surface_command_tests.rs"]
 mod surface_command_tests;
+
+#[cfg(test)]
+#[path = "cli/stdin_prompt_tests.rs"]
+mod stdin_prompt_tests;
 
 #[cfg(test)]
 #[path = "cli/tool_tests.rs"]
