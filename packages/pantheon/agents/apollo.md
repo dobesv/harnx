@@ -33,7 +33,6 @@ use_tools:
 - plans_get_plan
 - plans_get_task
 - plans_list_notes
-- plans_list_tasks
 - plans_update_note
 - plans_update_task
 - pytheas_session_prompt

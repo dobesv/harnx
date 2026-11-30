@@ -40,10 +40,10 @@ use_tools:
 - aristarchus_session_wait
 - aristarchus_session_load
 
-- athena_session_prompt
-- athena_session_send
-- athena_session_wait
-- athena_session_load
+- arachne_session_prompt
+- arachne_session_send
+- arachne_session_wait
+- arachne_session_load
 
 - clio_session_prompt
 - clio_session_send
@@ -61,10 +61,6 @@ use_tools:
 - hermes_session_wait
 - hermes_session_load
 
-- hestia_session_prompt
-- hestia_session_send
-- hestia_session_wait
-- hestia_session_load
 
 - iris_session_prompt
 - iris_session_send
