@@ -60,7 +60,6 @@ edition = "2021"
 authors = ["sigoden <sigoden@gmail.com>"]
 description = "All-in-one LLM CLI Tool"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/dobesv/harnx"
 repository = "https://github.com/dobesv/harnx"
 categories = ["command-line-utilities"]
 keywords = ["chatgpt", "llm", "cli", "ai", "tui"]
@@ -111,7 +110,6 @@ serde_ignored = "0.1"
 strsim = "0.11"
 tokio = { version = "1.48", features = ["rt", "time", "macros", "signal", "rt-multi-thread", "io-util", "process"] }
 tonic = { version = "0.14", default-features = false }
-tokio-graceful = "0.2.2"
 tokio-stream = { version = "0.1.15", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
@@ -156,7 +154,6 @@ opentelemetry = "0.33"
 opentelemetry-http = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false }
 opentelemetry-proto = { version = "0.33", default-features = false }
-opentelemetry-semantic-conventions = "0.33"
 opentelemetry_sdk = "0.33"
 prost = "0.14"
 multer = "3"
@@ -168,7 +165,6 @@ hyper = { version = "1.0", features = ["full"] }
 hyper-rustls = { version = "0.27", features = ["aws-lc-rs", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "client-legacy"] }
 hyperlocal = { version = "0.9.1", default-features = false, features = ["client"] }
-moka = { version = "0.12", features = ["sync"] }
 rcgen = "0.14"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
