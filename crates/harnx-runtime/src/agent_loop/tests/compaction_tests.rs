@@ -14,6 +14,34 @@ fn config_with_history() -> GlobalConfig {
 }
 
 #[tokio::test]
+async fn final_response_updates_context_from_provider_usage() {
+    let config = config_with_history();
+    config.write().compress_threshold = 0;
+    let call_fn: AgentCallFn = Arc::new(|_, _, _| {
+        Box::pin(async {
+            Ok((
+                "done".into(),
+                None,
+                vec![],
+                CompletionTokenUsage {
+                    input_tokens: 160_000,
+                    output_tokens: 100,
+                    cached_tokens: 150_000,
+                    ..Default::default()
+                },
+            ))
+        })
+    });
+    let ctx = make_test_context(config.clone(), call_fn, no_op_tool_round());
+    let input = crate::config::input::from_str(&config, "new user input", None);
+    run_agent_loop(&ctx, input).await.unwrap();
+    let guard = config.read();
+    let session = guard.session.as_ref().unwrap();
+    assert_eq!(session.tokens(), 160_100);
+    assert_eq!(session.completion_usage().input_tokens, 160_000);
+}
+
+#[tokio::test]
 async fn preflight_never_compacts_fresh_user_input_or_disabled_sessions() {
     let config = config_with_history();
     let call_fn: AgentCallFn = Arc::new(|_, _, _| unreachable!("no model request expected"));

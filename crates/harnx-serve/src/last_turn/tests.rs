@@ -29,6 +29,7 @@ fn assistant(text: &str) -> SessionLogEntry {
 
 fn turn_end(through_seq: u64, minute: u32) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: Some(at(minute)),
@@ -156,6 +157,7 @@ fn ended_at_is_omitted_when_the_entry_has_no_timestamp() {
     let entries = vec![(
         7,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 6,
             fence_token: 1,
             timestamp: None,

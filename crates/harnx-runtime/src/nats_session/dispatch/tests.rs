@@ -237,6 +237,7 @@ async fn replay_does_not_retarget_steering_or_later_active_invocation() -> Resul
     let replay = session.append_dispatch_content(text("retry")).await?;
     assert_eq!(replay.user_msg_seq(), original.user_msg_seq());
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: steering,
         fence_token: 1,
         timestamp: None,
@@ -294,6 +295,7 @@ async fn expired_admission_does_not_append_or_activate_and_terminal_replay_stays
     assert_eq!(replay, prompt);
     let log = NatsSessionLog::new_with_replicas(f.js.clone(), session.storage_key(), 1);
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: prompt.user_msg_seq(),
         fence_token: 1,
         timestamp: None,
@@ -747,6 +749,7 @@ async fn end_invocation_turn(f: &Fixture, session: &NatsSession, invocation: &st
         .context("invocation has no prompt row to end")?;
     NatsSessionLog::new_with_replicas(f.js.clone(), session.storage_key(), 1)
         .append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: seq,
             fence_token: 1,
             timestamp: None,

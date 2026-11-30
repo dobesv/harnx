@@ -89,6 +89,7 @@ async fn append_bash_round(
             timestamp: None,
         },
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 0,
             fence_token: 0,
             timestamp: Some(Utc::now()),

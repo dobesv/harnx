@@ -553,6 +553,7 @@ async fn setup_terminal_control(t: &TwoBackends) -> Result<InteractionOwnedSetup
     })
     .await?;
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: setup.tool_round_seq,
         fence_token: 1,
         timestamp: None,

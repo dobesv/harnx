@@ -132,6 +132,7 @@ fn durable_completion_uses_run_finished_terminal() {
     let history = vec![(
         2,
         harnx_core::session::SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

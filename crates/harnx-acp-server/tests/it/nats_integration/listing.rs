@@ -73,6 +73,7 @@ async fn create_session_fixture(
     );
     // Append a minimal entry to make the session valid
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 0,
         fence_token: 0,
         timestamp: None,

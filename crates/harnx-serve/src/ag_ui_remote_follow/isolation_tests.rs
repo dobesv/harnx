@@ -194,6 +194,7 @@ async fn durable_completion_wins_over_absent_lease() {
     poller.lease_absent_count = LEASE_ABSENT_THRESHOLD - 1;
     NatsSessionLog::new(fixture.jetstream.clone(), storage_key())
         .append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

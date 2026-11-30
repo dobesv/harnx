@@ -214,6 +214,7 @@ async fn terminal_usage_matches_the_durable_turn_end_total() -> Result<()> {
     let writer = async {
         let _ = next_progress(&mut events).await;
         f.append(SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: original.prompt.user_msg_seq(),
             fence_token: 0,
             timestamp: None,

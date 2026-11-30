@@ -26,12 +26,14 @@ pub(super) fn guard_request_size(
     model: &Model,
     messages: &[Message],
     tools: &[ToolDeclaration],
+    context: Option<&harnx_core::session::ContextTokens>,
 ) -> Result<()> {
-    // Use the same conservative estimate as mid-turn compaction, including tool
-    // schemas and images, while retaining the old per-message overhead guard.
-    let tokens = model
-        .estimate_request_tokens(messages, tools)
-        .max(model.total_tokens(messages).saturating_add(2));
+    // Share compaction's provider baseline; the fallback includes schemas,
+    // images and the old per-message overhead guard.
+    let estimate = model.estimate_request_tokens(messages, tools);
+    let tokens = context
+        .and_then(|count| count.request_tokens(model, estimate))
+        .unwrap_or_else(|| estimate.max(model.total_tokens(messages).saturating_add(2)));
     if let Some(limit) = model.max_input_tokens().filter(|limit| tokens >= *limit) {
         return Err(LlmError {
             status: 400,

@@ -785,6 +785,7 @@ pub(super) async fn append_completed_turn(
         .map(|(seq, _)| *seq)
         .unwrap_or(0);
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 0,
         timestamp: None,

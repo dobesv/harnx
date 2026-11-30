@@ -160,6 +160,7 @@ async fn completion_expiry_race_has_one_terminal_and_late_stop_cannot_target_new
             .await?;
         let seq = prompt.user_msg_seq();
         let end = SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: seq,
             fence_token: 0,
             usage: None,

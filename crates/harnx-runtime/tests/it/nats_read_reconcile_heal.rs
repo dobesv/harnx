@@ -230,6 +230,7 @@ async fn lost_attention_bump_heals_via_log_reconciliation() -> Result<()> {
     // Append TurnEnd with through_seq > 0 (should have bumped attention but didn't)
     let seq = log
         .append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

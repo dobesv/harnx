@@ -437,9 +437,8 @@ impl NatsSession {
     ) -> Result<ReplayOutcome> {
         #[cfg(test)]
         if _attempt.fault == Some(DispatchFault::JoinedTurnEnds) {
-            // Deterministic turn-end race: the joined turn ends between the
-            // joinability check and the append. A rowless invocation has no
-            // turn to end, so the fault only fires when a prompt row exists.
+            // End the joined turn between the joinability check and append.
+            // A rowless invocation has no turn to end, so require a prompt row.
             let entries = self.load_durable_entries().await?;
             if let Some(seq) = self
                 .metadata_store
@@ -452,6 +451,7 @@ impl NatsSession {
                     self.attachment_replicas,
                 )
                 .append_event_async(&SessionLogEntry::TurnEnd {
+                    context_tokens: None,
                     through_seq: seq,
                     fence_token: 1,
                     timestamp: None,

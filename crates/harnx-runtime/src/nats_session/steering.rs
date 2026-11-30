@@ -200,6 +200,7 @@ impl NatsSession {
                 .await?;
         }
         log.append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: through,
             fence_token: 1,
             timestamp: None,

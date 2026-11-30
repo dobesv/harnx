@@ -84,6 +84,7 @@ async fn nats_completion_reads_only_entries_after_its_successful_cursor() -> Res
         .await?;
     client.flush().await?;
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 1,
         fence_token: 1,
         timestamp: None,

@@ -166,7 +166,13 @@ pub fn prepare_completion_data(
     let mut messages = build_messages(input, config)?;
     compatibility::guard_images(model, &messages)?;
     patch_messages(&mut messages, model);
-    compatibility::guard_request_size(model, &messages, functions.as_deref().unwrap_or_default())?;
+    compatibility::guard_request_size(
+        model,
+        &messages,
+        functions.as_deref().unwrap_or_default(),
+        session_of(input, &config.read().session)
+            .and_then(|session| session.context_tokens.as_ref()),
+    )?;
     let (temperature, top_p) = (input.agent().temperature(), input.agent().top_p());
 
     let attachments_dir = if client.expands_attachments_internally() {
