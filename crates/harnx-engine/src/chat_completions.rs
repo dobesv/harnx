@@ -60,7 +60,7 @@ pub async fn chat_completions_streaming_with_data(
 ) -> Result<()> {
     let abort_signal = handler.abort();
     let mut request = RequestSpan::start(client, true);
-    request.watch_usage(handler.shared_usage());
+    request.watch(handler.shared_progress());
     let schemas = DeclaredSchemas::of(&data);
     let result = async {
         tokio::select! {
@@ -89,7 +89,6 @@ pub async fn chat_completions_streaming_with_data(
     .await;
 
     schemas.clean(handler.tool_calls_mut());
-    request.record_first_output(handler);
     let ended = match &result {
         _ if handler.aborted() => outcome::CANCELLED,
         Ok(()) => outcome::OK,

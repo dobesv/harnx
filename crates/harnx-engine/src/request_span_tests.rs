@@ -225,6 +225,7 @@ fn dropped_request_and_call_are_recorded_as_cancelled() {
                             input_tokens: Some(700),
                             ..Default::default()
                         })
+                        .add_text_chunk("partial answer")
                         .add_gate(reached.clone(), Arc::new(Notify::new()))
                         .build(),
                 )
@@ -245,6 +246,8 @@ fn dropped_request_and_call_are_recorded_as_cancelled() {
     assert_attribute(request, "harnx.gen_ai.usage.reported", true);
     assert_attribute(request, "gen_ai.usage.input_tokens", 700_i64);
     assert_attribute(request, "harnx.gen_ai.cost.status", "partial");
+    // So is the time the first text took to arrive.
+    assert!(attribute(request, "harnx.llm.time_to_first_output_ms").is_some());
     let call = named(&spans, "llm_call");
     assert_attribute(call, "harnx.llm.outcome", "cancelled");
     assert_attribute(call, "harnx.llm.call.attempts", 1_i64);

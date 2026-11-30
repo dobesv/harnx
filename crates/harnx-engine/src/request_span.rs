@@ -2,7 +2,7 @@
 //! own usage, cost and outcome.
 
 use crate::llm_call::AttemptIdentity;
-use harnx_client::{Client, CompletionTokenUsage, Model, SharedUsage, SseHandler, StreamingUsage};
+use harnx_client::{Client, CompletionTokenUsage, Model, SharedProgress, StreamingUsage};
 use std::time::Instant;
 
 /// How a provider request ended, as recorded in `harnx.llm.outcome`.
@@ -61,7 +61,7 @@ pub(crate) struct RequestSpan {
     span: tracing::Span,
     model: Model,
     started: Instant,
-    watched: Option<SharedUsage>,
+    watched: Option<SharedProgress>,
     finished: bool,
 }
 
@@ -106,19 +106,21 @@ impl RequestSpan {
         }
     }
 
-    /// Read `usage` if the request is dropped before it finishes, so usage
-    /// the provider reported mid-stream isn't lost with the future.
-    pub(crate) fn watch_usage(&mut self, usage: SharedUsage) {
-        self.watched = Some(usage);
+    /// Follow a stream's progress, so the request records its first output
+    /// and the usage reported mid-stream even if its future is dropped.
+    pub(crate) fn watch(&mut self, progress: SharedProgress) {
+        self.watched = Some(progress);
     }
 
     pub(crate) fn span(&self) -> &tracing::Span {
         &self.span
     }
 
-    /// Record how long the first streamed output took to arrive.
-    pub(crate) fn record_first_output(&self, handler: &SseHandler) {
-        if let Some(elapsed) = handler.first_output_since(self.started) {
+    /// Record how long the watched stream's first output took to arrive.
+    fn record_first_output(&self) {
+        let first = self.watched.as_ref().and_then(|p| p.get().first_output_at);
+        if let Some(at) = first {
+            let elapsed = at.saturating_duration_since(self.started);
             self.span.record(
                 "harnx.llm.time_to_first_output_ms",
                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
@@ -136,6 +138,7 @@ impl RequestSpan {
         error: Option<&anyhow::Error>,
     ) {
         self.finished = true;
+        self.record_first_output();
         let span = &self.span;
         span.record("harnx.llm.outcome", outcome);
         if let Some(error) = error {
@@ -152,10 +155,11 @@ impl Drop for RequestSpan {
     fn drop(&mut self) {
         if !self.finished {
             self.span.record("harnx.llm.outcome", outcome::CANCELLED);
+            self.record_first_output();
             let usage = self
                 .watched
                 .as_ref()
-                .map(|usage| ReportedUsage::from_streaming(usage.get()))
+                .map(|progress| ReportedUsage::from_streaming(progress.get().usage))
                 .unwrap_or_default();
             record_usage(&self.span, &self.model, usage);
         }

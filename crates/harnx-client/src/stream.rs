@@ -10,7 +10,7 @@ use reqwest::RequestBuilder;
 use reqwest_eventsource::{Error as EventSourceError, Event, RequestBuilderExt};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,14 +31,22 @@ impl StreamingUsage {
     }
 }
 
-/// The usage a stream has reported so far, readable by others while the
-/// stream runs. Telemetry holds a clone so a request whose future is dropped
-/// mid-stream can still record the usage the provider had sent.
-#[derive(Debug, Clone, Default)]
-pub struct SharedUsage(Arc<Mutex<StreamingUsage>>);
+/// What a stream has produced so far that telemetry needs: the usage the
+/// provider reported and when the first output arrived.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamProgress {
+    pub usage: StreamingUsage,
+    pub first_output_at: Option<Instant>,
+}
 
-impl SharedUsage {
-    pub fn get(&self) -> StreamingUsage {
+/// A stream's [`StreamProgress`], readable by others while the stream runs.
+/// Telemetry holds a clone so a request whose future is dropped mid-stream
+/// can still record what had arrived.
+#[derive(Debug, Clone, Default)]
+pub struct SharedProgress(Arc<Mutex<StreamProgress>>);
+
+impl SharedProgress {
+    pub fn get(&self) -> StreamProgress {
         *self.0.lock()
     }
 }
@@ -50,10 +58,10 @@ pub struct SseHandler {
     thought_buffer: String,
     thought_closed: bool,
     tool_calls: Vec<ToolCall>,
-    usage: SharedUsage,
-    /// When the first answer, thought or tool call arrived, for measuring
-    /// time to first token.
-    first_output_at: Option<Instant>,
+    progress: SharedProgress,
+    /// Whether any answer, thought or tool call has arrived, so only the
+    /// first takes the progress lock.
+    output_seen: bool,
     // One detector per channel; `None` when loop_detection.output is off.
     answer_guard: Option<OutputRepeatDetector>,
     thought_guard: Option<OutputRepeatDetector>,
@@ -68,8 +76,8 @@ impl SseHandler {
             thought_buffer: String::new(),
             thought_closed: false,
             tool_calls: Vec::new(),
-            usage: SharedUsage::default(),
-            first_output_at: None,
+            progress: SharedProgress::default(),
+            output_seen: false,
             answer_guard: Some(OutputRepeatDetector::default()),
             thought_guard: Some(OutputRepeatDetector::default()),
         }
@@ -197,26 +205,22 @@ impl SseHandler {
     }
 
     fn mark_output(&mut self) {
-        self.first_output_at.get_or_insert_with(Instant::now);
+        if !self.output_seen {
+            self.output_seen = true;
+            self.progress.0.lock().first_output_at = Some(Instant::now());
+        }
     }
 
-    /// How long after `start` the first answer text, thought or tool call
-    /// arrived, if any did.
-    pub fn first_output_since(&self, start: Instant) -> Option<Duration> {
-        self.first_output_at
-            .map(|at| at.saturating_duration_since(start))
-    }
-
-    /// A handle that keeps reading this stream's reported usage, even after
-    /// the handler itself is out of reach.
-    pub fn shared_usage(&self) -> SharedUsage {
-        self.usage.clone()
+    /// A handle that keeps reading this stream's progress, even after the
+    /// handler itself is out of reach.
+    pub fn shared_progress(&self) -> SharedProgress {
+        self.progress.clone()
     }
 
     /// The usage the provider has reported so far. Fields it never reported
     /// stay `None`, unlike the zeros [`take`](Self::take) fills in.
     pub fn usage(&self) -> StreamingUsage {
-        self.usage.get()
+        self.progress.get().usage
     }
 
     pub fn abort(&self) -> AbortSignal {
@@ -256,11 +260,11 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return;
         }
-        self.usage.0.lock().merge(usage);
+        self.progress.0.lock().usage.merge(usage);
     }
 
     pub fn take(self) -> (String, Option<String>, Vec<ToolCall>, CompletionTokenUsage) {
-        let reported = self.usage.get();
+        let reported = self.usage();
         let mut usage = CompletionTokenUsage::new(
             reported.input_tokens,
             reported.output_tokens,
