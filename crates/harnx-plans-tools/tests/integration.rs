@@ -1040,3 +1040,6 @@ mod pagination;
 
 #[path = "it/read_output.rs"]
 mod read_output;
+
+#[path = "it/mutation_output.rs"]
+mod mutation_output;
