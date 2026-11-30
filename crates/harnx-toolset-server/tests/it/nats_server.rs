@@ -757,6 +757,7 @@ async fn drained_subscription_completes_in_flight_requests() -> Result<()> {
     let shutdown_b = CancellationToken::new();
     let client_b = async_nats::ConnectOptions::new()
         .token(TOKEN.to_string())
+        .request_timeout(Some(DEADLINE))
         .connect(&harness._server.url)
         .await?;
     let readiness_b = harnx_healthz::Readiness::default();
@@ -799,9 +800,13 @@ async fn drained_subscription_completes_in_flight_requests() -> Result<()> {
     })
     .await
     .context("server A did not begin shutdown")?;
-    let server_a_task = harness.server_task.take().expect("server A is running");
+    let mut server_a_task = harness.server_task.take().expect("server A is running");
+    // Readiness changes before drain begins. Give shutdown time to progress
+    // while the handler stays blocked, so an omitted drain wait is observable.
     assert!(
-        !server_a_task.is_finished(),
+        tokio::time::timeout(Duration::from_millis(250), &mut server_a_task)
+            .await
+            .is_err(),
         "shutdown must wait for A's held call"
     );
 
@@ -829,7 +834,17 @@ async fn drained_subscription_completes_in_flight_requests() -> Result<()> {
             &format!("new-call-{i}"),
             json!({ "value": format!("new-{i}") }),
         );
-        let reply = tokio::time::timeout(DEADLINE, harness.call_tool(&request)).await??;
+        let message = harness
+            .client
+            .send_request(
+                harness.echo_subject(),
+                async_nats::Request::new()
+                    .headers(request_headers(&request.call_id, &request.call_id))
+                    .payload(serde_json::to_vec(&request)?.into())
+                    .timeout(Some(DEADLINE)),
+            )
+            .await?;
+        let reply: ToolReply = serde_json::from_slice(&message.payload)?;
         assert_eq!(
             reply.result.expect("B must reply successfully"),
             request.args
