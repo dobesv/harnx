@@ -720,62 +720,52 @@ async fn shutdown_drains_in_flight_requests() -> Result<()> {
 // Drain-before-unsub: queue-group graceful shutdown tests
 // ============================================================================
 
-/// Verify that a server being shut down gracefully:
-/// 1. Drains its queue-group subscription (stops receiving new calls).
-/// 2. Finishes handling buffered/in-flight requests.
-/// 3. Replies successfully to calls that were in flight when shutdown started.
-///
-/// This test enqueues a call to server A and holds its handler briefly (within
-/// the 10s drain budget), signals A to shut down, then publishes new calls.
-/// All new calls must route to server B, and A's in-flight call must complete.
+/// A request accepted by A finishes during graceful shutdown, and calls made
+/// after that shutdown route to the surviving replica B. Cancellation starts
+/// draining asynchronously; it does not itself prove broker-side unsubscription.
 #[tokio::test(flavor = "multi_thread")]
 async fn drained_subscription_completes_in_flight_requests() -> Result<()> {
     harnx_core::require_nextest();
-    let Some(server) = common::spawn_nats_server().await? else {
+    let Some(mut harness) = TestHarness::start().await? else {
         return Ok(());
     };
+    const DEADLINE: Duration = Duration::from_secs(60);
+    assert_registration(&harness).await?;
 
-    // Both servers share the same identity/queue group
-    let instance_id = harnx_core::instance::ServerScope::new();
-    let identity = harnx_toolset::server_identity_token(None, "", "test");
+    // Start the call while A is the only replica, and hold it in the handler.
+    // An unpolled request future or a sleep cannot establish an in-flight call.
+    let request = make_test_tool_request(
+        "echo",
+        "call-park",
+        json!({ "park_result": true, "value": "from-a" }),
+    );
+    let inflight_call = harness.client.send_request(
+        harness.echo_subject(),
+        async_nats::Request::new()
+            .headers(request_headers(&request.call_id, "inflight-call"))
+            .payload(serde_json::to_vec(&request)?.into())
+            .timeout(None),
+    );
+    tokio::pin!(inflight_call);
+    tokio::select! {
+        _ = harness.toolset.slow_started.notified() => {},
+        result = &mut inflight_call => anyhow::bail!("call completed before release: {result:?}"),
+        _ = tokio::time::sleep(DEADLINE) => anyhow::bail!("server A did not accept the call"),
+    }
 
-    // Server A: will be shut down mid-flight
-    let toolset_a = TestToolset::default();
-    let shutdown_a = CancellationToken::new();
-    let client_a = async_nats::ConnectOptions::new()
-        .token(TOKEN.to_string())
-        .connect(&server.url)
-        .await?;
-    let readiness_a = harnx_healthz::Readiness::default();
-    let server_a_task = tokio::spawn({
-        let instance_id = instance_id.clone();
-        let shutdown_a = shutdown_a.clone();
-        async move {
-            serve_with_shutdown(
-                Arc::new(toolset_a),
-                instance_id,
-                NatsConnection {
-                    client: client_a,
-                    replicas: 1,
-                },
-                ServeLifecycle::new(shutdown_a, Some(readiness_a.clone()))
-                    .with_registration_shutdown(RegistrationShutdown::Expire),
-            )
-            .await
-        }
-    });
-
-    // Server B: shares the same queue group
     let toolset_b = TestToolset::default();
     let shutdown_b = CancellationToken::new();
     let client_b = async_nats::ConnectOptions::new()
         .token(TOKEN.to_string())
-        .connect(&server.url)
+        .connect(&harness._server.url)
         .await?;
     let readiness_b = harnx_healthz::Readiness::default();
     let server_b_task = tokio::spawn({
-        let instance_id = instance_id.clone();
+        let instance_id = harness.instance_id.clone();
         let shutdown_b = shutdown_b.clone();
+        let client_b = client_b.clone();
+        let readiness_b = readiness_b.clone();
+        let toolset_b = toolset_b.clone();
         async move {
             serve_with_shutdown(
                 Arc::new(toolset_b),
@@ -784,96 +774,74 @@ async fn drained_subscription_completes_in_flight_requests() -> Result<()> {
                     client: client_b,
                     replicas: 1,
                 },
-                ServeLifecycle::new(shutdown_b, Some(readiness_b.clone()))
+                ServeLifecycle::new(shutdown_b, Some(readiness_b))
                     .with_registration_shutdown(RegistrationShutdown::Expire),
             )
             .await
         }
     });
-
-    // Client for publishing requests
-    let client = async_nats::ConnectOptions::new()
-        .token(TOKEN.to_string())
-        .connect(&server.url)
-        .await?;
-
-    // Wait for both registrations to appear
-    let registry = wait_for_registry_bucket(&client).await?;
-    let key = registration_key(&instance_id, &identity);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if registry.get(&key).await?.is_some() {
-            break;
+    // A shared registration key cannot distinguish A from B. Observe B's own
+    // readiness, then make a round trip on B's connection to confirm its SUB.
+    tokio::time::timeout(DEADLINE, async {
+        while !readiness_b.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for registration to appear");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        common::round_trip(&client_b).await
+    })
+    .await
+    .context("server B did not become ready")??;
 
-    // Enqueue a call to server A and hold its handler briefly (within the 10s budget)
-    // Use "delay_ms" arg which tells TestToolset to delay responding
-    let request = make_test_tool_request(
-        "echo",
-        "call-park",
-        json!({ "delay_ms": 100, "value": "from-a" }),
-    );
-    let subject = instance_id.tool_subject("____test", "echo");
-    let inflight_call = client.request_with_headers(
-        subject.clone(),
-        request_headers(&request.call_id, "inflight-call"),
-        serde_json::to_vec(&request)?.into(),
+    harness.shutdown.cancel();
+    tokio::time::timeout(DEADLINE, async {
+        while harness.readiness.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("server A did not begin shutdown")?;
+    let server_a_task = harness.server_task.take().expect("server A is running");
+    assert!(
+        !server_a_task.is_finished(),
+        "shutdown must wait for A's held call"
     );
 
-    // Give the in-flight call a moment to be received by one of the servers
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.toolset.allow_cleanup.notify_one();
+    let message = tokio::time::timeout(DEADLINE, &mut inflight_call)
+        .await
+        .context("in-flight call timed out")??;
+    let reply: ToolReply = serde_json::from_slice(&message.payload)?;
+    assert_eq!(
+        reply
+            .result
+            .expect("A must reply successfully")
+            .get("value"),
+        Some(&json!("from-a"))
+    );
+    tokio::time::timeout(DEADLINE, server_a_task)
+        .await
+        .context("server A did not finish shutdown")???;
 
-    // Signal server A shutdown while the request may be in flight
-    shutdown_a.cancel();
-
-    // Publish new calls: all must route to B (A is draining)
-    let mut new_calls = vec![];
+    // Only completed shutdown proves A has left the queue group. All these
+    // requests must be answered by B, not merely by either ready replica.
     for i in 0..3 {
-        let req = make_test_tool_request(
+        let request = make_test_tool_request(
             "echo",
             &format!("new-call-{i}"),
             json!({ "value": format!("new-{i}") }),
         );
-        new_calls.push(client.request_with_headers(
-            subject.clone(),
-            request_headers(&req.call_id, &format!("new-{i}")),
-            serde_json::to_vec(&req)?.into(),
-        ));
+        let reply = tokio::time::timeout(DEADLINE, harness.call_tool(&request)).await??;
+        assert_eq!(
+            reply.result.expect("B must reply successfully"),
+            request.args
+        );
     }
+    assert_eq!(harness.toolset.echo_invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(toolset_b.echo_invocations.load(Ordering::SeqCst), 3);
 
-    // All new calls should reply quickly via server B
-    let results = tokio::time::timeout(
-        Duration::from_secs(5),
-        futures_util::future::try_join_all(new_calls),
-    )
-    .await
-    .context("new calls timed out — did server B not take them?")?
-    .context("one or more new calls failed")?;
-    for message in results {
-        let reply: ToolReply = serde_json::from_slice(&message.payload)?;
-        assert!(reply.result.is_ok(), "new call should succeed via server B");
-    }
-
-    // The in-flight call must still complete successfully
-    let message = tokio::time::timeout(Duration::from_secs(5), inflight_call)
-        .await
-        .context("in-flight call timed out")??;
-    let reply: ToolReply = serde_json::from_slice(&message.payload)?;
-    assert!(
-        reply.result.is_ok(),
-        "in-flight call should complete successfully"
-    );
-
-    // Clean up both servers
     shutdown_b.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(10), server_a_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(10), server_b_task).await;
-
+    tokio::time::timeout(DEADLINE, server_b_task)
+        .await
+        .context("server B did not finish shutdown")???;
     Ok(())
 }
 
