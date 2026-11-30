@@ -1,8 +1,6 @@
 use crate::*;
 
-use harnx_core::{
-    model::{normalize_cache_usage, RawCacheUsage},
-};
+use harnx_core::model::{normalize_cache_usage, RawCacheUsage};
 
 use anyhow::{bail, Context, Result};
 use reqwest::RequestBuilder;
@@ -11,6 +9,8 @@ use serde_json::{json, Value};
 
 const API_BASE: &str = "https://api.openai.com/v1";
 
+#[cfg(test)]
+mod instruction_tests;
 
 impl OpenAIClient {
     config_get_fn!(api_key, get_api_key);
@@ -42,7 +42,15 @@ fn prepare_chat_completions(
     let (url, body) = match self_.model.endpoint() {
         Some("responses") => (
             format!("{}/responses", api_base.trim_end_matches('/')),
-            crate::openai_responses::openai_build_responses_body(data, &self_.model),
+            crate::openai_responses::openai_build_responses_body(
+                data,
+                &self_.model,
+                crate::openai_responses::instructions::resolve(
+                    self_.config.responses_instructions,
+                    &self_.model,
+                    api_base.trim_end_matches('/') == API_BASE,
+                ),
+            ),
         ),
         _ => (
             format!("{}/chat/completions", api_base.trim_end_matches('/')),
@@ -222,11 +230,7 @@ pub(crate) fn openai_handle_tool_call_delta(
     Ok(())
 }
 
-pub(crate) fn openai_handle_final_usage(
-    handler: &mut SseHandler,
-    data: &Value,
-    model: &Model,
-) {
+pub(crate) fn openai_handle_final_usage(handler: &mut SseHandler, data: &Value, model: &Model) {
     // Only capture usage from the final usage-only chunk (where choices is empty/absent).
     // Some providers send partial usage in intermediate chunks which would give wrong values.
     let Some(usage) = data.get("usage").filter(|value| value.is_object()) else {
@@ -435,7 +439,10 @@ mod tests {
     use super::*;
 
     use harnx_core::{
-        message::{ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole},
+        message::{
+            ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls,
+            MessageRole,
+        },
         model::CacheAccounting,
         tool::{ToolCall, ToolResult},
     };
@@ -500,11 +507,7 @@ mod tests {
             cache_write_tokens: Some(2),
         });
 
-        openai_handle_final_usage(
-            &mut handler,
-            &json!({"choices": [], "usage": null}),
-            &model,
-        );
+        openai_handle_final_usage(&mut handler, &json!({"choices": [], "usage": null}), &model);
 
         let (_, _, _, usage) = handler.take();
         assert_usage(
@@ -580,8 +583,8 @@ mod tests {
             "cache_creation_input_tokens": 10
         }));
         let subset = Model::new("openai", "subset-proxy");
-        let subset_output = openai_extract_chat_completions(&response, &subset)
-            .expect("subset usage should parse");
+        let subset_output =
+            openai_extract_chat_completions(&response, &subset).expect("subset usage should parse");
         assert_eq!(subset_output.input_tokens, Some(60));
 
         let mut disjoint = Model::new("openai", "disjoint-proxy");
@@ -601,7 +604,12 @@ mod tests {
 
     fn test_tool_result(id: &str, name: &str, output: Value) -> ToolResult {
         ToolResult::new(
-            ToolCall::new(name.to_string(), json!({"arg": id}), Some(id.to_string()), None),
+            ToolCall::new(
+                name.to_string(),
+                json!({"arg": id}),
+                Some(id.to_string()),
+                None,
+            ),
             output,
         )
     }
@@ -708,13 +716,14 @@ mod tests {
         model
     }
 
-
     #[test]
     fn tool_calls_with_images_emit_single_trailing_user_message_in_normal_mode() {
         let mut first = test_tool_result("call_1", "read_file", json!({"ok": true, "idx": 1}));
         first.content.push(image_part("data:image/png;base64,AAAA"));
         let mut second = test_tool_result("call_2", "inspect_file", json!({"ok": true, "idx": 2}));
-        second.content.push(image_part("data:image/jpeg;base64,BBBB"));
+        second
+            .content
+            .push(image_part("data:image/jpeg;base64,BBBB"));
 
         let body = build_tool_calls_body(vec![first.clone(), second.clone()], false);
         let messages = body["messages"].as_array().expect("messages array");
@@ -954,15 +963,19 @@ mod tests {
         let mut handler = SseHandler::new(tx, harnx_core::abort::create_abort_signal());
         let mut state = OpenAiStreamState::default();
         let data = json!({"error": {"type": "invalid_request_error", "code": "context_length_exceeded", "message": "Invalid input"}});
-        let error = openai_handle_stream_event(&mut state, &mut handler, &data, &Model::default()).unwrap_err();
-        assert!(error.downcast_ref::<harnx_core::error::LlmError>().unwrap().is_context_overflow());
+        let error = openai_handle_stream_event(&mut state, &mut handler, &data, &Model::default())
+            .unwrap_err();
+        assert!(error
+            .downcast_ref::<harnx_core::error::LlmError>()
+            .unwrap()
+            .is_context_overflow());
     }
 
     #[test]
     fn openai_streaming_error_event_fails() {
         use harnx_core::abort::create_abort_signal;
-        use tokio::sync::mpsc::unbounded_channel;
         use harnx_core::error::LlmError;
+        use tokio::sync::mpsc::unbounded_channel;
 
         let (tx, _rx) = unbounded_channel();
         let mut handler = SseHandler::new(tx, create_abort_signal());
@@ -985,7 +998,9 @@ mod tests {
         );
         assert!(result.is_err(), "Stream error event should return an error");
         let err = result.unwrap_err();
-        let llm_err = err.downcast_ref::<LlmError>().expect("Should be an LlmError");
+        let llm_err = err
+            .downcast_ref::<LlmError>()
+            .expect("Should be an LlmError");
         assert_eq!(llm_err.status, 500); // We map internal stream errors to 500
         assert!(llm_err.is_retryable());
         assert!(llm_err.message.contains("Rate limit reached"));

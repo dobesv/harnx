@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::openai::ResponsesInstructions;
 use crate::api_types::ExtraConfig;
 use crate::model::{ModelData, RequestPatches};
 
@@ -22,6 +23,10 @@ pub struct CodexConfig {
     /// Optional API base override (advanced/testing). Defaults to the Codex
     /// backend base URL when unset.
     pub api_base: Option<String>,
+    /// Placement of reusable guidance; the backend still receives a small,
+    /// nonempty top-level instruction when developer input is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responses_instructions: Option<ResponsesInstructions>,
 
     /// Catalog block in `models.yaml` to inherit models from, by provider
     /// name (e.g. `bedrock`). Omit it and the client's filename decides,
