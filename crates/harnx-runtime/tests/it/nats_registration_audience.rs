@@ -137,6 +137,7 @@ impl Toolset for IdentityEchoToolset {
 
 fn registration(server: &str, tools: Vec<ToolSpec>) -> Registration {
     Registration {
+        instructions_template: None,
         user_id: None,
         ownerless_only: false,
         connection_id: None,

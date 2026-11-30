@@ -591,6 +591,7 @@ mod tests {
     fn plan_tool_data(stream: bool) -> ChatCompletionsData {
         ChatCompletionsData {
             functions: Some(vec![harnx_core::tool::ToolDeclaration {
+                prompt: None,
                 name: "add_plan".into(),
                 description: String::new(),
                 parameters: harnx_core::tool::JsonSchema::new(serde_json::json!({

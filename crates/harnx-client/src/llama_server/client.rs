@@ -471,6 +471,7 @@ mod tests {
             temperature: None,
             top_p: None,
             functions: Some(vec![ToolDeclaration {
+                prompt: None,
                 name: "get_weather".to_string(),
                 description: "Get weather".to_string(),
                 parameters: JsonSchema::default(),

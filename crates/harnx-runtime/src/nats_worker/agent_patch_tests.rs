@@ -34,6 +34,7 @@ fn outsider_principals() -> UserPrincipals {
 
 fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
     harnx_core::tool::ToolDeclaration {
+        prompt: None,
         name: name.to_string(),
         description: format!("tool {name}"),
         parameters: Default::default(),

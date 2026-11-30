@@ -999,6 +999,7 @@ mod tests {
     #[test]
     fn convertible_tool_schemas_are_sent_in_strict_mode() {
         let declaration = |name: &str, parameters: Value| harnx_core::tool::ToolDeclaration {
+            prompt: None,
             name: name.into(),
             description: String::new(),
             parameters: harnx_core::tool::JsonSchema::new(parameters),
@@ -1071,6 +1072,7 @@ mod tests {
             temperature: None,
             top_p: None,
             functions: Some(vec![harnx_core::tool::ToolDeclaration {
+                prompt: None,
                 name: "get_weather".into(),
                 description: "Get weather".into(),
                 parameters: harnx_core::tool::JsonSchema::default(),

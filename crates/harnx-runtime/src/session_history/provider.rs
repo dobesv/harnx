@@ -30,6 +30,7 @@ pub fn tool_declaration() -> ToolDeclaration {
         }
     });
     ToolDeclaration {
+        prompt: None,
         name: TOOL_NAME.to_string(),
         description: "Search this session's own history log, including detail dropped by compaction. \
 Filter by entry index range, type, tool name, or a text regex; optionally refine with a jaq expression. \

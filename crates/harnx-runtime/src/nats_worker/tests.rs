@@ -545,6 +545,7 @@ fn test_orphan_partition_logic() {
     decl_map.insert(
         "echo".to_string(),
         ToolDeclaration {
+            prompt: None,
             name: "echo".to_string(),
             description: "Echo tool".to_string(),
             parameters: harnx_core::tool::JsonSchema::default(),
@@ -560,6 +561,7 @@ fn test_orphan_partition_logic() {
     decl_map.insert(
         "write_file".to_string(),
         ToolDeclaration {
+            prompt: None,
             name: "write_file".to_string(),
             description: "Write tool".to_string(),
             parameters: harnx_core::tool::JsonSchema::default(),

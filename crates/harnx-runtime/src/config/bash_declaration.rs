@@ -41,6 +41,13 @@ pub(crate) fn synthesize_bash_declaration(inner_tools: &[ToolDeclaration]) -> To
         "required": ["script"]
     });
     ToolDeclaration {
+        prompt: Some(harnx_core::tool_prompt::ToolPrompt {
+            server: "builtin:bash-code-mode".into(),
+            template: "{{ server_tools[0].description }}".into(),
+            model_description: Some("Run Bash or Python scripts using the available tool commands. See the Bash code mode instructions in the system prompt.".into()),
+            inner_tools: inner_tools.to_vec(),
+            ..Default::default()
+        }),
         name: BASH_TOOL_NAME.to_string(),
         description: bash_tool_description(inner_tools),
         parameters: serde_json::from_value::<JsonSchema>(schema)

@@ -162,6 +162,7 @@ pub fn prepare_completion_data(
 ) -> Result<ChatCompletionsData> {
     let functions = config.read().select_tools(input.agent());
     input.resolved_tools = functions.clone();
+    let functions = functions.map(|tools| harnx_core::tool_prompt::model_tools(&tools));
     let mut messages = build_messages(input, config)?;
     compatibility::guard_images(model, &messages)?;
     patch_messages(&mut messages, model);

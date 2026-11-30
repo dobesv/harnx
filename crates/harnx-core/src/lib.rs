@@ -53,6 +53,7 @@ pub mod system_vars;
 pub mod text;
 pub mod timing_identity;
 pub mod tool;
+pub mod tool_prompt;
 pub mod transcript_view;
 pub mod user_aliases;
 pub mod user_principals;

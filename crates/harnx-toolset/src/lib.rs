@@ -13,6 +13,13 @@ pub const HARNX_SERVER_PACKAGE: &str = "HARNX_SERVER_PACKAGE";
 /// Environment variable carrying the tool server's config-file stem.
 pub const HARNX_SERVER_CONFIG: &str = "HARNX_SERVER_CONFIG";
 
+/// Initialize-result `_meta` key preserving a native server's Jinja template
+/// across an MCP bridge. Ordinary MCP `instructions` are plain text.
+pub const INSTRUCTIONS_TEMPLATE_META_KEY: &str = "harnx:instructions_template";
+
+/// Native worker presentation hint, never accepted from upstream MCP tools.
+pub const SUBAGENT_MODEL_DESCRIPTION_META_KEY: &str = "harnx:subagent_model_description";
+
 /// Build the wire identity for a tool server.
 pub fn server_identity_token(package: Option<&str>, config: &str, server: &str) -> String {
     format!("{}__{config}__{server}", package.unwrap_or_default())
@@ -670,6 +677,13 @@ pub struct ToolInvocation {
 pub trait Toolset: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Optional Jinja instructions rendered once when any tool from this
+    /// server is selected. The context includes `tools`, `server_tools` and
+    /// `bash_tools`, using their effective, package-aware names.
+    fn instructions_template(&self) -> Option<String> {
+        None
+    }
+
     /// Default TCP port for the MCP Streamable HTTP transport.
     fn default_mcp_http_port(&self) -> u16 {
         3000
@@ -953,6 +967,9 @@ impl From<ProgressMessageWire> for ProgressMessage {
 /// Tool server metadata stored in KV for discovery and schema publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
+    /// Shared model instructions. Missing on older server registrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
     #[serde(default)]
@@ -1739,6 +1756,7 @@ mod tests {
             }),
         });
         assert_round_trip(Registration {
+            instructions_template: None,
             package: None,
             config: String::new(),
             server: "time".to_string(),
@@ -1818,6 +1836,7 @@ mod tests {
 
     fn registration_for(audience: RegistrationAudience) -> Registration {
         let mut registration = Registration {
+            instructions_template: None,
             package: Some("pkg".to_string()),
             config: "cfg".to_string(),
             server: "jira".to_string(),

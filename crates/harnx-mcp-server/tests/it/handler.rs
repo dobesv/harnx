@@ -207,6 +207,7 @@ impl Peer {
     ) -> Result<String> {
         let server = "probe";
         let registration = Registration {
+            instructions_template: None,
             user_id: None,
             ownerless_only: false,
             connection_id: None,

@@ -96,6 +96,10 @@ impl<T: Toolset> NamedToolset<T> {
 
 #[async_trait]
 impl<T: Toolset> Toolset for NamedToolset<T> {
+    fn instructions_template(&self) -> Option<String> {
+        self.inner.instructions_template()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

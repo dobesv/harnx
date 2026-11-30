@@ -16,6 +16,7 @@ impl Lifecycle {
     ) -> Registration {
         let identity = self.identity.clone();
         let mut registration = Registration {
+            instructions_template: None,
             package: identity.package,
             config: identity.config,
             server: self.config.server_name.clone(),

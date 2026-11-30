@@ -89,6 +89,7 @@ async fn generated_prompt_schema_preserves_strict_and_non_strict_null_semantics(
 async fn assert_schema(spec: ToolSpec) {
     let declaration =
         |parameters: harnx_core::tool::JsonSchema| harnx_core::tool::ToolDeclaration {
+            prompt: None,
             name: spec.name.clone(),
             description: spec.description.clone(),
             parameters,

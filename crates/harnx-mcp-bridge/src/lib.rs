@@ -590,6 +590,15 @@ fn prepare_call_tool_params(
 
 #[async_trait]
 impl Toolset for BridgeToolset {
+    fn instructions_template(&self) -> Option<String> {
+        let info = self.peer.peer_info()?;
+        info.meta
+            .as_ref()?
+            .get(harnx_toolset::INSTRUCTIONS_TEMPLATE_META_KEY)?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     fn name(&self) -> &str {
         &self.server_name
     }
@@ -784,6 +793,12 @@ async fn retire_child(manager: &ChildProcessManager, child: &mut Child) -> anyho
 }
 
 fn map_tool(mut tool: Tool, requests_input: bool) -> ToolSpec {
+    // MCP metadata may supply server instructions, but cannot claim the
+    // worker's built-in subagent presentation or replace canonical tool help.
+    if let Some(meta) = &mut tool.meta {
+        meta.0
+            .remove(harnx_toolset::SUBAGENT_MODEL_DESCRIPTION_META_KEY);
+    }
     // A harnx toolset served over MCP sets `harnx:output_schema` itself and
     // that value wins; any other server's `outputSchema` fills the gap as a
     // summary, because the spec rides in every registration record.
@@ -853,6 +868,8 @@ impl ClientHandler for BridgeClientHandler {
     }
 }
 
+#[cfg(test)]
+mod instruction_tests;
 #[cfg(test)]
 mod mrtr_tests;
 #[cfg(test)]

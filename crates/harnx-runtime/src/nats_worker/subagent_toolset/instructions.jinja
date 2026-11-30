@@ -1,0 +1,47 @@
+# Subagent session tools
+
+Use only the available tools, named <agent>_session_<operation>; each name selects its target agent. Session IDs are case-sensitive and local to that target. Do not invent a session ID. Omit session_id (or pass blank/whitespace) when starting work; to continue a session, pass its exact returned session_id. Prompt handles are {session_id, prompt_id}; prompt_id identifies the original message, not an execution invocation.
+{% set launch = server_tools | selectattr('name', 'endingwith', '_session_prompt') | list %}
+{% set send = server_tools | selectattr('name', 'endingwith', '_session_send') | list %}
+{% set wait = server_tools | selectattr('name', 'endingwith', '_session_wait') | list %}
+{% set load = server_tools | selectattr('name', 'endingwith', '_session_load') | list %}
+{% set new = server_tools | selectattr('name', 'endingwith', '_session_new') | list %}
+{% set cancel = server_tools | selectattr('name', 'endingwith', '_session_cancel') | list %}
+{% if launch or send or new %}
+## Starting and steering work
+{% if launch %}
+- session_prompt sends message and waits synchronously for the reply. Cancellation of this synchronous call can stop its child.
+{% endif %}
+{% if send %}
+- session_send durably queues message and returns the handle. Omit wait for immediate dispatch; pass wait: {} for a soft wait (default 240 seconds), or wait: {seconds: N}, wait: {forever: true}, optionally include_partial. Dispatched work survives parent interruption, even with an inline wait. A dispatch marked unconfirmed is not proof of failure: keep the handle and observe it rather than duplicating work.
+{% endif %}
+{% if new %}
+- session_new creates an empty session and returns its generated ID. Its execution allowance follows target policy and inherited deadlines.
+{% endif %}
+{% if launch or send %}
+- Files are passed via attachments, an array of canonical cid: URLs; children return files as cid: links in their replies.
+- Sending to a running child joins its current turn under the existing deadline; timeout_secs never extends that turn. Omit timeout_secs or pass zero unless a specific execution deadline is needed. Omitted, null, zero or negative inherits target policy (fallback 86400 seconds / 24 hours); positive seconds override its local allowance. Inherited deadlines can shorten it. Soft waits never extend the execution deadline.
+{% endif %}
+- Optional metadata updates title, stored variables and mutable session properties. On creation, these land in the first metadata record. On an existing session they apply together in a revision-guarded update before dispatch. Omitted fields keep their state. Invalid/conflicting updates dispatch no prompt; if dispatch fails after a successful update, that update remains (update and dispatch are not transactional). Revision conflicts are recoverable; do not overwrite later child edits.
+- metadata.title is {value, manual?}: value is trimmed; null/blank clears title and its manual flag. manual defaults false; true prevents automatic replacement. metadata.variables is a string-to-string map, replaced wholesale when supplied; {} clears overrides. Values are stored without truncation, and a running child does not reload them mid-turn.
+- metadata.properties supports clear (property names), set (array of {name, value, inherit?}), remove_labels and add_labels (string arrays), applied in that order. Values are integers for github_issue/github_pull_request, string arrays for labels, text otherwise. Blank text, zero or an empty array removes the property. Omitted inherit keeps the current flag; web_session_url never inherits. The child's property names, values and limits apply; read-only identity fields, execution overrides, raw extensions and unknown fields are rejected.
+{% endif %}
+{% if wait or send or launch %}
+## Observation and results
+{% if wait %}
+- session_wait takes the returned session_id and prompt_id; seconds, forever and include_partial are top-level arguments, unlike session_send.wait.
+{% endif %}
+- Soft observation seconds must be 1..240 (default 240), never zero. forever: true has no elapsed observation limit and cannot combine with seconds. Expiry returns current status without cancelling the child. Cancelling an asynchronous send/wait stops observation, not the dispatched work. A new message can end a wait with stopped_by: "new_message": read it before re-waiting. stopped_by: "caller_deadline" means your deadline is near: report now instead of waiting again.
+- Trust terminal: true with completed, failed, cancelled or timed_out. Pending and blocked are nonterminal. Settled prompts return the final reply in response, and failed turns also return failure; response_truncated means the reply was cut to fit. Pending/blocked observations include a bounded activity sample (tool count, usage, title and latest narration/tool step) by default; include_partial: false omits it. Waits never return a transcript and never consume the result. Repeat observations with the same handle; any caller in the agent namespace can observe it.
+- A child awaiting user input can return blocked even from session_prompt. Keep the handle; do not resend. pending_interaction identifies the direct child's owning agent/session, exact request, tool and bounded message. The user answers through the child's endpoint. Do other work or report the required input; repeated blocked waits return promptly, so do not spin.
+{% endif %}
+{% if load %}
+## Reading sessions
+- session_load takes session_id. Add prompt_id to check status immediately without waiting and restrict events to that prompt's durable turn. Loading is read-only: never resumes, activates, repairs or mutates a session.
+- Every load includes current metadata (title, agent, creation time, session properties including web_session_url, observed repositories), even for an old prompt; metadata is null if no canonical record exists. include_variables defaults false; true adds up to eight name-sorted stored-variable previews under metadata.variables, with head, tail, total_bytes and omitted_bytes.
+- Omit read for bounded defaults, or use read.index_min/index_max (inclusive source indexes), types (canonical entry types), tool_name, text_regex (invalid regex rejected), limit (default 100, range 1..500), head_lines/tail_lines (default 250/750), max_output_bytes (default 131072, range 1024..307200). The byte budget covers the entire serialized result including metadata. Physical scans are bounded; omissions are explicit.
+- Page using returned next_index as read.index_min; pin index_max for stable historical paging. Recover omitted_ranges using read.entry_index plus read.byte_offset, paired together and incompatible with filters, index_min/index_max and head_lines/tail_lines. Offsets address canonical rendered event text at UTF-8 boundaries; invalid/out-of-range offsets are rejected. This also recovers the remainder of a response_truncated reply.
+{% endif %}
+{% if cancel %}
+- session_cancel stops the target session's running work using session_id. Soft wait expiry alone never stops it.
+{% endif %}

@@ -44,10 +44,13 @@ fn request_needs_compaction(config: &GlobalConfig, input: &mut Input) -> Result<
         return Ok(false);
     }
     let messages = crate::config::input::build_messages(input, config)?;
-    Ok(input.agent().model().estimate_request_tokens(
-        &messages,
-        input.resolved_tools.as_deref().unwrap_or_default(),
-    ) > threshold)
+    let tools =
+        harnx_core::tool_prompt::model_tools(input.resolved_tools.as_deref().unwrap_or_default());
+    Ok(input
+        .agent()
+        .model()
+        .estimate_request_tokens(&messages, &tools)
+        > threshold)
 }
 
 /// Await the ordinary compaction path and emit the same lifecycle as maintenance.
@@ -110,5 +113,49 @@ impl Drop for CompactionFlight<'_> {
         if let Some(session) = guard.session.as_mut().filter(|s| s.id == self.session_id) {
             session.set_compressing(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_prompt_budget_tests {
+    use super::*;
+    use crate::config::{Config, ConfigLock};
+    use harnx_core::{agent_config::AgentConfig, tool::ToolDeclaration, tool_prompt::ToolPrompt};
+
+    #[test]
+    fn preflight_counts_compact_definitions_and_shared_instructions() {
+        let mut agent = AgentConfig::from_prompt("Coordinate");
+        agent.set_use_tools(Some(vec!["helper_session_wait".into()]));
+        let mut tool: ToolDeclaration = serde_json::from_value(serde_json::json!({
+            "name": "helper_session_wait", "description": "repeated documentation ".repeat(1000),
+            "parameters": {"type": "object"}
+        }))
+        .unwrap();
+        tool.prompt = Some(ToolPrompt {
+            server: "helpers".into(),
+            template: "Shared instructions ".repeat(100),
+            model_description: Some("Wait".into()),
+            ..Default::default()
+        });
+        let mut config = Config {
+            agent: Some(crate::config::Agent::new(agent.clone())),
+            ..Default::default()
+        };
+        config.session = Some(crate::config::session::new(&config, "prompt-budget", None).unwrap());
+        *config.nats_tool_declarations.write() = vec![tool];
+        let config = Arc::new(ConfigLock::new(config));
+        let mut input = Input::new("Work".into(), ("Work".into(), vec![]), agent);
+        input.with_session = true;
+        input.resolved_tools = config.read().select_tools(input.agent());
+        let messages = crate::config::input::build_messages(&input, &config).unwrap();
+        let full = input.resolved_tools.as_ref().unwrap();
+        let compact = harnx_core::tool_prompt::model_tools(full);
+        let model = input.agent().model();
+        let estimated = model.estimate_request_tokens(&messages, &compact);
+        assert!(model.estimate_request_tokens(&messages, full) > estimated);
+        config.write().session.as_mut().unwrap().compress_threshold = Some(estimated);
+        assert!(!request_needs_compaction(&config, &mut input).unwrap());
+        config.write().session.as_mut().unwrap().compress_threshold = Some(estimated - 1);
+        assert!(request_needs_compaction(&config, &mut input).unwrap());
     }
 }

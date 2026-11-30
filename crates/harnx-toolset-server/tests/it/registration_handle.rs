@@ -18,6 +18,7 @@ type RegistrationAudience = harnx_toolset_server::HandleAudience;
 
 fn registration_payload(user_id: Option<&str>, ownerless_only: bool) -> Registration {
     Registration {
+        instructions_template: None,
         package: None,
         config: String::new(),
         server: "creds".to_string(),

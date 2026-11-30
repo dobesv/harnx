@@ -277,6 +277,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolDeclaration {
         ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: format!("tool {name}"),
             parameters: Default::default(),

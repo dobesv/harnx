@@ -354,6 +354,7 @@ fn handoff_tool_declarations_for_agents(
                 });
 
             ToolDeclaration {
+                prompt: None,
                 name,
                 description: handoff_description(&agent_name, catalog_description),
                 parameters,

@@ -1110,6 +1110,7 @@ fn subagent_server_name(agent: &str) -> String {
 /// starting it, so its `<agent>_session_*` names can be known offline.
 pub(crate) fn offline_registration(agent: &str) -> harnx_toolset::Registration {
     harnx_toolset::Registration {
+        instructions_template: None,
         package: harnx_core::package_namespace::pkg_from_qualified(agent).map(str::to_string),
         config: String::new(),
         server: subagent_server_name(agent),
@@ -1136,7 +1137,13 @@ fn tool_specs_with_policy(agent: &str, policy: Option<&TargetRunPolicy>) -> Vec<
         session_id_tool_spec(agent, SessionIdTool::Load),
         session_id_tool_spec(agent, SessionIdTool::Cancel),
     ]
+    .into_iter()
+    .map(|spec| instructions::annotate(spec, agent, policy))
+    .collect()
 }
+
+mod instructions;
+pub(crate) use instructions::subagent_tool_prompt;
 
 /// Resolved on the publishing worker, never from the caller's active agent.
 #[derive(Clone, Debug)]
