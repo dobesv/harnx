@@ -128,7 +128,7 @@ pub(crate) async fn add(
             Ok(_) => {
                 context.touch(&url).await;
                 let path = format!("{url}/plan.md");
-                let diff = diff_text(DiffText {
+                let summary = change_summary(DocumentChange {
                     before: "",
                     after: &serialized,
                     path: &path,
@@ -138,10 +138,10 @@ pub(crate) async fn add(
                     .as_deref()
                     .filter(|title| !title.trim().is_empty())
                     .unwrap_or(&params.name);
-                return result_with_diff_and_resources(
-                    DiffResult {
+                return result_with_change_and_resources(
+                    ChangeResult {
                         message: format!("added plan {url}"),
-                        diff,
+                        summary,
                     },
                     vec![ResponseResource::new(&url, "plan", label)],
                 );
@@ -308,22 +308,27 @@ pub(crate) async fn update(
     let updated = parse_plan(&stored.content).map_err(map_internal)?;
     let created = add_batch_tasks(context, &url, params.tasks).await?;
     context.touch(&url).await;
-    let message = if created.is_empty() {
-        format!("updated plan {url}")
-    } else {
-        format!("updated plan {url} and added tasks {}", created.join(", "))
-    };
+    let message = plan_update_message(&url, stored.revision, &created);
     let path = format!("{url}/plan.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: &before_body,
         after: &updated.body,
         path: &path,
     });
     let label = plan_label(&updated, &url);
-    result_with_diff_and_resources(
-        DiffResult { message, diff },
+    result_with_change_and_resources(
+        ChangeResult { message, summary },
         vec![ResponseResource::new(&url, "plan", label)],
     )
+}
+
+fn plan_update_message(url: &CidUrl, revision: u64, created: &[String]) -> String {
+    let message = format!("updated plan {url} (revision {revision})");
+    if created.is_empty() {
+        message
+    } else {
+        format!("{message} and added tasks {}", created.join(", "))
+    }
 }
 
 fn validate_update(params: &UpdatePlanParams) -> Result<(), ErrorData> {
@@ -406,21 +411,22 @@ pub(crate) async fn delete(
             None,
         ));
     }
-    let diffs = deleted
+    let summaries = deleted
         .iter()
         .map(|(key, content)| {
-            diff_text(DiffText {
+            change_summary(DocumentChange {
                 before: content,
                 after: "",
                 path: key,
             })
         })
+        .filter(|summary| !summary.is_empty())
         .collect::<Vec<_>>()
-        .join("\n\n");
+        .join("\n");
     context.touch(&url).await;
-    result_with_diff(DiffResult {
+    result_with_change(ChangeResult {
         message: format!("deleted plan {url}"),
-        diff: diffs,
+        summary: summaries,
     })
 }
 
