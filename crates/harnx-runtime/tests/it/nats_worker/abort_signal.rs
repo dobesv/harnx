@@ -1,7 +1,8 @@
 use super::*;
 
-fn abort_returning_call_fn() -> harnx_runtime::agent_loop::AgentCallFn {
+fn abort_returning_call_fn(calls: Arc<AtomicUsize>) -> harnx_runtime::agent_loop::AgentCallFn {
     Arc::new(move |_input, _config, abort| {
+        calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             harnx_core::abort::wait_abort_signal(&abort).await;
             anyhow::bail!("interrupted by user")
@@ -124,18 +125,23 @@ async fn abort_signal_cancels_blocked_worker_and_persists_tombstone() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancel_immediately_after_activation_ack_is_not_lost() -> Result<()> {
+async fn interrupt_immediately_after_lease_claim_is_not_lost() -> Result<()> {
+    interrupt_during_activation(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_before_worker_start_is_not_lost() -> Result<()> {
+    interrupt_during_activation(true).await
+}
+
+async fn interrupt_during_activation(before_worker_start: bool) -> Result<()> {
     let Some(server) = require_nats_server().await? else {
         return Ok(());
     };
 
     let config = local_nats_runtime_config(server.url());
-    let daemon = spawn_worker_daemon_with_call_fn(
-        config,
-        "worker-activation-cancel",
-        abort_returning_call_fn(),
-    )
-    .await?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut daemon = None;
 
     let client = async_nats::connect(server.url()).await?;
     let jetstream = async_nats::jetstream::new(client.clone());
@@ -151,12 +157,38 @@ async fn cancel_immediately_after_activation_ack_is_not_lost() -> Result<()> {
     )
     .await?;
 
-    activate_session(&jetstream, session_id).await?;
-    // The activation remains durable until shutdown. Observe the worker taking
-    // the session's lease instead of waiting for the final acknowledgement.
-    wait_for_worker_session_claim(&jetstream, session_id).await?;
-    harnx_runtime::send_control_command(&client, &storage_key(session_id), ControlCommand::Cancel)
-        .await?;
+    if !before_worker_start {
+        daemon = Some(
+            spawn_worker_daemon_with_call_fn(
+                config.clone(),
+                "worker-activation-cancel",
+                abort_returning_call_fn(calls.clone()),
+            )
+            .await?,
+        );
+        activate_session(&jetstream, session_id).await?;
+        // A lease claim precedes control subscription setup. A legacy Core NATS
+        // Cancel here can be dropped; frontends use a durable interrupt instead.
+        wait_for_worker_session_claim(&jetstream, session_id).await?;
+    }
+    let outcome = harnx_runtime::nats_session::interrupt_session(
+        &jetstream,
+        &client,
+        &harnx_runtime::SessionActivationRoute::ClusterShared,
+        harnx_runtime::nats_session::InterruptRequest {
+            session_id: storage_key(session_id),
+            cluster: "local".into(),
+            replicas: 1,
+            cancellation_id: "immediate-activation-cancel".into(),
+            requested_by: "client:test".into(),
+            reason: "cancel during activation".into(),
+        },
+    )
+    .await?;
+    assert!(matches!(
+        outcome,
+        harnx_runtime::nats_session::InterruptOutcome::Accepted { .. }
+    ));
 
     // Cancellation can win before the model call starts. The durable tombstone,
     // rather than an observer inside the call, proves the control was not lost.
@@ -166,11 +198,45 @@ async fn cancel_immediately_after_activation_ack_is_not_lost() -> Result<()> {
             reconstruct_state_from_nats(&entries).turn_status,
             TurnStatus::Idle | TurnStatus::InterruptedPendingWindUp { .. }
         ),
-        "turn must end cancelled when control follows activation ack; entries={entries:#?}"
+        "durable interruption must end the turn across activation; entries={entries:#?}"
     );
 
+    if before_worker_start {
+        // No worker existed when the Cancel was appended, so no live control
+        // subscription could receive its latency hint. The activation must
+        // recover the durable cancellation without starting a model call.
+        daemon = Some(
+            spawn_worker_daemon_with_call_fn(
+                config,
+                "worker-activation-cancel",
+                abort_returning_call_fn(calls.clone()),
+            )
+            .await?,
+        );
+        activate_session(&jetstream, session_id).await?;
+    }
+    // A cancellation with no orphaned calls can be settled by preflight
+    // without taking a lease. Observe durable activation settlement instead.
+    let stream = jetstream.get_stream("WORK_NOTIFY_local").await?;
+    tokio::time::timeout(CI_SAFE_TIMEOUT, async {
+        loop {
+            if stream.get_info().await?.state.messages == 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     wait_for_worker_session_cleanup(&jetstream, session_id).await?;
+    if before_worker_start {
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a cancelled turn must not resume"
+        );
+    }
 
+    let daemon = daemon.expect("worker started in either ordering");
     daemon.abort();
     let _ = daemon.await;
     Ok(())
