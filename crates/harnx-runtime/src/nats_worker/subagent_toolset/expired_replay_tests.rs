@@ -94,6 +94,7 @@ async fn completed_child(js: &async_nats::jetstream::Context) -> Result<NatsSess
     })
     .await?;
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: prompt.user_msg_seq(),
         fence_token: 1,
         timestamp: None,

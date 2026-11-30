@@ -544,6 +544,7 @@ async fn setup_terminal_fixture() -> Result<(Fixture, ApprovalRef, async_nats::S
     fixture
         .backend
         .append_event(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: root,
             fence_token: 1,
             timestamp: None,

@@ -303,7 +303,13 @@ The NATS worker inherits this behavior through the shared `run_agent_loop_inner`
 
 `through_seq` capture in `TurnEventSender::emit` (`session_actor/snapshot.rs`) is synchronous: it reads `session.next_seq()` before the runtime resumes, fencing the snapshot to the compaction event's sequence boundary. This prevents mid-turn history snapshots from including entries whose streaming events haven't arrived yet.
 
-The request estimator (`Model::estimate_request_tokens`) covers messages, tool definitions, images (1500 tokens each), and a 10% margin. Not exact — tokenizer mismatch is why the threshold applies at 90% of the model's `max_input_tokens`.
+Context accounting anchors to the **latest response**, using its `input_tokens + output_tokens` plus estimated new tool outputs. Provider input usage already includes cache reads and writes; never add those again or substitute cumulative turn/session usage. `agent_loop/context_tokens.rs` records the count after response persistence, with message and assembled-request estimates at the same boundary. Later checks estimate only growth beyond those baselines, so old signatures and thinking aren't counted twice. Preflight and the request-size guard use the answering model's identity, including fallbacks; session status and post-turn compaction use the same count.
+
+`TurnEnd.context_tokens` is optional and older readers ignore it. Replay restores that baseline for context status before the next response. Compaction and clear discard it; changing the configured model also invalidates it. Missing input usage, legacy transcripts and a request on a different model use the fallback estimate. Keep this separate from `TurnEnd.usage`, which is cumulative usage for the turn.
+
+The fallback estimator (`Model::estimate_request_tokens`) uses about 3.3 UTF-8 bytes per token and covers messages, thinking, tool definitions, images (1500 tokens each, without tokenizing image data), and a 10% margin. Thinking is conservatively included because replay rules belong to the provider clients. It is not a tokenizer bound; the threshold still caps at 90% of the model's `max_input_tokens`. The default remains 150,000 actual tokens, so automatic compaction happens earlier than with the former word-based estimate.
+
+Summary requests use the same byte-based estimates for messages and tool definitions. The transcript fitter retains its own word-based heuristic; `config/compaction/request.rs` rechecks the assembled request and reduces its budget until the byte estimate fits, or sends the irreducible minimum with a warning. Keep those two budgeting layers distinct.
 
 ### Context overflow recovery
 

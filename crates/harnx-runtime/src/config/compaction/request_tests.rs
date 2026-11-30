@@ -60,7 +60,7 @@ fn request_budget_includes_system_prompt_model_prefix_and_retry_note() {
     let mut input = input(&"summarize ".repeat(70));
     input.transient_note = Some("avoid repeating the summary".into());
     let source = source();
-    for limit in (1500..=4000).step_by(199) {
+    for limit in (2000..=4500).step_by(199) {
         let mut model = model(Some(limit));
         model.data_mut().system_prompt_prefix = Some(vec!["provider system prefix ".repeat(15)]);
         input.agent.set_model(model.clone());
@@ -115,7 +115,7 @@ fn oversized_system_prompt_is_unchanged_and_transcript_minimized_without_size_er
     let text = data.messages[1].content.to_text();
     assert!(text.contains("[1 earlier user prompts omitted]"));
     assert!(text.contains("<user>"));
-    assert!(estimate_token_length(&text) < 60);
+    assert!(harnx_core::text::estimate_token_length(&text) < 60);
     assert!(
         model.guard_max_input_tokens(&data.messages).is_err(),
         "ordinary guard must still reject oversized requests"
@@ -213,7 +213,7 @@ fn request_budget_deducts_selected_tool_definitions() {
     use harnx_core::tool::{ToolDeclaration, Tools};
     let declaration: ToolDeclaration = serde_json::from_value(serde_json::json!({
         "name": "history_read",
-        "description": "Read earlier messages from the session log. ".repeat(80),
+        "description": "Read earlier messages from the session log. ".repeat(300),
         "parameters": {"type": "object", "properties": {"offset": {"type": "integer"}}}
     }))
     .unwrap();
@@ -221,7 +221,7 @@ fn request_budget_deducts_selected_tool_definitions() {
         tools: Tools::init_from_mcp(Some(vec![declaration])),
         ..Default::default()
     }));
-    let model = model(Some(3000));
+    let model = model(Some(9000));
     let mut input = input("summarize");
     input.agent.set_model(model.clone());
     let source = source();
@@ -236,7 +236,7 @@ fn request_budget_deducts_selected_tool_definitions() {
         .expect("summarizer tool selected");
     assert_eq!(functions.len(), 1);
     assert_eq!(functions[0].name, "history_read");
-    let definitions = estimate_token_length(&serde_json::to_string(functions).unwrap());
+    let definitions = estimate_context_token_length(&serde_json::to_string(functions).unwrap());
     assert!(definitions > 500);
     assert!(
         model.messages_tokens(&plain.messages) + REQUEST_OVERHEAD + definitions

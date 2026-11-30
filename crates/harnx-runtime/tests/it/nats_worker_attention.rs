@@ -60,6 +60,7 @@ fn assistant_message_entry(content: &str) -> SessionLogEntry {
 /// Create a TurnEnd log entry with the given through_seq.
 fn turn_end_entry(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: None,
@@ -277,6 +278,7 @@ async fn attention_seq_persists_across_store_handles() -> Result<()> {
     // Append a final TurnEnd
     let seq = backend
         .append_event(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

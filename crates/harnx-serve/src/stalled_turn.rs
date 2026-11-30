@@ -270,6 +270,7 @@ mod tests {
         (
             seq,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq,
                 fence_token: 3,
                 timestamp: None,

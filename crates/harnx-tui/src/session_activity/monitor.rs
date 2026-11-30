@@ -471,6 +471,7 @@ mod tests {
         completed.push((
             3,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 7,
                 timestamp: None,
@@ -488,6 +489,7 @@ mod tests {
             (
                 3,
                 SessionLogEntry::TurnEnd {
+                    context_tokens: None,
                     through_seq: 1,
                     fence_token: 7,
                     timestamp: None,
@@ -511,6 +513,7 @@ mod tests {
 
     fn turn_end(through_seq: u64) -> SessionLogEntry {
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq,
             fence_token: 7,
             timestamp: None,

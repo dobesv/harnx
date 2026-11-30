@@ -225,6 +225,7 @@ pub(super) fn message(id: &str, role: MessageRole, text: &str) -> SessionLogEntr
 
 pub(super) fn end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 0,
         timestamp: None,

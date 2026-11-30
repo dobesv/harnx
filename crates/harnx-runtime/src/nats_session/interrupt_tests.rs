@@ -44,6 +44,7 @@ async fn idle_session_is_not_appended_to() {
     let log = NatsSessionLog::new_with_replicas(js.clone(), "idle-s", 1);
     log.append_event_async(&user("hi")).await.unwrap();
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 1,
         fence_token: 1,
         timestamp: None,
@@ -337,6 +338,7 @@ fn assistant(text: &str) -> SessionLogEntry {
 
 fn turn_end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: None,
@@ -470,6 +472,7 @@ async fn settled_prompt_session(
         .await
         .unwrap();
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: prompt,
         fence_token: 1,
         timestamp: None,

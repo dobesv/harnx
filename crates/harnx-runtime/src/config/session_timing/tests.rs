@@ -336,6 +336,7 @@ fn timing_recovery_unmanaged_terminators_and_new_prompt_reset_clock() {
             timestamp: None,
         },
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 0,
             timestamp: None,

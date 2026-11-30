@@ -27,7 +27,7 @@ pub(super) async fn preflight(ctx: &AgentLoopContext, input: &mut Input) -> Resu
     Ok(())
 }
 
-fn request_needs_compaction(config: &GlobalConfig, input: &mut Input) -> Result<bool> {
+pub(super) fn request_needs_compaction(config: &GlobalConfig, input: &mut Input) -> Result<bool> {
     let threshold = {
         let guard = config.read();
         let Some(session) = guard.session.as_ref() else {
@@ -35,7 +35,7 @@ fn request_needs_compaction(config: &GlobalConfig, input: &mut Input) -> Result<
         };
         input.resolved_tools = guard.select_tools(input.agent());
         harnx_core::session::effective_compress_threshold(
-            session.model(),
+            input.agent().model(),
             session.compress_threshold,
             guard.compress_threshold,
         )
@@ -43,14 +43,22 @@ fn request_needs_compaction(config: &GlobalConfig, input: &mut Input) -> Result<
     if threshold == 0 {
         return Ok(false);
     }
-    let messages = crate::config::input::build_messages(input, config)?;
+    let mut messages = crate::config::input::build_messages(input, config)?;
+    crate::client::patch_messages(&mut messages, input.agent().model());
     let tools =
         harnx_core::tool_prompt::model_tools(input.resolved_tools.as_deref().unwrap_or_default());
-    Ok(input
+    let estimate = input
         .agent()
         .model()
-        .estimate_request_tokens(&messages, &tools)
-        > threshold)
+        .estimate_request_tokens(&messages, &tools);
+    let tokens = config
+        .read()
+        .session
+        .as_ref()
+        .and_then(|session| session.context_tokens.as_ref())
+        .and_then(|count| count.request_tokens(input.agent().model(), estimate))
+        .unwrap_or(estimate);
+    Ok(tokens > threshold)
 }
 
 /// Await the ordinary compaction path and emit the same lifecycle as maintenance.

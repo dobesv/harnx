@@ -2725,6 +2725,7 @@ mod tests {
         durably_ended.push((
             3,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 7,
                 timestamp: None,
@@ -2764,6 +2765,7 @@ mod tests {
             (
                 3,
                 SessionLogEntry::TurnEnd {
+                    context_tokens: None,
                     through_seq: 1,
                     fence_token: 7,
                     timestamp: None,

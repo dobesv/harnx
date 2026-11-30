@@ -23,6 +23,7 @@ fn durable_pending_state_does_not_require_a_lease() {
         (
             3,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 1,
                 timestamp: None,
@@ -37,6 +38,7 @@ fn durable_pending_state_does_not_require_a_lease() {
     log.push((
         4,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 2,
             fence_token: 1,
             timestamp: None,

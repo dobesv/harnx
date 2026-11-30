@@ -25,6 +25,7 @@ pub(super) fn user(text: &str) -> SessionLogEntry {
 
 pub(super) fn turn_end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 0,
         timestamp: None,

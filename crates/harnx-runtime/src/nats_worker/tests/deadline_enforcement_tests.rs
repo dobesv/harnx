@@ -648,6 +648,7 @@ async fn journal_completed_child_turn(child: &NatsSession, child_log: &NatsSessi
         .unwrap();
     child_log
         .append_event_async(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: child_prompt.user_msg_seq(),
             fence_token: 1,
             usage: None,

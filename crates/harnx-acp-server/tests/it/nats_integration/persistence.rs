@@ -501,6 +501,7 @@ fn load_fixture_entries() -> Vec<SessionLogEntry> {
         },
         message_entry(MessageRole::Assistant, "load answer"),
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,

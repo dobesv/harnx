@@ -176,6 +176,7 @@ async fn attached_stream_refreshes_delayed_turn_end() -> Result<()> {
         .all(|(_, entry)| !matches!(entry, SessionLogEntry::TurnEnd { .. })));
 
     let turn_end_seq = backend.append_event_blocking(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: user_seq,
         fence_token: 1,
         timestamp: None,

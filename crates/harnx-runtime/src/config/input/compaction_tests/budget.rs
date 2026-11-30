@@ -107,7 +107,7 @@ fn assert_retention_and_reload(config: &GlobalConfig, log: &CaptureLog, expected
 async fn compaction_budgets_sanitized_complement_without_changing_kept_set() {
     for stream in [false, true] {
         let (config, log, expected) = budgeted_session(stream);
-        let client = summary_client(1600);
+        let client = summary_client(2400);
         let _guard = TestStateGuard::new(Some(client.clone())).await;
         Config::compact_session(&config).await.unwrap();
         let transcript = assert_sanitized_request(&client);

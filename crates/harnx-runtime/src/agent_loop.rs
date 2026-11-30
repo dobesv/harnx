@@ -733,10 +733,11 @@ async fn complete_model_turn(
                 .prepare_after_chat_completion(&request, &[], completion.usage)?
         };
         persistence.persist().await;
+        context_tokens::record(&ctx.config, input, completion.usage, &[])?;
         return Ok(Vec::new());
     }
     ctx.config.write().record_completion_usage(completion.usage);
-    execute_tool_round(
+    let results = execute_tool_round(
         ctx.tool_round_params(
             &ctx.config,
             input,
@@ -747,7 +748,9 @@ async fn complete_model_turn(
         ),
         completion.tool_calls,
     )
-    .await
+    .await?;
+    context_tokens::record(&ctx.config, input, completion.usage, &results)?;
+    Ok(results)
 }
 
 async fn emit_final_text_response(
@@ -1024,6 +1027,7 @@ fn enforce_token_budget(ctx: &AgentLoopContext) -> Result<()> {
 }
 
 mod compaction;
+mod context_tokens;
 mod overflow;
 
 async fn prepare_round_input(

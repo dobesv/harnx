@@ -101,10 +101,37 @@ pub fn estimate_token_length(text: &str) -> usize {
     output.ceil() as usize
 }
 
+/// Context-size fallback for code, JSON, paths and opaque reasoning signatures.
+/// Uses about 3.3 UTF-8 bytes per token; provider usage supersedes this heuristic.
+pub fn estimate_context_token_length(text: &str) -> usize {
+    text.len().saturating_mul(10).div_ceil(33)
+}
+
 #[cfg(test)]
 mod tests {
     use super::ThinkSegment::{Text, Thought};
     use super::{split_think_blocks, strip_think_tag, THINK_TAG_PAIRS};
+
+    #[test]
+    fn context_token_estimate_counts_code_punctuation_signatures_and_utf8_bytes() {
+        for text in [
+            "",
+            "a",
+            "{}[]();",
+            "a_long_identifier",
+            "日本語",
+            "aGVsbG93b3JsZA==",
+        ] {
+            assert_eq!(
+                super::estimate_context_token_length(text),
+                (text.len() * 10).div_ceil(33)
+            );
+        }
+        assert_eq!(
+            super::estimate_context_token_length(&"a".repeat(3300)),
+            1000
+        );
+    }
 
     #[test]
     fn split_think_blocks_without_tags_preserves_text() {

@@ -1163,7 +1163,10 @@ impl WorkerRuntime {
         lease: &NatsSessionLease,
         event_sink: Option<&crate::nats_event_sink::NatsEventSink>,
         through_seq: u64,
-        usage: CompletionTokenUsage,
+        accounting: (
+            CompletionTokenUsage,
+            Option<harnx_core::session::ContextTokens>,
+        ),
     ) -> Result<()> {
         if through_seq == 0 {
             anyhow::bail!("refusing to persist a zero-sequence turn boundary");
@@ -1171,8 +1174,10 @@ impl WorkerRuntime {
         if !should_append_control_log_entry(lease) {
             return Ok(());
         }
+        let (usage, context_tokens) = accounting;
         let assigned_seq = backend
             .append_event(&harnx_core::session::SessionLogEntry::TurnEnd {
+                context_tokens,
                 through_seq,
                 fence_token: lease.fence_token(),
                 timestamp: Some(chrono::Utc::now()),
@@ -1325,7 +1330,7 @@ mod attention_tests {
             &lease,
             None,
             1, // through_seq
-            CompletionTokenUsage::default(),
+            (CompletionTokenUsage::default(), None),
         )
         .await
         .unwrap();
@@ -1461,7 +1466,7 @@ mod attention_tests {
             &lease,
             None,
             0,
-            CompletionTokenUsage::default(),
+            (CompletionTokenUsage::default(), None),
         )
         .await;
         assert!(result.is_err(), "zero through_seq should fail");

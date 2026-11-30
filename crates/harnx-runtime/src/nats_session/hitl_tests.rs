@@ -233,6 +233,7 @@ fn interaction_aware_follow_waits_for_terminal_but_legacy_boundary_is_unchanged(
     entries.push((
         4,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 0,
             fence_token: 1,
             timestamp: None,
