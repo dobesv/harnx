@@ -99,7 +99,7 @@ use harnx_runtime::{
         WorkerDaemonConfig,
     },
     utils::create_abort_signal,
-    ControlCommand, NatsSession, NatsSessionConfig,
+    NatsSession, NatsSessionConfig,
 };
 use std::sync::LazyLock;
 
