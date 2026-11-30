@@ -46,6 +46,7 @@ use crate::client::{
     SseHandler, ToolCall,
 };
 use crate::config::{Config, ConfigLock, GlobalConfig};
+use harnx_client::StreamingUsage;
 
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -129,6 +130,9 @@ pub enum MockResponseEvent {
     /// Return an error during streaming (for testing error scenarios).
     /// Uses `Arc<Error>` since `anyhow::Error` is not `Clone`.
     Error(Arc<anyhow::Error>),
+    /// Usage the provider reports, as a streaming usage chunk or the
+    /// non-streaming response's token counts.
+    Usage(StreamingUsage),
 }
 
 impl MockResponseEvent {
@@ -153,9 +157,20 @@ impl MockResponseEvent {
             Self::Error(err) => {
                 return Err(rebuild_anyhow_chain(err));
             }
+            Self::Usage(usage) => {
+                handler.set_usage(*usage);
+                apply_usage(output, usage);
+            }
         }
         Ok(())
     }
+}
+
+fn apply_usage(output: &mut ChatCompletionsOutput, usage: &StreamingUsage) {
+    output.input_tokens = usage.input_tokens.or(output.input_tokens);
+    output.output_tokens = usage.output_tokens.or(output.output_tokens);
+    output.cached_tokens = usage.cached_tokens.or(output.cached_tokens);
+    output.cache_write_tokens = usage.cache_write_tokens.or(output.cache_write_tokens);
 }
 
 /// A single turn in a mock conversation.
@@ -197,6 +212,7 @@ impl MockTurn {
                 MockResponseEvent::Error(err) => {
                     return Err(rebuild_anyhow_chain(err));
                 }
+                MockResponseEvent::Usage(usage) => apply_usage(&mut output, usage),
             }
         }
         Ok(output)
@@ -270,6 +286,13 @@ impl MockTurnBuilder {
         self.turn
             .events
             .push(MockResponseEvent::Error(Arc::new(error)));
+        self
+    }
+
+    /// Report token usage at this point in the response.
+    // qual:test_helper
+    pub fn add_usage(mut self, usage: StreamingUsage) -> Self {
+        self.turn.events.push(MockResponseEvent::Usage(usage));
         self
     }
 

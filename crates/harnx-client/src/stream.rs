@@ -8,6 +8,7 @@ use futures_util::{Stream, StreamExt};
 use reqwest::RequestBuilder;
 use reqwest_eventsource::{Error as EventSourceError, Event, RequestBuilderExt};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,6 +30,9 @@ pub struct SseHandler {
     output_tokens: Option<u64>,
     cached_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
+    /// When the first answer, thought or tool call arrived, for measuring
+    /// time to first token.
+    first_output_at: Option<Instant>,
     // One detector per channel; `None` when loop_detection.output is off.
     answer_guard: Option<OutputRepeatDetector>,
     thought_guard: Option<OutputRepeatDetector>,
@@ -47,6 +51,7 @@ impl SseHandler {
             output_tokens: None,
             cached_tokens: None,
             cache_write_tokens: None,
+            first_output_at: None,
             answer_guard: Some(OutputRepeatDetector::default()),
             thought_guard: Some(OutputRepeatDetector::default()),
         }
@@ -70,6 +75,7 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return Ok(());
         }
+        self.mark_output();
         let prefix = if !self.thought_buffer.is_empty() && !self.thought_closed {
             self.thought_closed = true;
             "\n</think>\n\n"
@@ -108,6 +114,7 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return Ok(());
         }
+        self.mark_output();
         let prefix = if self.thought_buffer.is_empty() {
             "<think>\n"
         } else {
@@ -166,8 +173,31 @@ impl SseHandler {
                 .sender
                 .send(SseEvent::Text("\n</think>\n\n".to_string()));
         }
+        self.mark_output();
         self.tool_calls.push(call);
         Ok(())
+    }
+
+    fn mark_output(&mut self) {
+        self.first_output_at.get_or_insert_with(Instant::now);
+    }
+
+    /// How long after `start` the first answer text, thought or tool call
+    /// arrived, if any did.
+    pub fn first_output_since(&self, start: Instant) -> Option<Duration> {
+        self.first_output_at
+            .map(|at| at.saturating_duration_since(start))
+    }
+
+    /// The usage the provider has reported so far. Fields it never reported
+    /// stay `None`, unlike the zeros [`take`](Self::take) fills in.
+    pub fn usage(&self) -> StreamingUsage {
+        StreamingUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+        }
     }
 
     pub fn abort(&self) -> AbortSignal {
