@@ -821,6 +821,7 @@ fn review_prompts_assemble_full_role_guidance_without_obsolete_overrides() {
         "nemesis",
         "polyhymnia",
         "tyche",
+        "laocoon",
     ] {
         let core = fs::read_to_string(
             workspace_root.join(format!("packages/pantheon/agents/shared/{name}.md")),
@@ -891,6 +892,50 @@ fn muses_and_judges_render_shared_review_economy_once() {
         let prompt =
             render_agent_prompt(&format!("pantheon/{name}"), &[]).expect("render reviewer");
         assert_eq!(prompt.matches(policy.trim()).count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn review_record_contract_is_installed_with_the_accounting_tools() {
+    harnx_core::require_nextest();
+    let workspace = workspace_root().expect("workspace root");
+    let (_temp, _guard) = install_packages(&workspace);
+    let contract =
+        fs::read_to_string(workspace.join("packages/pantheon/agents/shared/review-records.md"))
+            .expect("review contract");
+    for name in [
+        "aristarchus",
+        "calliope",
+        "euterpe",
+        "thalia",
+        "terpsichore",
+        "urania",
+        "melpomene",
+        "polyhymnia",
+        "erato",
+        "nemesis",
+        "opis",
+        "tyche",
+        "laocoon",
+        "minos",
+        "rhadamanthus",
+        "aeacus",
+    ] {
+        let qualified = ["pantheon", name].join("/");
+        let prompt = render_agent_prompt(&qualified, &[]).expect("reviewer prompt");
+        assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
+    }
+    for (qualified, tool) in [
+        ("pantheon/aristarchus", "bash_review_validate"),
+        ("pantheon/pytheas", "bash_review_snapshot"),
+    ] {
+        let path = Config::agent_file(qualified);
+        let agent = load_with_qualified_name(&path, qualified).expect("agent");
+        assert!(agent
+            .use_tools()
+            .expect("tools")
+            .iter()
+            .any(|name| name == tool));
     }
 }
 
