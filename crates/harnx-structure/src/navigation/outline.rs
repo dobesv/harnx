@@ -1,21 +1,20 @@
 use super::{
-    entry_row, internal_error, invalid_params, result, tool_error, Entry, Index, ReadFileParams,
-    ResultStyle, OUTPUT_CAP,
+    entry_row, internal_error, invalid_params, page, tool_error, NavigationError,
+    NavigationOptions, NavigationPage, OUTPUT_CAP,
 };
-use rmcp::model::{CallToolResult, ErrorData};
+use crate::{Entry, Index};
 use serde::Serialize;
 use serde_json::json;
 use std::io::{self, Write};
-
 const DEFAULT_ENTRY_LIMIT: usize = 200;
 const MAX_ENTRY_LIMIT: usize = 1000;
 
 pub(super) fn read(
     index: &Index,
     hit: bool,
-    params: &ReadFileParams,
-    style: ResultStyle,
-) -> Result<CallToolResult, ErrorData> {
+    params: &NavigationOptions,
+    structured: bool,
+) -> Result<NavigationPage, NavigationError> {
     let max_depth = params.max_depth.unwrap_or(usize::MAX);
     let visible: Vec<_> = index
         .entries
@@ -28,7 +27,7 @@ pub(super) fn read(
             "Outline offset is beyond the end of the entry list",
         ));
     }
-    let (text, entries) = collect_page(&visible[start..], params, style)?;
+    let (text, entries) = collect_page(&visible[start..], params, structured)?;
     if entries.is_empty() && start < visible.len() {
         return tool_error(
             "One outline entry exceeds max_output_bytes; increase the byte budget (up to 122880).",
@@ -50,24 +49,27 @@ pub(super) fn read(
     // A model receives text blocks rather than structuredContent.
     notes.insert(0, format!("{} outline; parse_complete={}; {} indexed entries; {omitted} entries outside this page. IDs select original source. Ranges include Markdown subtrees.", index.format.name(), index.complete, index.entries.len()));
     let fields = json!({
-        "text": text, "notes": notes, "path": params.path,
+        "text": text, "notes": notes,
         "language": index.format.name(), "snapshot": index.snapshot,
         "parse_complete": index.complete, "complete": index.complete && omitted == 0,
         "entries": entries, "total_entries": index.entries.len(),
         "omitted_entries": omitted, "next_offset": next_offset, "cache_hit": hit,
     });
-    Ok(result(
+    Ok(page(
         fields,
-        format!("Outlined {} ({} entries shown)", params.path, next - start),
-        style,
+        format!(
+            "Outlined {} ({} entries shown)",
+            params.source_name,
+            next - start
+        ),
     ))
 }
 
 fn collect_page<'a>(
     visible: &[&'a Entry],
-    params: &ReadFileParams,
-    style: ResultStyle,
-) -> Result<(String, Vec<&'a Entry>), ErrorData> {
+    params: &NavigationOptions,
+    structured: bool,
+) -> Result<(String, Vec<&'a Entry>), NavigationError> {
     let limit = params
         .limit
         .unwrap_or(DEFAULT_ENTRY_LIMIT)
@@ -81,7 +83,7 @@ fn collect_page<'a>(
     let mut size = 0;
     for entry in visible.iter().take(limit) {
         let row = entry_row(entry);
-        let cost = if style == ResultStyle::Script {
+        let cost = if structured {
             encoded_len(entry)? + encoded_len(&row)?
         } else {
             row.len()
@@ -110,7 +112,7 @@ impl Write for OutlineJsonByteCount {
     }
 }
 
-fn encoded_len(value: &impl Serialize) -> Result<usize, ErrorData> {
+fn encoded_len(value: &impl Serialize) -> Result<usize, NavigationError> {
     let mut count = OutlineJsonByteCount::default();
     serde_json::to_writer(&mut count, value).map_err(|e| internal_error(e.to_string()))?;
     Ok(count.0)

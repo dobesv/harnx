@@ -282,3 +282,101 @@ fn rust_macro_outlines_omit_rules_and_expansions() {
     assert_eq!(index.entries[0].signature, "macro_rules! sample {");
     assert_eq!(source_for(&index, source, "sample"), source);
 }
+
+#[test]
+fn public_parse_rejects_invalid_snapshots_and_unbounded_sources() {
+    let source = "# Heading\ntext\n";
+    for key in [
+        String::new(),
+        "short".into(),
+        "é".repeat(36),
+        snapshot(Format::Rust, source),
+        snapshot(Format::Markdown, "different"),
+    ] {
+        assert!(parse(Format::Markdown, source, key).is_err());
+    }
+    for source in ["x".repeat(MAX_SOURCE_BYTES + 1), "# NUL\0".into()] {
+        assert!(parse(
+            Format::Markdown,
+            &source,
+            snapshot(Format::Markdown, &source)
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn public_selection_rejects_mismatched_source_and_invalid_entry_ranges() {
+    use crate::navigation::{select, NavigationOptions};
+    let source = "# Heading\n日本語\n";
+    let mut index = parse(Format::Markdown, source, snapshot(Format::Markdown, source)).unwrap();
+    let options = NavigationOptions::default();
+    for other in ["", "# Heading\nabcdefghi\n", "# Heading\n日本文\n"] {
+        assert!(select(other, &index, "Heading", &options).is_err());
+    }
+    for (start, end) in [(0, source.len() + 1), (11, source.len()), (source.len(), 0)] {
+        index.entries[0].start_byte = start;
+        index.entries[0].end_byte = end;
+        assert!(matches!(
+            select(source, &index, "Heading", &options),
+            Err(crate::navigation::NavigationError::Internal(_))
+        ));
+    }
+}
+
+#[test]
+fn public_navigation_rejects_mode_conflicts() {
+    use crate::navigation::{outline, select, NavigationError, NavigationOptions};
+    let source = "# Heading\ntext\n";
+    let index = build_index(Format::Markdown, source);
+    for options in [
+        NavigationOptions {
+            max_depth: Some(1),
+            ..Default::default()
+        },
+        NavigationOptions {
+            offset: Some(1),
+            byte_offset: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            select(source, &index, "Heading", &options),
+            Err(NavigationError::InvalidOptions(_))
+        ));
+    }
+    let options = NavigationOptions {
+        byte_offset: Some(0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        outline(&index, false, &options, false),
+        Err(NavigationError::InvalidOptions(_))
+    ));
+    // Filesystem reads supply their common line_numbers default in outline mode.
+    let options = NavigationOptions {
+        line_numbers: Some(true),
+        ..Default::default()
+    };
+    assert!(outline(&index, false, &options, false).is_ok());
+}
+
+#[test]
+fn navigation_summaries_sanitize_metadata_without_changing_source() {
+    use crate::navigation::{outline, select, NavigationOptions};
+    let source = r#"{"a\nb\u001b[31m": "keep\u001b[32m"}"#;
+    let index = build_index(Format::Json, source);
+    let options = NavigationOptions {
+        source_name: "file\n\u{1b}[31m.json".into(),
+        ..Default::default()
+    };
+    let selected = select(source, &index, "/a\nb\u{1b}[31m", &options).unwrap();
+    assert_eq!(selected.fields["text"], &source[1..source.len() - 1]);
+    for page in [selected, outline(&index, false, &options, true).unwrap()] {
+        assert!(
+            !page.summary.contains(['\n', '\r', '\t', '\u{1b}']),
+            "{:?}",
+            page.summary
+        );
+    }
+}

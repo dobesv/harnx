@@ -28,7 +28,7 @@ pub(crate) fn create_script_output() -> ScriptOutput {
 }
 
 pub(crate) fn read_output_schema() -> Value {
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "text": output_field("string", "the selected attachment text, without truncation markers"),
@@ -38,7 +38,7 @@ pub(crate) fn read_output_schema() -> Value {
             "byte_offset": output_field("integer", "byte mode: zero-based offset this page starts at"),
             "next_byte_offset": output_nullable_field(
                 "integer",
-                "byte mode: offset to pass as byte_offset next; null at the end of content"
+                "offset to pass next; absolute in ordinary byte mode, relative to selected source with select; null at end"
             ),
             "end_of_content": output_field(
                 "boolean",
@@ -46,7 +46,26 @@ pub(crate) fn read_output_schema() -> Value {
             ),
             "total_bytes": output_field("integer", "byte mode: size of the whole attachment in bytes"),
         }
-    })
+    });
+    for (key, kind) in [
+        ("language", "string"),
+        ("snapshot", "string"),
+        ("parse_complete", "boolean"),
+        ("complete", "boolean"),
+        ("total_entries", "integer"),
+        ("omitted_entries", "integer"),
+        ("cache_hit", "boolean"),
+        ("total_lines", "integer"),
+        ("start_line", "integer"),
+        ("end_line", "integer"),
+        ("selected_id", "string"),
+    ] {
+        schema["properties"][key] = output_field(kind, "structural read metadata");
+    }
+    schema["properties"]["next_offset"] =
+        output_nullable_field("integer", "next outline row; null at end");
+    schema["properties"]["entries"] = json!({"type": "array", "items": {"type": "object"}, "description": "outline entries with IDs, qualified paths and original line/byte ranges"});
+    schema
 }
 
 pub(crate) fn create_output_schema() -> Value {

@@ -1,20 +1,18 @@
 use super::{
-    entry_row, invalid_params, result, tool_error, Entry, Index, ReadFileParams, ResultStyle,
-    OUTPUT_CAP,
+    entry_row, internal_error, invalid_params, page, tool_error, NavigationError,
+    NavigationOptions, NavigationPage, OUTPUT_CAP,
 };
+use crate::{Entry, Index};
 use harnx_core::safety::DEFAULT_MAX_LINES;
-use rmcp::model::{CallToolResult, ErrorData};
 use serde_json::json;
-
 const CANDIDATE_LIMIT: usize = 20;
 
 pub(super) fn read(
     source: &str,
     index: &Index,
     selector: &str,
-    params: &ReadFileParams,
-    style: ResultStyle,
-) -> Result<CallToolResult, ErrorData> {
+    params: &NavigationOptions,
+) -> Result<NavigationPage, NavigationError> {
     let matches = match index.matches(selector) {
         Ok(matches) => matches,
         Err(message) => return tool_error(message),
@@ -30,16 +28,19 @@ pub(super) fn read(
     if !index.complete {
         return tool_error("Selection requires a complete syntax index. Request view=outline for parsing notes, or use an ordinary content read.");
     }
-    read_entry(source, matches[0], params, style)
+    read_entry(source, matches[0], params)
 }
 
 fn read_entry(
     source: &str,
     entry: &Entry,
-    params: &ReadFileParams,
-    style: ResultStyle,
-) -> Result<CallToolResult, ErrorData> {
-    let selected = &source[entry.start_byte..entry.end_byte];
+    params: &NavigationOptions,
+) -> Result<NavigationPage, NavigationError> {
+    let selected = source
+        .get(entry.start_byte..entry.end_byte)
+        .ok_or_else(|| {
+            internal_error("Entry byte range is invalid for the provided source".into())
+        })?;
     let start = selection_start(selected, params)?;
     let limit = params
         .limit
@@ -79,21 +80,20 @@ fn read_entry(
         notes.push(format!("Selection truncated; continue with select={}, byte_offset={next} (bytes within selected source, omit offset)", entry.id));
     }
     let fields = json!({
-        "text": text, "notes": notes, "path": params.path,
+        "text": text, "notes": notes,
         "total_lines": total_lines, "start_line": start_line, "end_line": end_line,
         "selected_id": entry.id, "next_byte_offset": next_byte, "complete": next_byte.is_none(),
     });
-    Ok(result(
+    Ok(page(
         fields,
         format!(
             "Read {} [{}:{}] in {}",
-            entry.qualified, start_line, end_line, params.path
+            entry.qualified, start_line, end_line, params.source_name
         ),
-        style,
     ))
 }
 
-fn ambiguous(matches: &[&Entry]) -> Result<CallToolResult, ErrorData> {
+fn ambiguous(matches: &[&Entry]) -> Result<NavigationPage, NavigationError> {
     let mut message = format!(
         "Ambiguous select: {} candidates. Select an ID or qualified path.\n",
         matches.len()
@@ -107,7 +107,7 @@ fn ambiguous(matches: &[&Entry]) -> Result<CallToolResult, ErrorData> {
     tool_error(harnx_core::safety::sanitize_output_text(&message))
 }
 
-fn selection_start(selected: &str, params: &ReadFileParams) -> Result<usize, ErrorData> {
+fn selection_start(selected: &str, params: &NavigationOptions) -> Result<usize, NavigationError> {
     if let Some(byte) = params.byte_offset {
         if byte >= selected.len() || !selected.is_char_boundary(byte) {
             return Err(invalid_params(

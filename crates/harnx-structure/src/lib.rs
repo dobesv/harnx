@@ -1,4 +1,4 @@
-//! Content-addressed syntactic navigation shared by filesystem operations.
+//! Content-addressed syntactic navigation shared by filesystem and attachment operations.
 //! Grammar versions are locked at build time; nothing is downloaded at read time.
 
 mod cache;
@@ -13,14 +13,14 @@ mod markdown;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cache::IndexCache;
+pub use cache::IndexCache;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tree_sitter::{Language, Node, ParseOptions, Parser};
 
-pub(crate) const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_NODES: usize = 200_000;
 const MAX_LABEL_BYTES: usize = 240;
@@ -32,7 +32,7 @@ const ID_HASH_HEX: usize = 32;
 const ID_PREFIX_BYTES: usize = INDEX_VERSION.len() + 1 + ID_HASH_HEX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Format {
+pub enum Format {
     Markdown,
     Rust,
     TypeScript,
@@ -43,7 +43,7 @@ pub(crate) enum Format {
 }
 
 impl Format {
-    pub(crate) fn for_path(path: &Path) -> Result<Self, String> {
+    pub fn for_path(path: &Path) -> Result<Self, String> {
         match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
             "md" | "markdown" | "mdown" => Ok(Self::Markdown),
             "rs" => Ok(Self::Rust),
@@ -56,7 +56,7 @@ impl Format {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Markdown => "markdown",
             Self::Rust => "rust",
@@ -80,13 +80,13 @@ impl Format {
         }
     }
 
-    pub(crate) fn is_data(self) -> bool {
+    pub fn is_data(self) -> bool {
         matches!(self, Self::Json | Self::Yaml)
     }
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct Entry {
+pub struct Entry {
     pub id: String,
     pub name: String,
     pub qualified: String,
@@ -100,7 +100,7 @@ pub(crate) struct Entry {
 }
 
 #[derive(Debug)]
-pub(crate) struct Index {
+pub struct Index {
     pub format: Format,
     pub snapshot: String,
     pub entries: Vec<Entry>,
@@ -109,7 +109,7 @@ pub(crate) struct Index {
     line_starts: Vec<usize>,
 }
 
-pub(crate) fn snapshot(format: Format, source: &str) -> String {
+pub fn snapshot(format: Format, source: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(INDEX_VERSION);
     digest.update(format.name());
@@ -122,7 +122,15 @@ pub(crate) fn snapshot(format: Format, source: &str) -> String {
     format!("{INDEX_VERSION}-{hex}")
 }
 
-pub(crate) fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, String> {
+pub fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, String> {
+    if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
+        return Err(
+            "Structural parsing requires at most 4 MiB UTF-8 text without NUL bytes".into(),
+        );
+    }
+    if snapshot != self::snapshot(format, source) {
+        return Err("Structural snapshot does not match source, format or index version".into());
+    }
     let mut parser = Parser::new();
     parser
         .set_language(&format.language())
@@ -198,11 +206,11 @@ fn extract(root: Node<'_>, source: &str, index: &mut Index) {
     }
 }
 
-pub(super) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     &source[node.byte_range()]
 }
 
-pub(super) fn compact(text: &str) -> String {
+pub(crate) fn compact(text: &str) -> String {
     let mut result = String::new();
     for word in text.split_whitespace() {
         if !result.is_empty() {
@@ -220,12 +228,12 @@ pub(super) fn compact(text: &str) -> String {
     result
 }
 
-pub(super) fn line_at(index: &Index, byte: usize) -> usize {
+pub(crate) fn line_at(index: &Index, byte: usize) -> usize {
     index.line_starts.partition_point(|&start| start <= byte)
 }
 
 impl Index {
-    pub(super) fn push(&mut self, mut entry: Entry) -> usize {
+    pub(crate) fn push(&mut self, mut entry: Entry) -> usize {
         let ordinal = self.entries.len();
         // 128 bits bind IDs to content and extraction version without repeating
         // the full 256-bit cache key in every outline row.
@@ -242,7 +250,7 @@ impl Index {
         ordinal
     }
 
-    pub(crate) fn matches(&self, selector: &str) -> Result<Vec<&Entry>, String> {
+    pub fn matches(&self, selector: &str) -> Result<Vec<&Entry>, String> {
         if let Some(snapshot) = id_snapshot(selector) {
             if self.snapshot.get(..ID_PREFIX_BYTES) != Some(snapshot) {
                 return Err("Stale outline ID: file content or index version changed; request a new outline".into());
@@ -277,3 +285,5 @@ fn id_snapshot(selector: &str) -> Option<&str> {
     let hash_is_valid = hash.len() == ID_HASH_HEX && hash.bytes().all(|b| b.is_ascii_hexdigit());
     (version_is_number && ordinal_is_number && hash_is_valid).then_some(prefix)
 }
+
+pub mod navigation;

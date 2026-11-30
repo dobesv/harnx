@@ -71,6 +71,65 @@ is applied. Byte paging bounds the returned text, not download or peak memory
 usage. Stored text above 5 MiB can be read; the 5 MiB limit applies to
 `attachment_create`, not reads.
 
+### Structural outlines and selected source
+
+For supported text, discover its structure before fetching a section or block:
+
+```json
+{"url":"cid:media:agent/abcDEF/<hash>","view":"outline"}
+{"url":"cid:media:agent/abcDEF/<hash>","select":"/services/api"}
+{"url":"cid:media:agent/abcDEF/<hash>","view":"outline","language":"rust"}
+{"url":"cid:media:agent/abcDEF/<hash>","select":"Server::start","language":"rust"}
+```
+
+The same parser and navigation engine as [filesystem structural reads](../harnx-fs-tools/README.md)
+supports Markdown, Rust, TypeScript, TSX, Python, JSON and YAML. MIME parameters
+and case are normalized. Markdown/JSON/YAML and common source MIME types identify
+the grammar; `text/plain` needs `language`. CID storage currently has no filename
+metadata, so filename-based detection is unavailable. The hint overrides text MIME
+detection and must be repeated for selection and continuation. Images and binary
+MIME types cannot be structurally read, even with a hint. Ordinary image/binary
+read behavior is unchanged. Rendered plans, tasks and notes use their resolved
+Markdown; each request re-renders mutable documents before checking IDs.
+
+- `view: "outline"` returns IDs, qualified paths, kinds, signatures, and absolute
+  line/byte ranges. Markdown entries include heading subtrees. `offset`/`limit`
+  page rows (1-based); `max_depth` hides deeper entries. Follow `next_offset`
+  with the same depth and language. An outline is syntactic, not a summary.
+- `select` accepts an outline ID or the existing section/symbol path syntax.
+  JSON uses exact JSON Pointers (`/a~1b` for key `a/b`, `~0` for `~`); YAML
+  always prefixes a document index (`/0/services/api`). Ambiguous paths return
+  candidates; use an ID to distinguish them. Selection returns original source
+  without line numbers, preserving formatting, comments and YAML anchors.
+- With `select`, `offset`/`limit` are lines relative to the selected source.
+  A cut page provides `next_byte_offset`: repeat `select` (prefer `selected_id`)
+  and `language`, and pass that value as `byte_offset`, omitting `offset`.
+  **This byte offset is relative to the selected block.** Without `select`,
+  ordinary byte paging continues to use absolute attachment offsets.
+- Structural reads reject `grep`, `head_lines`, `tail_lines`, and `byte_limit`;
+  use `max_output_bytes` instead. Selection also rejects `view: "outline"`
+  and `max_depth`. Offsets/limits/depth/byte budgets must be positive, except
+  `byte_offset` starts at zero. An invalid UTF-8 boundary is an error.
+- Input is bounded to 4 MiB UTF-8 without NUL bytes, checked during blob
+  resolution. Parsing retains the two-second/200,000-node/10,000-entry budgets;
+  incomplete syntax or budget exhaustion yields an explicitly partial outline
+  and disables selection. Unsupported formats need ordinary content reads.
+  Output is capped at 120 KiB before envelope overhead. Outlines account for
+  encoded row/entry bytes in script mode; selected source is capped as text.
+  MCP bridge serialized-result limits still apply; reduce the byte budget if needed.
+- IDs bind to actual resolved bytes, grammar and extraction version. A changed
+  rendered plan rejects old IDs. The bounded in-process index cache holds no
+  content or access decisions: every call resolves the CID again, so a cache
+  hit cannot return a deleted or inaccessible attachment.
+
+Scripts get clean `text` on stdout and `notes` on stderr. Structured outline
+results add `language`, `snapshot`, `parse_complete`, `complete`, `entries`,
+`total_entries`, `omitted_entries`, `next_offset`, and `cache_hit`. Selected
+results add `total_lines`, `start_line`, `end_line`, `selected_id`, `complete`,
+and `next_byte_offset`. Both include `url` and `content_type`. Direct model
+and MCP calls without the structured-result capability get assistant text and
+a separate user summary, matching ordinary attachment reads.
+
 ### `attachment_create`
 
 Creates a text or binary attachment in NATS Object Storage owned by the caller's session.

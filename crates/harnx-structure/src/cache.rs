@@ -6,13 +6,13 @@ const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 16;
 
 #[derive(Default)]
-pub(crate) struct IndexCache {
+pub struct IndexCache {
     entries: VecDeque<(String, Arc<Index>, usize)>,
     bytes: usize,
 }
 
 impl IndexCache {
-    pub(crate) fn get(&mut self, key: &str) -> Option<Arc<Index>> {
+    pub fn get(&mut self, key: &str) -> Option<Arc<Index>> {
         let position = self.entries.iter().position(|(k, _, _)| k == key)?;
         let item = self.entries.remove(position)?;
         let index = item.1.clone();
@@ -20,7 +20,7 @@ impl IndexCache {
         Some(index)
     }
 
-    pub(crate) fn insert(&mut self, index: Arc<Index>) {
+    pub fn insert(&mut self, index: Arc<Index>) {
         // Concurrent cold requests may independently parse the same snapshot.
         if self.get(&index.snapshot).is_some() {
             return;
