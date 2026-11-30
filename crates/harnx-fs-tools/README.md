@@ -35,7 +35,7 @@ Path lists can also come from `HARNX_TOOLS_ALLOW_READ`, `HARNX_TOOLS_ALLOW_WRITE
 
 ## Tools
 
-- `read`: Read file contents with pagination, grep filtering, and truncation. Lines are prefixed with their number (`1: text`); pass `line_numbers: false` to omit them.
+- `read`: Read file contents with pagination, grep filtering, and truncation, discover structure with `view: "outline"`, or read one section/definition with `select`. Lines are prefixed with their number (`1: text`); pass `line_numbers: false` to omit them.
 - `write`: Create or overwrite a file. To copy attachment bytes (including binary), use `write_attachment`.
 - `write_attachment`: Copy exact bytes from a `cid:media:` attachment, or rendered Markdown from a `cid:plan:` URL, to a file. Creates or overwrites destination without text decoding.
 - `edit`: Perform exact-text replacement.
@@ -45,6 +45,151 @@ Path lists can also come from `HARNX_TOOLS_ALLOW_READ`, `HARNX_TOOLS_ALLOW_WRITE
 - `grep`: Search file contents with a regex.
 - `find`: Find files by glob pattern.
 - `rollback_file`: Restore the files recorded in a harnx history snapshot into the working tree. `commit_id` is a snapshot id, in full or as a prefix of at least 7 hex digits. The first id on a summary line is the state before that change and the second is the state after it; the `commit` line of a full diff is the state after. Only the snapshot's recorded paths are restored, as uncommitted working-tree changes: paths absent from the snapshot are kept, and HEAD, refs and the index are not moved. A snapshot with an empty tree restores nothing. To undo one change, reverse-apply its diff instead (see below).
+
+### Outlines and section/symbol reads
+
+```text
+fs_read(path="/repo/AGENTS.md", view="outline", max_depth=3)
+fs_read(path="/repo/AGENTS.md", select="Verifying Changes")
+fs_read(path="/repo/src/config.rs", view="outline")
+fs_read(path="/repo/src/config.rs", select="Config::select_tools")
+```
+
+The same interface supports Markdown (`.md`, `.markdown`, `.mdown`), Rust (`.rs`),
+TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), and Python (`.py`, `.pyi`).
+Unsupported extensions return an explicit error directing callers to ordinary
+content reads. Structural reads require UTF-8 text without NULs, at most 4 MiB.
+Existing ordinary text/image reads keep their behavior and permissions.
+
+Each outline row contains an ID, kind, qualified name, inclusive source line
+range and compact signature. Script JSON adds `depth` and exact zero-based byte
+ranges (`end_byte` exclusive). Labels/signatures are whitespace-normalized and
+bounded; use IDs for names whose display was shortened. Bodies and docstrings
+are excluded from signatures. These are syntactic definitions: there is no
+compiler name resolution, macro expansion, import resolution or language server.
+
+- Markdown includes ATX and Setext headings; fenced, indented-code, list and
+  block-quote headings are excluded from the document hierarchy. Frontmatter
+  isn't a section. A selected heading includes its entire subtree, ending before
+  the next heading of equal or lower level, or at EOF. Text before the first
+  heading needs an ordinary read. Inline heading markup remains in labels.
+- Rust includes modules, structs/enums/unions, traits, impl blocks, functions,
+  methods, type declarations and macro definitions. Inherent impls use the
+  target type as their name; trait impls use `Type as Trait`. Paths use `::`.
+- TypeScript/TSX includes interfaces/types, classes, methods, named functions,
+  arrow/function-valued declarations/fields and `memo`/`forwardRef` components
+  (including `React.` forms). Paths use `::`. Arbitrary higher-order wrappers,
+  destructured names and anonymous default exports aren't resolved.
+- Python includes classes, functions/methods and nested definitions. Paths use
+  `.`. Selection includes decorators and original docstrings.
+
+Code selections include associated adjacent documentation and attributes,
+export/declaration wrappers when they own one binding, indentation and trailing
+newlines. A declaration with multiple bindings selects the individual declarator.
+Script results preserve source bytes unless line numbers were requested. Model
+calls number lines by default and retain ordinary read sanitization of control
+characters. IDs and byte continuations always refer to original source bytes.
+
+`select` accepts a returned ID, a qualified path (a qualified suffix is allowed),
+or a unique name. Duplicate names/paths return up to 20 candidates rather than
+guessing; page the outline for the rest. IDs contain a 128-bit hash of content,
+language and extraction version and an entry ordinal. They are validated against
+the current file, including uncommitted edits; stale IDs require a new outline.
+Names deliberately resolve against current content, so use IDs for snapshot
+consistency, including when continuing a truncated selection.
+
+For outlines, `offset` is a 1-based entry index **after** `max_depth` filtering
+(Markdown heading levels, or code definition nesting);
+`limit` defaults to 200 and caps at 1000. `next_offset` continues the same view.
+`omitted_entries` counts all indexed entries outside this page, including depth
+exclusions and earlier pages. Increase `max_depth` to reveal depth exclusions.
+For scripts the byte budget counts both rows and their structured entry data;
+for model calls it counts the text rows. An entry that
+cannot fit is refused instead of returning a broken ID. For selections, `offset`
+and `limit` count lines relative to the selected source, with original absolute
+line numbers in the result. The shared default line cap remains in force.
+Truncation returns `next_byte_offset` and a note; repeat the same `select` ID with
+`byte_offset` (omit `offset`) to continue exactly, even inside a long Unicode line.
+`max_output_bytes` bounds text, including prefixes, and structural data is capped
+at 120 KiB to leave room for metadata. Structural reads reject `grep`, `tail`,
+`head_lines` and `tail_lines` instead of silently applying incompatible filters.
+
+`parse_complete` reports whether the syntax/index walk completed; `complete`
+also accounts for omitted output. Syntax errors or the node/entry budget
+produce explicit partial outlines, and selections are refused until the syntax
+index is complete. This flag does not promise that every language construct is
+covered by the extraction adapters. Tree-sitter Markdown has documented parsing
+inaccuracies: inspect original source for instruction retrieval and follow
+required document routes. Outlines never replace applicable instructions.
+
+The bounded in-process LRU holds up to 16 indexes / 8 MiB of index data, shared
+by server clones. Keys hash working-tree bytes, language and extraction version;
+file timestamps and Git HEAD are not cache keys. Every read reauthorizes the
+path and reads/hashes current bytes. Parsing runs on a blocking worker with a
+two-second parse budget and an extraction budget of 200,000 nodes / 10,000
+entries. Syntax traversal is iterative, so deep expressions do not consume Rust
+call-stack space or hide subsequent definitions. `cache_hit` reports reuse on outline calls. No file
+contents or indexes are persisted. Concurrent cold reads may parse independently.
+
+The backend uses `tree-sitter` and four grammar crates, locked in `Cargo.lock`
+and compiled into the binary. [Upstream tags](https://docs.rs/tree-sitter-tags/)
+provide definitions but don't cover the required impl/component hierarchy and
+selection boundaries, so adapters walk syntax nodes directly. The higher-level
+[language pack](https://docs.tree-sitter-language-pack.xberg.io/concepts/download-model/)
+offers structure extraction but uses first-use native parser downloads. Bundled
+grammar crates avoid that provisioning/cache/runtime dependency. Markdown uses
+only the [block grammar](https://docs.rs/tree-sitter-md/); see its
+[documented limitations](https://github.com/tree-sitter-grammars/tree-sitter-markdown#goals).
+
+### Retrieval evaluation
+
+Run the local measurement harness from the repository root:
+
+```sh
+cargo run -p harnx-fs-tools --example outline_eval -- \
+  AGENTS.md 'Verifying Changes' \
+  docs/development/tool-servers.md 'MCP bridge result limits' \
+  README.md Install \
+  crates/harnx-fs-tools/src/server/handlers.rs 'FsServer::read_file_impl' \
+  web/src/App.tsx App \
+  scripts/check_changesets.py main
+```
+
+Sample from this implementation on Linux with Rust 1.100.0 (debug build,
+2026-11-29, concurrent workspace checks running). Times include permission and
+file reads, hashing, parsing/cache lookup and result construction. These are
+single samples to make the tradeoff visible, not stable performance claims.
+The harness calls the read handler directly; broker/bridge, execution-context
+observation, UI and model overhead are excluded. Byte counts below measure script
+stdout; JSON metadata and notes are additional.
+
+| File / selection | Source bytes | Outline bytes | Selected bytes | Cold outline ms | Warm outline ms | Selection ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AGENTS.md / Verifying Changes | 3,639 | 644 | 713 | 2.6 | 0.2 | 0.2 |
+| tool-servers.md / MCP bridge result limits | 21,173 | 2,488 | 1,058 | 13.7 | 0.5 | 0.4 |
+| README.md / Install | 17,725 | 3,706 | 6,135 | 11.8 | 0.6 | 0.5 |
+| handlers.rs / read_file_impl | 42,672 | 7,650 | 2,037 | 16.8 | 1.2 | 0.7 |
+| App.tsx / App | 51,480 | 7,209 | 4,254 | 19.2 | 1.2 | 0.8 |
+| check_changesets.py / main | 10,109 | 2,525 | 502 | 4.6 | 0.4 | 0.2 |
+
+Before the documentation split in #3111, the same harness measured the root
+`AGENTS.md` at 187,797 bytes, with a 96-entry / 16,456-byte outline and a
+5,394-byte Test sandbox selection (root source at `485b8863b`). The table above uses
+the split documents on `430f3f9d5`. The current instruction kernel is small;
+read it directly when loading mandatory instructions.
+
+All six indexes reported complete syntax, cold misses and warm cache hits.
+Each retrieval used two dependent tool calls (one outline page, one selection),
+and each selected result was an original-source substring. The harness makes
+one extra warm outline call to measure cache reuse. Regression tests additionally
+check exact ranges, ambiguity, stale IDs after edits, Markdown examples,
+attributes/decorators, malformed input, access denial, bounded pagination and
+byte-perfect continuation. The role prompt audit preserves instruction preambles,
+mandatory rules and scoped routing; no live-agent task or instruction-compliance
+experiment was run. Provider usage and provider turns are unmeasured (`null` in
+the harness). Outline byte reduction is not a measured token/billing reduction;
+required section reads, tool schemas, model turn overhead, cache pricing and
+already-injected instructions still count.
 
 ### Output in `bash` scripts
 
@@ -69,6 +214,14 @@ if fs_grep --pattern TODO --path src >/dev/null; then echo found; fi
 ```
 
 `-o json` prints the result's fields instead: `fs_read` gives `text`, `notes`, `path`, `total_lines`, `start_line` and `end_line`; `fs_ls` gives `entries` and `notes`; `fs_find` gives `paths` and `notes`; `fs_grep` gives `matches` (rows of `path`, `line`, `text` and, for context lines, `context`), `notes` and `exit_code`. A direct call from a model is unchanged except that `fs_read` takes `line_numbers` (default true there, false in a script) and `fs_grep` searches a file when `path` names one.
+
+`fs_read --view outline` prints outline rows to stdout and metadata/continuation
+notes to stderr. `-o json` adds `entries`, `language`, `snapshot`,
+`parse_complete`, `complete`, `total_entries`, `omitted_entries`, `next_offset`
+and `cache_hit`. `fs_read --select 'Guide > Setup'` prints selected source;
+JSON adds `selected_id`, `complete` and `next_byte_offset` to ordinary read
+fields. The same result mapping applies through the MCP bridge and sandbox
+gateway. `help fs_read` lists the concise parameters and result fields.
 
 ### Attachment resolution
 

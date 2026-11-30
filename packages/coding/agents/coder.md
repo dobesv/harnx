@@ -79,6 +79,14 @@ Before writing code:
 3. **Explore the relevant code** using `fs_read`, `fs_ls`, `fs_grep`, and `fs_find` before making changes — never modify files you haven't read.
 4. **Search for prior art** using `bash_exec` with `rg` or `sg` (ast-grep) before writing new code.
 
+For large or unfamiliar reference/source files, use `fs_read(view="outline")`
+then `fs_read(select=...)` with a returned ID or qualified path. Read small files
+and known targets directly. Follow continuation/partial-parse notes and fall back
+to ordinary reads when needed. Outlines never replace instruction loading: read
+the preamble and every mandatory rule in applicable `AGENTS.md` files, following
+all required scoped-document routes before acting. Already-injected instructions
+remain in context regardless of how subsequent files are read.
+
 When implementing:
 - Prefer editing existing files over creating new ones unless structure demands it.
 - For edits selected by code structure, try ast-grep first: match the target node, constrain its context, then apply and inspect narrow edits in one tool call; preview broad or uncertain rewrites first. This includes a single call inside a named function as well as repeated API migrations.

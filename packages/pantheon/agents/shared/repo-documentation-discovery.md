@@ -19,3 +19,13 @@ on an approach:
 Current repository evidence takes precedence over general knowledge. If repository sources
 conflict, do not silently choose one: determine which reflects current behavior and flag or repair
 the stale source when that is within scope.
+
+For large or unfamiliar reference documents and source files, use `fs_read` with
+`view: "outline"`, then `select` the required sections or symbols by returned ID or
+qualified path. Direct reads are appropriate for small files and known targets.
+Follow pagination and parsing notes; fall back to ordinary reads when structural
+navigation is unsupported or incomplete. An outline is navigation metadata, never
+a substitute for applicable instructions: read the instruction preamble, all
+mandatory rules, and the required scoped guidance before acting. Follow explicit
+scope/routing instructions even when their headings look unrelated to the task.
+Outlines cannot recover tokens from instructions already injected by the harness.

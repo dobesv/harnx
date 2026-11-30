@@ -22,6 +22,7 @@ async fn read_only_allowlist_reads_but_denies_writes() {
                 tail_lines: None,
                 max_output_bytes: None,
                 line_numbers: None,
+                ..Default::default()
             },
             ResultStyle::Model,
         )
@@ -89,6 +90,7 @@ async fn rwx_allowlist_reads_and_writes() {
                 tail_lines: None,
                 max_output_bytes: None,
                 line_numbers: None,
+                ..Default::default()
             },
             ResultStyle::Model,
         )

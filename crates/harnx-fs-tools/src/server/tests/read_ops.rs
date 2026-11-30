@@ -30,6 +30,7 @@ async fn read_fixture(
                 tail_lines: None,
                 max_output_bytes: spec.max_output_bytes,
                 line_numbers: spec.line_numbers,
+                ..Default::default()
             },
             spec.style,
         )

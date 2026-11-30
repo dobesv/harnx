@@ -42,7 +42,7 @@ impl ServerHandler for FsServer {
     ) -> Result<ListToolsResult, ErrorData> {
         let read_only = ToolAnnotations::new().read_only(true);
         let mut tools = vec![
-                Tool::new("read", "Read a text file with line numbers, pagination, grep filtering, and smart truncation. Prefer this tool over shell commands like sed, cat, head, tail. Use offset+limit to read specific line ranges instead of sed -n. Also reads local image files (PNG, JPEG, GIF, WebP, up to 5MB) and returns them as viewable images for vision-capable models — use this to view/inspect an image file by its path.", Map::new())
+                Tool::new("read", "Read text with line pagination, regex filtering and output limits, or view local images (PNG/JPEG/GIF/WebP, up to 5 MiB). Use view=outline to discover sections/symbols and select to read one. Prefer this tool over shell cat/sed/head/tail.", Map::new())
                     .with_input_schema::<ReadFileParams>()
                     .annotate(read_only.clone())
                     .with_meta(make_tool_meta(tool_templates::READ_CALL)),
