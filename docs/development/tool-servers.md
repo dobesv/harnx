@@ -1,0 +1,291 @@
+# Tool server implementation
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Add native or MCP tools, map errors, and preserve result limits.
+
+### MCP bridge result limits
+
+Bridged MCP tool results are capped at 128 KiB serialized JSON by default
+(`--max-result-bytes` / `HARNX_MCP_MAX_RESULT_BYTES`, minimum 1024). Oversized parts
+offload to NATS attachments with original MIME and bytes; oversized aggregates fall back
+to `application/json`, preserving success status for collective fitting parts if representable,
+or returning an explicit error for unrepresentable schemas/metadata. Calls without trusted
+session identity or NATS storage (e.g. direct CLI) return bounded recoverable errors
+without retaining originals. Native tool results above 128 KiB pass unchanged when within
+server storage/wire limits (broker `max_payload` and journal KV row budget); the 128 KiB
+presentation cap applies only to bridged results. See
+[MCP bridge result limits](../../crates/harnx-mcp-bridge/README.md#result-limits-and-original-attachments) and
+[oversized terminal tool replies](../nats/tool-results.md#oversized-terminal-tool-replies) for per-result caps, attachment paging,
+and output-only terminal guard.
+
+### MCP bridge request timeout policy
+
+MCP tool listings have no timeout field, so harnx tool servers advertise their
+per-tool request-timeout policy in tool `_meta` under
+`harnx_toolset::TOOL_TIMEOUT_META_KEY` (`"timeout_secs"`): seconds, `0` = no elapsed
+deadline (matching `ToolSpec.timeout_secs`). `harnx-mcp-bridge` copies that value into
+`ToolSpec.timeout_secs` for its NATS registration, and
+`harnx_toolset_server::run_toolset_main`'s MCP adapter writes it from native specs, so
+bridged harnx toolsets inherit the same deadline policy as the native NATS route. Tools
+that advertise nothing — including third-party MCP servers — keep the caller's default
+request backstop (60 s in `harnx-runtime/src/nats_tool_provider.rs`), so bridging does not
+disable deadlines globally. This is why `harnx-bash-tools --mcp-stdio` advertises
+`timeout_secs: 0` for `spawn`/`wait`/`exec`: a nested spawn wait (`wait: {}`, 240 s
+default) must return its first execution_id-bearing response instead of expiring at the
+60 s backstop. Direct stdio clients that ignore unknown `_meta` keys are unaffected.
+See `crates/harnx-mcp-bridge/README.md#request-timeout-policy`.
+
+## Tool Servers
+
+Native toolset servers are named `harnx-<noun>-tools` (e.g. `harnx-fs-tools`, `harnx-bash-tools`, `harnx-time-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-attachment-tools`). They run `harnx_toolset_server::run_toolset_main(toolset)` and default to NATS mode. For Streamable HTTP MCP mode, pass `--mcp-http`; `--host` defaults to `0.0.0.0` and `--port` selects the listening port. Default HTTP ports are:
+
+| Server | Port |
+| --- | ---: |
+| plans | 3000 |
+| time | 3001 |
+| bash | 3002 |
+| fs | 3003 |
+| grep | 3004 |
+| exa | 3005 |
+| fetch | 3006 |
+| attachments | 3007 |
+
+When launching behind `harnx-mcp-bridge` for stdio MCP compatibility, pass `--mcp-stdio` — without it, the server waits for NATS and the bridge handshake times out.
+
+Toolsets that need the hosting NATS connection at construction time (like `harnx-fs-tools`' attachment resolver) use `run_toolset_main_with_factory` instead: the factory runs after transport selection and receives a clone of the hosting client in NATS mode, `None` in MCP stdio/HTTP modes. Handle `None` with a recoverable error from the affected tool rather than connecting yourself, and keep NATS clients out of the `Toolset` trait and invocation context. Don't copy `harnx-attachment-tools`' per-invocation `connect_nats` — it predates the factory; reuse the hosting connection. MCP HTTP servers that need request bodies above rmcp's 4 MiB default set `McpHttpOptions::max_request_body_bytes` via `run_toolset_main_with_factory_and_http_options`; only the fs sandbox transport (`--sandbox-transport`) raises it, and other servers keep the default.
+
+Binaries with `-mcp-` in the name are genuine MCP infrastructure (`harnx-mcp-bridge`, `harnx-mcp-remote`, `harnx-mcp-server`) or test fixtures (`harnx-mock-mcp`), not native toolsets.
+
+### Frontend processes cannot enumerate tool-server tools
+
+Tool servers register with the NATS broker, and only workers discover their
+declarations: `refresh_nats_tool_declarations`
+(`crates/harnx-runtime/src/tool_context.rs`) runs per worker turn
+(`agent_loop.rs`) and is a no-op without `HARNX_NATS_URL`. A frontend CLI/TUI
+process never populates `Config::nats_tool_declarations`, so
+`tool_declarations_for_use_tools` there yields only builtins and synthetic
+handoff tools — `bash_exec`, `fs_*`, and friends are invisible (#2628).
+
+Consequences:
+
+- Anything that lists, inspects, or calls a session's real tools must route
+  through the worker via an operator tool command
+  (`parse_operator_tool_command` in `crates/harnx-runtime/src/operator_tools.rs`;
+  `.list tools`, `.info tools`, `.info tool`, `.call tool`). The worker handler
+  does fresh broker discovery per command
+  (`nats_worker/operator_tools.rs`).
+- Offline rendering that can't reach the worker (`Config::expand_use_tools`,
+  used by `harnx info agent` / `.info agent`) must keep `use_tools` selectors
+  verbatim — filtering them against local declarations silently drops every
+  tool-server tool.
+
+### Observability wiring for new long-running server binaries
+
+Long-running binaries that don't go through `harnx_toolset_server::run_toolset_main` (e.g. `harnx-serve`, `harnx-worker`, `harnx-a2a-server`, `harnx-mcp-bridge`) wire runtime observability by hand. `harnx-a2a-server` landed without healthz or HTTP route metrics (issue #2701). Toolset servers get runtime wiring steps 1–3 from `harnx_toolset_server::run_toolset_main`; documentation updates and packaging steps remain manual. For packaging, follow the [native toolset server checklist](#adding-a-new-native-toolset-server), including workspace membership, `.github/workflows/release.yaml` and `docker/harnx.Dockerfile`.
+
+Wire runtime observability:
+
+1. **CLI + init** — flatten `harnx_metrics::MetricsFlags` and `harnx_healthz::HealthzFlags` into the arg struct, then call `harnx_metrics::init` and `harnx_healthz::init` before anything slow (NATS connect, bootstrap). `MetricsFlags` has no env fallback; `HealthzFlags` honors `HARNX_HEALTHZ_ADDR`. Both `init`s are no-ops when the address is unset.
+2. **Readiness lifecycle** — the healthz listener starts `503`. Call `readiness.ready()` only after bootstrap completes and the main listener binds; call `readiness.not_ready()` on SIGTERM/Ctrl-C *before* draining runners and in-flight connections, so load balancers stop sending traffic during drain.
+3. **HTTP metrics** — for Axum servers, layer `harnx_metrics::http_metrics_middleware` on the outer router (as in `crates/harnx-a2a-server/src/routes.rs`), never inside per-request handlers, so route labels stay bounded templates rather than raw paths.
+4. **Docs** — add the binary to the coverage lists in `docs/healthz.md` and `docs/metrics.md`.
+
+### Adding a new native toolset server
+
+The checklist below covers every integration point. Miss any and the release fails or the binary ships incomplete.
+
+1. **New crate** — mirror `harnx-grep-tools` structure: `src/{lib,main,toolset,client,format}.rs`, `src/server/{mod,handler,model,params}.rs`. Implement `Toolset` (`name`, `default_mcp_http_port`, `tools`, `invoke`) and `ServerHandler` (rmcp) sharing the same handlers. `main.rs` calls `harnx_toolset_server::run_toolset_main`.
+
+2. **Workspace Cargo.toml** — add to `[workspace] members`.
+
+3. **release.yaml** — two spots: one release shard's `packages` list (choose the shard whose link time it best balances; see the comment above `shard:`), and the docker job's "Verify extracted binaries" `for` loop. The docker job downloads every Linux archive in the release, so it needs no per-binary pattern.
+
+4. **docker/harnx.Dockerfile** — `COPY linux-${TARGETARCH}/<binary> /usr/local/bin/<binary>` line. The Dockerfile header lists the four release.yaml locations that must be kept in sync.
+
+5. **Docs enumerating binaries** — `docs/healthz.md`, `docs/metrics.md`, `docs/environment-variables.md` enumerate tool servers in multiple places; all lists must be updated. [Tool server configuration](../configuration/tool-servers.md) has a sentence listing native toolset examples. Illustrative mentions (time-tools examples in [Kubernetes tool deployment](../deployment/tools.md), etc.) do not need updates.
+
+6. **`.gitattributes`** — if the crate ships golden `.txt` fixtures, add `text eol=lf`.
+
+7. **Changeset** — if the change touches `packages/coding/**` or `packages/pantheon/**`, the changeset front matter must also have unquoted `coding:`/`pantheon:` keys (separate knope packages with their own CHANGELOGs).
+
+8. **MCP HTTP port** — use the next free port in the sequence (e.g., 3006 after exa's 3005).
+
+9. **CI.yaml** — no per-crate edit needed; CI builds every workspace bin and selects tests with `cargo xtask affected`. If another crate's tests launch the new binary, add a `[[test-edge]]` for it to `.config/affected.toml`.
+
+10. **`harnx validate`** — `run_toolset_main` gives the binary `--list-tools [--format json]`, which the config check runs to learn its tool names. A strict front parser must accept `--list-tools` and `--format VALUE`/`--format=VALUE`, as it does `--mcp-stdio`. Add the binary and its default toolset name to `KNOWN_TOOLSET_NAMES` (`crates/harnx-runtime/src/config_check/tool_listing.rs`). Without the entry, a failed listing of the new server leaves every unmatched tool name in the config a warning instead of an `unknown-tool` error. `known_binaries_register_their_default_names` checks only the binaries already in the table.
+
+
+### Static `ToolKind` declarations
+
+Native toolsets declare their tool categorization (`Read`, `Edit`, `Search`, `Execute`, `Fetch`, etc.) statically at registration time. This kind flows through to `ToolEvent::Started` for UI presentation and is **not an authorization boundary**.
+
+**How it works:**
+
+1. `ToolSpec::with_kind(ToolProgressKind::Read)` stores kind in `meta["harnx:kind"]`
+2. `nats_tool_provider.rs:registered_tool()` extracts `spec.kind()` and sets `ToolDeclaration.kind`
+3. `ToolEvent::Started` resolves `decl.kind.unwrap_or(ToolKind::Other)` in `harnx-runtime/src/tool.rs:521` and `nats_session.rs:2044`
+
+**When adding a native toolset:**
+
+- Call `spec.with_kind(ToolProgressKind::<variant>)` on every tool spec
+- Choose kind by tool semantics:
+  - `Read` — read-only data access (fs: `read`, `ls`; plans: `get_plan`, `get_task`, `get_note`, plus `list_*` tools; k8s-sandbox: `status`; subagent: `session_load`, `session_wait`)
+  - `Edit` — file/content mutation (fs: `write`, `edit`, `insert`, `re_replace`, `rollback_file`; plans: `add_plan`, `update_plan`, `add_task`, `update_task`, `add_note`, `update_note`)
+  - `Delete` — destructive removal (plans: `delete_plan`, `delete_task`, `delete_note`; k8s-sandbox: `release`; subagent: `session_cancel`)
+  - `Search` — content or path search (grep, fs: `grep`, `find`; exa: `web_search_exa`)
+  - `Execute` — shell/command execution (all bash tools; k8s-sandbox: `connect`; subagent: `session_prompt`, `session_send`)
+  - `Fetch` — HTTP fetch (fetch tools; exa: `web_fetch_exa`)
+  - `Think` — model reasoning
+  - `SwitchMode` — mode changes
+  - `Other` — uncategorized (time tools; subagent: `session_new`)
+- Add a test asserting expected kinds (see `harnx-fs-tools/src/toolset.rs:all_fs_tools_declare_correct_kind`)
+
+**Non-goal:** Kind is presentation-only. Access control, rate limiting, or policy gating must not rely on `ToolKind` — a malicious MCP server can return any kind it wants.
+
+### SSRF / private-IP protection for URL-fetching tool servers
+
+When a tool fetches attacker-influenced URLs, block connections to private, loopback, link-local, and other special-purpose IP addresses. The pattern in `harnx-fetch-tools/src/net.rs` covers the pitfalls:
+
+1. **Resolver + literal check required** — `reqwest::dns::Resolve` is NOT called for IP-literal URLs (`http://127.0.0.1`, `http://2130706433`, `http://[::ffff:127.0.0.1]`). You need BOTH a guarded resolver (for DNS answers) AND a `check_url` that classifies literal hosts, applied to the initial URL and every redirect hop.
+
+2. **Reject whole mixed answer** — the resolver must collect ALL addresses, then reject if ANY is disallowed (prevents DNS-rebinding split A/AAAA bypass). Return only vetted addresses. Empty answer = explicit error.
+
+3. **Redirects** — `reqwest::redirect::Policy::custom` does NOT inherit the default limit. Wrap `Policy::limited(10)` and re-run `check_url` on each hop; block with `attempt.error(..)` (not `stop()` — stop returns the redirect as success).
+
+4. **Proxy** — protected client must call `.no_proxy()`; reject `proxy` tool arg while protection is on (a proxy resolves the target itself, bypassing the guarded resolver).
+
+5. **IP classification** — normalize IPv4-mapped IPv6 (`to_ipv4_mapped`) before classifying. `std::net::IpAddr::is_global` is unstable; use `ipnet` CIDR ranges instead. Block the full IANA special-purpose set (0/8, 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16, 100.64/10, 192.0.0/24, 192.0.2/24, 198.18/15, 224/4, 240/4, broadcast; IPv6: ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8, plus documentation/benchmark ranges). `harnx-fetch-tools/src/net.rs` encodes the tables in `ipv4_blocked_ranges()` and `ipv6_blocked_ranges()`.
+
+6. **Testing** — assert no connection is attempted to blocked addresses (bind a listener, assert it never accepts). Redirect tests must drive live HTTP through the production policy, not just call `check_url` on strings.
+
+Reference implementation: `crates/harnx-fetch-tools/src/net.rs` (`GuardedResolver`, `check_url`, `redirect_policy`, IP tables) and `src/client.rs` (`FetchClient`).
+
+### Tool result templates and undefined behavior
+
+Tool display templates are rendered by `make_template_env()` in
+`crates/harnx-core/src/tool.rs`, which MUST use `UndefinedBehavior::Chainable`
+(not `Lenient`). MiniJinja's `Lenient` mode tolerates printing an undefined
+value, but it still raises "undefined value" when accessing an attribute or
+index of an undefined intermediate — `default()` filters cannot rescue this.
+
+The canonical result template `{{ result.content[0].text | default('') }}`
+walks into `result.content`, which is absent on recoverable-error results
+(`{"is_error": true, "error": ...}` — no `content` field). Under `Lenient`,
+indexing into undefined raises before `default('')` applies (#1537).
+
+When writing result templates:
+- be null-safe for the error-result shape (`result.content` may be absent)
+- `| default(...)` only works because Chainable makes missing intermediate
+  paths evaluate to undefined; syntax errors and unknown filters still error
+
+### Native toolset error mapping
+
+Native `Toolset` implementations' `map_result` must map **all** `ErrorData` from handlers (both
+`internal_error` and `invalid_params`) to `ToolInvokeError::Recoverable`. Reserve `Fatal` for:
+
+- result-serialization failure in the `Ok` branch (`serde_json::to_value`)
+- true transport/lifecycle death (e.g. MCP bridge `TransportClosed`)
+
+**Why:** `Fatal` aborts the agent turn; `Recoverable` surfaces as `{"is_error": true, ...}` so the
+session continues and the agent can retry. The canonical pattern is
+`crates/harnx-fs-tools/src/toolset.rs:59-66`. When adding a native toolset, do not special-case
+`ErrorCode::INTERNAL_ERROR` to `Fatal`.
+
+### Partial results
+
+A tool that has produced something worth keeping before it can fail, such as a
+remote job id or the child session a sub-agent call started, records it with
+`ToolInvocationContext::record_partial_result(value)`
+(`harnx-toolset/src/partial_result.rs`). The value is at most
+`PARTIAL_RESULT_MAX_BYTES` (4 KiB) of JSON. The latest value wins until the
+call's reply is journaled, after which it is frozen. The NATS tool server keeps
+it on the call's invocation journal row (`RecordedInvocation.partial_result`),
+so it survives a worker restart. MCP transports hand the tool no store, and
+recording is then a no-op.
+
+When the call does not succeed, the runtime adds the value under
+`partial_result` (`harnx-core/src/partial_result.rs`) to the output it writes:
+
+- the engine's `{"is_error": true, ...}` for a recoverable error, including the
+  transport failures and timeouts `NatsToolProvider` attaches it to;
+- wind-up placeholders, and journaled failures that wind-up picks up;
+- failed replays.
+
+A successful call returns only its own result. A tool that wants the model to
+see the same information on success puts it in that result itself.
+
+Recording and reading are both best-effort. `NatsToolProvider` skips its read
+of the row while NATS is disconnected and gives up after 5 s, so an unreadable
+row costs the output its partial result, never the call its error.
+`record_partial_result` returns a `Result` and the tool decides what a failure
+means; the sub-agent call logs it and carries on.
+
+Sub-agent calls record `{"session_id", "sub_agent"}` as soon as the child
+session is bound. That is how the parent model learns the child's id when the
+call fails, so nothing writes `SubAgentStarted` to the parent's transcript;
+readers keep handling the entries old transcripts hold.
+
+### MCP ServerHandler::call_tool error mapping
+
+MCP server implementations (`ServerHandler::call_tool`) must return recoverable failures as
+`Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))` (`is_error: Some(true)`). This applies to:
+
+- argument deserialization errors (`parse_arguments`) and input validation failures
+- domain execution failures (missing resources, file I/O errors, failed text replacements, rate limits)
+
+Reserve `Err(ErrorData)` exclusively for:
+
+- unknown tool names (`ErrorData::invalid_params("unknown tool: ...")`)
+- malformed envelopes rejected before handler execution
+- broken transport, lifecycle, or session state
+
+Do not return `method_not_found` (-32601) for unknown tool names in `tools/call`. That code is
+reserved for unknown JSON-RPC methods. Unknown tool requests must return `invalid_params` (-32602).
+
+Per SEP-1303 and the MCP specification, client agents use `is_error: true` results to see error text
+and self-correct. Returning JSON-RPC error frames for domain or argument errors causes client SDKs to
+abort the session.
+
+### Crate layering for NATS tool servers
+
+Tool servers that need NATS object/KV storage must depend on `harnx-blob-store`,
+which provides media put/get, plans KV, activity touch, and owner-scoped deletion.
+This crate is intentionally isolated from `harnx-runtime` and `harnx-toolset-server`
+to keep tool servers lightweight and avoid pulling in the full execution stack.
+
+Verify layering with: `cargo tree -p harnx-blob-store` (must show no
+`harnx-runtime` or `harnx-toolset-server`). Add new storage operations to
+`harnx-blob-store` rather than duplicating NATS access in tool servers.
+
+Caller session identity reaches native NATS toolsets via
+`ToolInvocationContext.invoking_session: Option<SessionRef>`. The `SessionRef`
+carries `agent: Option<String>` and `session_id: String` (6-char local id).
+`harnx-toolset::SessionRef` and `harnx-core::cid_url::SessionRef` are duplicate
+definitions to avoid circular dependencies; convert between them manually.
+See `crates/harnx-toolset-server/src/invocation.rs` for construction.
+
+### Shared registration shutdown policy
+
+Tool servers shared by multiple replicas use `RegistrationShutdown::Expire`
+(default) so a terminating replica cannot delete a key that survivors still need.
+Hook servers unconditionally retain registrations on shutdown—no policy API exists.
+The NATS KV bucket TTL (90s, refreshed every 30s) handles cleanup in both cases.
+
+For tool servers, `DeleteIfCurrent` is preserved for backward compatibility but is
+unsafe for shared keys: CAS on the revision only prevents deleting a newer replacement's
+key; it cannot prove exclusive ownership when replicas share the same instance ID.
+A departing replica holding the latest revision will delete the key, leaving survivors
+undiscoverable until their next refresh (up to 30s). Only use `DeleteIfCurrent` for
+singletons that are guaranteed never to share their registration identity.
+
+User-scoped (`…{identity}.u.{user}`) and ownerless-only (`…{identity}.anon`)
+registrations — the per-principal additions credentialed tool servers publish
+(`harnx_toolset_server::RegistrationHandle`) — follow a stricter rule than either
+policy: no blind puts and no unconditional deletes. Every refresh is a CAS on the
+KV revision the writer last read, and every delete additionally checks the stored
+`connection_id` (`ConditionalDelete::ConnectionMismatch` leaves a newer connection's
+registration alone), so a stale instance can keep a removed principal's registration
+alive for at most one refresh interval and can never clobber or recreate a newer
+connection's. See `crates/harnx-toolset-server/src/registration_handle.rs` and
+`docs/tool-credentials.md`.

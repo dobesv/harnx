@@ -43,7 +43,7 @@ the CLI/TUI. Links are single-use, unguessable, and expire after 10 minutes.
 
 These commands act for your **operator identity** — the same `user_id` harnx
 stamps on your new sessions (see
-[Session User Identity](configuration-guide.md#session-user-identity)) — not
+[Session User Identity](configuration/identity.md#session-user-identity)) — not
 for whoever owns an active session. In the TUI, `.credentials` always manages
 your own credentials even when the attached session belongs to someone else,
 and says whose credentials it is managing.
@@ -115,7 +115,7 @@ args:
 ```
 
 Complete example configs live in
-[`example_config/tool_servers/`](../example_config/tool_servers/)
+[`example_config/tool_servers/`](../example_config/tool_servers)
 (`jira-oauth.yaml`, `github-token.yaml`, `pendo-token.yaml`).
 
 ### Flags
@@ -385,7 +385,7 @@ server rather than per-user `harnx-mcp-remote`:
     identity sources with no route around that check—such as authenticated
     caller checks that strip or replace client-supplied headers rather than
     trusting unverified request inputs (see
-    [Session User Identity](configuration-guide.md#session-user-identity)).
+    [Session User Identity](configuration/identity.md#session-user-identity)).
   - *Scope and boundaries*: Configured names are reserved from model-facing
     schemas, model-supplied values fail before any API request, startup rejects
     invalid names and collisions (`--header`, `--allow-header`, blocked

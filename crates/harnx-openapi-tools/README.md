@@ -150,7 +150,7 @@ args:
   - X-Harnx-Session
 ```
 
-- **Deployment trust prerequisites (`--user-id-header`, `--session-id-header`)**: NATS publish ACLs only limit who may send tool calls (workers/runtimes); anyone allowed to publish to the server's tool-call subjects can assert arbitrary `user_id` or session ID values forwarded alongside machine credentials. Require NATS publish ACLs before enabling either flag, and whenever HTTP input supplies a forwarded identity (for example, `harnx-serve` or `harnx-a2a-server` requests, whether direct or proxied), require verified identity sources with no route around that check—such as authenticated caller checks that strip or replace client-supplied headers rather than trusting unverified request inputs (see [Session User Identity](../../docs/configuration-guide.md#session-user-identity)). Treat forwarded IDs as correlation/attribution labels, not authorization.
+- **Deployment trust prerequisites (`--user-id-header`, `--session-id-header`)**: NATS publish ACLs only limit who may send tool calls (workers/runtimes); anyone allowed to publish to the server's tool-call subjects can assert arbitrary `user_id` or session ID values forwarded alongside machine credentials. Require NATS publish ACLs before enabling either flag, and whenever HTTP input supplies a forwarded identity (for example, `harnx-serve` or `harnx-a2a-server` requests, whether direct or proxied), require verified identity sources with no route around that check—such as authenticated caller checks that strip or replace client-supplied headers rather than trusting unverified request inputs (see [Session User Identity](../../docs/configuration/identity.md#session-user-identity)). Treat forwarded IDs as correlation/attribution labels, not authorization.
 - **Opt-in, no defaults**: Without a flag, no identity header is injected for that slot and any spec header parameter of the same name keeps its ordinary model-input behavior.
 - **What each header carries**:
   - `--user-id-header` sends `ToolInvocationContext.user_id`—the session's stamped owner/operator identity (from HTTP ingress, parent-session inheritance, or a `config.yaml`/cluster `user_id` default). It is **not** guaranteed to identify the individual human who sent a prompt (for example, in shared or `admin`-accessed sessions).
@@ -234,7 +234,7 @@ script_tools:
           print("call failed:", err)
 ```
 
-*(Runnable, secret-free examples ship under [`example_config/jira-openapi/`](../../example_config/jira-openapi/): a managed `tool_servers/jira.yaml` for the pinned Jira Cloud catalog, a BashKit and a Monty Python wrapper under `script_tools/`, an agent that selects only the wrappers, and a README with install steps.)*
+*(Runnable, secret-free examples ship under [`example_config/jira-openapi/`](../../example_config/jira-openapi): a managed `tool_servers/jira.yaml` for the pinned Jira Cloud catalog, a BashKit and a Monty Python wrapper under `script_tools/`, an agent that selects only the wrappers, and a README with install steps.)*
 
 ### Inline limits and `--host-payload-limit`
 

@@ -96,7 +96,7 @@ cached executions: **every `next` is fresh**, including after approval.
 For a post-tool question such as "Keep this result?", use `save`/`saved` to avoid
 running the tool again on resume. Save the result envelope before requesting input
 and restore it on the next attempt; this keeps its host-owned `ref` and media.
-The [tested Bash and Python save/restore example](middleware-guide.md#keep-a-downstream-result-without-running-the-tool-twice)
+The [tested Bash and Python save/restore example](middleware/confirmation.md#keep-a-downstream-result-without-running-the-tool-twice)
 shows the complete pattern and a denial that says the command already ran.
 Stash is bounded to 256 KiB per frame and the checkpoint to 8 MiB per call.
 
@@ -118,7 +118,7 @@ state uses `awaiting_approval` with interrupt type `interaction`. Rejections are
 visible on the card; RPC error `-32004` has message `interaction response rejected`
 and an outcome such as `stale`, `wrong_sequence` or `conflicting`. Refresh rather
 than retargeting a rejected answer to a newer request. Existing session access
-checks apply. See [serve interaction protocol](../crates/harnx-serve/README.md#middleware-confirm-interactions).
+checks apply. See [serve interaction protocol](../crates/harnx-serve/docs/interactions.md#middleware-confirm-interactions).
 
 ### TUI
 
@@ -175,7 +175,7 @@ Keep the reply's `messageId` on retries. Its receipt is bound to the exact
 challenge, so a duplicate can't answer a later request. Use a new ID for a new
 answer. Replies can reach any replica and resume the same invocation; decisions
 made from web/TUI are also discovered. `CancelTask` works while parked.
-See [A2A interactive approval](../crates/harnx-a2a-server/README.md#interactive-tool-approval)
+See [A2A interactive approval](../crates/harnx-a2a-server/docs/interactions.md#interactive-tool-approval)
 for wire examples and server-version deployment constraints.
 
 ### ACP
@@ -416,7 +416,7 @@ redispatch; missing referenced checkpoints produce interrupted/unknown errors.
 worker to T2.2**, before changing its middleware. Those older workers left no
 round-start/attempt evidence, so removing or renaming middleware could hide prior
 effects. Rounds started by T2.2 carry the marker and don't require that drain for
-mixed T2.1/T2.2 ownership. See [rollout and crash details](middleware-guide.md#cluster-rollout-and-rollback)
+mixed T2.1/T2.2 ownership. See [rollout and crash details](middleware/deployment.md#cluster-rollout-and-rollback)
 for limits, retention and recovery classification.
 
 ## Legacy hook approvals

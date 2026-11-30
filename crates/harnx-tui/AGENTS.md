@@ -1,0 +1,13 @@
+# TUI guidance
+
+- Terminal status, transcript links, live tool rows, confirmation modals, and
+  printable-character bindings: [TUI contracts](../../docs/development/tui.md).
+- Think tags, transcript identity, compaction views, and usage:
+  [rendering](../../docs/development/rendering.md).
+- Progress patches and terminal-state ownership:
+  [progress protocol](../../docs/development/progress.md).
+- Async future size and config-lock boundaries:
+  [processes and locks](../../docs/development/processes-and-locks.md).
+
+Use [isolated broker fixtures and capability probes](../../docs/development/testing.md).
+Portable decision tests must remain separate from platform-specific escape-byte assertions.

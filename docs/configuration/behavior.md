@@ -1,0 +1,211 @@
+# Behavior, appearance, and session titles
+
+[Documentation](../README.md) · [Configuration Guide](../configuration-guide.md)
+
+Configure appearance, terminal status, loop detection, and titles.
+
+## Other Settings
+
+### RAG
+
+See the [RAG Guide](../rag-guide.md) for detailed setup instructions.
+
+### Appearance
+
+- **highlight**: Whether to enable syntax highlighting.
+- **light_theme**: Whether to use the light theme.
+
+### Terminal Status
+
+Harnx signals agent status (working, blocked, done, interrupted, error) to
+compatible terminals via OSC escape sequences:
+
+- **Terminal support**: Orca renders status in panes via OSC 9999. kitty (v0.40+),
+  JetBrains IDEs (2024+), and Windows Terminal render progress indicators in
+  tabs/docks via OSC 9;4 (ConEmu progress). Zed is unsupported (alacritty
+  backend drops OSC sequences).
+- **terminal_status**: Boolean to enable/disable emission. Defaults to `true`.
+  Set to `false` in `config.yaml` or via `HARNX_TERMINAL_STATUS=0` environment
+  variable to disable.
+- **Auto-disable**: Emission is suppressed when stdout is not a TTY,
+  `TERM=dumb`, or `CI` is set in the environment.
+
+Error state renders as a red progress bar (OSC 9;4 state=2) and uses
+`"interrupted"` in the OSC 9999 JSON payload for compatibility with orcatui.
+
+Example `config.yaml`:
+
+```yaml
+terminal_status: false  # Disable terminal status emission
+```
+
+Or via environment:
+
+```sh
+HARNX_TERMINAL_STATUS=0 harnx
+```
+
+### Loop Detection
+
+Harnx stops an agent that keeps making the same tool call and getting the same
+result. Two calls are the same when they use the same tool with the same
+arguments (the order of keys does not matter) and return the same result, and
+only calls from the last 10 minutes are compared. A call that returns something
+new, such as a poll of a job that is making progress, is not a repeat. A poll
+that keeps getting the same answer is a repeat, such as a status check that
+always says "still running". `time_wait` and `time_wait_until` report when they
+started and ended, and a still-running `bash_wait` reports how long the process
+has been running, so their results differ from one call to the next.
+Every `bash_exec` result for a command that ran carries a fresh execution id,
+so a repeated `bash_exec` command is never counted. A `bash_exec` call that
+fails before its command starts, such as one with an empty command, returns
+the same error each time and does count.
+
+- The 2nd to 4th identical call runs, and harnx appends a `[harnx]` note to its
+  result saying how many times the call has repeated.
+- The 5th is refused. It does not run, and the model gets an error that says
+  when the call may run again.
+- If the model's next response asks for a call that would be refused too, or
+  the same call would be refused a third time, harnx ends the turn with an
+  error naming the tool. A parent agent that delegated to the agent receives
+  this as a `termination` of kind `"repetition"` (see the
+  [Agent Guide](../agent-guide.md)), and a one-shot `harnx prompt` exits with
+  code 2 (see
+  [Limit Exhaustion Behavior](../cli/run-limits.md#limit-exhaustion-behavior)).
+
+The count covers one turn. It starts over when a message arrives mid-turn or the
+session is compacted.
+
+The guard is on by default. To turn it off everywhere, set this in
+`config.yaml`:
+
+```yaml
+loop_detection:
+  tool_calls: false
+```
+
+or start harnx with `HARNX_LOOP_DETECTION=0`, which takes precedence over
+`config.yaml`. The guard runs in the worker that executes the turn, so a
+separately deployed worker needs the setting in its own `config.yaml` or
+environment. An agent can override the global setting in its front matter, for
+example an agent whose job is polling:
+
+```yaml
+---
+loop_detection:
+  tool_calls: false
+---
+```
+
+The agent's own value wins over the global one in both directions. An agent
+that sets `tool_calls: true` keeps the guard on even when
+`HARNX_LOOP_DETECTION=0`, and an agent that does not set it follows the global
+value.
+
+To see where the guard would have stepped in on a stored session:
+
+```sh
+harnx dump session <agent> <session-id> --check-loop-detection
+```
+
+The [Command Line Guide](../command-line-guide.md) describes the output and its
+limits.
+
+#### Repeated output
+
+Harnx also stops a model that streams the same text over and over, which some
+models do in their answer or in their reasoning. When the last 2,000 or more
+characters of either one are the same piece of text repeated at least four
+times back to back, harnx stops the response and sends the request again with
+a short note telling the model it was repeating itself. If the model repeats
+itself again, harnx tries the agent's next fallback model with the same note,
+and when no model is left it ends the turn. A parent agent receives this as a
+`termination` of kind `"repetition"` with `source` set to `"answer"` or
+`"thinking"`, and a one-shot `harnx prompt` exits with code 2. The text
+streamed before a stop stays on screen, but only a reply that finished is
+saved.
+
+When a provider streams its reasoning through an OpenAI chat-completions API,
+clients such as `openai-compatible` and `llama-server` put that reasoning in
+the answer text, wrapped in `<think>` tags. A reasoning loop from such a
+provider is still stopped, but harnx sees it as a repeating answer: the note
+says the reply repeated, and `source` is `"answer"`.
+
+Only exact repetition counts, so a list that repeats a pattern with different
+values, such as numbered steps, is never stopped. Legitimate output that
+repeats one block verbatim for 2,000 or more characters is stopped, though,
+such as a zero-filled matrix or array initializer, an empty table or grid
+template with identical rows, or identical log lines pasted into an answer. An
+agent that writes output like that needs this guard turned off.
+
+This guard is on by default too. `HARNX_LOOP_DETECTION=0` turns off both
+guards. To turn off only this one, set `output: false`, in `config.yaml` or in
+an agent's front matter:
+
+```yaml
+loop_detection:
+  output: false
+```
+
+The `--check-loop-detection` replay described above also reports the saved
+replies this guard would have stopped.
+
+### Session Titles
+
+Harnx can automatically generate a short, human-readable title for each session
+using an LLM. For NATS-backed sessions, titles and regeneration bookkeeping are
+stored in canonical session metadata rather than in the conversation transcript.
+Titles are shown in session listings, and the active title is also used to set
+the terminal window title in the TUI and the browser tab title in the web UI (as
+`harnx — <title>`).
+
+The title agent receives the first and latest user messages plus excerpts of
+intermediate user requests, assistant activity, tool arguments, and tool results. Long sessions retain initial
+discoveries and recent progress within an 8,000-character transcript budget, so
+fetched issue contents can inform the title even after a follow-up request. After
+compaction, the conversation summary supplies earlier context.
+
+- **title_agent**: Name of the agent used to generate titles. When unset, no
+  titles are generated. Can be set globally in `config.yaml` or per-agent in an
+  agent's front matter (the agent-level value takes precedence). Point it at a
+  small, fast chat model.
+- **title_update_threshold**: Number of tokens of growth after which the title
+  is regenerated (applies both at turn end and during the tool loop). Defaults
+  to `50000`. The first title is generated on the first exchange (growth from 0
+  crosses any non-zero threshold). Set to `0` to disable automatic title
+  generation entirely.
+- **title_update_interval_secs**: Optional minimum seconds between title
+  regenerations while the tool loop is running. Titles regenerate mid-loop
+  whenever token growth reaches `title_update_threshold` or
+  `title_update_interval_secs` seconds elapse, whichever comes first. Defaults to
+  `0`, which disables only the time trigger while token-based mid-loop updates
+  remain active. Set `>0` (such as `30`) to also refresh on a time cadence during
+  long tool rounds that do not grow many tokens. The first title appears promptly
+  by bypassing the interval. Setting `title_update_threshold: 0` disables all
+  title generation, including mid-loop updates.
+
+Example `config.yaml`:
+
+```yaml
+title_agent: title-writer      # an agent configured with a small, fast model
+title_update_threshold: 50000
+title_update_interval_secs: 30
+```
+
+You can also override the title agent for a specific agent in its front matter:
+
+```yaml
+---
+model: openai:gpt-6.2-sol
+title_agent: title-writer
+---
+```
+
+**Do not configure a model that reasons at length** (a `:high` or `:max`
+effort alias, DeepSeek-R1) as the `title_agent`. Such models spend their token
+budget on internal reasoning and often return an empty or truncated title. Use
+a small, fast model such as `openai:gpt-6-luna`.
+
+To set a title manually, use the [`.set title`](../tui-guide.md) command in the
+TUI. A manually set title freezes automatic regeneration for the rest of the
+session.

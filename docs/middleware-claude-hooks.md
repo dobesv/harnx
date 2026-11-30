@@ -173,4 +173,4 @@ Hook commands may have side effects. This tool advertises neither read-only nor
 idempotent execution. Middleware helper dispatches use the existing durable
 journal and unknown-outcome rules. A crash after a hook ran but before a durable
 confirmation boundary can end the outer call as interrupted rather than replay
-it. See [middleware recovery](middleware-guide.md#crash-recovery-and-unknown-outcomes).
+it. See [middleware recovery](middleware/deployment.md#crash-recovery-and-unknown-outcomes).

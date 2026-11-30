@@ -1,0 +1,238 @@
+# Runtime execution and cancellation
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Change loop guards, invocation deadlines, interruption, or compaction.
+
+### Session transcript and middleware argument mutation
+
+Persisted `ToolCalls` entries hold the arguments as received from the LLM, before
+tool middleware runs, except that `null`s for omitted optional parameters are
+already gone (see [Tool parameter schemas](providers.md#tool-parameter-schemas)). `execute_tool_round_with_persistence`
+(`crates/harnx-runtime/src/tool.rs`) appends calls before middleware modifies
+arguments before `next`. To assert middleware-injected env or args, read `ToolResults`
+or process output instead.
+
+### Loop protection
+
+Models, Gemini in particular, fall into loops. Two guards in
+`harnx_core::loop_guard` catch them. `ToolRepeatGuard` catches a model that
+repeats the same tool call with the same result hundreds of times. The output
+guard, described below, catches a model that streams the same text over and
+over.
+
+`ToolRepeatGuard` counts identical calls within the current tool loop and
+escalates:
+
+- A call is identified by its name plus its arguments compared as JSON values,
+  and it counts only when its result is also identical. Gemini sends the same
+  arguments with the keys in different orders, so hashing the raw argument
+  text misses its loops; comparing results leaves polls whose output changes
+  alone.
+- The 2nd to 4th identical call within 10 minutes runs and gets a `[harnx]`
+  note in its result. The 5th is refused with an error saying when it may run
+  again. A refusal ends the turn with a `RepetitionStop` instead when the
+  model's previous response contained a refusal, or when it would be the same
+  call's third refusal. A model sends a response's calls before it sees any
+  of their results, so two refusals within one response do not end the turn
+  (`ToolRepeatGuard::begin_batch`).
+- The guard lives on `AgentLoopContext`, one per turn, and resets when a user
+  or parent message arrives mid-loop (`input.injected_user_text()`) or the
+  session is compacted (the length of `compressed_messages` changes). It never
+  reads the log.
+- A call refused in a round that also defers for human (HITL) approval is not
+  persisted as refused, and the continuation starts with a fresh guard, so
+  that call can run. That is acceptable because a person is in the loop.
+- A stop persists as the turn's `Error` entry: a sentence plus a
+  `harnx:repetition {...}` marker. Match the marker only with
+  `harnx_core::loop_guard::parse_repetition_terminal`. To classify a failed
+  turn, call `harnx_runtime::parse_worker_terminal`, which tries the budget
+  marker and then that one. The sub-agent tool and the CLI one-shot turn the
+  result into `TerminationKind::Repetition`.
+- `loop_detection.tool_calls` (global or agent front matter) and
+  `HARNX_LOOP_DETECTION=0` turn it off. The variable sets both global values,
+  `tool_calls` and `output`, and an agent's front matter can override either,
+  so an agent whose front matter sets `tool_calls: true` still has this guard
+  on. `harnx dump session <agent> <id> --check-loop-detection` replays a stored
+  session through the same guard, and also reports the saved replies the
+  output guard (below) would have stopped.
+- Tools that poll should return something that changes between calls
+  (`time_wait` and `time_wait_until` return their start and end times;
+  `bash_wait` reports total runtime), or the guard treats an unchanged poll as
+  a repeat. Conversely, a result that always changes hides a loop from the
+  guard: every `bash_exec` result for a command that ran embeds a fresh
+  `execution_id` and log paths, so no two of them match and the guard never
+  counts them, however often a model repeats the command. A `bash_exec` that
+  fails before its command starts (an empty command, an invalid `env` key or an
+  unusable `working_dir`) returns the same error each time with no id, and
+  those repeats do count. The `bash` tool's result also carries the change
+  summary in its stderr section, with fresh snapshot ids, so a repeated script
+  that changes files no longer returns identical results and the guard does
+  not count it. An agent whose job is polling can turn the guard
+  off in its front matter.
+- Tests that drive a mock model through repeated tool calls meet the guard
+  too: a fifth identical call with an identical result in one turn is
+  refused. Give the mock tool a result that changes per call (the
+  bounded-growth interruption test's `counter_ping` answers `pong 1`,
+  `pong 2`, …), or
+  turn the guard off in the test's config
+  (`loop_detection.tool_calls = false`). A mock model that streams 2,000 or
+  more characters of one repeated unit trips the output guard, described
+  below, in the same way: vary the text, or set
+  `loop_detection.output = false` in the test's config.
+
+#### Output guard
+
+- The output guard (`harnx_core::loop_guard::output_repeat`) watches the
+  streamed answer and thinking separately. A channel whose last 2,000 or more
+  characters are at least four back-to-back copies of one unit (up to 2,000
+  characters) fails the stream with `RepetitiveOutput`. `SseHandler` runs it
+  for every provider, and `call_chat_completions` checks non-streamed replies
+  the same way. `run_chat_completion_streaming` must never return a stopped
+  stream as a partial reply, as it does after other stream errors.
+- Clients that read an OpenAI chat-completions stream, such as
+  `openai-compatible` and `llama-server`, usually send reasoning through the answer
+  channel inside `<think>` tags (`openai_transition_reasoning` in
+  `crates/harnx-client/src/openai.rs`), so it shares the answer's detector. A
+  reasoning loop on those providers is still caught, but it is reported as
+  `answer`, both in the retry note's wording and as the stop's `source`.
+  GLM 5.3 and MiniMax M3.1 Flash use `handler.thought` instead, preserving raw
+  reasoning for tool continuation and using the separate thinking detector.
+- The retry layer (`harnx_engine::retry`) retries that model once,
+  immediately, with `Input.transient_note`, a user message added to requests
+  but never persisted, then tries the next fallback with the note and without
+  a cooldown, and finally ends the turn with `RepetitionStop` (`source`
+  `answer` or `thinking`). A model gets that one retry per call, however many
+  backoff attempts it has. A cooldown would take the model away from every
+  other turn over one request's loop. The text streamed before a stop stays in
+  the live view; only the finished reply is saved.
+- The usage of a reply the output guard stopped is missing from session token
+  totals, token budgets, and the token and cost metrics (`record_llm_metrics`:
+  `harnx_llm_tokens_total`, `harnx_llm_cost_dollars`), which take only a
+  completed call's usage. All three undercount by the discarded replies.
+- Only exact repetition counts: a loop whose copies differ slightly (an
+  incrementing counter) is not caught, and neither is repetition inside
+  tool-call arguments. `loop_detection.output` turns this guard off.
+
+### Run-deadline cancellation is invocation-fenced
+
+Worker deadline timeouts use `interrupt_invocation_stop_steered` (in
+`nats_session/interrupt.rs`), binding the cancellation to the specific
+admission's prompt sequence. Unlike
+session-level `interrupt_session`, which targets the current turn, invocation-fenced
+cancellation checks the terminal boundary before appending a `Cancel`. If the
+invocation already completed or an earlier cancellation won, the fenced call
+returns without appending. Late timer callbacks cannot cancel a subsequent
+independent run in the same session.
+
+A first `TurnEnd` is not proof the invocation settled: steering (issue #2774) can
+extend an invocation past its first terminator while steered rows are still
+outstanding. Only a stop naming the invocation that currently holds the session's
+admission head may end that extended drain — deadline callbacks pass the expired
+invocation, `interrupt_prompt` and `interrupt_admitted_invocation` pass their own
+binding — while a headless stop (`interrupt_invocation`, `owning_head: None`) stays
+scoped to the prompt's own turn and reports `Idle` at its terminator. Ownership is
+re-derived from the head on every CAS attempt — once a successor's prompt row is
+appended, the log's `steered_rows_outstanding` view cannot attribute rows to an
+invocation, so the head is the only authority that keeps a stale owner's `Cancel`
+off a successor's work.
+
+This fencing is distinct from lease loss or worker failover, which set a
+nonterminal abort flag without publishing a cancellation.
+
+When running turns across multiple sessions, each `NatsSession` needs its own
+`AbortSignal`. `NatsSession::interrupt` calls `abort_signal.set_ctrlc()`, so a shared
+abort flag poisons every later turn in unrelated sessions. Process-wide abort belongs
+only on the supervisor. A session handle used for orphan reconciliation also cannot be
+reused; its abort flag is now set, and a replacement turn must create a fresh handle.
+
+### Interrupt acceptance
+
+Interruption is established by one durable `Cancel` entry in the session log and
+by nothing else. Acceptance is that append landing, not a tool acknowledgement,
+a lease disappearing or a process exiting. TUI, one-shot and followers return on
+it; don't reintroduce a wait for tools to die before the editor comes back.
+
+Tool protocol v5 carries `CancelAcceptance::{Accepted, AlreadyFinished, Rejected,
+Unknown}` and nothing else for cancels. The same control channel also carries
+`ControlKind::NewMessage`, which is not a cancel: it ends an opted-in wait and
+records nothing. There is no cleanup status to report and no physical
+shutdown to confirm — a cancel is best effort and its acknowledgement is for
+logging. Cancels are idempotent, so resending one is always allowed and is how
+wind-up and resume reach a call whose original invocation is gone. Don't add a
+parallel cleanup flag, and don't read missing metadata as proof anything stopped.
+
+Resource owners keep cleanup handles outside turn/reply futures. A dropped
+`JoinHandle` detaches its task, and started `spawn_blocking` work can't be aborted.
+MCP cancellation closes only the request waiter; never restart shared
+infrastructure to cancel a call. See [Interruption](../nats/interruption.md#interruption).
+
+A detached task also dies with its runtime, so cleanup a process must finish
+before it exits can't be left to one. harnx-mcp-server returns from `main` as
+soon as its aborted calls return at stdio EOF, and the tool cancel used to go
+out from a spawned task that had often not run yet. An aborted call now waits
+for its first cancel publish to be flushed (`send_cancel` in
+`nats_tool_provider/cancellation.rs`); the resends stay detached.
+
+The TUI runs broker requests as spawned tasks and only checks their join
+handles from its render loop (`pending_exit_cancel` in `harnx-tui/src/types.rs`).
+That loop blocks in the terminal poll for up to one 80 ms tick and looks at a
+pending request with `now_or_never`, so a bare future polled from the loop
+advances one await per tick. An interrupt request awaits one JetStream round
+trip per session log entry; driven from the loop, a 300-entry session's Ctrl+C
+spent 22 seconds attaching and then timed out inside its two-second append
+budget on every retry. Don't hand the loop a bare future to poll.
+
+Reads on the interrupt path stay at one entry. `interrupt_session`, the
+worker's hint check and the fenced-append tail lookups use
+`NatsSessionLog::last_entry_async` and decide from the log's last entry; the
+fenced append's conflict brings back anything newer. A whole-log read there
+costs one JetStream request per entry and put long sessions past the two-second
+append budget on remote clusters. The known cost is a stray `Cancel` when an
+idle session's last entry is a mutation or control entry.
+
+### One-shot timeout/abort select loop purity
+
+The CLI one-shot `run_turn_select_loop` (`crates/harnx/src/oneshot_nats.rs:188-234`)
+uses a pure-race pattern: each `tokio::select!` arm returns a `TurnLoopOutcome`
+variant without side effects. The `session.interrupt()` call that sets
+`abort_signal.set_ctrlc()` runs *after* the select completes, in the
+`run_turn` match block (`oneshot_nats.rs:275-292`). This prevents a race where
+a biased re-poll could see the signal set by an in-arm interrupt and select
+the wrong branch (#1743). When adding arms or modifying this loop, keep them
+pure signal checks — no `.await` calls, no shared-state mutations inside select
+arms.
+
+Build the workspace before cross-process tests after changing tool wire
+types. Those tests launch workspace sidecars as well as linked test code; a stale
+tool binary can fail decoding even when a per-crate build succeeds.
+
+## CLI Flag Constraints
+
+The root `Cli.file: Vec<String>` has `#[clap(short, long, global = true, hide = true)]` at
+`crates/harnx/src/cli.rs:42`. This reserves `-f` globally for `--file`. New format flags (e.g.
+`--format`) MUST NOT define a short form — use long-only. See `sessionFormat` in
+`harnx-runtime/src/config/session_format.rs` and the `--format` flag in `harnx/src/cli.rs`
+for the precedent (PR #1448).
+
+### Compaction snapshots during streaming
+
+Mid-turn compaction fires once per tool round, before preparing the next model request (`agent_loop/compaction.rs`). It never fires for fresh user input or sessionless inputs. The timing matters: compacting after input preparation would invalidate `session_input_start`, which the next request's cursor depends on.
+
+Preflight compaction is best-effort: after a summarizer failure, keep the failed lifecycle event and attempt the uncompacted request. `check_generation("compaction-failed")` checks both the abort signal and the run-context deadline before continuing; retain the after-compaction check too. Failed summary generation leaves history unchanged, and `CompactionFlight::drop` clears the single-flight flag. Provider-overflow recovery remains strict, even after a failed preflight attempt.
+
+The NATS worker inherits this behavior through the shared `run_agent_loop_inner` (`nats_worker/agent_loop/mod.rs`). No duplicate worker path exists.
+
+`through_seq` capture in `TurnEventSender::emit` (`session_actor/snapshot.rs`) is synchronous: it reads `session.next_seq()` before the runtime resumes, fencing the snapshot to the compaction event's sequence boundary. This prevents mid-turn history snapshots from including entries whose streaming events haven't arrived yet.
+
+The request estimator (`Model::estimate_request_tokens`) covers messages, tool definitions, images (1500 tokens each), and a 10% margin. Not exact — tokenizer mismatch is why the threshold applies at 90% of the model's `max_input_tokens`.
+
+### Context overflow recovery
+
+When a provider rejects a request with a context-overflow error (HTTP 400/413 with recognized error phrases), the retry layer first tries configured fallbacks without a model cooldown for request incompatibility. If none succeeds and overflow is retained, `retry/failure.rs` restores the overflowing model on `Input` so the shared agent loop can force compaction and retry the chain once (`agent_loop/overflow.rs`). Threshold is ignored — this runs even when `compress_threshold: 0`. Missing credentials and incompatible fallbacks preserve that overflow; malformed requests and exhausted transport/server failures keep their own errors.
+
+`LlmError::is_context_overflow` (`harnx-core/src/error.rs`) matches provider-specific phrases for OpenAI, Anthropic, Gemini, and Bedrock. Adding a new provider requires extending this classifier and the streaming parser's error mapping.
+
+First-request handling: NATS loads selected input before the turn starts, so overflow on the first request preserves those rows. Local mode finds the prompt via `prompt_start`. New user input is never appended twice — the retry uses the same `Input` with its request-only patch intact.
+
+Recovery failure says "compaction was tried" in the error chain. If there's nothing older to compact without losing the new prompt, recovery fails rather than summarizing that prompt away.

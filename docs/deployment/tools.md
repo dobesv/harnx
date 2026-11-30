@@ -1,0 +1,96 @@
+# Deploying tool servers
+
+[Documentation](../README.md) · [Deploy Harnx on Kubernetes](../kubernetes-deployment.md)
+
+Deploy native tool servers and the Kubernetes sandbox gateway.
+
+## Tool Servers
+
+Harnx native tool servers are long-running processes that connect to NATS as consumers and register themselves in the `harnx_tool_registry` KV bucket. They do not run as per-call stdio processes.
+
+To deploy a tool server in Kubernetes:
+1. Provide the same `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` as the workers.
+2. Provide the same `HARNX_SERVER_SCOPE=shared`.
+3. Do not pass `--manage-servers` on either worker or tool server.
+
+### Stateless tools: harnx-time-tools
+
+Stateless tool servers run cleanly as standalone Deployments:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harnx-time-tools
+  labels:
+    app: harnx-time-tools
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: harnx-time-tools
+  template:
+    metadata:
+      labels:
+        app: harnx-time-tools
+    spec:
+      containers:
+        - name: time-server
+          image: ghcr.io/dobesv/harnx:0.1.0
+          command:
+            - harnx-time-tools
+            - --healthz-addr
+            - :8081
+            - --metrics-addr
+            - :8456
+          env:
+            - name: HARNX_SERVER_SCOPE
+              value: shared
+            - name: HARNX_NATS_URL
+              value: nats://nats.default.svc.cluster.local:4222
+            - name: HARNX_NATS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: harnx-secrets
+                  key: nats-token
+          ports:
+            - containerPort: 8081
+              name: healthz
+            - containerPort: 8456
+              name: metrics
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 2
+            periodSeconds: 5
+```
+
+### Filesystem and shell tools: use sandbox gateway
+
+`harnx-fs-tools` and `harnx-bash-tools` are not suitable as standalone container deployments. A standalone container has its own isolated, empty filesystem rather than the repository or project files that agents need to inspect and modify.
+
+For filesystem and shell execution in Kubernetes, deploy `harnx-k8s-sandbox-tools`. It manages isolated agent sandboxes dynamically via Kubernetes Agent Sandboxes. See [Kubernetes Sandbox Tool Gateway](../kubernetes-sandbox-tools.md).
+
+### External MCP servers: harnx-mcp-bridge
+
+To use external Model Context Protocol (MCP) servers that communicate over stdio, run `harnx-mcp-bridge` in a container that installs the external MCP tool. `harnx-mcp-bridge` wraps the stdio process and exposes it as a native tool server on NATS within `HARNX_SERVER_SCOPE`.
+
+Set the bridge container's `HARNX_MCP_MAX_RESULT_BYTES` to change the default
+131,072-byte (128 KiB) compact JSON cap per tool result. A `--max-result-bytes` argument
+before `--` overrides that environment variable; the minimum is 1,024 bytes:
+
+```yaml
+env:
+  - name: HARNX_MCP_MAX_RESULT_BYTES
+    value: "262144"
+```
+
+Oversized originals use the existing session-owned `harnx_attachments` object
+store when trusted caller identity is available. Keep that store available and
+size its retention for original outputs, not only previews. Contextless calls
+cannot retain oversized originals and return explicit errors. See
+[bridge result limits](../../crates/harnx-mcp-bridge/README.md#result-limits-and-original-attachments)
+and [journal/broker limits](../nats/tool-results.md#oversized-terminal-tool-replies).
+
+---

@@ -253,7 +253,7 @@ section describes the call syntax, which is the same in every Python context.
 
 Python in a script calls tools as functions on the `tools` object: in the `bash`
 tool, in a script tool's `python:` body, and in [middleware and hook
-scripts](middleware-guide.md#calling-tools-from-python). A script with no tools
+scripts](middleware/call-boundaries.md#calling-tools-from-python). A script with no tools
 has no `tools`.
 
 ```python

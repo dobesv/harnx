@@ -133,7 +133,15 @@ test = ["harnx-tui", "harnx-a2a-server"]
 
 # Middleware tests execute guide examples and load shipped confirmation agents.
 [[test-path]]
-globs = ["docs/middleware-guide.md", "docs/tool-confirmation-guide.md", "docs/agent-guide.md", "demos/config/agents/tool-confirm-agent.md", "example_config/config.yaml"]
+globs = [
+    "docs/middleware-guide.md",
+    "docs/middleware/**",
+    "docs/tool-confirmation-guide.md",
+    "docs/agent-guide.md",
+    "docs/agents/**",
+    "demos/config/agents/tool-confirm-agent.md",
+    "example_config/config.yaml",
+]
 test = ["harnx-runtime"]
 
 # The example auth hooks are executed by harnx-proxy-auth's tests.

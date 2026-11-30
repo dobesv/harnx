@@ -393,4 +393,4 @@ calls in one model completion and uses middleware confirmation to defer them.
   kills and restarts the actual A2A server fleet while a task is parked.
 
 The client contract is documented in
-[Interactive tool approval](../../README.md#interactive-tool-approval).
+[Interactive tool approval](../../docs/interactions.md#interactive-tool-approval).

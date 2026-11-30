@@ -164,7 +164,7 @@ turn and on replay. This doesn't fetch arbitrary network resource links.
 The bridge cap bounds each result, not the whole provider context or attachment
 contents later requested by the model. Many fitting results still add up. The
 shared server also bounds terminal replies against journal and broker limits;
-see [oversized terminal tool replies](../../docs/nats-ha.md#oversized-terminal-tool-replies).
+see [oversized terminal tool replies](../../docs/nats/tool-results.md#oversized-terminal-tool-replies).
 That guard doesn't impose the bridge's presentation cap on native tools.
 
 Use `attachment_read` with `byte_offset` and `byte_limit` to read large text/JSON
