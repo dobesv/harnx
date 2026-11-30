@@ -1,0 +1,157 @@
+# Compaction, retention, and cleanup
+
+[Documentation](../README.md) · [High-Availability Deployment (NATS Mode)](../nats-ha.md)
+
+Compact sessions, remove stored data, and configure retention.
+
+## Manual Compaction
+
+Manual compaction summarizes older conversation history into a single summary entry while preserving recent turns and active context.
+
+In NATS mode, compaction execution routes to the worker holding the session lease:
+1. The client appends a durable `CompactRequest` entry to the session log stream (or submits `session/compact` via JSON-RPC). Frontends check the tail first: if already in flight or recently compacted, skip and report status.
+2. The leased worker detects the request, executes the configured `compaction_agent` (or the default summarizer), appends a durable `CompactResult`, and publishes progress advisories.
+3. Manual and automatic compaction serialize via the `compressing` flag. If already compacting, the worker skips redundant execution and reports `AlreadyCompacted`.
+4. If the transcript has too few uncompacted messages or tokens to warrant summarization, the worker yields `Unchanged` (`Nothing to compact`). This is treated across all interfaces as a neutral success (exit 0 / status message), not an error.
+
+Log layout: `CompactRequest` → `Compress` marker → re-logged kept messages → `CompactResult`. The `Compress` marker is not the tail entry; kept messages (latest prompt plus a round-safe tail, or whole recent turns) follow it so replay can reconstruct the transcript without stored indices. The `CompactResult` receipt is the deterministic final entry for manual compaction.
+
+### Default View After Compaction
+
+All interfaces (web, TUI transcript, CLI dump, ACP `load_session`, `session/get`) render the same
+default view: display-safe compaction marker → kept messages → later activity. Archived messages
+(`compressed_messages`) are **not** shown inline. The marker summarizes what was archived and links
+to the prior compaction; browse-back (D3/D4) loads archived content on demand.
+
+Web and serve render via `harnx_core::transcript_view::default_view`; CLI, ACP and TUI `.dump session`
+use `harnx_runtime::replay_default_view_to_sink`. See
+[Compaction-aware transcript rendering](../development/rendering.md#compaction-aware-transcript-rendering)
+for the shared view contract and fixture path.
+
+### Model Context After Compaction
+
+The model receives the stored `compaction_summary` before the retained suffix—never archived messages resurrected from `compressed_messages`. The summary is a transient runtime note, not a durable log entry. Subsequent compactions include the prior summary in the summarizer transcript, preserving completed work across multiple rounds. The worker's cursor folding deduplicates re-logged suffix entries by stable message ID, preventing completed prompts from being scheduled as fresh input.
+
+For summarizer retention priorities, research, and evaluation guidance, see
+[Compaction Prompt Design](../agents/prompts.md#compaction-prompt-design) in the Agent Guide.
+
+### Triggering Manual Compaction
+
+- **CLI**:
+  ```bash
+  harnx compact session <agent> <session> [--timeout <seconds>]
+  ```
+  Submits the request, streams progress advisories to stdout, and blocks until finished (default 60s timeout). Exits 0 on success or when there is nothing to compact.
+- **TUI**:
+  ```
+  .compact session
+  ```
+  Triggers compaction for the active session. The TUI displays progress notifications and updates the transcript once the worker commits the result.
+- **Web UI**:
+  Select **Compact session** from the session dropdown menu next to the session ID in the header. Shows a spinner while compaction runs, followed by a status message if there was nothing to compact.
+
+## Cleanup
+
+Session logs, leases, canonical metadata, attachment blobs, and plan documents
+persist in JetStream until explicitly deleted or collected. Manual deletion
+and worker retention GC run the same cascade (where `<owner>` is
+`session_key(agent, id)`):
+1. Capture the canonical metadata KV revision (`sessions/<owner>/meta`, if present) and acquire the A2A deletion fence if A2A state exists (purging `sessions/<owner>/a2a/context`).
+2. Delete the transcript stream: `SESSION_<sha256(owner)>` (first for `harnx delete session` and retention GC; last for orphan-stream GC so an interrupted orphan cleanup still leaves the stream discoverable).
+3. Delete the worker lease in `harnx_leases`.
+4. Purge invocation journal entries in `harnx_tool_invocations` (leaving a 1-hour deletion tombstone).
+5. Purge non-canonical metadata keys (`sessions/<owner>/*` in `harnx_sessions`, including activity, read/unread tracking, tasks, and remaining A2A keys), keeping `sessions/<owner>/meta`.
+6. Purge private interaction checkpoints in `harnx_interaction_checkpoints`.
+7. Delete media objects (`media/<owner>/` in `harnx_attachments`) and plans (`plan/<owner>/` in `harnx_plans`).
+8. Finish A2A cleanup (`a2a.tasks.<owner>.*`, `a2a/first-messages/<hash>`, `a2a.registry.<hash>`, and release the A2A scoped lease).
+9. Purge the canonical metadata key `sessions/<owner>/meta` last, conditioned on the revision captured at start (a no-op if no live canonical record existed at start).
+
+```bash
+harnx delete session <session_id> --agent <agent> --cluster local
+```
+
+Because `sessions/<owner>/meta` is purged last, any failure earlier in the
+cascade leaves the canonical record in place with its old owner. Other
+prompt-only users cannot claim the ID while partial state remains, and
+re-running `harnx delete session` or waiting for the next eligible retention GC
+pass finishes cleanup. If the canonical record's revision changed between the
+start of deletion and the final purge, the final purge is skipped rather than
+removing the newer record: `harnx delete session` prints the error
+`Incomplete deletion of remote session '<session>' on cluster '<cluster>' (canonical metadata purge skipped because its revision changed; ...)`
+including `metadata_keys_deleted` to stderr and exits `1`, while retention GC increments `skipped_metadata_changed`
+instead of `deleted`. Once the canonical record is gone, anyone with `prompt`
+scope can reuse the ID.
+
+There is no separate control-plane state to reap: interruption leaves nothing
+behind but log entries, which the same deletion removes.
+
+**Upgrade order, rollback, and limitations:**
+- On clusters with access rules, upgrade every component that deletes sessions (`harnx` CLI, and `harnx-worker` instances running retention or orphan GC) and let in-flight old cleanup runs finish **before** upgrading `harnx-serve`. Older deleters purge canonical metadata before media and plans, which can leave claimable partial deletions.
+- **Rollback:** Roll back `harnx-serve` **before** rolling back the deleters (`harnx` CLI and `harnx-worker`), so older deleters that purge canonical metadata first do not run alongside a server that allows client-chosen ID creation under access rules.
+- Deletions run by older versions before canonical-last ordering purge metadata before media and leftovers, so failed runs can leave media or plans behind after the stream and metadata are gone. After upgrading, another user could claim such an ID and reach those leftovers via `/v1/cid/*`, and a later retry could delete the new session. Finish retrying any incomplete deletions with `harnx delete session <session_id> --agent <agent> --cluster <cluster>` before enabling or upgrading to a `harnx-serve` with client-chosen claims.
+- Reusing a deleted ID within one hour can cause journaled tool calls to fail against the invocation journal's 1-hour tombstone, and retrying deletion rewrites that tombstone for another hour (without delaying the claim itself). Active SSE streams on another `harnx-serve` process or in-flight workers at deletion time are not fenced by session incarnations.
+
+### Automatic Session Garbage Collection
+
+In multi-node deployments, session garbage collection runs from the
+`harnx-worker` daemon rather than the CLI or `harnx-serve`. Every running worker
+participates in hourly leader election using the `session_metadata_gc` KV lease
+on `harnx_leases`. The winning worker checks a durable epoch-hour marker key
+(`session_metadata_gc/last_run_epoch_hour`) before scanning, guaranteeing that
+only one worker per cluster performs a cleanup pass per wall-clock hour even
+when worker startup times are staggered.
+
+Each worker only collects expired sessions in its own cluster
+(`daemon.connection_key()`). If a cluster runs `harnx-serve` or other frontends
+with zero workers deployed, no automatic garbage collection runs for that
+cluster until at least one worker joins.
+
+Automatic collection uses the exact same deletion cascade as manual cleanup,
+deleting the transcript stream first and purging canonical `sessions/<owner>/meta`
+last. Because canonical metadata stays present until every earlier step
+succeeds, a session whose deletion failed partway remains selectable by the
+next eligible retention pass. Workers also verify that candidate sessions are
+inactive before deletion, skipping any session with an active or reactivated
+lease.
+
+Retention is controlled by `cleanup_remote_sessions_days` in `config.yaml` or
+the `HARNX_CLEANUP_REMOTE_SESSIONS_DAYS` environment variable. Configure the
+same value on every worker in a cluster because the worker elected for an hour
+applies its own retention setting:
+
+- **Unset (default)**: Automatic expiry is disabled. Session data grows
+  unbounded until removed manually. When unset, workers log a `WARN` at startup
+  advising that GC is disabled and explaining how to configure retention.
+- **`0`**: Explicitly disabled. Workers log an `INFO` notice at startup and
+  skip GC passes without acquiring the election lease or setting marker state.
+- **`n > 0`**: Enabled with an `n`-day retention period.
+
+The expiration threshold is measured from the session's last activity timestamp,
+falling back to its creation timestamp when no activity record exists. Turns
+refresh the activity timestamp (`SessionActivity.last_activity_at`), and so do
+writes to attachments (`cid:media:`) and plans (`cid:plan:`), debounced to ≤1
+write/hour. Reads don't, so a session whose plans and media are only read
+expires on schedule: a `cid:` link outlives its session's last write by at
+most the retention window.
+
+The same hourly sweep collects `SESSION_` streams that have no session
+metadata, which the activity scan can't see: a stream whose canonical metadata
+was never written (for example after a crash between stream creation and the
+metadata write) or was lost with a recreated `harnx_sessions` bucket. Such an
+orphan is judged by its own last write, or its creation if it holds no
+messages, and deleted with whatever else its session left behind once that is
+older than the retention window, unless a session or A2A lease or an
+unresolved A2A task holds it. The guards, the metadata and the stream's age
+are read again immediately before each delete, and one pass deletes at most
+100 orphans (`session_stream_gc.rs`). `harnx list orphan-streams --cluster
+<cluster>` reports the orphans as a dry run.
+
+### Stream Retention Decision (`max_age`)
+
+Harnx deliberately avoids configuring a JetStream `max_age` backstop on session
+transcript streams. Message age does not equal session inactivity: an automatic
+stream-level cutoff would ignore active leases, truncate resumable conversation
+history on long-lived sessions, and leave orphaned records behind in the
+metadata KV store, invocation journal, attachment, and plan buckets. Session-aware
+garbage collection in the worker daemon is the sole authoritative mechanism for
+expiring inactive sessions cleanly across all storage layers.

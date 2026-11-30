@@ -1,0 +1,109 @@
+# Script tool result contracts
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Declare script schemas, structured output, and usage traces.
+
+### What script mode reads from a tool
+
+Inside a `bash` script every tool is a command (`crates/harnx-script`), and
+three things a tool declares decide how well it works there.
+
+- **Parameter types.** A scalar, or an array of scalars, becomes a plain
+  flag, and so does its nullable form (`Option<T>`: `type: [T, "null"]`,
+  `nullable: true`, or `anyOf` of one type and null). Anything else, including
+  a union of two non-null types, a `$ref` that survived inlining or a map,
+  takes one quoted JSON argument, which models get wrong more often.
+- **Audience annotations.** A command's text output is the result's text
+  blocks minus those whose `annotations.audience` doesn't include
+  `assistant`. Put the data a script should pipe in an assistant-audience or
+  unannotated block, and the one-line summary for the person watching in a
+  user-audience block. A tool that annotates its data `user` prints nothing
+  in a script.
+- **Structured results.** The `bash` tool's inner calls send the request
+  capability `harnx:structured_result`
+  (`InnerCallExecutorConfig::structured_results`), from Bash and from Python
+  alike, and so does a custom script tool's Bash body; direct model calls, a
+  script tool's Python body and a middleware's or hook's Python get the
+  direct-call result instead. In the `bash` tool, Python gets the value
+  `-o json` prints (the `structuredContent`, a plain object result as it is, or
+  the command's text), so a tool with a shell form needs no extra work for
+  Python. `with_tools` in
+  `crates/harnx-runtime/src/script_tools/python_tools.rs` is how a Python
+  context gets `tools`, and a context with no tools gets none; each context
+  supplies a `PythonToolRunner`. A native tool that wants a shell form returns
+  script-style fields when
+  `ToolInvocationContext::wants_structured_result()`
+  (`text` for a file, `paths` or `matches` for a search), declares with
+  `ToolSpec::with_script_output` which field is stdout, stderr and the exit
+  status, and leaves its direct-call output byte-identical. It bounds the
+  result itself, and puts a note about cut-off data in the field the mapping
+  names as `stderr`, never in the data. A note that says where to continue
+  (`--offset K`, `start_index=K`) is computed from what was printed after
+  every cap, not from the window the tool selected before the byte cap cut
+  it: a script that follows K otherwise skips the dropped part. Paths it
+  prints have to be usable as arguments to the next command. Scripts run with `set -e`, so a non-zero
+  status for "nothing found" (`fs_grep` exits 1) ends a script that doesn't
+  guard the call. `harnx-fs-tools` is the reference (`script_result.rs`,
+  `script_search.rs`); `harnx-bash-tools` is the reference for a tool that
+  behaves like a command (`server/script_result.rs`): its mapping sets
+  `stderr_text` for the command's own stderr, printed as stored before the
+  notes, and `exit_code` for its status (a value outside 0 to 255 is reported
+  as 255). A tool with a shell form also declares its result fields with
+  `ToolSpec::with_output_schema`; `help <tool>` lists them under
+  `FIELDS (-o json)`, and a test in each tool crate
+  (`script_result_fields_match_the_declared_schema`) checks that every key a
+  real result emits is declared; it does not check types. A third-party MCP
+  tool's `outputSchema` shows up the same way through both MCP routes
+  (`harnx-mcp-bridge` and `harnx-mcp-remote`'s native mode) as a summary of its
+  top-level properties, built by `output_schema_summary`.
+
+  The mapping's `stderr_after` key names a string field printed on stderr
+  exactly as stored, after the notes. It is for text meant for the person
+  reading the report, which must not enter a pipe, such as a change report.
+  The tools that report a history change (`bash_exec`, `bash_spawn`,
+  `bash_wait`, `bash_status`, `fs_write`, `fs_edit`, `fs_insert`,
+  `fs_re_replace`) take `diff` with a `DiffLevel` from `harnx-git-history`
+  (`none`, `summary`, `files`, `full`), default to `summary` in a script and
+  `full` in a direct call, and put the text in a `diff` field mapped there.
+  `harnx-bash-tools` (`server/diff_option.rs`) and `harnx-fs-tools`
+  (`server/mutation_result.rs`) are the references. Command templates take no
+  `diff` and follow the defaults. The two ids on a summary line are the
+  snapshots before and after the change, and the line's command with `--binary`
+  added, piped into `git -C <repo> apply -R`, undoes it.
+
+  The request rides on the call context (`ToolCallOrigin::structured_result`,
+  set only by the fork the `bash` tool's inner calls use), not on a
+  task-local: a
+  script middleware runs on harnx-script's worker thread, and its `call_next`
+  dispatch would lose one. A middleware or hook that wraps a script's inner
+  call sees the script-shaped result, so one that scans `content` text misses
+  the data. Over MCP the capability travels in the request `_meta`
+  (`"harnx:structured_result": true`), so a tool behind `harnx-mcp-bridge` or
+  in the k8s sandbox gets its shell form; a server older than this answers in
+  model style and the command prints that text. A bridged script-style result
+  over the bridge's result limit is an error that says how to page.
+
+The `bash` tool's own result has two shapes, chosen by
+`BashProviderConfig::full_payload`. A model round gets `status`, `exit_code`,
+the truncation flags and the rendered report in `content`. An operator
+command (`harnx call bash`, `.call bash`) also gets `stdout`, `stderr` and
+`trace` as fields. Code that renders or inspects a model round's `bash` result
+has to read `content`.
+
+A script that runs to a non-zero `exit` comes back as status `error` with no
+`error` text; status `ok` always means exit code 0. Only a failure of the run
+itself (a resource limit, a timeout, a cancel, a fatal inner call) carries
+`error` text (`crates/harnx-script/src/bashkit_backend/outcome.rs`).
+
+`harnx info script-usage` (`crates/harnx-runtime/src/script_usage/`) reads
+stored `bash` results back out of session logs. Status, exit code and
+`failed_call` come from the payload, which sits under `partial_result` when the
+script failed. The inner calls come from the `## inner call trace` section of
+the rendered report, the only place a model round keeps them:
+`script_usage/trace.rs` parses the lines `trace_lines` writes. Two tests in
+`bash_provider/tests.rs` (`script_usage_parser_*`) render a report through the
+provider and parse it back, so a change to the trace's line format fails there
+until the parser follows. A worker that restarts mid-script stores
+`status: "interrupted"` with no exit code (`replay_tool_call`), a status the
+live path never produces.

@@ -39,7 +39,7 @@ and the stream's age; at most 100 per pass.
 When `serve_public_url` (`HARNX_SERVE_PUBLIC_URL`) is set, workers record
 `web_session_url` in session metadata before turn 1 for named-agent sessions
 that do not yet have an address (such as handoffs, sub-agents, or A2A tasks).
-See [Session properties](../../docs/nats-ha.md#session-properties).
+See [Session properties](../../docs/nats/storage.md#session-properties).
 
 ## Frontend-managed local workers
 
@@ -66,7 +66,7 @@ upgrade that changes the local protocol, restart all local frontend and worker
 processes; durable session history is preserved.
 
 Readiness protocol compatibility does not imply durable history compatibility.
-The timing-receipt release requires a [coordinated hard cutover](../../docs/kubernetes-deployment.md#timing-receipt-compatibility-cutover-and-rollback): stop all old readers before always-on receipt writers start. Rollback must retain receipt-compatible readers, including frontend-owned children. Draining work does not remove incompatible rows from saved histories.
+The timing-receipt release requires a [coordinated hard cutover](../../docs/deployment/timing-rollout.md#timing-receipt-compatibility-cutover-and-rollback): stop all old readers before always-on receipt writers start. Rollback must retain receipt-compatible readers, including frontend-owned children. Draining work does not remove incompatible rows from saved histories.
 
 The frontend finds `harnx-worker` in this order:
 

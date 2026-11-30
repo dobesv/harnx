@@ -6,6 +6,8 @@ from the ground up, giving you total control over the prompt, tools, model, and 
 It uses and implements standard protocols, meaning that many of the components are also
 usable with other harnesses.
 
+[User guides](docs/README.md) · [Contributor guide](docs/development/README.md)
+
 ## Install
 
 Harnx ships as a family of independently installable binaries. Each release
@@ -150,14 +152,14 @@ lease. Lease fencing and a compare-and-set check on the log tail ensure concurre
 decisions cannot apply the same approval twice. Cancel stops the active run and
 clears queued prompts; an approval already being routed completes independently
 and a committed decision is not revoked. See the
-[server session and approval protocol](crates/harnx-serve/README.md#tool-approval-interrupts).
+[server session and approval protocol](crates/harnx-serve/docs/interactions.md#tool-confirmation-and-interaction-interrupts).
 
 When upgrading a cluster, deploy readers that understand new session-log entry
 types before enabling writers that emit them; older readers reject unknown entries.
 
 Manual compaction summarizes earlier history into a single entry while keeping recent context.
 Trigger it via the CLI (`harnx compact session <agent> <session>`), TUI (`.compact session`),
-or Web UI ("Compact session" in the session dropdown). See [Manual Compaction](docs/nats-ha.md#manual-compaction).
+or Web UI ("Compact session" in the session dropdown). See [Manual Compaction](docs/nats/retention.md#manual-compaction).
 
 ### Macro
 
@@ -264,66 +266,30 @@ Harnx supports custom dark and light themes, which highlight response text and c
 
 ## Documentation
 
-- [TUI & Dot-Commands Guide](docs/tui-guide.md)
-- [Command-Line Guide](docs/command-line-guide.md)
-- [Agent Guide](docs/agent-guide.md)
-- [Macro Guide](docs/macro-guide.md)
-- [RAG Guide](docs/rag-guide.md)
-- [Environment Variables](docs/environment-variables.md)
-- [NATS HA Deployment Guide](docs/nats-ha.md)
-- [Kubernetes Sandbox Tool Gateway](docs/kubernetes-sandbox-tools.md)
-- [OpenTelemetry Tracing](docs/tracing.md)
-- [Prometheus Metrics](docs/metrics.md)
-- [Health & Readiness Endpoint](docs/healthz.md)
-- [Configuration Guide](docs/configuration-guide.md)
-- [Script Tools Guide](docs/script-tools.md)
-- [Tool Confirmation Guide](docs/tool-confirmation-guide.md)
-- [Custom Theme](docs/custom-theme.md)
-- [FAQ](docs/faq.md)
+Start with the [documentation index](docs/README.md) to find a guide by task.
+
+- [Use the CLI](docs/command-line-guide.md) or [TUI](docs/tui-guide.md).
+- [Define agents](docs/agent-guide.md) and [configure tools and access](docs/configuration-guide.md).
+- [Deploy with NATS](docs/nats-ha.md) or [Kubernetes](docs/kubernetes-deployment.md).
+- [Develop Harnx](docs/development/README.md): architecture, tests, and implementation contracts.
 
 ## Contributing
 
-### Conventional Commits
-We use [Conventional Commits](https://www.conventionalcommits.org/) to automate our release process and changelog generation. Please follow the convention for all your commit messages.
+Follow the [contributor guide](docs/development/README.md) and run the
+[required verification](docs/development/verification.md) before committing.
 
-Common types:
-- `feat`: A new feature
-- `fix`: A bug fix
-- `docs`: Documentation only changes
-- `style`: Changes that do not affect the meaning of the code (white-space, formatting, etc)
-- `refactor`: A code change that neither fixes a bug nor adds a feature
-- `perf`: A code change that improves performance
-- `test`: Adding missing tests or correcting existing tests
-- `chore`: Changes to the build process or auxiliary tools and libraries such as documentation generation
+### Conventional Commits
+
+Use [Conventional Commits](docs/development/releases.md#commit-conventions).
 
 ### Changeset Files
-When you make a change that should be included in the changelog, please create a "changeset" file in the `.changeset/` directory. These are Markdown files that describe the change.
 
-Example `.changeset/new-feature.md`:
-```markdown
----
-harnx: minor
----
-Added a new feature to the CLI.
-```
-
-The YAML front matter specifies the package and the type of version bump (`patch`, `minor`, or `major`).
-
-The package key must be one of the three that knope versions: `harnx`, `pantheon`, or `coding`. Use `harnx` for any change to the Rust workspace — all `harnx-*` crates share a single version, so individual crate names (e.g. `harnx-core`) are **not** valid keys. Don't quote keys or change types.
-
-knope doesn't report several common changeset mistakes. It skips a changeset keyed by a crate name or a quoted key, or kept outside `.changeset/`, and it deletes one with an unknown change type without adding it to the changelog. Run `python3 scripts/check_changesets.py` (Python 3.11 or newer) to catch these; CI runs it too.
+For release-note entries, follow [the changeset rules](docs/development/releases.md#changeset-files)
+and run `python3 scripts/check_changesets.py`.
 
 ### Releasing
-To trigger a new release:
-1. Ensure all changesets and conventional commits are merged into `main`.
-2. Install [knope](https://knope.tech/installation/).
-3. Run `knope release` locally (or via a GitHub Action if configured).
-4. Knope will:
-   - Calculate the new version based on changesets and conventional commits.
-   - Update `Cargo.toml`.
-   - Update `CHANGELOG.md`.
-   - Create a git tag.
-   - Push the tag to GitHub, which triggers the release workflow.
+
+See [release steps](docs/development/releases.md#releasing).
 
 ## License
 

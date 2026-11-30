@@ -29,7 +29,7 @@ an alternative to `--healthz-addr` (CLI wins). Metrics require `--metrics-addr`;
 there's no environment variable fallback. `/healthz` and `/metrics` aren't served
 on the A2A application port. Blank hosts bind `0.0.0.0`; restrict these unauthenticated
 operational listeners to the probe/scraper network rather than public ingress.
-See [Kubernetes deployment](kubernetes-deployment.md#a2a-backends-behind-ingress)
+See [Kubernetes deployment](deployment/overview.md#a2a-backends-behind-ingress)
 for named ports and a readiness probe.
 
 ## Request logs
@@ -66,7 +66,7 @@ Tokens and message parts aren't logged. The shared `HARNX_LOG_*` settings apply;
 External JSON-RPC router parse/envelope/parameter-decoding and method-not-found
 errors aren't hooked by these records. Unknown export paths aren't recorded
 either. Use HTTP metrics for those responses. See the
-[A2A server README](../crates/harnx-a2a-server/README.md#request-logging) for the
+[A2A server README](../crates/harnx-a2a-server/docs/setup.md#request-logging) for the
 field list and coverage details.
 
 ## Provisioning and limits

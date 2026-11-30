@@ -1,0 +1,142 @@
+# NATS implementation pitfalls
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Classify broker errors, read leaders, and update consumers or routing.
+
+### Error classification through typed causes, not strings
+
+When classifying broker/JetStream errors (such as size limits), use typed downcasts
+against async-nats 0.51 error causes rather than string matching. String matching on
+error messages creates false positives: permission-denied or connection errors may
+contain words like "size" or "exceeded" without actually being size limits.
+
+Pattern (`is_size_error` in `crates/harnx-toolset-server/src/reply_limits.rs`):
+```rust
+error.chain().any(|cause| {
+    cause
+        .downcast_ref::<jetstream::Error>()
+        .is_some_and(|e| e.kind() == jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+        || cause
+            .downcast_ref::<jetstream::context::PublishError>()
+            .is_some_and(|e| {
+                e.kind() == jetstream::context::PublishErrorKind::MaxPayloadExceeded
+            })
+        || cause
+            .downcast_ref::<async_nats::PublishError>()
+            .is_some_and(|e| {
+                e.kind() == async_nats::client::PublishErrorKind::MaxPayloadExceeded
+            })
+})
+```
+
+Test coverage at `reply_limits.rs:tests::size_words_are_not_a_size_error` explicitly verifies
+negative cases. Same pattern applies to any error-classification logic that needs to
+distinguish genuine protocol conditions from incidental message content.
+
+The downcast only works while the typed cause survives the layers that wrap it. An
+append failure surfaced through a fresh `anyhow::bail!` or `map_err` without chaining the
+original error leaves `is_size_error` nothing to downcast, so a permanent size rejection
+silently re-enters the ten-delivery retry budget. Session-log appends must chain their
+source error: `config/session_persistence/append_status.rs` keeps the first append cause
+across a batch, and `require_authoritative_appends` adds operation context with
+`.with_context`, never `bail!`. Regression coverage:
+`tests/it/nats_worker/activation_size_failure.rs`.
+
+async-nats 0.51's own wrappers sometimes destroy the typed cause before it reaches you.
+`ObjectStore::put` stringifies its chunk and metadata publish errors (`PutError` carries
+the message as its source, no inner `jetstream::Error` to downcast), so for a publish
+failure the surviving fallback signal is the client's `connection_state() != Connected`.
+`PutErrorKind::PurgeOldChunks` is the exception: it keeps a typed `PurgeError` source, and
+it only fires after the new version's metadata has been acknowledged — treat it as a
+committed version with a failed old-chunk cleanup, not as a publish failure (see
+`committed_after_failed_cleanup` in `crates/harnx-blob-store/src/media.rs`).
+Bucket-ensure round trips after connect surface the
+inner error wrapped in an outer typed kind instead (`context::RequestError` with
+`TimedOut`/`NoResponders`, or `GetStreamError`/`CreateStreamError`/`LastRawMessageError`
+kinds such as JetStream `CLUSTER_NOT_AVAILABLE`/`STREAM_OFFLINE`). Classify on those
+outer kinds, never on the message text: `is_nats_unavailable` in
+`crates/harnx-serve/src/nats_access.rs` is the reference implementation, and
+`nats_access_tests.rs` builds its fixtures from real error values (deserialized API
+payloads wrapped in async-nats's own constructors, live no-responders chains) rather than
+hand-built strings. Post-connect KV writes surface the same way: `kv::Store::create`
+and `update` wrap a stalled or dying broker in typed `CreateError`/`UpdateError`/
+`PublishError` kinds (plus the direct-get `NO_RESPONDERS` fallback, whose conversion drops
+its source), so callers of `is_nats_unavailable` answer 503 for them while store answers
+(`AlreadyExists`, `InvalidKey`, `WrongLastRevision`, `MaxPayloadExceeded`) stay non-outage.
+A missing kind made a post-connect reservation outage answer HTTP 400 instead of the
+retriable 503 (#2855). Besides `guard_error_status` and the claim path's `claim_read_error`,
+the 503 mappers include `crates/harnx-serve/src/attachments/upload_store.rs` and the
+`ag_ui_rpc.rs` attachment preflight (through `SourceCheck`'s `read_failure` in
+`session_access.rs`). CID authorization deliberately does not map outages to 503: an
+unavailable source reads as absent and gets the blob route's own 404
+(`cid.rs::can_access_cid`).
+
+### Reading KV state that was just written
+
+async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`
+and `entry` are direct gets, which a follower answers from whatever it has
+applied. A key written moments earlier, by this process or by the one that
+handed it the work, has to be read through `harnx_nats_common::leader_reads`,
+inside `leader_reads::retry_transient` so a leader election isn't a failure.
+`SessionMetadataStore` reads every key that way. See
+[Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation).
+
+### Changing a JetStream consumer's configuration
+
+`Stream::get_or_create_consumer` returns an existing consumer unchanged, so a
+configuration change made there never reaches a cluster that already has the
+consumer. Use `create_consumer`, which updates it, and pass every field: an
+update replaces the whole configuration, and async-nats leaves zero values
+out, so an omitted field falls back to the server default. `backoff` has three
+effects the activation consumers depend on (`activation_transport.rs`): NATS
+replaces `ack_wait` with the backoff entry for the delivery count, a progress
+ack restarts the timer against the current delivery's entry, and a NAK asking
+for `delay` on delivery k waits `delay - ack_wait + backoff[k-1]` — with this
+consumer's `backoff[0] == ack_wait`, that is exactly `delay` on the steady
+deliveries. A message that reaches `max_deliver` is never delivered again, even
+after the limit is raised, and lowering the limit below a message's delivery
+count drops it without the max-deliveries advisory. See [Delivery limits](../nats/activation.md#delivery-limits).
+
+### `kv::Store::status()` serves cached stream info
+
+`kv::Store::status()` clones the stream's cached info, so a `max_message_size`
+or other limit changed after the handle was opened stays invisible to it.
+When a size-rejection retry must plan against the limit that actually rejected
+the write, read the config fresh with `jetstream.get_stream(...).info()`.
+`InvocationJournal::complete_bounded` hit this: its typed-size retry re-planned
+an image offload against a stale ~1 MiB budget, and the real 8192-byte row cap
+turned the single retry into a fatal completion
+(`crates/harnx-toolset-server/src/invocation_journal/completion.rs`).
+Reading a config just to modify and update it in one step is fine with
+`status()`, which is why several test helpers still use it.
+
+### NATS routing role is per-binary, not derived from env
+
+`Config.nats_routing` (`NatsRouting::{Default,Cluster(name),FrontendLocal}`) controls
+whether a process resolves the reserved `__local__` cluster locally or rejects it.
+The role MUST be set per-binary at bootstrap, never inside shared `Config::init`/
+`init_headless`:
+
+- **Front-ends** (`harnx` CLI, `harnx-serve`): call `apply_frontend_nats_routing()`
+  after `Config::init`, which reads `HARNX_NATS_SERVER` and sets the role to
+  `Cluster(name)` when present, or `FrontendLocal` when unset. Under `FrontendLocal`,
+  `resolve_nats_server(__local__)` resolves to the auto-managed, file-lock-elected
+  local broker and ignores operator `HARNX_NATS_URL`/`HARNX_NATS_TOKEN`.
+- **Workers/tool servers**: `init_headless` without the call, keeping
+  `NatsRouting::Default` so their injected `HARNX_NATS_URL/TOKEN` handoff reaches
+  `resolve_nats_server(__local__)`.
+
+Deriving the role from `HARNX_NATS_SERVER` inside shared init would break
+workers: a worker must read its parent's injected `HARNX_NATS_URL/TOKEN`
+endpoint for `__local__`, but it can inherit an operator's `HARNX_NATS_SERVER`
+from the container environment. Because the worker never calls
+`apply_frontend_nats_routing()`, it stays `Default` regardless of that env var.
+The seam is `resolve_nats_server()` at `nats_split.rs:234`:
+`NatsRouting::Default` → reads env handoff; `NatsRouting::Cluster` → bails;
+`NatsRouting::FrontendLocal` → resolves auto-managed local broker.
+
+Workers must not use their own `HARNX_NATS_SERVER` as the Web UI's display
+default when recording `web_session_url`: the UI may use a different default.
+Qualify non-`__local__` agent names with their cluster. Never call
+`apply_frontend_nats_routing()` in a worker process.

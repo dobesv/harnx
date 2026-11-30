@@ -46,7 +46,7 @@ Two related gotchas:
 
 ## Why do sub-agents fail with "missing credentials" only in the web UI (`harnx-serve`)?
 
-If credentials work in the TUI but fail in the web UI, the `harnx-serve` process likely lacks the necessary environment variables or cannot resolve your `.env` file. See the [Sub-Agent Credentials Troubleshooting Guide](harnx-serve-subagent-credentials.md) for a detailed fix.
+If credentials work in the TUI but fail in the web UI, the `harnx-serve` process likely lacks the necessary environment variables or cannot resolve your `.env` file. See the [environment and credential file settings](environment-variables.md) for a detailed fix.
 
 ## Why compress sessions?
 
