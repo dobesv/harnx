@@ -306,15 +306,15 @@ impl ScriptToolProvider {
         python_functions: Option<harnx_script::ScriptPythonFunctions>,
         abort: &AbortSignal,
     ) -> harnx_script::ScriptRun {
-        let limits = ScriptLimits {
-            timeout_secs,
-            ..ScriptLimits::default()
-        };
         let token = CancellationToken::new();
         let run_fut = self.backend.run(harnx_script::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions,
-            limits,
+            limits: ScriptLimits {
+                timeout_secs,
+                ..ScriptLimits::default()
+            },
             commands,
             fs_mounts: vec![crate::bash_provider::attachments::mount(
                 self.attachment_fetcher.clone(),

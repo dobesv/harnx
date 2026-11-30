@@ -24,6 +24,7 @@ use super::*;
 use crate::bash_inner::MAX_RETAINED_TRACE_ENTRIES;
 use crate::structured_provider::StructuredProvider;
 
+mod env;
 mod python;
 mod python_tools;
 

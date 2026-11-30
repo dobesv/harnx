@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use bashkit::{Builtin, BuiltinContext, Error, ExecResult, ExecutionLimits};
 
 use crate::{
-    CancellationToken, InMemoryFs, ScriptCommand, ScriptCommandContext, ScriptLimits, ScriptRun,
+    CancellationToken, InMemoryFs, ScriptCommand, ScriptCommandContext, ScriptEnv, ScriptLimits,
+    ScriptRun,
 };
 
 mod capture;
@@ -33,8 +34,13 @@ pub struct BashKitBackend;
 const NO_DEADLINE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 impl BashKitBackend {
-    fn builder(limits: &ScriptLimits) -> bashkit::BashBuilder {
-        bashkit::Bash::builder()
+    fn builder(limits: &ScriptLimits, env: &ScriptEnv) -> bashkit::BashBuilder {
+        // Caller variables go first so the backend's own settings below win,
+        // although `ScriptEnv` already refuses every name they use.
+        env.iter()
+            .fold(bashkit::Bash::builder(), |builder, (name, value)| {
+                builder.env(name, value)
+            })
             .fs(Arc::new(InMemoryFs::new()))
             .cwd("/tmp")
             .limits(execution_limits(limits))
@@ -47,7 +53,7 @@ impl BashKitBackend {
 
     /// Names compiled into this backend, excluding caller-registered commands.
     pub fn builtin_names(&self) -> Vec<String> {
-        Self::builder(&ScriptLimits::default())
+        Self::builder(&ScriptLimits::default(), &ScriptEnv::default())
             .build()
             .builtin_names()
     }
@@ -154,9 +160,10 @@ impl BashKitBackend {
             commands,
             python_functions,
             fs_mounts,
+            env,
             cancel: _,
         } = request;
-        let mut bash = build_shell(&limits, commands, python_functions, &control);
+        let mut bash = build_shell(&limits, &env, commands, python_functions, &control);
         let flag = bash.cancellation_token();
         control.flag.set(flag.clone()).unwrap();
         if control.stop.is_cancelled() {
