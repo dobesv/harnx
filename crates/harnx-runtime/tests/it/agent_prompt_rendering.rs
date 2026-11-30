@@ -1307,13 +1307,10 @@ const ASYNC_DELEGATION_HEADING: &str = "# Async Sub-Agent Delegation";
 
 /// Pantheon owns orchestration preferences; the runtime owns the shared tool
 /// contract (covered by nats_tool_provider::prompt_tests against native specs).
-const ASYNC_DELEGATION_PHRASES: [&str; 6] = [
+const ASYNC_DELEGATION_PHRASES: [&str; 3] = [
     "Send with `wait: {}` to wait up to 240 seconds",
     "Harnx supplies the session-tool contract once in the system prompt",
-    "Never invent a shortened run limit",
     "repeat 240-second waits until it finishes",
-    "Read new messages before waiting again",
-    "through its own endpoint",
 ];
 
 /// Every session tool name the pantheon worker registers per configured agent,

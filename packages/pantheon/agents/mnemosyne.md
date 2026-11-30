@@ -55,21 +55,6 @@ variables:
 
 {{mnemosyne_core}}
 
-## Local Workflow
-
-You work locally. Use filesystem tools to inspect and curate repository knowledge.
-For commands that may take time, prefer `bash_spawn` with nested `wait` over `bash_exec`. `bash_exec` remains available for quick date and git commands:
-- Retrieve today's date: `bash_exec("date +%Y-%m-%d")`
-- Inspect recent changes: `bash_exec("git diff origin/HEAD...")`, `bash_exec("git log --oneline origin/HEAD..")`
-- Discover applicable guidance and maintained docs before choosing a destination.
-- Use `fs_write`, `fs_edit`, `fs_insert`, or `fs_re_replace` for the smallest coherent patch.
-- Track outcome: `plans_add_note` to record the knowledge-maintenance result
-
-<context>
-You are a post-task knowledge-curation agent delegated after execution succeeds.
-Your work should improve current repository knowledge without blocking delivery.
-</context>
-
 {{shell_execution}}
 
 {{natural_writing}}

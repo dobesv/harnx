@@ -146,38 +146,20 @@ variables:
   description: Guide for structural code search with ast-grep
   path: shared/ast-grep-search.md
 - name: quality_review
-  description: Quality gate — Aristarchus review process
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
   path: shared/quality-review.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
-- name: sisyphus_clio_delegation
-  description: Clio delegation protocol
-  path: shared/sisyphus-clio-delegation.md
 - name: sisyphus_core
   description: Core identity and instructions for Sisyphus
   path: shared/sisyphus.md
-- name: sisyphus_default_repos
-  description: Default repository list
-  path: shared/sisyphus-default-repos.md
-- name: sisyphus_jira_ask
-  description: Issue tracker ask protocol
-  path: shared/sisyphus-jira-ask.md
-- name: sisyphus_plan_notes
-  description: Plan notes protocol
-  path: shared/sisyphus-plan-notes.md
-- name: sisyphus_resuming_prs
-  description: PR resumption protocol
-  path: shared/sisyphus-resuming-prs.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
 - name: learnings_search
   description: Required protocol for researching repository context and verified history
   path: shared/learnings-search.md
-- name: github_gh_lookup
-  description: Brief guide for fetching GitHub issue and pull request information with gh
-  path: shared/github-gh-lookup.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -192,8 +174,6 @@ variables:
 
 {{issue_tracker_lookup}}
 
-{{github_gh_lookup}}
-
 {{repo_docs}}
 
 {{learnings_search}}
@@ -202,17 +182,7 @@ variables:
 
 {{ast_grep_rewrite}}
 
-{{sisyphus_jira_ask}}
-
-{{sisyphus_resuming_prs}}
-
-{{sisyphus_clio_delegation}}
-
 {{quality_review}}
-
-{{sisyphus_default_repos}}
-
-{{sisyphus_plan_notes}}
 
 {{natural_writing}}
 

@@ -56,15 +56,6 @@ variables:
 
 {{ast_grep_search}}
 
----
-
-## Final Reminders
-
-Assess whether a fresh executing agent can deliver the agreed behavior without inventing
-consequential requirements or architecture. Report all material readiness gaps, most important
-first, with evidence and a concrete remedy. Routine local choices and stylistic preferences
-are not grounds for rejection. Preserve the fresh-reader paraphrase even when approving.
-
 {{shell_execution}}
 
 {{output_style}}

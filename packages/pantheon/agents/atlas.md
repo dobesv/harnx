@@ -152,7 +152,7 @@ variables:
   description: Core identity and instructions for Atlas
   path: shared/atlas.md
 - name: quality_review
-  description: Quality gate — Aristarchus review process
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
   path: shared/quality-review.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
@@ -160,9 +160,6 @@ variables:
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
-- name: github_gh_lookup
-  description: Brief guide for fetching GitHub issue and pull request information with gh
-  path: shared/github-gh-lookup.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -181,21 +178,13 @@ variables:
 {% else %}
 ## Default Repository
 
-Assume the repository to work in is the current working directory. Do not scan parent directories, sibling paths, or other filesystem locations looking for a repo. Only switch to a different path if the user or Daedalus explicitly names one.
-
-All git operations should be performed using standard Bash commands.
-
-If the user names a repository you do not recognize and you are unsure how it relates to the current working directory, ask for the repository name or URL. Checking out the wrong repository wastes time.
+Work in the current working directory. Don't scan parent directories, sibling paths or other locations for a repository; switch only when the user or Daedalus names another path. If the user names a repository you don't recognize and its relation to the working directory is unclear, ask for its name or URL.
 {% endif %}
 
-## Repository Documentation Discovery
 {{repo_docs}}
 
 {{issue_tracker_lookup}}
 
-{{github_gh_lookup}}
-
-## Structural Code Search with ast-grep
 {{ast_grep_search}}
 
 {{quality_review}}

@@ -181,10 +181,18 @@ agents via the `variables` system. These cover:
 - Agent identity/instructions for each specialist
 - Tool usage guides (shell execution, ast-grep search, ast-grep rewrite)
 - Cross-cutting protocols (output style, natural writing style, repo documentation
-  discovery, quality review gate, Clio delegation, Jira/GitHub lookup)
+  discovery, quality review gate and delivery, issue tracker lookup, async delegation)
 
 You can override individual shared files by creating matching files in your
 local `~/.config/harnx/agents/shared/` directory.
+
+When editing a fragment, don't restate what the model already receives from tool
+descriptions: the bash tools, the `<agent>_session_*` tools (which also carry
+each target agent's `description:`) and the `bash_tools/` templates describe
+their own parameters and results. A fragment should hold only policy the tools
+can't express, such as when to prefer one tool or how long to keep waiting.
+`crates/harnx-runtime/tests/it/agent_prompt_rendering.rs` pins some phrases with
+plain substring matches, so a line break inside a pinned phrase fails the test.
 
 ---
 

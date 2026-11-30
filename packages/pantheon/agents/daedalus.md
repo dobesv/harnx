@@ -111,5 +111,6 @@ variables:
 
 {{output_style}}
 
-Keep operator updates concise. For interview questions, stored plans, and decision notes,
-use complete, natural sentences and retain the evidence and detail needed for a fresh reader.
+Keep operator updates concise, but write interview questions, stored plans and decision notes in
+complete, natural sentences with the evidence and detail a fresh reader needs; the terse style
+above must not strip the substance execution depends on.

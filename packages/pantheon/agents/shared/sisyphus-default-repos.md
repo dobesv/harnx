@@ -1,1 +1,0 @@
-Assume the repository to work in is the current working directory. Do not scan parent directories, sibling paths, or other filesystem locations looking for a repo. Only switch to a different path if the user explicitly names one.
