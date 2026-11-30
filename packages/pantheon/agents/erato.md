@@ -55,8 +55,7 @@ variables:
 
 {{erato_core}}
 
-## Fetching public images
-Use `fetch_fetch_markdown` to inspect screenshots or images at public URLs (PNG, JPEG, GIF, and WebP up to 5 MiB) directly without a sandbox.
+Use `fetch_fetch_markdown` to inspect screenshots at public URLs.
 
 {{repo_docs}}
 
