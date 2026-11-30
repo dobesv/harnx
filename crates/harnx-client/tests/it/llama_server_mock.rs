@@ -562,6 +562,7 @@ fn user_message(text: &str) -> Message {
 
 fn tool_declaration() -> ToolDeclaration {
     ToolDeclaration {
+        prompt: None,
         name: "test_tool".to_string(),
         description: "returns roundtrip".to_string(),
         parameters: Default::default(),

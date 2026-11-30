@@ -47,6 +47,7 @@ fn registration(
     ownerless_only: bool,
 ) -> Registration {
     Registration {
+        instructions_template: None,
         package: None,
         config: server.into(),
         server: server.into(),

@@ -1255,6 +1255,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
         guard.model = model.clone();
         guard.tools = harnx_runtime::tool::Tools::init_from_mcp(Some(vec![
             harnx_runtime::tool::ToolDeclaration {
+                prompt: None,
                 name: "alpha_tool".to_string(),
                 description: "Alpha tool".to_string(),
                 parameters: Default::default(),
@@ -1267,6 +1268,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
                 kind: None,
             },
             harnx_runtime::tool::ToolDeclaration {
+                prompt: None,
                 name: "beta_tool".to_string(),
                 description: "Beta tool".to_string(),
                 parameters: Default::default(),
@@ -7394,6 +7396,7 @@ async fn tool_confirmation_show_resolves_declared_call_template() {
         .nats_tool_declarations
         .write()
         .push(harnx_core::tool::ToolDeclaration {
+            prompt: None,
             name: "templated_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),

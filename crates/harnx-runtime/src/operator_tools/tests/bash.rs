@@ -87,6 +87,7 @@ fn admitted_declarations(admitted: &[&str]) -> Vec<ToolDeclaration> {
         .iter()
         .filter(|name| admitted.contains(name))
         .map(|name| ToolDeclaration {
+            prompt: None,
             name: (*name).to_string(),
             description: String::new(),
             parameters: serde_json::from_value(

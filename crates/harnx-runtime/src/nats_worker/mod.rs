@@ -44,6 +44,9 @@ mod session_turn;
 mod session_watcher;
 mod subagent_progress;
 mod subagent_toolset;
+#[cfg(test)]
+pub(crate) use subagent_toolset::offline_registration as subagent_registration_for_test;
+pub(crate) use subagent_toolset::subagent_tool_prompt;
 mod tool_registry;
 pub mod tool_reservation;
 mod tool_result_budget;

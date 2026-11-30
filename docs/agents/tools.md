@@ -121,6 +121,52 @@ bash_tools:
 - **Trace and persistence**: The `bash` result carries the script's output once, inside the rendered report (`content`); the separate `stdout`, `stderr` and `trace` fields appear only in `harnx call bash --json`. The report includes a compact inner-call trace whose argument summaries show only keys and value shapes (type and length), so the generated trace, live progress, and `failed_call` summaries don't repeat values a script piped in from content the model hasn't seen. Usage errors and tool error messages on stderr can still quote the values they reject. A run with more than 10 inner calls groups its `## inner call trace` by tool and status, one line each with the call count, outcome, output bytes and elapsed time, and then names the first failing call in full (`first failure: <call>`) when one failed. Runs with 10 or fewer calls list each call on its own line. Inner calls get no session-log rows of their own; the transcript records only the outer `bash` call. The NATS invocation journal still records each inner call's full request for retry and recovery.
 - **Worker interruption**: If a worker restarts while a script runs, the invocation is reported as interrupted and never automatically re-run, avoiding duplicate side effects.
 
+### Shared Tool Instructions
+
+Native tool servers may implement `Toolset::instructions_template()` to register
+one Jinja template. Harnx appends its rendered instructions to the agent's system
+prompt when at least one of that server's tools is selected, including tools
+available only through `bash_tools`. No agent prompt include is required.
+
+Templates receive only these reserved tool lists. Agent/session variables,
+caller principals and ambient environment values are not exposed:
+
+| Variable | Contents |
+| --- | --- |
+| `tools` | Selected model-facing tools, with full canonical descriptions and schemas |
+| `server_tools` | Selected tools belonging to this instruction owner, including Bash commands |
+| `bash_tools` | Commands available through the synthesized Bash code mode tool |
+
+For example, a server can conditionally explain an operation only when selected:
+
+```jinja
+{% for tool in server_tools %}
+{% if tool.name is endingwith '_search' %}
+Use {{ tool.name }} to find records before requesting their details.
+{% endif %}
+{% endfor %}
+```
+
+Each server contributes once per request in server-identity order; equal text
+from different servers is not deduplicated. Invalid templates fail request
+preparation with the server identity in the error. Templates are rendered afresh
+for the selected tools, including after tool selection changes and model retries.
+The rendered instructions count toward request and compaction budgets.
+
+Subagent session tools are a built-in exception: all target-agent registrations
+share one delegation template, which includes only guidance for selected session
+operations. Their model definitions use concise descriptions and omit schema
+description annotations; full help and schema constraints remain available to
+CLI inspection, script help and MCP export. Target execution allowances stay in
+the individual model descriptions. Bash code mode also contributes its language
+and command guide through this mechanism.
+
+Server templates travel in native registrations as `instructions_template`.
+The native MCP adapter preserves them in initialization `_meta` under
+`harnx:instructions_template`, which `harnx-mcp-bridge` carries back into native
+registrations. This extension does not reinterpret ordinary MCP `instructions`
+as Jinja. Server renaming and enable-tool filtering preserve the template.
+
 ### Attachment Tools
 
 The `harnx-attachment-tools` server provides tools for reading and storing NATS-backed media and plan documents:

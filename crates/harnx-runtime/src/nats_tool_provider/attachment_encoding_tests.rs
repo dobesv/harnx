@@ -43,6 +43,7 @@ fn declarations() -> Vec<ToolDeclaration> {
         (None, None, "media-tools", "media-tools_attachment_create"),
     ] {
         let registration = Registration {
+            instructions_template: None,
             user_id: None,
             ownerless_only: false,
             connection_id: None,

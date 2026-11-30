@@ -744,7 +744,9 @@ impl AgentConfig {
     /// `tools` field (built, filtered by `use_tools`, in
     /// `Config::tool_declarations_for_use_tools`). Appending an unfiltered
     /// text list duplicated those definitions and leaked tools from other
-    /// packages into the prompt.
+    /// packages into the prompt. `system_text_with_tools` appends shared server
+    /// instructions from the selected declarations, without enumerating the
+    /// full unfiltered catalog.
     pub fn instructions_template(&self) -> &str {
         self.instructions.as_deref().unwrap_or(&self.prompt)
     }
@@ -754,7 +756,13 @@ impl AgentConfig {
     }
 
     pub fn system_text_with_tools(&self, tools: &[ToolDeclaration]) -> anyhow::Result<String> {
-        render_template(self.instructions_template(), self, Some(tools))
+        let prompt = render_template(self.instructions_template(), self, Some(tools))?;
+        let instructions = crate::tool_prompt::instructions(tools)?;
+        Ok([prompt, instructions]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"))
     }
 
     /// Build the messages for a one-shot LLM call using this agent's prompt and
@@ -1210,6 +1218,7 @@ You are a compaction agent.\n";
         );
         let tools = vec![
             ToolDeclaration {
+                prompt: None,
                 name: "fs_read".to_string(),
                 description: "Read files".to_string(),
                 parameters: Default::default(),
@@ -1222,6 +1231,7 @@ You are a compaction agent.\n";
                 kind: None,
             },
             ToolDeclaration {
+                prompt: None,
                 name: "bash_exec".to_string(),
                 description: "Run shell commands".to_string(),
                 parameters: Default::default(),
@@ -1580,6 +1590,7 @@ You are a compaction agent.\n";
         agent.set_shared_variables(shared);
         agent.set_session_variables(session);
         let tools = Tools::init_from_mcp(Some(vec![ToolDeclaration {
+            prompt: None,
             name: "agent_owned".to_string(),
             description: "Owned by this agent".to_string(),
             parameters: Default::default(),

@@ -44,6 +44,7 @@ fn prepare_request(
     let stream = crate::config::input::stream(input, config);
     let functions = config.read().select_tools(input.agent());
     input.resolved_tools = functions.clone();
+    let functions = functions.map(|tools| harnx_core::tool_prompt::model_tools(&tools));
     input.set_text(String::new());
     let base = request_messages(input, config, model)?;
     let definitions = functions.as_ref().map_or(0, |tools| {

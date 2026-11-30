@@ -57,6 +57,7 @@ fn new_message_opt_in_is_read_from_the_tool_spec() {
         meta: None,
     };
     let registration = Registration {
+        instructions_template: None,
         user_id: None,
         ownerless_only: false,
         connection_id: None,

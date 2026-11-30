@@ -1552,6 +1552,7 @@ mod tests {
         result_template: Option<&str>,
     ) -> ToolDeclaration {
         ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1661,6 +1662,7 @@ mod tests {
 
         // Declaration with kind
         let decl = ToolDeclaration {
+            prompt: None,
             name: "fs_read".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1701,6 +1703,7 @@ mod tests {
 
         // Declaration without kind
         let decl = ToolDeclaration {
+            prompt: None,
             name: "unknown_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),

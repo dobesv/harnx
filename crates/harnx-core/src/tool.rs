@@ -465,6 +465,10 @@ impl Tools {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDeclaration {
+    /// Request-only instructions and compact model presentation. Full help and
+    /// parameter schemas remain authoritative on this declaration.
+    #[serde(skip, default)]
+    pub prompt: Option<crate::tool_prompt::ToolPrompt>,
     pub name: String,
     pub description: String,
     pub parameters: JsonSchema,

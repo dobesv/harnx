@@ -15,12 +15,21 @@ pub struct McpToolsetAdapter {
 
 impl ServerHandler for McpToolsetAdapter {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new(
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
                 format!("harnx-{}-server", self.toolset.name()),
                 env!("CARGO_PKG_VERSION"),
-            ),
-        )
+            ));
+        if let Some(template) = self.toolset.instructions_template() {
+            info.meta = Some(
+                Map::from_iter([(
+                    harnx_toolset::INSTRUCTIONS_TEMPLATE_META_KEY.into(),
+                    Value::String(template),
+                )])
+                .into(),
+            );
+        }
+        info
     }
 
     async fn list_tools(

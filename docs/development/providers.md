@@ -157,6 +157,17 @@ This convention is consolidated across all provider parsers (`openai.rs`, `opena
 
 ### Tool parameter schemas
 
+`ToolDeclaration.prompt` is request-only metadata. Keep canonical descriptions
+and schemas lossless for CLI/script help, MCP export and argument normalization;
+use `harnx_core::tool_prompt::model_tools` only for model requests and their
+budget estimates. Shared Jinja instructions are assembled from the same selected
+declarations (including Bash inner commands), once per server. Subagent targets
+register separately but deliberately share one built-in instruction owner.
+Native server wrappers and MCP bridges must preserve `instructions_template`;
+render these templates with only the tool catalogs, never the agent renderer's
+variables or caller principals. MCP ingress strips the native-only subagent
+presentation marker. See [Shared tool instructions](../agents/tools.md#shared-tool-instructions).
+
 `ToolDeclaration.parameters` (`harnx_core::json_schema::JsonSchema`) holds the
 schema exactly as the tool declared it. When a tool registers,
 `JsonSchema::from_tool_schema` drops `$schema` and inlines local `$ref`s. A

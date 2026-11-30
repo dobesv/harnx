@@ -815,6 +815,7 @@ mod bash_tools_command_tests {
     /// active session, and declarations the selectors can resolve against.
     fn config_with_agent_session_and_tools(agent_bash_tools: Option<Vec<String>>) -> Config {
         let declaration = |name: &str, description: &str| ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: description.to_string(),
             parameters: Default::default(),

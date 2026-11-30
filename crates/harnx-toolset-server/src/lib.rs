@@ -308,6 +308,7 @@ async fn setup_subscriptions(
     )
     .await?;
     let registration = Registration {
+        instructions_template: toolset.instructions_template(),
         package,
         config,
         server: server_name,
