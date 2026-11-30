@@ -6,6 +6,8 @@ use anyhow::Result;
 const CODEX_API_BASE: &str = "https://chatgpt.com/backend-api/codex";
 
 mod collect;
+#[cfg(test)]
+mod instruction_tests;
 
 impl CodexClient {
     // Read from env (`CODEX_API_BASE` / `CODEX_AUTH_FILE`, per the client's
@@ -31,7 +33,13 @@ impl Client for CodexClient {
             crate::codex_auth::prepare_codex_access_token(client, self.name(), &auth_file).await?;
         let model = codex_model_with_responses_endpoint(self.model());
         let api_base = self.get_api_base().ok();
-        let request_data = build_codex_request(api_base.as_deref(), &model, &creds, data)?;
+        let request_data = build_codex_request(
+            api_base.as_deref(),
+            &model,
+            &creds,
+            data,
+            self.config.responses_instructions,
+        )?;
         let builder = self.request_builder(client, request_data)?;
         collect::completion(builder, &model).await
     }
@@ -47,7 +55,13 @@ impl Client for CodexClient {
             crate::codex_auth::prepare_codex_access_token(client, self.name(), &auth_file).await?;
         let model = codex_model_with_responses_endpoint(self.model());
         let api_base = self.get_api_base().ok();
-        let request_data = build_codex_request(api_base.as_deref(), &model, &creds, data)?;
+        let request_data = build_codex_request(
+            api_base.as_deref(),
+            &model,
+            &creds,
+            data,
+            self.config.responses_instructions,
+        )?;
         let builder = self.request_builder(client, request_data)?;
         crate::openai_responses::responses_streaming_with_content_type(
             builder,
@@ -64,6 +78,7 @@ fn build_codex_request(
     model: &Model,
     creds: &CodexCreds,
     mut data: ChatCompletionsData,
+    configured: Option<harnx_core::provider_config::openai::ResponsesInstructions>,
 ) -> Result<RequestData> {
     let api_base = config_api_base
         .unwrap_or(CODEX_API_BASE)
@@ -76,8 +91,15 @@ fn build_codex_request(
     // The subscription backend requires streaming even when the caller wants a
     // completed result (compaction, titles, or a user with streaming disabled).
     data.stream = true;
-    let mut body = crate::openai_responses::openai_build_responses_body(data, model);
+    let placement = crate::openai_responses::instructions::resolve(
+        configured,
+        model,
+        api_base == CODEX_API_BASE,
+    );
+    let mut body = crate::openai_responses::openai_build_responses_body(data, model, placement);
     body["store"] = serde_json::json!(false);
+    // Codex requires this field even when reusable guidance is in developer
+    // input. The existing constant fallback satisfies it without duplication.
     let needs_instr = body
         .get("instructions")
         .and_then(|value| value.as_str())
@@ -157,7 +179,7 @@ mod tests {
             account_id: Some("acc_1".to_string()),
         };
 
-        let request_data = build_codex_request(None, &model, &creds, chat_data())
+        let request_data = build_codex_request(None, &model, &creds, chat_data(), None)
             .expect("Codex request should build");
 
         assert!(request_data.url.ends_with("/responses"));
@@ -165,7 +187,10 @@ mod tests {
             .url
             .starts_with("https://chatgpt.com/backend-api/codex"));
         assert_eq!(
-            request_data.headers.get("authorization").map(String::as_str),
+            request_data
+                .headers
+                .get("authorization")
+                .map(String::as_str),
             Some("Bearer tok")
         );
         assert_eq!(
@@ -213,6 +238,7 @@ mod tests {
             &model,
             &creds,
             chat_data(),
+            None,
         ) {
             Ok(_) => panic!("http api_base must be rejected"),
             Err(err) => err.to_string(),
@@ -235,9 +261,13 @@ mod tests {
             account_id: None,
         };
 
-        for base in ["ftp://host/x", "chatgpt.com/backend-api/codex", "HTTP://host"] {
+        for base in [
+            "ftp://host/x",
+            "chatgpt.com/backend-api/codex",
+            "HTTP://host",
+        ] {
             assert!(
-                build_codex_request(Some(base), &model, &creds, chat_data()).is_err(),
+                build_codex_request(Some(base), &model, &creds, chat_data(), None).is_err(),
                 "non-https base `{base}` must be rejected"
             );
         }
@@ -253,9 +283,14 @@ mod tests {
 
         // Case-insensitive scheme; a custom HTTPS backend (e.g. a test server)
         // is allowed and routed to the /responses path.
-        let request_data =
-            build_codex_request(Some("HTTPS://proxy.example/base"), &model, &creds, chat_data())
-                .expect("https override should build");
+        let request_data = build_codex_request(
+            Some("HTTPS://proxy.example/base"),
+            &model,
+            &creds,
+            chat_data(),
+            None,
+        )
+        .expect("https override should build");
         assert_eq!(request_data.url, "HTTPS://proxy.example/base/responses");
     }
 

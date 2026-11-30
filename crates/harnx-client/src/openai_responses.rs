@@ -6,7 +6,8 @@
 //!
 //! - `input` array (not `messages`) with typed items: `message`, `function_call`,
 //!   `function_call_output`.
-//! - Top-level `instructions` for system prompt (not embedded in `input`).
+//! - Reusable system guidance in the first developer input message on affected
+//!   first-party models; legacy/custom endpoints retain top-level `instructions`.
 //! - `max_output_tokens` (not `max_tokens`).
 //! - Flat `tools` array: `{type:"function", name, description, parameters}` —
 //!   no nested `function` wrapper like chat/completions.
@@ -22,10 +23,13 @@
 use crate::*;
 use anyhow::{bail, Context, Result};
 use harnx_core::model::{normalize_cache_usage, CacheAccounting, RawCacheUsage};
+use harnx_core::provider_config::openai::ResponsesInstructions;
 use harnx_core::text::strip_think_tag;
 use harnx_core::tool::ToolResult;
 
 use serde_json::{json, Value};
+
+pub(crate) mod instructions;
 
 fn responses_tool_history_items(
     tool_results: Vec<ToolResult>,
@@ -96,7 +100,8 @@ fn responses_tool_history_items(
 ///
 /// # Wire-shape notes
 ///
-/// - `instructions`: top-level, not in `input`; extracted from leading system message.
+/// - Leading system guidance becomes top-level `instructions` or the first
+///   developer input message, according to the caller's compatibility policy.
 /// - `input`: array of typed items (`message`, `function_call`, `function_call_output`).
 /// - `tools`: flat array, each entry `{type:"function", name, description, strict, parameters}`.
 ///   Unlike chat/completions, the function fields are NOT nested under a `function` key.
@@ -123,7 +128,11 @@ fn responses_tool_history_items(
 ///
 /// - Reasoning replay inserts input items BEFORE `function_call` items.
 /// - Extract/stream functions handle Responses output format.
-pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> Value {
+pub fn openai_build_responses_body(
+    data: ChatCompletionsData,
+    model: &Model,
+    placement: ResponsesInstructions,
+) -> Value {
     let ChatCompletionsData {
         mut messages,
         temperature,
@@ -135,13 +144,13 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
 
     let messages_len = messages.len();
 
-    // Extract leading system message -> top-level `instructions`
+    // Extract reusable guidance before converting the remaining history.
     let system_message = extract_system_message(&mut messages);
     let instructions = system_message.map(|parts| parts.join("\n\n"));
     let mut tool_call_ids = crate::tool_call_id::ToolCallIdAllocator::new(&messages);
 
     // Build `input` array from remaining messages
-    let input: Vec<Value> = messages
+    let mut input: Vec<Value> = messages
         .into_iter()
         .enumerate()
         .flat_map(|(i, message)| {
@@ -220,6 +229,7 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         })
         .collect();
 
+    let instructions = instructions::apply(&mut input, instructions, placement);
     let mut body = json!({
         "model": model.real_name(),
         "input": input,
@@ -227,7 +237,6 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         "include": ["reasoning.encrypted_content"],
     });
 
-    // Top-level instructions (system message)
     if let Some(instructions) = instructions {
         body["instructions"] = instructions.into();
     }
@@ -954,7 +963,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert_eq!(body["instructions"], "You are helpful.");
         assert!(
@@ -991,7 +1001,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert_eq!(body["instructions"], "Part one.\n\nPart two.");
     }
@@ -1086,7 +1097,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let tools = body["tools"].as_array().expect("Should have tools array");
         assert_eq!(tools.len(), 1);
@@ -1117,7 +1129,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert_eq!(body["store"], false);
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
@@ -1137,7 +1150,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert!(
             body.get("messages").is_none(),
@@ -1178,7 +1192,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
         assert!(
@@ -1220,7 +1235,7 @@ mod tests {
 
         // Model with max_tokens below min
         let model = test_model_with_max_tokens(10);
-        let body = openai_build_responses_body(data, &model);
+        let body = openai_build_responses_body(data, &model, ResponsesInstructions::TopLevel);
 
         assert_eq!(body["max_output_tokens"], 16, "Should clamp to min 16");
     }
@@ -1239,7 +1254,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert_eq!(body["stream"], true);
     }
@@ -1258,7 +1274,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["top_p"], 0.9);
@@ -1278,7 +1295,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         assert!(body.get("temperature").is_none());
         assert!(body.get("top_p").is_none());
@@ -1307,7 +1325,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
         assert_eq!(input.len(), 1);
@@ -1344,7 +1363,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
         assert_eq!(input.len(), 3);
@@ -1373,7 +1393,7 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &model);
+        let body = openai_build_responses_body(data, &model, ResponsesInstructions::TopLevel);
 
         assert_eq!(body["model"], "custom-model-name");
     }
@@ -2297,6 +2317,7 @@ mod tests {
                 attachments_dir: None,
             },
             &model,
+            ResponsesInstructions::TopLevel,
         );
         assert_eq!(
             imported_items(&body, "reasoning"),
@@ -2495,7 +2516,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
         assert!(
@@ -2558,7 +2580,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
 
@@ -2609,7 +2632,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         let input = body["input"].as_array().expect("Should have input array");
 
@@ -2654,7 +2678,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
 
         // Verify store:false default
         assert_eq!(body["store"], false, "store should default to false");
@@ -2741,7 +2766,8 @@ mod tests {
             attachments_dir: None,
         };
 
-        let body = openai_build_responses_body(data, &test_model());
+        let body =
+            openai_build_responses_body(data, &test_model(), ResponsesInstructions::TopLevel);
         // Verify store:false default
         assert_eq!(body["store"], false, "store should default to false");
         // Verify include contains reasoning.encrypted_content
@@ -2986,6 +3012,7 @@ mod tests {
                 attachments_dir: None,
             },
             &test_model(),
+            ResponsesInstructions::TopLevel,
         )
     }
 
@@ -3141,6 +3168,7 @@ mod tests {
                 attachments_dir: None,
             },
             &test_model(),
+            ResponsesInstructions::TopLevel,
         );
         let reasoning = body["input"]
             .as_array()

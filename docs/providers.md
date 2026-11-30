@@ -106,12 +106,62 @@ Standard OpenAI API integration.
 | `api_key` | Your OpenAI API key. | `OPENAI_API_KEY` |
 | `api_base` | Custom API base URL. | `OPENAI_API_BASE` |
 | `organization_id` | OpenAI Organization ID. | Config file only (no env var override). |
+| `responses_instructions` | Reusable guidance placement: `developer` or `top_level`. Omit for automatic compatibility defaults described below. Applies only to Responses requests. | Config file only. |
 
 **Example:**
 ```yaml
 type: openai
 api_key: "sk-..."
 ```
+
+### Reusable Responses instructions and caching
+
+For GPT-6.2 and later GPT versions on `https://api.openai.com/v1`, Harnx
+places the leading system prompt once, as the first `developer` message in
+`input`. OpenAI documents that top-level `instructions` on these models are
+appended after input and billed as uncached tokens; developer input makes
+reusable guidance eligible for caching. See
+[OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
+The selection uses `real_name`, so model aliases retain this behavior.
+
+Earlier models, unrecognized model names, and custom `api_base` URLs retain
+top-level `instructions`. A third-party Responses implementation may impose
+different requirements even when it exposes an OpenAI model name. After
+verifying that backend, opt in with `responses_instructions: developer`, or
+force legacy behavior with `responses_instructions: top_level`. These settings
+do not change Chat Completions requests. Request patches run afterward; a
+patch that writes `instructions` can still add uncached guidance or duplicate
+the prompt.
+
+Cache eligibility does not guarantee a hit or establish savings. Stable
+prefixes, provider cache policy and usage counters still matter. The bounded
+`cargo run -p harnx-client --example probe_responses_cache -- openai` experiment
+compares three fixed-history requests per placement on `gpt-6.2-sol`, using
+`OPENAI_API_KEY`. It reports input, cache-read, cache-write and output tokens
+normalized by the client, and checks developer priority against a conflicting
+user request. Zero normalized cache writes can mean the backend omitted that
+counter. It makes six billable requests, with no tools or stored sessions,
+and rejects custom API base overrides so the backend comparison stays explicit.
+
+Controlled check on 2026-11-29: the example used the same guidance (160 numbered
+reference records), `gpt-6.2-sol`, low reasoning effort, and three identical
+histories per placement. Each history appended fixed `CACHE_OK` assistant
+messages and numbered user requests. All responses were `CACHE_OK`, including
+when the user requested a conflicting answer. The values below are the client’s
+normalized counters for turns 0 / 1 / 2; output was 6 tokens on every request.
+
+| Backend | Placement | Input tokens | Cache reads | Cache writes |
+|---------|-----------|--------------|-------------|--------------|
+| OpenAI API | Full top-level instructions | 3251 / 3271 / 3291 | 0 / 0 / 0 | 0 / 0 / 0 |
+| OpenAI API | First developer input; no top-level instructions | 3251 / 3271 / 3291 | 0 / 3248 / 3268 | 3248 / 20 / 20 |
+| Codex subscription | Full top-level instructions | 3251 / 3271 / 3291 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Codex subscription | First developer input; constant top-level fallback | 3261 / 3281 / 3301 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The public API experiment demonstrated cache reuse after moving the guidance.
+Codex accepted the new shape and preserved guidance priority, but its counters
+showed no cache reuse in this check. Subscription caching behavior and billing
+cannot be inferred from the public API results. These short runs do not isolate
+historical dollar impact or guarantee the same hit rate on another workload.
 
 ---
 
@@ -130,6 +180,7 @@ Authenticate with an existing ChatGPT Pro/Plus/Team subscription instead of a me
 |-------|-------------|------------------|
 | `auth_file` | Path to the Codex CLI auth file. Defaults to `~/.codex/auth.json`. | `CODEX_AUTH_FILE` |
 | `api_base` | Override the Codex backend base URL (advanced/testing). Must be `https://` — harnx rejects a non-HTTPS `api_base` so the subscription token isn't sent over plaintext. Defaults to `https://chatgpt.com/backend-api/codex`. | `CODEX_API_BASE` |
+| `responses_instructions` | `developer` or `top_level`; omitted uses model and endpoint compatibility defaults. | Config file only. |
 
 **Example:**
 ```yaml
@@ -160,6 +211,14 @@ harnx reads the OAuth access token from the configured auth file — `auth_file`
 **Notes and Limitations:**
 - Only Responses-API models offered by your subscription work here (e.g. `gpt-6.2-sol`, `gpt-6-luna`).
 - Server-side conversation storage is disabled (`store: false`).
+- GPT-6.2 and later GPT versions on the default subscription endpoint receive
+  reusable guidance in the first developer input message and a small constant
+  top-level `instructions` value (`You are a helpful assistant.`), because this
+  backend requires nonempty instructions. The full prompt is not duplicated.
+  See the measured subscription caching limitation above. Earlier models and custom endpoints keep
+  top-level guidance unless `responses_instructions` overrides it. Use
+  `cargo run -p harnx-client --example probe_responses_cache -- codex` for the
+  same six-request experiment with the normal Codex auth file.
 - This uses the same first-party client path as the Codex CLI and depends on endpoints OpenAI hasn't published as a stable public API; treat it as best-effort for personal subscription use, and make sure your usage complies with OpenAI's terms.
 - If you see authentication errors, re-run `codex login` to refresh your saved credentials.
 
