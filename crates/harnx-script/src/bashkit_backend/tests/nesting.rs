@@ -107,6 +107,7 @@ async fn chain(
     };
     BashKitBackend
         .run(ScriptRequest {
+            env: Default::default(),
             script,
             limits: ScriptLimits {
                 timeout_secs: 10,

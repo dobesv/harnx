@@ -250,12 +250,13 @@ impl BashProvider {
             abort,
             progress,
         } = invocation;
-        let params: BashToolParams = serde_json::from_value(arguments)
+        let mut params: BashToolParams = serde_json::from_value(arguments)
             .map_err(|error| ToolError::Recoverable(anyhow!("invalid bash arguments: {error}")))?;
         let script = params
             .script
             .clone()
             .ok_or_else(|| ToolError::Recoverable(anyhow!("bash requires a 'script' string")))?;
+        let env = script_env(params.env.take())?;
 
         let context = self.context_slot()?;
         let aggregator = Arc::new(InnerProgressAggregator::new(progress));
@@ -281,6 +282,7 @@ impl BashProvider {
         // is dropped and the trace keeps its cancelled rows.
         let token = CancellationToken::new();
         let run_fut = self.backend.run(harnx_script::ScriptRequest {
+            env,
             script: &script,
             python_functions,
             limits,
@@ -677,10 +679,32 @@ fn render_stream_block(
     block
 }
 
+/// Validate the `env` argument before anything runs, so a bad name is an
+/// ordinary tool error the model can correct rather than a failed script.
+fn script_env(entries: Option<Vec<EnvVar>>) -> Result<harnx_script::ScriptEnv, ToolError> {
+    harnx_script::ScriptEnv::new(
+        entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| (entry.name, entry.value)),
+    )
+    .map_err(|error| ToolError::Recoverable(anyhow!("invalid bash env: {error}")))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvVar {
+    name: String,
+    value: String,
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct BashToolParams {
     #[serde(default)]
     script: Option<String>,
+    /// Taken out before the run; the outcome never needs the values.
+    #[serde(default)]
+    env: Option<Vec<EnvVar>>,
     #[serde(default)]
     timeout_secs: Option<u64>,
     #[serde(default)]

@@ -22,6 +22,7 @@ pub(super) async fn execute(frame: &Arc<Frame>, entry: &ResolvedMiddleware) -> R
     let backend = BashKitBackend;
     // qual:allow(dry, fragment) reason: "Interpreter admission mirrors the event-hook runner by design; extracting a constructor would couple middleware policy to lifecycle hooks."
     let run = backend.run(ScriptRequest {
+        env: Default::default(),
         script: &script,
         limits: ScriptLimits {
             timeout_secs: entry.timeout.as_secs().saturating_add(1),

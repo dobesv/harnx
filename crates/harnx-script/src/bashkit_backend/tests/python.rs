@@ -112,6 +112,7 @@ async fn run_with_attachment(script: &str) -> (ScriptRun, Arc<FixtureFetcher>) {
     let fetcher = Arc::new(FixtureFetcher(Semaphore::new(0)));
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -167,6 +168,7 @@ async fn python_cannot_call_registered_tools_or_host_services() {
     ] {
         let result = BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script: &format!("python3 - <<'EOF'\n{code}\nEOF"),
                 python_functions: None,
                 limits: ScriptLimits::default(),
@@ -228,6 +230,7 @@ fn python_limits_come_from_run_limits() {
 async fn python_memory_limit_reports_clear_stderr_and_preserves_prior_output() {
     let result = BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo before; python3 -c 'x = [0] * 1000000'; echo after",
             python_functions: None,
             limits: ScriptLimits {
@@ -250,6 +253,7 @@ async fn python_time_limit_stops_busy_loop_with_limit_hit() {
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo before; sleep 0.2; python3 -c 'while True: pass'; echo after",
             python_functions: None,
             limits: ScriptLimits {
@@ -290,6 +294,7 @@ async fn busy_python() -> (
         );
         BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script: &script,
                 python_functions: None,
                 limits: ScriptLimits {
@@ -360,6 +365,7 @@ async fn python_print_buffer_is_bounded_and_memory_error_can_be_handled() {
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "set +e; python3 -c \"while True: print('x' * 1000)\"; echo handled",
             python_functions: None,
             limits: ScriptLimits {
@@ -397,6 +403,7 @@ fn python_queued_worker_cancel_and_deadline_do_not_wait_for_blocking_pool() {
             let task = tokio::spawn(async move {
                 BashKitBackend
                     .run(crate::ScriptRequest {
+                        env: Default::default(),
                         script: "python3 -c 'while True: pass'",
                         python_functions: None,
                         limits: ScriptLimits {
