@@ -331,6 +331,84 @@ frame from code run with `exec` or `eval` shares the name `<string>` with the
 script, so its line number may be reported wrongly. A heredoc or a script file is
 exact.
 
+## Session history navigation
+
+`harnx_agent_session_history_read` reads only the agent's active session, including
+entries from before compaction. Ordinary reads retain their existing filters,
+`jaq`, head/tail previews, `omitted_ranges` and canonical-YAML byte continuation.
+
+For discovery, add `view: "outline"` to an archived result's existing
+`index_min` and `call_id` arguments. The bounded `events` rows contain durable
+entry indexes, session-bound `id`s, roles, short literal labels, tool/call IDs,
+content-pointer suggestions and explicit compaction/turn-end boundaries. Bodies
+are omitted. Large metadata lists or tight budgets can omit row details; the ID
+still reads the entry. `next_index` resumes chronological discovery via
+`index_min`. Filters scan at most one physical window (1,000 records or 8 MiB),
+and an empty filtered page can still have a `next_index`. Pin `index_max` to a
+known archived boundary to exclude later appends.
+
+Use the returned history ID as `select` to retrieve that entry. Keep the same
+`call_id`: its projection happens before discovery and source addressing. IDs
+bind the session, durable entry index, projected bytes and navigation version.
+Appending entries leaves earlier IDs usable; replacing or purging an entry,
+switching sessions, or changing its call projection cannot silently select a
+different entry. Compaction/edit/rewind records remain visible as durable events;
+this tool does not reconstruct an alternative transcript or edit the log.
+
+To inspect embedded content, supply `content_pointer`, an exact JSON Pointer
+inside the selected entry after projection. For example:
+
+```json
+{"view":"outline","index_min":120,"call_id":"call-abc","max_output_bytes":8192}
+```
+
+After finding the result entry's ID:
+
+```json
+{"select":"<history id>","call_id":"call-abc","content_pointer":"/results/0/output/content/0/text","view":"outline","language":"json","max_output_bytes":8192}
+```
+
+Then retrieve a block with a structural ID or data path:
+
+```json
+{"select":"<history id>","call_id":"call-abc","content_pointer":"/results/0/output/content/0/text","section":"/target","language":"json","max_output_bytes":8192}
+```
+
+A string field is original, unescaped UTF-8 text. Navigation canonicalizes map
+keys to make unordered log records deterministic. Other JSON values have the
+explicit `serialized_json` encoding: their sorted-key JSON serialization is
+navigable, not their original YAML log formatting. A selected whole entry uses
+`entry_yaml` over that same canonical projection, distinct from legacy YAML
+continuation bytes. Message text is commonly `/content`; a
+projected tool result is `/results/0/output`. Text blocks within envelopes require
+their own pointer. No envelope is automatically stripped or interpreted as the
+document it might contain. JSON Pointer escapes (`~0`, `~1`) apply to field names.
+
+Embedded outlines reuse file/attachment syntax navigation for Markdown, Rust,
+TypeScript/TSX, Python, JSON and YAML, with the same 4 MiB parser limit. Text
+detection is conservative; use `language` when needed. Partial syntax is labeled
+and cannot be selected. Ambiguous section names require a qualified name or ID.
+Unsupported text can still be read by omitting `view: "outline"` and `section`.
+The `outline` object holds whole structural rows; follow its outer `continuation`
+or `expansion` arguments for more rows or greater depth. `offset` is a one-based
+outline-row cursor, and `max_depth` defaults to three.
+
+Content responses include provenance, `encoding`, `total_bytes`, `byte_offset`
+and complete continuation arguments. With `select`, byte offsets are relative to
+the selected entry, explicit field, or section, as applicable. They are distinct
+from legacy `entry_index` + `byte_offset`, which addresses canonical entry YAML
+(after `call_id` projection). Follow the returned arguments, rather than mixing
+these byte spaces. Selected text is unnumbered and retains its exact formatting.
+
+Navigation fits the entire serialized model/script envelope, including escaped
+text, metadata and recovery arguments, to `max_output_bytes` (1,024–307,200).
+If no complete row or source character fits, it reports an error asking for a
+larger budget. Navigation cannot combine `jaq` or head/tail controls; ordinary
+history reads continue to support them. Scripts receive the page directly as a
+dictionary, with chronological `events` at its root; model calls receive its JSON
+text. Outline reads preserve the compaction repetition guard: recover a relevant
+block rather than bulk reading every archived result again.
+
 ## Output modes and error handling
 
 A script's stdout determines its tool result. The `output` field configures how

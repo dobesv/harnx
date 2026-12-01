@@ -138,6 +138,15 @@ switches it and the list below.
   offsets refer to the reduced text. Keep the tool's parameters the reader's
   own property definitions (`read_properties`), and keep any new way of
   returning log text behind the same byte budget.
+- Own-history outline navigation (`session_history/navigation/`) uses those same
+  physical scan bounds and filters. Its IDs bind the captured cluster/session,
+  durable index and `call_id` projection. Hash and read the same sorted-key JSON
+  projection: typed entries such as `DataUrls` contain randomized `HashMap`s, so
+  serializing a freshly loaded typed entry cannot define stable continuation
+  bytes. Original string fields remain unchanged; embedded fields require an
+  explicit JSON Pointer. Navigation fits `session_json_output` itself, including
+  JSON escaping and the duplicate structured/script envelope. Its selected-source
+  offsets are distinct from legacy canonical-YAML `entry_index` continuation.
 - The arguments a pointer or list line gives start one entry before
   `Message::log_seq` (`read_arguments`), and select by `call_id`. A live
   message records the log's entry count before its own append.

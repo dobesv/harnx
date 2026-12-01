@@ -155,9 +155,9 @@ pub(crate) fn earlier_results_note(archived: &[Message], history_tool: bool) -> 
     if history_tool {
         let _ = write!(
             note,
-            "Read one with `{HISTORY_TOOL}` and the arguments shown; add `head_lines`, \
-             `tail_lines` or `max_output_bytes` to read less. harnx returns a pointer to these \
-             entries instead of content it has already sent you again."
+            "Read with `{HISTORY_TOOL}` and the shown args; add `view=outline` to discover IDs, \
+             then `select` + `content_pointer` for blocks. Use head_lines/tail_lines/max_output_bytes \
+             for ordinary reads. Repeated bodies become pointers."
         );
     }
     Some(note)

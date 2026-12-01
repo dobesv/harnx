@@ -8,6 +8,7 @@
 
 use harnx_core::session::SessionLogEntry;
 
+mod navigation;
 mod provider;
 mod read;
 pub use provider::{tool_declaration, SessionHistoryProvider};
