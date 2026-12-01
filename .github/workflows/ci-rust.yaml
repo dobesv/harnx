@@ -201,7 +201,10 @@ jobs:
         # stream tar has already started reading, and an HTTP error body piped to
         # tar surfaces as "tar: Error is not recoverable" instead of naming the
         # failed download.
-        curl --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 2 \
+        # GitHub can return HTTP 618, which curl's default retry list omits.
+        # Bound each attempt too: retry-max-time only limits starting retries.
+        curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
+          --connect-timeout 15 --max-time 60 --retry-max-time 180 \
           --location --silent --show-error --fail --output "${TMPDIR_DL}/${ASSET}" "${DOWNLOAD_URL}"
         echo "${SHA256}  ${TMPDIR_DL}/${ASSET}" | shasum -a 256 --check --status \
           || { echo "::error::nats-server checksum mismatch for ${ASSET}"; exit 1; }
@@ -246,8 +249,9 @@ jobs:
         BINDIR="${HOME}/.local/bin"
         mkdir -p "${BINDIR}"
         TMPDIR_DL="$(mktemp -d)"
-        # See the Linux step for why this downloads to a file first.
-        curl --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused --retry-delay 2 \
+        # Match the Linux step's HTTP-error retries, time bounds, and file output.
+        curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
+          --connect-timeout 15 --max-time 60 --retry-max-time 180 \
           --location --silent --show-error --fail --output "${TMPDIR_DL}/${ASSET}" "${DOWNLOAD_URL}"
         echo "${SHA256}  ${TMPDIR_DL}/${ASSET}" | shasum -a 256 --check --status \
           || { echo "::error::nats-server checksum mismatch for ${ASSET}"; exit 1; }
@@ -268,7 +272,14 @@ jobs:
         $binDir = Join-Path $env:RUNNER_TEMP 'nats-server-bin'
         New-Item -ItemType Directory -Force -Path $downloadDir, $binDir | Out-Null
         $archive = Join-Path $downloadDir $asset
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $archive
+        # Use the native executable (not PowerShell's curl alias) with the same
+        # bounded HTTP-error retry policy as Linux and macOS.
+        & curl.exe --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 `
+          --connect-timeout 15 --max-time 60 --retry-max-time 180 `
+          --location --silent --show-error --fail --output $archive $downloadUrl
+        if ($LASTEXITCODE -ne 0) {
+          throw "nats-server download failed (curl exit $LASTEXITCODE)"
+        }
         $actualSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
         if ($actualSha256 -ne $sha256) {
           throw "nats-server checksum mismatch for $asset"
