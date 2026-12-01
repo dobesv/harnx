@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Bounded structural indexing and source navigation for text tools"
 
 [dependencies]
+tokio = { workspace = true, features = ["rt"] }
 harnx-core = { path = "../harnx-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "MCP server that exposes bash/subprocess execution with safety guards"
 
 [dependencies]
+harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 fancy-regex = { workspace = true }

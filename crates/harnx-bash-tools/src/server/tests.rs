@@ -576,6 +576,7 @@ fn exec_params(command: impl Into<String>, working_dir: &Path) -> ExecCommandPar
         head_lines: None,
         tail_lines: None,
         max_output_bytes: None,
+        on_overflow: None,
         env: None,
     }
 }
@@ -593,6 +594,11 @@ fn spawn_params(command: impl Into<String>, working_dir: &Path) -> SpawnCommandP
 
 fn read_exec_log_params(execution_id: impl Into<String>, stream: &str) -> ReadExecLogParams {
     ReadExecLogParams {
+        view: None,
+        select: None,
+        language: None,
+        max_depth: None,
+        byte_offset: None,
         execution_id: execution_id.into(),
         stream: stream.to_string(),
         offset: None,
@@ -602,6 +608,7 @@ fn read_exec_log_params(execution_id: impl Into<String>, stream: &str) -> ReadEx
         head_lines: None,
         tail_lines: None,
         max_output_bytes: None,
+        on_overflow: None,
         line_numbers: None,
     }
 }
@@ -916,6 +923,7 @@ async fn test_sandbox_exec_write_allowed() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -952,6 +960,7 @@ async fn test_sandbox_exec_write_denied_outside_root() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -991,6 +1000,7 @@ async fn test_working_dir_rejected_outside_allowlist() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await;
@@ -1016,6 +1026,7 @@ async fn test_exec_rejects_empty_command() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await;
@@ -1040,6 +1051,7 @@ async fn test_exec_rejects_invalid_env_keys() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(bad_env),
         })
         .await;
@@ -1057,6 +1069,7 @@ async fn test_exec_rejects_invalid_env_keys() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(bad_env2),
         })
         .await;
@@ -1074,6 +1087,7 @@ async fn test_exec_rejects_invalid_env_keys() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(bad_env3),
         })
         .await;
@@ -1112,6 +1126,7 @@ async fn test_exec_basic_command() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1163,6 +1178,7 @@ async fn test_exec_per_call_env_vars() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(extra_env),
         })
         .await
@@ -1234,6 +1250,7 @@ async fn test_sandbox_exec_per_call_env_vars() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(extra_env),
         })
         .await
@@ -1307,6 +1324,7 @@ async fn env_secret_not_leaked_to_child() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1336,6 +1354,7 @@ async fn test_exec_timeout() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1359,6 +1378,7 @@ async fn test_exec_truncation_mentions_log_paths_and_read_exec_log_works() {
 
     let result = server
         .exec_command_impl(ExecCommandParams {
+            on_overflow: None,
             diff: None,
             command: "printf 'out1\nout2\nout3\n'; printf 'err1\nerr2\n' >&2".to_string(),
             working_dir: Some(temp_dir.path().to_string_lossy().to_string()),
@@ -1378,6 +1398,11 @@ async fn test_exec_truncation_mentions_log_paths_and_read_exec_log_works() {
 
     let stdout_read = server
         .read_exec_log_impl(ReadExecLogParams {
+            view: None,
+            select: None,
+            language: None,
+            max_depth: None,
+            byte_offset: None,
             execution_id: execution_id.clone(),
             stream: "stdout".to_string(),
             offset: None,
@@ -1387,6 +1412,7 @@ async fn test_exec_truncation_mentions_log_paths_and_read_exec_log_works() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             line_numbers: None,
         })
         .await
@@ -1398,6 +1424,11 @@ async fn test_exec_truncation_mentions_log_paths_and_read_exec_log_works() {
 
     let stderr_read = server
         .read_exec_log_impl(ReadExecLogParams {
+            view: None,
+            select: None,
+            language: None,
+            max_depth: None,
+            byte_offset: None,
             execution_id,
             stream: "stderr".to_string(),
             offset: None,
@@ -1407,6 +1438,7 @@ async fn test_exec_truncation_mentions_log_paths_and_read_exec_log_works() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             line_numbers: None,
         })
         .await
@@ -1423,6 +1455,11 @@ async fn test_read_exec_log_rejects_invalid_stream() {
 
     let result = server
         .read_exec_log_impl(ReadExecLogParams {
+            view: None,
+            select: None,
+            language: None,
+            max_depth: None,
+            byte_offset: None,
             execution_id: "exec-test".to_string(),
             stream: "invalid".to_string(),
             offset: None,
@@ -1432,6 +1469,7 @@ async fn test_read_exec_log_rejects_invalid_stream() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             line_numbers: None,
         })
         .await;
@@ -1457,6 +1495,7 @@ async fn test_read_exec_log_offset_and_tail_combined() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1468,6 +1507,11 @@ async fn test_read_exec_log_offset_and_tail_combined() {
     // (lines 3..6) → lines 5 and 6.
     let read = server
         .read_exec_log_impl(ReadExecLogParams {
+            view: None,
+            select: None,
+            language: None,
+            max_depth: None,
+            byte_offset: None,
             execution_id,
             stream: "stdout".to_string(),
             offset: Some(3),
@@ -1477,6 +1521,7 @@ async fn test_read_exec_log_offset_and_tail_combined() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             line_numbers: None,
         })
         .await
@@ -1532,6 +1577,7 @@ async fn test_cleanup_log_dir_removes_temp_logs() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1795,6 +1841,7 @@ async fn test_exec_env_special_chars_and_override() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(extra_env),
         })
         .await
@@ -1840,6 +1887,7 @@ async fn test_sandbox_exec_env_special_chars_and_override() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: Some(extra_env),
         })
         .await
@@ -1931,6 +1979,7 @@ async fn test_exec_python_shebang() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -1962,6 +2011,7 @@ async fn test_exec_node_shebang() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -2156,6 +2206,7 @@ async fn test_sandbox_exec_python_shebang() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             env: None,
         })
         .await
@@ -2404,6 +2455,11 @@ async fn test_concurrent_execution_log_isolation() {
 
     let read = |id: String, stream: &str| {
         server.read_exec_log_impl(ReadExecLogParams {
+            view: None,
+            select: None,
+            language: None,
+            max_depth: None,
+            byte_offset: None,
             execution_id: id,
             stream: stream.to_string(),
             offset: None,
@@ -2413,6 +2469,7 @@ async fn test_concurrent_execution_log_isolation() {
             head_lines: None,
             tail_lines: None,
             max_output_bytes: None,
+            on_overflow: None,
             line_numbers: None,
         })
     };
@@ -2530,3 +2587,5 @@ fn diff_schema_offers_the_four_names_or_null() {
         json!(["none", "summary", "files", "full", null])
     );
 }
+
+mod overflow;

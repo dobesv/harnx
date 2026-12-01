@@ -4,6 +4,24 @@
 
 Access is denied when no allow inputs are configured. Read and write permissions are separate; write, exec, and rwx grants also permit reads. Filesystem tools don't execute programs, so exec grants act as read grants here.
 
+
+### Automatic outlines on overflow
+
+Model-facing reads default to `on_overflow: auto`. When ordinary output would be
+truncated, recognizable structured text can become a bounded table of contents
+with original-source IDs, line/byte ranges and exact arguments for selection or
+further outline pages. Content that fits is unchanged. Use
+`on_overflow: head_tail` to keep ordinary truncation, or `outline` to explicitly
+prefer an outline and receive a fallback notice when it is unavailable.
+
+Explicit ranges, grep, head/tail controls, byte paging and structural selections
+disable automatic discovery; combining them with `on_overflow: outline` is an
+argument error. `max_output_bytes` alone still permits automatic discovery.
+Scripts keep their existing text/JSON output contracts. Outlines use whole rows,
+a shallow first page and the full serialized response budget, including notices
+and retrieval instructions. Unsupported, malformed or larger-than-4-MiB sources
+fall back. If even one row cannot fit, no outline is generated.
+
 ## Installation
 
 ```sh
@@ -343,3 +361,19 @@ This mode raises only this server's MCP HTTP request body limit to 140,858,712
 bytes ≈ 134.3 MiB (base64 of 100 MiB plus 1 MiB for the envelope). Other modes keep RMCP's
 default limit. `write_bytes` is absent from default tool lists and the public
 builtin schemas. Pods don't need NATS credentials or a NATS connection.
+
+### Automatic overflow retrieval measurement
+
+`cargo nextest run -p harnx-fs-tools -E 'test(/overflow::evaluation/)' --success-output immediate`
+compares synthetic files with a target hidden in the middle, using a 4096-byte
+initial budget. Both paths use two calls: automatic discovery plus selection,
+or ordinary head/tail followed by expanding content enough to expose the target.
+Counts include serialized model result envelopes and retrieval notices.
+
+| Input | Original bytes | Outline + selected source | Head/tail + expanded content |
+| --- | ---: | ---: | ---: |
+| Minified JSON | 60,051 | about 1,500 | about 64,800 |
+| Markdown report | 54,045 | about 1,400 | about 63,200 |
+
+Exact counts vary with temporary path length. These are deterministic tool byte
+measurements; they do not measure model accuracy, tokens, or end-to-end latency.

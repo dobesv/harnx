@@ -93,8 +93,8 @@ async fn navigate(
 /// Validate combinations before any CID lookup, download or plan rendering.
 pub(crate) fn validate_request(params: &AttachmentReadParams) -> Result<(), String> {
     if !params.is_structural() {
-        return if params.language.is_some() || params.max_depth.is_some() {
-            Err("language and max_depth require view=outline or select".into())
+        return if params.max_depth.is_some() {
+            Err("max_depth requires view=outline or select".into())
         } else {
             Ok(())
         };

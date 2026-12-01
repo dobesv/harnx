@@ -13,6 +13,7 @@ keywords.workspace = true
 fault-injection = []
 
 [dependencies]
+harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }

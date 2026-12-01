@@ -45,6 +45,9 @@ impl BashServer {
         &self,
         params: ReadExecLogParams,
     ) -> Result<CallToolResult, ErrorData> {
+        if super::structural_log::requested(&params) {
+            return self.structural_log(params, true).await;
+        }
         let path = self.open_log(&params).await?;
         let content = read_log(&path).await?;
         let LoadedLog {

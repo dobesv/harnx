@@ -31,7 +31,7 @@ fn owner() -> SessionRef {
 }
 
 #[derive(Default)]
-struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
+pub(crate) struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
 
 #[async_trait::async_trait]
 impl MediaStore for MemoryStore {

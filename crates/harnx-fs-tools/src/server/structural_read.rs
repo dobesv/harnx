@@ -10,6 +10,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+impl ReadFileParams {
+    pub(super) fn is_structural(&self) -> bool {
+        self.view == Some(ReadView::Outline) || self.select.is_some()
+    }
+}
+
 impl FsServer {
     pub(super) async fn structural_read(
         &self,
@@ -22,7 +28,12 @@ impl FsServer {
         if bytes.len() > structure::MAX_SOURCE_BYTES {
             return tool_error("Structural reads are limited to 4 MiB files. Use ordinary content reads or search.");
         }
-        let format = match Format::for_path(path) {
+        let detected = match params.language.as_deref() {
+            Some(name) => harnx_structure::overflow::named_format(name)
+                .ok_or_else(|| "Unsupported language hint".to_string()),
+            None => Format::for_path(path),
+        };
+        let format = match detected {
             Ok(format) => format,
             Err(message) => return tool_error(message),
         };
