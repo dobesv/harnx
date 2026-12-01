@@ -177,6 +177,13 @@ each agent-loop run loads a fresh `Session` from the log (`run_agent_loop_with_n
 script-usage` reports tokens per turn from this field. Keeping a session in memory across turns
 would make the entry cumulative and that report wrong without any test failing.
 
+Trace spans are a third, independent record. Each provider request's `llm_request` span
+(`harnx-engine/src/request_span.rs`) carries that request's own reported usage and cost, including
+failed and cancelled attempts; the `llm_call` span around a call's retries carries none, so totals
+come from summing `llm_request` spans only. Prometheus token and cost metrics are recorded once per
+successful call at the retry wrapper (`record_llm_metrics` in `harnx-runtime/src/client/retry.rs`)
+and don't include failed attempts.
+
 Per-tool-call display usage in `ToolEvent::Update.usage` is also display-only and non-cumulative; it
 replaces on each update and is stored in ACP `_meta.harnx:usage` (`harnx-acp-server/src/event_map.rs:254`,
 `event_map.rs:354-357` for subagent projection).
