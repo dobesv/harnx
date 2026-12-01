@@ -36,10 +36,9 @@ fn signal_group(signal: &str, pid: u32) -> Result<()> {
 /// Test failure must not strand the CLI or the separately grouped wrapper on
 /// macOS, where the kernel does not signal the child when the parent dies.
 struct Invocation<'a> {
-    pipes: ChildPipes,
+    pipes: ChildPipes<'a>,
     gate: &'a GatedNats,
     attempt: usize,
-    reaped: bool,
 }
 
 impl<'a> Invocation<'a> {
@@ -62,10 +61,9 @@ impl<'a> Invocation<'a> {
             .spawn()
             .with_context(|| format!("spawn harnx {args:?}"))?;
         Ok(Self {
-            pipes: pipes_for(child)?,
+            pipes: pipes_for(child, Some(gate))?,
             gate,
             attempt,
-            reaped: false,
         })
     }
 
@@ -77,21 +75,7 @@ impl<'a> Invocation<'a> {
     fn assert_reaped(&mut self) -> Result<u32> {
         let pid = self.gate.started(self.attempt)?;
         assert_process_reaped(pid);
-        self.reaped = true;
         Ok(pid)
-    }
-}
-
-impl Drop for Invocation<'_> {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.pipes.child.kill();
-            let _ = self.pipes.child.wait();
-            for &pid in &self.gate.attempts()[self.attempt..] {
-                // Stop any sleep launched by a stranded broker wrapper.
-                let _ = signal_group("KILL", pid);
-            }
-        }
     }
 }
 

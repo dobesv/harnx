@@ -22,6 +22,7 @@ pub const GATED_NATS_WRAPPER: &str = r#"#!/bin/sh
 set -eu
 root=${0%/*}
 if [ "$1" = --version ]; then exec "$root/real/nats-server" "$@"; fi
+printf '%s %s\n' "$PPID" "$$" >> "$root/parents"
 printf '%s\n' "$$" >> "$root/starts"
 trap 'exit 0' TERM
 while [ ! -f "$root/go" ]; do sleep 0.025; done
@@ -102,6 +103,21 @@ impl GatedNats {
             .unwrap_or_default()
             .lines()
             .map(|pid| pid.parse().expect("wrapper PID"))
+            .collect()
+    }
+
+    /// Only this CLI's broker children: several invocations can share the
+    /// fixture, so cleanup must not signal another invocation's broker.
+    pub fn children_of(&self, parent: u32) -> Vec<u32> {
+        std::fs::read_to_string(self.fixture.path().join("parents"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (owner, child) = line.split_once(' ')?;
+                (owner.parse::<u32>().ok()? == parent)
+                    .then(|| child.parse().ok())
+                    .flatten()
+            })
             .collect()
     }
 
@@ -663,7 +679,14 @@ pub fn wait_for_exit(
             return Ok(status);
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            if let Err(error) = child.kill() {
+                // It may have exited between try_wait and kill. Poll once
+                // more so that race still reaps it rather than losing a zombie.
+                if child.try_wait()?.is_none() {
+                    return Err(error).context("kill timed-out child");
+                }
+            }
+            child.wait().context("reap timed-out child")?;
             anyhow::bail!("child did not exit within {:?}", budget);
         }
         std::thread::sleep(Duration::from_millis(50));
