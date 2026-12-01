@@ -41,7 +41,7 @@ class ReviewStateTests(unittest.TestCase):
     def write(self, path, text):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(text.encode("utf-8"))
 
     def snapshot(self, **overrides):
         return review.capture({"worktree": str(self.repo), "base": self.base, **overrides})
@@ -68,10 +68,12 @@ class ReviewStateTests(unittest.TestCase):
         self.write("staged.py", "staged\n")
         self.git("add", "staged.py")
         self.write("code.py", "dirty\n")
-        self.write("space\nand quote'.py", "new\n")
+        # Windows rejects control characters in file names; retain spaces and quotes there.
+        unusual = "space\nand quote'.py" if os.name == "posix" else "space and quote'.py"
+        self.write(unusual, "new\n")
         snapshot = self.snapshot()
         self.assertEqual({f["path"] for f in snapshot["files"]},
-                         {"committed.py", "staged.py", "code.py", "space\nand quote'.py"})
+                         {"committed.py", "staged.py", "code.py", unusual})
         (self.repo / "code.py").unlink()
         deleted = next(f for f in self.snapshot()["files"] if f["path"] == "code.py")
         self.assertEqual(deleted["versions"]["new"]["kind"], "absent")
