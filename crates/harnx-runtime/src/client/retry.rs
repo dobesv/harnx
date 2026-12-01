@@ -8,11 +8,16 @@ use std::sync::Arc;
 
 use harnx_client::ClientConfig;
 use harnx_core::model::Model;
+use harnx_engine::llm_call::LlmCallScope;
 use harnx_engine::retry::{CallFuture, TurnContext};
 
 #[cfg(test)]
 #[path = "retry/fallback_tests.rs"]
 mod fallback_tests;
+
+#[cfg(test)]
+#[path = "retry/span_tests.rs"]
+mod span_tests;
 
 pub use harnx_core::retry_config::ModelCooldownMap;
 
@@ -191,7 +196,9 @@ where
     // can be cheaply cloned into each per-attempt future.
     let call_fn = Arc::new(call_fn);
     let config_for_closure: GlobalConfig = config.clone();
-    let result = harnx_engine::retry::call_with_retry_and_fallback_custom(
+    let llm_call = open_llm_call(input, config);
+    let aborted = abort_signal.clone();
+    let retry = harnx_engine::retry::call_with_retry_and_fallback_custom(
         input,
         &turn_ctx,
         abort_signal,
@@ -210,13 +217,35 @@ where
                 call_fn(input, client, &config_owned, abort).await
             })
         },
-    )
-    .await?;
+    );
+    let result = llm_call.run(retry).await;
+    // After a fallback the agent holds the model that answered.
+    llm_call.finish(
+        Some(input.agent().model().id().as_str()),
+        result.as_ref().err(),
+        aborted.aborted(),
+    );
+    let result = result?;
 
     let agent = input.agent();
     record_llm_metrics(agent.name(), agent.model(), &result.3, &turn_ctx.clients);
 
     Ok(result)
+}
+
+/// Open the tracing scope for one logical model call: its provider requests
+/// are numbered within it and carry its session and agent.
+fn open_llm_call(input: &Input, config: &GlobalConfig) -> Arc<LlmCallScope> {
+    let session_id = config
+        .read()
+        .session
+        .as_ref()
+        .map(|session| session.id().to_owned());
+    LlmCallScope::new(
+        harnx_engine::llm_call::current_purpose(),
+        session_id,
+        Some(input.agent().name().to_owned()),
+    )
 }
 
 async fn default_call_fn(
