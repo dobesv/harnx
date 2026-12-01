@@ -63,16 +63,34 @@ Substring and regex matches are spelled `test(~name)` and `test(/regex/)`.
 exits 0 — the same false green as above, so prefer the regex form unless the
 filter is exact.
 
-CI uses the same selection on pull requests and runs the whole suite on
-`main`. Mergify's merge queue tests its batches as ordinary pull requests, so
-it uses the selection too: a missing edge, or a test only the whole suite
-runs, first fails on `main`. CI skips the build and tests entirely when every changed file is on the
+Linux CI uses the same selection on pull requests. macOS and Windows intersect
+it with the nextest expression in `.config/ci-platform.filter`:
+filesystem/path/permission semantics, processes/signals/stdio, shells and
+sandboxes, native credentials, terminal APIs, the embedded VM, and shipped
+config/fixture loading. Every OS uses the same `ci` profile's retries, test
+groups and timeouts. Portable provider/protocol/state-machine tests run on Linux;
+`main` and `merge_group` events run the whole suite on every OS. Mergify's merge
+queue tests its batches as ordinary pull requests, so it uses the reduced selection
+too: a missing edge or platform suite first fails on `main`.
+
+When adding a test that exercises an OS boundary, keep its package/module in
+`.config/ci-platform.filter`, even if it has no explicit `#[cfg]` branch: Rust's
+path and process APIs and file-backed fixtures can behave differently themselves.
+An affected package with no platform tests may legitimately select no tests.
+To inspect or run the platform selection locally:
+
+```sh
+cargo nextest list --workspace --profile ci -E "$(cat .config/ci-platform.filter)"
+cargo nextest run --workspace --profile ci -E "$(cat .config/ci-platform.filter)"
+```
+
+CI skips the build and tests entirely when every changed file is on the
 exclusion list in `.github/workflows/ci.yaml` (web, changesets, READMEs,
 release workflows), which the first path rule in `.config/affected.toml`
 mirrors. A test that starts reading one of those paths must take it off both.
 
 CI compiles each OS once, with `cargo nextest archive --workspace`, and
-splits the selected tests between several jobs that run them from the archive
+splits the selected tests between jobs that run them from the archive
 without a compiler (`.github/workflows/ci-rust.yaml`; a failure shows under
 `<OS> / Test (k/N)`). The test jobs unpack the test binaries and the
 workspace bins into the checkout's own `target/debug`, so the usual ways of
@@ -83,6 +101,14 @@ from the build directory is there, so a test that reads another file under
 `target/` or runs cargo to build something passes locally and fails in CI. Only xtask's tests may run cargo, and the test jobs
 fetch crates for them alone; a new test that runs `cargo metadata` needs its
 package added to that step's condition.
+
+macOS CI stays on ARM (`macos-latest`), with one test partition on pull requests
+to reduce runner provisioning requests; full-suite runs use two partitions.
+If a job is cancelled with no steps and `runner_id: 0`, inspect its check-run
+annotations (`gh api repos/dobesv/harnx/check-runs/<job-id>/annotations`).
+"The job was not acquired by Runner" together with a macOS ARM capacity notice
+means runner provisioning failed. Increasing `timeout-minutes` cannot extend
+that wait: it controls job execution, already defaulting to 360 minutes.
 
 **Use `cargo nextest`, never `cargo test`.** Tests rely on nextest's per-test
 process isolation; `cargo test` shares one process and produces spurious
