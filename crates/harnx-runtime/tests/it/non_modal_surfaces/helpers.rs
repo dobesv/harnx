@@ -217,9 +217,11 @@ pub(super) async fn subscribe_control_commands(
             }
         }
     });
-    // The subscription must be live before the submissions spawn, or an
-    // early command could slip past the count.
-    fixture.client.flush().await?;
+    // A broker round trip on this connection proves SUB was processed before
+    // submissions spawn. flush() only writes bytes and can miss early commands.
+    let mut observer = async_nats::jetstream::new(fixture.client.clone());
+    observer.set_timeout(CI_SAFE_TIMEOUT);
+    observer.query_account().await?;
     Ok(count)
 }
 
