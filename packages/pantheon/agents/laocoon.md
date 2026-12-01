@@ -7,7 +7,7 @@ model_fallbacks:
 - claude:claude-opus-5-5:xhigh
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reviewer
-compress_threshold: 200000
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
