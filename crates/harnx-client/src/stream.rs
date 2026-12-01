@@ -5,9 +5,12 @@ use harnx_core::loop_guard::{OutputChannel, OutputRepeatDetector, RepetitiveOutp
 use anyhow::{anyhow, bail, Context, Result};
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
+use parking_lot::Mutex;
 use reqwest::RequestBuilder;
 use reqwest_eventsource::{Error as EventSourceError, Event, RequestBuilderExt};
 use serde_json::Value;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -18,6 +21,36 @@ pub struct StreamingUsage {
     pub cache_write_tokens: Option<u64>,
 }
 
+impl StreamingUsage {
+    /// Fill in the fields `newer` reports, keeping the rest.
+    pub fn merge(&mut self, newer: StreamingUsage) {
+        self.input_tokens = newer.input_tokens.or(self.input_tokens);
+        self.output_tokens = newer.output_tokens.or(self.output_tokens);
+        self.cached_tokens = newer.cached_tokens.or(self.cached_tokens);
+        self.cache_write_tokens = newer.cache_write_tokens.or(self.cache_write_tokens);
+    }
+}
+
+/// What a stream has produced so far that telemetry needs: the usage the
+/// provider reported and when the first output arrived.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamProgress {
+    pub usage: StreamingUsage,
+    pub first_output_at: Option<Instant>,
+}
+
+/// A stream's [`StreamProgress`], readable by others while the stream runs.
+/// Telemetry holds a clone so a request whose future is dropped mid-stream
+/// can still record what had arrived.
+#[derive(Debug, Clone, Default)]
+pub struct SharedProgress(Arc<Mutex<StreamProgress>>);
+
+impl SharedProgress {
+    pub fn get(&self) -> StreamProgress {
+        *self.0.lock()
+    }
+}
+
 pub struct SseHandler {
     sender: UnboundedSender<SseEvent>,
     abort_signal: AbortSignal,
@@ -25,10 +58,10 @@ pub struct SseHandler {
     thought_buffer: String,
     thought_closed: bool,
     tool_calls: Vec<ToolCall>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cached_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
+    progress: SharedProgress,
+    /// Whether any answer, thought or tool call has arrived, so only the
+    /// first takes the progress lock.
+    output_seen: bool,
     // One detector per channel; `None` when loop_detection.output is off.
     answer_guard: Option<OutputRepeatDetector>,
     thought_guard: Option<OutputRepeatDetector>,
@@ -43,10 +76,8 @@ impl SseHandler {
             thought_buffer: String::new(),
             thought_closed: false,
             tool_calls: Vec::new(),
-            input_tokens: None,
-            output_tokens: None,
-            cached_tokens: None,
-            cache_write_tokens: None,
+            progress: SharedProgress::default(),
+            output_seen: false,
             answer_guard: Some(OutputRepeatDetector::default()),
             thought_guard: Some(OutputRepeatDetector::default()),
         }
@@ -70,6 +101,7 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return Ok(());
         }
+        self.mark_output();
         let prefix = if !self.thought_buffer.is_empty() && !self.thought_closed {
             self.thought_closed = true;
             "\n</think>\n\n"
@@ -108,6 +140,7 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return Ok(());
         }
+        self.mark_output();
         let prefix = if self.thought_buffer.is_empty() {
             "<think>\n"
         } else {
@@ -166,8 +199,28 @@ impl SseHandler {
                 .sender
                 .send(SseEvent::Text("\n</think>\n\n".to_string()));
         }
+        self.mark_output();
         self.tool_calls.push(call);
         Ok(())
+    }
+
+    fn mark_output(&mut self) {
+        if !self.output_seen {
+            self.output_seen = true;
+            self.progress.0.lock().first_output_at = Some(Instant::now());
+        }
+    }
+
+    /// A handle that keeps reading this stream's progress, even after the
+    /// handler itself is out of reach.
+    pub fn shared_progress(&self) -> SharedProgress {
+        self.progress.clone()
+    }
+
+    /// The usage the provider has reported so far. Fields it never reported
+    /// stay `None`, unlike the zeros [`take`](Self::take) fills in.
+    pub fn usage(&self) -> StreamingUsage {
+        self.progress.get().usage
     }
 
     pub fn abort(&self) -> AbortSignal {
@@ -207,16 +260,17 @@ impl SseHandler {
         if self.abort_signal.aborted() {
             return;
         }
-        self.input_tokens = usage.input_tokens.or(self.input_tokens);
-        self.output_tokens = usage.output_tokens.or(self.output_tokens);
-        self.cached_tokens = usage.cached_tokens.or(self.cached_tokens);
-        self.cache_write_tokens = usage.cache_write_tokens.or(self.cache_write_tokens);
+        self.progress.0.lock().usage.merge(usage);
     }
 
     pub fn take(self) -> (String, Option<String>, Vec<ToolCall>, CompletionTokenUsage) {
-        let mut usage =
-            CompletionTokenUsage::new(self.input_tokens, self.output_tokens, self.cached_tokens);
-        usage.cache_write_tokens = self.cache_write_tokens.unwrap_or_default();
+        let reported = self.usage();
+        let mut usage = CompletionTokenUsage::new(
+            reported.input_tokens,
+            reported.output_tokens,
+            reported.cached_tokens,
+        );
+        usage.cache_write_tokens = reported.cache_write_tokens.unwrap_or_default();
         let thought = if self.thought_buffer.is_empty() {
             None
         } else {

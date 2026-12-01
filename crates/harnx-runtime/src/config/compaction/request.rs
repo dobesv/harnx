@@ -99,7 +99,7 @@ pub(crate) async fn fetch_summary(
     let mut input = Input::new(String::new(), (String::new(), vec![]), agent);
     input.with_session = false;
     input.with_agent = true;
-    let (text, _, _, _) = crate::client::retry::call_with_retry_and_fallback_custom(
+    let call = crate::client::retry::call_with_retry_and_fallback_custom(
         &mut input,
         config,
         crate::utils::create_abort_signal(),
@@ -112,6 +112,10 @@ pub(crate) async fn fetch_summary(
                     .await
             })
         },
+    );
+    let (text, _, _, _) = harnx_engine::llm_call::with_purpose(
+        harnx_engine::llm_call::LlmCallPurpose::COMPACTION,
+        call,
     )
     .await?;
     Ok(strip_think_tag(&text).into_owned())
