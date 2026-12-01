@@ -46,6 +46,7 @@ use crate::client::{
     SseHandler, ToolCall,
 };
 use crate::config::{Config, ConfigLock, GlobalConfig};
+use harnx_client::StreamingUsage;
 
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -129,6 +130,9 @@ pub enum MockResponseEvent {
     /// Return an error during streaming (for testing error scenarios).
     /// Uses `Arc<Error>` since `anyhow::Error` is not `Clone`.
     Error(Arc<anyhow::Error>),
+    /// Usage the provider reports, as a streaming usage chunk or the
+    /// non-streaming response's token counts.
+    Usage(StreamingUsage),
 }
 
 impl MockResponseEvent {
@@ -153,9 +157,29 @@ impl MockResponseEvent {
             Self::Error(err) => {
                 return Err(rebuild_anyhow_chain(err));
             }
+            Self::Usage(usage) => {
+                handler.set_usage(*usage);
+                apply_usage(output, usage);
+            }
         }
         Ok(())
     }
+}
+
+/// Merge a usage report into the non-streaming output, as a provider's later
+/// usage chunk fills in what earlier ones left out.
+fn apply_usage(output: &mut ChatCompletionsOutput, usage: &StreamingUsage) {
+    let mut total = StreamingUsage {
+        input_tokens: output.input_tokens,
+        output_tokens: output.output_tokens,
+        cached_tokens: output.cached_tokens,
+        cache_write_tokens: output.cache_write_tokens,
+    };
+    total.merge(*usage);
+    output.input_tokens = total.input_tokens;
+    output.output_tokens = total.output_tokens;
+    output.cached_tokens = total.cached_tokens;
+    output.cache_write_tokens = total.cache_write_tokens;
 }
 
 /// A single turn in a mock conversation.
@@ -197,6 +221,7 @@ impl MockTurn {
                 MockResponseEvent::Error(err) => {
                     return Err(rebuild_anyhow_chain(err));
                 }
+                MockResponseEvent::Usage(usage) => apply_usage(&mut output, usage),
             }
         }
         Ok(output)
@@ -270,6 +295,13 @@ impl MockTurnBuilder {
         self.turn
             .events
             .push(MockResponseEvent::Error(Arc::new(error)));
+        self
+    }
+
+    /// Report token usage at this point in the response.
+    // qual:test_helper
+    pub fn add_usage(mut self, usage: StreamingUsage) -> Self {
+        self.turn.events.push(MockResponseEvent::Usage(usage));
         self
     }
 
