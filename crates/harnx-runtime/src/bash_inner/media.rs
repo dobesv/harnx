@@ -370,4 +370,4 @@ fn invalid(message: &'static str) -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

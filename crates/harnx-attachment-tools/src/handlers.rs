@@ -31,6 +31,9 @@ const TEXT_MIME_TYPES: &[&str] = &[
     "text/csv",
     "text/yaml",
     "application/json",
+    "application/typescript",
+    "application/x-rust",
+    "application/x-python",
     "application/xml",
     "application/yaml",
     "application/x-yaml",
@@ -42,6 +45,8 @@ const TEXT_MIME_TYPES: &[&str] = &[
 pub struct AttachmentReadParams {
     /// The cid: URL to read.
     pub url: String,
+    #[serde(default)]
+    pub on_overflow: Option<harnx_structure::overflow::OverflowMode>,
     /// Read content (default) or a structural outline.
     #[serde(default)]
     pub view: Option<AttachmentView>,
@@ -139,6 +144,10 @@ pub async fn attachment_read(
         )]));
     }
 
+    let overflow = match crate::overflow::policy(&params, style) {
+        Ok(mode) => mode,
+        Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+    };
     if let Err(message) = crate::structural_read::validate_request(&params) {
         return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
     }
@@ -159,6 +168,9 @@ pub async fn attachment_read(
 
     if params.is_structural() {
         return crate::structural_read::read(resolved, &params, style).await;
+    }
+    if let Some(result) = crate::overflow::read(&resolved, &params, overflow).await {
+        return Ok(result);
     }
     content_attachment_result(resolved, params, style)
 }
@@ -197,7 +209,7 @@ fn content_attachment_result(
 }
 
 /// Normalize MIME type by extracting base type (before any parameters like charset).
-fn normalize_mime_base(mime: &str) -> String {
+pub(crate) fn normalize_mime_base(mime: &str) -> String {
     mime.split(';')
         .next()
         .map(|s| s.trim().to_lowercase())
@@ -479,7 +491,7 @@ fn create_success_result(url: &str, mime_type: &str, style: ResultStyle) -> Call
 }
 
 /// Check if a MIME type is text-like (suitable for text/block output).
-fn is_text_mime(mime: &str) -> bool {
+pub(crate) fn is_text_mime(mime: &str) -> bool {
     let lower = mime.to_lowercase();
     lower.starts_with("text/") || TEXT_MIME_TYPES.iter().any(|t| lower == *t)
 }

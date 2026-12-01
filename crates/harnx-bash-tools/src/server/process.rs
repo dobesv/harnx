@@ -125,12 +125,17 @@ fn exit_summary(execution_id: &str, kind: ExitKind, exit_code: i32) -> String {
 }
 
 struct WaitOutput {
+    sources: [String; 2],
     streams_block: String,
     total_lines: usize,
     total_bytes: usize,
 }
 
 fn compile_wait_grep(options: &WaitOptions) -> Result<Option<Regex>, ErrorData> {
+    super::overflow::policy(
+        options.on_overflow,
+        options.head_lines.is_some() || options.tail_lines.is_some() || options.grep.is_some(),
+    )?;
     options
         .grep
         .as_deref()
@@ -345,9 +350,16 @@ impl BashServer {
             grep_regex,
             diff,
         } = report;
-        let output =
+        let mut output =
             Self::read_wait_output(execution_id, entry, options, grep_regex.as_ref()).await;
-        Ok(match exit {
+        let sources = std::mem::take(&mut output.sources);
+        let fallback = output.streams_block.clone();
+        let marker = format!("harnx-streams-{}", uuid::Uuid::new_v4());
+        output.streams_block = marker.clone();
+        let complete = exit.as_ref().is_some_and(|ended| {
+            !ended.timed_out && ended.signal.is_none() && ended.wait_error.is_none()
+        });
+        let result = match exit {
             Some(exit) => {
                 let kind = entry.exit_kind(&exit);
                 let ctx = entry.exit_result_ctx(execution_id, exit, output);
@@ -355,7 +367,30 @@ impl BashServer {
                     .await
             }
             None => Self::build_wait_running_result(execution_id, entry, waited, output),
-        })
+        };
+        let opts = Self::truncate_opts_from(
+            options.head_lines,
+            options.tail_lines,
+            options.max_output_bytes,
+        );
+        let mode = super::overflow::policy(
+            options.on_overflow,
+            options.head_lines.is_some() || options.tail_lines.is_some() || options.grep.is_some(),
+        )?;
+        Ok(super::overflow::present(
+            result,
+            super::overflow::Report {
+                marker: &marker,
+                fallback: &fallback,
+                stdout: &sources[0],
+                stderr: &sources[1],
+                execution_id,
+                mode,
+                complete,
+                opts: &opts,
+            },
+        )
+        .await)
     }
 
     // Single output-reading path shared by the exit and running results:
@@ -391,6 +426,7 @@ impl BashServer {
                 }),
             );
         WaitOutput {
+            sources: [stdout_content, stderr_content],
             streams_block,
             total_lines: stdout_lines + stderr_lines,
             total_bytes: stdout_bytes_len + stderr_bytes_len,

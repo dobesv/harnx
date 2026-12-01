@@ -4,7 +4,7 @@
 use super::{BashServer, ErrorData, Path, PathBuf, ReadExecLogParams};
 
 /// Lines a read returns when the call names no `limit`.
-const DEFAULT_LOG_LIMIT: usize = 200;
+pub(super) const DEFAULT_LOG_LIMIT: usize = 200;
 
 /// The numbered lines a read selected and the notices that came with them.
 pub(crate) type SelectedLines = (Vec<(usize, String)>, Vec<String>);

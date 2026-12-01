@@ -448,8 +448,8 @@ impl FsServer {
         params
             .line_numbers
             .get_or_insert(style == ResultStyle::Model);
+        let overflow = super::overflow::policy(&params, style)?;
         let path = validate_path(&params.path, &self.allowlist).map_err(invalid_params)?;
-
         let metadata = std::fs::metadata(&path)
             .map_err(|err| internal_error(format!("cannot access '{}': {err}", params.path)))?;
 
@@ -492,7 +492,10 @@ impl FsServer {
             return tool_error(format!("'{}' appears to be a binary file.", params.path));
         }
 
-        Self::read_text_result(&bytes, &params, style)
+        super::overflow::read(&path, &bytes, &params, overflow)
+            .await
+            .map(Ok)
+            .unwrap_or_else(|| Self::read_text_result(&bytes, &params, style))
     }
 
     // qual:allow(iosp) — Read orchestration preserves the existing common selection pipeline for both result styles.

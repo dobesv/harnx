@@ -99,7 +99,7 @@ pub(crate) fn pending_schema() -> Value {
 }
 
 pub(crate) fn read_log_schema() -> Value {
-    object_of(vec![
+    let mut schema = object_of(vec![
         ("text", output_field("string", "the log lines read")),
         ("notes", notes()),
         (
@@ -119,5 +119,22 @@ pub(crate) fn read_log_schema() -> Value {
             "total_lines",
             output_field("integer", "lines in the whole log"),
         ),
-    ])
+    ]);
+    for (key, kind) in [
+        ("language", "string"),
+        ("snapshot", "string"),
+        ("parse_complete", "boolean"),
+        ("complete", "boolean"),
+        ("total_entries", "integer"),
+        ("omitted_entries", "integer"),
+        ("cache_hit", "boolean"),
+        ("selected_id", "string"),
+    ] {
+        schema["properties"][key] = output_field(kind, "structural log read metadata");
+    }
+    schema["properties"]["entries"] = json!({"type":"array","items":{"type":"object"}});
+    schema["properties"]["next_offset"] = output_nullable_field("integer", "next outline row");
+    schema["properties"]["next_byte_offset"] =
+        output_nullable_field("integer", "byte continuation relative to selected source");
+    schema
 }

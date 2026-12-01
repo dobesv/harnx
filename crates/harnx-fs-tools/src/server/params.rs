@@ -6,6 +6,10 @@ use super::*;
 pub struct ReadFileParams {
     pub path: String,
     #[serde(default)]
+    pub on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
     pub offset: Option<usize>,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -40,12 +44,6 @@ pub struct ReadFileParams {
 pub enum ReadView {
     Content,
     Outline,
-}
-
-impl ReadFileParams {
-    pub(super) fn is_structural(&self) -> bool {
-        self.view == Some(ReadView::Outline) || self.select.is_some()
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -112,6 +110,8 @@ impl JsonSchema for ReadFileParams {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let path = generator.subschema_for::<String>();
+        let on_overflow = rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]});
+        let language = generator.subschema_for::<Option<String>>();
         let offset = generator.subschema_for::<Option<usize>>();
         let limit = generator.subschema_for::<Option<usize>>();
         let tail = generator.subschema_for::<Option<usize>>();
@@ -127,6 +127,8 @@ impl JsonSchema for ReadFileParams {
         object_schema_with_desc(
             vec![
                 ("path", "Absolute path to the file to read. Prefer this tool over shell commands like sed, cat, head, tail for reading files. If the path is an image file (PNG/JPEG/GIF/WebP), it is returned as viewable image content.", path),
+                ("on_overflow", "Model-facing overflow policy: auto (default), head_tail or outline. Explicit selections disable auto; outline conflicts with them. Scripts keep source text.", on_overflow),
+                ("language", "Parser hint for outlines/overflow: markdown, rust, typescript, tsx, python, json or yaml. Also supports files with unknown extensions.", language),
                 ("offset", "Start reading at this line number (1-indexed). Use to read a specific line range instead of `sed -n 'N,Mp'`.", offset),
                 ("limit", "Maximum number of lines to return from offset. Combine with offset to read a range.", limit),
                 ("tail", "Return only the last N lines of the file. Can be combined with offset to tail from a starting line (skip to offset, then take the last N lines after it).", tail),

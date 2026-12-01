@@ -54,6 +54,7 @@ mod handler;
 mod handlers;
 mod lifecycle;
 mod log_read;
+mod overflow;
 mod params;
 mod process;
 mod protocol_reader;
@@ -62,6 +63,7 @@ mod retention;
 mod script_log;
 mod script_pending;
 mod script_result;
+mod structural_log;
 mod supervisor;
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests;

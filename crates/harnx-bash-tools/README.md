@@ -238,6 +238,35 @@ These defaults apply to:
 
 Set `max_output_bytes`, `head_lines`, or `tail_lines` explicitly to adjust the byte cap or line window.
 
+Model-facing `exec`, `spawn.wait`, `wait`, `status` and `read_exec_log` default to
+`on_overflow: auto`: complete recognizable JSON, Markdown or explicit-document
+YAML may return a bounded table of contents instead of truncated streams.
+`head_tail` opts out; `outline` explicitly prefers discovery. Explicit head/tail,
+grep or log ranges disable auto and conflict with an explicit outline policy.
+`max_output_bytes` alone remains a budget. Scripts, templates without a guaranteed
+log tool, and JSONL protocols keep their existing output contracts. They do
+not advertise the built-in overflow policy argument.
+
+An automatic outline's **whole serialized result**, including status, stderr
+diagnostic tails and recovery arguments, fits the requested byte budget (at most
+120 KiB). Unsupported, mixed, malformed, capture-limited or too-large content
+falls back to ordinary truncation. Tiny budgets cannot produce an outline and
+keep the existing protocol/marker minimum. Exit status remains authoritative.
+
+Use `read_exec_log` with `execution_id`, `stream` and either `view: outline` or
+`select: <entry ID>` to navigate retained originals without rerunning a command.
+An explicit `language` hint supports Markdown, Rust, TypeScript/TSX, Python,
+JSON and YAML. Outline pages take `offset`, `limit` and `max_depth`; selected
+source takes `offset`/`limit` or a relative `byte_offset` and `max_output_bytes`.
+`line_numbers` defaults to true for model calls and false for scripts.
+
+The in-process `bash` tool also supports this policy for successful completely
+captured output when session attachment storage is available. Its outline names
+a retained `cid:` and a read-only `/attachments/` path; use attachment selection
+when available or binary byte-range reads through Bash's Python VFS. Failed or
+capture-truncated scripts retain ordinary diagnostics and truncation.
+
+
 When template output is truncated, the hint lists only output controls:
 
 ```

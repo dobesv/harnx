@@ -23,6 +23,8 @@ pub(crate) struct ExecCommandParams {
     #[serde(default)]
     pub(crate) max_output_bytes: Option<usize>,
     #[serde(default)]
+    pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
     pub(crate) env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub(crate) diff: Option<DiffLevel>,
@@ -49,6 +51,7 @@ impl JsonSchema for ExecCommandParams {
                 ("head_lines", HEAD_LINES_DESCRIPTION, head_lines),
                 ("tail_lines", TAIL_LINES_DESCRIPTION, tail_lines),
                 ("max_output_bytes", MAX_OUTPUT_BYTES_DESCRIPTION, max_output_bytes),
+                ("on_overflow", "Model overflow: auto (default), head_tail, outline. Explicit selections disable auto; scripts retain original streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
                 ("env", "Additional environment variables for the command. Merged on top of the server's environment; per-call overrides only.", env),
                 ("diff", DIFF_DESCRIPTION, diff_schema()),
             ],
@@ -61,6 +64,16 @@ impl JsonSchema for ExecCommandParams {
 pub(crate) struct ReadExecLogParams {
     pub(crate) execution_id: String,
     pub(crate) stream: String,
+    #[serde(default)]
+    pub(crate) view: Option<String>,
+    #[serde(default)]
+    pub(crate) select: Option<String>,
+    #[serde(default)]
+    pub(crate) language: Option<String>,
+    #[serde(default)]
+    pub(crate) max_depth: Option<usize>,
+    #[serde(default)]
+    pub(crate) byte_offset: Option<usize>,
     #[serde(default)]
     pub(crate) offset: Option<usize>,
     #[serde(default)]
@@ -75,6 +88,8 @@ pub(crate) struct ReadExecLogParams {
     pub(crate) tail_lines: Option<usize>,
     #[serde(default)]
     pub(crate) max_output_bytes: Option<usize>,
+    #[serde(default)]
+    pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
     #[serde(default)]
     pub(crate) line_numbers: Option<bool>,
 }
@@ -103,6 +118,12 @@ impl JsonSchema for ReadExecLogParams {
                     execution_id,
                 ),
                 ("stream", "'stdout' or 'stderr'.", stream),
+                ("view", "content (default) or outline of retained log text", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["content","outline",null]})),
+                ("select", "Read original retained source by outline ID or qualified section/symbol/data path", generator.subschema_for::<Option<String>>()),
+                ("language", "Parser hint: markdown, rust, typescript, tsx, python, json or yaml", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["markdown","rust","typescript","tsx","python","json","yaml",null]})),
+                ("max_depth", "Outline nesting depth", generator.subschema_for::<Option<usize>>()),
+                ("byte_offset", "Continue within selected original source at this UTF-8 byte offset", generator.subschema_for::<Option<usize>>()),
+                ("on_overflow", "Model overflow: auto (default), head_tail or outline", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
                 (
                     "offset",
                     "Skip the first N lines of the log (1-indexed).",
@@ -201,6 +222,8 @@ pub(crate) struct WaitOptions {
     #[serde(default)]
     pub(crate) max_output_bytes: Option<usize>,
     #[serde(default)]
+    pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
     pub(crate) grep: Option<String>,
 }
 
@@ -261,6 +284,7 @@ impl WaitOptions {
             ("head_lines", "Return only the first N lines of output. Prefer this over post-processing with head.", head_lines),
             ("tail_lines", "Return only the last N lines of output. Prefer this over post-processing with tail.", tail_lines),
             ("max_output_bytes", "Truncate output to this many bytes. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.", max_output_bytes),
+            ("on_overflow", "Model overflow: auto (default), head_tail, outline. Explicit selections disable auto; scripts retain streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
             ("grep", "Filter output lines by regex.", grep),
         ]
     }
@@ -293,6 +317,8 @@ pub(crate) struct WaitParams {
     #[serde(default)]
     pub(crate) max_output_bytes: Option<usize>,
     #[serde(default)]
+    pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
     pub(crate) grep: Option<String>,
     #[serde(default)]
     pub(crate) diff: Option<DiffLevel>,
@@ -306,6 +332,7 @@ impl WaitParams {
             head_lines: self.head_lines,
             tail_lines: self.tail_lines,
             max_output_bytes: self.max_output_bytes,
+            on_overflow: self.on_overflow,
             grep: self.grep.clone(),
         }
     }
@@ -352,6 +379,8 @@ pub(crate) struct StatusParams {
     #[serde(default)]
     pub(crate) max_output_bytes: Option<usize>,
     #[serde(default)]
+    pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
     pub(crate) grep: Option<String>,
     #[serde(default)]
     pub(crate) diff: Option<DiffLevel>,
@@ -364,6 +393,7 @@ impl StatusParams {
             head_lines: self.head_lines,
             tail_lines: self.tail_lines,
             max_output_bytes: self.max_output_bytes,
+            on_overflow: self.on_overflow,
             grep: self.grep.clone(),
             ..WaitOptions::default()
         }

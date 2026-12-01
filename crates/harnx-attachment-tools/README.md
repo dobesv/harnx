@@ -2,6 +2,24 @@
 
 `harnx-attachment-tools` is a native toolset server for reading and storing NATS-backed media and plan documents using canonical `cid:` URLs.
 
+
+### Automatic outlines on overflow
+
+Model-facing reads default to `on_overflow: auto`. When ordinary output would be
+truncated, recognizable structured text can become a bounded table of contents
+with original-source IDs, line/byte ranges and exact arguments for selection or
+further outline pages. Content that fits is unchanged. Use
+`on_overflow: head_tail` to keep ordinary truncation, or `outline` to explicitly
+prefer an outline and receive a fallback notice when it is unavailable.
+
+Explicit ranges, grep, head/tail controls, byte paging and structural selections
+disable automatic discovery; combining them with `on_overflow: outline` is an
+argument error. `max_output_bytes` alone still permits automatic discovery.
+Scripts keep their existing text/JSON output contracts. Outlines use whole rows,
+a shallow first page and the full serialized response budget, including notices
+and retrieval instructions. Unsupported, malformed or larger-than-4-MiB sources
+fall back. If even one row cannot fit, no outline is generated.
+
 ## Run
 
 ```yaml

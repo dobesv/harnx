@@ -451,8 +451,11 @@ async fn invalid_options_are_rejected_before_resolving_a_missing_cid() {
     };
     let missing = media_url(HASH_A);
     for (args, expected) in [
-        (json!({"language":"rust"}), "require view=outline or select"),
-        (json!({"max_depth":1}), "require view=outline or select"),
+        (
+            json!({"on_overflow":"outline","head_lines":1}),
+            "cannot combine",
+        ),
+        (json!({"max_depth":1}), "requires view=outline or select"),
         (
             json!({"view":"outline", "max_output_bytes":0}),
             "must be positive",

@@ -387,6 +387,7 @@ async fn running_and_completed_wait_share_grep_and_line_truncation() {
             output.to_string()
         };
         let options = WaitOptions {
+            on_overflow: None,
             forever: None,
             seconds: Some(if running { 1 } else { 5 }),
             head_lines: Some(1),
@@ -615,6 +616,7 @@ async fn spawn_wait_preserves_snapshot_diffs_on_completion_and_after_expiry() {
 
 pub(super) fn status_params(execution_id: &str) -> StatusParams {
     StatusParams {
+        on_overflow: None,
         diff: None,
         execution_id: execution_id.to_owned(),
         head_lines: None,
@@ -630,6 +632,7 @@ pub(super) fn wait_params_with(
     options: WaitOptions,
 ) -> WaitParams {
     WaitParams {
+        on_overflow: None,
         diff: None,
         execution_id: execution_id.into(),
         seconds: options.seconds,

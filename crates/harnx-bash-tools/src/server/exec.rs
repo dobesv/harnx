@@ -40,6 +40,10 @@ impl BashServer {
     ) -> Result<CallToolResult, ErrorData> {
         let timeout_secs = Some(resolve_command_timeout(params.timeout_secs)?);
         self.exec_pipeline(ExecPipelineParams {
+            overflow: super::overflow::policy(
+                params.on_overflow,
+                [params.head_lines.is_some(), params.tail_lines.is_some()].contains(&true),
+            )?,
             command: &params.command,
             working_dir: params.working_dir.as_deref(),
             extra_env: params.env.as_ref(),
@@ -92,6 +96,7 @@ impl BashServer {
         warn_if_unsandboxed(name, registered);
 
         self.exec_pipeline(ExecPipelineParams {
+            overflow: harnx_structure::overflow::OverflowMode::HeadTail,
             command: &command,
             on_user_message: registered.on_user_message,
             protocol: registered.protocol,
@@ -243,7 +248,7 @@ impl BashServer {
         outcome: RunOutcome,
         finish: ExecFinish<'_>,
     ) -> Result<CallToolResult, ErrorData> {
-        let (streams_block, total_lines, total_bytes) = render_run_output(
+        let (fallback_streams, total_lines, total_bytes) = render_run_output(
             params,
             &outcome,
             StreamLogHints {
@@ -252,10 +257,16 @@ impl BashServer {
                 stderr_log_path: finish.stderr_log_path,
             },
         );
+        let marker = format!("harnx-streams-{}", uuid::Uuid::new_v4());
+        let streams_block = if params.include_log_hints && params.protocol.is_none() {
+            marker.clone()
+        } else {
+            fallback_streams.clone()
+        };
         let RunOutcome { status, kind, .. } = outcome;
 
-        if let ExitKind::TimedOut { deadline_secs } = kind {
-            return self.build_timeout_result(TimeoutResultCtx {
+        let result = if let ExitKind::TimedOut { deadline_secs } = kind {
+            self.build_timeout_result(TimeoutResultCtx {
                 command: params.command,
                 working_dir: finish.working_dir,
                 execution_id: finish.execution_id,
@@ -265,27 +276,44 @@ impl BashServer {
                 streams_block: &streams_block,
                 stdout_log_path: finish.stdout_log_path,
                 stderr_log_path: finish.stderr_log_path,
-            });
+            })?
+        } else {
+            self.build_exec_success_result(
+                ExitResultCtx {
+                    execution_id: finish.execution_id,
+                    command: params.command,
+                    working_dir: finish.working_dir,
+                    stdout_log_path: finish.stdout_log_path,
+                    stderr_log_path: finish.stderr_log_path,
+                    total_lines,
+                    total_bytes,
+                    exit_code: status.code().unwrap_or(-1),
+                    streams_block,
+                    before_snaps: finish.before_snaps,
+                    snapshot_decision: finish.snapshot_decision,
+                },
+                kind,
+                finish.level,
+            )
+            .await?
+        };
+        if !params.include_log_hints || params.protocol.is_some() {
+            return Ok(result);
         }
-
-        self.build_exec_success_result(
-            ExitResultCtx {
+        Ok(super::overflow::present(
+            result,
+            super::overflow::Report {
+                marker: &marker,
+                fallback: &fallback_streams,
+                stdout: &outcome.stdout_str,
+                stderr: &outcome.stderr_str,
                 execution_id: finish.execution_id,
-                command: params.command,
-                working_dir: finish.working_dir,
-                stdout_log_path: finish.stdout_log_path,
-                stderr_log_path: finish.stderr_log_path,
-                total_lines,
-                total_bytes,
-                exit_code: status.code().unwrap_or(-1),
-                streams_block,
-                before_snaps: finish.before_snaps,
-                snapshot_decision: finish.snapshot_decision,
+                mode: params.overflow,
+                complete: matches!(kind, ExitKind::Exited) && status.code().is_some(),
+                opts: &params.truncate_opts,
             },
-            kind,
-            finish.level,
         )
-        .await
+        .await)
     }
 
     // -----------------------------------------------------------------------

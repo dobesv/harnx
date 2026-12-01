@@ -180,7 +180,11 @@ fn nested_wait_schema_matches_flat_wait_properties() {
     );
     assert!(spawn["properties"].get("diff").is_some());
     assert_eq!(nested_properties, &flat_properties);
-    assert_eq!(nested_properties.len(), 6);
+    assert_eq!(nested_properties.len(), 7);
+    assert_eq!(
+        nested_properties["on_overflow"]["enum"],
+        json!(["auto", "head_tail", "outline", null])
+    );
     assert!(!nested_properties.contains_key("execution_id"));
     assert_eq!(nested["additionalProperties"], false);
     assert!(nested.get("required").is_none());

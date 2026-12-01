@@ -81,6 +81,7 @@ fn bash_parameters() -> JsonSchema {
                 "type": "integer",
                 "description": "Return only the last N lines of the script output (combined with head_lines shows both ends)."
             },
+            "on_overflow": harnx_structure::overflow::schema(),
             "max_output_bytes": {
                 "type": "integer",
                 "description": "Truncate the script output to this many bytes. Per-line clipping is off by default; long lines are bounded by the byte cap and line window."

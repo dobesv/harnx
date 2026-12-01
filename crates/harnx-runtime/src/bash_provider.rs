@@ -31,6 +31,7 @@ use crate::bash_inner::{
 use crate::config::BASH_TOOL_NAME;
 
 pub(crate) mod attachments;
+mod overflow;
 mod python_tools;
 
 /// Default `timeout_secs` for the `bash` tool, matching `bash_exec`.
@@ -250,8 +251,7 @@ impl BashProvider {
             abort,
             progress,
         } = invocation;
-        let mut params: BashToolParams = serde_json::from_value(arguments)
-            .map_err(|error| ToolError::Recoverable(anyhow!("invalid bash arguments: {error}")))?;
+        let mut params = BashToolParams::parse(arguments)?;
         let script = params
             .script
             .clone()
@@ -300,7 +300,8 @@ impl BashProvider {
         };
         python_tools::report_fatal(&mut result, fatal.get());
 
-        let outcome = BashOutcome::new(result, abort, &run, params, self.full_payload);
+        let mut outcome = BashOutcome::new(result, abort, &run, params, self.full_payload);
+        outcome.prepare_overflow(self.media_store.as_ref()).await;
         outcome.into_provider_result()
     }
 }
@@ -324,6 +325,7 @@ struct BashOutcome {
     params: BashToolParams,
     aborted: bool,
     full_payload: bool,
+    prepared_payload: Option<Value>,
 }
 
 struct RenderedStream<'a> {
@@ -369,6 +371,7 @@ impl BashOutcome {
             params,
             aborted,
             full_payload,
+            prepared_payload: None,
         }
     }
 
@@ -443,7 +446,14 @@ impl BashOutcome {
     }
 
     fn truncate_stream(&self, text: &str, capture_truncated: bool) -> String {
-        let mut opts = self.truncate_opts();
+        Self::truncate_stream_with_opts(text, capture_truncated, self.truncate_opts())
+    }
+
+    fn truncate_stream_with_opts(
+        text: &str,
+        capture_truncated: bool,
+        mut opts: TruncateOpts,
+    ) -> String {
         if capture_truncated {
             // Override truncation's own hints too, not only the fenced notice.
             opts.marker = Some("... [truncated at backend capture limit] ...".into());
@@ -452,23 +462,38 @@ impl BashOutcome {
     }
 
     fn payload(&self) -> Value {
+        self.prepared_payload
+            .clone()
+            .unwrap_or_else(|| self.payload_with_streams(None, None, [false; 2]))
+    }
+
+    fn payload_with_streams(
+        &self,
+        stdout_preview: Option<&str>,
+        stderr_preview: Option<&str>,
+        outlined: [bool; 2],
+    ) -> Value {
         // Ported from `harnx-bash-tools/src/server/render.rs`
         // (`render_streams_block`): sanitize + truncate once, reuse for both
         // the JSON fields and the rendered report.
         let stdout_sanitized = sanitize_output_text(&self.stdout);
-        let stdout = self.truncate_stream(&stdout_sanitized, self.stdout_truncated);
+        let stdout = stdout_preview
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.truncate_stream(&stdout_sanitized, self.stdout_truncated));
         let stderr_sanitized = sanitize_output_text(&self.stderr);
-        let stderr = self.truncate_stream(&stderr_sanitized, self.stderr_truncated);
+        let stderr = stderr_preview
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.truncate_stream(&stderr_sanitized, self.stderr_truncated));
         let stdout_truncated = self.stdout_truncated || stdout != stdout_sanitized;
         let stderr_truncated = self.stderr_truncated || stderr != stderr_sanitized;
         let rendered = self.render(
             RenderedStream {
                 text: &stdout,
-                truncated: stdout_truncated,
+                truncated: stdout_truncated && !outlined[0],
             },
             RenderedStream {
                 text: &stderr,
-                truncated: stderr_truncated,
+                truncated: stderr_truncated && !outlined[1],
             },
         );
         let mut payload = json!({
@@ -713,6 +738,30 @@ struct BashToolParams {
     tail_lines: Option<usize>,
     #[serde(default)]
     max_output_bytes: Option<usize>,
+    #[serde(default)]
+    on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+}
+
+impl BashToolParams {
+    fn overflow_mode(
+        &self,
+        script: bool,
+    ) -> Result<harnx_structure::overflow::OverflowMode, String> {
+        harnx_structure::overflow::OverflowMode::resolve(
+            self.on_overflow,
+            [self.head_lines.is_some(), self.tail_lines.is_some()].contains(&true),
+            script,
+        )
+    }
+
+    fn parse(arguments: Value) -> Result<Self, ToolError> {
+        let params: BashToolParams = serde_json::from_value(arguments)
+            .map_err(|error| ToolError::Recoverable(anyhow!("invalid bash arguments: {error}")))?;
+        params
+            .overflow_mode(false)
+            .map_err(|message| ToolError::Recoverable(anyhow!(message)))?;
+        Ok(params)
+    }
 }
 
 #[async_trait]
