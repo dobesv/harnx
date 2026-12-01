@@ -38,6 +38,12 @@ const WORKER_HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const WORKER_SLOW_NOTICE_AFTER: Duration = Duration::from_secs(5);
 const WORKER_SLOW_NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_WORKER_CRASHES: usize = 3;
+/// How long a frontend shutting down waits for its worker to exit after
+/// SIGTERM when OTLP export is on. The worker's shutdown path flushes its
+/// buffered spans; killing it at once loses every span of a one-shot run.
+const TELEMETRY_FLUSH_GRACE: Duration = Duration::from_secs(3);
+/// How often a stopping worker is checked for having exited.
+const WORKER_EXIT_POLL: Duration = Duration::from_millis(10);
 const WORKER_OUTPUT_TAIL_BYTES: u64 = 4096;
 
 const WORKER_BINARY: &str = if cfg!(windows) {
@@ -528,15 +534,20 @@ impl LocalWorkerSupervisor {
     }
 
     fn stop_worker(&mut self) {
+        self.stop_worker_within(Duration::ZERO);
+    }
+
+    /// Stop the worker, letting it exit by itself for up to `grace` first.
+    fn stop_worker_within(&mut self, grace: Duration) {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        signal_worker_tree(&mut child);
+        signal_worker_tree(&mut child, grace);
         let _ = std::thread::Builder::new()
             .name("harnx-worker-reaper".to_string())
             .spawn(move || {
                 while matches!(child.try_wait(), Ok(None)) {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(WORKER_EXIT_POLL);
                 }
             });
     }
@@ -574,19 +585,53 @@ pub fn build_local_worker_command(
 
 impl Drop for LocalWorkerSupervisor {
     fn drop(&mut self) {
-        self.stop_worker();
+        // The frontend is going away. Only a worker that exports telemetry
+        // has anything worth waiting for; everyone else exits at once.
+        let grace = if harnx_telemetry::export_configured() {
+            TELEMETRY_FLUSH_GRACE
+        } else {
+            Duration::ZERO
+        };
+        self.stop_worker_within(grace);
     }
 }
 
-fn signal_worker_tree(child: &mut Child) {
+/// SIGTERM the worker's process group, wait up to `grace` for the worker to
+/// exit, then kill it.
+fn signal_worker_tree(child: &mut Child, grace: Duration) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: kill is async-signal-safe and the PID came from Child.
         unsafe {
             libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
         }
+        if !grace.is_zero() {
+            wait_for_exit(child, grace);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = grace;
     let _ = child.start_kill();
+}
+
+/// Poll for the worker's exit for up to `grace`. On a multi-thread Tokio
+/// runtime the wait runs under `block_in_place`, so the runtime moves this
+/// worker thread's tasks elsewhere instead of stalling them.
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let mut wait = || {
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(WORKER_EXIT_POLL);
+        }
+    };
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(wait);
+    } else {
+        wait();
+    }
 }
 
 fn emit_worker_wait_notice(waited: Duration, worker_pid: u32) {
@@ -767,6 +812,28 @@ mod tests {
         ] {
             assert_eq!(envs.get(name), Some(&None), "{name} must be removed");
         }
+    }
+
+    /// A worker that exits on SIGTERM within the grace period is left to
+    /// finish, which is what lets it flush telemetry; it isn't killed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_that_exits_on_sigterm_within_the_grace_is_not_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("trap 'sleep 0.2; exit 7' TERM; while :; do sleep 0.05; done")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        // Give the shell time to install its trap.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        signal_worker_tree(&mut child, Duration::from_secs(5));
+        let status = child.wait().await.expect("wait for child");
+
+        assert_eq!(status.signal(), None, "killed instead of exiting: {status}");
+        assert_eq!(status.code(), Some(7));
     }
 
     #[test]
