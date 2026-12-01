@@ -404,10 +404,10 @@ Navigation fits the entire serialized model/script envelope, including escaped
 text, metadata and recovery arguments, to `max_output_bytes` (1,024–307,200).
 If no complete row or source character fits, it reports an error asking for a
 larger budget. Navigation cannot combine `jaq` or head/tail controls; ordinary
-history reads continue to support them. Scripts receive the same page under
-`structuredContent` and model calls receive its JSON text. Outline reads preserve
-the compaction repetition guard: recover a relevant block rather than bulk
-reading every archived result again.
+history reads continue to support them. Scripts receive the page directly as a
+dictionary, with chronological `events` at its root; model calls receive its JSON
+text. Outline reads preserve the compaction repetition guard: recover a relevant
+block rather than bulk reading every archived result again.
 
 ## Output modes and error handling
 
