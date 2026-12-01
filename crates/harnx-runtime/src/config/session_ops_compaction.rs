@@ -215,7 +215,7 @@ impl Config {
         let mut already_compacting = false;
         {
             let mut config = config.write();
-            let compress_threshold = config.compress_threshold;
+            let compress_threshold = config.default_compress_threshold();
             if let Some(session) = config.session.as_mut() {
                 if session.need_compress(compress_threshold) {
                     already_compacting = session.compressing();
@@ -394,7 +394,7 @@ impl Config {
         let threshold = harnx_core::session::effective_compress_threshold(
             &model,
             session.compress_threshold,
-            guard.compress_threshold,
+            guard.default_compress_threshold(),
         );
         let keep_plan = crate::config::compaction::plan_compaction(
             &session.messages,
@@ -517,6 +517,37 @@ mod tests {
                 "{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn agent_threshold_sits_between_the_session_override_and_the_global_default() {
+        let agent = |threshold: Option<&str>| {
+            let front = threshold.map_or(String::new(), |t| format!("compress_threshold: {t}\n"));
+            crate::config::Agent::new(
+                harnx_core::agent_config::AgentConfig::from_markdown(
+                    "researcher",
+                    &format!("---\n{front}---\nResearch.\n"),
+                )
+                .unwrap(),
+            )
+        };
+        let mut config = Config::default();
+        assert_eq!(config.default_compress_threshold(), 150_000);
+        config.agent = Some(agent(None));
+        assert_eq!(config.default_compress_threshold(), 150_000);
+        config.agent = Some(agent(Some("800000")));
+        assert_eq!(config.default_compress_threshold(), 800_000);
+
+        let mut session = crate::config::session::new(&config, "threshold", None).unwrap();
+        session.model.data_mut().max_input_tokens = Some(1_000_000);
+        session.tokens = 500_000;
+        assert!(!session.need_compress(config.default_compress_threshold()));
+        session.tokens = 800_001;
+        assert!(session.need_compress(config.default_compress_threshold()));
+        // A session override still wins.
+        session.set_compress_threshold(Some(400_000));
+        session.tokens = 500_000;
+        assert!(session.need_compress(config.default_compress_threshold()));
     }
 
     #[derive(Default)]

@@ -109,6 +109,11 @@ switches it and the list below.
   pointers only when that tool is in the round's `allowed_tool_names`; an agent
   without it always gets the body, because a pointer it cannot follow is a
   refusal.
+- `harnx_agent_session_history_read` results are never tracked, so they never
+  get a note or a pointer. A pointer to a history read names another history
+  read, whose result wraps the first one in a log entry: content that is never
+  the same twice, so the pointers only nested. In one Pytheas session the
+  history tool returned 5.2 MB over 288 calls this way, more than `fs_read`.
 - Three responses in a row that only ask again for results already pointed to
   end the turn (`POINTER_ROUNDS_BEFORE_STOP`, `RepetitionSource::RepeatedResults`).
   A first pointer does not count. Counting every pointer ended a replayed
@@ -316,9 +321,13 @@ Context accounting anchors to the **latest response**, using its `input_tokens +
 
 `TurnEnd.context_tokens` is optional and older readers ignore it. Replay restores that baseline for context status before the next response. Compaction and clear discard it; changing the configured model also invalidates it. Missing input usage, legacy transcripts and a request on a different model use the fallback estimate. Keep this separate from `TurnEnd.usage`, which is cumulative usage for the turn.
 
-The fallback estimator (`Model::estimate_request_tokens`) uses about 3.3 UTF-8 bytes per token and covers messages, thinking, tool definitions, images (1500 tokens each, without tokenizing image data), and a 10% margin. Thinking is conservatively included because replay rules belong to the provider clients. It is not a tokenizer bound; the threshold still caps at 90% of the model's `max_input_tokens`. The default remains 150,000 actual tokens, so automatic compaction happens earlier than with the former word-based estimate.
+The fallback estimator (`Model::estimate_request_tokens`) uses about 3.3 UTF-8 bytes per token and covers messages, thinking, tool definitions, images (1500 tokens each, without tokenizing image data), and a 10% margin. Thinking is conservatively included because replay rules belong to the provider clients. It is not a tokenizer bound; the threshold still caps at 90% of the model's `max_input_tokens`. The default remains 150,000 actual tokens, so automatic compaction happens earlier than with the former word-based estimate. The threshold a session uses is its own override, else the active agent's `compress_threshold` front matter (`Config::default_compress_threshold`, or `input.agent()` in the preflight check), else the global setting; `effective_compress_threshold` then caps it.
 
 Summary requests use the same byte-based estimates for messages and tool definitions. The transcript fitter retains its own word-based heuristic; `config/compaction/request.rs` rechecks the assembled request and reduces its budget until the byte estimate fits, or sends the irreducible minimum with a warning. Keep those two budgeting layers distinct.
+
+A summary is the only place a tool result survives compaction, so `render_tool_output` gives the summarizer the text the model received (`extract_assistant_text`: every text block except those whose `annotations.audience` leaves out `assistant`), cut to `DEFAULT_TOOL_OUTPUT_MAX_CHARS` (32,000). The user-audience line is a fallback for results whose model-addressed text is missing or blank. Until this changed, the summarizer saw only that line, such as `Found 100+ matches` or `exit_code: 0, 33 lines, 22.0KB`, capped at 2,000 characters. Its summaries could list files read but not what they said, so agents read them again after every compaction: Gemini Hydrogen researchers and reviewers re-read 50 to 80% of their results each cycle, over 14 to 33 compactions. Let the transcript fitter drop results when the summarizer's window is the limit, rather than lowering the cap.
+
+To recognize a compaction loop, read the stored summaries (`harnx dump session`): a loop's summaries name files without what they say. `--check-loop-detection` undercounts one, because most re-reads are whole files under `RESULT_REPEAT_MIN_BYTES`. A clearer measure is the share of each compaction cycle's result bytes whose content an earlier cycle already returned: 55 to 80% in looping sessions, near 0% in healthy ones.
 
 ### Context overflow recovery
 

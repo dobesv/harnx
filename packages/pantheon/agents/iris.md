@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log

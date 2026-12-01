@@ -7,6 +7,7 @@ model_fallbacks:
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
 compaction_agent: compact-reviewer
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log

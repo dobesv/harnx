@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-researcher
+compress_threshold: 800000
 use_tools:
 - context7_query-docs
 - context7_resolve-library-id

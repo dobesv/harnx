@@ -754,6 +754,24 @@ pub fn extract_all_display_text(result: &Value) -> Option<String> {
     }
 }
 
+/// The text of an MCP `CallToolResult` addressed to the model: every text part
+/// except those whose `annotations.audience` is an array without
+/// `"assistant"`, such as a one-line "Found 10 matches" summary written for
+/// the person watching. `None` when no such part has text.
+pub fn extract_assistant_text(result: &Value) -> Option<String> {
+    let content = result.get("content")?.as_array()?;
+    let parts: Vec<&str> = content
+        .iter()
+        .filter(|item| {
+            item.pointer("/annotations/audience")
+                .and_then(Value::as_array)
+                .is_none_or(|audience| audience.iter().any(|a| a.as_str() == Some("assistant")))
+        })
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 /// Extracts user-visible text from an MCP `CallToolResult` value.
 ///
 /// The result value has the shape:
@@ -862,6 +880,26 @@ mod tests {
             extract_user_display_text(&result),
             Some("line one\nline two".to_string())
         );
+    }
+
+    #[test]
+    fn assistant_text_leaves_out_parts_written_only_for_the_user() {
+        let result = json!({
+            "content": [
+                {"type": "text", "text": "1: fn main() {}", "annotations": {"audience": ["assistant"]}},
+                {"type": "text", "text": "Read main.rs (1 line)", "annotations": {"audience": ["user"]}},
+                {"type": "text", "text": "both", "annotations": {"audience": ["user", "assistant"]}},
+                {"type": "text", "text": "plain"}
+            ]
+        });
+        assert_eq!(
+            extract_assistant_text(&result).as_deref(),
+            Some("1: fn main() {}\nboth\nplain")
+        );
+        let user_only = json!({
+            "content": [{"type": "text", "text": "summary", "annotations": {"audience": ["user"]}}]
+        });
+        assert_eq!(extract_assistant_text(&user_only), None);
     }
 
     #[test]

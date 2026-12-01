@@ -63,10 +63,17 @@ should tell the summarizer never to record it as a user requirement. Our own
 tag names inside message text are escaped (`&lt;/user>`), so content cannot
 close or forge an element.
 
-Tool results may already be shortened, so a prompt cannot recover missing
-details; it should identify consequential gaps instead of inventing them. The
-built-in fallback used without a configured `compaction_agent` is separate and
-still requests about 200 words.
+A `<tool_result>` holds the text the model received, cut to
+`compaction_tool_output_max_chars` (32,000 by default) and dropped oldest
+first when the summarizer's window is the limit. A tool's one-line summary for
+the person watching is used only when nothing in the result is addressed to the
+model. The summary is the only place a result survives, so a prompt should ask
+for the facts the remaining work depends on, not a list of files read: an agent
+whose summary names a file without what it says reads the file again after
+every compaction. Results may still be shortened, so a prompt cannot recover
+missing details; it should identify consequential gaps instead of inventing
+them. The built-in fallback used without a configured `compaction_agent` is
+separate and asks for a concise summary scaled to the state worth keeping.
 
 When evaluating prompt changes, use transcripts with an earlier summary, a
 partially completed plan, changed files, a failed check, and a later user

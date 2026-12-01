@@ -37,7 +37,10 @@ pub(super) fn request_needs_compaction(config: &GlobalConfig, input: &mut Input)
         harnx_core::session::effective_compress_threshold(
             input.agent().model(),
             session.compress_threshold,
-            guard.compress_threshold,
+            input
+                .agent()
+                .compress_threshold()
+                .unwrap_or_else(|| guard.default_compress_threshold()),
         )
     };
     if threshold == 0 {
