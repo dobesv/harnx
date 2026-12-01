@@ -63,31 +63,50 @@ A base endpoint such as `http://collector:4318` (for HTTP) or `http://collector:
 
 ## Spans & Attributes
 
-Harnx emits five main span types across an execution trace:
+Harnx emits six main span types across an execution trace:
 
 - `agent_turn` (Kind: `INTERNAL`): Root span covering a single agent turn.
-- `llm_request` (Kind: `CLIENT`): Span covering an LLM API request and response cycle.
+- `llm_call` (Kind: `INTERNAL`): One logical model call, such as a turn's next reply, a title or a compaction summary. It covers every retry and fallback for that call, including backoff waits.
+- `llm_request` (Kind: `CLIENT`): One provider request. A call that is retried or falls back to another model has one `llm_request` per attempt, all children of the same `llm_call`.
 - `tool_call` (Kind: `CLIENT`): Agent-side span covering a tool execution request.
 - `tool_exec` (Kind: `SERVER`): Server-side span emitted by a tool server during tool execution.
 - `agent_activation` (Kind: `CONSUMER`): Worker-side span when a sub-agent turn is picked up over NATS.
 
-### Token Attributes
+### Model call attributes
 
-Each `llm_request` span records LLM model metadata:
+`llm_request` is the accounting unit: each provider request appears exactly once, with its own usage and cost, whether it succeeded or not. Sum `llm_request` rows to total usage; don't add `llm_call` rows to them.
 
-- `gen_ai.system`: LLM provider identifier (e.g. `openai`, `anthropic`, `gemini`).
-- `gen_ai.request.model`: Active model name (e.g. `gpt-6.2-sol`, `claude-sonnet-5-5`).
+Identity, on both `llm_call` and every `llm_request` inside it, so a backend can group requests without joining spans:
 
-Successful non-streaming spans also record token usage and cost attributes when available:
+- `harnx.llm.call.id`: UUID of the logical call.
+- `harnx.llm.call.purpose`: `turn`, `title` or `compaction`.
+- `harnx.session.id`, `harnx.agent.name`: The session's local ID and the agent that made the call, when there is one.
 
-- `gen_ai.usage.input_tokens`: Total prompt input token count (includes cached tokens).
-- `gen_ai.usage.output_tokens`: Completion output token count.
-- `gen_ai.usage.cache_read.input_tokens`: Prompt cache read token count.
-- `gen_ai.usage.cache_write.input_tokens`: Prompt cache creation/write token count.
-- `harnx.gen_ai.usage.cached_tokens`: Legacy alias for prompt cache read tokens (retained for backward compatibility).
-- `harnx.gen_ai.cost.usd`: Estimated dollar cost for the request (f64, present only when required model pricing is available).
+On `llm_request`:
 
-Streaming usage is available only after the `llm_request` span closes, so streaming spans do not include these token and cost attributes.
+- `harnx.llm.attempt`: 1-based attempt number within the call. Retries, the retry after repetitive output and fallback models all count.
+- `gen_ai.system`, `gen_ai.request.model`: Client name and model name of the model actually called, so a fallback request names the fallback.
+- `harnx.gen_ai.model.id`: The same model as `client:model`.
+- `gen_ai.operation.name`: `chat`.
+- `harnx.llm.stream`: Whether the response was streamed.
+- `harnx.llm.outcome`: `ok`, `error`, or `cancelled` (aborted, or dropped before it finished). A failed request also gets the span status `ERROR` with the outer error message; the provider's response body isn't exported.
+- `harnx.llm.time_to_first_output_ms`: Milliseconds from the start of the request to the first streamed text, thought or tool call. Streaming only.
+- `harnx.gen_ai.usage.reported`: Whether the provider reported any usage. `false` means unknown, not zero.
+- `gen_ai.usage.input_tokens`: Prompt input tokens, including cache reads and writes.
+- `gen_ai.usage.output_tokens`: Completion output tokens.
+- `gen_ai.usage.cache_read.input_tokens`: Input tokens read from the provider's prompt cache.
+- `gen_ai.usage.cache_write.input_tokens`: Input tokens written to the cache.
+- `harnx.gen_ai.usage.cached_tokens`: Legacy alias for cache reads; not an extra bucket.
+- `harnx.gen_ai.cost.status`: `priced`; `partial` (input or output was never reported, typically because the request failed or was cancelled mid-stream, so the cost covers only the counts that were); `unpriced` (usage reported, but the model catalog lacks a price the usage needs); or `no_usage`.
+- `harnx.gen_ai.cost.usd`: Estimated cost of this request in dollars, present when the status is `priced` or `partial`. A `partial` cost is built from the reported counts only: a missing output count makes it too low, and a missing cache-read count prices cached tokens at the uncached rate, which makes it too high.
+
+Each token attribute is present only when the provider reported that count. A request that failed or was cancelled keeps the usage reported before it ended, because the provider may bill for it. Reasoning tokens aren't reported separately; providers that count them include them in the output tokens.
+
+On `llm_call`, when it ends:
+
+- `harnx.llm.call.attempts`: How many provider requests the call sent.
+- `harnx.llm.outcome`: `ok`, `error`, or `cancelled` (aborted, or dropped before it finished; a dropped call has no `harnx.gen_ai.model.id`).
+- `harnx.gen_ai.model.id`: The model that produced the reply, after any fallback.
 
 ## Cross-Process Context Propagation
 
@@ -111,7 +130,8 @@ Tracing support across workspace binaries falls into four tiers:
 
 ## Non-Goals & Limitations
 
-- **Span cost attribution**: Non-streaming `llm_request` spans record estimated per-call cost via the custom `harnx.gen_ai.cost.usd` attribute when required model pricing is configured (omitted when pricing is incomplete; OpenTelemetry semantic conventions currently lack a standard cost attribute, per semconv-genai #101). Cumulative process cost and token metrics remain available via the Prometheus endpoint (see [Prometheus Metrics](metrics.md)).
+- **Cost estimates**: `harnx.gen_ai.cost.usd` comes from the model catalog's prices (OpenTelemetry semantic conventions currently lack a standard cost attribute, per semconv-genai #101). It is an estimate, not an invoice. Cumulative process cost and token metrics remain available via the Prometheus endpoint (see [Prometheus Metrics](metrics.md)).
+- **Sampling**: Usage totals built from spans are complete only when every span is kept. A sampler (`OTEL_TRACES_SAMPLER`) or a backend that drops or ages out spans makes them partial.
 - **Third-party MCP servers**: External MCP servers that do not process rmcp `_meta` context will complete tool requests normally, but will not attach downstream child spans. The trace degrades gracefully by ending at the `harnx-mcp-bridge` boundary.
 
 ## Runnable Example
@@ -140,7 +160,73 @@ harnx prompt "list the files in the current directory"
 ```
 
 The resulting trace in your collector UI shows a connected hierarchy:
-`agent_turn` → `llm_request` (with token attributes on non-streaming calls) → `tool_call` → `harnx-fs-tools-server` `tool_exec`.
+`agent_turn` → `llm_call` → `llm_request` (with usage and cost) → `tool_call` → `harnx-fs-tools-server` `tool_exec`.
+
+## Where to set the variables
+
+The CLI and TUI run each turn in a local `harnx-worker` they start, and the worker starts the tool servers. All of them read the same OTLP variables: `harnx` and `harnx-worker` load `.env` from the harnx data directory (`~/.local/share/harnx/.env` on Linux, or `HARNX_ENV_FILE`) before they set up tracing, and child processes inherit the environment. Putting the `OTEL_*` lines in that `.env` therefore configures every local process. Variables already set in the environment win over the file.
+
+A worker reads them when it starts. A worker that is already running, such as the one behind an open TUI or a remote `harnx-worker` deployment, keeps its old settings until it restarts; setting the variables on a frontend doesn't reach it.
+
+When OTLP export is on and a frontend exits, it gives its local worker up to 3 seconds to shut down and flush buffered spans before killing it. Without that, a one-shot `harnx prompt` would lose every span from its turn.
+
+## Local profile: OpenObserve
+
+[OpenObserve](https://openobserve.ai/docs/ingestion/traces/opentelemetry/) accepts OTLP directly, so no collector is needed. With a local instance on its default port and the default organization:
+
+```bash
+# ~/.local/share/harnx/.env
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:5080/api/default
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20<base64 of email:password>
+```
+
+Harnx appends `/v1/traces` to the endpoint. Header values are URL-encoded, hence `%20`. Credentials go over cleartext only because the endpoint is loopback; harnx drops them for a cleartext non-loopback endpoint (see [TLS and Credential Protection](#tls-and-credential-protection)).
+
+Spans land in the `default` traces stream. OpenObserve replaces the dots in attribute names with underscores and stores most `harnx_*` attributes as strings, so cast them in SQL. It also derives its own `gen_ai_usage_cost` from its price table, which knows nothing about harnx's model catalog; use `harnx_gen_ai_cost_usd` instead.
+
+Usage and estimated spend per agent and session:
+
+```sql
+SELECT harnx_agent_name, harnx_session_id,
+       count(*) AS requests,
+       sum(gen_ai_usage_input_tokens) AS input_tokens,
+       sum(gen_ai_usage_cache_read_input_tokens) AS cache_read_tokens,
+       sum(gen_ai_usage_output_tokens) AS output_tokens,
+       sum(CAST(harnx_gen_ai_cost_usd AS DOUBLE)) AS cost_usd,
+       sum(CASE WHEN harnx_gen_ai_cost_status = 'priced' THEN 0 ELSE 1 END) AS requests_without_cost
+FROM "default"
+WHERE operation_name = 'llm_request'
+GROUP BY harnx_agent_name, harnx_session_id
+ORDER BY cost_usd DESC
+```
+
+A non-zero `requests_without_cost` means `cost_usd` is incomplete: it counts `partial` requests, whose cost is approximate, along with those that have none.
+
+Requests, retries, failures and latency per model and purpose (`duration` is in microseconds):
+
+```sql
+SELECT harnx_gen_ai_model_id, harnx_llm_call_purpose,
+       count(*) AS requests,
+       sum(CASE WHEN CAST(harnx_llm_attempt AS INT) > 1 THEN 1 ELSE 0 END) AS retries,
+       sum(CASE WHEN harnx_llm_outcome = 'ok' THEN 0 ELSE 1 END) AS failed,
+       avg(duration) / 1000 AS avg_ms,
+       approx_percentile_cont(CAST(harnx_llm_time_to_first_output_ms AS DOUBLE), 0.5) AS p50_first_output_ms
+FROM "default"
+WHERE operation_name = 'llm_request'
+GROUP BY harnx_gen_ai_model_id, harnx_llm_call_purpose
+```
+
+Calls that needed more than one request:
+
+```sql
+SELECT harnx_llm_call_id, harnx_llm_call_purpose, harnx_gen_ai_model_id,
+       harnx_llm_call_attempts, harnx_llm_outcome, duration / 1000 AS ms
+FROM "default"
+WHERE operation_name = 'llm_call' AND CAST(harnx_llm_call_attempts AS INT) > 1
+```
+
+Session IDs are local to an agent, so group by agent and session together. Usage from sub-agents appears under the sub-agent's own session; attributing it to the session that delegated the work isn't supported yet.
 
 ## Follow-ups
 
