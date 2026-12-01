@@ -52,6 +52,8 @@ jobs:
 
     outputs:
       filter: ${{ steps.affected.outputs.filter }}
+      nats-asset: ${{ steps.nats.outputs.asset }}
+      nats-sha256: ${{ steps.nats.outputs.sha256 }}
 
     steps:
     - uses: actions/checkout@v7
@@ -106,6 +108,106 @@ jobs:
         echo "Testing: ${filter:-nothing}"
         echo "filter=${filter}" >> "${GITHUB_OUTPUT}"
 
+    - name: Select the pinned NATS archive
+      id: nats
+      if: steps.affected.outputs.filter != ''
+      run: |
+        set -euo pipefail
+        VERSION="v2.11.6"
+        # Keep the digest in the workflow: a checksum fetched alongside a
+        # mutable release asset cannot independently pin its contents.
+        case "${RUNNER_OS}/${RUNNER_ARCH}" in
+          Linux/X64)
+            ASSET="nats-server-${VERSION}-linux-amd64.tar.gz"
+            SHA256="5e5272dd1bdb8da020aedc8cf883fb26c128441809a992f156e0b1ccb28ac5b7"
+            ;;
+          macOS/ARM64)
+            ASSET="nats-server-${VERSION}-darwin-arm64.tar.gz"
+            SHA256="1a78170526e18a41ca2a24e6eaa00e95d39c677e1d5bfc56d3f662a114324e17"
+            ;;
+          macOS/X64)
+            ASSET="nats-server-${VERSION}-darwin-amd64.tar.gz"
+            SHA256="6c8f0cf8bc879db372ce0edca34c0178845e92286fac47db1a6a0f5eff59daef"
+            ;;
+          Windows/X64)
+            ASSET="nats-server-${VERSION}-windows-amd64.zip"
+            SHA256="947aea642cc2b7b688a11a71c36c80a030cabb109167246ca1f8fbf30dc1c83b"
+            ;;
+          *) echo "unsupported NATS platform: ${RUNNER_OS}/${RUNNER_ARCH}" >&2; exit 1 ;;
+        esac
+        {
+          echo "asset=${ASSET}"
+          echo "sha256=${SHA256}"
+          echo "url=https://github.com/nats-io/nats-server/releases/download/${VERSION}/${ASSET}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Restore the NATS archive
+      id: nats-cache
+      if: steps.affected.outputs.filter != ''
+      uses: actions/cache/restore@v6
+      with:
+        path: ci-nats/${{ steps.nats.outputs.asset }}
+        # The asset includes the version, OS and architecture. No prefix
+        # fallback: another version or digest is never an acceptable hit.
+        key: nats-archive-v1-${{ steps.nats.outputs.asset }}-${{ steps.nats.outputs.sha256 }}
+
+    - name: Prepare the NATS archive (Linux and macOS)
+      if: steps.affected.outputs.filter != '' && runner.os != 'Windows'
+      env:
+        ASSET: ${{ steps.nats.outputs.asset }}
+        SHA256: ${{ steps.nats.outputs.sha256 }}
+        DOWNLOAD_URL: ${{ steps.nats.outputs.url }}
+        CACHE_HIT: ${{ steps.nats-cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        mkdir -p ci-nats
+        if [ "${CACHE_HIT}" != true ]; then
+          # GitHub can return HTTP 618, which curl's default retry list omits.
+          # Bound each attempt too: retry-max-time only limits starting retries.
+          # File output lets curl reset partial downloads before retrying.
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
+            --connect-timeout 15 --max-time 60 --retry-max-time 180 \
+            --location --silent --show-error --fail --output "ci-nats/${ASSET}" "${DOWNLOAD_URL}"
+        fi
+        # Verify restored archives as well as newly downloaded ones.
+        echo "${SHA256}  ci-nats/${ASSET}" | shasum -a 256 --check --status \
+          || { echo "::error::nats-server checksum mismatch for ${ASSET}"; exit 1; }
+
+    - name: Prepare the NATS archive (Windows)
+      if: steps.affected.outputs.filter != '' && runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ASSET: ${{ steps.nats.outputs.asset }}
+        SHA256: ${{ steps.nats.outputs.sha256 }}
+        DOWNLOAD_URL: ${{ steps.nats.outputs.url }}
+        CACHE_HIT: ${{ steps.nats-cache.outputs.cache-hit }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory -Force -Path 'ci-nats' | Out-Null
+        $archive = Join-Path 'ci-nats' $env:ASSET
+        if ($env:CACHE_HIT -ne 'true') {
+          # Use the native executable, not PowerShell's curl alias.
+          & curl.exe --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 `
+            --connect-timeout 15 --max-time 60 --retry-max-time 180 `
+            --location --silent --show-error --fail --output $archive $env:DOWNLOAD_URL
+          if ($LASTEXITCODE -ne 0) {
+            throw "nats-server download failed (curl exit $LASTEXITCODE)"
+          }
+        }
+        $actualSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+        if ($actualSha256 -ne $env:SHA256) {
+          throw "nats-server checksum mismatch for $env:ASSET"
+        }
+
+    # Save verified downloads before compilation or tests can fail. Only main
+    # populates the shared cache; PR-scoped entries cannot serve other PRs.
+    - name: Save the NATS archive
+      if: steps.affected.outputs.filter != '' && github.ref == 'refs/heads/main' && steps.nats-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ci-nats/${{ steps.nats.outputs.asset }}
+        key: ${{ steps.nats-cache.outputs.cache-primary-key }}
+
     # Tests spawn sibling bins by path (the worker, tool servers,
     # harnx-mcp-repro249, ...) from crates they don't depend on, so every run
     # builds every bin; with no tests to run, that still checks that every
@@ -143,6 +245,7 @@ jobs:
         path: |
           nextest-archive.tar.zst
           workspace-bins.tar
+          ci-nats/${{ steps.nats.outputs.asset }}
         if-no-files-found: error
         retention-days: 1
         # The nextest archive is already zstd-compressed; the fastest level
@@ -182,35 +285,52 @@ jobs:
       with:
         tool: cargo-nextest
 
-    - name: Install nats-server (Linux)
-      if: runner.os == 'Linux'
+    - name: Download the test archive
+      uses: actions/download-artifact@v8
+      with:
+        name: tests-${{ inputs.os }}
+
+    # Share one verified release download across all shards. Recheck the
+    # artifact's archive before extraction; never cache an extracted executable.
+    - name: Install nats-server (Linux and macOS)
+      if: runner.os != 'Windows'
+      env:
+        ASSET: ${{ needs.build.outputs.nats-asset }}
+        SHA256: ${{ needs.build.outputs.nats-sha256 }}
       run: |
         set -euo pipefail
-        VERSION="v2.11.6"
-        ASSET="nats-server-${VERSION}-linux-amd64.tar.gz"
-        # Pinned digest for the pinned VERSION. GitHub releases are mutable, so
-        # the tag alone does not pin the bytes, and the release's own SHA256SUMS
-        # is served from the same place as the tarball — fetching it would prove
-        # nothing an attacker who can replace one can't also replace.
-        SHA256="5e5272dd1bdb8da020aedc8cf883fb26c128441809a992f156e0b1ccb28ac5b7"
-        DOWNLOAD_URL="https://github.com/nats-io/nats-server/releases/download/${VERSION}/${ASSET}"
         BINDIR="${HOME}/.local/bin"
         mkdir -p "${BINDIR}"
-        TMPDIR_DL="$(mktemp -d)"
-        # Download to a file rather than piping into tar. A retry can't resume a
-        # stream tar has already started reading, and an HTTP error body piped to
-        # tar surfaces as "tar: Error is not recoverable" instead of naming the
-        # failed download.
-        # GitHub can return HTTP 618, which curl's default retry list omits.
-        # Bound each attempt too: retry-max-time only limits starting retries.
-        curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
-          --connect-timeout 15 --max-time 60 --retry-max-time 180 \
-          --location --silent --show-error --fail --output "${TMPDIR_DL}/${ASSET}" "${DOWNLOAD_URL}"
-        echo "${SHA256}  ${TMPDIR_DL}/${ASSET}" | shasum -a 256 --check --status \
+        echo "${SHA256}  ci-nats/${ASSET}" | shasum -a 256 --check --status \
           || { echo "::error::nats-server checksum mismatch for ${ASSET}"; exit 1; }
-        tar -xzf "${TMPDIR_DL}/${ASSET}" -C "${BINDIR}" --strip-components=1 "nats-server-${VERSION}-linux-amd64/nats-server"
+        tar -xzf "ci-nats/${ASSET}" -C "${BINDIR}" --strip-components=1 "${ASSET%.tar.gz}/nats-server"
         chmod +x "${BINDIR}/nats-server"
         echo "${BINDIR}" >> "${GITHUB_PATH}"
+
+    - name: Install nats-server (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ASSET: ${{ needs.build.outputs.nats-asset }}
+        SHA256: ${{ needs.build.outputs.nats-sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $archive = Join-Path 'ci-nats' $env:ASSET
+        $actualSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+        if ($actualSha256 -ne $env:SHA256) {
+          throw "nats-server checksum mismatch for $env:ASSET"
+        }
+        $downloadDir = Join-Path $env:RUNNER_TEMP 'nats-server-download'
+        $binDir = Join-Path $env:RUNNER_TEMP 'nats-server-bin'
+        New-Item -ItemType Directory -Force -Path $downloadDir, $binDir | Out-Null
+        Expand-Archive -Path $archive -DestinationPath $downloadDir -Force
+        $source = Join-Path $downloadDir (($env:ASSET -replace '\.zip$', '') + '/nats-server.exe')
+        Copy-Item $source (Join-Path $binDir 'nats-server.exe')
+        $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        & (Join-Path $binDir 'nats-server.exe') --version
+        if ($LASTEXITCODE -ne 0) {
+          throw "nats-server.exe --version failed with exit code $LASTEXITCODE"
+        }
 
     # Every test runs inside a bubblewrap sandbox (scripts/nextest-sandbox).
     # The sandbox can't reach the host's DNS stub, so RFC 6761 *.localhost
@@ -223,76 +343,6 @@ jobs:
         scripts/ci-install-bubblewrap libnss-myhostname
         NEXTEST=1 NEXTEST_ATTEMPT_ID=ci scripts/nextest-sandbox getent hosts probe.localhost
 
-    # Local execution routes through a shared nats-server, so the one-shot / TUI
-    # e2e tests need the binary on every OS (they skip cleanly if it is absent,
-    # but we want real coverage here).
-    - name: Install nats-server (macOS)
-      if: runner.os == 'macOS'
-      run: |
-        set -euo pipefail
-        VERSION="v2.11.6"
-        ARCH="$(uname -m)"
-        # See the Linux step for why the digests are pinned here rather than fetched.
-        case "${ARCH}" in
-          arm64)
-            NATS_ARCH="arm64"
-            SHA256="1a78170526e18a41ca2a24e6eaa00e95d39c677e1d5bfc56d3f662a114324e17"
-            ;;
-          x86_64)
-            NATS_ARCH="amd64"
-            SHA256="6c8f0cf8bc879db372ce0edca34c0178845e92286fac47db1a6a0f5eff59daef"
-            ;;
-          *) echo "unsupported macOS arch: ${ARCH}" >&2; exit 1 ;;
-        esac
-        ASSET="nats-server-${VERSION}-darwin-${NATS_ARCH}.tar.gz"
-        DOWNLOAD_URL="https://github.com/nats-io/nats-server/releases/download/${VERSION}/${ASSET}"
-        BINDIR="${HOME}/.local/bin"
-        mkdir -p "${BINDIR}"
-        TMPDIR_DL="$(mktemp -d)"
-        # Match the Linux step's HTTP-error retries, time bounds, and file output.
-        curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
-          --connect-timeout 15 --max-time 60 --retry-max-time 180 \
-          --location --silent --show-error --fail --output "${TMPDIR_DL}/${ASSET}" "${DOWNLOAD_URL}"
-        echo "${SHA256}  ${TMPDIR_DL}/${ASSET}" | shasum -a 256 --check --status \
-          || { echo "::error::nats-server checksum mismatch for ${ASSET}"; exit 1; }
-        tar -xzf "${TMPDIR_DL}/${ASSET}" -C "${BINDIR}" --strip-components=1 "nats-server-${VERSION}-darwin-${NATS_ARCH}/nats-server"
-        chmod +x "${BINDIR}/nats-server"
-        echo "${BINDIR}" >> "${GITHUB_PATH}"
-
-    - name: Install nats-server (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $version = 'v2.11.6'
-        $asset = "nats-server-$version-windows-amd64.zip"
-        $sha256 = '947aea642cc2b7b688a11a71c36c80a030cabb109167246ca1f8fbf30dc1c83b'
-        $downloadUrl = "https://github.com/nats-io/nats-server/releases/download/$version/$asset"
-        $downloadDir = Join-Path $env:RUNNER_TEMP 'nats-server-download'
-        $binDir = Join-Path $env:RUNNER_TEMP 'nats-server-bin'
-        New-Item -ItemType Directory -Force -Path $downloadDir, $binDir | Out-Null
-        $archive = Join-Path $downloadDir $asset
-        # Use the native executable (not PowerShell's curl alias) with the same
-        # bounded HTTP-error retry policy as Linux and macOS.
-        & curl.exe --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 `
-          --connect-timeout 15 --max-time 60 --retry-max-time 180 `
-          --location --silent --show-error --fail --output $archive $downloadUrl
-        if ($LASTEXITCODE -ne 0) {
-          throw "nats-server download failed (curl exit $LASTEXITCODE)"
-        }
-        $actualSha256 = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-        if ($actualSha256 -ne $sha256) {
-          throw "nats-server checksum mismatch for $asset"
-        }
-        Expand-Archive -Path $archive -DestinationPath $downloadDir -Force
-        $source = Join-Path $downloadDir "nats-server-$version-windows-amd64/nats-server.exe"
-        Copy-Item $source (Join-Path $binDir 'nats-server.exe')
-        $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        & (Join-Path $binDir 'nats-server.exe') --version
-        if ($LASTEXITCODE -ne 0) {
-          throw "nats-server.exe --version failed with exit code $LASTEXITCODE"
-        }
-
     # The test sandbox runs tests offline, and xtask's `affected` tests run
     # `cargo metadata`, which needs the crates of every target platform. No
     # other test reads the registry, and this job restores no cargo cache, so
@@ -300,11 +350,6 @@ jobs:
     - name: Fetch crates for every platform
       if: needs.build.outputs.filter == 'all()' || contains(needs.build.outputs.filter, '(=xtask)')
       run: cargo fetch --locked
-
-    - name: Download the test archive
-      uses: actions/download-artifact@v8
-      with:
-        name: tests-${{ inputs.os }}
 
     # Integration tests make scratch directories under
     # `env!("CARGO_TARGET_TMPDIR")`, target/tmp, which cargo creates when it
