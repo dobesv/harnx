@@ -443,6 +443,15 @@ impl Config {
         }
     }
 
+    /// The threshold a session compacts at when it sets none itself: the
+    /// active agent's `compress_threshold`, else the global setting.
+    pub fn default_compress_threshold(&self) -> usize {
+        self.agent
+            .as_ref()
+            .and_then(|agent| agent.compress_threshold())
+            .unwrap_or(self.compress_threshold)
+    }
+
     pub fn set_compress_threshold(&mut self, value: Option<usize>) {
         if let Some(session) = self.session.as_mut() {
             session.set_compress_threshold(value);

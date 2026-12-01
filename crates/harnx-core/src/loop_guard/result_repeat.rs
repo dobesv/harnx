@@ -128,7 +128,10 @@ impl ResultRepeatGuard {
         bytes: usize,
         pointers: bool,
     ) -> ResultVerdict {
-        if bytes < RESULT_REPEAT_MIN_BYTES {
+        // A pointer to a history read names another history read, whose
+        // result wraps this one in a log entry: different, larger content
+        // that is never the same twice, so pointers would only nest.
+        if bytes < RESULT_REPEAT_MIN_BYTES || call.name == HISTORY_TOOL {
             self.round.others += 1;
             return ResultVerdict::Untracked;
         }
@@ -416,6 +419,28 @@ mod tests {
                 round(&mut guard, &epoch.to_string(), "job", &poll),
                 (ResultVerdict::Untracked, None)
             );
+            guard.compacted();
+        }
+    }
+
+    #[test]
+    fn history_reads_are_never_pointed_to() {
+        let mut guard = ResultRepeatGuard::default();
+        let history = |id: &str| {
+            ToolCall::new(
+                HISTORY_TOOL.to_string(),
+                json!({"call_id": "1", "index_min": 3, "limit": 2}),
+                Some(id.to_string()),
+                None,
+            )
+        };
+        for (epoch, id) in ["h1", "h2", "h3"].into_iter().enumerate() {
+            assert_eq!(
+                guard.record(&history(id), &body("a"), true),
+                ResultVerdict::Untracked,
+                "epoch {epoch}"
+            );
+            assert_eq!(guard.end_round(), None);
             guard.compacted();
         }
     }

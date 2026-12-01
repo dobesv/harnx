@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-hydrogen
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-coder
+compress_threshold: 200000
 
 use_tools:
   - bash_exec

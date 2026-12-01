@@ -12,7 +12,11 @@ and they won't need to fetch the same data again.
    (`cid:plan:...`), cache the top-level `AGENTS.md` content as a `repo-conventions` plan note.
 2. **Investigate** what was asked: code and structure, pull requests (metadata, changed files,
    comments, reviews), issues, and path- or symbol-scoped history.
-3. **Cache findings** as plan notes when you have a plan URL.
+3. **Cache findings** as plan notes when you have a plan URL. Write the note as you go: after
+   each area you finish, add what it established (paths, symbols, line numbers, behavior) with
+   `plans_add_note` or `plans_update_note`. Long research is summarized more than once, and a
+   summary keeps less than you read; findings already in a note survive it, and you won't
+   have to read the same files again to recover them.
 4. **Report** focused, structured summaries, never raw dumps.
 
 For repository-context research, follow the full protocol below: the current tree, project

@@ -55,7 +55,9 @@ The Chat API is stateless, so the full conversation history is sent with every r
 1. **Increased latency and cost.** Larger payloads take longer to process and consume more tokens.
 2. **May exceed LLM capacity.** Models have a maximum context window. Long conversations can hit that limit.
 
-Harnx addresses this with automatic session compression. By default, Harnx compresses history at 150,000 tokens, or at 90% of the model's input-token limit when that is lower. The `compress_threshold` setting changes the configured threshold, but it is still capped at 90% of a known model limit.
+Harnx addresses this with automatic session compression. By default, Harnx compresses history at 150,000 tokens, or at 90% of the model's input-token limit when that is lower. The `compress_threshold` setting changes the configured threshold, but it is still capped at 90% of a known model limit. An agent can set its own `compress_threshold` in its front matter, and a session override (`.set compress_threshold`) wins over both.
+
+The summary is the only place what the agent read survives a compression, so the summarizer is given the text of each tool result the model saw, up to 32,000 characters each, rather than the one-line summary a tool writes for the person watching. With only that line, a summary can say a file was read but not what it says, and the agent reads it again after every compression.
 
 Compression normally runs at the end of a turn. During a tool-heavy turn, Harnx also checks the next request size after every completed tool round. It uses the latest response's input and output token counts, including cached input, and estimates only newly added tool results and messages. The default remains 150,000 tokens, so compaction happens earlier than with the former word-based estimate. The context usage shown in session status uses this count too, including after a reload.
 

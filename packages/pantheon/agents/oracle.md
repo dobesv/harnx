@@ -6,6 +6,7 @@ model_fallbacks:
 - gemini:gemini-4-carbon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compress_threshold: 800000
 use_tools:
 - exa_web_search_exa
 - fetch_fetch_markdown

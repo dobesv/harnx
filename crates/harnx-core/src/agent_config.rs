@@ -215,6 +215,8 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     pub middleware: MiddlewareConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compress_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -318,6 +320,7 @@ impl AgentConfig {
             instructions: frontmatter.instructions,
             hooks: frontmatter.hooks.map(Box::new),
             middleware: frontmatter.middleware,
+            compress_threshold: frontmatter.compress_threshold,
             compaction_agent: frontmatter.compaction_agent,
             compaction_keep_recent_turns: frontmatter.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: frontmatter.compaction_keep_recent_tokens,
@@ -638,6 +641,14 @@ impl AgentConfig {
         self.compaction_agent.as_deref()
     }
 
+    /// Context size, in tokens, at which this agent's sessions compact. A
+    /// session override wins over it and it wins over the global default; the
+    /// model's input limit still caps it (`effective_compress_threshold`).
+    // qual:allow(dry, boilerplate) reason: "accessor mirrors the surrounding AgentConfig getter style; the field stays private so serialized front-matter cannot diverge from parsing"
+    pub fn compress_threshold(&self) -> Option<usize> {
+        self.compress_threshold
+    }
+
     pub fn title_agent(&self) -> Option<&str> {
         self.title_agent.as_deref()
     }
@@ -868,6 +879,8 @@ pub struct AgentFrontMatter {
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     middleware: MiddlewareConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compress_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -910,6 +923,7 @@ impl AgentFrontMatter {
             instructions: config.instructions.clone(),
             hooks: config.hooks.as_deref().cloned(),
             middleware: config.middleware.clone(),
+            compress_threshold: config.compress_threshold,
             compaction_agent: config.compaction_agent.clone(),
             compaction_keep_recent_turns: config.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: config.compaction_keep_recent_tokens,
@@ -950,7 +964,8 @@ impl AgentFrontMatter {
     }
 
     fn compaction_is_empty(&self) -> bool {
-        self.compaction_agent.is_none()
+        self.compress_threshold.is_none()
+            && self.compaction_agent.is_none()
             && self.compaction_keep_recent_turns.is_none()
             && self.compaction_keep_recent_tokens.is_none()
             && self.compaction_tool_output_max_chars.is_none()
@@ -1061,12 +1076,14 @@ model: openai:gpt-4o\n\
 compaction_keep_recent_turns: 5\n\
 compaction_keep_recent_tokens: 12000\n\
 compaction_tool_output_max_chars: 500\n\
+compress_threshold: 800000\n\
 ---\n\
 You are a compaction agent.\n";
         let agent = AgentConfig::from_markdown("compactor", md).unwrap();
         assert_eq!(agent.compaction_keep_recent_turns(), Some(5));
         assert_eq!(agent.compaction_keep_recent_tokens(), Some(12000));
         assert_eq!(agent.compaction_tool_output_max_chars(), Some(500));
+        assert_eq!(agent.compress_threshold(), Some(800_000));
 
         // Absent → None.
         let bare =
@@ -1074,6 +1091,7 @@ You are a compaction agent.\n";
         assert_eq!(bare.compaction_keep_recent_turns(), None);
         assert_eq!(bare.compaction_keep_recent_tokens(), None);
         assert_eq!(bare.compaction_tool_output_max_chars(), None);
+        assert_eq!(bare.compress_threshold(), None);
 
         // Serialize back to front-matter and reparse, exercising the
         // from_config / skip_serializing_if / is_empty path for the knobs.
@@ -1082,6 +1100,7 @@ You are a compaction agent.\n";
         assert_eq!(reparsed.compaction_keep_recent_turns(), Some(5));
         assert_eq!(reparsed.compaction_keep_recent_tokens(), Some(12000));
         assert_eq!(reparsed.compaction_tool_output_max_chars(), Some(500));
+        assert_eq!(reparsed.compress_threshold(), Some(800_000));
     }
 
     #[test]

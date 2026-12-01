@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compress_threshold: 200000
 use_tools:
 - atlas_session_handoff
 - bash_gh_issue_list

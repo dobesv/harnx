@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-dev
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_publish_plan
