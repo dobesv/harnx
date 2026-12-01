@@ -474,7 +474,11 @@ impl Config {
 
         let mut input = transcript::title_input(transcript, title_agent);
 
-        let raw = crate::config::input::fetch_chat_text(&mut input, config).await?;
+        let raw = harnx_engine::llm_call::with_purpose(
+            harnx_engine::llm_call::LlmCallPurpose::TITLE,
+            crate::config::input::fetch_chat_text(&mut input, config),
+        )
+        .await?;
         let title = post_process_title(&raw);
         if title.is_empty() {
             return Ok(None);

@@ -28,7 +28,14 @@
 //!         arguments: { "command": "echo test" }
 //!   - text_chunks:
 //!       - "Second response"
+//!     usage:
+//!       prompt_tokens: 1200
+//!       completion_tokens: 40
+//!       cached_tokens: 1000
 //! ```
+//!
+//! A turn's optional `usage` is reported as OpenAI chat-completions usage: a
+//! final usage-only chunk when streaming, or the response's `usage` object.
 //!
 //! Each turn is consumed sequentially as requests arrive.
 
@@ -75,6 +82,33 @@ pub struct MockTurn {
     /// Tool calls to include in response.
     #[serde(default)]
     pub tool_calls: Vec<MockToolCallDef>,
+
+    /// Token usage to report for this turn.
+    #[serde(default)]
+    pub usage: Option<MockUsage>,
+}
+
+/// Token usage a scripted turn reports, in OpenAI chat-completions terms.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct MockUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    /// Prompt tokens read from the provider's cache, a subset of `prompt_tokens`.
+    #[serde(default)]
+    pub cached_tokens: u64,
+}
+
+impl MockUsage {
+    fn to_json(self) -> Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": self.cached_tokens}
+        })
+    }
 }
 
 /// A tool call definition in script.
@@ -231,10 +265,12 @@ fn load_script(script_path: Option<&Path>) -> MockScript {
                 MockTurn {
                     text_chunks: vec!["Hello! ".to_string(), "I'm a mock LLM.".to_string()],
                     tool_calls: vec![],
+                    usage: None,
                 },
                 MockTurn {
                     text_chunks: vec!["Second response.".to_string()],
                     tool_calls: vec![],
+                    usage: None,
                 },
             ],
             fallback_text: "No more scripted responses.".to_string(),
@@ -369,7 +405,7 @@ fn handle_chat_completions(stream: &mut impl Write, body: &str, state: Arc<Serve
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let (response_text, tool_calls) = if let Some(turn) = state.current_turn() {
+    let (response_text, tool_calls, usage) = if let Some(turn) = state.current_turn() {
         let text = turn.text_chunks.join("");
         let tool_calls = turn
             .tool_calls
@@ -387,9 +423,9 @@ fn handle_chat_completions(stream: &mut impl Write, body: &str, state: Arc<Serve
             })
             .collect::<Vec<_>>();
         state.advance_turn();
-        (text, tool_calls)
+        (text, tool_calls, turn.usage)
     } else {
-        (state.script.fallback_text.clone(), vec![])
+        (state.script.fallback_text.clone(), vec![], None)
     };
 
     if is_streaming {
@@ -397,10 +433,11 @@ fn handle_chat_completions(stream: &mut impl Write, body: &str, state: Arc<Serve
             stream,
             &response_text,
             tool_calls,
+            usage,
             state.script.chunk_delay_ms,
         );
     } else {
-        let response = build_non_streaming_response(&response_text, tool_calls);
+        let response = build_non_streaming_response(&response_text, tool_calls, usage);
         let body = response.to_string();
         let header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -427,77 +464,65 @@ fn write_streaming_response(
     stream: &mut impl Write,
     text: &str,
     tool_calls: Vec<Value>,
+    usage: Option<MockUsage>,
     chunk_delay_ms: u64,
 ) {
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.flush();
 
-    let chunks = chunk_text_for_stream(text);
-
-    for chunk in chunks {
-        let event = format!(
-            "data: {}\n\n",
-            json!({
-                "id": "chatcmpl-mock",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": "mock-llm",
-                "choices": [{
-                    "index": 0,
-                    "delta": {"content": chunk},
-                    "finish_reason": Value::Null
-                }]
-            })
+    for chunk in chunk_text_for_stream(text) {
+        write_chunk(
+            stream,
+            json!([choice(json!({"content": chunk}), Value::Null)]),
+            None,
         );
-        let _ = stream.write_all(event.as_bytes());
-        let _ = stream.flush();
         if chunk_delay_ms > 0 {
             thread::sleep(Duration::from_millis(chunk_delay_ms));
         }
     }
 
-    if !tool_calls.is_empty() {
-        let event = format!(
-            "data: {}\n\n",
-            json!({
-                "id": "chatcmpl-mock",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": "mock-llm",
-                "choices": [{
-                    "index": 0,
-                    "delta": {"tool_calls": tool_calls},
-                    "finish_reason": "tool_calls"
-                }]
-            })
-        );
-        let _ = stream.write_all(event.as_bytes());
-        let _ = stream.flush();
+    let last = if tool_calls.is_empty() {
+        choice(json!({}), json!("stop"))
     } else {
-        let event = format!(
-            "data: {}\n\n",
-            json!({
-                "id": "chatcmpl-mock",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": "mock-llm",
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": "stop"
-                }]
-            })
-        );
-        let _ = stream.write_all(event.as_bytes());
-        let _ = stream.flush();
+        choice(json!({"tool_calls": tool_calls}), json!("tool_calls"))
+    };
+    write_chunk(stream, json!([last]), None);
+
+    // OpenAI reports usage in a final chunk with no choices.
+    if let Some(usage) = usage {
+        write_chunk(stream, json!([]), Some(usage));
     }
 
     let _ = stream.write_all(b"data: [DONE]\n\n");
     let _ = stream.flush();
 }
 
-fn build_non_streaming_response(text: &str, tool_calls: Vec<Value>) -> Value {
+fn choice(delta: Value, finish_reason: Value) -> Value {
+    json!({"index": 0, "delta": delta, "finish_reason": finish_reason})
+}
+
+/// Write one chat-completions stream chunk as a server-sent event.
+fn write_chunk(stream: &mut impl Write, choices: Value, usage: Option<MockUsage>) {
+    let mut chunk = json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "mock-llm",
+        "choices": choices,
+    });
+    if let Some(usage) = usage {
+        chunk["usage"] = usage.to_json();
+    }
+    let _ = stream.write_all(format!("data: {chunk}\n\n").as_bytes());
+    let _ = stream.flush();
+}
+
+fn build_non_streaming_response(
+    text: &str,
+    tool_calls: Vec<Value>,
+    usage: Option<MockUsage>,
+) -> Value {
     let has_tool_calls = !tool_calls.is_empty();
 
     let message = if has_tool_calls {
@@ -513,7 +538,7 @@ fn build_non_streaming_response(text: &str, tool_calls: Vec<Value>) -> Value {
         })
     };
 
-    json!({
+    let mut response = json!({
         "id": "chatcmpl-mock",
         "object": "chat.completion",
         "created": 0,
@@ -524,13 +549,13 @@ fn build_non_streaming_response(text: &str, tool_calls: Vec<Value>) -> Value {
                 "message": message,
                 "finish_reason": if has_tool_calls { "tool_calls" } else { "stop" }
             }
-        ],
-        "usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0
-        }
-    })
+        ]
+    });
+    // Without scripted usage, report none rather than zeros.
+    if let Some(usage) = usage {
+        response["usage"] = usage.to_json();
+    }
+    response
 }
 
 /// Chunks text for SSE streaming, preserving all whitespace including newlines.

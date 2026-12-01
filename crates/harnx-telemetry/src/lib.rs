@@ -286,6 +286,13 @@ fn forward_otel_env_inner(command: &mut tokio::process::Command, include_credent
     }
 }
 
+/// Whether the environment asks for OTLP trace export, the same test
+/// [`init_telemetry`] applies. A process that stops a child which exports
+/// can use it to decide whether to give the child time to flush.
+pub fn export_configured() -> bool {
+    env::var_os(OTLP_ENDPOINT).is_some() || env::var_os(OTLP_TRACES_ENDPOINT).is_some()
+}
+
 /// Copies selected parent OpenTelemetry configuration into a trusted child command.
 ///
 /// This includes OTLP credential headers. The child chooses its own service name
@@ -476,7 +483,7 @@ pub fn init_telemetry(service_name: &str) -> Result<TelemetryGuard> {
 }
 
 fn init_telemetry_inner(service_name: &str, options: &TelemetryOptions) -> Result<TelemetryGuard> {
-    if env::var_os(OTLP_ENDPOINT).is_none() && env::var_os(OTLP_TRACES_ENDPOINT).is_none() {
+    if !export_configured() {
         return Ok(TelemetryGuard { provider: None });
     }
 
