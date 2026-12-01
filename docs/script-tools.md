@@ -40,7 +40,9 @@ Both definition methods can be used together.
 | `bash` | string | Inline BashKit script source. Mutually exclusive with `python`. |
 | `python` | string | Inline Monty Python script source. Mutually exclusive with `bash`. |
 | `timeout` | duration | Optional per-run execution timeout (e.g. `300s`, `5m`, `1m 30s`). Defaults to `300s` (5 minutes). |
-| `output` | string | Optional output format: `text` (default) or `json`. |
+| `output` | string | Optional output format: `text` (default), `json` or `mcp`. See [Output modes](#output-modes-and-error-handling). |
+| `output_schema` | object | Optional JSON Schema of the result's fields, listed by `help <tool>` in a `bash` script. Requires `output: json` or `output: mcp`. See [Describing the result for scripts](#describing-the-result-for-scripts). |
+| `script_output` | object | Optional mapping that makes the tool's `bash` command print a field on stdout and use another as its exit status. Requires `output: json` or `output: mcp`. |
 
 Configuration loading is strict (`deny_unknown_fields`): unknown fields, declaring
 both `bash` and `python`, or omitting both will fail configuration loading.
@@ -351,7 +353,74 @@ stdout is parsed:
   the 1 MiB cap cause the tool call to fail with a recoverable error. A
   truncated stream fails even when the retained stdout begins with a complete
   JSON value: the cap cut the stream, so that value is not the output.
-- On success, the parsed JSON is returned as structured content.
+- On success, the parsed value is the result, whatever keys it has: an object
+  with a `content` or `structuredContent` key is still plain data. A model
+  gets the value as it is. In a `bash` script the tool's command prints it as
+  JSON (a string prints as text), applies the tool's `script_output`
+  mapping, and Python gets it as a value: a dict, a list or a number.
+
+### `output: mcp`
+
+- The script's stdout is one MCP tool result: an object with a `content`
+  array and, optionally, a `structuredContent` object. Anything else fails the
+  call with a recoverable error, and so does any output `json` rejects.
+- A model gets the result without `structuredContent`, so it reads only the
+  `content` blocks. In a `bash` script the tool's command and Python read
+  `structuredContent`, the same way they read a native tool's structured
+  result; without one they get the text of `content`.
+- Use it to give the model a short summary while scripts get the fields:
+
+  ```bash
+  tool_input | jq '{
+    content: [{type: "text", text: "\(.items | length) items"}],
+    structuredContent: {items: .items}
+  }'
+  ```
+
+## Describing the result for scripts
+
+A script tool with `output: json` or `output: mcp` can declare its result the
+way native tools do, so that a `bash` script calling it doesn't have to guess.
+
+- `output_schema` is a JSON Schema of what a script reads: the printed value
+  for `output: json`, `structuredContent` for `output: mcp`. `help <tool>`
+  lists its top-level properties under `FIELDS (-o json)`. Results are not
+  checked against it.
+- `script_output` gives the tool a shell form. Its keys name fields of that
+  same value: `stdout` is the field the command prints (a string as it is, an
+  array one item per line, with `row` formatting object items such as
+  `"{path}:{line}"`), `stderr_text`, `stderr` and `stderr_after` are printed
+  on stderr, `exit_code` is the command's exit status, and `summary` is one
+  line for `help`. Without a mapping the command prints the value as JSON.
+  `-o json` always prints the whole value.
+
+```yaml
+name: split_words
+description: Split text into words.
+parameters:
+  type: object
+  properties:
+    text: {type: string}
+  required: [text]
+output: json
+output_schema:
+  type: object
+  properties:
+    words:
+      type: array
+      items: {type: string}
+      description: The words, in order.
+    count:
+      type: integer
+script_output:
+  stdout: words
+  summary: one word per line
+bash: |
+  tool_input | jq '(.text | split(" ")) as $words | {words: $words, count: ($words | length)}'
+```
+
+In a `bash` script, `split_words --text "a b"` prints `a` and `b` on separate
+lines, and `split_words --text "a b" -o json | jq .count` prints `2`.
 
 ### Failures and error results
 

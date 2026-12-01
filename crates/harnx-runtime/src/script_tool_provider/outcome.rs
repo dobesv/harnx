@@ -30,6 +30,10 @@ pub(super) struct ScriptToolTrace {
 pub(super) struct ScriptToolOutcome {
     pub(super) name: String,
     pub(super) output: ScriptToolOutput,
+    /// The caller is a script that reads `structuredContent`
+    /// (`ToolCallOrigin::structured_result`); a model or a script tool's
+    /// Python body gets the direct-call shape.
+    pub(super) structured_result: bool,
     pub(super) timeout_secs: u64,
     pub(super) result: harnx_script::ScriptRun,
     pub(super) aborted: bool,
@@ -236,24 +240,60 @@ impl ScriptToolOutcome {
     /// the capture cap are errors. The truncation flag is checked before
     /// parsing: a cut stream can end right after a valid JSON value, and that
     /// value must not silently replace the complete output.
-    fn json_result(&self) -> Result<ToolProviderOutput, ToolError> {
+    fn parsed_stdout(&self) -> Result<Value, ToolError> {
         if self.result.stdout_truncated {
-            return Err(ToolError::Recoverable(error_with_partial_result(
-                anyhow!(
-                    "script tool '{}' printed past the stdout capture cap; json output requires the complete value",
-                    self.name
-                ),
-                self.failure_payload(),
+            return Err(self.invalid_output(format!(
+                "printed past the stdout capture cap; {} output requires the complete value",
+                self.output_name()
             )));
         }
-        let stdout = self.result.stdout.trim();
-        match serde_json::from_str::<Value>(stdout) {
-            Ok(value) => Ok(ToolProviderOutput::new(value)),
-            Err(error) => Err(ToolError::Recoverable(error_with_partial_result(
-                anyhow!("script tool '{}' printed invalid JSON: {error}", self.name),
-                self.failure_payload(),
-            ))),
+        serde_json::from_str::<Value>(self.result.stdout.trim())
+            .map_err(|error| self.invalid_output(format!("printed invalid JSON: {error}")))
+    }
+
+    fn output_name(&self) -> &'static str {
+        match self.output {
+            ScriptToolOutput::Text => "text",
+            ScriptToolOutput::Json => "json",
+            ScriptToolOutput::Mcp => "mcp",
         }
+    }
+
+    fn invalid_output(&self, problem: String) -> ToolError {
+        ToolError::Recoverable(error_with_partial_result(
+            anyhow!("script tool '{}' {problem}", self.name),
+            self.failure_payload(),
+        ))
+    }
+
+    /// The printed value is data, whatever keys it has. A script caller gets
+    /// it as `structuredContent`, so its command prints it, applies the
+    /// declared mapping, and Python gets an array or a number as that value.
+    /// A string stays the result itself, so the command prints it as text.
+    fn json_result(&self) -> Result<ToolProviderOutput, ToolError> {
+        let value = self.parsed_stdout()?;
+        if !self.structured_result || value.is_string() {
+            return Ok(ToolProviderOutput::new(value));
+        }
+        Ok(ToolProviderOutput::new(json!({
+            "content": [],
+            "structuredContent": value,
+        })))
+    }
+
+    /// An MCP tool result: `content` is for the model and `structuredContent`
+    /// for script callers, so a direct call leaves the latter out.
+    fn mcp_result(&self) -> Result<ToolProviderOutput, ToolError> {
+        let mut value = self.parsed_stdout()?;
+        if let Some(problem) = envelope_problem(&value) {
+            return Err(self.invalid_output(format!("printed an invalid MCP result: {problem}")));
+        }
+        if !self.structured_result {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("structuredContent");
+            }
+        }
+        Ok(ToolProviderOutput::new(value))
     }
 
     pub(super) fn into_provider_result(self) -> Result<ToolProviderOutput, ToolError> {
@@ -266,6 +306,22 @@ impl ScriptToolOutcome {
         match self.output {
             ScriptToolOutput::Text => Ok(self.text_result()),
             ScriptToolOutput::Json => self.json_result(),
+            ScriptToolOutput::Mcp => self.mcp_result(),
         }
+    }
+}
+
+/// What makes `value` something other than an object with a `content` array
+/// and, when present, a `structuredContent` object.
+fn envelope_problem(value: &Value) -> Option<&'static str> {
+    if !value.is_object() {
+        return Some("expected an object with a content array");
+    }
+    if !value.get("content").is_some_and(Value::is_array) {
+        return Some("content must be an array");
+    }
+    match value.get("structuredContent") {
+        Some(structured) if !structured.is_object() => Some("structuredContent must be an object"),
+        _ => None,
     }
 }

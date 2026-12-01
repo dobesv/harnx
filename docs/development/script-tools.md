@@ -58,6 +58,18 @@ three things a tool declares decide how well it works there.
   (`harnx-mcp-bridge` and `harnx-mcp-remote`'s native mode) as a summary of its
   top-level properties, built by `output_schema_summary`.
 
+  A custom script tool declares the same two things in its definition
+  (`output_schema`, `script_output`), and `with_script_tool_shapes` in
+  `crates/harnx-runtime/src/tool.rs` adds them to the `bash` tool's shapes;
+  a base tool's shape wins a name collision. A script tool cannot tell from
+  its body who called it, so the provider shapes the result
+  (`script_tool_provider/outcome.rs`): for a caller that asked for a
+  structured result, an `output: json` value other than a string goes in
+  `structuredContent` beside an empty `content`, and an `output: mcp`
+  envelope keeps its `structuredContent`, which a direct call drops. The
+  value an `output: json` body prints is therefore never read as an MCP
+  envelope; a body opts into one with `output: mcp`.
+
   The mapping's `stderr_after` key names a string field printed on stderr
   exactly as stored, after the notes. It is for text meant for the person
   reading the report, which must not enter a pipe, such as a change report.

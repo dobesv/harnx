@@ -14,7 +14,10 @@ not a to-do list, and the gate ignores them. Findings are matched by file,
 category and function rather than by line, and follow a renamed file. "Worse"
 means a bigger number on a finding both sides have: a longer function, higher
 complexity, deeper nesting, more parameters or more `unwrap`s. A file already
-over the length limit may grow; only crossing the limit counts.
+over the length limit may grow; only crossing the limit counts. The module
+limit (`srp_module`, 300 lines in production code) leaves comments out of the
+count, so deleting comments never clears it: move a cohesive piece of the
+module into a sibling one instead.
 
 On a multi-commit branch, a per-task run with `--base HEAD` measures only the
 last commit's delta and misses findings earlier commits added — a branch

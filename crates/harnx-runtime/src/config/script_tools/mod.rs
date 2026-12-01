@@ -151,6 +151,7 @@ impl ScriptToolCatalogBuilder {
         validate_definition_name(&definition.name, &location)?;
         self.validate_unique_name(&definition.name, &location)?;
         let validator = compile_schema(&definition, &location)?;
+        check_output_schema(&definition, &location)?;
         self.entries.insert(
             definition.name.clone(),
             Arc::new(ResolvedScriptTool {
@@ -242,6 +243,24 @@ fn compile_schema(
             definition.name
         )
     })
+}
+
+/// Results are never validated against `output_schema`; compiling it only
+/// catches a schema `help` would describe wrongly.
+fn check_output_schema(
+    definition: &ScriptToolDefinition,
+    location: &ScriptToolLocation,
+) -> Result<()> {
+    let Some(schema) = &definition.output_schema else {
+        return Ok(());
+    };
+    jsonschema::validator_for(schema).with_context(|| {
+        format!(
+            "script tool '{}' at {location}: invalid output_schema JSON Schema",
+            definition.name
+        )
+    })?;
+    Ok(())
 }
 
 impl Config {

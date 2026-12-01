@@ -794,6 +794,7 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
     let bash_inner_declarations =
         bash_catalog_for_slot(config, &bash_context_slot, bash_inner_declarations);
     let stack = base_provider_stack(config, nats_provider, extra_base_providers);
+    let bash_script_shapes = with_script_tool_shapes(&stack.script_shapes, &script_tools);
     // Script tools wrap only base providers, so they can never dispatch to
     // `bash` or to each other (decision 1, R10). The round snapshot's script
     // tools are threaded in (decision 12): the same accepted view that
@@ -810,6 +811,7 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
         bash_active,
         bash_inner_declarations,
         stack: &stack,
+        script_shapes: bash_script_shapes,
         script_provider: &script_provider,
         slot: bash_context_slot,
         full_payload: operator_command,
@@ -823,6 +825,8 @@ struct ScriptModeBashParams<'a> {
     bash_active: bool,
     bash_inner_declarations: Vec<ToolDeclaration>,
     stack: &'a BaseProviderStack,
+    /// The base tools' shapes plus the round's script tools'.
+    script_shapes: std::collections::BTreeMap<String, crate::ScriptShape>,
     script_provider: &'a Arc<dyn ToolProvider>,
     slot: Option<Arc<crate::bash_provider::BashEvalContextSlot>>,
     full_payload: bool,
@@ -837,6 +841,7 @@ fn script_mode_bash_provider(params: ScriptModeBashParams<'_>) -> Arc<dyn ToolPr
         bash_active,
         bash_inner_declarations,
         stack,
+        script_shapes,
         script_provider,
         slot,
         full_payload,
@@ -852,7 +857,7 @@ fn script_mode_bash_provider(params: ScriptModeBashParams<'_>) -> Arc<dyn ToolPr
             slot,
             payload_limit: stack.payload_limit.clone(),
             full_payload,
-            script_shapes: stack.script_shapes.clone(),
+            script_shapes,
         })
         .with_attachment_fetcher(stack.attachment_fetcher.clone())
         .with_media_store(stack.media_store.clone()),
@@ -909,6 +914,30 @@ fn base_provider_stack(
         attachment_fetcher,
         media_store,
     }
+}
+
+/// The `bash` tool can call the round's script tools, so their declared
+/// result fields and mapping join the base tools'. A script tool that
+/// collides with a base tool is not in the accepted view, and the base
+/// tool's shape is kept regardless.
+fn with_script_tool_shapes(
+    base: &std::collections::BTreeMap<String, crate::ScriptShape>,
+    script_tools: &[Arc<crate::config::script_tools::ResolvedScriptTool>],
+) -> std::collections::BTreeMap<String, crate::ScriptShape> {
+    let mut shapes = base.clone();
+    for tool in script_tools {
+        let definition = tool.definition();
+        if definition.output_schema.is_none() && definition.script_output.is_none() {
+            continue;
+        }
+        shapes
+            .entry(definition.name.clone())
+            .or_insert_with(|| crate::ScriptShape {
+                output: definition.script_output.clone(),
+                output_schema: definition.output_schema.clone(),
+            });
+    }
+    shapes
 }
 
 fn base_script_shapes(
