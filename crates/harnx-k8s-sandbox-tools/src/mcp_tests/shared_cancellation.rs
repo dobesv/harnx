@@ -43,7 +43,8 @@ async fn sandbox_cancel_drops_waiter_and_preserves_shared_session() -> Result<()
 async fn response_deadline_drops_waiter_with_unconfirmed_cleanup() -> Result<()> {
     harnx_core::require_nextest();
     let mcp = TestMcp::start_with_config(McpCallerConfig {
-        response_timeout: Some(Duration::from_millis(50)),
+        pre_dispatch_timeout: Duration::from_secs(60),
+        response_timeout: Some(Duration::from_secs(60)),
         ..McpCallerConfig::default()
     })
     .await?;
@@ -55,10 +56,25 @@ async fn response_deadline_drops_waiter_with_unconfirmed_cleanup() -> Result<()>
             cleanup.clone(),
             mcp.call("deadline", "blocking", CancellationToken::new()),
         );
-        let error = tokio::time::timeout(Duration::from_secs(2), call)
+        tokio::pin!(call);
+        // Poll the caller first when the handler wakes us, arming its
+        // response deadline before the test advances time.
+        tokio::select! {
+            biased;
+            result = &mut call => anyhow::bail!("call ended before start barrier: {result:?}"),
+            _ = mcp.started.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(60)) => anyhow::bail!("handler did not start"),
+        }
+        // Perform real network setup with time running. Only advance the
+        // response wait, then resume before any further network I/O.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        let error = tokio::time::timeout(Duration::from_secs(60), &mut call)
             .await?
             .unwrap_err();
         assert_eq!(error.end_reason, EndReason::DeadlineExceeded);
+        assert_eq!(error.phase, "response");
         assert!(cleanup.last_error().is_some());
         assert_eq!(response_text(&mcp.increment("deadline").await?), "2");
     }
@@ -74,17 +90,37 @@ async fn response_deadline_drops_waiter_with_unconfirmed_cleanup() -> Result<()>
 async fn response_can_outlive_short_pre_dispatch_budget() -> Result<()> {
     harnx_core::require_nextest();
     let mcp = TestMcp::start_with_config(McpCallerConfig {
-        pre_dispatch_timeout: Duration::from_millis(50),
-        response_timeout: Some(Duration::from_secs(1)),
+        pre_dispatch_timeout: Duration::from_secs(60),
+        response_timeout: Some(Duration::from_secs(120)),
         ..McpCallerConfig::default()
     })
     .await?;
     assert_eq!(response_text(&mcp.increment("long-call").await?), "1");
 
-    let result = mcp
-        .call("long-call", "slow_success", CancellationToken::new())
-        .await?;
-    assert_eq!(response_text(&result), "2");
+    {
+        let call = mcp.call("long-call", "slow_success", CancellationToken::new());
+        tokio::pin!(call);
+        // Arm the caller's response wait before accepting the handler barrier.
+        tokio::select! {
+            biased;
+            result = &mut call => anyhow::bail!("call ended before start barrier: {result:?}"),
+            _ = mcp.started.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(60)) => anyhow::bail!("handler did not start"),
+        }
+        // Keep the response blocked across the dispatch deadline without
+        // asking TCP handshakes to finish within a small wall-clock budget.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::resume();
+        mcp.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(60), &mut call).await??;
+        assert_eq!(response_text(&result), "2");
+    }
 
     mcp.stop().await
 }

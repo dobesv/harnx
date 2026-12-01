@@ -17,6 +17,27 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn wait_for_scans(count: &AtomicUsize, minimum: usize) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while count.load(Ordering::SeqCst) < minimum {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("watcher should reach the expected scan count");
+}
+
+async fn wait_for_standby() {
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        crate::leader_election::STANDBY_ENTERED.notified(),
+    )
+    .await
+    .expect("follower should attempt acquisition and enter standby");
+}
+
 /// Mock idle watcher that tracks scan invocations.
 #[derive(Clone)]
 struct MockIdleWatcher {
@@ -29,14 +50,17 @@ impl IdleWatcher for MockIdleWatcher {
         &self,
         cancel: CancellationToken,
         _hibernated: mpsc::UnboundedSender<String>,
-        _scan_interval: Duration,
+        scan_interval: Duration,
     ) {
         loop {
             if cancel.is_cancelled() {
                 return;
             }
             self.scan_count.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(scan_interval) => {},
+            }
         }
     }
 }
@@ -55,54 +79,21 @@ impl SessionDisconnect for MockSessionDisconnect {
     }
 }
 
-/// Helper to start a NATS server for testing with proper temp directory.
-async fn start_nats_server() -> Option<(tokio::process::Child, String, tempfile::TempDir)> {
-    // Check if nats-server is available
-    if which::which("nats-server").is_err() {
-        return None;
-    }
-
-    // Create a unique temp directory for this test run
-    let temp_dir = tempfile::tempdir().ok()?;
-
-    let port = 4000 + rand::random::<u16>() % 1000;
-    let mut cmd = tokio::process::Command::new("nats-server");
-    cmd.args([
-        "-p",
-        &port.to_string(),
-        "-js",
-        "--store_dir",
-        &temp_dir.path().to_string_lossy(),
-    ]);
-    cmd.kill_on_drop(true);
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return None,
-    };
-
-    // Wait for server to be ready
-    let url = format!("nats://127.0.0.1:{}", port);
-    for _ in 0..50 {
-        if async_nats::connect(&url).await.is_ok() {
-            return Some((child, url, temp_dir));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    None
-}
+#[path = "leader_election_tests/nats.rs"]
+mod nats;
+use nats::start_nats_server;
 
 /// Test that exactly one replica holds the lease at a time.
 #[tokio::test]
 async fn only_one_leader_per_namespace() {
-    let Some((_nats, url, _temp_dir)) = start_nats_server().await else {
+    let Some(nats) = start_nats_server().await else {
         println!("Skipping: nats-server not available");
         return;
     };
 
-    let client = async_nats::connect(&url).await.expect("connect");
-    let jetstream = async_nats::jetstream::new(client);
+    let client = async_nats::connect(&nats.url).await.expect("connect");
+    let mut jetstream = async_nats::jetstream::new(client);
+    jetstream.set_timeout(TEST_TIMEOUT);
 
     // Use unique session_id for this test run
     let session_id = format!("test-leader-{}", uuid::Uuid::new_v4());
@@ -183,22 +174,18 @@ async fn leadership_loss_cancels_scan() {
             .await;
     });
 
-    // Let it scan a few times
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let scans_before = scan_count_clone.load(Ordering::SeqCst);
-    assert!(scans_before >= 2, "should have scanned at least twice");
+    wait_for_scans(&scan_count_clone, 2).await;
 
     // Cancel and wait for shutdown
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(1), handle)
+    tokio::time::timeout(TEST_TIMEOUT, handle)
         .await
         .expect("watcher should shut down quickly")
         .expect("task should complete");
 
     let scans_after = scan_count_clone.load(Ordering::SeqCst);
 
-    // Wait a bit more and verify no additional scans
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The joined task cannot produce any more scans.
     let scans_final = scan_count_clone.load(Ordering::SeqCst);
 
     assert_eq!(
@@ -210,13 +197,14 @@ async fn leadership_loss_cancels_scan() {
 /// Test that standby promotes when leader releases lease.
 #[tokio::test]
 async fn standby_promotes_on_leader_release() {
-    let Some((_nats, url, _temp_dir)) = start_nats_server().await else {
+    let Some(nats) = start_nats_server().await else {
         println!("Skipping: nats-server not available");
         return;
     };
 
-    let client = async_nats::connect(&url).await.expect("connect");
-    let jetstream = async_nats::jetstream::new(client);
+    let client = async_nats::connect(&nats.url).await.expect("connect");
+    let mut jetstream = async_nats::jetstream::new(client);
+    jetstream.set_timeout(TEST_TIMEOUT);
 
     // Use unique session_id for this test run
     let namespace = format!("test-namespace-{}", uuid::Uuid::new_v4());
@@ -262,20 +250,13 @@ async fn standby_promotes_on_leader_release() {
     });
 
     // Wait for instance 1 to acquire leadership
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_scans(&scan_count_1, 2).await;
 
     // Instance 1 should be scanning
     let scans1_initial = scan_count_1.load(Ordering::SeqCst);
     assert!(
         scans1_initial >= 2,
         "instance 1 should have scanned as leader"
-    );
-
-    // Instance 2 should not have scanned yet (standby)
-    let scans2_initial = scan_count_2.load(Ordering::SeqCst);
-    assert_eq!(
-        scans2_initial, 0,
-        "instance 2 should not have scanned while standby"
     );
 
     // Spawn instance 2 (will be standby)
@@ -287,7 +268,7 @@ async fn standby_promotes_on_leader_release() {
     });
 
     // Wait for standby to notice it can't acquire
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_standby().await;
 
     // Instance 2 should still be in standby (no scans)
     let scans2_standby = scan_count_2.load(Ordering::SeqCst);
@@ -297,24 +278,19 @@ async fn standby_promotes_on_leader_release() {
     );
 
     // Instance 1 should still be scanning
-    let scans1_before_release = scan_count_1.load(Ordering::SeqCst);
-    assert!(
-        scans1_before_release > scans1_initial,
-        "instance 1 should continue scanning"
-    );
+    wait_for_scans(&scan_count_1, scans1_initial + 1).await;
 
     // Trigger graceful shutdown on instance 1
     shutdown1.cancel();
 
     // Wait for instance 1 to release lease and exit
-    tokio::time::timeout(Duration::from_secs(2), handle1)
+    tokio::time::timeout(TEST_TIMEOUT, handle1)
         .await
         .expect("instance 1 should shut down")
         .expect("instance 1 task should complete");
 
     // Wait for instance 2 to acquire lease and start scanning
-    // Give more time for the standby to retry after backoff (~5-7s with jitter)
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    wait_for_scans(&scan_count_2, 1).await;
 
     // Instance 2 should now be scanning as the new leader
     let scans2_after = scan_count_2.load(Ordering::SeqCst);
@@ -325,7 +301,7 @@ async fn standby_promotes_on_leader_release() {
 
     // Clean up instance 2
     shutdown2.cancel();
-    tokio::time::timeout(Duration::from_secs(2), handle2)
+    tokio::time::timeout(TEST_TIMEOUT, handle2)
         .await
         .expect("instance 2 should shut down")
         .expect("instance 2 task should complete");
@@ -336,13 +312,14 @@ async fn standby_promotes_on_leader_release() {
 /// route traffic to them; only the idle watcher is gated by the lease.
 #[tokio::test]
 async fn follower_readiness_independent_of_leadership() {
-    let Some((_nats, url, _temp_dir)) = start_nats_server().await else {
+    let Some(nats) = start_nats_server().await else {
         println!("Skipping: nats-server not available");
         return;
     };
 
-    let client = async_nats::connect(&url).await.expect("connect");
-    let jetstream = async_nats::jetstream::new(client);
+    let client = async_nats::connect(&nats.url).await.expect("connect");
+    let mut jetstream = async_nats::jetstream::new(client);
+    jetstream.set_timeout(TEST_TIMEOUT);
 
     // Use unique namespace for this test run
     let namespace = format!("test-namespace-{}-follower-ready", uuid::Uuid::new_v4());
@@ -379,7 +356,7 @@ async fn follower_readiness_independent_of_leadership() {
     ));
 
     // Wait for the leader to acquire the lease and start scanning
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_scans(&scan_count, 2).await;
     let scans_as_leader = scan_count.load(Ordering::SeqCst);
     assert!(
         scans_as_leader >= 2,
@@ -405,7 +382,7 @@ async fn follower_readiness_independent_of_leadership() {
         scan_interval: Duration::from_millis(100),
     };
 
-    let _handle_standby = tokio::spawn(run_lease_gated_idle_watcher(
+    let handle_standby = tokio::spawn(run_lease_gated_idle_watcher(
         jetstream,
         config_standby,
         watcher_standby,
@@ -414,7 +391,7 @@ async fn follower_readiness_independent_of_leadership() {
     ));
 
     // Wait for standby to notice it can't acquire
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_standby().await;
 
     // Verify standby is not scanning (not the leader)
     let scans_standby = scan_count_standby.load(Ordering::SeqCst);
@@ -435,9 +412,14 @@ async fn follower_readiness_independent_of_leadership() {
     // Clean up
     shutdown_leader_cancel.cancel();
     shutdown_standby_cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+    tokio::time::timeout(TEST_TIMEOUT, handle)
         .await
-        .expect("leader should shut down");
+        .expect("leader should shut down")
+        .expect("leader task should complete");
+    tokio::time::timeout(TEST_TIMEOUT, handle_standby)
+        .await
+        .expect("standby should shut down")
+        .expect("standby task should complete");
 }
 
 /// Records `McpCaller::disconnect` calls so tests can drive the production
@@ -512,12 +494,13 @@ impl IdleWatcher for HibernateOnceWatcher {
 /// `Arc<dyn McpCaller>` adapter (#2177).
 #[tokio::test]
 async fn leader_disconnects_hibernated_sandbox_through_mcp_caller() {
-    let Some((_nats, url, _temp_dir)) = start_nats_server().await else {
+    let Some(nats) = start_nats_server().await else {
         println!("Skipping: nats-server not available");
         return;
     };
-    let client = async_nats::connect(&url).await.expect("connect");
-    let jetstream = async_nats::jetstream::new(client);
+    let client = async_nats::connect(&nats.url).await.expect("connect");
+    let mut jetstream = async_nats::jetstream::new(client);
+    jetstream.set_timeout(TEST_TIMEOUT);
     let (recorder, caller) = recording_caller();
     let shutdown = CancellationToken::new();
     let config = LeaseGatedWatcherConfig {

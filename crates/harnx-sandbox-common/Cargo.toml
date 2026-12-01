@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Shared sandbox configuration and default whitelist for harnx sandbox tools"
 
 [dependencies]
-anyhow = { workspace = true }
 log = { workspace = true }
 harnx-tool-allow = { workspace = true }
 

@@ -49,6 +49,73 @@ fn sandbox_config_for(root: &Path) -> SandboxConfig {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+// qual:allow(unsafe) reason: "nextest isolates package env setup before template grant expansion and task spawning"
+async fn shipped_review_templates_bind_inputs_and_return_json() {
+    harnx_core::require_nextest();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.canonicalize().expect("workspace root");
+    let package = root.join("packages/pantheon");
+    // SAFETY: nextest isolates this current-thread test, before any tasks spawn.
+    unsafe { std::env::set_var("HARNX_PACKAGE_DIR", &package) };
+    let templates = discover_tool_templates(Some(&package), &[], &[]).expect("shipped templates");
+    let mut config = sandbox_config_for(&root);
+    config.env_overrides = vec![(
+        "HARNX_PACKAGE_DIR".into(),
+        package.to_string_lossy().into_owned(),
+    )];
+    let toolset = BashToolset::new(config, templates).await.expect("toolset");
+    let result = super::script_results::call(
+        &toolset,
+        "review_snapshot",
+        json!({"worktree": root, "base": "HEAD", "include_worktree": false}),
+        true,
+    )
+    .await;
+    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
+    let snapshot: Value = serde_json::from_str(
+        result["structuredContent"]["stdout"]
+            .as_str()
+            .expect("stdout"),
+    )
+    .expect("snapshot JSON");
+    assert_eq!(snapshot["include_worktree"], false);
+    assert_eq!(snapshot["files"], json!([]));
+    let data = json!({"snapshot": snapshot, "assignments": [], "results": [],
+                      "metadata": "$(false) `false` ' \""});
+    let result = super::script_results::call(
+        &toolset,
+        "review_validate",
+        json!({"data": data.to_string()}),
+        true,
+    )
+    .await;
+    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
+    let validated: Value = serde_json::from_str(
+        result["structuredContent"]["stdout"]
+            .as_str()
+            .expect("stdout"),
+    )
+    .expect("validation JSON");
+    assert_eq!(validated["state"], "complete");
+    let input = tempfile::NamedTempFile::new().expect("validation input file");
+    std::fs::write(input.path(), data.to_string()).expect("write complete input");
+    let result = super::script_results::call(
+        &toolset,
+        "review_validate",
+        json!({"data_file": input.path()}),
+        true,
+    )
+    .await;
+    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
+    assert!(result["structuredContent"]["stdout"]
+        .as_str()
+        .expect("file-input stdout")
+        .contains(validated["input_id"].as_str().expect("input identity")));
+    toolset.cleanup_log_dir().await.expect("cleanup logs");
+}
+
 fn write_template(path: &Path, name: &str, extra: &str, script: &str) {
     std::fs::write(
         path,

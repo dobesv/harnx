@@ -35,6 +35,11 @@ Save a `working-tree-state` plan note listing unstaged, staged and untracked fil
 the changes are in the working tree or committed history, so Aristarchus and the Muses know the
 review scope.
 
+For Aristarchus, call `bash_review_snapshot` as delegated and save its full JSON unchanged
+as `review-snapshot`. Its frozen refs, file IDs and version hashes are authoritative for
+this review, including any caller-supplied base/head overrides; do not replace them with
+live refs. Include its complete file inventory in `changed-files` and record exclusions.
+
 ## Plan Notes
 
 Name the note type in the note body. Check existing notes first and don't duplicate them.

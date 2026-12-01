@@ -4272,7 +4272,6 @@ dependencies = [
  "bm25",
  "bytes",
  "chrono",
- "chrono-tz",
  "clap",
  "crossterm",
  "dirs 7.0.0",
@@ -4280,7 +4279,6 @@ dependencies = [
  "fancy-regex 0.20.2",
  "futures-util",
  "fuzzy-matcher",
- "glob",
  "globset",
  "harnx-blob-store",
  "harnx-client",
@@ -4344,7 +4342,6 @@ dependencies = [
  "textwrap",
  "time",
  "tokio",
- "tokio-graceful",
  "tokio-stream",
  "tokio-test",
  "unicode-segmentation",
@@ -4578,7 +4575,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.2",
- "shell-words",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -5332,7 +5328,6 @@ dependencies = [
 name = "harnx-sandbox-common"
 version = "0.36.1"
 dependencies = [
- "anyhow",
  "birdcage",
  "bitflags 2.13.2",
  "harnx-tool-allow",
@@ -5473,7 +5468,6 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry-proto",
- "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
  "prost",
  "reqwest",
@@ -7910,12 +7904,6 @@ dependencies = [
  "tonic",
  "tonic-prost",
 ]
-
-[[package]]
-name = "opentelemetry-semantic-conventions"
-version = "0.33.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a3cf639fefd3e852869114f9925b578da6dd8e99281a2089bb0e773ead46962"
 
 [[package]]
 name = "opentelemetry_sdk"

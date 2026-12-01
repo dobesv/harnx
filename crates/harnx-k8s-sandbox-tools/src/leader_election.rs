@@ -23,6 +23,11 @@ const STANDBY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum jitter added to standby retry.
 const STANDBY_RETRY_JITTER: Duration = Duration::from_secs(2);
 
+// Nextest isolates these tests in separate processes. Observe an actual
+// rejected acquisition before asserting that the follower has not scanned.
+#[cfg(test)]
+pub(crate) static STANDBY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Configuration for lease-gated idle watcher.
 #[derive(Debug, Clone)]
 pub struct LeaseGatedWatcherConfig {
@@ -181,6 +186,8 @@ where
 
     // Try to acquire lease.
     let Some(lease) = NatsSessionLease::acquire(params).await? else {
+        #[cfg(test)]
+        STANDBY_ENTERED.notify_one();
         // Lease held by another; return to standby loop.
         debug!(
             "lease held by another; standing by: session_id={} holder_id={}",

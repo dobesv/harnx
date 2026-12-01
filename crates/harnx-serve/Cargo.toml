@@ -5,7 +5,6 @@ edition.workspace = true
 authors.workspace = true
 description.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords.workspace = true
@@ -32,7 +31,7 @@ harnx-nats-common = { workspace = true }
 harnx-rag = { path = "../harnx-rag" }
 harnx-render = { path = "../harnx-render" }
 harnx-runtime = { path = "../harnx-runtime" }
-harnx-session = { path = "../harnx-session" }
+harnx-session = { workspace = true }
 async-nats = { workspace = true }
 harnx-telemetry = { workspace = true }
 http = { workspace = true }

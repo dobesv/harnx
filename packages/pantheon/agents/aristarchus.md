@@ -8,6 +8,7 @@ model_fallbacks:
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
 use_tools:
+  - bash_review_validate
   - aeacus_session_prompt
   - aeacus_session_send
   - aeacus_session_wait
@@ -137,6 +138,9 @@ description: "Code review coordinator \u2014 orchestrates multi-agent code revie
   \ textual critic of antiquity.\n"
 version: '0.5.1'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -168,3 +172,5 @@ variables:
 {{shell_execution}}
 
 {{output_style}}
+
+{{review_records}}
