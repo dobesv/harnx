@@ -10,14 +10,22 @@ pub(super) struct ChildOwner<'a> {
     child: Child,
     // Borrowing the fixture keeps its wrapper/ports/gate alive until cleanup.
     gate: Option<&'a GatedNats>,
+    shutdown_complete: bool,
 }
 
 impl<'a> ChildOwner<'a> {
     pub(super) fn new(child: Child, gate: Option<&'a GatedNats>) -> Self {
-        Self { child, gate }
+        Self {
+            child,
+            gate,
+            shutdown_complete: false,
+        }
     }
 
     pub(super) fn shutdown(&mut self, grace: Duration) -> Result<()> {
+        if self.shutdown_complete {
+            return Ok(());
+        }
         if self.child.try_wait()?.is_none() {
             let _ = send_sigint(&self.child);
             if !self.wait_until_exit(grace)? {
@@ -40,6 +48,7 @@ impl<'a> ChildOwner<'a> {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.shutdown_complete = true;
         Ok(())
     }
 

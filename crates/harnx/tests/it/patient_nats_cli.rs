@@ -42,7 +42,9 @@ struct ChildPipes<'a> {
 }
 
 impl ChildPipes<'_> {
-    fn wait_and_collect(mut self, budget: Duration) -> Result<(ExitStatus, String, String)> {
+    fn wait_and_collect(&mut self, budget: Duration) -> Result<(ExitStatus, String, String)> {
+        // Keep ChildOwner armed until the caller has asserted production
+        // broker cleanup; dropping it here would hide a leaked broker.
         let status = wait_for_exit(&mut self.child, budget)?;
         let stdout = self.stdout.finish()?.join("\n");
         let stderr = self.stderr.finish()?.join("\n");
@@ -191,7 +193,7 @@ fn nats_slow_final_only_cmd_reports_on_stderr_cancels_and_hands_off() -> Result<
     assert_process_reaped(broker_pid);
 
     gate.allow()?;
-    let second = spawn_one_shot_piped(
+    let mut second = spawn_one_shot_piped(
         &gate,
         &paths,
         "retry after slow start",
@@ -302,7 +304,7 @@ fn nats_slow_list_sessions_cmd_waits_cancels_then_lists() -> Result<()> {
     assert_process_reaped(broker_pid);
 
     gate.allow()?;
-    let second = spawn_subcommand_piped(
+    let mut second = spawn_subcommand_piped(
         &gate,
         &paths,
         &["list", "sessions"],
@@ -358,7 +360,7 @@ fn nats_tool_routing_waits_patiently_cancels_then_completes() -> Result<()> {
     assert_process_reaped(broker_pid);
 
     gate.allow()?;
-    let second = spawn_subcommand_piped(
+    let mut second = spawn_subcommand_piped(
         &gate,
         &paths,
         &["list", "tools", "--json"],
@@ -448,7 +450,7 @@ fn nats_list_sessions_post_readiness_budget_fires() -> Result<()> {
             ("HARNX_TEST_SESSION_LIST_STALL_MS", "1500"),
         ],
     );
-    let child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &stall_envs)?;
+    let mut child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &stall_envs)?;
     let (status, _, stderr) = child.wait_and_collect(EXIT_BUDGET)?;
     assert!(!status.success(), "stalled listing must fail: {stderr}");
     assert!(
@@ -462,7 +464,7 @@ fn nats_list_sessions_post_readiness_budget_fires() -> Result<()> {
 
     // Control: same ready broker, no seams — the plain listing completes.
     let envs = gate.child_env(NOTICE_SEAM_MS);
-    let control = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
+    let mut control = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
     let (status, stdout, stderr) = control.wait_and_collect(EXIT_BUDGET)?;
     assert!(status.success(), "control listing failed: {stderr}");
     assert!(
@@ -493,7 +495,7 @@ fn nats_reservation_post_readiness_budget_fires() -> Result<()> {
             ("HARNX_TEST_RESERVATION_STALL_MS", "1500"),
         ],
     );
-    let child = spawn_one_shot_piped(
+    let mut child = spawn_one_shot_piped(
         &gate,
         &paths,
         "hello slow reservation",
@@ -531,7 +533,8 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
             ("HARNX_TEST_WORKER_ACTIVATION_STALL_MS", "1500"),
         ],
     );
-    let child = spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &stall_envs)?;
+    let mut child =
+        spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &stall_envs)?;
     let (status, _, stderr) = child.wait_and_collect(EXIT_BUDGET)?;
     assert!(!status.success(), "stalled activation must fail: {stderr}");
     assert!(
@@ -543,7 +546,7 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
 
     // Control: same ready broker, no seams — the routed tool listing completes.
     let envs = gate.child_env(NOTICE_SEAM_MS);
-    let control = spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &envs)?;
+    let mut control = spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &envs)?;
     let (status, stdout, stderr) = control.wait_and_collect(TURN_BUDGET)?;
     assert!(status.success(), "control tool listing failed: {stderr}");
     let _tools: serde_json::Value = serde_json::from_str(&stdout)
@@ -575,7 +578,7 @@ exit 23
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
     let envs = gate.child_env(NOTICE_SEAM_MS);
-    let child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
+    let mut child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
     let (status, _, stderr) = child.wait_and_collect(Duration::from_secs(30))?;
     assert!(
         !status.success(),

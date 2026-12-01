@@ -75,11 +75,25 @@ impl OutputPump {
             .context("read live child output")
     }
 
-    pub(super) fn finish(self) -> Result<Vec<String>> {
+    pub(super) fn finish(&mut self) -> Result<Vec<String>> {
         self.finish_with_budget(Duration::from_secs(60))
     }
 
-    pub(super) fn finish_with_budget(mut self, budget: Duration) -> Result<Vec<String>> {
+    pub(super) fn finish_with_budget(&mut self, budget: Duration) -> Result<Vec<String>> {
+        let result = self.collect_until_eof(budget);
+        // A borrowed collector must also stop and join on errors: the caller
+        // retains this pump and its ChildOwner for post-exit assertions.
+        self.stop.store(true, Ordering::Relaxed);
+        let joined = self.handle.take().map(|handle| handle.join());
+        let lines = result?;
+        anyhow::ensure!(
+            joined.is_none_or(|result| result.is_ok()),
+            "output reader panicked"
+        );
+        Ok(lines)
+    }
+
+    fn collect_until_eof(&self, budget: Duration) -> Result<Vec<String>> {
         let deadline = Instant::now() + budget;
         let mut lines = Vec::new();
         loop {
@@ -103,11 +117,6 @@ impl OutputPump {
                 }
             }
         }
-        self.handle
-            .take()
-            .expect("reader handle")
-            .join()
-            .map_err(|_| anyhow::anyhow!("output reader panicked"))?;
         Ok(lines)
     }
 
@@ -199,7 +208,7 @@ mod tests {
         let (reader, mut writer) = io::pipe()?;
         writer.write_all(b"first\nsecond\n")?;
         drop(writer);
-        let pump = OutputPump::start(reader)?;
+        let mut pump = OutputPump::start(reader)?;
         let deadline = Instant::now() + Duration::from_secs(60);
         while !pump.reader_finished() {
             anyhow::ensure!(Instant::now() < deadline, "reader did not finish");
@@ -220,7 +229,7 @@ mod tests {
                 while writer.write_all(b"still writing\n").is_ok() {}
             },
         );
-        let pump = OutputPump::start(reader)?;
+        let mut pump = OutputPump::start(reader)?;
         let result = pump.finish_with_budget(Duration::from_millis(100));
         // Cancellation closes the read end and releases a blocked writer too.
         writer.join().expect("writer should not panic");
