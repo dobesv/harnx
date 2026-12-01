@@ -22,6 +22,10 @@ on:
           CPUs, which is what one job alone would take.
         type: string
         required: true
+      platform-tests:
+        description: Focus pull requests on OS-sensitive tests; main always runs all tests.
+        type: boolean
+        default: false
     outputs:
       passed:
         description: >-
@@ -267,6 +271,7 @@ jobs:
       # Insta: update snapshots instead of failing (for PR review)
       # Set to "no" for actual CI, developers can use "yes" locally
       INSTA_UPDATE: "no"
+      PLATFORM_TESTS: ${{ inputs.platform-tests && github.event_name == 'pull_request' }}
 
     steps:
     # Tests read files from the source tree at the absolute paths
@@ -363,17 +368,21 @@ jobs:
     # directory, puts the test binaries in target/ where the paths compiled
     # into them point.
     - name: Test
-      # Use the `ci` nextest profile (.config/nextest.toml): retries transient
-      # timing flakes from the broker/worker/e2e tests and reports all failures
-      # per run (fail-fast = false) instead of aborting on the first.
+      # Always use ci's retries, timeouts and test groups. Only the test
+      # selection differs on macOS/Windows PRs; a portable-only change can
+      # legitimately leave no tests on this OS.
       env:
         FILTER: ${{ needs.build.outputs.filter }}
-      run: >-
-        cargo nextest run --profile ci
-        --archive-file nextest-archive.tar.zst
-        --workspace-remap . --extract-to . --extract-overwrite
-        --partition "slice:${{ matrix.partition }}/${{ strategy.job-total }}"
-        -E "${FILTER}"
+      run: |
+        set -euo pipefail
+        if [ "${PLATFORM_TESTS}" = true ]; then
+          FILTER="(${FILTER}) & ($(cat .config/ci-platform.filter))"
+        fi
+        cargo nextest run --profile ci --no-tests=pass \
+          --archive-file nextest-archive.tar.zst \
+          --workspace-remap . --extract-to . --extract-overwrite \
+          --partition "slice:${{ matrix.partition }}/${{ strategy.job-total }}" \
+          -E "${FILTER}"
 
     - name: Check for pending snapshot updates
       if: failure()
