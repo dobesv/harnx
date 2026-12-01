@@ -409,6 +409,48 @@ dictionary, with chronological `events` at its root; model calls receive its JSO
 text. Outline reads preserve the compaction repetition guard: recover a relevant
 block rather than bulk reading every archived result again.
 
+### Search earlier result bodies
+
+Use `view: "result"` with `call_id` to read the body of an archived tool result
+without its YAML log wrapper. String results remain text, MCP text blocks are
+joined with a newline, and other values use sorted-key pretty JSON. This explicit
+body view is separate from `content_pointer`, which never unwraps envelopes.
+
+```json
+{"call_id":"call-abc","view":"result","grep":"timeout|retry","context":2,"max_output_bytes":8192}
+```
+
+`grep` implies the result view. Omit `call_id` to search across results within
+`index_min`/`index_max`; `tool_name`, `types` and `text_regex` remain entry filters.
+Each page contains at most one result in `events`, identified by its durable
+`index`, stored `result_offset`, `call_id` and `tool_name`. `lines` holds original
+one-based line numbers, unnumbered text (including its line endings), line-relative
+UTF-8 byte ranges, and whether each line matched. Context ranges merge.
+
+`offset` starts at an original source line; `limit` caps emitted lines (default
+100, maximum 500). Follow the complete `continuation` arguments unchanged to page
+within a result, then across other results, including grouped calls and repeated
+compaction copies. An empty filtered scan page may still have a continuation:
+the physical scan remains limited to 1,000 records or 8 MiB per read. Pin
+`index_max` for a stable historical boundary.
+
+Long plain lines continue exactly with `offset` and `line_byte_offset`. A long
+grep line instead shows a bounded excerpt around its first match, with
+`match_start`/`match_end` and `complete: false`; it is one matching line even if
+it contains multiple matches. The result's `read_arguments` removes grep and
+recovers original lines, including omitted parts. No artificial line wrapping
+changes line numbers. The full model/script envelope fits `max_output_bytes`;
+impossible metadata budgets return an error. `context` is 0–20 original lines,
+and regex errors are explicit. Result-body processing is limited to 8 MiB; larger
+bodies remain available through ordinary YAML or explicit source byte reads.
+Result reads cannot combine `jaq`, head/tail,
+legacy YAML byte controls or structural selection. Ordinary reads are unchanged.
+
+Compaction summaries may include a selective Source index with provenance,
+findings and exact call IDs. It is advisory and limited by the summarizer prompt
+to six entries and 120 words, replacing obsolete entries at each compaction.
+The runtime's archived-result list remains the exact retrieval authority.
+
 ## Output modes and error handling
 
 A script's stdout determines its tool result. The `output` field configures how

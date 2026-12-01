@@ -1,7 +1,7 @@
 use super::*;
 
 const DATA_URL: &str = "data:image/png;base64,AQIDBA==";
-const OMITTED_OUTPUT: &str = r#"<tool_result name="edit" status="completed" output="omitted"/>"#;
+const OMITTED_OUTPUT: &str = r#"output="omitted"/>"#;
 
 fn budgeted_session(stream: bool) -> (GlobalConfig, Arc<CaptureLog>, Vec<Message>) {
     let output = format!(
@@ -50,7 +50,7 @@ fn assert_dropped_complement(transcript: &str) {
     for dropped in [
         "archived question",
         "archived answer",
-        "<tool_call name=\"edit\">",
+        "<tool_call name=\"edit\" call_id=\"dropped-call\">",
     ] {
         assert!(
             summarized.contains(dropped),

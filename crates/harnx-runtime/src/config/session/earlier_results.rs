@@ -69,7 +69,7 @@ impl std::io::Write for ByteCount {
 }
 
 // Size without building the string: the archive can hold megabytes.
-fn json_len(value: &serde_json::Value) -> usize {
+pub(crate) fn json_len(value: &serde_json::Value) -> usize {
     let mut count = ByteCount(0);
     match serde_json::to_writer(&mut count, value) {
         Ok(()) => count.0,
@@ -156,8 +156,8 @@ pub(crate) fn earlier_results_note(archived: &[Message], history_tool: bool) -> 
         let _ = write!(
             note,
             "Read with `{HISTORY_TOOL}` and the shown args; add `view=outline` to discover IDs, \
-             then `select` + `content_pointer` for blocks. Use head_lines/tail_lines/max_output_bytes \
-             for ordinary reads. Repeated bodies become pointers."
+             then `select` + `content_pointer` for blocks. Add `view=result`, `grep`/`context` \
+             to search bodies. Follow continuation. Repeated bodies become pointers."
         );
     }
     Some(note)

@@ -147,6 +147,17 @@ switches it and the list below.
   explicit JSON Pointer. Navigation fits `session_json_output` itself, including
   JSON escaping and the duplicate structured/script envelope. Its selected-source
   offsets are distinct from legacy canonical-YAML `entry_index` continuation.
+- Result-body reads (`session_history/result/`) are an explicit projection:
+  text blocks are joined, other values become sorted-key pretty JSON, and line
+  offsets refer to that body, never YAML or outline rows. Continuations keep
+  the stored result ordinal; resetting line/byte offsets when advancing results
+  prevents a previous long-line cursor from skipping the next call's content.
+  Grep excerpts preserve original line-relative byte coordinates and offer
+  ordinary body recovery. Metadata and text fit the full model/script envelope.
+- Compaction transcript `call_id` and `output_bytes` attributes survive omitted
+  result stubs so source references remain usable after budget fitting. Count
+  serialized bytes with the archive list's counting writer; allocating another
+  full JSON result just to measure its length defeats bounded excerpting.
 - The arguments a pointer or list line gives start one entry before
   `Message::log_seq` (`read_arguments`), and select by `call_id`. A live
   message records the log's entry count before its own append.

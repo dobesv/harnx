@@ -29,7 +29,12 @@ content_pointer to address an exact JSON field in that projected entry (string =
 other value = serialized JSON), then view=outline for structural discovery or section for an \
 original section/symbol/data block. Keep call_id unchanged. Navigation rejects jaq/head/tail \
 controls and fits the whole model/script response to max_output_bytes. Navigation byte_offset \
-addresses the selected entry, field or section; follow the returned continuation arguments.";
+addresses the selected entry, field or section; follow the returned continuation arguments. \
+Use view=result with call_id for plain result bodies and offset/limit in original lines. \
+Add grep and context to search within bodies; without call_id search across results in the \
+bounded index range. Results group by entry and call, one result per page. Long matching lines \
+return a byte-addressed excerpt around the first match; read_arguments recovers the full line. \
+Follow continuation unchanged, including empty scan pages.";
 
 // qual:api — re-exported as crate::session_history::tool_declaration for callers building the tool's declaration (tests and the tool wiring).
 /// Build the tool declaration (name, description, JSON-schema parameters).
@@ -49,7 +54,7 @@ pub fn tool_declaration() -> ToolDeclaration {
     }
 }
 
-/// The reader's own properties, flat, plus the two this tool adds. Scalars
+/// The reader's flat properties plus this tool's body/navigation controls. Scalars
 /// and arrays of scalars only, so the schema has a strict-mode form and every
 /// parameter is a plain flag in a script.
 fn parameters_schema() -> Value {
@@ -73,6 +78,11 @@ max_output_bytes. Cannot be combined with entry_index and byte_offset."
         }),
     );
     properties.extend(super::navigation::properties());
+    properties.extend(super::result::properties());
+    properties["view"]["enum"] = json!(["content", "outline", "result"]);
+    properties["view"]["description"] = json!("content keeps legacy YAML entry reads; outline discovers entries or explicit embedded structure; result reads tool bodies as original lines (text blocks joined, non-text as pretty JSON), with optional grep/context. Result reads return one tool result per page, preserving call identity and continuations.");
+    properties["offset"]["description"] = json!("One-based original source line in view=result (or with grep); implies result view without select. With select and content_pointer, one-based structural outline row in view=outline.");
+    properties["limit"]["description"] = json!("Maximum original lines per result page (view=result), or entries/outline rows in other views; 1 to 500. Byte budgets may reduce the page; follow continuation.");
     properties["entry_index"]["description"] = json!("Without select, choose one durable entry: pair with byte_offset for legacy canonical-YAML continuation, or with view=outline alone to discover that entry. Cannot combine filters or index ranges.");
     properties["byte_offset"]["description"] = json!("Zero-based UTF-8 byte offset. With entry_index, addresses canonical YAML (after call_id projection). With select, addresses only the selected entry, content_pointer value or section. Follow returned continuation arguments; cannot combine view=outline.");
     json!({

@@ -11,6 +11,7 @@ pub use replay::{
 };
 
 mod earlier_results;
+pub(crate) use earlier_results::json_len;
 mod input_append;
 pub(crate) use input_append::prepare_input;
 use input_append::{append_session_message, begin_turn};

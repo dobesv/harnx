@@ -34,6 +34,10 @@ In every section, keep what the user said and what the agent replied that bears 
 
 Preserve repository/PR and sandbox IDs, reviewed revision and scope, finding descriptions, severities, impact and rationale, file/line references, evidence, and verdicts only if established. Retain failure scenarios, retry and timeout behavior, resilience risks, rejected findings and why, unreviewed areas, and outstanding remediation or verification.
 
+## Source index
+
+Retain a selective index of results worth reloading: source URL/path and revision when known, what it established, and the exact `call_id` copied from `<tool_result>` attributes. `output_bytes` is the original serialized JSON size, before transcript excerpts. Use at most 6 entries and 120 words for this index. Merge duplicates and replace or drop obsolete entries from earlier summaries on every compaction; do not append an ever-growing list. Do not infer unseen findings from an excerpt or invent handles. The index is advisory, and the runtime's exact result list remains authoritative. Reload through `harnx_agent_session_history_read` with `call_id`, `view: "result"`, and optional `grep`/`context`; keep any known index range. Omit this section when no relevant handled source is available.
+
 ## Output
 
 Use useful Markdown headings such as Goal & Constraints, Plan & Progress, Working State, Decisions & Evidence, and Next Actions. Adapt, combine, or omit headings to fit the work; add a section when needed rather than dropping important information to fit a template. Avoid empty placeholders, repeated facts, pleasantries, raw file dumps, and tool invocation boilerplate.

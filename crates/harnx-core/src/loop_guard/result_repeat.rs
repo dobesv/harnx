@@ -294,7 +294,8 @@ impl EarlierResult {
             "[harnx] Unchanged result: this call returned the same {size} that `{tool}` returned \
              earlier in this conversation ({place}). You were sent it again once after it was \
              summarized, so the body is not repeated here. To read it, call `{HISTORY_TOOL}` \
-             with {arguments}; add `head_lines`, `tail_lines` or `max_output_bytes` to read less. \
+             with {arguments}; add `view=result` and `grep`/`context` to find a relevant passage, \
+             or `head_lines`, `tail_lines` or `max_output_bytes` to read less. \
              harnx ends the turn after {POINTER_ROUNDS_BEFORE_STOP} responses in a row that only \
              ask again for results it has already pointed you to.",
             tool = self.tool,
@@ -568,6 +569,10 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("39.1KB"), "{note}");
+        assert!(
+            note.contains("`view=result` and `grep`/`context`"),
+            "{note}"
+        );
         // Without a log entry the call id alone finds it.
         let note = pointer_note(&earlier.pointer_output(None))
             .unwrap()

@@ -8,6 +8,7 @@ use harnx_core::abort::create_abort_signal;
 use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::session::{Session, SessionLogEntry, ToolOutput};
 mod navigation;
+mod result;
 
 fn seeded_message() -> SessionLogEntry {
     SessionLogEntry::Message {
@@ -101,13 +102,13 @@ fn declaration_lists_the_readers_parameters_flat() {
     let reader = session_read::read_object_schema();
     let properties = schema["properties"].as_object().expect("properties");
     for (name, property) in reader["properties"].as_object().expect("reader properties") {
-        if matches!(name.as_str(), "entry_index" | "byte_offset") {
+        if matches!(name.as_str(), "entry_index" | "byte_offset" | "limit") {
             assert_eq!(properties[name]["type"], property["type"]);
             assert_eq!(properties[name]["minimum"], property["minimum"]);
             assert!(properties[name]["description"]
                 .as_str()
                 .unwrap()
-                .contains("select"));
+                .contains(if name == "limit" { "lines" } else { "select" }));
         } else {
             assert_eq!(properties.get(name), Some(property), "{name}");
         }
@@ -136,6 +137,10 @@ fn declaration_lists_the_readers_parameters_flat() {
             "language",
             "offset",
             "max_depth",
+            "grep",
+            "context",
+            "result_offset",
+            "line_byte_offset",
         ]
     );
     assert_eq!(schema["additionalProperties"], false);

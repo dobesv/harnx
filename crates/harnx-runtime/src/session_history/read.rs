@@ -19,19 +19,21 @@ pub(crate) struct HistoryRead {
     call_id: Option<String>,
     jaq: Option<String>,
     navigation: Option<super::navigation::HistoryNavigation>,
+    result: Option<super::result::ResultRead>,
 }
 
 impl HistoryRead {
-    /// Parse the tool's flat arguments. `call_id` and `jaq` belong to this
-    /// tool; every other key is the reader's, which rejects unknown ones.
+    /// Remove this tool's projection/navigation controls, then validate the
+    /// remaining flat arguments with the shared bounded reader.
     pub(crate) fn parse(arguments: Value) -> Result<Self, String> {
         let mut arguments = match arguments {
             Value::Object(arguments) => arguments,
             Value::Null => Map::new(),
             _ => return Err("arguments must be a JSON object".to_string()),
         };
-        let call_id = take_string(&mut arguments, "call_id")?;
         let jaq = take_string(&mut arguments, "jaq")?;
+        let result = super::result::extract(&mut arguments, jaq.is_some())?;
+        let call_id = take_string(&mut arguments, "call_id")?;
         let navigation = super::navigation::HistoryNavigation::extract(&mut arguments)?;
         let mut options: ReadOptions = serde_json::from_value(Value::Object(arguments))
             .map_err(|error| format!("invalid arguments: {error}"))?;
@@ -51,6 +53,7 @@ impl HistoryRead {
             call_id,
             jaq,
             navigation,
+            result,
         })
     }
 
@@ -65,6 +68,16 @@ impl HistoryRead {
         session: &str,
         structured: bool,
     ) -> Result<Value, String> {
+        if let Some(result) = &self.result {
+            return super::result::render(
+                result,
+                window,
+                &self.read,
+                self.call_id.as_deref(),
+                structured,
+            )
+            .await;
+        }
         match &self.navigation {
             Some(navigation) => {
                 navigation

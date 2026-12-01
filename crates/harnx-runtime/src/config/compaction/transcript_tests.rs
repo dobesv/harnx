@@ -219,7 +219,7 @@ fn tool_results_shrink_oldest_first_with_name_and_status() {
         &rendered,
         ExpectedFragments {
             kept: &[
-                "<tool_result name=\"old\" status=\"error\" output=\"omitted\"/>",
+                "<tool_result name=\"old\" status=\"error\" output_bytes=\"1152\" output=\"omitted\"/>",
                 &new_body,
             ],
             removed: &[&old_body, "earlier messages omitted"],
@@ -227,8 +227,39 @@ fn tool_results_shrink_oldest_first_with_name_and_status() {
     );
     let smaller = fit(&messages, 100);
     assert!(
-        smaller.contains("<tool_result name=\"new\" status=\"completed\" output=\"omitted\"/>"),
+        smaller.contains("<tool_result name=\"new\" status=\"completed\" output_bytes=\"1153\" output=\"omitted\"/>"),
         "{smaller}"
+    );
+}
+
+#[test]
+fn result_handles_and_original_sizes_survive_excerpting_and_escaping() {
+    let mut message = tool(ToolFixture {
+        name: "fetch",
+        body: &"é".repeat(1000),
+        failed: false,
+    });
+    let MessageContent::ToolCalls(calls) = &mut message.content else {
+        unreachable!()
+    };
+    calls.tool_results[0].call.id = Some("c\"<&\n1".into());
+    calls.tool_results[0].output = json!({"text":"é".repeat(1000)});
+    let bytes = calls.tool_results[0].output.to_string().len();
+    let rendered = render_transcript(&[message.clone()], 10);
+    assert!(
+        rendered.contains("call_id=\"c&quot;&lt;&amp; 1\""),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("output_bytes=\"{bytes}\"")),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(&"é".repeat(1000)));
+    let summary = Transcript::new(&[message], 2000, None).fit(150);
+    assert!(summary.contains("output=\"omitted\""), "{summary}");
+    assert!(
+        summary.contains(&format!("output_bytes=\"{bytes}\"")),
+        "{summary}"
     );
 }
 
@@ -601,7 +632,7 @@ fn messages_render_as_closed_tags_inside_transcript() {
          <user>\nquestion\n</user>\n\n\
          <assistant>\nchecking\n</assistant>\n\n\
          <tool_call name=\"read\">\n{\"path\":\"/tmp/check\"}\n</tool_call>\n\n\
-         <tool_result name=\"read\" status=\"completed\">\n3 files\n</tool_result>\n\n\
+         <tool_result name=\"read\" status=\"completed\" output_bytes=\"60\">\n3 files\n</tool_result>\n\n\
          <assistant>\nanswer\n</assistant>\n\
          </transcript>\n\n\
          <kept_after_summary/>"

@@ -37,8 +37,8 @@ tagged by speaker:
 <earlier_summary>…previous compaction summary…</earlier_summary>
 <user>…</user>
 <assistant>…</assistant>
-<tool_call name="bash_exec">{"command":"…"}</tool_call>
-<tool_result name="bash_exec" status="completed">…</tool_result>
+<tool_call name="bash_exec" call_id="call-abc">{"command":"…"}</tool_call>
+<tool_result name="bash_exec" status="completed" call_id="call-abc" output_bytes="12345">…</tool_result>
 <runtime_note>…</runtime_note>
 </transcript>
 
@@ -47,6 +47,16 @@ tagged by speaker:
 <tool_call name="bash_exec"/>
 </kept_after_summary>
 ```
+
+`call_id` is copied from the stored invocation when available. `output_bytes`
+is the original output's serialized JSON size, before sanitization/excerpting.
+Even a self-closing omitted-result element retains those attributes. The shared
+compaction guidance asks for a selective Source index of URL/path, known revision,
+what a result established and its exact call ID: at most six entries and 120 words,
+merging duplicates and replacing obsolete entries on each compaction. This is a
+prompt limit, not a parsed runtime schema or an ID validator; unknown IDs fail
+ordinary history retrieval, and the runtime's exact archive list is authoritative.
+No additional per-result model calls or stored body copies are introduced.
 
 `<transcript>` holds the messages the summary replaces. `<kept_after_summary>`
 lists the messages replayed verbatim after the summary, with tool arguments and

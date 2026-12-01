@@ -262,7 +262,17 @@ fn tool_sections(calls: &harnx_core::message::MessageContentToolCalls, cap: usiz
     for result in &calls.tool_results {
         let name = attribute("name", &result.call.name);
         let args = serde_json::to_string(&result.call.arguments).unwrap_or_default();
-        sections.push(Section::element("tool_call", &name, &args));
+        let handle = result
+            .call
+            .id
+            .as_deref()
+            .map(|id| attribute("call_id", id))
+            .unwrap_or_default();
+        sections.push(Section::element(
+            "tool_call",
+            &format!("{name}{handle}"),
+            &args,
+        ));
         let output = ToolOutput {
             id: result.call.id.clone(),
             name: result.call.name.clone(),
@@ -273,14 +283,19 @@ fn tool_sections(calls: &harnx_core::message::MessageContentToolCalls, cap: usiz
             switch_agent: result.switch_agent.clone(),
         };
         let status = attribute("status", tool_status(&result.output));
+        let bytes = attribute(
+            "output_bytes",
+            &crate::config::session::json_len(&result.output).to_string(),
+        );
+        let attributes = format!("{name}{status}{handle}{bytes}");
         // The three-tier renderer already sanitizes before applying its cap.
         let mut section = Section::from_sanitized(
             "tool_result",
-            &format!("{name}{status}"),
+            &attributes,
             &render_tool_output(&output, cap),
         );
         section.stub = Some(format!(
-            "<tool_result{name}{status}{}/>",
+            "<tool_result{attributes}{}/>",
             attribute("output", "omitted")
         ));
         sections.push(section);
