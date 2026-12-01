@@ -7,6 +7,7 @@ use anyhow::Context;
 use harnx_core::abort::create_abort_signal;
 use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::session::{Session, SessionLogEntry, ToolOutput};
+mod navigation;
 
 fn seeded_message() -> SessionLogEntry {
     SessionLogEntry::Message {
@@ -100,7 +101,16 @@ fn declaration_lists_the_readers_parameters_flat() {
     let reader = session_read::read_object_schema();
     let properties = schema["properties"].as_object().expect("properties");
     for (name, property) in reader["properties"].as_object().expect("reader properties") {
-        assert_eq!(properties.get(name), Some(property), "{name}");
+        if matches!(name.as_str(), "entry_index" | "byte_offset") {
+            assert_eq!(properties[name]["type"], property["type"]);
+            assert_eq!(properties[name]["minimum"], property["minimum"]);
+            assert!(properties[name]["description"]
+                .as_str()
+                .unwrap()
+                .contains("select"));
+        } else {
+            assert_eq!(properties.get(name), Some(property), "{name}");
+        }
     }
     let names: Vec<&str> = properties.keys().map(String::as_str).collect();
     assert_eq!(
@@ -119,6 +129,13 @@ fn declaration_lists_the_readers_parameters_flat() {
             "byte_offset",
             "call_id",
             "jaq",
+            "view",
+            "select",
+            "content_pointer",
+            "section",
+            "language",
+            "offset",
+            "max_depth",
         ]
     );
     assert_eq!(schema["additionalProperties"], false);

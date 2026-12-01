@@ -22,7 +22,14 @@ bounded: one page {events: [{index, type, text, complete}], truncated, next_inde
 ...} that fits max_output_bytes, where text is the entry as YAML and a long entry is cut to its \
 first and last lines. When truncated is true, continue with index_min set to next_index. To read \
 text an entry left out, pass entry_index and byte_offset from an omitted_ranges item (its \
-entry_index and start) or from continuation, with the same call_id if the page was read with one.";
+entry_index and start) or from continuation, with the same call_id if the page was read with one. \
+For discovery, add view=outline: chronological rows identify entries, roles and compaction \
+boundaries without returning their bodies. Read one with its session-bound select ID. Add \
+content_pointer to address an exact JSON field in that projected entry (string = original text, \
+other value = serialized JSON), then view=outline for structural discovery or section for an \
+original section/symbol/data block. Keep call_id unchanged. Navigation rejects jaq/head/tail \
+controls and fits the whole model/script response to max_output_bytes. Navigation byte_offset \
+addresses the selected entry, field or section; follow the returned continuation arguments.";
 
 // qual:api — re-exported as crate::session_history::tool_declaration for callers building the tool's declaration (tests and the tool wiring).
 /// Build the tool declaration (name, description, JSON-schema parameters).
@@ -65,6 +72,9 @@ replaces events. An invalid expression is an error, and so is output that takes 
 max_output_bytes. Cannot be combined with entry_index and byte_offset."
         }),
     );
+    properties.extend(super::navigation::properties());
+    properties["entry_index"]["description"] = json!("Without select, choose one durable entry: pair with byte_offset for legacy canonical-YAML continuation, or with view=outline alone to discover that entry. Cannot combine filters or index ranges.");
+    properties["byte_offset"]["description"] = json!("Zero-based UTF-8 byte offset. With entry_index, addresses canonical YAML (after call_id projection). With select, addresses only the selected entry, content_pointer value or section. Follow returned continuation arguments; cannot combine view=outline.");
     json!({
         "type": "object",
         "properties": properties,
@@ -92,7 +102,9 @@ impl SessionHistoryProvider {
                     "JSON object: one bounded page of matching entries, with events (index, \
                      type, text, complete), truncated, next_index and omitted_ranges. --jaq \
                      replaces events with its output. With --entry-index and --byte-offset, \
-                     one entry's text and where to continue."
+                     one entry's text and where to continue. --view outline discovers entry \
+                     IDs; --select reads one. --content-pointer explicitly chooses embedded \
+                     text/JSON, then --view outline or --section navigates its structure."
                         .to_string(),
                 ),
                 ..Default::default()
@@ -107,7 +119,7 @@ impl SessionHistoryProvider {
         &self,
         read: &ResolvedRead,
         abort: &AbortSignal,
-    ) -> Result<LoadedWindow, ToolError> {
+    ) -> Result<(String, LoadedWindow), ToolError> {
         let (config, name, cluster) = {
             let guard = self.config.read();
             let session = guard
@@ -123,10 +135,11 @@ impl SessionHistoryProvider {
         };
         let operation = async {
             let jetstream = config.nats_jetstream(&cluster).await?;
-            let log = crate::nats_session_log::NatsSessionLog::new(jetstream, name);
-            session_read::load_read_window(&log, read)
+            let log = crate::nats_session_log::NatsSessionLog::new(jetstream, name.clone());
+            let window = session_read::load_read_window(&log, read)
                 .await
-                .map_err(|message| anyhow::anyhow!(message))
+                .map_err(|message| anyhow::anyhow!(message))?;
+            Ok::<_, anyhow::Error>((json!([cluster, name]).to_string(), window))
         };
         tokio::select! {
             _ = harnx_core::abort::wait_abort_signal(abort) => {
@@ -180,8 +193,11 @@ impl ToolProvider for SessionHistoryProvider {
         _progress: Arc<dyn ToolProgress>,
     ) -> Result<ToolProviderOutput, ToolError> {
         let request = HistoryRead::parse(arguments).map_err(recoverable)?;
-        let window = self.load_window(request.resolved(), abort).await?;
-        let page = request.page(window).map_err(recoverable)?;
+        let (session, window) = self.load_window(request.resolved(), abort).await?;
+        let page = tokio::select! {
+            _ = harnx_core::abort::wait_abort_signal(abort) => return Err(recoverable("session history request aborted".into())),
+            result = request.render(window, &session, origin.structured_result) => result.map_err(recoverable)?,
+        };
         Ok(session_json_output(page, origin.structured_result))
     }
 }

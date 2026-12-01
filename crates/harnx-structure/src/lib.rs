@@ -14,6 +14,7 @@ mod markdown;
 mod tests;
 
 pub use cache::IndexCache;
+pub use data_pointer::validate_json_pointer;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;

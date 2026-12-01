@@ -18,6 +18,7 @@ pub(crate) struct HistoryRead {
     read: ResolvedRead,
     call_id: Option<String>,
     jaq: Option<String>,
+    navigation: Option<super::navigation::HistoryNavigation>,
 }
 
 impl HistoryRead {
@@ -31,8 +32,12 @@ impl HistoryRead {
         };
         let call_id = take_string(&mut arguments, "call_id")?;
         let jaq = take_string(&mut arguments, "jaq")?;
-        let options: ReadOptions = serde_json::from_value(Value::Object(arguments))
+        let navigation = super::navigation::HistoryNavigation::extract(&mut arguments)?;
+        let mut options: ReadOptions = serde_json::from_value(Value::Object(arguments))
             .map_err(|error| format!("invalid arguments: {error}"))?;
+        if let Some(navigation) = &navigation {
+            navigation.configure(&mut options, jaq.is_some())?;
+        }
         let read = options.resolve().map_err(flat)?;
         if jaq.is_some() && matches!(read.mode, ReadMode::Continuation { .. }) {
             return Err(
@@ -41,12 +46,39 @@ impl HistoryRead {
                     .to_string(),
             );
         }
-        Ok(Self { read, call_id, jaq })
+        Ok(Self {
+            read,
+            call_id,
+            jaq,
+            navigation,
+        })
     }
 
     /// What to load from the log for this request.
     pub(crate) fn resolved(&self) -> &ResolvedRead {
         &self.read
+    }
+
+    pub(crate) async fn render(
+        &self,
+        window: LoadedWindow,
+        session: &str,
+        structured: bool,
+    ) -> Result<Value, String> {
+        match &self.navigation {
+            Some(navigation) => {
+                navigation
+                    .page(
+                        self.project(window)?,
+                        &self.read,
+                        session,
+                        self.call_id.as_deref(),
+                        structured,
+                    )
+                    .await
+            }
+            None => self.page(window),
+        }
     }
 
     /// Turn the loaded window into the tool's result page.

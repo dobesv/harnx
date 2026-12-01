@@ -344,7 +344,7 @@ pub(crate) fn render_event_text(entry: &SessionLogEntry) -> String {
         .unwrap_or_else(|_| format!("{{unrenderable {} entry}}", entry_type(entry)))
 }
 
-fn entry_matches(read: &SequentialRead, index: u64, entry: &SessionLogEntry) -> bool {
+pub(crate) fn entry_matches(read: &SequentialRead, index: u64, entry: &SessionLogEntry) -> bool {
     if read.index_min.is_some_and(|min| index < min) {
         return false;
     }
