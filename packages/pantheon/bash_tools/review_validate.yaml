@@ -4,12 +4,12 @@ parameters:
   data:
     type: string
     max: 30000
-    description: JSON object with snapshot, assignments [{reviewer,file_ids}], and results [{reviewer,coverage,findings}]; see the shared review record contract
+    description: JSON object with snapshot, optional plan, assignments [{reviewer,domain,group_id,file_ids}], and results [{reviewer,coverage,findings}]; see the shared review record contract
   data_file:
     type: string
     description: Absolute path to the complete JSON input; use instead of data for large reviews
 sandbox:
-  read: ["$HARNX_PACKAGE_DIR/scripts/review_state.py"]
+  read: ["$HARNX_PACKAGE_DIR/scripts/review_state.py", "$HARNX_PACKAGE_DIR/scripts/review_plan.py"]
   env: ["HARNX_PACKAGE_DIR"]
 template: false
 script: |

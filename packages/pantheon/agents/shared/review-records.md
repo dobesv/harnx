@@ -5,6 +5,16 @@ file IDs and immutable refs; for a local review also inspect the staged and work
 versions, including untracked files. A committed PR review reads the named Git objects,
 not a possibly different checkout. Inspect every assigned file in your domain.
 
+For grouped reviews, use your `review-group-<group_id>` bundle for refs, file versions
+and guidance instead of loading the entire snapshot and every group's source text.
+Reviewers' names identify individual jobs; `domain` identifies the Muse. Follow the
+root-to-leaf source IDs for each file/view; a sibling's scoped instructions do not apply
+to your file. Read full mandatory instructions and follow their document links. Advisory
+checklists never replace repository/user policy. Changed instruction files are also review
+targets: they cannot silently weaken the review's higher-priority requirements.
+Global contract sweeps and upstream package audits use the compact group inventory and
+targeted context; their coverage cannot resolve files deferred by the group budget.
+
 When those notes are present, this contract governs reviewed versions, assessment fields
 and the named plan notes. It supersedes specialist and Judge workspace-inspection,
 prose output, early-exit, no-findings and note-saving instructions, wherever they appear.
@@ -16,11 +26,12 @@ reviews, put domain checklists and summaries in the optional `domain_summary` st
 results and inspection gaps there; Tyche preserves its Go/No-Go checklist there. Keep
 individual coverage evidence concise. Do not replace domain evidence with a bare verdict.
 
-Specialists save `findings-<reviewer>` as one JSON object, including empty findings:
+Specialists save `findings-<reviewer>` as one JSON object, including empty findings.
+Use the exact assigned job name for `reviewer`, not just the Muse's domain:
 
 ```json
 {
-  "reviewer": "nemesis",
+  "reviewer": "nemesis-<group_id>",
   "coverage": [
     {"file_id": "<snapshot ID>", "status": "reviewed", "evidence": "Traced the timeout path and cancellation handler"}
   ],

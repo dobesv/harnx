@@ -39,6 +39,13 @@ For Aristarchus, call `bash_review_snapshot` as delegated and save its full JSON
 as `review-snapshot`. Its frozen refs, file IDs and version hashes are authoritative for
 this review, including any caller-supplied base/head overrides; do not replace them with
 live refs. Include its complete file inventory in `changed-files` and record exclusions.
+If the snapshot output is truncated, repeat the read-only call with a sufficiently larger
+`max_output_bytes` or retrieve its complete stdout log, and verify the full JSON before
+saving it. An outline or preview cannot replace the captured manifest.
+Propose related file IDs as semantic groups in `review-group-proposals`, using relationships
+such as implementation/interface/test or a shared feature. These are hints, not exclusions:
+the planner bounds groups and fills omissions. Keep repository guidance and linked-document
+research authoritative; the planner's language checklists are only advisory.
 
 ## Plan Notes
 

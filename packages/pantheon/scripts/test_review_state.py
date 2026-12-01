@@ -61,6 +61,314 @@ class ReviewStateTests(unittest.TestCase):
                    "severity": "high", "confidence": "high", "disposition": "blocker", **overrides}
         data["results"][0]["findings"].append(finding)
 
+    def plan(self, snapshot=None, **options):
+        return review.prepare_plan({"snapshot": snapshot or self.snapshot(), **options})
+
+    def planned_data(self, plan=None, **options):
+        data = self.data()
+        data["plan"] = plan or self.plan(data["snapshot"], **options)
+        data["assignments"] = []
+        data["results"] = []
+        for group in data["plan"]["groups"]:
+            name = "nemesis-" + group["group_id"]
+            data["assignments"].append({"reviewer": name, "domain": "nemesis", "group_id": group["group_id"],
+                                        "file_ids": list(group["file_ids"])})
+            data["results"].append({"reviewer": name, "coverage": [
+                {"file_id": i, "status": "reviewed", "evidence": "traced error paths"} for i in group["file_ids"]
+            ], "findings": []})
+        return data
+
+    def test_planner_repairs_duplicate_and_missing_proposals_and_bounds_groups(self):
+        for n in range(7):
+            self.write(f"module/file{n}.py", "changed\n")
+        snapshot = self.snapshot()
+        ids = [item["file_id"] for item in snapshot["files"]]
+        plan = self.plan(snapshot, max_files=2, groups=[{"label": "feature", "file_ids": [ids[0], ids[0], ids[1]]}])
+        grouped = [i for group in plan["groups"] for i in group["file_ids"]]
+        self.assertEqual(set(grouped), set(ids))
+        self.assertEqual(len(grouped), len(set(grouped)))
+        self.assertTrue(all(len(group["file_ids"]) <= 2 for group in plan["groups"]))
+        self.assertEqual(review.validate(self.planned_data(plan))["state"], "complete")
+        payload = self.plan(snapshot, groups=plan["proposals"], max_files=plan["max_files"],
+                            max_context_bytes=plan["max_context_bytes"], group_id=plan["groups"][0]["group_id"])
+        self.assertEqual(payload["plan_id"], plan["plan_id"])
+        self.assertEqual(payload["group"], plan["groups"][0])
+
+    def test_scoped_guidance_is_ordered_and_keeps_project_policy_separate_from_advice(self):
+        self.write("AGENTS.md", "Root policy.\n")
+        self.write("module/AGENTS.md", "Module policy.\n")
+        self.write("module/code.py", "changed\n")
+        plan = self.plan()
+        item = next(item for item in plan["files"] if item["path"] == "module/code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        selected = [sources[i] for i in item["guidance"]["new"]]
+        self.assertEqual([source["path"] for source in selected], ["AGENTS.md", "module/AGENTS.md", "builtin:python"])
+        self.assertEqual([source["text"] for source in selected[:2]], ["Root policy.\n", "Module policy.\n"])
+        self.assertEqual(selected[-1]["kind"], "checklist")
+
+    def test_group_budget_deduplicates_shared_guidance_and_keeps_oversize_files_visible(self):
+        self.write("AGENTS.md", "Policy.\n" * 10)
+        self.write("a.py", "small\n")
+        self.write("b.py", "small\n")
+        plan = self.plan()
+        group = plan["groups"][0]
+        policy_bytes = sum(len(source["text"].encode()) for source in plan["sources"])
+        self.assertEqual(group["context_bytes"], policy_bytes + sum(item["diff_bytes"] for item in plan["files"]))
+        self.write("large.py", "large\n" * 1000)
+        data = self.planned_data(max_context_bytes=1000)
+        deferred = data["plan"]["deferred"]
+        self.assertEqual([item["path"] for item in deferred], ["large.py"])
+        result = review.validate(data)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual([row["path"] for row in result["coverage"] if row["status"] == "deferred"], ["large.py"])
+
+    def test_byte_budget_splits_groups_without_losing_files(self):
+        for n in range(4):
+            self.write(f"file{n}.py", "data\n" * 90)
+        plan = self.plan(max_context_bytes=1300)
+        self.assertGreater(len(plan["groups"]), 1)
+        self.assertFalse(plan["deferred"])
+        self.assertTrue(all(group["context_bytes"] <= 1300 for group in plan["groups"]))
+        self.assertEqual(sum(len(group["file_ids"]) for group in plan["groups"]), 4)
+
+    def test_committed_guidance_comes_from_named_head_and_staged_guidance_keeps_its_version(self):
+        self.write("AGENTS.md", "committed policy\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "policy")
+        self.write("code.py", "changed\n")
+        self.write("AGENTS.md", "staged policy\n")
+        self.git("add", ".")
+        self.write("AGENTS.md", "working policy\n")
+        plan = self.plan()
+        policy = [source for source in plan["sources"] if source["path"] == "AGENTS.md"]
+        self.assertEqual({source["text"] for source in policy}, {"staged policy\n", "working policy\n"})
+        committed = self.plan(self.snapshot(include_worktree=False))
+        self.assertEqual([source["text"] for source in committed["sources"] if source["path"] == "AGENTS.md"], ["committed policy\n"])
+
+    def test_changed_ignored_guidance_invalidates_plan_even_when_code_snapshot_is_unchanged(self):
+        self.write(".gitignore", "AGENTS.md\n")
+        self.write("AGENTS.md", "policy\n")
+        self.write("code.py", "changed\n")
+        data = self.planned_data()
+        self.write("AGENTS.md", "different policy\n")
+        with self.assertRaisesRegex(ValueError, "guidance changed"):
+            review.validate(data)
+
+    def test_final_plan_check_rejects_same_size_edits_after_the_last_capture(self):
+        for side in ("new", "staged"):
+            self.write("code.py", "def run():\n    return 2\n")
+            self.git("add", "code.py")
+            self.write("code.py", "def run():\n    return 4\n")
+            data = self.planned_data()
+            capture = review.capture
+            captures = 0
+
+            def capture_then_edit(request):
+                nonlocal captures
+                result = capture(request)
+                captures += 1
+                if captures == 2:
+                    self.write("code.py", "def run():\n    return 3\n")
+                    if side == "staged":
+                        self.git("add", "code.py")
+                        self.write("code.py", "def run():\n    return 4\n")
+                return result
+
+            with self.subTest(side=side), patch.object(review, "capture", side_effect=capture_then_edit):
+                with self.assertRaisesRegex(ValueError, "changed after snapshot capture"):
+                    review.validate(data)
+
+    def test_plan_reads_must_match_every_snapshotted_version_field(self):
+        from review_plan import build_plan
+
+        self.write("code.py", "changed\n")
+        snapshot = self.snapshot()
+        for side in ("old", "new", "staged"):
+            for field in ("kind", "content", "mode"):
+                def reader(view, path):
+                    kind, contents, mode = review.read_version(self.repo, snapshot, view, path)
+                    if view == side and path == "code.py":
+                        kind = "binary" if field == "kind" else kind
+                        contents = contents + b"x" if field == "content" else contents
+                        mode = "100755" if field == "mode" else mode
+                    return kind, contents, mode
+
+                with self.subTest(side=side, field=field), self.assertRaisesRegex(ValueError, "changed after snapshot capture"):
+                    build_plan(snapshot, {}, reader, review.identity, review.digest)
+
+    def test_group_assignments_cannot_cross_boundaries_or_bypass_deferred_work(self):
+        self.write("a.py", "first\n")
+        self.write("b.py", "second\n")
+        data = self.planned_data(max_files=1)
+        data["assignments"][0]["file_ids"].append(data["assignments"][1]["file_ids"][0])
+        with self.assertRaisesRegex(ValueError, "may not span"):
+            review.validate(data)
+        data = self.planned_data(max_context_bytes=1)
+        data["assignments"] = [{"reviewer": "terpsichore", "domain": "terpsichore", "scope": "global",
+                                "file_ids": [item["file_id"] for item in data["snapshot"]["files"]]}]
+        data["results"] = [{"reviewer": "terpsichore", "coverage": [
+            {"file_id": i, "status": "reviewed", "evidence": "contract sweep"} for i in data["assignments"][0]["file_ids"]
+        ], "findings": []}]
+        self.assertEqual(review.validate(data)["state"], "partial")
+
+    def test_plan_tampering_and_invalid_limits_or_ids_are_rejected(self):
+        self.write("code.py", "changed\n")
+        for value in (0, -1, True, "10"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "positive integer"):
+                self.plan(max_files=value)
+        with self.assertRaisesRegex(ValueError, "unknown proposed"):
+            self.plan(groups=[{"file_ids": ["invented"]}])
+        data = self.planned_data()
+        data["plan"]["groups"][0]["file_ids"] = []
+        with self.assertRaisesRegex(ValueError, "plan or scoped guidance changed"):
+            review.validate(data)
+        data = self.planned_data()
+        del data["plan"]
+        with self.assertRaisesRegex(ValueError, "require their review plan"):
+            review.validate(data)
+
+    def test_group_payload_contains_only_its_files_and_applicable_guidance(self):
+        self.write("a/AGENTS.md", "A policy\n")
+        self.write("b/AGENTS.md", "B policy\n")
+        self.write("a/code.py", "new\n")
+        self.write("b/code.py", "new\n")
+        snapshot = self.snapshot()
+        plan = self.plan(snapshot)
+        group = next(group for group in plan["groups"] if group["label"] == "a")
+        payload = self.plan(snapshot, group_id=group["group_id"])
+        self.assertEqual(payload["plan_id"], plan["plan_id"])
+        self.assertTrue(all(item["path"].startswith("a/") for item in payload["files"]))
+        self.assertNotIn("B policy\n", [source["text"] for source in payload["sources"]])
+
+    def test_deleted_files_keep_their_historical_scoped_guidance(self):
+        self.write("module/AGENTS.md", "Module policy\n")
+        self.write("module/old.py", "old\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "module")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "module/AGENTS.md").unlink()
+        (self.repo / "module/old.py").unlink()
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "module/old.py")
+        by_id = {source["source_id"]: source for source in plan["sources"]}
+        self.assertIn("module/AGENTS.md", [by_id[i]["path"] for i in item["guidance"]["old"]])
+        self.assertNotIn("module/AGENTS.md", [by_id[i]["path"] for i in item["guidance"]["new"]])
+
+    def test_absent_guidance_below_a_directory_replaced_by_a_file_is_optional(self):
+        self.write("module/AGENTS.md", "old policy\n")
+        self.write("module/code.py", "old\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "module")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "module/AGENTS.md").unlink()
+        (self.repo / "module/code.py").unlink()
+        (self.repo / "module").rmdir()
+        self.write("module", "replacement\n")
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "module/code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        self.assertFalse(any(sources[i]["kind"] == "instructions" for i in item["guidance"]["new"]))
+        self.assertTrue(any(sources[i]["text"] == "old policy\n" for i in item["guidance"]["old"]))
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_absent_guidance_below_a_directory_link_is_optional(self):
+        self.write("module/AGENTS.md", "old policy\n")
+        self.write("module/code.py", "old\n")
+        self.write("other/note.txt", "no scoped instructions here\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "module")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "module/AGENTS.md").unlink()
+        (self.repo / "module/code.py").unlink()
+        (self.repo / "module").rmdir()
+        (self.repo / "module").symlink_to("other", target_is_directory=True)
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "module/code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        self.assertFalse(any(sources[i]["kind"] == "instructions" for i in item["guidance"]["new"]))
+        self.assertTrue(any(sources[i]["text"] == "old policy\n" for i in item["guidance"]["old"]))
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_guidance_resolves_parent_links_in_each_selected_view(self):
+        for name in ("policies", "staged-policies", "working-policies"):
+            self.write(f"{name}/rules.md", name + "\n")
+        (self.repo / "AGENTS.md").symlink_to("policy-link/rules.md")
+        (self.repo / "policy-link").symlink_to("policies", target_is_directory=True)
+        self.git("add", ".")
+        self.git("commit", "-qm", "linked guidance")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policy-link").symlink_to("staged-policies", target_is_directory=True)
+        self.git("add", "policy-link")
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policy-link").symlink_to("working-policies", target_is_directory=True)
+        self.write("code.py", "changed\n")
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        for side, directory in (("old", "policies"), ("staged", "staged-policies"), ("new", "working-policies")):
+            source = next(sources[i] for i in item["guidance"][side] if sources[i]["path"] == "AGENTS.md")
+            self.assertEqual(source["text"], directory + "\n")
+            self.assertEqual(source["resolved_path"], directory + "/rules.md")
+            self.assertEqual([link["path"] for link in source["links"]], ["AGENTS.md", "policy-link"])
+        committed = self.plan(self.snapshot(include_worktree=False))
+        source = next(source for source in committed["sources"] if source["path"] == "AGENTS.md")
+        self.assertEqual(source["text"], "policies\n")
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_guidance_parent_links_keep_boundaries_cycles_and_parent_semantics(self):
+        self.write("code.py", "changed\n")
+        (self.repo / "AGENTS.md").symlink_to("policy-link/rules.md")
+        for target, message in (("../outside", "escapes"), (".git", "private Git metadata"),
+                                ("policy-link", "symlink cycle")):
+            link = self.repo / "policy-link"
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target, target_is_directory=True)
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, message):
+                self.plan()
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policies/nested").mkdir(parents=True)
+        self.write("policies/rules.md", "actual policy\n")
+        self.write("rules.md", "decoy policy\n")
+        (self.repo / "policy-link").symlink_to("policies/nested", target_is_directory=True)
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policy-link/../rules.md")
+        plan = self.plan()
+        source = next(source for source in plan["sources"] if source["path"] == "AGENTS.md")
+        self.assertEqual(source["resolved_path"], "policies/rules.md")
+        self.assertEqual(source["text"], "actual policy\n")
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policies/rules.md/.")
+        with self.assertRaisesRegex(ValueError, "UTF-8 text file"):
+            self.plan()
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policies/missing.md")
+        with self.assertRaisesRegex(ValueError, "UTF-8 text file"):
+            self.plan()
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_guidance_follows_only_internal_links_and_rejects_cycles_and_external_targets(self):
+        self.write("POLICY.md", "linked policy\n")
+        self.write("code.py", "changed\n")
+        (self.repo / "AGENTS.md").symlink_to("POLICY.md")
+        plan = self.plan()
+        source = next(source for source in plan["sources"] if source["path"] == "AGENTS.md")
+        self.assertEqual(source["resolved_path"], "POLICY.md")
+        self.assertEqual(source["text"], "linked policy\n")
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("../outside")
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.plan()
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("AGENTS.md")
+        with self.assertRaisesRegex(ValueError, "symlink cycle"):
+            self.plan()
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to(".git/config")
+        with self.assertRaisesRegex(ValueError, "private Git metadata"):
+            self.plan()
+
     def test_scope_includes_commits_index_worktree_untracked_deletions_and_unusual_names(self):
         self.write("committed.py", "committed\n")
         self.git("add", ".")
