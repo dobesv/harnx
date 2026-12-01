@@ -34,6 +34,7 @@ fn outcome(result: ScriptRun, output: ScriptToolOutput) -> ScriptToolOutcome {
     ScriptToolOutcome {
         name: "wrap".to_string(),
         output,
+        structured_result: false,
         timeout_secs: 300,
         result,
         aborted: false,
@@ -157,6 +158,82 @@ fn json_mode_rejects_malformed_and_multiple_values() {
         assert!(
             message.contains("printed invalid JSON"),
             "unexpected message: {message}"
+        );
+    }
+}
+
+fn script_caller_result(
+    stdout: &str,
+    output: ScriptToolOutput,
+) -> Result<ToolProviderOutput, ToolError> {
+    let mut outcome = outcome(run(ScriptStatus::Ok, 0, stdout, "", false), output);
+    outcome.structured_result = true;
+    outcome.into_provider_result()
+}
+
+/// A script caller reads `structuredContent`, so the value goes there:
+/// the command can apply the tool's mapping and Python gets an array as a
+/// list. A string stays the result, so the command still prints it as text.
+#[test]
+fn json_mode_gives_script_callers_the_value_as_structured_content() {
+    for value in [
+        json!({"title": "bug", "content": [1, 2]}),
+        json!([1, 2]),
+        json!(42),
+        json!(null),
+    ] {
+        let result = script_caller_result(&value.to_string(), ScriptToolOutput::Json);
+        assert_eq!(
+            output_value(result),
+            json!({"content": [], "structuredContent": value}),
+        );
+    }
+    let result = script_caller_result("\"plain\"", ScriptToolOutput::Json);
+    assert_eq!(output_value(result), json!("plain"));
+}
+
+#[test]
+fn mcp_mode_keeps_structured_content_for_script_callers_only() {
+    let envelope = json!({
+        "content": [{"type": "text", "text": "2 open issues"}],
+        "structuredContent": {"count": 2},
+    });
+    let stdout = envelope.to_string();
+    let direct = outcome(
+        run(ScriptStatus::Ok, 0, &stdout, "", false),
+        ScriptToolOutput::Mcp,
+    )
+    .into_provider_result();
+    assert_eq!(
+        output_value(direct),
+        json!({"content": [{"type": "text", "text": "2 open issues"}]})
+    );
+    let scripted = script_caller_result(&stdout, ScriptToolOutput::Mcp);
+    assert_eq!(output_value(scripted), envelope);
+}
+
+#[test]
+fn mcp_mode_rejects_a_value_that_is_not_an_envelope() {
+    for (stdout, problem) in [
+        ("[1]", "expected an object with a content array"),
+        ("{\"structuredContent\": {}}", "content must be an array"),
+        ("{\"content\": \"text\"}", "content must be an array"),
+        (
+            "{\"content\": [], \"structuredContent\": [1]}",
+            "structuredContent must be an object",
+        ),
+        ("not json", "printed invalid JSON"),
+    ] {
+        let result = outcome(
+            run(ScriptStatus::Ok, 0, stdout, "", false),
+            ScriptToolOutput::Mcp,
+        )
+        .into_provider_result();
+        let (message, partial) = recoverable_message(result);
+        assert!(message.contains(problem), "{stdout}: {message}");
+        assert!(
+            partial.is_some(),
+            "{stdout}: the failure payload rides along"
         );
     }
 }

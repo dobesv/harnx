@@ -97,3 +97,76 @@ fn script_tool_names_use_portable_charset_and_length() {
         assert!(validate_script_tool_name(name).is_ok(), "{name}");
     }
 }
+
+#[test]
+fn script_tool_declares_result_fields_and_mapping() {
+    let mut value = definition();
+    value["output"] = json!("mcp");
+    value["output_schema"] = json!({
+        "type": "object",
+        "properties": {"lines": {"type": "array", "items": {"type": "string"}}}
+    });
+    value["script_output"] = json!({"stdout": "lines", "exit_code": "status"});
+    let tool: ScriptToolDefinition = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(tool.output, ScriptToolOutput::Mcp);
+    assert_eq!(tool.output_schema.as_ref(), Some(&value["output_schema"]));
+    let mapping = tool.script_output.clone().unwrap();
+    assert_eq!(mapping.stdout.as_deref(), Some("lines"));
+    assert_eq!(mapping.exit_code.as_deref(), Some("status"));
+    let yaml = serde_yaml::to_string(&tool).unwrap();
+    assert_eq!(tool, serde_yaml::from_str(&yaml).unwrap());
+
+    let plain: ScriptToolDefinition = serde_json::from_value(definition()).unwrap();
+    let serialized = serde_json::to_value(&plain).unwrap();
+    assert!(serialized.get("output_schema").is_none());
+    assert!(serialized.get("script_output").is_none());
+}
+
+#[test]
+fn script_tool_rejects_bad_result_declarations() {
+    let schema = json!({"type": "object"});
+    let cases = [
+        (
+            "text",
+            json!({"output_schema": schema}),
+            "output_schema requires output: json or output: mcp",
+        ),
+        (
+            "text",
+            json!({"script_output": {"stdout": "text"}}),
+            "script_output requires output: json or output: mcp",
+        ),
+        (
+            "json",
+            json!({"output_schema": "object"}),
+            "output_schema must be a JSON Schema object",
+        ),
+        (
+            "json",
+            json!({"script_output": {"stdot": "text"}}),
+            "unknown field `stdot`",
+        ),
+        (
+            "json",
+            json!({"script_output": {"stdout": null}}),
+            "stdout must not be null",
+        ),
+        (
+            "json",
+            json!({"script_output": {"stdout": 1}}),
+            "invalid type",
+        ),
+    ];
+    for (output, fields, expected) in cases {
+        let mut value = definition();
+        value["output"] = json!(output);
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        let error = serde_json::from_value::<ScriptToolDefinition>(value)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("issue_brief"), "{fields}: {error}");
+        assert!(error.contains(expected), "{fields}: {error}");
+    }
+}

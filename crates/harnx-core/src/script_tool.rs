@@ -1,6 +1,7 @@
 //! User-defined tools backed by in-process BashKit or Monty Python scripts.
 
 use crate::json_schema::JsonSchema;
+use harnx_toolset::ScriptOutput;
 use serde::de::{Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -24,6 +25,15 @@ pub struct ScriptToolDefinition {
     #[serde(serialize_with = "serialize_timeout")]
     pub timeout: Duration,
     pub output: ScriptToolOutput,
+    /// JSON Schema of what a script caller reads: the printed value for
+    /// `output: json`, the envelope's `structuredContent` for `output: mcp`.
+    /// Declared for `help <tool>`; results are not checked against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    /// Which result field a `bash` script command prints on stdout and
+    /// stderr and uses as its exit status, as a native tool's mapping does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_output: Option<ScriptOutput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -38,7 +48,18 @@ pub enum ScriptToolSource {
 pub enum ScriptToolOutput {
     #[default]
     Text,
+    /// stdout is one JSON value, which is the result as it is.
     Json,
+    /// stdout is an MCP tool result: a `content` array for the model and an
+    /// optional `structuredContent` object for script callers.
+    Mcp,
+}
+
+impl ScriptToolOutput {
+    /// Whether a script caller gets a structured value it can describe and map.
+    pub fn is_structured(self) -> bool {
+        !matches!(self, Self::Text)
+    }
 }
 
 #[derive(Deserialize)]
@@ -54,6 +75,8 @@ struct RawScriptToolDefinition {
     timeout: Option<String>,
     #[serde(default)]
     output: ScriptToolOutput,
+    output_schema: Option<serde_json::Value>,
+    script_output: Option<serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for ScriptToolDefinition {
@@ -74,6 +97,7 @@ fn parse_definition(value: &serde_json::Value) -> Result<ScriptToolDefinition, S
         serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     crate::middleware::validate_entry_shape(value, &raw.name)?;
     validate_script_tool_name(&raw.name)?;
+    validate_result_declarations(&raw)?;
     let source = match (raw.bash, raw.python) {
         (Some(bash), None) => ScriptToolSource::Bash { bash },
         (None, Some(python)) => ScriptToolSource::Python { python },
@@ -81,6 +105,14 @@ fn parse_definition(value: &serde_json::Value) -> Result<ScriptToolDefinition, S
     };
     let timeout =
         crate::middleware::parse_entry_timeout(raw.timeout, DEFAULT_SCRIPT_TOOL_TIMEOUT_SECS)?;
+    let output_schema = raw.output_schema;
+    if output_schema
+        .as_ref()
+        .is_some_and(|schema| !schema.is_object())
+    {
+        return Err("output_schema must be a JSON Schema object".into());
+    }
+    let script_output = raw.script_output.map(parse_script_output).transpose()?;
     Ok(ScriptToolDefinition {
         name: raw.name,
         description: raw.description,
@@ -89,7 +121,42 @@ fn parse_definition(value: &serde_json::Value) -> Result<ScriptToolDefinition, S
         source,
         timeout,
         output: raw.output,
+        output_schema,
+        script_output,
     })
+}
+
+/// A text result has no fields to describe or map.
+fn validate_result_declarations(raw: &RawScriptToolDefinition) -> Result<(), String> {
+    if raw.output.is_structured() {
+        return Ok(());
+    }
+    match (&raw.output_schema, &raw.script_output) {
+        (None, None) => Ok(()),
+        (Some(_), _) => Err("output_schema requires output: json or output: mcp".into()),
+        (None, Some(_)) => Err("script_output requires output: json or output: mcp".into()),
+    }
+}
+
+/// `ScriptOutput` tolerates unknown keys, since a tool server may be newer
+/// than the worker reading its mapping. A local definition is strict, so a
+/// misspelled key fails at load instead of printing the whole object.
+fn parse_script_output(value: serde_json::Value) -> Result<ScriptOutput, String> {
+    let output: ScriptOutput =
+        serde_json::from_value(value.clone()).map_err(|error| format!("script_output: {error}"))?;
+    let known = serde_json::to_value(&output).map_err(|error| error.to_string())?;
+    let dropped = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(key, _)| known.get(key.as_str()).is_none());
+    match dropped {
+        Some((key, serde_json::Value::Null)) => {
+            Err(format!("script_output: {key} must not be null"))
+        }
+        Some((key, _)) => Err(format!("script_output: unknown field `{key}`")),
+        None => Ok(output),
+    }
 }
 
 /// Validate without sanitizing: changing a declared name could hide a collision.

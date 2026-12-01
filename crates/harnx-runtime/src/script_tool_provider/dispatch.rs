@@ -50,6 +50,7 @@ impl ToolProvider for ScriptToolProvider {
             arguments,
             ScriptToolInvocation {
                 tool_round: origin.tool_round,
+                structured_result: origin.structured_result,
                 abort,
                 progress,
             },
