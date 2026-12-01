@@ -40,8 +40,10 @@ Each file resolves every ancestor `AGENTS.md` from root to leaf, for its old, ne
 staged versions. Historical guidance stays with old code, including deleted files;
 it does not override current higher-priority policy. Sources retain full text, path,
 version and SHA-256 provenance.
-Internal instruction symlinks are resolved with their link chain recorded; external,
-cyclic or unreadable instruction sources fail explicitly. Built-in language checklists
+Internal instruction symlinks, including links in target directories, are resolved
+within the selected Git or working-tree view with their link chain recorded; external,
+cyclic or unreadable instruction sources fail explicitly. A missing candidate is optional;
+an existing instruction link with a broken target is an error. Built-in language checklists
 are advisory; they never replace user requirements, repository policy or linked-document
 research. A sibling's scoped instructions do not apply to other files. Instruction
 changes under review cannot exempt themselves from higher-priority review requirements.
@@ -69,6 +71,9 @@ last, with no more than eight specialist calls live at once.
 
 Validation rebuilds the plan and rechecks guidance before and after checking findings,
 including ignored instruction files that the ordinary Git inventory does not track.
+Every file version read during a rebuild must match its captured kind, content hash
+and mode. Equal-sized diffs do not establish content identity, including when an edit
+lands between the final snapshot capture and the final plan rebuild.
 A changed plan or source invalidates the review. Deferred files always keep it partial,
 even if a global reviewer reports inspecting them. Older ungrouped records remain
 readable, but assignments carrying group/scope metadata require their plan.

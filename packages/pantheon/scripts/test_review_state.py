@@ -154,6 +154,48 @@ class ReviewStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "guidance changed"):
             review.validate(data)
 
+    def test_final_plan_check_rejects_same_size_edits_after_the_last_capture(self):
+        for side in ("new", "staged"):
+            self.write("code.py", "def run():\n    return 2\n")
+            self.git("add", "code.py")
+            self.write("code.py", "def run():\n    return 4\n")
+            data = self.planned_data()
+            capture = review.capture
+            captures = 0
+
+            def capture_then_edit(request):
+                nonlocal captures
+                result = capture(request)
+                captures += 1
+                if captures == 2:
+                    self.write("code.py", "def run():\n    return 3\n")
+                    if side == "staged":
+                        self.git("add", "code.py")
+                        self.write("code.py", "def run():\n    return 4\n")
+                return result
+
+            with self.subTest(side=side), patch.object(review, "capture", side_effect=capture_then_edit):
+                with self.assertRaisesRegex(ValueError, "changed after snapshot capture"):
+                    review.validate(data)
+
+    def test_plan_reads_must_match_every_snapshotted_version_field(self):
+        from review_plan import build_plan
+
+        self.write("code.py", "changed\n")
+        snapshot = self.snapshot()
+        for side in ("old", "new", "staged"):
+            for field in ("kind", "content", "mode"):
+                def reader(view, path):
+                    kind, contents, mode = review.read_version(self.repo, snapshot, view, path)
+                    if view == side and path == "code.py":
+                        kind = "binary" if field == "kind" else kind
+                        contents = contents + b"x" if field == "content" else contents
+                        mode = "100755" if field == "mode" else mode
+                    return kind, contents, mode
+
+                with self.subTest(side=side, field=field), self.assertRaisesRegex(ValueError, "changed after snapshot capture"):
+                    build_plan(snapshot, {}, reader, review.identity, review.digest)
+
     def test_group_assignments_cannot_cross_boundaries_or_bypass_deferred_work(self):
         self.write("a.py", "first\n")
         self.write("b.py", "second\n")
@@ -211,6 +253,99 @@ class ReviewStateTests(unittest.TestCase):
         by_id = {source["source_id"]: source for source in plan["sources"]}
         self.assertIn("module/AGENTS.md", [by_id[i]["path"] for i in item["guidance"]["old"]])
         self.assertNotIn("module/AGENTS.md", [by_id[i]["path"] for i in item["guidance"]["new"]])
+
+    def test_absent_guidance_below_a_directory_replaced_by_a_file_is_optional(self):
+        self.write("module/AGENTS.md", "old policy\n")
+        self.write("module/code.py", "old\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "module")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "module/AGENTS.md").unlink()
+        (self.repo / "module/code.py").unlink()
+        (self.repo / "module").rmdir()
+        self.write("module", "replacement\n")
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "module/code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        self.assertFalse(any(sources[i]["kind"] == "instructions" for i in item["guidance"]["new"]))
+        self.assertTrue(any(sources[i]["text"] == "old policy\n" for i in item["guidance"]["old"]))
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_absent_guidance_below_a_directory_link_is_optional(self):
+        self.write("module/AGENTS.md", "old policy\n")
+        self.write("module/code.py", "old\n")
+        self.write("other/note.txt", "no scoped instructions here\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "module")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "module/AGENTS.md").unlink()
+        (self.repo / "module/code.py").unlink()
+        (self.repo / "module").rmdir()
+        (self.repo / "module").symlink_to("other", target_is_directory=True)
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "module/code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        self.assertFalse(any(sources[i]["kind"] == "instructions" for i in item["guidance"]["new"]))
+        self.assertTrue(any(sources[i]["text"] == "old policy\n" for i in item["guidance"]["old"]))
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_guidance_resolves_parent_links_in_each_selected_view(self):
+        for name in ("policies", "staged-policies", "working-policies"):
+            self.write(f"{name}/rules.md", name + "\n")
+        (self.repo / "AGENTS.md").symlink_to("policy-link/rules.md")
+        (self.repo / "policy-link").symlink_to("policies", target_is_directory=True)
+        self.git("add", ".")
+        self.git("commit", "-qm", "linked guidance")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policy-link").symlink_to("staged-policies", target_is_directory=True)
+        self.git("add", "policy-link")
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policy-link").symlink_to("working-policies", target_is_directory=True)
+        self.write("code.py", "changed\n")
+        plan = self.plan(self.snapshot(base=base))
+        item = next(item for item in plan["files"] if item["path"] == "code.py")
+        sources = {source["source_id"]: source for source in plan["sources"]}
+        for side, directory in (("old", "policies"), ("staged", "staged-policies"), ("new", "working-policies")):
+            source = next(sources[i] for i in item["guidance"][side] if sources[i]["path"] == "AGENTS.md")
+            self.assertEqual(source["text"], directory + "\n")
+            self.assertEqual(source["resolved_path"], directory + "/rules.md")
+            self.assertEqual([link["path"] for link in source["links"]], ["AGENTS.md", "policy-link"])
+        committed = self.plan(self.snapshot(include_worktree=False))
+        source = next(source for source in committed["sources"] if source["path"] == "AGENTS.md")
+        self.assertEqual(source["text"], "policies\n")
+
+    @unittest.skipUnless(os.name == "posix", "Unix symlinks")
+    def test_guidance_parent_links_keep_boundaries_cycles_and_parent_semantics(self):
+        self.write("code.py", "changed\n")
+        (self.repo / "AGENTS.md").symlink_to("policy-link/rules.md")
+        for target, message in (("../outside", "escapes"), (".git", "private Git metadata"),
+                                ("policy-link", "symlink cycle")):
+            link = self.repo / "policy-link"
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target, target_is_directory=True)
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, message):
+                self.plan()
+        (self.repo / "policy-link").unlink()
+        (self.repo / "policies/nested").mkdir(parents=True)
+        self.write("policies/rules.md", "actual policy\n")
+        self.write("rules.md", "decoy policy\n")
+        (self.repo / "policy-link").symlink_to("policies/nested", target_is_directory=True)
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policy-link/../rules.md")
+        plan = self.plan()
+        source = next(source for source in plan["sources"] if source["path"] == "AGENTS.md")
+        self.assertEqual(source["resolved_path"], "policies/rules.md")
+        self.assertEqual(source["text"], "actual policy\n")
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policies/rules.md/.")
+        with self.assertRaisesRegex(ValueError, "UTF-8 text file"):
+            self.plan()
+        (self.repo / "AGENTS.md").unlink()
+        (self.repo / "AGENTS.md").symlink_to("policies/missing.md")
+        with self.assertRaisesRegex(ValueError, "UTF-8 text file"):
+            self.plan()
 
     @unittest.skipUnless(os.name == "posix", "Unix symlinks")
     def test_guidance_follows_only_internal_links_and_rejects_cycles_and_external_targets(self):

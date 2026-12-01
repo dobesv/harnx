@@ -2,7 +2,7 @@
 """Deterministic review grouping and scoped guidance; no model or persistent state."""
 
 import difflib
-import posixpath
+from collections import deque
 from pathlib import PurePosixPath
 
 
@@ -47,25 +47,49 @@ def instruction_paths(path):
 
 
 def source_text(side, path, read_version, fingerprint):
-    current, links = path, []
-    for _ in range(9):
+    pending, resolved, links = deque(PurePosixPath(path).parts), [], []
+    # Parent links do not make a missing candidate instruction file mandatory.
+    leaf_linked = False
+    while pending:
+        part = pending.popleft()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not resolved:
+                raise ValueError(f"review guidance link escapes the repository: {side}:{path}")
+            resolved.pop()
+            continue
+        if part.lower() == ".git":
+            raise ValueError(f"review guidance cannot resolve into private Git metadata: {side}:{path}")
+        current = str(PurePosixPath(*resolved, part))
         kind, data, _mode = read_version(side, current)
-        if kind == "absent" and not links:
+        if kind == "absent" and not leaf_linked:
             return None
-        if kind == "text":
+        if kind == "symlink":
+            if len(links) >= 8:
+                raise ValueError(f"review guidance symlink cycle or excessive depth: {side}:{path}")
+            target = data.decode("utf-8")
+            if not target:
+                raise ValueError(f"review guidance must resolve to a UTF-8 text file: {side}:{path}")
+            if target.startswith("/") or "\\" in target or ":" in target:
+                raise ValueError(f"review guidance link escapes the repository: {side}:{path}")
+            if not pending:
+                leaf_linked = True
+            links.append({"path": current, "target": target, "sha256": fingerprint(data)})
+            # Expand components before processing '..': a symlinked directory's
+            # parent can differ from the parent of its spelling in the checkout.
+            pending.extendleft(reversed(target.split("/")))
+            continue
+        if pending and kind == "directory":
+            resolved.append(part)
+            continue
+        if pending and not leaf_linked:
+            return None
+        if not pending and kind == "text":
             return {"kind": "instructions", "path": path, "resolved_path": current,
                     "sha256": fingerprint(data), "links": links, "text": data.decode("utf-8")}
-        if kind != "symlink":
-            raise ValueError(f"review guidance must resolve to a UTF-8 text file: {side}:{path}")
-        target = data.decode("utf-8")
-        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(current), target))
-        if target.startswith("/") or "\\" in target or ":" in target or resolved == ".." or resolved.startswith("../"):
-            raise ValueError(f"review guidance link escapes the repository: {side}:{path}")
-        if any(part.lower() == ".git" for part in PurePosixPath(resolved).parts):
-            raise ValueError(f"review guidance cannot resolve into private Git metadata: {side}:{path}")
-        links.append({"path": current, "target": target, "sha256": fingerprint(data)})
-        current = resolved
-    raise ValueError(f"review guidance symlink cycle or excessive depth: {side}:{path}")
+        raise ValueError(f"review guidance must resolve to a UTF-8 text file: {side}:{path}")
+    raise ValueError(f"review guidance must resolve to a UTF-8 text file: {side}:{path}")
 
 
 def diff_bytes(contents):
@@ -103,6 +127,10 @@ def file_context(snapshot, read_version, hash_value, fingerprint):
         path = item["path"]
         sides = ("old", "new", "staged") if snapshot["include_worktree"] else ("old", "new")
         contents = {side: read_version(side, path) for side in sides}
+        # A matching diff byte count is a budget check, not a content identity check.
+        for side, (kind, data, mode) in contents.items():
+            if {"kind": kind, "sha256": fingerprint(data), "mode": mode} != item["versions"][side]:
+                raise ValueError(f"{path}: {side} changed after snapshot capture; capture a new snapshot")
         by_view = {}
         for side in ("old", "new", "staged"):
             if side not in contents or (side != "new" and contents[side][0] == "absent"):
