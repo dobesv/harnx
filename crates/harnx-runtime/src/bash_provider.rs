@@ -301,7 +301,7 @@ impl BashProvider {
         python_tools::report_fatal(&mut result, fatal.get());
 
         let mut outcome = BashOutcome::new(result, abort, &run, params, self.full_payload);
-        outcome.prepare_overflow(self.media_store.as_ref()).await;
+        outcome.prepare(self.media_store.as_ref(), abort).await;
         outcome.into_provider_result()
     }
 }
@@ -334,6 +334,26 @@ struct RenderedStream<'a> {
 }
 
 impl BashOutcome {
+    // qual:allow(iosp) — Own the retention/cancellation race and rebuild explicit fallback presentation only after marking the outcome cancelled.
+    async fn prepare(
+        &mut self,
+        store: Option<&Arc<dyn crate::bash_inner::media::MediaStore>>,
+        abort: &AbortSignal,
+    ) {
+        tokio::select! {
+            _ = self.prepare_overflow(store) => {}
+            _ = harnx_core::abort::wait_abort_signal(abort) => {}
+        }
+        // Recheck even when both futures became ready together. Never deliver
+        // a success preview prepared before the parent cancellation arrived.
+        if abort.aborted() {
+            self.aborted = true;
+            self.status = "cancelled";
+            self.prepared_payload = None;
+            self.prepare_overflow(None).await;
+        }
+    }
+
     fn new(
         result: harnx_script::ScriptRun,
         abort: &AbortSignal,

@@ -46,6 +46,10 @@ text. Notes disclose omitted/depth-hidden entries; continuation keeps the same
 depth and IDs select the original snapshot. If no complete entry fits, callers
 use ordinary truncation or a short explicit fallback notice. Very small budgets
 retain the existing protocol-envelope/truncation-marker minimum.
+Explicit command fallbacks also measure headers, errors and trace metadata. If
+those details alone exceed the budget, return a compact status/exit summary with
+an omission notice and capture-limit truth instead of an arbitrarily large report.
+Native commands keep the execution-log recovery route in that summary.
 
 Only advertise a preview after its original has an authorized recovery route.
 Files and attachments already have one; Bash execution logs now support outline
@@ -60,6 +64,12 @@ A syntactically valid document is not proof that command capture finished. Nativ
 Bash previews require a completed, non-interrupted stream; running and killed
 commands keep ordinary output. Lossy/capture-cut streams never advertise exact
 original bytes. When both streams qualify, reserve a real minimum discovery page
-for each before expanding either, and keep stderr diagnostics visible. Regression
+for each before expanding either, and keep stderr diagnostics and failed-command
+stdout diagnostic values visible. Regression
 coverage lives in the Bash tools' `server/tests/overflow/` and runtime's
 `bash_provider/overflow/tests.rs`.
+
+Retention is part of the cancellable tool call: an abort while indexing or storing
+previews must still return a fatal cancelled result with partial output. Recovery
+arguments are JSON escaped before display sanitization; literal replacement and
+C1 control characters in file names must round-trip to the exact original path.

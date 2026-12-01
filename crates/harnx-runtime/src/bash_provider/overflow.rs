@@ -168,7 +168,31 @@ impl BashOutcome {
                 return last;
             }
         }
-        last
+        let diagnostic = format!(
+            "stdout diagnostic tail:\n{}\nstderr diagnostic tail:\n{}\nerror diagnostic tail:\n{}",
+            overflow::diagnostic_tail(&self.stdout),
+            overflow::diagnostic_tail(&self.stderr),
+            overflow::diagnostic_tail(self.error.as_deref().unwrap_or_default())
+        );
+        let compact = self.minimal_overflow_payload(&diagnostic);
+        if serde_json::to_vec(&compact).is_ok_and(|bytes| bytes.len() <= budget) {
+            return compact;
+        }
+        overflow::fallback(budget, |notice| self.minimal_overflow_payload(notice))
+    }
+
+    fn minimal_overflow_payload(&self, notice: &str) -> Value {
+        json!({
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "stdout_truncated": self.stdout_truncated || !self.stdout.is_empty(),
+            "stderr_truncated": self.stderr_truncated || !self.stderr.is_empty(),
+            "stdout_capture_truncated": self.stdout_truncated,
+            "stderr_capture_truncated": self.stderr_truncated,
+            "capture_limited": self.limit_hit.is_some(),
+            "details_omitted": true,
+            "content": [{"type":"text", "text":format!("[Outline unavailable; report details omitted to fit the output budget.]\n{notice}")}],
+        })
     }
 
     fn fit_preview(

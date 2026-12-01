@@ -252,7 +252,7 @@ pub fn text(page: &NavigationPage, tool: &str, common: &Value) -> String {
     }
     let mut text = format!("Content exceeded the output limit; here is a {} table of contents (byte ends are exclusive).\n", page.fields["language"].as_str().unwrap_or("text"));
     for entry in page.fields["entries"].as_array().into_iter().flatten() {
-        let path = serde_json::to_string(&entry["qualified"]).unwrap_or_default();
+        let path = recovery_json(&entry["qualified"]);
         text.push_str(&format!(
             "{} {} {} [lines {}:{}; bytes {}:{}] {}\n",
             entry["id"].as_str().unwrap_or_default(),
@@ -273,13 +273,33 @@ pub fn text(page: &NavigationPage, tool: &str, common: &Value) -> String {
     {
         text.push_str(&format!("\n[{note}]"));
     }
-    text.push_str(&format!("\nRead original source with {tool} {select}."));
+    text.push_str(&format!(
+        "\nRead original source with {tool} {}.",
+        recovery_json(&select)
+    ));
     if page.fields["omitted_entries"].as_u64().unwrap_or(0) > 0 {
         text.push_str(&format!(
-            "\nContinue or expand the outline with {tool} {next}."
+            "\nContinue or expand the outline with {tool} {}.",
+            recovery_json(&next)
         ));
     }
     sanitize_output_text(&text)
+}
+
+/// JSON arguments must survive output sanitization without changing their values.
+fn recovery_json(value: &Value) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::new();
+    for ch in value.to_string().chars() {
+        if ch == '\u{fffd}' || ch.is_control() {
+            // JSON serialization already escapes C0 controls. The remaining
+            // sanitizer-sensitive characters are all in the BMP.
+            let _ = write!(escaped, "\\u{:04x}", ch as u32);
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]

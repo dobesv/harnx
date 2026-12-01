@@ -3,6 +3,79 @@ use crate::bash_inner::media::{tests::MemoryStore, MediaStore};
 use crate::bash_provider::BashToolParams;
 use harnx_script::fs_attachments::AttachmentFetcher;
 
+struct PendingStore(tokio::sync::Notify);
+
+#[async_trait::async_trait]
+impl MediaStore for PendingStore {
+    async fn store(
+        &self,
+        _url: &str,
+    ) -> anyhow::Result<crate::nats_attachments::ExternalizedAttachment> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_overflow_retention_is_terminal_and_preserves_partial_output() {
+    let store = Arc::new(PendingStore(tokio::sync::Notify::new()));
+    let media: Arc<dyn MediaStore> = store.clone();
+    let abort = harnx_core::abort::create_abort_signal();
+    let mut output = outcome(&json!({"data":"x".repeat(20_000)}).to_string());
+    output.params.on_overflow = Some(OverflowMode::Outline);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(output.prepare(Some(&media), &abort), async {
+            store.0.notified().await;
+            abort.set_ctrlc();
+        });
+    })
+    .await
+    .unwrap();
+    let Err(harnx_core::tool::ToolError::Fatal(error)) = output.into_provider_result() else {
+        panic!("parent abort must be fatal");
+    };
+    let payload = harnx_core::partial_result::partial_result_of(&error).unwrap();
+    assert_eq!(payload["status"], "cancelled");
+    assert!(payload.to_string().contains("diagnostic-tail"));
+    assert!(!payload.to_string().contains("table of contents"));
+    assert!(payload.to_string().contains("Outline unavailable"));
+    assert!(serde_json::to_vec(payload).unwrap().len() <= 4096);
+}
+
+#[tokio::test]
+async fn fallback_bounds_error_and_trace_metadata_without_losing_failure_or_capture_truth() {
+    for budget in [0, 512, 1024, 4096] {
+        let mut output = outcome(&"captured output\n".repeat(3000));
+        output.status = "error";
+        output.exit_code = 7;
+        output.stdout_truncated = true;
+        output.error = Some("error metadata".repeat(10_000));
+        output.limit_hit = Some("capture metadata".repeat(10_000));
+        output.trace = (0..24)
+            .map(|i| crate::bash_inner::InnerTraceEntry {
+                start_seq: i,
+                call_id: format!("call_{i}"),
+                name: format!("tool_{i}_{}", "name".repeat(100)),
+                args_summary: "argument".repeat(15),
+                status: crate::bash_inner::InnerTraceStatus::Ok,
+                bytes: 0,
+                duration_ms: 0,
+            })
+            .collect();
+        output.params.on_overflow = Some(OverflowMode::Outline);
+        output.params.max_output_bytes = Some(budget);
+        output.prepare_overflow(None).await;
+        let payload = output.payload();
+        assert!(serde_json::to_vec(&payload).unwrap().len() <= budget.max(450));
+        assert_eq!(payload["status"], "error");
+        assert_eq!(payload["exit_code"], 7);
+        assert_eq!(payload["stdout_capture_truncated"], true);
+        assert_eq!(payload["capture_limited"], true);
+        assert_eq!(payload["details_omitted"], true);
+        assert!(payload.to_string().contains("Outline unavailable"));
+    }
+}
+
 fn outcome(source: &str) -> BashOutcome {
     BashOutcome {
         status: "ok",

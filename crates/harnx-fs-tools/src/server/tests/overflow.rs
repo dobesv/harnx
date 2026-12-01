@@ -115,3 +115,40 @@ async fn explicit_policies_scripts_and_unknown_formats_keep_content() {
 }
 
 mod evaluation;
+
+#[tokio::test]
+async fn outline_recovery_keeps_unusual_file_names_exact() {
+    let dir = TestDir::new();
+    let path = write_fixture(
+        &dir,
+        "a\u{fffd}\u{85}.json",
+        json!({"data":"x".repeat(20_000),"target":42}).to_string(),
+    );
+    let server = make_server(dir.path());
+    let result = read(
+        &server,
+        &path,
+        json!({"max_output_bytes":4096}),
+        ResultStyle::Model,
+    )
+    .await;
+    let text = text_content(&result);
+    let args = text
+        .split("Read original source with this read tool ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .strip_suffix('.')
+        .unwrap();
+    let mut args: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args["path"], path_string(&path));
+    args["select"] = "/target".into();
+    args["line_numbers"] = false.into();
+    let result = server
+        .read_file_impl(serde_json::from_value(args).unwrap(), ResultStyle::Model)
+        .await
+        .unwrap();
+    assert!(text_content(&result).contains("\"target\":42"));
+}

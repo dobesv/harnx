@@ -1,6 +1,36 @@
+// qual:allow(srp, max_independent_clusters=3) reason: "Keep these independent background-overflow regressions together: signal exit status, wait/log recovery, and ordinary control-byte reads. They share a feature rather than a test call graph."
 use super::{extract_field, fixture, json, read_exec_log_params, text_content};
 use crate::server::tests::{spawn_params, wait_params_with};
 use crate::server::WaitOptions;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compact_background_fallback_preserves_signal_exit_status() {
+    let (dir, server) = fixture();
+    std::fs::write(dir.path().join("input.txt"), "plain output\n".repeat(3000)).unwrap();
+    let spawned = server
+        .spawn_impl(spawn_params("cat input.txt; kill -TERM $$", dir.path()))
+        .await
+        .unwrap();
+    let id = extract_field(&text_content(&spawned), "execution_id");
+    let result = server
+        .wait_impl(wait_params_with(
+            id,
+            WaitOptions {
+                seconds: Some(30),
+                max_output_bytes: Some(1024),
+                on_overflow: Some(harnx_structure::overflow::OverflowMode::Outline),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+    let text = text_content(&result);
+    assert!(text.contains("exit_code: 143"), "{text}");
+    assert!(text.contains("Outline unavailable"));
+    assert!(text.contains("read_exec_log"));
+    assert!(serde_json::to_vec(&result).unwrap().len() <= 1024);
+}
 
 #[tokio::test]
 async fn background_wait_and_byte_selected_logs_remain_recoverable() {
@@ -36,6 +66,26 @@ async fn background_wait_and_byte_selected_logs_remain_recoverable() {
     let text = fields["text"].as_str().unwrap();
     assert!(text.len() <= 17);
     assert!(fields["next_byte_offset"].as_u64().unwrap() > 10);
+    let options = WaitOptions {
+        on_overflow: Some(harnx_structure::overflow::OverflowMode::HeadTail),
+        max_output_bytes: Some(4096),
+        ..Default::default()
+    };
+    let result = server
+        .wait_impl(wait_params_with(&id, options))
+        .await
+        .unwrap();
+    assert!(!text_content(&result).contains("table of contents"));
+    let options = WaitOptions {
+        on_overflow: Some(harnx_structure::overflow::OverflowMode::Outline),
+        head_lines: Some(1),
+        ..Default::default()
+    };
+    let error = server
+        .wait_impl(wait_params_with(&id, options))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("cannot combine"));
 }
 
 #[tokio::test]

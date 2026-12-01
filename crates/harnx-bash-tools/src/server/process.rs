@@ -359,6 +359,18 @@ impl BashServer {
         let complete = exit.as_ref().is_some_and(|ended| {
             !ended.timed_out && ended.signal.is_none() && ended.wait_error.is_none()
         });
+        let status = exit
+            .as_ref()
+            .map(|ended| entry.exit_kind(ended).status())
+            .unwrap_or("running");
+        let exit_code = exit.as_ref().map(|ended| {
+            super::script_result::ended_with(
+                entry.exit_kind(ended),
+                super::script_result::status_of(ended.code, ended.signal).unwrap_or(-1),
+                ended.signal,
+            )
+            .exit_code
+        });
         let result = match exit {
             Some(exit) => {
                 let kind = entry.exit_kind(&exit);
@@ -387,6 +399,8 @@ impl BashServer {
                 execution_id,
                 mode,
                 complete,
+                status,
+                exit_code,
                 opts: &opts,
             },
         )

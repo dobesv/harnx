@@ -632,7 +632,7 @@ pub(super) fn wait_params_with(
     options: WaitOptions,
 ) -> WaitParams {
     WaitParams {
-        on_overflow: None,
+        on_overflow: options.on_overflow,
         diff: None,
         execution_id: execution_id.into(),
         seconds: options.seconds,

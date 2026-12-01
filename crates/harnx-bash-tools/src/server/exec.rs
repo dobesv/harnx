@@ -310,6 +310,8 @@ impl BashServer {
                 execution_id: finish.execution_id,
                 mode: params.overflow,
                 complete: matches!(kind, ExitKind::Exited) && status.code().is_some(),
+                status: kind.status(),
+                exit_code: Some(script_result::ended(kind, status).exit_code),
                 opts: &params.truncate_opts,
             },
         )

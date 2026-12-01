@@ -1,5 +1,25 @@
 use super::*;
 
+#[tokio::test]
+async fn recovery_arguments_survive_sanitization_without_changing_values() {
+    let outline = OverflowOutline::prepare("{\"key\":1}", None).await.unwrap();
+    let page = outline.page(1).unwrap();
+    let path = "a\u{fffd}\u{85}\n\"\\.json";
+    let text = text(&page, "read", &json!({"path":path}));
+    assert_eq!(text, sanitize_output_text(&text));
+    let args = text
+        .split("Read original source with read ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .strip_suffix('.')
+        .unwrap();
+    let args: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args["path"], path);
+}
+
 #[test]
 fn explicit_controls_and_script_contract_take_precedence() {
     assert_eq!(
