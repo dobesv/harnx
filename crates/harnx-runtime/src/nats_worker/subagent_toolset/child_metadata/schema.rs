@@ -9,8 +9,8 @@ pub(in crate::nats_worker::subagent_toolset) fn metadata_object_schema() -> Valu
     session properties. On creation, all requested state lands in the session's first metadata \
     record. On an existing session, title, variables and properties apply together in one \
     revision-guarded update before the prompt is dispatched. Omitted fields keep their current \
-    state; `variables` replaces the stored overrides wholesale, including an empty map which \
-    clears them (values are stored as given, never truncated; a running child does not reload \
+    state; a supplied `variables` list replaces the stored overrides wholesale, and an empty \
+    list clears them (values are stored as given, never truncated; a running child does not reload \
     them mid-turn). `properties` follows the same names, values, inheritance flags and limits \
     as the child's own property write; read-only identity properties, execution overrides, raw \
     extensions and unknown fields are rejected. An invalid or conflicting update dispatches no \
@@ -48,10 +48,20 @@ fn title_schema() -> Value {
 
 fn variables_schema() -> Value {
     json!({
-        "type": "object",
-        "description": "Stored session variables (string to string), replaced \
-    wholesale when supplied. These are the stored overrides, not worker-resolved defaults.",
-        "additionalProperties": { "type": "string" }
+        "type": "array",
+        "description": "Stored session variables as {name, value} string pairs. Omit to \
+    keep the stored variables; a supplied list replaces them wholesale, and an empty list clears \
+    them. Each name may appear once. These are the stored overrides, not worker-resolved \
+    defaults.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Variable name." },
+                "value": { "type": "string", "description": "Variable value, stored as given." }
+            },
+            "required": ["name", "value"],
+            "additionalProperties": false
+        }
     })
 }
 

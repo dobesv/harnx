@@ -83,6 +83,8 @@ fn shared_delegation_guide_keeps_argument_and_result_safety_rules() {
         "Do other work or report the required input",
         "read.entry_index plus read.byte_offset",
         "Revision conflicts are recoverable",
+        "metadata.variables is an array of {name, value} strings, each name once",
+        "a supplied list replaces them wholesale, and [] clears them",
     ] {
         assert!(guide.contains(rule), "missing delegation rule: {rule}");
     }

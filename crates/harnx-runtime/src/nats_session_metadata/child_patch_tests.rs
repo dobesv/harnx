@@ -2,7 +2,7 @@ use super::super::{
     session_properties, ChildSessionMetadataPatch as Patch, SessionInitializer, SessionMetadata,
     SessionProperties,
 };
-use super::{already_holds, apply_to_initializer, apply_to_metadata};
+use super::{already_holds, apply_to_initializer, apply_to_metadata, deserialize_variables};
 use harnx_core::agent_config::AgentVariables;
 use harnx_core::require_nextest;
 use serde_json::{json, Value};
@@ -43,7 +43,7 @@ fn creation_patch_lands_complete_in_the_first_canonical_record() {
         .with_properties(parent.properties.inherited());
     let patch: Patch = serde_json::from_value(json!({
         "title": {"value": "  Fix the login flow  ", "manual": true},
-        "variables": {"priority": "high"},
+        "variables": [{"name": "priority", "value": "high"}],
         "properties": {
             "set": [
                 {"name": "git_branch", "value": "dobesv/feature"},
@@ -88,7 +88,7 @@ fn creation_patch_preserves_a_trusted_creation_patch_except_where_it_supplies() 
     );
     let patch: Patch = serde_json::from_value(json!({
         "title": {"value": "parent title"},
-        "variables": {"k": "v"}
+        "variables": [{"name": "k", "value": "v"}]
     }))
     .unwrap();
     apply_to_initializer(&mut initializer, &patch).unwrap();
@@ -102,7 +102,7 @@ fn creation_patch_preserves_a_trusted_creation_patch_except_where_it_supplies() 
 }
 
 #[test]
-fn omitted_variables_are_preserved_and_a_supplied_map_replaces_wholesale() {
+fn omitted_variables_are_preserved_and_a_supplied_list_replaces_wholesale() {
     require_nextest();
     let base = || {
         SessionMetadata::new(
@@ -129,8 +129,9 @@ fn omitted_variables_are_preserved_and_a_supplied_map_replaces_wholesale() {
         Some("base")
     );
 
-    // A supplied map replaces wholesale; an explicit empty map clears.
-    let replace: Patch = serde_json::from_value(json!({"variables": {"next": "1"}})).unwrap();
+    // A supplied list replaces wholesale; an explicit empty list clears.
+    let replace: Patch =
+        serde_json::from_value(json!({"variables": [{"name": "next", "value": "1"}]})).unwrap();
     apply_to_metadata(&mut metadata, &replace).unwrap();
     assert_eq!(metadata.variables.len(), 1);
     assert_eq!(
@@ -138,9 +139,89 @@ fn omitted_variables_are_preserved_and_a_supplied_map_replaces_wholesale() {
         Some("1")
     );
 
-    let clear: Patch = serde_json::from_value(json!({"variables": {}})).unwrap();
+    let clear: Patch = serde_json::from_value(json!({"variables": []})).unwrap();
+    assert!(
+        !clear.is_empty(),
+        "an empty list is a clear, not an omission"
+    );
     apply_to_metadata(&mut metadata, &clear).unwrap();
     assert!(metadata.variables.is_empty());
+}
+
+#[test]
+fn legacy_variable_map_is_still_accepted() {
+    require_nextest();
+    // Recorded calls and middleware may still send the old map form; it
+    // parses to the same patch as the declared list.
+    let legacy: Patch = serde_json::from_value(json!({"variables": {"b": "2", "a": "1"}})).unwrap();
+    let list: Patch = serde_json::from_value(json!({
+        "variables": [{"name": "b", "value": "2"}, {"name": "a", "value": "1"}]
+    }))
+    .unwrap();
+    assert_eq!(legacy, list);
+    let mut metadata = metadata_with_initializer(named_initializer());
+    apply_to_metadata(&mut metadata, &legacy).unwrap();
+    assert_eq!(metadata.variables.get("a").map(String::as_str), Some("1"));
+    assert_eq!(metadata.variables.get("b").map(String::as_str), Some("2"));
+
+    let clear: Patch = serde_json::from_value(json!({"variables": {}})).unwrap();
+    assert_eq!(clear.variables, Some(AgentVariables::default()));
+    let null: Patch = serde_json::from_value(json!({"variables": null})).unwrap();
+    assert!(null.is_empty());
+}
+
+#[test]
+fn variables_deserialize_from_list_map_or_null() {
+    require_nextest();
+    let expected = AgentVariables::from_iter([
+        ("z".to_string(), "1".to_string()),
+        ("a".to_string(), String::new()),
+    ]);
+    let list = deserialize_variables(json!([
+        {"name": "z", "value": "1"},
+        {"name": "a", "value": ""}
+    ]))
+    .unwrap();
+    assert_eq!(list, Some(expected.clone()));
+    let names: Vec<_> = list.unwrap().into_keys().collect();
+    assert_eq!(names, ["z", "a"], "list order is kept");
+    assert_eq!(
+        deserialize_variables(json!({"z": "1", "a": ""})).unwrap(),
+        Some(expected)
+    );
+    assert_eq!(deserialize_variables(Value::Null).unwrap(), None);
+    assert_eq!(
+        deserialize_variables(json!([])).unwrap(),
+        Some(AgentVariables::default())
+    );
+    assert!(deserialize_variables(json!(7)).is_err());
+}
+
+#[test]
+fn duplicate_variable_names_are_rejected() {
+    require_nextest();
+    let error = serde_json::from_value::<Patch>(json!({
+        "variables": [
+            {"name": "topic", "value": "rust"},
+            {"name": "other", "value": "x"},
+            {"name": "topic", "value": "go"}
+        ]
+    }))
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate variable name `topic`"),
+        "{error}"
+    );
+    // A JSON object with a repeated key is rejected the same way rather than
+    // letting the later value win.
+    let error =
+        serde_json::from_str::<Patch>(r#"{"variables": {"k": "1", "k": "2"}}"#).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate variable name `k`"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -166,7 +247,8 @@ fn title_trim_clear_and_manual_semantics_match_the_patch_path() {
     // No title in the patch preserves value, manual flag and token stamp.
     let mut manual = metadata_with_initializer(named_initializer());
     manual.title = title(Some("Kept"), true, 100);
-    let untouched: Patch = serde_json::from_value(json!({"variables": {"a": "1"}})).unwrap();
+    let untouched: Patch =
+        serde_json::from_value(json!({"variables": [{"name": "a", "value": "1"}]})).unwrap();
     apply_to_metadata(&mut manual, &untouched).unwrap();
     assert_eq!(manual.title.value.as_deref(), Some("Kept"));
     assert!(manual.title.manual);
@@ -179,8 +261,13 @@ fn strict_input_rejects_overrides_extensions_and_unknown_fields() {
     for rejected in [
         json!({"overrides": {"model": "m1"}}),
         json!({"extensions": {"dev.harnx.session_properties": {}}}),
-        json!({"variables": {"a": "v"}, "unknown": 1}),
+        json!({"variables": [{"name": "a", "value": "v"}], "unknown": 1}),
         json!({"variables": {"a": 3}}),
+        json!({"variables": [{"name": "a", "value": 3}]}),
+        json!({"variables": [{"name": "a"}]}),
+        json!({"variables": [{"name": "a", "value": "v", "inherit": true}]}),
+        json!({"variables": ["a=v"]}),
+        json!({"variables": "a=v"}),
     ] {
         assert!(
             serde_json::from_value::<Patch>(rejected.clone()).is_err(),
@@ -189,7 +276,7 @@ fn strict_input_rejects_overrides_extensions_and_unknown_fields() {
     }
     let accepted: Patch = serde_json::from_value(json!({
         "title": {"value": "t"},
-        "variables": {"a": "v"},
+        "variables": [{"name": "a", "value": "v"}],
         "properties": {"set": [{"name": "git_branch", "value": "b"}]}
     }))
     .unwrap();
@@ -311,7 +398,7 @@ fn invalid_mixed_updates_change_nothing() {
     let before = metadata.clone();
     let mixed: Patch = serde_json::from_value(json!({
         "title": {"value": "would-be title"},
-        "variables": {"k": "v"},
+        "variables": [{"name": "k", "value": "v"}],
         "properties": {"set": [{"name": "github_issue", "value": "not-a-number"}]}
     }))
     .unwrap();
@@ -324,7 +411,7 @@ fn already_holds_requires_the_complete_normalized_state() {
     require_nextest();
     let requested: Patch = serde_json::from_value(json!({
         "title": {"value": "Target", "manual": true},
-        "variables": {"a": "1"},
+        "variables": [{"name": "a", "value": "1"}],
         "properties": {"set": [{"name": "git_branch", "value": "b"}]}
     }))
     .unwrap();

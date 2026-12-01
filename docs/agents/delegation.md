@@ -47,7 +47,10 @@ prompt is dispatched.
   "message": "research the topic and report findings",
   "metadata": {
     "title": { "value": "Research: rust async", "manual": true },
-    "variables": { "topic": "rust", "phase": "draft" },
+    "variables": [
+      { "name": "topic", "value": "rust" },
+      { "name": "phase", "value": "draft" }
+    ],
     "properties": { "set": [{ "name": "customer", "value": "acme" }] }
   }
 }
@@ -62,10 +65,13 @@ Semantics and limits:
 - **Title.** `value` is stored trimmed; a null or blank value clears the title and its manual
   flag. `manual` defaults to false; pass `true` to stop a later automatic title replacement from
   overwriting it.
-- **Variables are stored overrides, replaced wholesale.** An omitted `variables` field preserves
-  the stored map; a supplied map — including `{}` — replaces it entirely. Values are stored as
-  given, never truncated. These are the stored overrides, not worker-resolved defaults; a child
-  that is already running a turn does not reload them mid-turn (no live-reload guarantee).
+- **Variables are stored overrides, replaced wholesale.** `variables` is a list of
+  `{name, value}` strings, each name at most once; a repeated name is a recoverable error and
+  dispatches no prompt. An omitted `variables` field preserves the stored variables; a supplied
+  list replaces them entirely, and `[]` clears them. The older `{name: value}` map form is still
+  accepted on input but not advertised. Values are stored as given, never truncated. These are
+  the stored overrides, not worker-resolved defaults; a child that is already running a turn does
+  not reload them mid-turn (no live-reload guarantee).
 - **Properties** follow the same names, values, inheritance flags, and limits as the child's own
   property write. `clear` runs first, then `set`, then `remove_labels`, then `add_labels`.
   `web_session_url` is writable under the existing rules and is never inherited.
@@ -134,7 +140,7 @@ Semantics and limits:
   leaves no room for usable content does the load return a recoverable error asking for a larger
   `read.max_output_bytes`. `truncated` here is the metadata's own indicator and is independent of
   the transcript page's `truncated`/`omitted_ranges`.
-- **Stored overrides only.** The previews show the stored variables (the map written through the
+- **Stored overrides only.** The previews show the stored variables (the list written through the
   `metadata` argument), not worker-resolved defaults or `path:` values. `include_variables`
   controls exposure and output size, not authorization: any caller with namespace access to
   `session_load` may request it. (Issue #2970)

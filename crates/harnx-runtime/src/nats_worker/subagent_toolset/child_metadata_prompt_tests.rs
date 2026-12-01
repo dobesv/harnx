@@ -291,43 +291,57 @@ async fn nats_prompt_invalid_metadata_dispatches_nothing() -> Result<()> {
         .expect("record exists");
 
     // user_id is a read-only identity property: the pre-flight validation
-    // must reject it before anything is resolved or created.
-    let request = fixture
-        .request(
+    // must reject it before anything is resolved or created. A variable name
+    // given twice fails argument parsing, which runs even earlier.
+    for (call_id, metadata, expected) in [
+        (
             "invalid-call",
-            json!({
-                "message": "work",
-                "session_id": "invalid-meta",
-                "metadata": {"properties": {"set": [{"name": "user_id", "value": "attacker"}]}},
-                "__harnx_parent_session_id": "parent-x",
-            }),
-        )
-        .await?;
-    let error = match fixture.prompt(&request).await {
-        Ok(_) => anyhow::bail!("invalid metadata unexpectedly dispatched"),
-        Err(error) => error,
-    };
-    let ToolInvokeError::Recoverable(message) = error
-        .downcast_ref::<ToolInvokeError>()
-        .context("tool error")?
-    else {
-        anyhow::bail!("expected a recoverable tool error, got: {error}");
-    };
-    assert!(
-        message.contains("invalid child session metadata"),
-        "got: {message}"
-    );
-    let record = fixture
-        .record("invalid-meta")
-        .await?
-        .expect("record exists");
-    assert_eq!(record.revision, before.revision, "no mutation");
-    assert_eq!(record.metadata, before.metadata, "record untouched");
-    assert_eq!(
-        fixture.events("invalid-meta").await?.len(),
-        0,
-        "nothing appended"
-    );
+            json!({"properties": {"set": [{"name": "user_id", "value": "attacker"}]}}),
+            "invalid child session metadata",
+        ),
+        (
+            "duplicate-variable-call",
+            json!({"variables": [
+                {"name": "topic", "value": "rust"},
+                {"name": "topic", "value": "go"}
+            ]}),
+            "duplicate variable name `topic`",
+        ),
+    ] {
+        let request = fixture
+            .request(
+                call_id,
+                json!({
+                    "message": "work",
+                    "session_id": "invalid-meta",
+                    "metadata": metadata,
+                    "__harnx_parent_session_id": "parent-x",
+                }),
+            )
+            .await?;
+        let error = match fixture.prompt(&request).await {
+            Ok(_) => anyhow::bail!("invalid metadata unexpectedly dispatched"),
+            Err(error) => error,
+        };
+        let ToolInvokeError::Recoverable(message) = error
+            .downcast_ref::<ToolInvokeError>()
+            .context("tool error")?
+        else {
+            anyhow::bail!("expected a recoverable tool error, got: {error}");
+        };
+        assert!(message.contains(expected), "got: {message}");
+        let record = fixture
+            .record("invalid-meta")
+            .await?
+            .expect("record exists");
+        assert_eq!(record.revision, before.revision, "no mutation");
+        assert_eq!(record.metadata, before.metadata, "record untouched");
+        assert_eq!(
+            fixture.events("invalid-meta").await?.len(),
+            0,
+            "nothing appended"
+        );
+    }
     Ok(())
 }
 

@@ -1606,7 +1606,7 @@ mod tests {
             "message": "hi",
             "metadata": {
                 "title": {"value": "  Plan review  ", "manual": true},
-                "variables": {"topic": "rust", "empty": ""},
+                "variables": [{"name": "topic", "value": "rust"}, {"name": "empty", "value": ""}],
                 "properties": {"set": [{"name": "customer", "value": "acme", "inherit": true}]}
             }
         }))

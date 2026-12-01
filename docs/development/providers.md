@@ -201,6 +201,22 @@ Strict mode has the model send `null` for every parameter it leaves out. In
 `null` the model sent for an optional property whose schema does not accept
 `null`, for every provider, before persistence and hooks. A tool that needs a
 meaningful `null` must declare the property nullable (`Option<T>` in schemars
-does). A new native toolset with a map-typed parameter loses strict mode for
-that whole tool, so prefer a list of name/value objects when strictness
-matters.
+does). Any map-typed parameter loses strict mode for that whole tool, so prefer an
+array of closed `{name, value}` string objects (`required: ["name", "value"]`,
+`additionalProperties: false`) when strictness matters. When migrating an
+existing map parameter, keep accepting the undeclared `{name: value}` map form
+and `null` in a custom deserializer so replays and middleware stay compatible,
+and reject duplicate names in both list and map inputs as a recoverable error
+before dispatch instead of letting later entries win (see
+`deserialize_variables` in
+`crates/harnx-runtime/src/nats_session_metadata/child_patch.rs` and
+`variables_schema` in
+`crates/harnx-runtime/src/nats_worker/subagent_toolset/child_metadata/schema.rs`).
+
+`strict_parameters` stays `pub(crate)` in `harnx-client`. To verify from
+another crate that a tool goes out strict, drive
+`OpenAIClient::from_config_for_test` (with `endpoint: responses`) against a
+loopback HTTP listener and assert `tools[0]["strict"] == true` and the
+converted `parameters` on the captured request body (see
+`responses_request_body` and `write_tool_schemas_are_sent_strict_with_metadata`
+in `crates/harnx-runtime/src/nats_worker/subagent_toolset/policy_tests.rs`).
