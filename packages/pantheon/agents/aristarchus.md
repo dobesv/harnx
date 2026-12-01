@@ -8,6 +8,7 @@ model_fallbacks:
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
 use_tools:
+  - bash_review_plan
   - bash_review_validate
   - aeacus_session_prompt
   - aeacus_session_send

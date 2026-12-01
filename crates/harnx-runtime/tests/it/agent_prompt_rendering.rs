@@ -925,6 +925,7 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
         assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
     }
     for (qualified, tool) in [
+        ("pantheon/aristarchus", "bash_review_plan"),
         ("pantheon/aristarchus", "bash_review_validate"),
         ("pantheon/pytheas", "bash_review_snapshot"),
     ] {

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Read-only review input capture, coverage accounting and excerpt anchoring.
 
-The Bash tool wrappers supply JSON on stdin. No review state is written here:
+The Bash tools pass arguments through the environment, stdin or a JSON file. No review state is written here:
 plans own the records, and concurrent reviewers never mutate a shared file.
 """
 
@@ -120,12 +120,15 @@ def version_info(version):
 
 
 def versions(repo, snapshot, path):
-    result = {"old": tree_version(repo, snapshot["base"], path)}
-    if snapshot["include_worktree"]:
-        result.update(new=working_version(repo, path), staged=tree_version(repo, ":", path))
-    else:
-        result["new"] = tree_version(repo, snapshot["head"], path)
-    return result
+    sides = ("old", "new", "staged") if snapshot["include_worktree"] else ("old", "new")
+    return {side: read_version(repo, snapshot, side, path) for side in sides}
+
+
+def read_version(repo, snapshot, side, path):
+    if side == "new" and snapshot["include_worktree"]:
+        return working_version(repo, path)
+    revision = ":" if side == "staged" else snapshot["base" if side == "old" else "head"]
+    return tree_version(repo, revision, path)
 
 
 def capture(request):
@@ -239,20 +242,59 @@ def checked_findings(reviewer, result, files, repo, snapshot, errors):
     return findings
 
 
+def verify_snapshot(snapshot):
+    if not isinstance(snapshot, dict):
+        raise ValueError("snapshot must be a JSON object")
+    if snapshot.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("unsupported review snapshot schema")
+    expected = review_inputs(snapshot)
+    if identity(expected) != snapshot.get("input_id"):
+        raise ValueError("snapshot input_id does not match its contents")
+    current = capture({key: snapshot[key] for key in ("worktree", "base", "head", "include_worktree")})
+    if review_inputs(current) != expected:
+        raise ValueError("review inputs changed; capture a new snapshot and re-review affected inputs")
+    return current
+
+
+def prepare_plan(request):
+    from review_plan import build_plan, group_payload
+
+    snapshot = request["snapshot"]
+    verify_snapshot(snapshot)
+    reader = lambda side, path: read_version(Path(snapshot["worktree"]), snapshot, side, path)
+    plan = build_plan(snapshot, request, reader, identity, digest)
+    verify_snapshot(snapshot)
+    if build_plan(snapshot, request, reader, identity, digest) != plan:
+        raise ValueError("review guidance changed during planning")
+    return group_payload(plan, snapshot, request["group_id"]) if "group_id" in request else plan
+
+
+def verify_plan(plan, snapshot):
+    from review_plan import build_plan
+
+    # Ignored instruction files can change without changing the Git snapshot.
+    # Rebuild their provenance rather than trusting the saved source list.
+    request = {"groups": plan["proposals"], "max_files": plan["max_files"],
+               "max_context_bytes": plan["max_context_bytes"]}
+    reader = lambda side, path: read_version(Path(snapshot["worktree"]), snapshot, side, path)
+    if build_plan(snapshot, request, reader, identity, digest) != plan:
+        raise ValueError("review plan or scoped guidance changed; prepare a new plan")
+
+
 def validate(request):
     if not isinstance(request, dict) or not isinstance(request.get("snapshot"), dict):
         raise ValueError("validation input and snapshot must be JSON objects")
     snapshot = request["snapshot"]
-    if snapshot.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("unsupported review snapshot schema")
-    current = capture({key: snapshot[key] for key in ("worktree", "base", "head", "include_worktree")})
-    # Artifacts are explicit exclusions but do not invalidate review inputs.
-    expected = review_inputs(snapshot)
-    if identity(expected) != snapshot.get("input_id"):
-        raise ValueError("snapshot input_id does not match its contents")
+    current = verify_snapshot(snapshot)
     observed = review_inputs(current)
-    if observed != expected:
-        raise ValueError("review inputs changed; capture a new snapshot and re-review affected inputs")
+    plan = request.get("plan")
+    if plan is None and any("group_id" in item or "scope" in item for item in request["assignments"]):
+        raise ValueError("grouped assignments require their review plan")
+    if plan is not None:
+        from review_plan import check_assignments
+
+        verify_plan(plan, snapshot)
+        check_assignments(plan, request["assignments"])
     repo = Path(snapshot["worktree"])
     files = {f["file_id"]: f for f in snapshot["files"]}
     errors, coverage, findings, summaries = [], [], [], []
@@ -292,25 +334,41 @@ def validate(request):
             reported[file_id] = entry
         for file_id in ids:
             entry = reported.get(file_id, {"file_id": file_id, "status": "missing", "evidence": "no coverage record"})
-            coverage.append({**entry, "reviewer": reviewer, "path": files[file_id]["path"]})
+            row = {**entry, "reviewer": reviewer, "path": files[file_id]["path"]}
+            if plan is not None:
+                row.update(group_id=assignment.get("group_id"), scope=assignment.get("scope", "group"),
+                           domain=assignment["domain"])
+            coverage.append(row)
         scoped_files = {i: files[i] for i in ids}
-        findings.extend(checked_findings(reviewer, result, scoped_files, repo, snapshot, errors))
+        checked = checked_findings(reviewer, result, scoped_files, repo, snapshot, errors)
+        if plan is not None:
+            for finding in checked:
+                finding.update(domain=assignment["domain"], group_id=assignment.get("group_id"))
+        findings.extend(checked)
     if set(results) - reviewers:
         raise ValueError("results contain unassigned reviewers")
     finding_ids = [finding["finding_id"] for finding in findings]
     if len(set(finding_ids)) != len(finding_ids):
         errors.append("duplicate findings; submit each finding once per reviewer")
-    for file_id in files.keys() - assigned:
-        coverage.append({"file_id": file_id, "path": files[file_id]["path"], "status": "missing",
-                         "reviewer": None, "evidence": "file has no assigned review domain"})
+    deferred = {item["file_id"]: item for item in plan["deferred"]} if plan is not None else {}
+    for file_id in (files.keys() - assigned) | deferred.keys():
+        reason = deferred[file_id]["reason"] if file_id in deferred else "file has no assigned review domain"
+        coverage.append({"file_id": file_id, "path": files[file_id]["path"],
+                         "status": "deferred" if file_id in deferred else "missing",
+                         "reviewer": None, "evidence": reason})
     complete = all(c["status"] == "reviewed" for c in coverage) and not errors
     # Catch edits made while findings were being anchored too.
     final = capture({key: snapshot[key] for key in ("worktree", "base", "head", "include_worktree")})
     if review_inputs(final) != observed:
         raise ValueError("review inputs changed during validation")
-    return {"schema_version": SCHEMA_VERSION, "input_id": snapshot["input_id"],
-            "state": "complete" if complete else "partial", "coverage": coverage,
-            "findings": findings, "domain_summaries": summaries, "errors": errors, "excluded": final["excluded"]}
+    if plan is not None:
+        verify_plan(plan, snapshot)
+    result = {"schema_version": SCHEMA_VERSION, "input_id": snapshot["input_id"],
+              "state": "complete" if complete else "partial", "coverage": coverage,
+              "findings": findings, "domain_summaries": summaries, "errors": errors, "excluded": final["excluded"]}
+    if plan is not None:
+        result.update(plan_id=plan["plan_id"], deferred=plan["deferred"])
+    return result
 
 
 def main():
@@ -323,15 +381,17 @@ def main():
             request = {"worktree": os.environ["WORKTREE"], "base": os.environ.get("BASE") or "origin/HEAD",
                        "head": os.environ.get("HEAD") or "HEAD", "include_worktree": include == "true"}
             result = capture(request)
-        elif command == "validate-file" and len(sys.argv) == 3:
+        elif command in ("validate-file", "plan-file") and len(sys.argv) == 3:
             path = Path(sys.argv[2])
             if not path.is_absolute():
                 raise ValueError("data_file must be an absolute path")
-            result = validate(json.loads(path.read_text(encoding="utf-8")))
-        elif command == "validate" and len(sys.argv) == 2:
-            result = validate(json.load(sys.stdin))
+            request = json.loads(path.read_text(encoding="utf-8"))
+            result = prepare_plan(request) if command == "plan-file" else validate(request)
+        elif command in ("validate", "plan") and len(sys.argv) == 2:
+            request = json.load(sys.stdin)
+            result = prepare_plan(request) if command == "plan" else validate(request)
         else:
-            raise ValueError("usage: review_state.py snapshot | validate | validate-file <absolute path>")
+            raise ValueError("usage: review_state.py snapshot | validate | plan | validate-file/plan-file <absolute path>")
         print(json.dumps(result, ensure_ascii=True))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as error:
         print(f"review_state: {error}", file=sys.stderr)

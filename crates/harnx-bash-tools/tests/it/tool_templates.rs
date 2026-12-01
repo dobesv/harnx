@@ -50,6 +50,17 @@ fn sandbox_config_for(root: &Path) -> SandboxConfig {
 }
 
 #[cfg(unix)]
+fn review_template_json(result: &Value) -> Value {
+    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
+    serde_json::from_str(
+        result["structuredContent"]["stdout"]
+            .as_str()
+            .expect("stdout"),
+    )
+    .expect("review JSON")
+}
+
+#[cfg(unix)]
 #[tokio::test]
 // qual:allow(unsafe) reason: "nextest isolates package env setup before template grant expansion and task spawning"
 async fn shipped_review_templates_bind_inputs_and_return_json() {
@@ -73,47 +84,116 @@ async fn shipped_review_templates_bind_inputs_and_return_json() {
         true,
     )
     .await;
-    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
-    let snapshot: Value = serde_json::from_str(
-        result["structuredContent"]["stdout"]
-            .as_str()
-            .expect("stdout"),
-    )
-    .expect("snapshot JSON");
+    let snapshot = review_template_json(&result);
     assert_eq!(snapshot["include_worktree"], false);
     assert_eq!(snapshot["files"], json!([]));
-    let data = json!({"snapshot": snapshot, "assignments": [], "results": [],
-                      "metadata": "$(false) `false` ' \""});
-    let result = super::script_results::call(
-        &toolset,
-        "review_validate",
-        json!({"data": data.to_string()}),
-        true,
-    )
-    .await;
-    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
-    let validated: Value = serde_json::from_str(
-        result["structuredContent"]["stdout"]
-            .as_str()
-            .expect("stdout"),
-    )
-    .expect("validation JSON");
-    assert_eq!(validated["state"], "complete");
-    let input = tempfile::NamedTempFile::new().expect("validation input file");
-    std::fs::write(input.path(), data.to_string()).expect("write complete input");
-    let result = super::script_results::call(
-        &toolset,
-        "review_validate",
-        json!({"data_file": input.path()}),
-        true,
-    )
-    .await;
-    assert_eq!(result["structuredContent"]["exit_code"], 0, "{result}");
-    assert!(result["structuredContent"]["stdout"]
-        .as_str()
-        .expect("file-input stdout")
-        .contains(validated["input_id"].as_str().expect("input identity")));
+    let mut data = json!({"snapshot": snapshot, "metadata": "$(false) `false` ' \""});
+    for tool in ["review_plan", "review_validate"] {
+        let result =
+            super::script_results::call(&toolset, tool, json!({"data": data.to_string()}), true)
+                .await;
+        let parsed = review_template_json(&result);
+        let input = tempfile::NamedTempFile::new().expect("review input file");
+        std::fs::write(input.path(), data.to_string()).expect("write complete input");
+        let result =
+            super::script_results::call(&toolset, tool, json!({"data_file": input.path()}), true)
+                .await;
+        assert_eq!(review_template_json(&result), parsed);
+        if tool == "review_plan" {
+            assert_eq!(parsed["groups"], json!([]));
+            data["plan"] = parsed;
+            data["assignments"] = json!([]);
+            data["results"] = json!([]);
+        } else {
+            assert_eq!(parsed["state"], "complete");
+        }
+    }
+    large_review_plan_can_be_retrieved(&toolset).await;
     toolset.cleanup_log_dir().await.expect("cleanup logs");
+}
+
+#[cfg(unix)]
+async fn large_review_plan_can_be_retrieved(toolset: &BashToolset) {
+    let directory = tempfile::tempdir().expect("review fixture");
+    let root = directory.path();
+    gix::init(root).expect("git init");
+    let policy = "Policy.\n".repeat(6500);
+    for name in ["a", "b", "c"] {
+        let module = root.join(name);
+        std::fs::create_dir(&module).expect("module");
+        std::fs::write(module.join("AGENTS.md"), &policy).expect("scoped guidance");
+        std::fs::write(module.join("code.py"), "return 1\n").expect("base source");
+    }
+    for args in [
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Review test",
+            "-c",
+            "user.email=review@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git fixture");
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for name in ["a", "b", "c"] {
+        std::fs::write(root.join(name).join("code.py"), "return 2\n").expect("changed source");
+    }
+    let result = super::script_results::call(
+        toolset,
+        "review_snapshot",
+        json!({"worktree": root, "base": "HEAD"}),
+        true,
+    )
+    .await;
+    let data = json!({"snapshot": review_template_json(&result)}).to_string();
+    let cut =
+        super::script_results::call(toolset, "review_plan", json!({"data": data}), true).await;
+    assert_eq!(cut["structuredContent"]["exit_code"], 0);
+    assert!(cut["structuredContent"]["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .any(|note| note
+            .as_str()
+            .is_some_and(|text| text.starts_with("stdout cut at"))));
+    assert!(serde_json::from_str::<Value>(
+        cut["structuredContent"]["stdout"].as_str().expect("stdout")
+    )
+    .is_err());
+    let recovered = super::script_results::call(
+        toolset,
+        "review_plan",
+        json!({"data": data, "max_output_bytes": 1_000_000}),
+        true,
+    )
+    .await;
+    let plan = review_template_json(&recovered);
+    assert_eq!(plan["files"].as_array().expect("files").len(), 3);
+    assert_eq!(plan["groups"].as_array().expect("groups").len(), 3);
+    assert_eq!(plan["deferred"], json!([]));
+    let policies: Vec<_> = plan["sources"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .filter(|source| source["kind"] == "instructions")
+        .collect();
+    assert_eq!(policies.len(), 3);
+    assert!(policies.iter().all(|source| source["text"] == policy));
 }
 
 fn write_template(path: &Path, name: &str, extra: &str, script: &str) {

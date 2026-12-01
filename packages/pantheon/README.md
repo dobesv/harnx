@@ -52,6 +52,7 @@ that fits the task and default to `hephaestus`.
 - Reviews look for simpler approaches, unnecessary scope, vacuous or costly tests, and safe removal of obsolete code, tests, and docs. Requirement adjustments are explicit options with benefits and lost guarantees; they never silently change the acceptance criteria. Useful improvements can remain non-blocking.
 - **3 Judges**: Minos, Rhadamanthus, Aeacus — independently assess findings with consensus voting; skipped when completed Muse reviews report only Highlights or no findings
 - Captures immutable Git refs and content hashes with `bash_review_snapshot`; checks per-file/domain coverage and exact finding excerpts with `bash_review_validate`. Missing coverage and invalid anchors remain visible and prevent approval.
+- Builds bounded file groups with `bash_review_plan`, carrying complete scoped instructions and advisory checklists with provenance. Global contract sweeps follow the group reviews; oversized files remain visible as deferred coverage.
 - Produces Markdown reports plus JSON review records under `.agent/reviews/`; returns them to the caller without posting to GitHub. See [review records](REVIEW.md) for the helper contract and limits.
 
 ### Compaction Agents

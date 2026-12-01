@@ -35,4 +35,9 @@ documentation check below stay yours.
 ## Input
 The coordinator gives you a plan URL (`cid:plan:...`). Pull review context (changed files, PR metadata, acceptance criteria, implementation plan) from its notes and inspect the code directly.
 
-You run after the other Muses. First read all peer `findings-*` notes as read-only context: don't re-raise or re-frame a finding a peer already covered. Use them for a documentation check: where Nemesis found a behavioral or logic change, or Euterpe a public API or interface change, check whether README.md, JSDoc or module docs were updated in the diff. A missing doc update for a logic or API change is a Non-blocking issue. Terpsichore ran before these findings existed, so report only gaps peers haven't covered, and don't repeat Terpsichore's documentation audit or obsolete-artifact sweep.
+You run after the other Muses. Read peer `findings-*` notes as scoped below, as read-only context: don't re-raise or re-frame a finding a peer already covered. Use them for a documentation check: where Nemesis found a behavioral or logic change, or Euterpe a public API or interface change, check whether README.md, JSDoc or module docs were updated in the diff. A missing doc update for a logic or API change is a Non-blocking issue. Report only gaps peers haven't covered, and don't repeat Terpsichore's documentation audit or obsolete-artifact sweep.
+
+For grouped reviews, read your group's peer findings and the global findings, with compact
+summaries for other groups; do not load all group contexts. The same documentation and
+deduplication checks apply within your assignment. Use targeted context to validate a
+cross-group relationship and leave the change-wide contract sweep to Urania/Terpsichore.

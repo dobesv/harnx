@@ -1,0 +1,23 @@
+name: review_plan
+description: Build a bounded, complete file-group plan with scoped AGENTS.md provenance and advisory checklists. Optional group_id returns just that group's context. Reads only.
+parameters:
+  data:
+    type: string
+    max: 30000
+    description: JSON with snapshot, optional groups [{label,file_ids}], max_files (default 10), max_context_bytes (default 64000), and optional group_id
+  data_file:
+    type: string
+    description: Absolute path to complete JSON input; use instead of data for large reviews
+sandbox:
+  read:
+    - "$HARNX_PACKAGE_DIR/scripts/review_state.py"
+    - "$HARNX_PACKAGE_DIR/scripts/review_plan.py"
+  env: ["HARNX_PACKAGE_DIR"]
+template: false
+script: |
+  set -eu
+  if [ -n "${DATA_FILE:-}" ]; then
+    [ -z "${DATA:-}" ] || { echo 'provide data or data_file, not both' >&2; exit 1; }
+    exec python3 "$HARNX_PACKAGE_DIR/scripts/review_state.py" plan-file "$DATA_FILE"
+  fi
+  printf '%s' "${DATA:?provide data or data_file}" | python3 "$HARNX_PACKAGE_DIR/scripts/review_state.py" plan
