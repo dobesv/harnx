@@ -10,6 +10,8 @@ use harnx_toolset::ToolReply;
 use std::path::Path;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
+#[path = "native/script_mode.rs"]
+pub(super) mod script_mode;
 #[path = "native/wire.rs"]
 mod wire;
 use wire::{NativeToolset, ObservedCall, WireTap};

@@ -29,9 +29,13 @@ rustqual is pinned in `xtask/rustqual/Cargo.toml` and its lockfile, so nothing
 needs installing; the first run builds it, which takes about a minute. Its
 settings live in `rustqual.toml`, and both sides of the comparison use the
 working tree's copy, so changing a setting never fails the gate by itself.
-`cargo xtask rustqual <path> --verbose` runs the same binary with the same
+`cargo xtask rustqual . --verbose` runs the same binary with the same
 settings to show what is behind a finding, and `--suggestions` adds refactoring
-hints for logic-plus-calls (`iosp`) violations.
+hints for logic-plus-calls (`iosp`) violations. Pass `.` (or the workspace
+root) rather than a single file or subdirectory: rustqual resolves callers,
+tests, and workspace-call names from the files it scans, so a narrow path
+produces false `dead_code` / `untested` findings and misclassifies `iosp`
+calls. Add `--no-fail` when piping or inspecting non-zero reports.
 
 Fix what the gate reports. When a finding is deliberate, suppress it with a
 comment on the line above the item: `// qual:allow(iosp) — <reason>` for a
