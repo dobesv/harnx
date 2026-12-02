@@ -43,11 +43,81 @@ const APPEND_ATTEMPTS: usize = 3;
 const APPEND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How many times a fenced append re-reads a moved tail before giving up.
-/// Only writers this worker is allowed to append behind (queued user input,
-/// and for wind-up another `Cancel`) move it, so a handful of rounds is
-/// generous; the bound is there so a pathological writer cannot livelock the
-/// worker.
+/// Fenced appends from this process take turns (see [`wait_append_turn`]), so
+/// only writers in other processes move the tail under a writer that holds
+/// its turn: queued user input, and for wind-up another `Cancel`. A handful
+/// of rounds is generous; the bound is there so a pathological writer cannot
+/// livelock the worker.
 const FENCED_APPEND_ATTEMPTS: usize = 8;
+
+/// Wait for this process's turn to make a fenced append to `session_id`, and
+/// hold it until the guard drops.
+///
+/// A tool round records each call's result as the call finishes, from its own
+/// task, so a round of parallel calls makes a burst of fenced appends to one
+/// session at once. Left to race, each append moves the tail every other one
+/// expected and only one per round of the race gets through: in a round of a
+/// dozen fast calls some writer loses more than [`FENCED_APPEND_ATTEMPTS`]
+/// times and the turn fails with "session log tail kept moving". Every writer
+/// in this process is on the same side, so they queue instead. The stream-tail
+/// CAS still decides against writers in other processes.
+///
+/// The queue is keyed by session rather than held by a backend, because the
+/// worker builds separate backends for one session in several places. Turns
+/// are granted in arrival order.
+async fn wait_append_turn(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    append_queue(session_id).lock_owned().await
+}
+
+/// A `Cancel` never waits its turn: it has to reach the log ahead of the work
+/// it stops, not behind every result that work has queued. It competes through
+/// the tail CAS instead, and the writer holding the turn finds it there and
+/// stops.
+async fn wait_append_turn_for(
+    session_id: &str,
+    entry: &harnx_core::session::SessionLogEntry,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if matches!(entry, harnx_core::session::SessionLogEntry::Cancel { .. }) {
+        return None;
+    }
+    Some(wait_append_turn(session_id).await)
+}
+
+type AppendQueues = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+static APPEND_QUEUES: std::sync::LazyLock<parking_lot::Mutex<AppendQueues>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn append_queue(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut queues = APPEND_QUEUES.lock();
+    let live = queues.get(session_id).and_then(std::sync::Weak::upgrade);
+    live.unwrap_or_else(|| new_append_queue(&mut queues, session_id))
+}
+
+fn new_append_queue(queues: &mut AppendQueues, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    // Nobody holds or awaits a turn on a dead entry; drop them here so the
+    // map only grows with sessions in use.
+    queues.retain(|_, queue| queue.strong_count() > 0);
+    let queue = Arc::new(tokio::sync::Mutex::new(()));
+    queues.insert(session_id.to_owned(), Arc::downgrade(&queue));
+    queue
+}
+
+/// Writers holding or awaiting a turn on `session_id`'s queue, for tests that
+/// need a writer to be waiting before they move the log under it.
+#[cfg(test)]
+pub(crate) fn append_turn_writers(session_id: &str) -> usize {
+    APPEND_QUEUES
+        .lock()
+        .get(session_id)
+        .map_or(0, std::sync::Weak::strong_count)
+}
+
+/// Hold `session_id`'s append turn until the guard drops.
+#[cfg(test)]
+pub(crate) async fn hold_append_turn(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    wait_append_turn(session_id).await
+}
 
 /// Which writer's conflict rule a fenced append follows.
 #[derive(Clone, Copy)]
@@ -790,12 +860,68 @@ impl NatsSessionLogBackend {
         .await
     }
 
+    /// Append one entry under the turn writer's rule at the tail the log has
+    /// now, and only if the broker still confirms the lease once this
+    /// writer's turn comes.
+    ///
+    /// The tail is read before queuing, not once the turn comes: a `Cancel`
+    /// that lands while this writer waits has to reach `resolve_conflict` as
+    /// an entry past the expected tail, not be absorbed into it. Writers
+    /// queued ahead cost one conflict each for the same reason. The lease is
+    /// confirmed after the wait, because it can lapse during one and the
+    /// local flag only learns that when the renewal task next runs.
+    pub(crate) async fn append_event_fenced_with_revalidated_lease(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        lease: &NatsSessionLease,
+    ) -> Result<u64> {
+        let message_id =
+            timing_append_message_id(entry).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (entry, log) = self.prepare_fenced_append(entry, lease).await?;
+        // The tail read can create the stream, so a writer that is already
+        // fenced out must not get that far: it would bring back a session
+        // stream that cleanup removed after the lease moved on.
+        self.ensure_lease_held(lease, &entry)?;
+        let expected_tail = log.last_entry_async().await?.map_or(0, |(seq, _)| seq);
+        let _turn = wait_append_turn_for(&self.session_id, &entry).await;
+        anyhow::ensure!(
+            lease.revalidate_ownership().await?,
+            "session lease lost before interaction append"
+        );
+        self.append_in_turn(
+            &log,
+            &entry,
+            lease,
+            FencedWrite {
+                expected_tail,
+                rule: WriterRule::Turn,
+                message_id,
+            },
+        )
+        .await
+    }
+
     async fn append_under_writer_rule(
         &self,
         entry: &harnx_core::session::SessionLogEntry,
         lease: &NatsSessionLease,
-        mut write: FencedWrite,
+        write: FencedWrite,
     ) -> Result<u64> {
+        let (entry, log) = self.prepare_fenced_append(entry, lease).await?;
+        let _turn = wait_append_turn_for(&self.session_id, &entry).await;
+        self.append_in_turn(&log, &entry, lease, write).await
+    }
+
+    /// Bound and stamp the entry before taking a turn, so a writer that
+    /// externalizes a large result doesn't hold up the others while it does.
+    async fn prepare_fenced_append(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        lease: &NatsSessionLease,
+    ) -> Result<(
+        harnx_core::session::SessionLogEntry,
+        crate::nats_session_log::NatsSessionLog,
+    )> {
         let entry = self.bounded_entry(entry).await?;
         let entry = stamp_fence_token(&entry, lease.fence_token());
         let log = crate::nats_session_log::NatsSessionLog::new_with_replicas(
@@ -803,6 +929,18 @@ impl NatsSessionLogBackend {
             self.session_id.clone(),
             self.replicas,
         );
+        Ok((entry, log))
+    }
+
+    /// The CAS loop of a fenced append. Call it only while holding this
+    /// session's append turn, or for a `Cancel`, which never queues.
+    async fn append_in_turn(
+        &self,
+        log: &crate::nats_session_log::NatsSessionLog,
+        entry: &harnx_core::session::SessionLogEntry,
+        lease: &NatsSessionLease,
+        mut write: FencedWrite,
+    ) -> Result<u64> {
         // One message id for every attempt: a publish rejected for the wrong
         // tail never enters the dedupe window, while one whose ack was lost
         // is recognised as itself instead of appended a second time.
@@ -811,9 +949,9 @@ impl NatsSessionLogBackend {
             // worker has just re-read, and the lease can have gone in the
             // meantime — checking only on the way in would let a worker that
             // was fenced out mid-retry append under a token it no longer holds.
-            self.ensure_lease_held(lease, &entry)?;
+            self.ensure_lease_held(lease, entry)?;
             match log
-                .append_fenced(&entry, write.expected_tail, &write.message_id)
+                .append_fenced(entry, write.expected_tail, &write.message_id)
                 .await?
             {
                 crate::nats_session_log::FencedAppend::Appended(seq) => {
@@ -821,7 +959,7 @@ impl NatsSessionLogBackend {
                     return Ok(seq);
                 }
                 crate::nats_session_log::FencedAppend::Conflict { entries } => {
-                    match resolve_conflict(&entry, &entries, write.rule)? {
+                    match resolve_conflict(entry, &entries, write.rule)? {
                         ConflictOutcome::AlreadyWritten(seq) => {
                             self.observe_append(seq);
                             return Ok(seq);
@@ -834,7 +972,7 @@ impl NatsSessionLogBackend {
         anyhow::bail!(
             "session log tail kept moving while appending: session_id={} entry_type={}",
             self.session_id,
-            crate::session_history::entry_type(&entry)
+            crate::session_history::entry_type(entry)
         )
     }
 
