@@ -22,6 +22,12 @@ reports `1 passed`: a name that matches nothing runs no test and still exits
 0, which left `llama_server_mock`'s parent-death test passing without its
 helper for as long as the helper's name lacked the module.
 
+When interpolating host `Path` or `TempDir` values into BashKit scripts in
+tests, quote them with `shell_words::quote` (see `bash_script_mode.rs` and
+`nats_worker/image_attachments/native/script_mode.rs`): Windows temp paths
+contain backslashes that BashKit otherwise parses as escapes, and temp
+directories can contain spaces.
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
