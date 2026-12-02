@@ -2,12 +2,13 @@ mod handler;
 mod image;
 pub mod model;
 mod params;
+mod schema;
 mod script_result;
 
 use std::sync::Arc;
 
-pub(crate) use handler::tool_schema;
 pub use params::{FetchParams, YoutubeTranscriptParams};
+pub(crate) use schema::tool_schema;
 pub use script_result::ResultStyle;
 
 use crate::client::FetchClient;

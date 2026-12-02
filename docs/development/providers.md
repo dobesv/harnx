@@ -181,9 +181,11 @@ provider boundary instead:
   each optional one that doesn't already accept `null` is made to.
   `additionalProperties: false` is set on every object, unsupported annotations
   are dropped, and `oneOf` becomes `anyOf`. A schema strict mode can't express
-  is sent unchanged with `strict: false`. Free-form maps (`bash_exec`'s `env`,
-  the fetch tools' `headers`), `{}`, `allOf` and `uniqueItems` all fall back
-  this way. The reason is logged at debug level.
+  is sent unchanged with `strict: false`. Free-form maps, `{}`, `allOf` and
+  `uniqueItems` all fall back this way. `bash_exec`/`bash_spawn` `env` and the
+  fetch tools' `headers` used to be maps; they are now `{name, value}` lists so
+  those tools stay strict. The reason
+  is logged at debug level.
 - **Gemini and Vertex** (`vertexai.rs`): the schema goes through
   `parametersJsonSchema` unchanged. The older `parameters` field only takes an
   OpenAPI-style subset.
@@ -207,11 +209,19 @@ array of closed `{name, value}` string objects (`required: ["name", "value"]`,
 existing map parameter, keep accepting the undeclared `{name: value}` map form
 and `null` in a custom deserializer so replays and middleware stay compatible,
 and reject duplicate names in both list and map inputs as a recoverable error
-before dispatch instead of letting later entries win (see
+before dispatch instead of letting later entries win. Toolset servers share
+`harnx_toolset_server::name_value` (`name_value_item_schema`,
+`deserialize_name_value_list`, `NameValueCollector`) for this: it rejects
+positional `["name", "value"]` tuples (which derived `Vec<(String, String)>` or
+`Deserialize` structs accept) and keeps values out of error messages, since
+header and env values are often credentials. See `env_list.rs` in
+`crates/harnx-bash-tools/src/server/params/`, `params.rs`/`schema.rs` in
+`crates/harnx-fetch-tools/src/server/`, or for `harnx-runtime`-internal types,
 `deserialize_variables` in
 `crates/harnx-runtime/src/nats_session_metadata/child_patch.rs` and
 `variables_schema` in
-`crates/harnx-runtime/src/nats_worker/subagent_toolset/child_metadata/schema.rs`).
+`crates/harnx-runtime/src/nats_worker/subagent_toolset/child_metadata/schema.rs`.
+`harnx-script` turns such a list into a repeated `--flag NAME=value` option.
 
 `strict_parameters` stays `pub(crate)` in `harnx-client`. To verify from
 another crate that a tool goes out strict, drive
@@ -220,3 +230,12 @@ loopback HTTP listener and assert `tools[0]["strict"] == true` and the
 converted `parameters` on the captured request body (see
 `responses_request_body` and `write_tool_schemas_are_sent_strict_with_metadata`
 in `crates/harnx-runtime/src/nats_worker/subagent_toolset/policy_tests.rs`).
+Standalone tool-server binaries that `harnx-runtime` doesn't link are guarded
+the same way in
+`crates/harnx-runtime/src/nats_worker/subagent_toolset/tool_server_strict_tests.rs`
+via `<binary> --list-tools --format json`: `listed_tools` reuses an existing
+binary in `target/debug` and builds on demand only when missing, so run
+`cargo build --workspace` after changing a server's schema. Invoking
+`harnx-bash-tools --list-tools` without `harnx-sandbox-exec` beside it (including
+an on-demand `cargo build -p harnx-bash-tools`) requires `--no-sandbox`
+(`crates/harnx-bash-tools/src/main.rs`).

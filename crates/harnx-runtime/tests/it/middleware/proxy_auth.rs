@@ -206,11 +206,21 @@ async fn check_exec_and_spawn(ctx: &ToolEvalContext) {
                 .contains("PROXY_MIDDLEWARE_OK"),
             "{name}: {result}"
         );
-        let result = invoke(ctx, name, json!({
-            "command":"printf '%s' \"$HTTPS_PROXY|$SSL_CERT_FILE|$CALLER_VALUE\"",
-            "env":{"HTTPS_PROXY":"caller-proxy", "SSL_CERT_FILE":"caller-ca", "CALLER_VALUE":"kept"},
-            "wait": if name == "bash_spawn" { json!({"seconds":30}) } else { Value::Null }
-        })).await;
+        let result = invoke(
+            ctx,
+            name,
+            json!({
+                "command":"printf '%s' \"$HTTPS_PROXY|$SSL_CERT_FILE|$CALLER_VALUE\"",
+                // The first call above sends the legacy map; this one sends the list form.
+                "env":[
+                    {"name":"HTTPS_PROXY","value":"caller-proxy"},
+                    {"name":"SSL_CERT_FILE","value":"caller-ca"},
+                    {"name":"CALLER_VALUE","value":"kept"}
+                ],
+                "wait": if name == "bash_spawn" { json!({"seconds":30}) } else { Value::Null }
+            }),
+        )
+        .await;
         assert_eq!(result["exit_code"], 0, "{name}: {result}");
         assert!(
             result["stdout"]
