@@ -22,7 +22,13 @@ impl RemoteCredentialsToolset {
             .client(principal.clone(), &credential)
             .await
             .map_err(|error| ToolInvokeError::Recoverable(format!("{error:#}")))?;
-        let result = call_upstream(&invocation, &client).await?;
+        let result = call_upstream(
+            &invocation,
+            &client,
+            &self.lifecycle.config.message_patches,
+            self.lifecycle.server_name(),
+        )
+        .await?;
         // Result limits reuse the bridge's shared implementation (T4).
         let session = invocation
             .context

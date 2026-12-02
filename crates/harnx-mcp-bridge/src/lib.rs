@@ -11,6 +11,9 @@ use harnx_core::instance::HARNX_SERVER_SCOPE;
 use harnx_toolset::{ToolInvocation, ToolInvokeError, ToolSpec, Toolset};
 
 pub use harnx_toolset_server::result_limits;
+pub use message_patches::MessagePatches;
+
+mod message_patches;
 use result_limits::ResultLimits;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
@@ -109,6 +112,25 @@ pub struct Args {
     /// Maximum compact serialized JSON bytes per tool result (not per round).
     #[arg(long, env = "HARNX_MCP_MAX_RESULT_BYTES", default_value_t = result_limits::DEFAULT_MAX_RESULT_BYTES, value_parser = result_limits::parse_max_result_bytes)]
     pub max_result_bytes: usize,
+
+    /// jaq expression that rewrites each `tools/list` result page received
+    /// from the wrapped server, before the bridge maps or lists its tools
+    /// (repeatable; applied in order). The output must still be a valid MCP
+    /// `ListToolsResult`.
+    #[arg(long = "tools-list-patch", value_name = "JAQ", action = clap::ArgAction::Append)]
+    pub tools_list_patch: Vec<String>,
+
+    /// jaq expression that rewrites each outgoing `tools/call` request params
+    /// object (`{name, arguments, _meta, ...}`) just before it is sent
+    /// (repeatable; applied in order). An error blocks the call.
+    #[arg(long = "tool-call-patch", value_name = "JAQ", action = clap::ArgAction::Append)]
+    pub tool_call_patch: Vec<String>,
+
+    /// jaq expression that rewrites each completed `tools/call` result
+    /// received from the wrapped server (repeatable; applied in order). The
+    /// output must still be a valid MCP `CallToolResult`.
+    #[arg(long = "tool-result-patch", value_name = "JAQ", action = clap::ArgAction::Append)]
+    pub tool_result_patch: Vec<String>,
 }
 
 impl Args {
@@ -124,6 +146,16 @@ impl Args {
         T: Into<std::ffi::OsString> + Clone,
     {
         <Self as Parser>::parse_from(iter)
+    }
+
+    /// Compile the message patch flags. Errors name the flag and the
+    /// expression's 1-based index, never its text.
+    pub fn message_patches(&self) -> anyhow::Result<MessagePatches> {
+        Ok(MessagePatches::compile(
+            &self.tools_list_patch,
+            &self.tool_call_patch,
+            &self.tool_result_patch,
+        )?)
     }
 }
 
@@ -141,6 +173,7 @@ pub struct BridgeToolset {
     process_manager: Option<ChildProcessManager>,
     stderr_tail: StderrTail,
     result_limits: ResultLimits,
+    patches: MessagePatches,
 }
 
 /// The bridge's advertised tools after the optional enable-tool filter.
@@ -285,6 +318,7 @@ async fn connect_and_list_tools(
     stdin: ChildStdin,
     stdout: ChildStdout,
     stderr_tail: &StderrTail,
+    patches: &MessagePatches,
 ) -> anyhow::Result<(
     rmcp::service::RunningService<RoleClient, BridgeClientHandler>,
     Vec<ToolSpec>,
@@ -338,7 +372,7 @@ async fn connect_and_list_tools(
         Ok(Ok(service)) => service,
     };
 
-    let cached_tools = list_and_map_tools(&service, server_name, stderr_tail).await?;
+    let cached_tools = list_and_map_tools(&service, server_name, stderr_tail, patches).await?;
     Ok((service, cached_tools))
 }
 
@@ -351,10 +385,14 @@ async fn connect_and_list_tools(
 /// challenge path for them. Servers on older revisions never challenge, so
 /// their tools stay unstamped and a stray challenge would degrade to the
 /// compatibility error instead of suspending.
+///
+/// `--tools-list-patch` rewrites the page as received, before any mapping; a
+/// failing patch fails the listing like an upstream error would.
 async fn list_and_map_tools(
     service: &rmcp::service::RunningService<RoleClient, BridgeClientHandler>,
     server_name: &str,
     stderr_tail: &StderrTail,
+    patches: &MessagePatches,
 ) -> anyhow::Result<Vec<ToolSpec>> {
     let mrtr_capable = service
         .peer()
@@ -382,6 +420,9 @@ async fn list_and_map_tools(
         }
         Ok(Ok(result)) => result,
     };
+    let listed = patches
+        .patch_list(listed)
+        .with_context(|| format!("Failed to list tools for MCP server '{server_name}'"))?;
     Ok(listed
         .tools
         .into_iter()
@@ -408,58 +449,81 @@ fn watch_service(
     (child_died, service_watch)
 }
 
+/// Spawns the wrapped server, logging what will run and as which process.
+async fn launch_child(server_name: &str, child_argv: &[String]) -> anyhow::Result<SpawnedChild> {
+    let (program, args) = child_argv
+        .split_first()
+        .ok_or_else(|| anyhow!("MCP server '{}' command is empty", server_name))?;
+    log::info!(
+        "MCP server '{server_name}': starting {}",
+        shell_words::join(child_argv)
+    );
+    log::info!("MCP server '{server_name}': {}", child_runtime_env());
+    // Resolve argv[0] the way the OS will. A wrapper shim earlier on PATH
+    // than the real binary is invisible in the command line but changes what
+    // actually runs, and a shim that prints anything of its own corrupts a
+    // stdio protocol before the server it wraps ever speaks.
+    log::info!(
+        "MCP server '{server_name}': '{program}' resolves to {}",
+        which::which(program)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|error| format!("<unresolved: {error}>"))
+    );
+    let spawned = spawn_child(server_name, program, args).await?;
+    // The pid makes a stalled handshake inspectable from outside: the child
+    // is a launcher like `npx`, so knowing which process to look at is the
+    // difference between "it is slow" and a `/proc` answer for why.
+    log::info!(
+        "MCP server '{server_name}': child pid {}",
+        spawned
+            .1
+            .id()
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+    Ok(spawned)
+}
+
+/// Stops a child whose startup failed, keeping the startup error as the cause.
+async fn retire_after_failure(
+    manager: &ChildProcessManager,
+    child: &mut Child,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    match retire_child(manager, child).await {
+        Ok(()) => error,
+        Err(cleanup) => error.context(format!("MCP child cleanup also failed: {cleanup:#}")),
+    }
+}
+
 impl BridgeToolset {
     /// Spawns a stdio MCP server, initializes its client connection, and lists tools once.
     pub async fn new(
         server_name: impl Into<String>,
         child_argv: Vec<String>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_patches(server_name, child_argv, MessagePatches::default()).await
+    }
+
+    /// Like [`BridgeToolset::new`], with `patches` applied to the tool
+    /// listing and to every later `tools/call` request and result.
+    pub async fn new_with_patches(
+        server_name: impl Into<String>,
+        child_argv: Vec<String>,
+        patches: MessagePatches,
+    ) -> anyhow::Result<Self> {
         let server_name = server_name.into();
-        let (program, args) = child_argv
-            .split_first()
-            .ok_or_else(|| anyhow!("MCP server '{}' command is empty", server_name))?;
-        log::info!(
-            "MCP server '{server_name}': starting {}",
-            shell_words::join(&child_argv)
-        );
-        log::info!("MCP server '{server_name}': {}", child_runtime_env());
-        // Resolve argv[0] the way the OS will. A wrapper shim earlier on PATH
-        // than the real binary is invisible in the command line but changes what
-        // actually runs, and a shim that prints anything of its own corrupts a
-        // stdio protocol before the server it wraps ever speaks.
-        log::info!(
-            "MCP server '{server_name}': '{program}' resolves to {}",
-            which::which(program)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|error| format!("<unresolved: {error}>"))
-        );
         let (manager, mut child, stdin, stdout, stderr) =
-            spawn_child(&server_name, program, args).await?;
-        // The pid makes a stalled handshake inspectable from outside: the child
-        // is a launcher like `npx`, so knowing which process to look at is the
-        // difference between "it is slow" and a `/proc` answer for why.
-        log::info!(
-            "MCP server '{server_name}': child pid {}",
-            child
-                .id()
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "unknown".to_string())
-        );
+            launch_child(&server_name, &child_argv).await?;
         let stderr_tail = spawn_stderr_reader(&server_name, stderr);
         let handshake = std::time::Instant::now();
         let progress = spawn_handshake_progress(&server_name);
-        let connected = connect_and_list_tools(&server_name, stdin, stdout, &stderr_tail).await;
+        let connected =
+            connect_and_list_tools(&server_name, stdin, stdout, &stderr_tail, &patches).await;
         progress.abort();
         let (service, cached_tools) = match connected {
             Ok(connected) => connected,
-            Err(error) => {
-                if let Err(cleanup) = retire_child(&manager, &mut child).await {
-                    return Err(
-                        error.context(format!("MCP child cleanup also failed: {cleanup:#}"))
-                    );
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(retire_after_failure(&manager, &mut child, error).await),
         };
         log::info!(
             "MCP server '{server_name}': handshake completed in {:.1}s",
@@ -484,6 +548,7 @@ impl BridgeToolset {
             child: Some(child),
             process_manager: Some(manager),
             stderr_tail,
+            patches,
         })
     }
 
@@ -504,7 +569,9 @@ impl BridgeToolset {
     ) -> anyhow::Result<Self> {
         let server_name = server_name.into();
         let stderr_tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
-        let cached_tools = list_and_map_tools(&service, &server_name, &stderr_tail).await?;
+        let patches = MessagePatches::default();
+        let cached_tools =
+            list_and_map_tools(&service, &server_name, &stderr_tail, &patches).await?;
         let peer = service.peer().clone();
         let (child_died, service_watch) =
             watch_service(service, server_name.clone(), stderr_tail.clone());
@@ -518,6 +585,7 @@ impl BridgeToolset {
             child: None,
             process_manager: None,
             stderr_tail,
+            patches,
         })
     }
 
@@ -567,6 +635,25 @@ impl BridgeToolset {
     pub fn child_died_token(&self) -> CancellationToken {
         self.child_died.clone()
     }
+}
+
+/// Runs the call patch unless the call is already cancelled, and drops the
+/// call if it was cancelled while the patch ran. The patch is synchronous
+/// work on the invoking task, so nothing else notices a cancel during it.
+fn patch_unless_cancelled(
+    cancel: &CancellationToken,
+    params: CallToolRequestParams,
+    patch: impl FnOnce(CallToolRequestParams) -> Result<CallToolRequestParams, ToolInvokeError>,
+) -> Result<CallToolRequestParams, ToolInvokeError> {
+    let cancelled = || ToolInvokeError::Recoverable("call cancelled".into());
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let params = patch(params)?;
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    Ok(params)
 }
 
 fn prepare_call_tool_params(
@@ -708,9 +795,16 @@ impl BridgeToolset {
                     .map_err(ToolInvokeError::Recoverable)?;
         }
 
-        if cancel.is_cancelled() {
-            return Err(ToolInvokeError::Recoverable("call cancelled".into()));
-        }
+        // Last step before rmcp: the patch sees harnx's `_meta` and MRTR fields.
+        let params = patch_unless_cancelled(&cancel, params, |params| {
+            self.patches.patch_call(params).map_err(|error| {
+                let message = format!("MCP tools/call was not sent: {error}");
+                // The requested tool name isn't logged: it is caller-chosen and
+                // unchecked here. See `docs/configuration/tool-servers.md`.
+                log::warn!("MCP server '{}': {message}", self.server_name);
+                ToolInvokeError::Recoverable(message)
+            })
+        })?;
         self.invoke_cancellable(params, cancel).await
     }
     async fn invoke_cancellable(
@@ -744,9 +838,16 @@ impl BridgeToolset {
             ))).and_then(|result| result.map_err(map_service_error(self)))?,
         };
         match result {
-            ServerResult::CallToolResult(result) => serde_json::to_value(result).map_err(|_| {
-                ToolInvokeError::Recoverable("MCP tool result is not serializable".into())
-            }),
+            ServerResult::CallToolResult(result) => {
+                let result = self.patches.patch_result(result).map_err(|error| {
+                    let message = format!("MCP tools/call result was discarded: {error}");
+                    log::warn!("MCP server '{}': {message}", self.server_name);
+                    ToolInvokeError::Recoverable(message)
+                })?;
+                serde_json::to_value(result).map_err(|_| {
+                    ToolInvokeError::Recoverable("MCP tool result is not serializable".into())
+                })
+            }
             ServerResult::InputRequiredResult(input_required) => {
                 harnx_toolset_server::mrtr::challenge_from_mrtr(&input_required)
                     .map(|challenge| Err(ToolInvokeError::InputRequired(Box::new(challenge))))
@@ -872,6 +973,8 @@ impl ClientHandler for BridgeClientHandler {
 mod instruction_tests;
 #[cfg(test)]
 mod mrtr_tests;
+#[cfg(test)]
+mod patch_cancel_tests;
 #[cfg(test)]
 mod structured_result_tests;
 #[cfg(test)]

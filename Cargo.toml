@@ -31,6 +31,7 @@ members = [
     "crates/harnx-openapi-tools",
     "crates/harnx-mcp-remote",
     "crates/harnx-http-auth",
+    "crates/harnx-jaq-patch",
     "crates/harnx-plans-tools",
     "crates/harnx-git-history",
     "crates/harnx-nats-common",
@@ -225,6 +226,7 @@ reqwest = { version = "0.13.0", features = ["json", "multipart", "socks", "rustl
 harnx-core = { path = "crates/harnx-core" }
 harnx-credentials = { path = "crates/harnx-credentials" }
 harnx-http-auth = { path = "crates/harnx-http-auth" }
+harnx-jaq-patch = { path = "crates/harnx-jaq-patch" }
 harnx-nats-common = { path = "crates/harnx-nats-common" }
 harnx-telemetry = { path = "crates/harnx-telemetry" }
 harnx-toolset = { path = "crates/harnx-toolset" }
