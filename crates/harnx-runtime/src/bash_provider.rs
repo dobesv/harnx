@@ -33,6 +33,7 @@ use crate::config::BASH_TOOL_NAME;
 pub(crate) mod attachments;
 mod overflow;
 mod python_tools;
+mod shebang;
 
 /// Default `timeout_secs` for the `bash` tool, matching `bash_exec`.
 pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 86_400;
@@ -256,6 +257,7 @@ impl BashProvider {
             .script
             .clone()
             .ok_or_else(|| ToolError::Recoverable(anyhow!("bash requires a 'script' string")))?;
+        let script = shebang::dispatch(script)?;
         let env = script_env(params.env.take())?;
 
         let context = self.context_slot()?;

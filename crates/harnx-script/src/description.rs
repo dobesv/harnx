@@ -12,7 +12,7 @@ const DIALECT: &str = "Dialect: in-process Bash (BashKit), not host Bash. Only t
 /// Every command named here is checked against the backend's builtins.
 const BUILTINS: &str = "Commands: the usual coreutils and text tools, including awk, sed, jq, yq, tomlq, rg, diff, patch, tar, zip, base64, sha256sum, bc and envsubst. Tool commands below win over a builtin of the same name.\n\n";
 
-const PYTHON_BASE: &str = "Python: python3 (or python) is Monty, an embedded subset, not CPython: no inheritance, metaclasses or third-party imports; open() and pathlib use the run's filesystem.";
+const PYTHON_BASE: &str = "Python: python3 (or python) is Monty, an embedded subset, not CPython: no inheritance, metaclasses or third-party imports; open() and pathlib use the run's filesystem. A script whose first line is #!/usr/bin/env python3 runs as Python.";
 
 const PYTHON_TOOLS: &str = " Tools: tools.NAME(property=value, ...) (required ones may be positional); getattr(tools, \"odd-name\") for names Python can't spell. A call returns what NAME -o json prints: a dict (help NAME lists FIELDS; notes flags a cut-off result; a non-zero exit_code doesn't raise), else the command's text. A tool failure raises RuntimeError. Calls run one at a time within the command call limit.";
 

@@ -30,8 +30,9 @@ use crate::script_tools::python::bind;
 use crate::script_tools::python_tools::{with_tools, PythonToolRunner};
 
 /// Wrap a Monty Python body in a `python3` heredoc. Fresh delimiter per run so
-/// a body cannot close the heredoc early.
-pub(super) fn python_script(body: &str) -> String {
+/// a body cannot close the heredoc early. The `bash` tool reuses it for a
+/// script with a Python shebang.
+pub(crate) fn python_script(body: &str) -> String {
     let delimiter = format!("HARNX_PYTHON_{}", uuid::Uuid::new_v4().simple());
     format!("python3 <<'{delimiter}'\n{body}\n{delimiter}\n")
 }
