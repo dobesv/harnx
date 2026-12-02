@@ -15,8 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, DiscoverResult, ErrorData, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    ErrorData, InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ServerConfig,
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -30,6 +31,8 @@ use clap::Parser;
 use harnx_mcp_remote::cli::Cli;
 use harnx_mcp_remote::native::{NativeConfig, NativeServer};
 use harnx_toolset::Toolset;
+
+use crate::patch_fixture::{lookup_result, lookup_schema, mrtr_probe, tools_page, Recorder};
 
 pub const ALICE_TOKEN: &str = "alice-secret-token-7f3a42-marker";
 pub const BOB_TOKEN: &str = "bob-secret-token-9b21cc-marker";
@@ -169,6 +172,9 @@ struct PerUserUpstream {
     /// `structured_echo` call — `None` when the key is absent — in call
     /// order, separate from the response-shape decision.
     structured_requests: Arc<Mutex<Vec<Option<Value>>>>,
+    /// Tools per `tools/list` page; `None` serves one unpaginated page.
+    page_size: Option<usize>,
+    recorder: Recorder,
 }
 
 /// A deterministic handshake stall: once armed, the next upstream handshake
@@ -374,11 +380,30 @@ impl ServerHandler for PerUserUpstream {
         self.negotiate_initialize(&request)
     }
 
+    /// Every call is recorded raw before dispatch; `lookup` and `mrtr_probe`
+    /// answer themselves, everything else goes through the tool router.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.recorder.record_call(&request);
+        match request.name.as_ref() {
+            "lookup" => return Ok(lookup_result(&request)),
+            "mrtr_probe" => return Ok(mrtr_probe(&request)),
+            _ => {}
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        Self::tool_router().call(call).await
+    }
+
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let cursor = request.and_then(|request| request.cursor);
+        self.recorder.record_list(cursor.clone());
         let Some(tools) = self
             .users
             .presented(&context)
@@ -418,19 +443,29 @@ impl ServerHandler for PerUserUpstream {
                     );
                     meta
                 });
-                let mut tool = rmcp::model::Tool::new(
-                    name,
-                    "per-user upstream tool",
-                    Arc::new(serde_json::Map::new()),
-                );
+                let schema = if name == "lookup" {
+                    lookup_schema()
+                } else {
+                    serde_json::Map::new()
+                };
+                let mut tool =
+                    rmcp::model::Tool::new(name, "per-user upstream tool", Arc::new(schema));
                 tool.meta = meta;
+                // The paginated upstream sends an (empty) annotations object:
+                // jaq, unlike jq, won't create `.annotations.title` under null.
+                if self.page_size.is_some() {
+                    tool.annotations = Some(rmcp::model::ToolAnnotations::default());
+                }
                 tool
             })
             .collect();
-        Ok(ListToolsResult {
-            tools,
-            ..Default::default()
-        })
+        match self.page_size {
+            Some(page_size) => tools_page(tools, cursor.as_deref(), page_size),
+            None => Ok(ListToolsResult {
+                tools,
+                ..Default::default()
+            }),
+        }
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -455,6 +490,8 @@ pub struct UpstreamHandle {
     /// `structured_echo` call — `None` when the key is absent — in call
     /// order.
     structured_requests: Arc<Mutex<Vec<Option<Value>>>>,
+    /// What the upstream received.
+    pub recorder: Recorder,
     /// The in-memory session table of a session-mode upstream.
     pub session_manager:
         Option<Arc<rmcp::transport::streamable_http_server::session::local::LocalSessionManager>>,
@@ -512,6 +549,9 @@ struct UpstreamOptions<'a> {
     session_mode: bool,
     /// Give alice the shape-switching `structured_echo` tool.
     structured_tools: bool,
+    /// Give alice `lookup` and `mrtr_probe` too, served two tools per
+    /// `tools/list` page (the message-patch tests).
+    patch_tools: bool,
 }
 
 /// Spawn the per-user mock upstream. `token_header` is the HTTP header the
@@ -527,6 +567,7 @@ pub async fn spawn_per_user_upstream(
         leak_tools: false,
         session_mode: false,
         structured_tools: false,
+        patch_tools: false,
     })
     .await
 }
@@ -543,6 +584,7 @@ pub async fn spawn_gated_upstream(
         leak_tools: false,
         session_mode: false,
         structured_tools: false,
+        patch_tools: false,
     })
     .await
 }
@@ -556,6 +598,7 @@ pub async fn spawn_leaky_upstream(token_header: &str) -> Result<UpstreamHandle> 
         leak_tools: true,
         session_mode: false,
         structured_tools: false,
+        patch_tools: false,
     })
     .await
 }
@@ -571,6 +614,22 @@ pub async fn spawn_structured_upstream(token_header: &str) -> Result<UpstreamHan
         leak_tools: false,
         session_mode: false,
         structured_tools: true,
+        patch_tools: false,
+    })
+    .await
+}
+
+/// A mock upstream for the message-patch tests: alice sees `whoami`,
+/// `search`, `lookup` and `mrtr_probe` over two `tools/list` pages.
+pub async fn spawn_patch_upstream(token_header: &str) -> Result<UpstreamHandle> {
+    spawn_upstream_with(UpstreamOptions {
+        token_header,
+        reserved_collision: false,
+        gate: None,
+        leak_tools: false,
+        session_mode: false,
+        structured_tools: false,
+        patch_tools: true,
     })
     .await
 }
@@ -591,6 +650,7 @@ pub async fn spawn_session_upstream(
         leak_tools: false,
         session_mode: true,
         structured_tools: false,
+        patch_tools: false,
     })
     .await?;
     let manager = handle
@@ -618,6 +678,7 @@ pub async fn spawn_gated_session_upstream(
         leak_tools: false,
         session_mode: true,
         structured_tools: false,
+        patch_tools: false,
     })
     .await?;
     let manager = handle
@@ -636,11 +697,18 @@ async fn spawn_upstream_with(options: UpstreamOptions<'_>) -> Result<UpstreamHan
         leak_tools,
         session_mode,
         structured_tools,
+        patch_tools,
     } = options;
     let users = UpstreamUsers::default();
     {
         let mut map = users.map.lock().expect("users lock");
         let alice_tools = match (reserved_collision, leak_tools, structured_tools) {
+            _ if patch_tools => vec![
+                "whoami".to_string(),
+                "search".to_string(),
+                "lookup".to_string(),
+                "mrtr_probe".to_string(),
+            ],
             (_, true, _) => vec![
                 "whoami".to_string(),
                 "search".to_string(),
@@ -670,6 +738,7 @@ async fn spawn_upstream_with(options: UpstreamOptions<'_>) -> Result<UpstreamHan
     let fail_list_tools = Arc::new(AtomicBool::new(false));
     let fail_handshake = Arc::new(AtomicBool::new(false));
     let structured_requests = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Recorder::default();
     let server = PerUserUpstream {
         users: users.clone(),
         initialize_count: Arc::clone(&initialize_count),
@@ -679,6 +748,8 @@ async fn spawn_upstream_with(options: UpstreamOptions<'_>) -> Result<UpstreamHan
         fail_handshake: Arc::clone(&fail_handshake),
         legacy_sessions: session_mode,
         structured_requests: Arc::clone(&structured_requests),
+        page_size: patch_tools.then_some(2),
+        recorder: recorder.clone(),
     };
     let shutdown = CancellationToken::new();
     let mut config = StreamableHttpServerConfig::default()
@@ -722,6 +793,7 @@ async fn spawn_upstream_with(options: UpstreamOptions<'_>) -> Result<UpstreamHan
         fail_list_tools,
         fail_handshake,
         structured_requests,
+        recorder,
         shutdown,
         join,
         peers,

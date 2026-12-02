@@ -1,7 +1,6 @@
 //! Credential connection and catalog publication.
 
-use super::{filter_reserved, Lifecycle, Superseded, CAS_ROUNDS};
-use crate::native::pool::list_all_tools;
+use super::{Lifecycle, Superseded, CAS_ROUNDS};
 use anyhow::{anyhow, Result};
 use harnx_credentials::{Catalog, CredentialRecord, NewCredential, Principal, Snapshot, Versioned};
 
@@ -48,17 +47,7 @@ impl Lifecycle {
     ) -> Result<usize> {
         let connection_id = credential.record.connection_id.clone();
         let client = self.pool.client(owner.clone(), credential).await?;
-        let mrtr_capable = client
-            .negotiated
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        let tools = list_all_tools(&client.peer).await?;
-        let (tools, skipped) = filter_reserved(tools);
-        for name in skipped {
-            log::warn!(
-                "upstream tool '{name}' collides with a reserved management tool name on {}; it is excluded from the user catalog",
-                self.config.server_name
-            );
-        }
+        let (tools, mrtr_capable) = self.list_user_tools(&client).await?;
         let catalog = self
             .publish_connection_catalog(owner, &connection_id, tools)
             .await?;
