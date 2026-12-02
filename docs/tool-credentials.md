@@ -135,6 +135,9 @@ Complete example configs live in
 | `--http-bind <ADDR>` | `127.0.0.1:0` | Bind address for the connect pages. A non-loopback bind requires `--public-base-url` |
 | `--trusted-user-header <NAME>` | — | Request header that must carry the connecting user's identity (hosted deployments) |
 | `--single-user` | off | Serve only sessions without a harnx user identity (local use) |
+| `--tools-list-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each `tools/list` result page (no env var); see [Patching MCP Messages](configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch) |
+| `--tool-call-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for outgoing `tools/call` params (no env var) |
+| `--tool-result-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for completed `tools/call` results, applied after credential redaction (no env var) |
 
 In native mode, `--bearer-token` and auth values in `--header` are rejected at
 startup: there is deliberately no process-wide credential that could act as a
@@ -258,7 +261,14 @@ Integration keys that go in a custom header with no scheme:
 The header name and scheme come from server configuration, never from the
 connect form.
 
-See [`example_config/tool_servers/pendo-token.yaml`](../example_config/tool_servers/pendo-token.yaml).
+To hide Pendo's fixed `subId` parameter from tool schemas and inject it on every call (initializing `.arguments` with `// {}` so no-argument calls succeed in `jaq`), add:
+
+```sh
+--tools-list-patch '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)' \
+--tool-call-patch '.arguments = ((.arguments // {}) + {subId: "<SUB_ID>"})'
+```
+
+See [`example_config/tool_servers/pendo-token.yaml`](../example_config/tool_servers/pendo-token.yaml) and [Patching MCP Messages](configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch).
 
 ## Proxy mode: OAuth client credentials (machine-to-machine)
 
@@ -320,14 +330,22 @@ retrying.
 Upstream failure text can echo the presented token (including a token retired
 mid-flight by rotation), so failed tool results (`is_error: true`), JSON-RPC
 errors, and connect/recovery failures replace untrusted upstream text with
-static diagnostics (preserving JSON-RPC error codes and `is_error`), while
-successful tool output passes through unchanged. Token-endpoint failures emit
+static diagnostics (preserving JSON-RPC error codes and, unless rewritten by
+`--tool-result-patch`, `is_error`), while successful tool output passes through
+unchanged. Token-endpoint failures emit
 only static text, the HTTP status when known, and at most one allowlisted
 standard OAuth error code. In this mode only, stderr logging is restricted to
 app-owned (`harnx*`) targets regardless of `HARNX_LOG_FILTER`/`HARNX_LOG_LEVEL`,
 `rmcp`, `reqwest`, `hyper`, and `hyper_util` (exact targets and `::`
 descendants) are excluded from OTLP exports regardless of `RUST_LOG` (while
 app-owned OTLP telemetry stays active), and configured URLs are never logged.
+
+When `--tool-result-patch` is configured, raw upstream failure text suppression
+(in client-credentials proxy mode) and credential redaction of JSON string values (in native mode)
+still hold because both run on the original upstream result **before** the
+result patch executes (and native mode redacts again afterwards). A result patch
+can rewrite fields on the post-protection result—including changing `isError`—but
+cannot recover suppressed upstream errors or unredacted credentials.
 
 See the [harnx-mcp-remote README](../crates/harnx-mcp-remote/README.md) for
 the full flag list.
