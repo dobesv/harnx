@@ -53,7 +53,10 @@ publish acknowledgement is recognised rather than written twice.
 callers that own no turn and so have no tail to fence against.) `append_fenced`
 returns either the sequence it landed at or a `Conflict` carrying every entry
 that appeared past the expected tail, so the loser of a race decides by reading
-what actually happened instead of retrying blindly.
+what actually happened instead of retrying blindly. A worker's own fenced appends
+to one session take turns rather than race (a `Cancel` excepted), so the
+conflicts below come from other processes and from writers queued ahead; see
+[Sessions](../development/sessions.md).
 
 | Writer | On conflict |
 | --- | --- |
