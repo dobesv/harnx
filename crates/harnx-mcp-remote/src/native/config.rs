@@ -2,8 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use reqwest::header::HeaderName;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
+
+use crate::message_patches::MessagePatches;
 
 /// Which connect methods the page offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +60,9 @@ pub struct NativeConfig {
     pub trusted_user_header: Option<HeaderName>,
     pub single_user: bool,
     pub credentials_key_file: PathBuf,
+    /// Compiled `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
+    /// pipelines, compiled here so a bad expression fails startup.
+    pub message_patches: Arc<MessagePatches>,
 }
 
 /// Startup text shared by the two places that reject the mixed
@@ -93,10 +98,10 @@ impl NativeConfig {
             .name
             .clone()
             .context("--name is required in native mode (it names the <server>_connect tools)")?;
-        if let Some(bearer) = cli.bearer_token.as_ref() {
-            let _ = bearer;
-            bail!("native mode does not accept --bearer-token: credentials are per user, never process-wide");
-        }
+        anyhow::ensure!(
+            cli.bearer_token.is_none(),
+            "native mode does not accept --bearer-token: credentials are per user, never process-wide"
+        );
         let token_header: HeaderName = cli
             .token_header
             .parse()
@@ -123,6 +128,7 @@ impl NativeConfig {
             None => None,
         };
         validate_upstream_url(cli)?;
+        let message_patches = Arc::new(MessagePatches::from_flags(cli)?);
         Ok(Self {
             server_name,
             url: cli.url.clone(),
@@ -143,6 +149,7 @@ impl NativeConfig {
             trusted_user_header,
             single_user: cli.single_user,
             credentials_key_file,
+            message_patches,
         })
     }
 
