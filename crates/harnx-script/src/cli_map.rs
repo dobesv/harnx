@@ -40,13 +40,16 @@ mod output;
 ///
 /// Top-level properties become `--kebab-name value` flags mapped back to their
 /// original schema keys. Booleans produce `--flag` and `--no-flag` switches.
-/// Repeated flags append to an array. A nullable scalar (`Option<T>`) is an
+/// Repeated flags append to an array. An array of `{name, value}` string
+/// objects is a repeated flag taking `NAME=value`, split at the first `=`
+/// (`--env FOO=bar --env BAZ=qux`). A nullable scalar (`Option<T>`) is an
 /// ordinary flag of type `T`; `null` is still accepted in the `--json` base.
 /// Object and complex properties take a single JSON string argument:
 /// `--settings '{"indent": 2}'`.
 ///
 /// `--json` supplies a base object; flags override it regardless of ordering.
-/// Repeated scalar-array flags replace the base array, then append in argv order.
+/// Repeated scalar-array and name/value flags replace the base array, then
+/// append in argv order.
 /// Last scalar flag / last `--json` wins. Defaults are documented, not injected.
 /// Stdin is ignored unless an explicit `--json -` requests it. There are no
 /// positional arguments: `--` ends options, and any subsequent token is an error.
@@ -183,7 +186,7 @@ impl<'a> ArgParser<'a> {
 }
 
 fn store_flag_value(overrides: &mut Map<String, Value>, property: &Property<'_>, value: Value) {
-    if matches!(property.kind, FlagKind::Repeated(_)) {
+    if property.kind.is_repeated() {
         overrides
             .entry(property.key.to_owned())
             .or_insert_with(|| Value::Array(vec![]))
@@ -212,12 +215,30 @@ fn parse_flag_value(
         let text = source.read_value(&property.flag)?;
         match property.kind {
             FlagKind::Scalar(kind) | FlagKind::Repeated(kind) => parse_scalar(text, kind),
+            FlagKind::NameValue => parse_name_value(text),
             FlagKind::Json => {
                 serde_json::from_str(text).map_err(|error| format!("expected JSON: {error}"))
             }
         }
         .map_err(|reason| UsageError::new(format!("--{}: {reason}", property.flag)))
     }
+}
+
+/// `NAME=value`, split at the first `=`: variable and header names can't
+/// contain one, so the value may. Errors never quote the argument, which is
+/// often a credential. A repeated name is passed through for the tool to
+/// reject, so its own duplicate rule (case-sensitive or not) applies.
+fn parse_name_value(text: &str) -> Result<Value, String> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or("expected NAME=value, but the argument has no `=`")?;
+    if name.is_empty() {
+        return Err("expected NAME=value, but the name before `=` is empty".into());
+    }
+    let mut entry = Map::new();
+    entry.insert("name".into(), Value::String(name.into()));
+    entry.insert("value".into(), Value::String(value.into()));
+    Ok(Value::Object(entry))
 }
 
 fn positional_error(value: &str) -> UsageError {

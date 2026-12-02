@@ -13,7 +13,7 @@ Neither credential service is enabled in shipped packages. Copy these opt-in exa
 
 Keep your existing `bash.yaml`. AWS can be enabled without Kubernetes. Optionally add `--profile my-profile` to the service's `args`; otherwise the AWS SDK uses its standard credential chain, including host environment variables, profiles, SSO and role providers.
 
-The YAML starts `harnx-aws-creds --tool-server` and declares middleware matching `^bash_(exec|spawn)$`. The stage calls `aws_creds_environment {}`, merges its `env` over the caller's matching keys, then calls `next`. Unrelated caller keys survive. This preserves the old AWS hook's overwrite behavior, unlike proxy-auth's caller-wins policy. Missing/null `env` means `{}`; non-object `env`, helper failures and malformed helper replies deny the call.
+The YAML starts `harnx-aws-creds --tool-server` and declares middleware matching `^bash_(exec|spawn)$`. The stage calls `aws_creds_environment {}`, replaces caller `env` entries with the same names as its `env`, then calls `next`. Unrelated caller entries survive. This preserves the old AWS hook's overwrite behavior, unlike proxy-auth's caller-wins policy. Caller `env` is a list of `{name, value}` entries; a legacy `{NAME: value}` map is converted and missing/null `env` means none. Any other `env`, a malformed entry, a name given twice, helper failures and malformed helper replies deny the call.
 
 The exact YAML and Python files above are loaded by runtime integration tests for managed and independently deployed services. The tests run both exec and spawn, check precedence and credential refresh, and use a local fixture provider rather than live AWS credentials.
 

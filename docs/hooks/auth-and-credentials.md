@@ -170,13 +170,30 @@ additions = tools.proxy_auth_environment()
 if additions.get("is_error") or additions.get("isError"):
     raise RuntimeError("proxy auth environment lookup failed")
 
+
+def env_entries(env):
+    # bash_exec takes env as a list of {name, value}; older callers send a map.
+    if isinstance(env, dict):
+        return [{"name": name, "value": value} for name, value in env.items()]
+    if isinstance(env, list):
+        return env
+    return []
+
+
+provider_env = additions.get("env")
+if not isinstance(provider_env, dict):
+    raise RuntimeError("malformed proxy auth environment result")
+
 args = tool_input()["arguments"]
-caller_env = args.get("env")
-if not isinstance(caller_env, dict):
-    caller_env = {}
-env = additions["env"]
-# Existing caller keys win, including explicit proxy/CA overrides.
-env.update(caller_env)
+caller_env = env_entries(args.get("env"))
+caller_names = [entry.get("name") for entry in caller_env if isinstance(entry, dict)]
+# Existing caller entries win, including explicit proxy/CA overrides.
+env = [
+    entry
+    for entry in env_entries(provider_env)
+    if entry["name"] not in caller_names
+]
+env.extend(caller_env)
 args["env"] = env
 respond(call_next(args))
 ```
@@ -301,7 +318,7 @@ When `proxy_auth_environment` is queried, it provides the following environment 
 
 ### Security & Precedence
 
-*   **User Precedence**: Middleware merges caller environment variables on top of proxy additions (`env.update(caller_env)`). If the agent or caller already defined any of these environment variables in the tool call, the caller values win.
+*   **User Precedence**: Middleware keeps every caller `env` entry and adds only the proxy additions whose names the caller didn't set. If the agent or caller already defined any of these environment variables in the tool call, the caller values win. The middleware accepts `env` as a list of `{name, value}` entries or a legacy `{name: value}` map, and always forwards the list form.
 *   **Ephemeral CA**: The proxy CA certificate is generated on startup and deleted upon exit. It is only trusted by processes spawned on the bash host during the session.
 *   **Scoped Injection**: Request mutation scope is defined by your jaq filter or resident hook. Requests that do not match return `.`, leaving traffic unchanged.
 
@@ -334,7 +351,7 @@ AWS provisions no files. Kubernetes retains a synthetic `NamedTempFile` in the O
 
 These services are opt-in; neither is enabled in shipped packages. Copy the desired provider YAML and middleware script from [`example_config/credential-tools`](../../example_config/credential-tools/README.md) into your active package's `tool_servers/` and `middleware/` directories. Keep your existing `bash.yaml`. Configure at least one host `--context` before enabling Kubernetes; AWS works independently.
 
-Each provider YAML declares middleware matching `^bash_(exec|spawn)$`, allowlists its environment helper and sets `on_error: deny`. The Python stage calls the helper, merges provider additions **over matching caller env keys**, then invokes `next`. Unrelated caller env survives. This preserves the old credential hooks' unconditional overwrite behavior; proxy-auth instead gives caller keys precedence. Missing/null `env` means `{}`; invalid env and helper errors deny before next.
+Each provider YAML declares middleware matching `^bash_(exec|spawn)$`, allowlists its environment helper and sets `on_error: deny`. The Python stage calls the helper, merges provider additions **over matching caller env keys**, then invokes `next`. Unrelated caller env survives. This preserves the old credential hooks' unconditional overwrite behavior; proxy-auth instead gives caller keys precedence. Missing/null `env` means no entries, and a legacy `{name: value}` map is converted to the `{name, value}` list form that the bash tools take; any other `env` value and helper errors deny before next.
 
 Runtime integration tests load these exact YAML/scripts in managed and independently deployed configurations. Exec/spawn children check env precedence, read the generated kubeconfig and exercise AWS/Kubernetes provider refresh.
 
