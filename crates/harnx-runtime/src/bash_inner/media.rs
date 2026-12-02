@@ -72,25 +72,38 @@ impl super::InnerCallRun {
         self
     }
 
+    /// Externalize inline media in the call's output. Also returns which
+    /// top-level blocks this run's store produced, so the image registry can
+    /// tell them from look-alike text a tool returned itself.
     pub(super) async fn prepare_media(
         &self,
         evaluated: Result<harnx_engine::tool::EvaluatedInnerCall>,
-    ) -> Result<harnx_engine::tool::EvaluatedInnerCall> {
-        let mut evaluated = evaluated?;
-        if let Some(media) = &self.media {
-            if let Err(error) = media.prepare(&mut evaluated.result.output).await {
-                if error.downcast_ref::<InvalidMedia>().is_none() {
-                    return Err(error);
-                }
+    ) -> (
+        Result<harnx_engine::tool::EvaluatedInnerCall>,
+        Vec<StoredBlock>,
+    ) {
+        let mut evaluated = match evaluated {
+            Ok(evaluated) => evaluated,
+            Err(error) => return (Err(error), Vec::new()),
+        };
+        let Some(media) = &self.media else {
+            return (Ok(evaluated), Vec::new());
+        };
+        match media.prepare(&mut evaluated.result.output).await {
+            Ok(stored) => (Ok(evaluated), stored),
+            Err(error) if error.downcast_ref::<InvalidMedia>().is_none() => {
+                (Err(error), Vec::new())
+            }
+            Err(error) => {
                 // Never attach the original output: even a failed projection
                 // must not expose inline data through stderr or partial results.
                 evaluated.result.output = json!({
                     "is_error": true, "error": error.to_string(),
                 });
                 evaluated.status = harnx_engine::tool::InnerToolCallStatus::ToolError;
+                (Ok(evaluated), Vec::new())
             }
         }
-        Ok(evaluated)
     }
 }
 
@@ -104,28 +117,92 @@ enum Pass {
     Upload,
 }
 
+/// A top-level `content` block of an inner result: of the output itself, or
+/// of its `partial_result` when the call failed recoverably. These are the
+/// blocks the command and Python renderers show a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockSlot {
+    pub(super) partial: bool,
+    pub(super) index: usize,
+}
+
+/// A block this run's [`MediaStore`] wrote and rewrote into a marker text
+/// block. Only kept in memory, never serialized, so a tool can't forge it.
+#[derive(Debug)]
+pub(super) struct StoredBlock {
+    pub(super) slot: BlockSlot,
+    pub(super) attachment: ExternalizedAttachment,
+}
+
+/// Position of a value during the rewrite walk, tracked only as deep as a
+/// top-level content block. Everything else (structuredContent, nested
+/// values, JSON text mirrors) is `Nested`.
+#[derive(Clone, Copy)]
+enum Walk {
+    Root,
+    PartialRoot,
+    Content { partial: bool },
+    Block(BlockSlot),
+    Nested,
+}
+
+impl Walk {
+    fn key(self, key: &str) -> Self {
+        match (self, key) {
+            (Walk::Root, "content") => Walk::Content { partial: false },
+            (Walk::Root, harnx_core::partial_result::PARTIAL_RESULT_KEY) => Walk::PartialRoot,
+            (Walk::PartialRoot, "content") => Walk::Content { partial: true },
+            _ => Walk::Nested,
+        }
+    }
+
+    fn item(self, index: usize) -> Self {
+        match self {
+            Walk::Content { partial } => Walk::Block(BlockSlot { partial, index }),
+            _ => Walk::Nested,
+        }
+    }
+}
+
+/// The text a stored attachment's block carries, which is the line the
+/// script sees for it.
+pub(super) fn stored_marker(attachment: &ExternalizedAttachment) -> Result<String> {
+    Ok(format!(
+        "{} path={}",
+        attachment.marker(),
+        attachment_path(&attachment.cid)?.display()
+    ))
+}
+
 impl InnerMedia {
     pub(super) fn new(store: Option<Arc<dyn MediaStore>>) -> Self {
         Self { store }
     }
 
-    pub(super) async fn prepare(&self, value: &mut Value) -> Result<()> {
+    /// Validate and externalize every inline media item in `value`. Returns
+    /// the top-level content blocks the upload pass rewrote.
+    pub(super) async fn prepare(&self, value: &mut Value) -> Result<Vec<StoredBlock>> {
         // Keep image-reference validation, but never retain a diagnostic copy
         // of the original output, which can contain inline bytes.
         harnx_engine::media::extract_image_parts(value)
             .map_err(|_| invalid("invalid tool image attachment reference"))?;
         // Both passes use the same walk, including JSON text mirrors. Reject
         // invalid later items before any upload or mutation of the result.
-        self.rewrite(value, 0, Pass::Validate).await?;
-        self.rewrite(value, 0, Pass::Upload).await?;
-        Ok(())
+        let mut stored = Vec::new();
+        self.rewrite(value, Walk::Root, 0, Pass::Validate, &mut stored)
+            .await?;
+        self.rewrite(value, Walk::Root, 0, Pass::Upload, &mut stored)
+            .await?;
+        Ok(stored)
     }
 
     fn rewrite<'a>(
         &'a self,
         value: &'a mut Value,
+        walk: Walk,
         depth: usize,
         pass: Pass,
+        stored: &'a mut Vec<StoredBlock>,
     ) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             anyhow::ensure!(
@@ -133,15 +210,23 @@ impl InnerMedia {
                 InvalidMedia("tool media nesting limit exceeded")
             );
             if let Some(data_url) = inline_data_url(value)? {
-                return self.rewrite_block(value, &data_url, pass).await;
+                return self
+                    .rewrite_block(value, &data_url, pass, walk, stored)
+                    .await;
             }
             match value {
-                Value::String(text) => self.rewrite_text(text, depth, pass).await,
+                Value::String(text) => self.rewrite_text(text, depth, pass, stored).await,
                 Value::Object(object) => {
-                    self.rewrite_children(media_children(object), depth, pass)
+                    self.rewrite_children(media_children(object, walk), depth, pass, stored)
                         .await
                 }
-                Value::Array(items) => self.rewrite_children(items.iter_mut(), depth, pass).await,
+                Value::Array(items) => {
+                    let items = items
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(index, item)| (walk.item(index), item));
+                    self.rewrite_children(items, depth, pass, stored).await
+                }
                 _ => Ok(false),
             }
         })
@@ -149,23 +234,31 @@ impl InnerMedia {
 
     async fn rewrite_children<'a>(
         &self,
-        children: impl Iterator<Item = &'a mut Value> + Send,
+        children: impl Iterator<Item = (Walk, &'a mut Value)> + Send,
         depth: usize,
         pass: Pass,
+        stored: &mut Vec<StoredBlock>,
     ) -> Result<bool> {
         let mut changed = false;
-        for child in children {
-            changed |= self.rewrite(child, depth + 1, pass).await?;
+        for (walk, child) in children {
+            changed |= self.rewrite(child, walk, depth + 1, pass, stored).await?;
         }
         Ok(changed)
     }
 
-    async fn rewrite_block(&self, value: &mut Value, data_url: &str, pass: Pass) -> Result<bool> {
+    async fn rewrite_block(
+        &self,
+        value: &mut Value,
+        data_url: &str,
+        pass: Pass,
+        walk: Walk,
+        stored: &mut Vec<StoredBlock>,
+    ) -> Result<bool> {
         let Some(attachment) = self.externalize(data_url, pass).await? else {
             return Ok(false);
         };
         let path = attachment_path(&attachment.cid)?;
-        let text = format!("{} path={}", attachment.marker(), path.display());
+        let text = stored_marker(&attachment)?;
         let annotations = value.get("annotations").cloned();
         *value = json!({
             "type": "text", "text": text, "uri": attachment.cid,
@@ -174,19 +267,24 @@ impl InnerMedia {
         if let Some(annotations) = annotations {
             value["annotations"] = annotations;
         }
+        if let Walk::Block(slot) = walk {
+            stored.push(StoredBlock { slot, attachment });
+        }
         Ok(true)
     }
 
-    async fn rewrite_text(&self, text: &mut String, depth: usize, pass: Pass) -> Result<bool> {
+    async fn rewrite_text(
+        &self,
+        text: &mut String,
+        depth: usize,
+        pass: Pass,
+        stored: &mut Vec<StoredBlock>,
+    ) -> Result<bool> {
         if is_base64_data_uri(text) {
             let Some(attachment) = self.externalize(text, pass).await? else {
                 return Ok(false);
             };
-            *text = format!(
-                "{} path={}",
-                attachment.marker(),
-                attachment_path(&attachment.cid)?.display()
-            );
+            *text = stored_marker(&attachment)?;
             return Ok(true);
         }
         // MCP can mirror structuredContent as JSON text. Parse typed media
@@ -194,7 +292,10 @@ impl InnerMedia {
         let Some(mut mirrored) = json_mirror(text) else {
             return Ok(false);
         };
-        let changed = self.rewrite(&mut mirrored, depth + 1, pass).await?;
+        // A mirror is not a block the script is shown as a marker line.
+        let changed = self
+            .rewrite(&mut mirrored, Walk::Nested, depth + 1, pass, stored)
+            .await?;
         if changed {
             *text = mirrored.to_string();
         }
@@ -253,7 +354,10 @@ fn json_mirror(text: &str) -> Option<Value> {
     None
 }
 
-fn media_children(object: &mut serde_json::Map<String, Value>) -> impl Iterator<Item = &mut Value> {
+fn media_children(
+    object: &mut serde_json::Map<String, Value>,
+    walk: Walk,
+) -> impl Iterator<Item = (Walk, &mut Value)> {
     let text_block = object.get("type").and_then(Value::as_str) == Some("text");
     object.iter_mut().filter_map(move |(key, child)| {
         if text_block && key == "text" {
@@ -263,7 +367,7 @@ fn media_children(object: &mut serde_json::Map<String, Value>) -> impl Iterator<
                 return None;
             }
         }
-        Some(child)
+        Some((walk.key(key), child))
     })
 }
 

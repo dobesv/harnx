@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{error_text, is_mcp_error, output};
+use super::{error_text, is_assistant_visible, is_mcp_error, media_block_marker, output};
 use crate::cli_map::OutputFormat::{Json, Text};
 
 #[test]
@@ -161,4 +161,27 @@ fn error_text_falls_back_to_user_blocks_when_nothing_else_is_left() {
         {"type":"text","text":"denied","annotations":{"audience":["user"]}}
     ]});
     assert_eq!(error_text(&blank_assistant), "denied");
+}
+
+#[test]
+fn public_media_marker_matches_the_rendered_line() {
+    let link = json!({"type":"resource_link","uri":"cid:media:pantheon%2Fatlas/s1/abc","mimeType":"image/png","size":68});
+    let marker = media_block_marker(&link).unwrap();
+    assert_eq!(
+        marker,
+        "[attachment: cid:media:pantheon%2Fatlas/s1/abc image/png]"
+    );
+    let value = json!({"content":[{"type":"text","text":"before"}, link]});
+    for format in [None, Some(Text)] {
+        let rendered = output(&value, format);
+        assert!(rendered.lines().any(|line| line == marker), "{rendered}");
+    }
+    assert_eq!(
+        media_block_marker(&json!({"type":"text","text":"[attachment: x image/png]"})),
+        None
+    );
+    assert!(is_assistant_visible(&link));
+    assert!(!is_assistant_visible(
+        &json!({"type":"resource_link","annotations":{"audience":["user"]}})
+    ));
 }
