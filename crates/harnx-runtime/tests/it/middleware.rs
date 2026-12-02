@@ -3,6 +3,7 @@ mod claude_hooks;
 mod confirm;
 #[cfg(unix)]
 mod credentials;
+mod credentials_policy;
 mod diagnostics;
 mod documentation;
 mod fetch;
