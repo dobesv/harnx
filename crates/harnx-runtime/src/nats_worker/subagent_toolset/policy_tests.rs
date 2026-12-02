@@ -173,7 +173,7 @@ async fn write_tool_schemas_are_sent_strict_with_metadata() {
 }
 
 /// A one-tool request for `spec`, declared with `parameters`.
-fn request_data(
+pub(super) fn request_data(
     spec: &ToolSpec,
     parameters: harnx_core::tool::JsonSchema,
 ) -> harnx_client::client::ChatCompletionsData {
@@ -202,7 +202,9 @@ fn request_data(
     }
 }
 
-async fn responses_request_body(data: harnx_client::client::ChatCompletionsData) -> Value {
+pub(super) async fn responses_request_body(
+    data: harnx_client::client::ChatCompletionsData,
+) -> Value {
     use harnx_client::Client;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

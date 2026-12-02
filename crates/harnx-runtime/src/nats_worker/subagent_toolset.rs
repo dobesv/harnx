@@ -30,6 +30,8 @@ mod interrupt_tests;
 
 #[cfg(test)]
 mod policy_tests;
+#[cfg(test)]
+mod tool_server_strict_tests;
 
 #[cfg(test)]
 #[path = "subagent_toolset/session_load_tests.rs"]

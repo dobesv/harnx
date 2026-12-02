@@ -863,3 +863,149 @@ fn nullable_boolean_takes_no_value_before_the_output_option() {
     assert_eq!(args, argv(&["--ignore-case"]));
     assert_eq!(format, Some(OutputFormat::Json));
 }
+
+fn name_value_schema() -> Value {
+    json!({"type":"object", "properties": {
+        "env":{"type":["array","null"], "items":{
+            "type":"object",
+            "properties":{"name":{"type":"string"},"value":{"type":"string"}},
+            "required":["name","value"],
+            "additionalProperties":false
+        }},
+        "command":{"type":"string"}
+    }})
+}
+
+#[test]
+fn name_value_lists_take_repeated_name_equals_value_flags() {
+    let schema = name_value_schema();
+    let parsed = parse_args(
+        &schema,
+        &argv(&[
+            "--env",
+            "FOO=bar",
+            "--env=URL=https://x/?a=b",
+            "--env",
+            "EMPTY=",
+        ]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        json!({"env":[
+            {"name":"FOO","value":"bar"},
+            {"name":"URL","value":"https://x/?a=b"},
+            {"name":"EMPTY","value":""}
+        ]})
+    );
+    // --json keeps the declared list-of-objects shape; flags replace it.
+    let base = r#"--json={"env":[{"name":"A","value":"1"}],"command":"x"}"#;
+    assert_eq!(
+        parse_args(&schema, &argv(&[base]), None).unwrap(),
+        json!({"env":[{"name":"A","value":"1"}],"command":"x"})
+    );
+    assert_eq!(
+        parse_args(&schema, &argv(&[base, "--env", "B=2"]), None).unwrap(),
+        json!({"env":[{"name":"B","value":"2"}],"command":"x"})
+    );
+}
+
+#[test]
+fn name_value_flag_without_equals_is_a_usage_error() {
+    let schema = name_value_schema();
+    for args in [vec!["--env", "SECRET"], vec!["--env=SECRET"]] {
+        let error = parse_args(&schema, &argv(&args), None).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("--env: expected NAME=value, but the argument has no `=`"),
+            "{args:?}: {error}"
+        );
+        assert!(!error.message.contains("SECRET"), "{args:?}: {error}");
+    }
+    let parsed = parse_args(
+        &schema,
+        &argv(&[r#"--json={"env":[{"name":"A"}]}"#, "--command=x"]),
+        None,
+    );
+    assert!(
+        parsed.is_ok(),
+        "nested object constraints stay the provider's job"
+    );
+}
+
+#[test]
+fn name_value_flag_with_empty_name_is_a_usage_error() {
+    let schema = name_value_schema();
+    for args in [vec!["--env", "=secret"], vec!["--env==secret"]] {
+        let error = parse_args(&schema, &argv(&args), None).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("--env: expected NAME=value, but the name before `=` is empty"),
+            "{args:?}: {error}"
+        );
+        assert!(!error.message.contains("secret"), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn repeated_name_value_names_pass_through_to_the_tool() {
+    // The tool owns duplicate detection (bash names are case-sensitive,
+    // fetch header names are not), so script mode keeps every entry.
+    let parsed = parse_args(
+        &name_value_schema(),
+        &argv(&["--env", "FOO=1", "--env", "FOO=2", "--env", "foo=3"]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        json!({"env":[
+            {"name":"FOO","value":"1"},
+            {"name":"FOO","value":"2"},
+            {"name":"foo","value":"3"}
+        ]})
+    );
+}
+
+#[test]
+fn other_object_lists_stay_json_flags() {
+    let entry = |properties: Value, required: Value| {
+        json!({"properties":{"env":{"type":"array","items":{
+            "type":"object","properties":properties,"required":required
+        }}}})
+    };
+    let string = json!({"type":"string"});
+    for schema in [
+        entry(
+            json!({"name":string,"value":string,"extra":string}),
+            json!(["name", "value"]),
+        ),
+        entry(json!({"name":string,"value":string}), json!(["name"])),
+        entry(
+            json!({"name":string,"value":{"type":"integer"}}),
+            json!(["name", "value"]),
+        ),
+        entry(
+            json!({"name":string,"value":{"type":["string","null"]}}),
+            json!(["name", "value"]),
+        ),
+        entry(
+            json!({"key":string,"value":string}),
+            json!(["key", "value"]),
+        ),
+    ] {
+        assert_eq!(
+            parse_args(
+                &schema,
+                &argv(&["--env", r#"[{"name":"A","value":"1"}]"#]),
+                None
+            )
+            .unwrap(),
+            json!({"env":[{"name":"A","value":"1"}]}),
+            "{schema}"
+        );
+    }
+}
