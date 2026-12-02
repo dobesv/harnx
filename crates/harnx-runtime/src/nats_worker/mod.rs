@@ -72,6 +72,8 @@ mod agent_patch_tests;
 #[cfg(test)]
 mod compaction_tests;
 #[cfg(test)]
+mod fenced_append_tests;
+#[cfg(test)]
 mod session_start_hook_tests;
 #[cfg(test)]
 mod session_watcher_tests;
