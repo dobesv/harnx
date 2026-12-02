@@ -19,6 +19,7 @@ use invocation::{
 };
 mod mcp;
 pub mod mrtr;
+pub mod name_value;
 pub mod result_limits;
 #[cfg(test)]
 use mcp::call_tool_result_from_value;

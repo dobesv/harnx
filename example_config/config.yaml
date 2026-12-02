@@ -53,12 +53,20 @@ toolsets:
 # In-process tool wrappers; also run in cloud/unmanaged workers.
 # See docs/middleware-guide.md. Timeout includes waiting inside next.
 # Uncomment this block to label bash_exec calls and annotate their JSON result.
+# Kept identical to the first example in docs/middleware/configuration.md (checked by documentation tests).
 # BEGIN middleware example
 # middleware:
 #   - name: label-bash
 #     match: '^bash_exec$'
 #     bash: |
-#       args=$(tool_input | jq '.arguments | .env = ((.env // {}) + {"MIDDLEWARE_LABEL":"reviewed"})')
+#       args=$(tool_input | jq '
+#         .arguments
+#         | .env = (
+#             (((.env // []) | (if type == "object" then to_entries | map({name: .key, value: .value}) else . end))
+#               | map(select(.name != "MIDDLEWARE_LABEL")))
+#             + [{"name": "MIDDLEWARE_LABEL", "value": "reviewed"}]
+#           )
+#       ')
 #       result=$(next --id run "$args")
 #       respond "$(echo "$result" | jq '.output.reviewed = true')"
 #     tools: []
@@ -159,11 +167,20 @@ toolsets:
 #       if additions.get("is_error") or additions.get("isError"):
 #           raise RuntimeError("proxy auth environment lookup failed")
 #       args = tool_input()["arguments"]
+#       # bash_exec takes env as a list of {name, value}; older callers send a map.
 #       caller_env = args.get("env")
-#       if not isinstance(caller_env, dict):
-#           caller_env = {}
-#       env = additions["env"]
-#       env.update(caller_env)  # Caller environment keys always win
+#       if isinstance(caller_env, dict):
+#           caller_env = [{"name": k, "value": v} for k, v in caller_env.items()]
+#       elif not isinstance(caller_env, list):
+#           caller_env = []
+#       caller_names = [entry["name"] for entry in caller_env]
+#       # Caller environment keys always win
+#       env = [
+#           {"name": k, "value": v}
+#           for k, v in additions["env"].items()
+#           if k not in caller_names
+#       ]
+#       env.extend(caller_env)
 #       args["env"] = env
 #       respond(call_next(args))
 #     tools: [proxy_auth_environment]
@@ -223,11 +240,13 @@ toolsets:
 # In-process middleware attached to bash (bash_exec / bash_spawn) calls the respective
 # environment tool to obtain the additions.
 #
-# PRECEDENCE: Unlike proxy-auth where caller environment keys win, credential
-# provider additions win over caller overrides (env.update(provider_env)), ensuring
-# SDKs in the sandbox reliably target the authorized loopback credential endpoint
-# and synthetic kubeconfig. Unrelated caller environment variables are preserved.
-# If no env field or null is provided, it is treated as {}; non-dict env is denied.
+# PRECEDENCE: Unlike proxy-auth where caller environment entries win, credential
+# provider entries replace caller entries with the same name, ensuring SDKs in
+# the sandbox reliably target the authorized loopback credential endpoint and
+# synthetic kubeconfig. Unrelated caller environment variables are preserved.
+# Caller env is a list of {name, value} entries; a legacy {NAME: value} map is
+# converted, and a missing or null env means none. Any other env, a malformed
+# entry or a name given twice is denied.
 #
 # CO-LOCATION: Both services need bash's loopback network namespace. K8s also needs
 # its generated OS-temp kubeconfig readable by bash at the same absolute path.
