@@ -1,5 +1,6 @@
 //! Upstream MCP calls, MRTR mapping and cooperative cancellation.
 
+use crate::message_patches::MessagePatches;
 use harnx_toolset::{ToolInvocation, ToolInvokeError};
 use harnx_toolset_server::mrtr;
 use serde_json::Value;
@@ -47,12 +48,21 @@ fn call_params(
 /// `input_required` becomes a harnx challenge, and cancellation is
 /// cooperative. Upstream-sourced text (JSON-RPC errors, tool result
 /// content) is redacted against the in-use credential first.
+///
+/// `--tool-call-patch` rewrites the finished params (MRTR fields, `_meta`
+/// and trace context included) right before the send; a failure stops the
+/// call before it reaches the upstream. `--tool-result-patch` applies only to
+/// completed results, never to MRTR challenges or protocol errors.
 pub(super) async fn call_upstream(
     invocation: &ToolInvocation,
     client: &crate::native::pool::PoolClient,
+    patches: &MessagePatches,
+    server_name: &str,
 ) -> Result<Value, ToolInvokeError> {
     let peer = &client.peer;
-    let params = call_params(invocation)?;
+    let params = patches
+        .tool_call(call_params(invocation)?)
+        .map_err(|error| patch_failure(server_name, "tool call not sent", error))?;
     if invocation.cancel.is_cancelled() {
         return Err(ToolInvokeError::Recoverable("call cancelled".into()));
     }
@@ -80,7 +90,9 @@ pub(super) async fn call_upstream(
             .and_then(|result| result.map_err(|error| upstream_error(error, client)))?,
     };
     match result {
-        rmcp::model::ServerResult::CallToolResult(result) => serialize_result(result, client),
+        rmcp::model::ServerResult::CallToolResult(result) => {
+            patched_result(result, client, patches, server_name)
+        }
         rmcp::model::ServerResult::InputRequiredResult(input_required) => {
             harnx_toolset_server::mrtr::challenge_from_mrtr(&input_required)
                 .map(|challenge| Err(ToolInvokeError::InputRequired(Box::new(challenge))))
@@ -90,6 +102,39 @@ pub(super) async fn call_upstream(
             "unexpected MCP response for tools/call".into(),
         )),
     }
+}
+
+/// Serialize a completed result, running `--tool-result-patch` on its
+/// already-redacted JSON so the patch never sees the in-use credential. The
+/// patched result is redacted again on the way out.
+fn patched_result(
+    result: rmcp::model::CallToolResult,
+    client: &crate::native::pool::PoolClient,
+    patches: &MessagePatches,
+    server_name: &str,
+) -> Result<Value, ToolInvokeError> {
+    if !patches.has_tool_result_patch() {
+        return serialize_result(result, client);
+    }
+    let redacted = serialize_result(result, client)?;
+    let patched = patches
+        .tool_result_value(redacted)
+        .map_err(|error| patch_failure(server_name, "upstream tool result rejected", error))?;
+    serialize_result(patched, client)
+}
+
+/// Recoverable error for a failed message patch, also logged. The patch
+/// error names the flag, stage and failure kind only, never message content.
+/// The log names the configured server, not the requested tool, which is a
+/// per-user upstream name.
+fn patch_failure(
+    server_name: &str,
+    context: &str,
+    error: crate::message_patches::MessagePatchError,
+) -> ToolInvokeError {
+    let message = format!("{context}: {error}");
+    log::warn!("MCP server '{server_name}': {message}");
+    ToolInvokeError::Recoverable(message)
 }
 
 /// Serialize one upstream tool result, redacting the in-use credential from
