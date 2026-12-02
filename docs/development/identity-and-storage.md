@@ -165,7 +165,7 @@ incarnation-checked.
 
 Attachments and plans use canonical `cid:` URLs that identify resources by owning session and path or content digest:
 
-- `cid:media:<agent>/<session-id>/<hash>`: Immutable media blob stored in the `harnx_attachments` JetStream object store. `<hash>` is the lowercase 64-character SHA-256 digest of the content. Cached permanently.
+- `cid:media:<agent>/<session-id>/<hash>`: Immutable media blob stored in the `harnx_attachments` JetStream object store. Worker hydration (`validate_attachment_digest`) checks `<hash>` as the lowercase 64-character SHA-256 digest of the canonical `data:<mime>;base64,<STANDARD>` URI produced by media externalization and bridge offloads, whereas `attachment_create` hashes the decoded content bytes (re-store before handing such a link to a model). Cached permanently.
 - `cid:plan:<agent>/<session-id>/<slug>`: Plan index document stored in the `harnx_plans` JetStream KV bucket. Resolves to rendered markdown containing the plan description, tasks table, and notes list.
 - `cid:plan:<agent>/<session-id>/<slug>/tasks/<id>` and `.../notes/<id>`: Mutable plan task and note documents stored in `harnx_plans`.
 
