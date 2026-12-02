@@ -17,6 +17,41 @@ pub(in super::super) struct ProviderSession {
 
 impl ProviderSession {
     pub async fn create(env: &ResultEnvironment, spec: SessionSpec<'_>) -> Result<Self> {
+        Self::create_with_overrides(
+            env,
+            spec,
+            SessionOverrides {
+                use_tools: Some(vec!["*".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// A script-mode session: `bash` is its only direct tool and `bash_tools`
+    /// selects the commands its scripts can run.
+    pub async fn create_script_mode(
+        env: &ResultEnvironment,
+        spec: SessionSpec<'_>,
+        bash_tools: &[&str],
+    ) -> Result<Self> {
+        Self::create_with_overrides(
+            env,
+            spec,
+            SessionOverrides {
+                use_tools: Some(vec!["bash".into()]),
+                bash_tools: Some(bash_tools.iter().map(|tool| tool.to_string()).collect()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn create_with_overrides(
+        env: &ResultEnvironment,
+        spec: SessionSpec<'_>,
+        overrides: SessionOverrides,
+    ) -> Result<Self> {
         let mut config = provider_config(env.broker.url(), &spec)?;
         let store = SessionMetadataStore::ensure(&env.js, 1).await?;
         let metadata = SessionMetadata::new(
@@ -26,8 +61,7 @@ impl ProviderSession {
                 Default::default(),
                 SessionOverrides {
                     model: Some("mock:test".into()),
-                    use_tools: Some(vec!["*".into()]),
-                    ..Default::default()
+                    ..overrides
                 },
             ),
         );
