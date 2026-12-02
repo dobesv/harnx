@@ -4,7 +4,10 @@
 //! argument ([`crate::cli`]); operation selection is the library seam behind
 //! the `--include-operation` flag in [`crate::select`].
 //!
-//! Contract, mirroring the plan's CLI-controls recommendation:
+//! The jaq evaluator itself, with its disabled host-effect builtins, import
+//! rejection, data limits and sanitized failures, is the shared
+//! [`harnx_jaq_patch`] crate. This module adds the specification policy on
+//! top of it:
 //!
 //! * Patches are literal argv/config values supplied by the operator: they
 //!   are trusted code, exactly like the rest of the server configuration.
@@ -19,19 +22,9 @@
 //!   outputs, multiple outputs, a non-object output, or a runtime error
 //!   after the first output all fail the whole patch application atomically
 //!   — a failed patch never yields a half-patched document.
-//! * The evaluator boundary disables host effects and ambient input: the
-//!   `env`, `now`, `debug`, `stderr`, `halt`, `halt_error`,
-//!   `localtime`/`strflocaltime` (ambient timezone), `strptime` (ambient
-//!   timezone database through Jiff) and `input`/`inputs`
-//!   builtins are removed from the compiled definition and function tables,
-//!   so referencing one is a compile failure. Empty globals alone do not
-//!   disable builtins — the builtins themselves are removed. No global
-//!   variables are declared, so `$name` references never resolve. Module
-//!   (`import`/`include`) and data imports are rejected by the loader, which
-//!   performs no file or network I/O. A halted execution — unreachable by
-//!   construction once `halt` is removed — is still classified as a patch
-//!   failure rather than passed to jaq's `unwrap_valr`, which would exit
-//!   the host process.
+//! * Each stage is compiled only after the previous one ran, and its input
+//!   limits are checked before it compiles, so a failure always names the
+//!   first stage that went wrong.
 //! * Failures are reported by one-based index and failure category only:
 //!   never the expression text, the document content, or the underlying
 //!   jaq error chain. Trusted code or not, spec patches may embed operator
@@ -41,56 +34,28 @@
 //!   size/depth. Bad trusted code may still hang or exhaust startup; this
 //!   evaluator makes no sandbox or resource-isolation claim.
 
-use jaq_core::load::{Arena, File, Loader};
-use jaq_core::{data, Compiler, Ctx, Vars};
-use jaq_json::Val;
+use harnx_jaq_patch::{
+    check_document, check_expression_size, check_patch_count, Patch, PatchLimits, RunFailure,
+    StageFailure, TooManyPatches,
+};
 use serde_json::Value;
 
 use crate::document::SpecDocument;
 use crate::error::{SpecError, SpecResult};
 
-type JsonFilter = jaq_core::Filter<data::JustLut<Val>>;
-
 /// Default cap on the number of `--spec-patch` occurrences.
-pub const MAX_SPEC_PATCH_COUNT: usize = 32;
+pub const MAX_SPEC_PATCH_COUNT: usize = harnx_jaq_patch::MAX_PATCH_COUNT;
 
 /// Default cap on one patch expression's source size, in UTF-8 bytes.
-pub const MAX_SPEC_PATCH_EXPRESSION_BYTES: usize = 4096;
+pub const MAX_SPEC_PATCH_EXPRESSION_BYTES: usize = harnx_jaq_patch::MAX_PATCH_EXPRESSION_BYTES;
 
 /// Default cap on the serialized size of each stage's input and output
 /// document, in bytes.
-pub const MAX_SPEC_PATCH_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SPEC_PATCH_DOCUMENT_BYTES: usize = harnx_jaq_patch::MAX_PATCH_DOCUMENT_BYTES;
 
 /// Default cap on the nesting depth of each stage's input and output
 /// document.
-pub const MAX_SPEC_PATCH_DOCUMENT_DEPTH: usize = 128;
-
-/// Host-effect builtins removed from the compiled function table.
-///
-/// `env` reads process environment variables (credential-bearing), `now`
-/// reads the wall clock (breaks deterministic listings), `debug_empty` and
-/// `stderr_empty` write to operator-visible logs, `halt` terminates the host
-/// process, and `localtime`/`strflocaltime`/`strptime` consult the machine's
-/// timezone (`strptime` reaches Jiff's global timezone database — and with
-/// it `TZDIR`/zoneinfo reads — even for an explicit UTC offset).
-/// `input`/`inputs` are not installed by this evaluator but are listed so
-/// the exclusion is enforced, not incidental.
-const DISABLED_FUNS: [&str; 10] = [
-    "env",
-    "now",
-    "halt",
-    "debug_empty",
-    "stderr_empty",
-    "localtime",
-    "strflocaltime",
-    "strptime",
-    "input",
-    "inputs",
-];
-
-/// Prelude definitions removed alongside the disabled natives — the `jq`
-/// surface names that wrap them.
-const DISABLED_DEFS: [&str; 5] = ["stderr", "debug", "halt", "halt_error", "input"];
+pub const MAX_SPEC_PATCH_DOCUMENT_DEPTH: usize = harnx_jaq_patch::MAX_PATCH_DOCUMENT_DEPTH;
 
 /// Data limits for spec patches. These bound data, not execution: a patch is
 /// trusted operator code, and no sandbox or fuel guarantee is made for it.
@@ -117,231 +82,99 @@ impl Default for SpecPatchLimits {
     }
 }
 
-/// How one stage failed. Sanitized by construction: carries no expression,
-/// document, or jaq error-chain content.
-enum PatchFailure {
-    Compile,
-    Runtime,
-    Halt,
-    NoOutput,
-    MultipleOutputs,
-    NotJsonObject,
-    NotValidJson,
-}
-
-impl PatchFailure {
-    fn detail(&self) -> String {
-        match self {
-            PatchFailure::Compile => "did not compile".to_string(),
-            PatchFailure::Runtime => "failed during evaluation".to_string(),
-            PatchFailure::Halt => "attempted to halt; patches cannot halt the server".to_string(),
-            PatchFailure::NoOutput => {
-                "produced no output; expected exactly one JSON object".to_string()
-            }
-            PatchFailure::MultipleOutputs => {
-                "produced multiple outputs; expected exactly one JSON object".to_string()
-            }
-            PatchFailure::NotJsonObject => "produced output that is not a JSON object".to_string(),
-            PatchFailure::NotValidJson => "produced a value that is not valid JSON".to_string(),
+impl From<SpecPatchLimits> for PatchLimits {
+    fn from(limits: SpecPatchLimits) -> Self {
+        Self {
+            max_patch_count: limits.max_patch_count,
+            max_expression_bytes: limits.max_expression_bytes,
+            max_document_bytes: limits.max_document_bytes,
+            max_document_depth: limits.max_document_depth,
         }
     }
 }
 
-/// Compile one patch expression with host effects removed from the tables.
-///
-/// Any parse, load, or compile problem — malformed syntax, a reference to a
-/// disabled builtin or an undeclared `$global`, an `import`/`include`, or a
-/// data import — collapses to `Err(())`: the caller reports the index and a
-/// compile-failure category, nothing else.
-fn compile_patch(expression: &str) -> Result<JsonFilter, ()> {
-    let arena = Arena::default();
-    let defs = jaq_core::defs()
-        .chain(jaq_std::defs())
-        .chain(jaq_json::defs())
-        .filter(|def| !DISABLED_DEFS.contains(&def.name));
-    let loader = Loader::new(defs);
-    // The loader performs no file or network I/O: its module reader always
-    // fails, so `import`/`include` cannot pull in outside code or data.
-    let modules = loader
-        .load(
-            &arena,
-            File {
-                code: expression,
-                path: (),
-            },
-        )
-        .or(Err(()))?;
-    // Module imports (`import "…" as f;` / `include "…";`) fail at load:
-    // the loader's module reader always refuses. Data imports
-    // (`import "…" as $name;`) are not resolved by `load`, so walk them with
-    // jaq's own import walker and refuse each — the probe callback never
-    // reads any file.
-    jaq_core::load::import(&modules, |_| Err("data imports are rejected".to_string()))
-        .or(Err(()))?;
-    let funs = jaq_core::funs::<data::JustLut<Val>>()
-        .chain(jaq_std::funs())
-        .chain(jaq_json::funs())
-        .filter(|fun| !DISABLED_FUNS.contains(&fun.0));
-    Compiler::<_, data::JustLut<Val>>::default()
-        .with_funs(funs)
-        .with_global_vars(std::iter::empty::<&str>())
-        .compile(modules)
-        .or(Err(()))
-}
+/// The failure detail when a stage's output is not an object.
+const NOT_JSON_OBJECT: &str = "produced output that is not a JSON object";
 
-/// Convert `serde_json::Value` → `Val` by round-tripping through JSON
-/// text. The round-trip cannot fail for a `serde_json` value, but a
-/// defensive failure is reported as the sanitized conversion category
-/// instead of silently substituting a different input.
-fn json_to_val(value: &Value) -> Result<Val, PatchFailure> {
-    let json = value.to_string();
-    jaq_json::read::parse_single(json.as_bytes()).map_err(|_| PatchFailure::NotValidJson)
-}
-
-/// Convert `Val` → `serde_json::Value` via the `Display` impl (which writes
-/// valid JSON).
-fn val_to_json(value: &Val) -> Option<Value> {
-    serde_json::from_str(&value.to_string()).ok()
-}
-
-/// Classify an execution exception without ever exiting the process.
-///
-/// `halt` is removed from the function table, so a halt exception is
-/// unreachable by construction; classifying it defensively means a future
-/// jaq builtin can terminate at most this patch application, never the host
-/// (jaq's own `unwrap_valr` exits the process on halt).
-fn classify_exn<E>(exn: jaq_core::Exn<E>) -> PatchFailure {
-    if exn.get_halt().is_ok() {
-        PatchFailure::Halt
-    } else {
-        PatchFailure::Runtime
-    }
-}
-
-/// Run one compiled stage: exactly one output, and no error may follow it.
-fn run_patch(filter: &JsonFilter, input: Value) -> Result<Value, PatchFailure> {
-    let input_val = json_to_val(&input)?;
-    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
-    let mut outputs = filter.id.run((ctx, input_val));
-    let first = match outputs.next() {
-        Some(Ok(value)) => value,
-        Some(Err(exn)) => return Err(classify_exn(exn)),
-        None => return Err(PatchFailure::NoOutput),
-    };
-    // Looking past the first output also catches a late runtime error, and
-    // stops as soon as a second output exists so an unbounded stream cannot
-    // stall the host on a stream that never yields a second value.
-    match outputs.next() {
-        Some(Ok(_)) => Err(PatchFailure::MultipleOutputs),
-        Some(Err(exn)) => Err(classify_exn(exn)),
-        None => val_to_json(&first).ok_or(PatchFailure::NotValidJson),
-    }
-}
-
-/// Nesting depth of a JSON value: objects and arrays count one level each.
-// qual:allow(iosp) — recursion over the value tree necessarily interleaves
-// the per-variant logic with the recursive calls.
-fn document_depth(value: &Value) -> usize {
-    fn depth(value: &Value) -> usize {
-        match value {
-            Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),
-            Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
-            _ => 1,
+/// The spec-patch wording of a runtime failure: a stage must produce one
+/// JSON object, and halting would stop the server.
+fn run_failure_detail(failure: RunFailure) -> &'static str {
+    match failure {
+        RunFailure::Runtime => "failed during evaluation",
+        RunFailure::Halt => "attempted to halt; patches cannot halt the server",
+        RunFailure::NoOutput => "produced no output; expected exactly one JSON object",
+        RunFailure::MultipleOutputs => {
+            "produced multiple outputs; expected exactly one JSON object"
         }
+        RunFailure::NotValidJson => "produced a value that is not valid JSON",
     }
-    depth(value)
+}
+
+/// The spec-patch wording of a failure from [`Patch::run`]. An output that
+/// is too deep reads as the same output limit failure
+/// [`ensure_document_within`] reports.
+fn stage_failure_detail(failure: StageFailure) -> String {
+    match failure {
+        StageFailure::Run(failure) => run_failure_detail(failure).to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn patch_error(stage: usize, total: usize, detail: impl std::fmt::Display) -> SpecError {
     SpecError::spec_patch(format!("patch {stage} of {total} {detail}"))
 }
 
+fn too_many_patches(failure: TooManyPatches) -> SpecError {
+    SpecError::spec_patch(failure.to_string())
+}
+
 /// Enforce the per-stage data limits on one side of a stage boundary.
-// qual:allow(iosp) — two bounded checks and their two error renders; the
-// check/render split would push the stage/total/role triple through two
-// more helpers without removing any logic.
 fn ensure_document_within(
     value: &Value,
-    limits: SpecPatchLimits,
+    limits: &PatchLimits,
     stage: usize,
     total: usize,
     role: &str,
 ) -> SpecResult<()> {
-    let bytes = serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .map_err(|_| patch_error(stage, total, format!("{role} is not valid JSON")))?;
-    if bytes > limits.max_document_bytes {
-        return Err(patch_error(
-            stage,
-            total,
-            format!(
-                "{role} exceeds the per-stage document size limit \
-                 ({bytes} bytes; limit {} bytes)",
-                limits.max_document_bytes
-            ),
-        ));
-    }
-    let depth = document_depth(value);
-    if depth > limits.max_document_depth {
-        return Err(patch_error(
-            stage,
-            total,
-            format!(
-                "{role} exceeds the per-stage document depth limit \
-                 (depth {depth}; limit {})",
-                limits.max_document_depth
-            ),
-        ));
-    }
-    Ok(())
+    check_document(value, limits)
+        .map_err(|failure| patch_error(stage, total, format!("{role} {failure}")))
+}
+
+/// Check one expression's size and compile it, reporting a sanitized
+/// failure for its stage.
+fn compile_stage(
+    expression: &str,
+    limits: &PatchLimits,
+    stage: usize,
+    total: usize,
+) -> SpecResult<Patch> {
+    Patch::compile(expression, limits).map_err(|failure| patch_error(stage, total, failure))
 }
 
 /// Apply the ordered patch list to a JSON value tree. No patches is the
 /// identity.
-// qual:allow(iosp) — the stage pipeline itself: the limit guards must stay
-// interleaved with the compile/run calls so each stage reports its own
-// failure index before the next stage starts.
 fn apply_value_patches(
     root: &Value,
     patches: &[String],
     limits: SpecPatchLimits,
 ) -> SpecResult<Value> {
-    if patches.len() > limits.max_patch_count {
-        return Err(SpecError::spec_patch(format!(
-            "too many patches ({}; limit {})",
-            patches.len(),
-            limits.max_patch_count
-        )));
-    }
+    let limits = PatchLimits::from(limits);
+    check_patch_count(patches.len(), &limits).map_err(too_many_patches)?;
     let total = patches.len();
     let mut current = root.clone();
     for (index, expression) in patches.iter().enumerate() {
         let stage = index + 1;
-        let expression_bytes = expression.len();
-        if expression_bytes > limits.max_expression_bytes {
-            return Err(patch_error(
-                stage,
-                total,
-                format!(
-                    "exceeds the expression size limit \
-                     ({expression_bytes} bytes; limit {} bytes)",
-                    limits.max_expression_bytes
-                ),
-            ));
-        }
-        ensure_document_within(&current, limits, stage, total, "input")?;
-        let filter = compile_patch(expression)
-            .map_err(|_| patch_error(stage, total, PatchFailure::Compile.detail()))?;
-        let output = run_patch(&filter, current)
-            .map_err(|failure| patch_error(stage, total, failure.detail()))?;
+        check_expression_size(expression, &limits)
+            .map_err(|failure| patch_error(stage, total, failure))?;
+        ensure_document_within(&current, &limits, stage, total, "input")?;
+        let patch = compile_stage(expression, &limits, stage, total)?;
+        let output = patch
+            .run(current)
+            .map_err(|failure| patch_error(stage, total, stage_failure_detail(failure)))?;
         if !output.is_object() {
-            return Err(patch_error(
-                stage,
-                total,
-                PatchFailure::NotJsonObject.detail(),
-            ));
+            return Err(patch_error(stage, total, NOT_JSON_OBJECT));
         }
-        ensure_document_within(&output, limits, stage, total, "output")?;
+        ensure_document_within(&output, &limits, stage, total, "output")?;
         current = output;
     }
     Ok(current)
@@ -354,30 +187,11 @@ fn apply_value_patches(
 // qual:api — offline configuration validation seam for the T4 server CLI;
 // tests exercise the same entry point.
 pub fn validate_spec_patches(patches: &[String], limits: SpecPatchLimits) -> SpecResult<()> {
-    if patches.len() > limits.max_patch_count {
-        return Err(SpecError::spec_patch(format!(
-            "too many patches ({}; limit {})",
-            patches.len(),
-            limits.max_patch_count
-        )));
-    }
+    let limits = PatchLimits::from(limits);
+    check_patch_count(patches.len(), &limits).map_err(too_many_patches)?;
     let total = patches.len();
     for (index, expression) in patches.iter().enumerate() {
-        let stage = index + 1;
-        let expression_bytes = expression.len();
-        if expression_bytes > limits.max_expression_bytes {
-            return Err(patch_error(
-                stage,
-                total,
-                format!(
-                    "exceeds the expression size limit \
-                     ({expression_bytes} bytes; limit {} bytes)",
-                    limits.max_expression_bytes
-                ),
-            ));
-        }
-        compile_patch(expression)
-            .map_err(|_| patch_error(stage, total, PatchFailure::Compile.detail()))?;
+        compile_stage(expression, &limits, index + 1, total)?;
     }
     Ok(())
 }
@@ -431,9 +245,6 @@ pub(crate) fn post_patch_failure(patches: &[String], error: SpecError) -> SpecEr
 /// reported as a sanitized patch failure — final stage index and failure
 /// category only — because the patched document may embed operator
 /// secrets from the patch list, and its content must not be echoed.
-// qual:allow(iosp) — the identity branch and the sanitized branch are one
-// seam: whether the document was patched decides the error contract, so
-// the guard and the re-validation call paths belong together.
 pub fn apply_spec_patches(
     document: &SpecDocument,
     patches: &[String],
