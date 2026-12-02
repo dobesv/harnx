@@ -166,7 +166,12 @@ same CLI flags, output and exit codes as in the `bash` tool's script mode:
 
 - Parameters map to `--kebab-case` flags (e.g. `--number 2813`). Nullable
   scalars use the same flags, and scalar arrays (including nullable scalar
-  arrays) repeat the flag for each value. Passing `null` requires `--json`.
+  arrays) repeat the flag for each value. A list of `{name, value}` string
+  objects repeats the flag as `NAME=value`, split at the first `=`
+  (`fetch_fetch_markdown --headers Accept=text/html --headers X-Token=abc`,
+  `bash_exec --env FOO=bar`); a `NAME=value` flag with an empty name (`=value`)
+  or no `=` is a usage error (exit 2).
+  Passing `null` requires `--json`.
   Objects, nested arrays, and values with multiple non-null types take JSON via
   `--json '<json>'` or `--json -` on stdin.
 - A tool that declares a shell form prints like the command it resembles, the

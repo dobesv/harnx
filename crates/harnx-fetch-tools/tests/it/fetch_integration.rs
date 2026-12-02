@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use harnx_core::crypto::base64_decode;
 use harnx_fetch_tools::server::{FetchParams, FetchServer, YoutubeTranscriptParams};
 use harnx_fetch_tools::{FetchToolset, MAX_RESPONSE_BYTES};
-use harnx_toolset::Toolset;
+use harnx_toolset::{ToolInvokeError, Toolset};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -309,6 +308,59 @@ async fn html_markdown_text_and_json_happy_paths() {
 }
 
 #[tokio::test]
+async fn toolset_invoke_sends_json_header_list() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/headers"))
+        .and(header("x-fetch-test", "present"))
+        .and(header("accept", "text/plain"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let reply = FetchToolset::with_allow_private_ip(true)
+        .invoke(
+            "fetch_txt",
+            json!({
+                "url": format!("{}/headers", mock.uri()),
+                "headers": [
+                    {"name": "X-Fetch-Test", "value": "present"},
+                    {"name": "Accept", "value": "text/plain"},
+                ],
+            }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(reply["isError"], true, "{reply}");
+    assert!(reply.to_string().contains("ok"), "{reply}");
+}
+
+#[tokio::test]
+async fn toolset_invoke_rejects_duplicate_header_names_recoverably() {
+    // No mock server: the duplicate must be rejected before any request.
+    let result = FetchToolset::with_allow_private_ip(true)
+        .invoke(
+            "fetch_html",
+            json!({
+                "url": "http://127.0.0.1:9/never",
+                "headers": [
+                    {"name": "Accept", "value": "a"},
+                    {"name": "ACCEPT", "value": "b"},
+                ],
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    match result {
+        Err(ToolInvokeError::Recoverable(message)) => {
+            assert!(message.contains("duplicate header name"), "{message}")
+        }
+        other => panic!("expected recoverable error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn sends_custom_headers() {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
@@ -321,7 +373,7 @@ async fn sends_custom_headers() {
     let mut request = params(format!("{}/headers", mock.uri()));
     request
         .headers
-        .insert("x-fetch-test".to_owned(), "present".to_owned());
+        .push(("x-fetch-test".to_owned(), "present".to_owned()));
     let result = FetchServer::new(true)
         .fetch_html_impl(request)
         .await
@@ -459,7 +511,7 @@ async fn compatibility_and_smart_truncation_run_after_transform() {
     request.start_index = Some(2);
     request.max_length = Some(5);
     request.max_output_bytes = Some(4);
-    request.headers = HashMap::new();
+    request.headers = Vec::new();
     let output = FetchServer::new(true)
         .fetch_html_impl(request)
         .await
