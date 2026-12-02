@@ -68,6 +68,42 @@ The repeatable `--enable-tool <GLOB>` option applies across all modes:
 - In `--list-tools` mode, only matching tools are displayed.
 - In `--call-tool` mode, targeting an excluded tool is rejected before invocation: `error: tool '<name>' is excluded by --enable-tool`.
 
+## Message Patches
+
+Three repeatable, CLI-only options (no environment-variable equivalents) rewrite MCP messages with [jaq](https://github.com/01mf02/jaq) expressions. Use them to adapt a third-party server without changing it, for example to hide a parameter from the model and fill it in on every call. They apply in all three modes. Each flag can be given several times; the expressions run in order, each one getting the previous one's output.
+
+- `--tools-list-patch <JAQ>`: runs on the `tools/list` result page received from the server, before `--enable-tool` filtering, `outputSchema`/`timeout_secs` mapping, and registration.
+- `--tool-call-patch <JAQ>`: runs on the typed `CallToolRequestParams` harnx hands to `rmcp` (`{name, arguments?, _meta?, inputResponses?, requestState?}`) as the last step before sending, after the bridge has added `_meta` and MRTR fields for a resumed call. (`rmcp` may add SDK-owned metadata when sending.)
+- `--tool-result-patch <JAQ>`: runs on each completed `CallToolResult` before result limits, attachment retention, and conversion for harnx. MRTR `input_required` challenges and protocol errors aren't patched. A result patch may rewrite any field, including `isError`.
+
+Each expression sees only its message, in the MCP wire format (camelCase, e.g. `.inputSchema`, `.arguments`, `.content`). It must produce exactly one value, and that value must still parse as the same MCP message type; there's no other validation.
+
+Hide `subId` from the model and inject it on every call:
+
+```sh
+harnx-mcp-bridge \
+  --tools-list-patch '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)' \
+  --tool-call-patch '.arguments = ((.arguments // {}) + {subId: "my-subscription"})' \
+  -- my-mcp-server
+```
+
+Caveats and limits:
+
+- **`jaq` null-path assignment**: Unlike `jq`, `jaq` fails when assigning through a missing or `null` parent (`.arguments.subId = "x"` fails when a tool is called without `arguments`). Initialize missing parent objects with `// {}` first, as shown above.
+- **Blocking and renaming**: Dropping a tool in `--tools-list-patch` hides it from listings, while blocking a direct call is done with an erroring `--tool-call-patch` (for example, `if .name == "x" then error("blocked") else . end`). Renaming a tool in `--tools-list-patch` needs a matching `--tool-call-patch` to map `.name` back before calling the server.
+- **Trusted operator code**: Host-effect builtins (`env`, `now`, `debug`, `stderr`, `halt`, `halt_error`, `input`, `inputs`, `localtime`, `strflocaltime`, `strptime`), `$variables`, and `import`/`include` are disabled, and stages are bounded to `32` expressions per flag, `4,096` bytes per expression, `8 MiB` per document, and depth `128`, with no CPU or time bound.
+
+Failures:
+
+- An expression that doesn't compile makes the bridge exit non-zero before it starts the child.
+- A failing `--tools-list-patch` fails startup (or `--list-tools`).
+- A failing `--tool-call-patch` returns a recoverable tool error and the server is not called.
+- A failing `--tool-result-patch` returns a recoverable tool error in place of the result.
+
+Error messages name the flag, which expression failed (`--tool-call-patch patch 1 of 2 failed during evaluation`) and the kind of failure only. They never include message contents such as arguments or results, since those may hold user data or credentials. Call and result patch failures are also logged as warnings with the same text and the configured server name. The requested tool name isn't logged, since the caller chose it and nothing has checked it.
+
+Patches aren't a secret channel. Expressions, including any literal values in them, can show up in the process argv (visible to `ps` and in tool-server config), in worker diagnostics that print a server's command line, and in `rmcp` trace logs of the patched messages. Don't put credentials or other secrets in patches.
+
 ## Child Environment and Isolation
 
 - **NATS Environment Stripping**: `harnx-mcp-bridge` strips `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL`, and `HARNX_NATS_TOKEN` from the child process environment before spawning. If the child process itself requires NATS connectivity (e.g., a native Harnx toolset server running in stdio mode), pass those variables explicitly to the child command:
