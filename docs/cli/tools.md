@@ -181,10 +181,10 @@ All bridge options must precede the `--` separator. The command and arguments th
 
 ```sh
 # List tools advertised by an external MCP server
-harnx-mcp-bridge --list-tools [--enable-tool <glob>] [--name <server-name>] -- <command> [args...]
+harnx-mcp-bridge --list-tools [--enable-tool <glob>] [--tools-list-patch <jaq> ...] [--name <server-name>] -- <command> [args...]
 
 # Invoke a tool directly
-harnx-mcp-bridge --call-tool <tool-name> [--tool-args <json-object>] [--enable-tool <glob>] [--name <server-name>] -- <command> [args...]
+harnx-mcp-bridge --call-tool <tool-name> [--tool-args <json-object>] [--enable-tool <glob>] [--tools-list-patch <jaq> ...] [--tool-call-patch <jaq> ...] [--tool-result-patch <jaq> ...] [--name <server-name>] -- <command> [args...]
 ```
 
 ### Options
@@ -193,6 +193,7 @@ harnx-mcp-bridge --call-tool <tool-name> [--tool-args <json-object>] [--enable-t
 - **`--call-tool <name>`**: Starts the wrapped server, invokes the named tool with arguments, prints the full JSON result to stdout, and exits. Incompatible with `--list-tools`.
 - **`--tool-args <json-object>`**: Arguments for the tool call as a JSON object (for example, `'{"timezone": "UTC"}'`). Defaults to `{}` if omitted. Requires `--call-tool`.
 - **`--enable-tool <glob>`**: Repeatable filter pattern. When specified, only matching tools can be registered, listed, or called. If `--call-tool` targets an excluded tool, execution is rejected before invocation.
+- **`--tools-list-patch <jaq>`**, **`--tool-call-patch <jaq>`**, **`--tool-result-patch <jaq>`**: Repeatable, CLI-only `jaq` expressions (no env-var equivalents) applied in order to `tools/list` results, outgoing `tools/call` params, and completed `tools/call` results across NATS serving, `--list-tools`, and `--call-tool`. See [Patching MCP Messages](../configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch).
 - **`--name <server-name>`**: Server name. Required when serving over NATS; optional for standalone inspection and invocation (defaults to `mcp-diagnostic`).
 
 ### Argument Validation and Quoting

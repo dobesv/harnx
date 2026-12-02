@@ -19,3 +19,8 @@ args:
   - x-pendo-integration-key
   - --token-scheme
   - ''
+  # Optional: hide `subId` from tool schemas and inject a fixed subscription ID on calls.
+  # - --tools-list-patch
+  # - '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)'
+  # - --tool-call-patch
+  # - '.arguments = ((.arguments // {}) + {subId: "<SUB_ID>"})'

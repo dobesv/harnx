@@ -1,7 +1,7 @@
 //! Catalog notifications publish registrations only after a successful catalog CAS.
 
 use super::{filter_reserved, Lifecycle, Superseded, CAS_ROUNDS};
-use crate::native::pool::list_all_tools;
+use crate::native::pool::{list_all_tools, PoolClient};
 use anyhow::{anyhow, Result};
 use harnx_credentials::Principal;
 
@@ -32,10 +32,23 @@ impl Lifecycle {
         if credential.record.connection_id != connection_id {
             return Ok(()); // stale notification; a newer connection owns this
         }
+        let (tools, mrtr_capable) = self.list_user_tools(&client).await?;
+        self.republish_catalog(principal, connection_id, tools, mrtr_capable)
+            .await
+    }
+
+    /// List the upstream's tools through `--tools-list-patch` and drop any
+    /// that collide with reserved management names. Also reports whether
+    /// the session negotiated MRTR.
+    pub(super) async fn list_user_tools(
+        &self,
+        client: &PoolClient,
+    ) -> Result<(Vec<rmcp::model::Tool>, bool)> {
         let mrtr_capable = client
             .negotiated
-            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        let tools = list_all_tools(&client.peer).await?;
+            .as_ref()
+            .is_some_and(|version| *version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let tools = list_all_tools(&client.peer, &self.config.message_patches).await?;
         let (tools, skipped) = filter_reserved(tools);
         for name in skipped {
             log::warn!(
@@ -43,8 +56,7 @@ impl Lifecycle {
                 self.config.server_name
             );
         }
-        self.republish_catalog(principal, connection_id, tools, mrtr_capable)
-            .await
+        Ok((tools, mrtr_capable))
     }
 
     pub(super) async fn republish_catalog(
