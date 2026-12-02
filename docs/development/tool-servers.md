@@ -36,6 +36,47 @@ default) must return its first execution_id-bearing response instead of expiring
 60 s backstop. Direct stdio clients that ignore unknown `_meta` keys are unaffected.
 See `crates/harnx-mcp-bridge/README.md#request-timeout-policy`.
 
+### MCP message patches and hardened jaq
+
+Operator-supplied JSON patches on peer or untrusted data (`--spec-patch` in
+`harnx-openapi-tools` and `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
+on `harnx-mcp-bridge` and `harnx-mcp-remote`) use `harnx-jaq-patch` (which has
+no `harnx-*` dependencies), not `harnx_core::jaq`. `harnx_core::jaq` uses
+`unwrap_valr` (which calls `std::process::exit` on `halt`), leaves host
+builtins and `fromjson` unbounded, and quotes expressions and inputs in error text.
+
+Invariants in `harnx-jaq-patch` and the MCP adapters:
+
+- **Depth and `serde_json` recursion**: `serde_json` caps parse recursion at 128
+  by default. `val_to_json` (`crates/harnx-jaq-patch/src/run.rs`) enables
+  `unbounded_depth` / `disable_recursion_limit()` so depth-128 outputs still
+  convert; this is safe only because `bounded_val_to_json` measures `jaq_json::Val`
+  depth iteratively via `val_depth` (`val_depth.rs`) first.
+- **Iterative `Val` teardown and iterator drop order**: Deep `Val` trees overflow
+  the stack on recursive `Drop`, so rejected or extra outputs are freed with
+  `drop_flat`. In `single_output` (`run.rs`), drop the jaq output iterator
+  *before* calling `drop_flat` on held outputs: `foreach` accumulators and comma
+  branches keep aliases inside the iterator, so `Rc::try_unwrap` in `drop_flat`
+  cannot free the tree until the iterator releases its references.
+- **Bounded `fromjson`**: `jaq-json`'s `parse_many` resumes after a syntax error
+  from wherever the lexer stopped (including inside what a depth pre-scan read
+  as a string after an invalid escape). `crates/harnx-jaq-patch/src/fromjson.rs`
+  stops on the first parse error (`values_until_error`) and emits static error
+  text so the pre-scan cannot be bypassed and caught errors cannot echo input.
+- **Typed `rmcp` boundary and credential ordering**: Patches serialize and
+  deserialize harnx's typed `rmcp` structs at call sites rather than raw
+  JSON-RPC frames. Credential protections — native `redact_value`
+  (`crates/harnx-mcp-remote/src/native/toolset/transport.rs`) and proxy
+  `safe_tool_error` (`crates/harnx-mcp-remote/src/server.rs`) — must run on
+  the original upstream `CallToolResult` **before** `--tool-result-patch` (with
+  native redaction running again afterward).
+- **Sanitized failure logs**: Patch-failure warnings log only the sanitized
+  error and configured server name (`MCP server '<name>'`, or `remote MCP proxy`
+  in proxy mode), never the requested tool name, which is caller-chosen and
+  unchecked (proxy metrics likewise record `"unknown"` for rejected calls). See
+  [Patching MCP Messages](../configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch)
+  for user-facing limits and semantics.
+
 ## Tool Servers
 
 Native toolset servers are named `harnx-<noun>-tools` (e.g. `harnx-fs-tools`, `harnx-bash-tools`, `harnx-time-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-attachment-tools`). They run `harnx_toolset_server::run_toolset_main(toolset)` and default to NATS mode. For Streamable HTTP MCP mode, pass `--mcp-http`; `--host` defaults to `0.0.0.0` and `--port` selects the listening port. Default HTTP ports are:
