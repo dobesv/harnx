@@ -89,6 +89,7 @@ fn outcome(source: &str) -> BashOutcome {
         trace: vec![],
         trace_dropped: 0,
         first_failed: None,
+        vfs_files: Vec::new(),
         params: BashToolParams {
             max_output_bytes: Some(4096),
             ..Default::default()

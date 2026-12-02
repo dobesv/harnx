@@ -31,6 +31,7 @@ use crate::bash_inner::{
 use crate::config::BASH_TOOL_NAME;
 
 pub(crate) mod attachments;
+mod discarded_files;
 mod overflow;
 mod python_tools;
 mod shebang;
@@ -324,6 +325,9 @@ struct BashOutcome {
     /// First failed call of the run, kept separately from the trace so it
     /// survives trace retention (PR3 review F13).
     first_failed: Option<crate::bash_inner::InnerTraceEntry>,
+    /// Sorted files the script left in its in-memory filesystem, which the
+    /// run discarded.
+    vfs_files: Vec<String>,
     params: BashToolParams,
     aborted: bool,
     full_payload: bool,
@@ -390,6 +394,7 @@ impl BashOutcome {
             trace,
             trace_dropped,
             first_failed,
+            vfs_files: result.vfs_files,
             params,
             aborted,
             full_payload,
@@ -588,7 +593,10 @@ impl BashOutcome {
             total_bytes,
         })
         .unwrap_or_default();
-        let mut out = format!("```yaml\n{yaml}```\n");
+        // Appended by hand rather than serialized: each path must stay a
+        // one-line quoted scalar whatever characters the script put in it.
+        let discarded = discarded_files::discarded_files_yaml(&self.vfs_files);
+        let mut out = format!("```yaml\n{yaml}{discarded}```\n");
         out.push_str(&render_stream_block(
             "stdout",
             stdout.text,

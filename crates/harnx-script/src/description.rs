@@ -7,7 +7,7 @@ mod examples;
 
 const PURPOSE: &str = "Chain this agent's tool commands and process their results in one round trip. Worth it for loops, many calls, or filtering a large result down to what you need. For a single call, a tool that needs approval, or a result you want to read in full, call the tool directly if you have it.\n\n";
 
-const DIALECT: &str = "Dialect: in-process Bash (BashKit), not host Bash. Only tool commands reach host services, through their normal permissions and hooks; there is no host filesystem, network or other program. Each run gets a fresh in-memory filesystem, cwd /tmp; session media is read-only at /attachments/<media CID as given>. set -e is on, with the standard Bash exceptions and no pipefail unless you set it; use set +e to handle failures yourself (fatal errors still stop the script).\n\n";
+const DIALECT: &str = "Dialect: in-process Bash (BashKit), not host Bash. Only tool commands reach host services, through their normal permissions and hooks; there is no host filesystem, network or other program. Each run gets a fresh in-memory filesystem, cwd /tmp, discarded when the script exits; session media is read-only at /attachments/<media CID as given>. set -e is on, with the standard Bash exceptions and no pipefail unless you set it; use set +e to handle failures yourself (fatal errors still stop the script).\n\n";
 
 /// Every command named here is checked against the backend's builtins.
 const BUILTINS: &str = "Commands: the usual coreutils and text tools, including awk, sed, jq, yq, tomlq, rg, diff, patch, tar, zip, base64, sha256sum, bc and envsubst. Tool commands below win over a builtin of the same name.\n\n";
