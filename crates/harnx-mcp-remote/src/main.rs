@@ -98,6 +98,10 @@ fn log_startup(cli: &cli::Cli) {
 }
 
 async fn run(cli: &cli::Cli) -> anyhow::Result<()> {
+    // Compile the message patch flags first: a bad expression exits non-zero
+    // before metrics, healthz or any upstream connection.
+    let server = RemoteProxyServer::new(cli.clone())?;
+
     // Initialize metrics if configured via --metrics-addr or HARNX_METRICS_ADDR env.
     let flags = harnx_metrics::MetricsFlags {
         metrics_addr: cli.metrics_addr.clone(),
@@ -112,7 +116,6 @@ async fn run(cli: &cli::Cli) -> anyhow::Result<()> {
 
     log_startup(cli);
 
-    let server = RemoteProxyServer::new(cli.clone());
     let transport = rmcp::transport::stdio();
     let serve_ct = CancellationToken::new();
     let shutdown = harnx_nats_common::shutdown::cancel_token_on_shutdown_signal();

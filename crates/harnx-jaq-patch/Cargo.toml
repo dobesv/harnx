@@ -1,0 +1,19 @@
+[package]
+name = "harnx-jaq-patch"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hardened jaq evaluator for operator-supplied JSON patch pipelines"
+
+[dependencies]
+# jaq-json's string bytes type, named by the bounded `fromjson`.
+bytes.workspace = true
+jaq-core.workspace = true
+jaq-std.workspace = true
+jaq-json.workspace = true
+# `unbounded_depth`: outputs at the patch depth limit must not trip
+# serde_json's own 128-level recursion cap (see `run::val_to_json`).
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+thiserror.workspace = true

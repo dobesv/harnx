@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::authenticated_http::SafeHttpError;
 use crate::cli::Cli;
 use crate::client_handler::RemoteClientHandler;
+use crate::message_patches::{MessagePatchError, MessagePatches};
 use crate::transport::{build_client_credentials_transport, build_transport, UpstreamTransport};
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 
@@ -119,6 +120,32 @@ fn safe_tool_error() -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(SAFE_UPSTREAM_FAILURE)])
 }
 
+/// Log a failed message patch: flag, stage and failure kind only. The tool
+/// name is left out because the client chose it and nothing has checked it.
+fn log_patch_failure(message: &str) {
+    log::warn!("remote MCP proxy: {message}");
+}
+
+/// Tool error for a failed message patch, also logged.
+fn patch_failure(context: &str, error: MessagePatchError) -> CallToolResult {
+    let message = format!("{context}: {error}");
+    log_patch_failure(&message);
+    CallToolResult::error(vec![ContentBlock::text(message)])
+}
+
+/// Metric label for a call the call patch rejected before it reached the
+/// upstream. The requested name is client-chosen and was never checked
+/// against anything, so it would be an unbounded label; this matches the
+/// label other harnx servers give tools they don't know.
+const REJECTED_CALL_METRIC_TOOL: &str = "unknown";
+
+/// A call the call patch rejected. It never reached the upstream, so it is
+/// counted under [`REJECTED_CALL_METRIC_TOOL`], not the requested name.
+fn rejected_call(started: Instant, error: MessagePatchError) -> CallToolResult {
+    harnx_metrics::record_tool_call(REJECTED_CALL_METRIC_TOOL, false, started.elapsed());
+    patch_failure("tool call not sent", error)
+}
+
 fn tool_call_succeeded(result: &Result<CallToolResult, ErrorData>) -> bool {
     result
         .as_ref()
@@ -127,17 +154,21 @@ fn tool_call_succeeded(result: &Result<CallToolResult, ErrorData>) -> bool {
 
 pub struct RemoteProxyServer {
     cli: Cli,
+    patches: MessagePatches,
     connection: Mutex<Option<RunningService<RoleClient, RemoteClientHandler>>>,
     shutdown: CancellationToken,
 }
 
 impl RemoteProxyServer {
-    pub fn new(cli: Cli) -> Self {
-        Self {
+    /// Compiles the message patch flags; an invalid expression fails here,
+    /// before any upstream connection is attempted.
+    pub fn new(cli: Cli) -> Result<Self, harnx_jaq_patch::PipelineCompileError> {
+        Ok(Self {
+            patches: MessagePatches::from_flags(&cli)?,
             cli,
             connection: Mutex::new(None),
             shutdown: CancellationToken::new(),
-        }
+        })
     }
 
     /// Whether client-credentials proxy mode is selected. This mode changes
@@ -289,9 +320,17 @@ impl ServerHandler for RemoteProxyServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let peer = self.ensure_connected().await?;
-        peer.list_tools(request)
+        let page = peer
+            .list_tools(request)
             .await
-            .map_err(|err| self.proxy_error(err))
+            .map_err(|err| self.proxy_error(err))?;
+        // Each page is patched on its own and forwarded with its patched
+        // cursor; the client drives pagination.
+        self.patches.tools_list(page).map_err(|error| {
+            let message = format!("tools/list page rejected: {error}");
+            log_patch_failure(&message);
+            ErrorData::internal_error(error.to_string(), None)
+        })
     }
 
     async fn call_tool(
@@ -344,9 +383,13 @@ impl RemoteProxyServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let peer = self.ensure_connected().await?;
         let tool_name = request.name.clone();
         let started = Instant::now();
+        let request = match self.patches.tool_call(request) {
+            Ok(request) => request,
+            Err(error) => return Ok(rejected_call(started, error)),
+        };
+        let peer = self.ensure_connected().await?;
         // `peer	call_tool` returns `Result<CallToolResult, ServiceError>`. The Ok path
         // includes remote CallToolResults where `is_error==true`, which correctly
         // propagates to callers. The Err path (transport/lifecycle failures) is mapped
@@ -365,6 +408,13 @@ impl RemoteProxyServer {
             }
             other => other,
         };
+        // The result patch sees the message after the safe-error decision
+        // above, which keys on the upstream's original `isError`.
+        let result = result.map(|result| {
+            self.patches
+                .tool_result(result)
+                .unwrap_or_else(|error| patch_failure("upstream tool result rejected", error))
+        });
         // mcp-remote is stdio-only; without a cached list, labels follow the upstream tool namespace.
         harnx_metrics::record_tool_call(
             &tool_name,
@@ -514,11 +564,10 @@ mod tests {
     }
 
     fn proxy_for_url(url: &str) -> Arc<RemoteProxyServer> {
-        Arc::new(RemoteProxyServer::new(Cli::parse_from([
-            "harnx-mcp-remote",
-            "--url",
-            url,
-        ])))
+        Arc::new(
+            RemoteProxyServer::new(Cli::parse_from(["harnx-mcp-remote", "--url", url]))
+                .expect("no patch flags"),
+        )
     }
 
     async fn accept_stalled_handshake(listener: &TcpListener) -> TcpStream {
@@ -678,5 +727,50 @@ mod tests {
         assert!(peer.is_transport_closed());
         assert!(proxy.connection.lock().await.is_none());
         proxy.shutdown_remote().await.unwrap();
+    }
+
+    /// A rejected call's requested name is client-chosen and unchecked; the
+    /// metric labels it with the fixed value so it can't grow cardinality.
+    #[test]
+    fn rejected_call_metric_uses_the_fixed_tool_label() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let cli = Cli::parse_from([
+            "harnx-mcp-remote",
+            "--url",
+            "http://127.0.0.1:1/mcp",
+            "--tool-call-patch",
+            "error(\"no\")",
+        ]);
+        let patches = crate::message_patches::MessagePatches::from_flags(&cli).expect("compile");
+        let client_name = "client-chosen-name-5521";
+        let error = patches
+            .tool_call(CallToolRequestParams::new(client_name))
+            .expect_err("the patch rejects every call");
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let result =
+            metrics::with_local_recorder(&recorder, || rejected_call(Instant::now(), error));
+        assert_eq!(result.is_error, Some(true));
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted_as_error = snapshot.iter().any(|(key, ..)| {
+            key.key().name() == harnx_metrics::TOOL_CALLS_TOTAL
+                && key
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == "status" && label.value() == "error")
+        });
+        assert!(counted_as_error, "the rejected call is counted as an error");
+        for (key, ..) in snapshot {
+            let labels: Vec<_> = key
+                .key()
+                .labels()
+                .filter(|label| label.key() == "tool")
+                .map(|label| label.value().to_owned())
+                .collect();
+            assert_eq!(labels, [REJECTED_CALL_METRIC_TOOL], "{key:?}");
+        }
     }
 }
