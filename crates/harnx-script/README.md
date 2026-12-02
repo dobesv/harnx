@@ -404,14 +404,21 @@ kebab-case; returned JSON keeps the schema's original property names. For exampl
 | string, number, integer | `--key value` or `--key=value` |
 | boolean | `--key` / `--no-key` (no value) |
 | array of scalars | repeat `--key value`; boolean items use `true` / `false` |
-| nullable scalar or scalar array (`type: [T, "null"]`, `nullable: true`, `anyOf` of one type and null) | same as the non-null type; `null` only through `--json` |
+| array (or nullable array) of objects whose only properties are `name` and `value`, both required strings | repeat `--key NAME=value`, split at the first `=`. A value without `=`, or an empty name, is a usage error; repeated names are passed to the tool. Help shows `[--key <name=value>]...` |
+| nullable scalar, scalar array or `{name, value}` array (`type: [T, "null"]`, `nullable: true`, `anyOf` of one type and null) | same as the non-null type; `null` only through `--json` |
 | object, complex array, reference, union of two or more non-null types, untyped | `--key '<json>'` |
 
 `--json '<object>'` supplies a base object using original property names.
 `--json -` (also `--json=-`) reads that object from stdin. Stdin is otherwise
 ignored. Flags override the base regardless of ordering. Repeated array flags
-replace a base array, then append in argument order. Last scalar flag and last
+(including `NAME=value` flags) replace a base array, then append in argument order. Last scalar flag and last
 `--json` win. Overrides replace whole values, not nested keys.
+
+The `NAME=value` rule looks only at the item's declared properties and
+`required` list. It ignores `additionalProperties`, so an open item schema with
+just `name` and `value` gets the shorthand too; use `--json` to send extra
+fields. An item with any third property, a non-string field or an optional
+`value` keeps the `--key '<json>'` form.
 
 Numbers use JSON numeric syntax, including decimal points and exponents. Integers
 must fit signed or unsigned 64-bit storage and have no decimal point or exponent

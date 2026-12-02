@@ -646,6 +646,68 @@ mod tests {
         assert_eq!(observation(&waited).branch(), Some("feature"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn env_list_and_legacy_map_reach_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let toolset = test_toolset(
+            vec![root.path().to_path_buf()],
+            sandbox_config(false),
+            false,
+        )
+        .await;
+        for env in [
+            json!([{"name": "GREETING", "value": "a=b"}]),
+            json!({"GREETING": "a=b"}),
+        ] {
+            let result = toolset
+                .invoke(
+                    "exec",
+                    json!({
+                        "command": "printf 'got:%s' \"$GREETING\"",
+                        "working_dir": root.path(),
+                        "env": env,
+                    }),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("got:a=b"), "{env}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_invalid_env_names_are_recoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let toolset = test_toolset(
+            vec![root.path().to_path_buf()],
+            sandbox_config(false),
+            false,
+        )
+        .await;
+        let bad = [
+            json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]),
+            json!([{"name": "A=B", "value": "1"}]),
+            json!([{"name": "", "value": "1"}]),
+        ];
+        for tool in ["exec", "spawn"] {
+            for env in &bad {
+                let result = toolset
+                    .invoke(
+                        tool,
+                        json!({"command": "true", "working_dir": root.path(), "env": env}),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(ToolInvokeError::Recoverable(_))),
+                    "{tool} {env}: {result:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn rejects_unknown_tool() {
         let root = tempfile::tempdir().unwrap();

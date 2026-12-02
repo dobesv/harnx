@@ -8,6 +8,9 @@
   progress handles, publication, bounds, or final snapshots.
 - Read [script results](../../docs/development/script-tools.md) for output mappings
   and structured-result capabilities.
+- For strict-compatible `{name, value}` list parameters with legacy map
+  compatibility and value-free errors, use `src/name_value.rs`
+  ([tool parameter schemas](../../docs/development/providers.md#tool-parameter-schemas)).
 
 Keep shared tool infrastructure lightweight; storage operations belong in
 `harnx-blob-store`, without introducing a runtime dependency.

@@ -43,4 +43,12 @@ In a `bash` tool script, all six fetch tools print the page text on stdout, so `
 
 Every tool accepts `url`, `headers`, `proxy`, `max_length`, `start_index`, `head_lines`, `tail_lines`, and `max_output_bytes`. `fetch_youtube_transcript` also accepts `lang` (default `en`).
 
+`headers` is a list of `{name, value}` string entries (both required, no other keys), which lets OpenAI strict mode send the tools strict:
+
+```json
+{"url": "https://example.com/api", "headers": [{"name": "Accept", "value": "application/json"}, {"name": "X-Api-Key", "value": "secret"}]}
+```
+
+Names are unique ignoring case; a repeated name, an invalid header name or an invalid value is a recoverable tool error. Omitting `headers`, `null` and `[]` all send no extra headers. The older `{"Accept": "application/json"}` map is still accepted on input but is not in the published schema.
+
 `max_length` (default 131072 characters) and `start_index` preserve upstream compatibility and run first. Smart truncation then keeps 250 head lines and 750 tail lines within a 131072-byte (128 KiB) budget, with per-line clipping off by default. Set `max_length` to `0` to disable the compatibility character limit; the smart truncation limits still apply. Responses are always capped at 10 MiB before transformation and requests have a 30-second deadline.
