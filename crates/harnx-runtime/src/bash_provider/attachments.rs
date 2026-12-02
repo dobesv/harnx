@@ -65,6 +65,14 @@ impl NatsAttachmentFetcher {
 #[async_trait]
 impl AttachmentFetcher for NatsAttachmentFetcher {
     async fn fetch(&self, cid: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
+        Ok(self.fetch_with_type(cid, max_bytes).await?.0)
+    }
+
+    async fn fetch_with_type(
+        &self,
+        cid: &str,
+        max_bytes: u64,
+    ) -> io::Result<(Vec<u8>, Option<String>)> {
         let url = parse_media(cid)?;
         // Match attachment_read/resolve: explicit canonical CIDs on this broker,
         // including shared cross-session references. Storage owner keys are not
@@ -74,14 +82,14 @@ impl AttachmentFetcher for NatsAttachmentFetcher {
             .await
             .map_err(storage_error)?
             .ok_or_else(|| missing(cid))?;
-        let (bytes, _) = harnx_blob_store::media::get_media_bounded(&store, &url, max_bytes)
+        let (bytes, mime) = harnx_blob_store::media::get_media_bounded(&store, &url, max_bytes)
             .await
             .map_err(storage_error)?
             .ok_or_else(|| missing(cid))?;
         if let Err(error) = touch_activity(&self.jetstream, &url.owner()).await {
             log::debug!("activity touch failed during script attachment read: {error:#}");
         }
-        Ok(bytes)
+        Ok((bytes, Some(mime)))
     }
 
     async fn size(&self, cid: &str) -> io::Result<Option<u64>> {
