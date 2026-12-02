@@ -36,7 +36,7 @@ In a `bash` tool script, all six fetch tools print the page text on stdout, so `
 
 - Notes go to stderr as `<tool>: <note>`: how many characters remain after the printed text and the `start_index` that continues exactly where it stopped (counted after the byte cap, so it follows what the script received, whether `max_length` or the byte cap cut it), the byte cap that cut the text (`max_output_bytes`, default 131072, whole lines from the start), and for `fetch_json` a warning that a cut preview is not valid JSON. `head_lines` and `tail_lines` are ignored in a script, with a note saying so (`fetch_markdown: tail_lines is ignored in a script; pipe to tail`).
 - A non-2xx status, a blocked address and the other failures are errors: nothing on stdout, the message on stderr, exit 1.
-- A fetched image becomes a line `[attachment: <cid> (<mime>, <size>)] path=/attachments/<cid>`, and the bytes are readable at that path.
+- A fetched image becomes a line `[attachment: <cid> (<mime>, <size>)] path=/attachments/<cid>`, and the bytes are readable at that path. If that line reaches the script's stdout and the script exits 0, the model is shown the image; redirect or capture the output to keep it out (see [Showing images to the model](../harnx-script/README.md#showing-images-to-the-model)).
 - `-o json` prints `text`, `notes`, `url`, `final_url` and `content_type`.
 
 ## Parameters

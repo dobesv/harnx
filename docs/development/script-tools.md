@@ -111,6 +111,40 @@ command (`harnx call bash`, `.call bash`) also gets `stdout`, `stderr` and
 `trace` as fields. Code that renders or inspects a model round's `bash` result
 has to read `content`.
 
+`content[0]` is always the text report. A successful run (status `ok`, exit
+code 0) can add image blocks after it:
+`{"type":"resource_link","uri":"cid:media:<cid>","mimeType":"image/<x>"}`,
+one per inner-call image whose marker line appeared on the script's captured
+stdout (`crates/harnx-runtime/src/bash_provider/images.rs`; user rules in
+[harnx-script's README](../../crates/harnx-script/README.md#showing-images-to-the-model)).
+`harnx-engine/src/media.rs` hydrates them like any tool-result image, so the
+session log holds only the reference. Code that wants the report reads
+`content[0].text` and must not assume `content` has one element; code that
+counts or renders blocks should expect links. A failed run never has them,
+and neither does an operator command (`full_payload`), which matches no
+markers at all.
+The candidates come from what each inner call returned to the script
+(`InnerCallRun::image_candidates`, registered after `classify_output`), not
+from everything the media pass rewrote. `InnerMedia::prepare` returns
+in-memory `StoredBlock` provenance (never serialized) so `returned_images`
+can distinguish blocks written by this run's `MediaStore` from look-alike
+tool text, while pass-through markers use
+`harnx_script::commands::{is_assistant_visible, media_block_marker}` to stay
+aligned with command rendering. Pass-through `cid:media:` resolution runs
+inside `BashOutcome::prepare`'s parent-abort `select!` race
+(`discard_resolution` on abort), bounded-fetches through
+`AttachmentFetcher::fetch_with_type` to verify stored MIME rather than link
+claims (fetches and re-stores share one `LINK_RESOLUTION_TIMEOUT`, 30 s,
+`timeout_at` deadline from the start of resolution, because the byte bound
+doesn't stop a stalled stream; once it passes, the in-flight link and every
+later link count as `Drops::deadline` with one aggregate `warn!`, and later
+links are never fetched), dedupes against the data-URL SHA-256 digest
+before limit checks, and
+re-stores through `MediaStore::store` so raw-byte or cross-session CIDs
+hydrate cleanly. The links' serialized size is taken off `max_output_bytes`
+before the report is built, in every report mode. Interrupted-call replay
+(`replay_tool_call`) stays text-only.
+
 A script that runs to a non-zero `exit` comes back as status `error` with no
 `error` text; status `ok` always means exit code 0. Only a failure of the run
 itself (a resource limit, a timeout, a cancel, a fatal inner call) carries
