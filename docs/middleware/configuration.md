@@ -29,7 +29,14 @@ middleware:
   - name: label-bash
     match: '^bash_exec$'
     bash: |
-      args=$(tool_input | jq '.arguments | .env = ((.env // {}) + {"MIDDLEWARE_LABEL":"reviewed"})')
+      args=$(tool_input | jq '
+        .arguments
+        | .env = (
+            (((.env // []) | (if type == "object" then to_entries | map({name: .key, value: .value}) else . end))
+              | map(select(.name != "MIDDLEWARE_LABEL")))
+            + [{"name": "MIDDLEWARE_LABEL", "value": "reviewed"}]
+          )
+      ')
       result=$(next --id run "$args")
       respond "$(echo "$result" | jq '.output.reviewed = true')"
     tools: []
@@ -69,3 +76,17 @@ file — replaces the earlier entry without moving its position. A later
 name is an error, as are duplicate names within one file. The same name across
 tool-server files follows the replacement rule, so packages shipping the same
 middleware (for example `proxy-auth` on `bash`) resolve to a single chain entry.
+
+### Bash env is a name/value list
+
+Middleware sees tool arguments as the caller sent them, before the bash server
+decodes them. `bash_exec` and `bash_spawn` declare `env` as a list of
+`{"name": ..., "value": ...}` objects, so model calls now arrive with that list
+form. Recorded calls and older middleware can still send the legacy
+`{"NAME": "value"}` map, and `env` may be missing or `null`. Middleware written
+for the map form (jq `(.env // {}) + {...}`, Python `env.update(...)` or
+`dict(env)`) breaks on the list: convert a map to entries, then add or replace
+entries by `name`, as the example above and the
+[shipped proxy-auth script](../../packages/coding/middleware/proxy-auth.py) do.
+The bash server rejects a name given twice, so remove an existing entry before
+appending a replacement.
