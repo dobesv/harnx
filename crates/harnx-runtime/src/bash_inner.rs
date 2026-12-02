@@ -49,6 +49,9 @@ use harnx_script::commands::{error_text, is_mcp_error};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
+mod images;
+pub(crate) use images::is_image_mime;
+pub use images::{ImageCandidate, ImageCandidates, ImageSource, MAX_IMAGE_CANDIDATES};
 pub(crate) mod media;
 mod progress;
 pub use progress::{
@@ -241,6 +244,37 @@ impl InnerCallExecutor {
         tool_round: Option<u64>,
         observer: Option<Arc<dyn InnerCallObserver>>,
     ) -> InnerCallRun {
+        let mut ctx = outer.fork_for_inner_calls(self.fork_options(tool_round, &observer));
+        if let Some(limit) = &self.payload_limit {
+            limit.guard_dispatch(&mut ctx);
+        }
+
+        InnerCallRun {
+            ctx,
+            media: None,
+            sink: current_agent_event_sink(),
+            allowed: Arc::clone(&self.allowed),
+            max_calls: self.max_calls,
+            payload_limit: self.payload_limit.clone(),
+            semaphore: Arc::new(Semaphore::new(self.max_concurrent)),
+            observer: observer.clone(),
+            next_start_seq: AtomicU64::new(0),
+            issued: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
+            trace: Mutex::new(Vec::new()),
+            dropped_trace_entries: AtomicUsize::new(0),
+            first_failed: Mutex::new(None),
+            images: Mutex::new(ImageCandidates::default()),
+        }
+    }
+
+    /// Fork options whose UI emitters feed `observer` instead of the outer
+    /// context's emitters.
+    fn fork_options(
+        &self,
+        tool_round: Option<u64>,
+        observer: &Option<Arc<dyn InnerCallObserver>>,
+    ) -> InnerToolEvalOptions {
         // The fork replaces the outer UI emitters with collectors that feed
         // the observer; the trace is recorded from `call` itself so it also
         // covers pre-admission rejections.
@@ -272,7 +306,7 @@ impl InnerCallExecutor {
                 observer.progress(call_id, patch);
             }
         });
-        let mut ctx = outer.fork_for_inner_calls(InnerToolEvalOptions {
+        InnerToolEvalOptions {
             providers: self.providers.clone(),
             tool_round,
             emit_tool_call_fn,
@@ -280,26 +314,6 @@ impl InnerCallExecutor {
             emit_tool_blocked_fn,
             emit_tool_update_fn,
             structured_results: self.structured_results,
-        });
-        if let Some(limit) = &self.payload_limit {
-            limit.guard_dispatch(&mut ctx);
-        }
-
-        InnerCallRun {
-            ctx,
-            media: None,
-            sink: current_agent_event_sink(),
-            allowed: Arc::clone(&self.allowed),
-            max_calls: self.max_calls,
-            payload_limit: self.payload_limit.clone(),
-            semaphore: Arc::new(Semaphore::new(self.max_concurrent)),
-            observer: observer.clone(),
-            next_start_seq: AtomicU64::new(0),
-            issued: AtomicUsize::new(0),
-            attempts: AtomicUsize::new(0),
-            trace: Mutex::new(Vec::new()),
-            dropped_trace_entries: AtomicUsize::new(0),
-            first_failed: Mutex::new(None),
         }
     }
 }
@@ -442,6 +456,9 @@ pub struct InnerCallRun {
     /// its row, so `failed_call` reports the true first failure (PR3 review
     /// F13).
     first_failed: Mutex<Option<InnerTraceEntry>>,
+    /// Images inner calls returned to the script, by marker line. Separate
+    /// from the trace and bounded by [`MAX_IMAGE_CANDIDATES`].
+    images: Mutex<ImageCandidates>,
 }
 
 impl InnerCallRun {
@@ -475,6 +492,35 @@ impl InnerCallRun {
             .lock()
             .expect("first failure lock")
             .clone()
+    }
+
+    /// Images inner calls returned to the script so far, keyed by the exact
+    /// marker line the script sees for each. Read it after the run to find
+    /// which markers reached stdout.
+    pub fn image_candidates(&self) -> ImageCandidates {
+        self.images().clone()
+    }
+
+    fn images(&self) -> std::sync::MutexGuard<'_, ImageCandidates> {
+        self.images.lock().expect("image candidates lock")
+    }
+
+    fn register_images(&self, outcome: &InnerOutcome, stored: &[media::StoredBlock]) {
+        self.images()
+            .register_all(images::returned_images(outcome, stored));
+    }
+
+    /// Store the call's media, classify it for the script, and register the
+    /// images the script receives. Registration follows classification so
+    /// anything it drops is never a candidate.
+    async fn settle(
+        &self,
+        evaluated: anyhow::Result<EvaluatedInnerCall>,
+    ) -> (InnerOutcome, InnerTraceStatus, u64) {
+        let (evaluated, stored) = self.prepare_media(evaluated).await;
+        let (outcome, status, bytes) = classify_evaluation(evaluated);
+        self.register_images(&outcome, &stored);
+        (outcome, status, bytes)
     }
 
     /// Evaluate the call, reporting into the run's sink when it has one.
@@ -551,8 +597,7 @@ impl InnerCallRun {
 
         // Keep the concurrency permit and cancellation guard until durable
         // media writes finish, so a completed command can read its path at once.
-        let evaluated = self.prepare_media(evaluated).await;
-        let (outcome, status, bytes) = classify_evaluation(evaluated);
+        let (outcome, status, bytes) = self.settle(evaluated).await;
 
         // Normal completion: disarm the guard, then record the final row.
         let start = cancel_guard
