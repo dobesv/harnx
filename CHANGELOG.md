@@ -5,6 +5,84 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.36.2 (2026-12-02)
+
+### Features
+
+- render shared server instructions once per request (#3110)
+- add Tree-sitter outlines and targeted source reads (#3115)
+- bash tool takes env for passing text into a script (#3125)
+- stop re-fetching large results after every compaction (#3138)
+- support JSON and YAML structural reads (#3142)
+- make the implementers a model ladder (#3139)
+- support outlines and selected source reads (#3152)
+- validate review inputs and structured findings (#3169)
+- offer bounded outlines for oversized tool output (#3175)
+- script tools can declare their result fields (#3181)
+- account for every model request in trace spans (#3145)
+- add bounded outlines and selected source reads (#3186)
+- bound review groups and resolve scoped guidance (#3185)
+- honour first-line shebangs in script-mode bash tool (#3203)
+- Read outlines and original sections, symbols, or JSON/YAML blocks from text session attachments and rendered plans with `attachment_read`. Use MIME language detection or an explicit language hint, content-bound IDs, and bounded outline/selection paging. Filesystem and attachment reads share the same structural navigation engine.
+- Automatically offer bounded, actionable outlines for oversized model-facing file, text attachment and command output when the format is recognizable. Use `on_overflow: head_tail` for ordinary truncation or `outline` for an explicit outline preference. Explicit selections and script reads keep their existing behavior. Command outlines navigate retained originals without rerunning commands.
+- Compaction summaries keep more of what tool results said, so agents have less reason to read the same files again after each compaction. The summarizer now sees the text each tool result gave the model (up to 32,000 characters per result; the oldest results are still dropped when the summarizer's own window is full) instead of the one-line summary written for the person watching, and the compaction prompts ask it to keep what those results showed. History reads no longer get "unchanged result" pointers, which nested. Agents can set a default `compress_threshold` in their front matter; a session override still wins, and the threshold stays capped at 90% of the model's input limit. Pantheon's research agents (Pytheas, Librarian, Zosimus, Oracle) and its 12 review Muses default to 800,000 tokens, and the other agents to 200,000.
+- Navigate JSON and YAML with fs_read outlines and exact JSON Pointer block selection. Bundled grammars expose mapping keys, sequence indices, value kinds and source ranges without scalar values in signatures. Selections retain source formatting and comments, duplicate keys require disambiguation, and YAML document streams, literal aliases and unsupported mapping keys have explicit behavior.
+- The script-mode `bash` tool takes `env`, a list of `{name, value}` pairs exported into the script before it runs, so a model can pass a long prompt or file content to a script as `"$NAME"` (or `os.getenv("NAME")` in Python) without shell escaping, and its call row shows the script with only each variable's name and size.
+- The script-mode `bash` tool now honours a shebang on the script's first line. `#!/usr/bin/env python3` (or `python3`/`python`, directly or through `env`, including `env -S`) runs the whole script as Python in the embedded interpreter, with `tools`, the `env` parameter and traceback line numbers working as they do for `python3 <<'PY'`. A `bash` or `sh` shebang, or none, runs as Bash as before. Any other interpreter is refused with a recoverable error before the script runs.
+- A `bash` script can now show an image to the model by printing it. When an inner tool call such as `fs_read` or `fetch_markdown` returns an image and its `[attachment: …]` marker line reaches the script's stdout, and the script exits 0, the `bash` result carries the image after the text report, as a direct `fs_read` would. Redirecting or capturing the output (`> /dev/null`, `$(…)`, `-o json`) keeps the image away from the model. Up to 8 images per run, 5 MiB each and 20 MiB in total; a failed script shows none, and the report says how many weren't shown.
+- Browse a bounded chronological outline of the active session's archived history, then read an entry or outline/select an explicitly addressed message or tool-result field. History IDs bind session identity and the exact call projection; source continuations preserve original text and fit the full model/script response budget.
+
+#### Navigate Markdown, Rust, TypeScript/TSX and Python with fs_read outlines and targeted section/symbol reads.
+
+Outlines expose bounded hierarchies, signatures, source ranges and snapshot-bound identifiers. Selection includes Markdown subtrees and code documentation/attributes, reports ambiguous or stale references, and supports byte continuation. Grammars ship in the binary and indexes cache working-tree content. Agent discovery guidance uses structural navigation selectively while preserving mandatory instruction loading.
+
+#### Trace spans now account for every model request, streaming or not, so a local OTLP backend such as OpenObserve can total usage and cost per session, agent, model and call purpose.
+
+A new `llm_call` span covers each logical model call (a turn's reply, a title or a compaction summary), and each provider request inside it gets an `llm_request` span with its attempt number, the model actually used, its outcome, time to first output, the token usage the provider reported and the estimated cost. Streaming requests now record usage and cost too, and a request without reported usage, with only part of it, or with an incomplete price says so instead of showing zero or a full cost. When OTLP export is on, a frontend gives its local worker up to 3 seconds to flush spans when it exits, so one-shot `harnx prompt` runs no longer lose their traces. `harnx-mock-llm` scripts can report token usage per turn. See `docs/tracing.md` for the attributes and a direct-to-OpenObserve setup.
+
+#### Add repeatable `--tools-list-patch`, `--tool-call-patch`, and `--tool-result-patch` CLI flags to `harnx-mcp-bridge` and `harnx-mcp-remote` (native NATS and stdio proxy modes) so operators can rewrite MCP tool listings, calls, and results per message using hardened `jaq` expressions.
+
+Patches compile at startup with host-effect builtins, global variables, and imports disabled, enforce bounded expression/document sizes and depth, and report sanitized errors without quoting expressions or message values. Credential protections (native redaction and client-credentials proxy safe error replacement) run on the original upstream result before `--tool-result-patch`.
+
+#### Stop agents from fetching the same large tool results again after every compaction.
+
+`harnx_agent_session_history_read` now returns a bounded page (128 KiB by default, with `head_lines`, `tail_lines`, `max_output_bytes` and a continuation), where one call used to return every matching entry in full, and a `call_id` parameter reads one earlier call or result. Its `type` parameter is now `types`, a list, each entry's `text` is the log entry as YAML, and unknown parameters are rejected. After a compaction the summary lists the large results it removed with the arguments that read each one back. A large result the agent already had before a compaction is returned once more with a note and after that as a pointer to the earlier one, and a turn that keeps asking only for results it has been pointed to ends as a repetition stop. `loop_detection.repeated_results` turns the list, the pointers and the stop off, globally or per agent, and `harnx dump session --check-loop-detection` reports what they would have done to a stored session.
+
+#### A script tool can now describe its result for `bash` scripts. With `output: json`, `output_schema` lists the result's fields under `FIELDS (-o json)` in `help <tool>`, and `script_output` gives the tool's command a shell form (the field it prints, its stderr and its exit status), as native tools have. The new `output: mcp` lets a body print an MCP tool result: the model reads its `content`, and scripts read its `structuredContent`.
+
+Two changes to existing `output: json` tools called from the `bash` tool: Python now gets an array or a number as that value instead of its JSON text, and an object with a `content` or `structuredContent` key is treated as data, not as an MCP result.
+
+#### Render shared tool-server instructions once per model request and reduce repeated subagent tool documentation.
+
+Native tool servers can register a Jinja instruction template, rendered when their tools are selected directly or through Bash code mode. Subagent session tools share one delegation guide across all targets while retaining full CLI/MCP help, parameter contracts and target deadline guidance. Bash code mode uses the same mechanism for its language guide, and compaction estimates account for the compact definitions plus shared instructions.
+
+### Fixes
+
+- make reusable Responses instructions cache eligible (#3105)
+- don't read stdin when the prompt is given as arguments (#3134)
+- use provider counts for context budgets (#3141)
+- keep plan and file mutation results compact (#3156)
+- make review fixtures portable on Windows (#3182)
+- keep what tool results said so agents stop re-reading (#3189)
+- queue a session's fenced appends instead of racing them (#3214)
+- The `bash` tool report now lists files a script left in its in-memory filesystem under a `discarded_files` header (first five, long names shortened, plus a `discarded_files_omitted` count), and the tool description says that filesystem is discarded when the script exits.
+- Make reusable GPT-6.2 Responses instructions eligible for prompt caching by placing them first in developer input on first-party OpenAI and Codex endpoints. Preserve legacy and custom endpoint behavior, and add a `responses_instructions` compatibility override. Codex retains only a small required top-level fallback instead of duplicating the full prompt.
+- Plan mutations report a confirmation, document URL and line counts without echoing document content. File mutations default to a change summary for direct calls as well as scripts; request `diff: "full"` for the full diff.
+- The fetch tools now take `headers` as a list of `{name, value}` entries, so OpenAI strict mode can send all six fetch tools strict. A header name given twice (ignoring case) is rejected as a recoverable error. The older `{name: value}` map is still accepted.
+- A turn that runs many tool calls in parallel no longer fails with "session log tail kept moving while appending". The worker now records the round's results one at a time instead of letting them race for the end of the session log, and finds where the log ends with one read instead of reading the whole session for every result.
+- `harnx prompt "text"` no longer hangs when stdin is a pipe nobody closes, as it is under agent shell tools, CI steps and `ssh`. Prompt arguments now leave stdin unread. Without arguments, harnx still reads the prompt from piped stdin, and says on stderr what it is waiting for if nothing arrives within five seconds.
+- Use provider-reported context tokens for automatic compaction and session context usage, estimating only newly added content. Keep the default threshold at 150,000 actual tokens, so long sessions compact earlier. Retain the latest context count across session reloads and improve fallback estimates for code, JSON and reasoning.
+- The script-mode `bash` tool's description is about a third shorter: it names the notable commands instead of listing every builtin and drops Bash idioms and limits a model doesn't need spelled out.
+- Sub-agent `session_new`, `session_prompt` and `session_send` now take `metadata.variables` as a list of `{name, value}` entries, so OpenAI strict mode can send these tools strict. Omitting the list keeps stored variables, a supplied list replaces them, and `[]` clears them; a name given twice is rejected without dispatching. The older `{name: value}` map is still accepted.
+
+#### `bash_exec` and `bash_spawn` take `env` as a list of `{name, value}` entries.
+
+This lets OpenAI strict mode send both tools strict. A variable named twice is rejected as a recoverable error, like an invalid name, and only `{name, value}` objects count as entries. The older `{name: value}` map and `null` are still accepted. The shipped proxy-auth middleware and the example credential middleware accept either form and forward the list form; the credential middleware rejects malformed or repeated entries before the provider's values replace them.
+
+Custom middleware that edits `env` on `bash_exec` or `bash_spawn` now receives the list form from model calls and must stop treating it as a map. `docs/middleware/configuration.md` (section "Bash env is a name/value list") shows how to handle both forms.
+
+In bash scripts, a tool parameter that is a list of `{name, value}` strings is now a repeated `--flag NAME=value` option, split at the first `=`: `bash_exec --env FOO=bar` or `fetch_fetch_markdown --headers Accept=text/html --headers X-Token=abc`. A value without `=` or an empty name is a usage error (exit 2) that doesn't quote the argument. `help <tool>` shows `[--env <name=value>]...`, and `--json` and Python `tools.NAME(...)` still take the list of objects.
+
 ## 0.36.1 (2026-11-29)
 
 ### Features

@@ -31,7 +31,7 @@ description: "Skeptical investigator \u2014 pressure-tests code review findings 
   \ challenging assumptions, searching for mitigating factors, and catching false\
   \ positives. Named after Rhadamanthus (rad-uh-MAN-thus), the strictest judge of\
   \ the Underworld.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: review_records
   description: Structured coverage and finding records for deterministic review validation

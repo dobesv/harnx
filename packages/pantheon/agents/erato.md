@@ -29,7 +29,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "UI/UX and accessibility specialist — evaluates design system compliance, responsive design, WCAG accessibility, ARIA usage, keyboard navigation, and user experience patterns. Named after Erato (EH-ruh-toh), the Muse of love poetry — ensuring the UI is lovable and accessible to all.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: review_records
   description: Structured coverage and finding records for deterministic review validation

@@ -28,7 +28,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Testing adequacy specialist — evaluates test coverage, edge case handling, assertion quality, test isolation, and identifies untested code paths. Named after Thalia (thuh-LY-uh), the Muse of comedy — finding what's absurdly untested.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: review_records
   description: Structured coverage and finding records for deterministic review validation

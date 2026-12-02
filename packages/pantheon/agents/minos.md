@@ -30,7 +30,7 @@ use_tools:
 description: "Methodical auditor \u2014 systematically verifies code review findings\
   \ by tracing evidence chains, checking cited code, and rendering verdicts. Named\
   \ after Minos (MY-nos), judge of the Underworld who weighed the deeds of the deceased.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: review_records
   description: Structured coverage and finding records for deterministic review validation

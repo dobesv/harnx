@@ -45,7 +45,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "High-level system design and architecture specialist — designs the perfect architecture that other agents try to replicate. Named after Plato (PLAY-toh), the Master of Ideal Forms.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

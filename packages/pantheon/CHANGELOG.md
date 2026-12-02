@@ -1,6 +1,68 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.5.2 (2026-12-02)
+
+### Features
+
+- render shared server instructions once per request (#3110)
+- add Tree-sitter outlines and targeted source reads (#3115)
+- bash tool takes env for passing text into a script (#3125)
+- stop re-fetching large results after every compaction (#3138)
+- support JSON and YAML structural reads (#3142)
+- make the implementers a model ladder (#3139)
+- support outlines and selected source reads (#3152)
+- validate review inputs and structured findings (#3169)
+- offer bounded outlines for oversized tool output (#3175)
+- script tools can declare their result fields (#3181)
+- account for every model request in trace spans (#3145)
+- add bounded outlines and selected source reads (#3186)
+- bound review groups and resolve scoped guidance (#3185)
+- honour first-line shebangs in script-mode bash tool (#3203)
+- Prepare bounded Aristarchus review groups with scoped instruction provenance and focused advisory checklists, retain oversized files as deferred coverage, and preserve change-wide contract reviews.
+- Track Aristarchus review inputs and file/domain coverage in JSON, validate finding excerpts against changed source, and report incomplete reviews without approving them.
+
+#### Pantheon's general implementers are now a ladder of model strength and cost: Hermes, Arachne, Hephaestus and Plato.
+
+Breaking: the `athena` and `hestia` agents are removed. Patches, sessions and `use_tools` entries that name them (`athena_session_*`, `hestia_session_*`) stop resolving; use `arachne` or `hephaestus` instead.
+
+- `arachne` is new: it takes well-specified work that follows existing patterns, including test fixes and dependency updates, on Sonnet 5.5 first.
+- `hephaestus` is the default implementer and now starts on Opus 5.5, then Sol 6.2 at high effort. Its prompt gains the role guidance the other implementers have: find the cause before fixing, finish a refactor at every call site, and say when the task as described would give a worse result.
+- `hermes` takes over mechanical chores and Hestia's optional direct MiniMax fallback. Its Bedrock fallback is now Luna instead of MiniMax M2.5, which stops at 8K output tokens.
+- Atlas and Sisyphus choose between the four by difficulty and send anything unclear to `hephaestus`.
+- Seven agents no longer start on GLM 5.3: Metis, Urania and Nemesis start on Opus 5.5, Opis on Sol 6.2, and Mnemosyne and Tyche on Gemini 4 Hydrogen. Rhadamanthus stays on GLM 5.3 so the three Judges use three model families.
+- Erato and Iris fall back to Kimi K3 on Bedrock, because GLM 5.3 can't read images.
+- The compactors try Bedrock Luna before Gemini 3.5 Flash-Lite and Haiku 5.5.
+- Apollo no longer lists `plans_list_tasks`, which no other implementer had.
+
+### Fixes
+
+- make reusable Responses instructions cache eligible (#3105)
+- don't read stdin when the prompt is given as arguments (#3134)
+- use provider counts for context budgets (#3141)
+- keep plan and file mutation results compact (#3156)
+- make review fixtures portable on Windows (#3182)
+- keep what tool results said so agents stop re-reading (#3189)
+- queue a session's fenced appends instead of racing them (#3214)
+- Compaction summaries keep more of what tool results said, so agents have less reason to read the same files again after each compaction. The summarizer now sees the text each tool result gave the model (up to 32,000 characters per result; the oldest results are still dropped when the summarizer's own window is full) instead of the one-line summary written for the person watching, and the compaction prompts ask it to keep what those results showed. History reads no longer get "unchanged result" pointers, which nested. Agents can set a default `compress_threshold` in their front matter; a session override still wins, and the threshold stays capped at 90% of the model's input limit. Pantheon's research agents (Pytheas, Librarian, Zosimus, Oracle) and its 12 review Muses default to 800,000 tokens, and the other agents to 200,000.
+- Tighten Pantheon agent prompts: shared guidance no longer repeats what tool descriptions already say, duplicated and general-knowledge instructions are gone, and each agent's prompt is substantially shorter.
+
+#### `bash_exec` and `bash_spawn` take `env` as a list of `{name, value}` entries.
+
+This lets OpenAI strict mode send both tools strict. A variable named twice is rejected as a recoverable error, like an invalid name, and only `{name, value}` objects count as entries. The older `{name: value}` map and `null` are still accepted. The shipped proxy-auth middleware and the example credential middleware accept either form and forward the list form; the credential middleware rejects malformed or repeated entries before the provider's values replace them.
+
+Custom middleware that edits `env` on `bash_exec` or `bash_spawn` now receives the list form from model calls and must stop treating it as a map. `docs/middleware/configuration.md` (section "Bash env is a name/value list") shows how to handle both forms.
+
+In bash scripts, a tool parameter that is a list of `{name, value}` strings is now a repeated `--flag NAME=value` option, split at the first `=`: `bash_exec --env FOO=bar` or `fetch_fetch_markdown --headers Accept=text/html --headers X-Token=abc`. A value without `=` or an empty name is a usage error (exit 2) that doesn't quote the argument. `help <tool>` shows `[--env <name=value>]...`, and `--json` and Python `tools.NAME(...)` still take the list of objects.
+
+#### Navigate Markdown, Rust, TypeScript/TSX and Python with fs_read outlines and targeted section/symbol reads.
+
+Outlines expose bounded hierarchies, signatures, source ranges and snapshot-bound identifiers. Selection includes Markdown subtrees and code documentation/attributes, reports ambiguous or stale references, and supports byte continuation. Grammars ship in the binary and indexes cache working-tree content. Agent discovery guidance uses structural navigation selectively while preserving mandatory instruction loading.
+
+#### Render shared tool-server instructions once per model request and reduce repeated subagent tool documentation.
+
+Native tool servers can register a Jinja instruction template, rendered when their tools are selected directly or through Bash code mode. Subagent session tools share one delegation guide across all targets while retaining full CLI/MCP help, parameter contracts and target deadline guidance. Bash code mode uses the same mechanism for its language guide, and compaction estimates account for the compact definitions plus shared instructions.
+
 ## 0.5.1 (2026-11-29)
 
 ### Features

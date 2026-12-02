@@ -29,7 +29,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Dependency change auditor — checks published artifacts, upstream API changes, vulnerabilities and supply-chain risks. Named after Laocoön, the Trojan priest who distrusted the wooden horse."
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: review_records
   description: Structured coverage and finding records for deterministic review validation

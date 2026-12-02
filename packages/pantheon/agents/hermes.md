@@ -46,7 +46,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Quick tasks and minor bugs specialist — handles small, fast fixes and mechanical chores such as config tweaks, lint fixes, and simple version bumps. Named after Hermes (HER-meez), the Winged Messenger.\n"
-version: '0.5.1'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
