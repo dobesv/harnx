@@ -17,6 +17,7 @@ harnx-nats-common = { workspace = true }
 harnx-core = { path = "../harnx-core" }
 harnx-credentials = { workspace = true }
 harnx-healthz = { workspace = true }
+harnx-jaq-patch = { workspace = true }
 harnx-metrics = { workspace = true }
 harnx-telemetry = { workspace = true, features = ["mcp"] }
 harnx-toolset = { path = "../harnx-toolset" }
@@ -58,6 +59,8 @@ harnx-test-bins = { path = "../harnx-test-bins" }
 harnx-toolset = { path = "../harnx-toolset" }
 harnx-toolset-server = { path = "../harnx-toolset-server" }
 log = { workspace = true }
+metrics = { workspace = true }
+metrics-util = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace"] }
 opentelemetry_sdk = { workspace = true }

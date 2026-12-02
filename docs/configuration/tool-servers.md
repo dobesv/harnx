@@ -163,6 +163,83 @@ args:
   - status
 ```
 
+### Patching MCP Messages (`--tools-list-patch`, `--tool-call-patch`, `--tool-result-patch`)
+
+`harnx-mcp-bridge` (serving, `--list-tools`, and `--call-tool`) and `harnx-mcp-remote` (native NATS mode and stdio proxy mode) accept three repeatable CLI flags that rewrite MCP tool messages with [jaq](https://github.com/01mf02/jaq) expressions:
+
+- `--tools-list-patch <JAQ>`
+- `--tool-call-patch <JAQ>`
+- `--tool-result-patch <JAQ>`
+
+These options are CLI-only with no environment-variable equivalents. Repeat a flag to build an ordered pipeline: the first expression receives the message as `.`, and each later expression receives the previous one's output.
+
+#### Message Contracts
+
+Expressions see MCP wire JSON (camelCase) for one message at a time, with no cross-message state or extra context variables:
+
+| Flag | Input (one message) | Output must parse as | When it runs |
+| --- | --- | --- | --- |
+| `--tools-list-patch <JAQ>` | One upstream `tools/list` result page: `{tools, nextCursor?, _meta?}` | `ListToolsResult` | Right after each page arrives from upstream, before `--enable-tool` / reserved-name filtering, mapping, or forwarding |
+| `--tool-call-patch <JAQ>` | The typed `CallToolRequestParams` handed to `rmcp`: `{name, arguments?, _meta?, inputResponses?, requestState?}` | `CallToolRequestParams` | Once per outgoing call, as the last harnx step before handing params to `rmcp` (after harnx adds `_meta` and MRTR fields) |
+| `--tool-result-patch <JAQ>` | One completed upstream `CallToolResult`: `{content, structuredContent?, isError?, _meta?}` | `CallToolResult` | Once per completed result, after credential protections and before all other adapter processing. MRTR `input_required` challenges and JSON-RPC/transport errors aren't patched |
+
+- **Per-page list patching**: Pages are never aggregated across requests. `harnx-mcp-remote` patches each upstream `tools/list` page independently: native mode follows the patched `nextCursor` (so deleting `nextCursor` stops pagination after that page), and proxy mode forwards each patched page and `nextCursor` to the client. `harnx-mcp-bridge` fetches one page and patches it.
+- **Processing order**: Credential protections always run on the original upstream result **before** `--tool-result-patch` sees it, and everything else runs on the patched message:
+  - In `harnx-mcp-remote` native mode, active credentials are redacted from the upstream `CallToolResult` before `--tool-result-patch` runs, and redacted again on the patched output before result limits run.
+  - In `harnx-mcp-remote` client-credentials proxy mode, the decision to replace an upstream `isError: true` result with the static diagnostic message (`"remote MCP call failed; upstream error output was withheld"`) happens on the original upstream result before `--tool-result-patch` runs. The patch sees the static diagnostic payload rather than raw upstream error text, though it may still rewrite the result (including changing `isError`).
+  - Downstream adapter steps (`--enable-tool`, reserved-name filtering, `outputSchema` and `timeout_secs` mapping, `structured_result` handling, result limits and attachment retention, and metrics) run on the patched messages.
+- **Typed `rmcp` boundary**: Hooks serialize and deserialize harnx's typed `rmcp` structures rather than raw JSON-RPC frames. `--tool-call-patch` sees the params harnx hands to `rmcp`, not the final wire object (`rmcp` may attach SDK-owned metadata when sending). In `harnx-mcp-remote` proxy mode, `rmcp` moves the inbound request's `_meta` into `RequestContext.meta` before the handler runs, so the proxy call patch does not see inbound client `_meta`.
+- **Blocking and renaming tools**: Dropping a tool in `--tools-list-patch` hides it from listings, but there is no adapter-side admission check blocking direct calls to hidden names. To block a tool call, raise an error in `--tool-call-patch` (for example, `if .name == "dangerous_tool" then error("blocked") else . end`). If `--tools-list-patch` renames a tool, add a matching `--tool-call-patch` to map `.name` back to the upstream name before the call goes upstream.
+- **Native mode catalog caching**: In `harnx-mcp-remote` native mode, patched tool specs are stored in each user's NATS catalog on connect and updated on `notifications/tools/list_changed`. Changing `--tools-list-patch` and restarting takes effect at each user's next upstream listing (`list_changed` or reconnect); startup recovery republishes the stored, already-patched catalog without calling upstream. Changes to `--tool-call-patch` and `--tool-result-patch` apply immediately on restart.
+
+#### `jaq` Null-Path Assignment Caveat
+
+Unlike `jq`, `jaq` (v3) fails at runtime when assigning through a missing or `null` intermediate object. For example, `.arguments.subId = "x"` fails when a tool is invoked without `arguments`, and `.annotations.title = "first"` fails when a tool omits `annotations`. Initialize missing parent objects with `// {}` first:
+
+```jq
+.arguments = ((.arguments // {}) + {subId: "x"})
+.arguments = ((.arguments // {}) | .subId = "x")
+.annotations = ((.annotations // {}) | .title = "first")
+```
+
+#### Failure Behavior, Limits, and Trust Boundary
+
+- **Startup failures**: Syntax errors, disabled builtins, undeclared `$variables`, `import`/`include`, more than `32` expressions on one flag, or an expression larger than `4,096` UTF-8 bytes exit non-zero before spawning a child (`harnx-mcp-bridge`) or connecting upstream (`harnx-mcp-remote`).
+- **Per-stage runtime failures**: Input and output values are capped at `8 MiB` (`8,388,608` bytes) compact JSON and nesting depth `128`. Each stage must produce exactly one value (`empty` and multiple outputs fail), and the final output must deserialize into the expected MCP type:
+  - `--tools-list-patch`: `harnx-mcp-bridge` fails startup (or `--list-tools`); `harnx-mcp-remote` native mode fails the listing like an upstream `tools/list` error (on connect or `list_changed`), and nothing from it is published; `harnx-mcp-remote` proxy mode returns a sanitized MCP error for that `tools/list` request. Native mode also fails a listing whose (patched) `nextCursor` repeats a cursor already followed in that listing, instead of paging forever.
+  - `--tool-call-patch`: fails loudly as a recoverable tool error (over NATS, or a `CallToolResult` with `isError: true` in proxy mode) and never calls upstream.
+  - `--tool-result-patch`: fails loudly as a recoverable tool error without returning the original result content. The upstream call has already happened by then.
+- **Sanitized errors**: Compile and runtime errors report only the flag, 1-based stage index (for example, `--tool-call-patch patch 1 of 2 failed during evaluation`), and failure kind or numeric limit—never expression text, message contents, or `jaq` error text. Call and result patch failures (and proxy-mode `tools/list` patch failures) are also logged as warnings with the same text and the configured server name (`remote MCP proxy` in proxy mode). The requested tool name is left out of these warnings in every mode: the caller chose it and nothing has checked it yet.
+- **Patches aren't a secret channel**: Patch expressions, including any literal values in them, can show up outside the adapter: in the process argv (visible to `ps` and in tool-server config), in worker diagnostics that print a server's command line, and in `rmcp` trace logs of the patched messages. Don't put credentials or other secrets in patches; pass them through the child's `env:` (`harnx-mcp-bridge`) or `harnx-mcp-remote`'s credential support.
+- **Trusted operator code (no CPU bound)**: Host-effect builtins (`env`, `now`, `debug`, `stderr`, `halt`, `halt_error`, `input`, `inputs`, `localtime`, `strflocaltime`, `strptime`), global variables, and `import`/`include` are disabled, so patches cannot read host environment variables or time/zoneinfo, write logs, or exit the process. Message data can't overflow the stack in the adapter's own code: the input size and depth checks recurse, but incoming messages have already been through `serde_json`'s parser, which rejects nesting deeper than `128`; patch outputs are depth-checked with an explicit stack before they're converted or measured; and `fromjson` rejects input nested deeper than `128` with a runtime error, since its string may come from the peer. Patches are still trusted operator code with no CPU, time, or memory bound: an infinite loop or an expression building huge values can hang or exhaust memory in the adapter, and an expression that builds nesting far deeper than `128` can overflow the stack inside `jaq` before the output depth check rejects it.
+
+#### Pendo Example
+
+Pendo's MCP server requires a fixed `subId` parameter on its tools. This configuration hides `subId` from listed schemas (handling schemas that omit `required`) and injects it into every call even when `arguments` is omitted:
+
+```yaml
+command: harnx-mcp-remote
+enabled: true
+description: "Pendo tools with fixed subscription ID"
+args:
+  - --url
+  - https://mcp.pendo.io/mcp
+  - --name
+  - pendo
+  - --credentials-key-file
+  - /etc/harnx/pendo-credentials-key.json
+  - --auth-methods
+  - token
+  - --token-header
+  - x-pendo-integration-key
+  - --token-scheme
+  - ''
+  - --tools-list-patch
+  - '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)'
+  - --tool-call-patch
+  - '.arguments = ((.arguments // {}) + {subId: "<SUB_ID>"})'
+```
+
 ### Listing a Server's Tools (`--list-tools`)
 
 Every native tool server and `harnx-mcp-bridge` accept `--list-tools`, which
