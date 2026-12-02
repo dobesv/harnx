@@ -10,9 +10,9 @@ use axum::Router;
 use rmcp::handler::client::ClientHandler;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ClientCapabilities, ContentBlock, ErrorData, Implementation,
-    InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
-    PaginatedRequestParams, Prompt, Resource, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ContentBlock,
+    ErrorData, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, Resource, ServerConfig,
 };
 use rmcp::service::{
     ClientLifecycleMode, RequestContext, RoleClient, RoleServer, RxJsonRpcMessage, TxJsonRpcMessage,
@@ -24,6 +24,8 @@ use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use serde_json::{json, Map, Value};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+use crate::patch_fixture::{lookup_result, lookup_tool, tools_page, Recorder};
 
 #[derive(Debug, Clone, serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub struct EchoArgs {
@@ -47,6 +49,7 @@ pub struct TestHttpServer {
     expected_auth: Option<String>,
     include_headers: bool,
     initialize_count: Arc<AtomicUsize>,
+    recorder: Recorder,
     #[allow(dead_code)]
     tool_router: rmcp::handler::server::tool::ToolRouter<Self>,
 }
@@ -93,6 +96,38 @@ impl TestHttpServer {
 
 #[tool_handler]
 impl ServerHandler for TestHttpServer {
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        // One tool per page, so any listing is really paginated. Each tool
+        // carries an (empty) annotations object so a patch can set
+        // `.annotations.title`: jaq won't create it under null.
+        let cursor = request.and_then(|request| request.cursor);
+        self.recorder.record_list(cursor.clone());
+        let mut tools = self.tool_router.list_all();
+        tools.push(lookup_tool());
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        for tool in &mut tools {
+            tool.annotations.get_or_insert_with(Default::default);
+        }
+        tools_page(tools, cursor.as_deref(), 1)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.recorder.record_call(&request);
+        if request.name == "lookup" {
+            return Ok(lookup_result(&request));
+        }
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     async fn initialize(
         &self,
         request: InitializeRequestParams,
@@ -146,6 +181,8 @@ impl ServerHandler for TestHttpServer {
 pub struct HttpTestServerHandle {
     pub port: u16,
     pub initialize_count: Arc<AtomicUsize>,
+    /// What the upstream received.
+    pub recorder: Recorder,
     shutdown: CancellationToken,
     join: JoinHandle<()>,
 }
@@ -182,10 +219,12 @@ pub async fn spawn_http_test_server_on_listener(
         .with_cancellation_token(shutdown.child_token())
         .disable_allowed_hosts();
     let initialize_count = Arc::new(AtomicUsize::new(0));
+    let recorder = Recorder::default();
     let server = TestHttpServer {
         expected_auth,
         include_headers,
         initialize_count: initialize_count.clone(),
+        recorder: recorder.clone(),
         tool_router: TestHttpServer::tool_router(),
     };
     let mcp_service = StreamableHttpService::new(
@@ -198,6 +237,7 @@ pub async fn spawn_http_test_server_on_listener(
     Ok(HttpTestServerHandle {
         port,
         initialize_count,
+        recorder,
         shutdown,
         join,
     })
@@ -212,10 +252,12 @@ pub async fn spawn_auth_guard_server(expected_auth: &'static str) -> Result<Http
         .with_cancellation_token(shutdown.child_token())
         .disable_allowed_hosts();
     let initialize_count = Arc::new(AtomicUsize::new(0));
+    let recorder = Recorder::default();
     let server = TestHttpServer {
         expected_auth: None,
         include_headers: false,
         initialize_count: initialize_count.clone(),
+        recorder: recorder.clone(),
         tool_router: TestHttpServer::tool_router(),
     };
     let mcp_service = StreamableHttpService::new(
@@ -249,6 +291,7 @@ pub async fn spawn_auth_guard_server(expected_auth: &'static str) -> Result<Http
     Ok(HttpTestServerHandle {
         port,
         initialize_count,
+        recorder,
         shutdown,
         join,
     })

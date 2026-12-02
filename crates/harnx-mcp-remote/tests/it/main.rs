@@ -15,7 +15,10 @@ mod headers;
 mod lazy_connect;
 mod native;
 mod native_common;
+mod patch_fixture;
+mod proxy_patches;
 mod streamable_http;
+mod warnings;
 
 mod native_oauth;
 

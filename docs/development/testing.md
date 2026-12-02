@@ -103,6 +103,22 @@ keep the session busy until the moment it wants the timer to run, as
 does. Otherwise a slow `list_tools` loses its session mid-request, and the
 rmcp client waits forever for the reply.
 
+### Asserting log warnings
+
+When testing `log::warn!` output (such as sanitized failure logs), drive the
+library type directly (`BridgeToolset`, native `Toolset`, etc.) and install a
+process-wide `log::Log` once rather than spawning the CLI binary and grepping
+stderr. `main.rs` prints returned errors to stderr, which can satisfy warning
+assertions even when the `warn!` call was deleted or logged unfiltered text.
+
+Guard logger installation with `harnx_core::require_nextest()` so `cargo test`
+cannot share `Once` state across tests. Assert the expected records explicitly,
+and scan *all* captured warnings (not only a filtered subset) for forbidden
+sentinels such as tool names or message payloads. Precedents:
+`crates/harnx-mcp-bridge/tests/it/warnings.rs`,
+`crates/harnx-mcp-remote/tests/it/warnings.rs`, and
+`crates/harnx-runtime/tests/it/nats_worker/interaction_owned_guard/fixture.rs`.
+
 ### Telling a flake from a regression
 
 A failure that repeats on every attempt is not a flake. The `ci` profile retries
