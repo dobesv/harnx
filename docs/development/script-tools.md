@@ -122,7 +122,7 @@ stored `bash` results back out of session logs. Status, exit code and
 script failed. The inner calls come from the `## inner call trace` section of
 the rendered report, the only place a model round keeps them:
 `script_usage/trace.rs` parses the lines `trace_lines` writes. Two tests in
-`bash_provider/tests.rs` (`script_usage_parser_*`) render a report through the
+`bash_provider/tests/report.rs` (`script_usage_parser_*`) render a report through the
 provider and parse it back, so a change to the trace's line format fails there
 until the parser follows. A worker that restarts mid-script stores
 `status: "interrupted"` with no exit code (`replay_tool_call`), a status the

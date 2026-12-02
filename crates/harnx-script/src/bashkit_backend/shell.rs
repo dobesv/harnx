@@ -11,7 +11,7 @@ pub(super) fn build_shell(
     python_functions: Option<ScriptPythonFunctions>,
     control: &Arc<RunControl>,
 ) -> bashkit::Bash {
-    let mut builder = BashKitBackend::builder(limits, env);
+    let mut builder = BashKitBackend::builder(limits, env, control.fs.clone());
     if let Some(functions) = python_functions {
         builder = with_python(builder, limits, functions, control);
     }

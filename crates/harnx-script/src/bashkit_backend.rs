@@ -17,6 +17,7 @@ mod python;
 mod python_lines;
 mod resolver;
 mod shell;
+mod vfs_files;
 mod worker;
 use capture::Capture;
 use shell::build_shell;
@@ -34,14 +35,18 @@ pub struct BashKitBackend;
 const NO_DEADLINE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 impl BashKitBackend {
-    fn builder(limits: &ScriptLimits, env: &ScriptEnv) -> bashkit::BashBuilder {
+    fn builder(
+        limits: &ScriptLimits,
+        env: &ScriptEnv,
+        fs: Arc<InMemoryFs>,
+    ) -> bashkit::BashBuilder {
         // Caller variables go first so the backend's own settings below win,
         // although `ScriptEnv` already refuses every name they use.
         env.iter()
             .fold(bashkit::Bash::builder(), |builder, (name, value)| {
                 builder.env(name, value)
             })
-            .fs(Arc::new(InMemoryFs::new()))
+            .fs(fs)
             .cwd("/tmp")
             .limits(execution_limits(limits))
             .python_with_limits(python_limits(limits))
@@ -53,9 +58,13 @@ impl BashKitBackend {
 
     /// Names compiled into this backend, excluding caller-registered commands.
     pub fn builtin_names(&self) -> Vec<String> {
-        Self::builder(&ScriptLimits::default(), &ScriptEnv::default())
-            .build()
-            .builtin_names()
+        Self::builder(
+            &ScriptLimits::default(),
+            &ScriptEnv::default(),
+            Arc::new(InMemoryFs::new()),
+        )
+        .build()
+        .builtin_names()
     }
 }
 
@@ -82,6 +91,8 @@ pub(crate) struct RunControl {
     fatal: Mutex<Option<String>>,
     flag: OnceLock<Arc<AtomicBool>>,
     host_stopped: AtomicBool,
+    /// The run's root filesystem, listed after the run for leftover files.
+    fs: Arc<InMemoryFs>,
     // Admission depth inherited by runs started from this run's host callbacks.
     pub(crate) child_depth: usize,
 }

@@ -40,6 +40,15 @@ async fn example() {
   `ScriptRun.error`, independent of stream caps. BashKit 0.21.1 reports late
   syntax errors as ordinary stderr with exit 2; if its own stderr cap has
   discarded that diagnostic, the backend can't recover it.
+- `ScriptRun.vfs_files` returns the sorted regular-file paths left in the root
+  `InMemoryFs` (excluding mounts and `/dev`) when a run ends on its own (`Ok` or
+  `Error`), and is empty after timeout, cancellation, host stop, or an incomplete
+  walk (`src/bashkit_backend/vfs_files.rs` caps the metadata-only `read_dir` walk
+  at 1,000 directories and 250 ms, yielding per directory). Walk `InMemoryFs` via
+  `read_dir` and join VFS paths with `bashkit::vfs_join` rather than
+  `Path::join` (VFS paths stay POSIX on Windows); avoid `InMemoryFs::snapshot` /
+  `vfs_snapshot` for listing, as in BashKit 0.21.1 it takes a write lock,
+  materializes lazy files, and clones all file contents.
 - The `bash` tool's result carries the status, exit code and an inner call trace;
   `harnx info script-usage` aggregates them across stored sessions (see the
   [command-line guide](../../docs/command-line-guide.md)).

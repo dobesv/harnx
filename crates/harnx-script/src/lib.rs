@@ -99,6 +99,13 @@ pub struct ScriptRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub status: ScriptStatus,
+    /// Sorted regular files the script left in its in-memory filesystem,
+    /// which are discarded with the run. Excludes mounts and BashKit's seed
+    /// entries. Filled only for runs that ended on their own (any exit code);
+    /// empty after cancellation, timeout or a host stop, and when listing
+    /// them failed or exceeded its work budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vfs_files: Vec<String>,
 }
 
 /// A trusted caller-supplied virtual filesystem, mounted at an absolute path.

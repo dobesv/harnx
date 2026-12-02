@@ -61,7 +61,12 @@ async fn late_parse_error_is_capped_by_bashkit_before_classification() {
         };
         let observed = Arc::new(Mutex::new(String::new()));
         let chunks = observed.clone();
-        let mut bash = BashKitBackend::builder(&limits, &crate::ScriptEnv::default()).build();
+        let mut bash = BashKitBackend::builder(
+            &limits,
+            &crate::ScriptEnv::default(),
+            Arc::new(InMemoryFs::new()),
+        )
+        .build();
         let result = bash
             .exec_streaming(
                 "set -e\nprintf '123456789' >&2\nif",
