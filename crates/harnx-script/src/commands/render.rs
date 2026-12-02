@@ -17,7 +17,7 @@ pub fn error_text(value: &Value) -> String {
     // blank assistant blocks are left out so they don't pad that text.
     let text = Some(content_text(value))
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or_else(|| joined_text(value, |block| !addressed_to_assistant(block)));
+        .unwrap_or_else(|| joined_text(value, |block| !is_assistant_visible(block)));
     if !text.trim().is_empty() {
         text
     } else if let Some(error) = value.get("error").and_then(Value::as_str) {
@@ -77,7 +77,7 @@ fn block_text(block: &Value) -> String {
             .unwrap_or("")
             .to_owned()
     } else {
-        attachment_marker(block).unwrap_or_default()
+        media_block_marker(block).unwrap_or_default()
     }
 }
 
@@ -93,7 +93,8 @@ fn append_block_text(text: &mut String, part: &str) {
 
 /// Text output is data for pipes: a block annotated for someone other than
 /// the assistant (e.g. a "Found 10 matches" summary) is not part of it.
-fn addressed_to_assistant(block: &Value) -> bool {
+/// Public so the runtime only records media a script can see on stdout.
+pub fn is_assistant_visible(block: &Value) -> bool {
     match block
         .pointer("/annotations/audience")
         .and_then(Value::as_array)
@@ -104,7 +105,7 @@ fn addressed_to_assistant(block: &Value) -> bool {
 }
 
 fn content_text(value: &Value) -> String {
-    joined_text(value, addressed_to_assistant)
+    joined_text(value, is_assistant_visible)
 }
 
 fn joined_text(value: &Value, keep: impl Fn(&Value) -> bool) -> String {
@@ -118,7 +119,12 @@ fn joined_text(value: &Value, keep: impl Fn(&Value) -> bool) -> String {
     text
 }
 
-fn attachment_marker(block: &Value) -> Option<String> {
+/// The marker line the default and `-o text` renderers print for a media
+/// block that reaches them unchanged, such as a `cid:media:` `resource_link`:
+/// `[attachment: <uri> <mime>]`. `None` for blocks they print as text.
+/// The runtime records expected markers with this, so a recorded marker and
+/// the printed one can't drift apart.
+pub fn media_block_marker(block: &Value) -> Option<String> {
     let resource = match block.get("type").and_then(Value::as_str)? {
         "resource" => block.get("resource")?,
         "image" | "audio" | "resource_link" => block,
@@ -140,7 +146,7 @@ fn without_inline_media(value: &Value) -> Value {
     let mut result = value.clone();
     if let Some(blocks) = result.get_mut("content").and_then(Value::as_array_mut) {
         for block in blocks {
-            if let Some(marker) = attachment_marker(block) {
+            if let Some(marker) = media_block_marker(block) {
                 *block = json!({"type":"text", "text":marker});
             }
         }
