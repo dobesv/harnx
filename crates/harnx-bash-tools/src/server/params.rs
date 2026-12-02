@@ -5,6 +5,9 @@ use crate::tool_template::output::{
     HEAD_LINES_DESCRIPTION, MAX_OUTPUT_BYTES_DESCRIPTION, TAIL_LINES_DESCRIPTION,
 };
 
+mod env_list;
+use env_list::{deserialize_env, env_schema};
+
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +27,9 @@ pub(crate) struct ExecCommandParams {
     pub(crate) max_output_bytes: Option<usize>,
     #[serde(default)]
     pub(crate) on_overflow: Option<harnx_structure::overflow::OverflowMode>,
-    #[serde(default)]
+    /// Extra environment variables. Declared as a list of `{name, value}`
+    /// entries; the legacy `{NAME: value}` map is still accepted.
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub(crate) env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub(crate) diff: Option<DiffLevel>,
@@ -42,7 +47,7 @@ impl JsonSchema for ExecCommandParams {
         let head_lines = generator.subschema_for::<Option<usize>>();
         let tail_lines = generator.subschema_for::<Option<usize>>();
         let max_output_bytes = generator.subschema_for::<Option<usize>>();
-        let env = generator.subschema_for::<Option<HashMap<String, String>>>();
+        let env = env_schema();
         object_schema_with_desc(
             vec![
                 ("command", "Bash command to execute. Avoid shell pipes like | head, | tail, | grep — use head_lines, tail_lines, max_output_bytes instead. For multi-line Python/Node/Ruby/etc. scripts, start the command with a shebang line (e.g. #!/usr/bin/env python3) and write the script body on subsequent lines — the correct interpreter will be used automatically.", command),
@@ -52,7 +57,7 @@ impl JsonSchema for ExecCommandParams {
                 ("tail_lines", TAIL_LINES_DESCRIPTION, tail_lines),
                 ("max_output_bytes", MAX_OUTPUT_BYTES_DESCRIPTION, max_output_bytes),
                 ("on_overflow", "Model overflow: auto (default), head_tail, outline. Explicit selections disable auto; scripts retain original streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
-                ("env", "Additional environment variables for the command. Merged on top of the server's environment; per-call overrides only.", env),
+                ("env", "Additional environment variables for the command, as a list of {name, value} entries. Names must be unique. Merged on top of the server's environment; per-call overrides only.", env),
                 ("diff", DIFF_DESCRIPTION, diff_schema()),
             ],
             &["command"],
@@ -157,7 +162,9 @@ pub(crate) struct SpawnCommandParams {
     pub(crate) command: String,
     #[serde(default)]
     pub(crate) working_dir: Option<String>,
-    #[serde(default)]
+    /// Extra environment variables. Declared as a list of `{name, value}`
+    /// entries; the legacy `{NAME: value}` map is still accepted.
+    #[serde(default, deserialize_with = "deserialize_env")]
     pub(crate) env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub(crate) timeout_secs: Option<u64>,
@@ -175,7 +182,7 @@ impl JsonSchema for SpawnCommandParams {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let command = generator.subschema_for::<String>();
         let working_dir = generator.subschema_for::<Option<String>>();
-        let env = generator.subschema_for::<Option<HashMap<String, String>>>();
+        let env = env_schema();
         let timeout_secs = generator.subschema_for::<Option<u64>>();
         let wait = generator.subschema_for::<Option<WaitOptions>>();
         object_schema_with_desc(
@@ -188,7 +195,7 @@ impl JsonSchema for SpawnCommandParams {
                 ),
                 (
                     "env",
-                    "Additional environment variables for the command. Merged on top of the server's environment; per-call overrides only.",
+                    "Additional environment variables for the command, as a list of {name, value} entries. Names must be unique. Merged on top of the server's environment; per-call overrides only.",
                     env,
                 ),
                 ("timeout_secs", "Kill the process after this many seconds, 1 to 86400. Defaults to 86400 (24 hours). This is the process's own deadline, not a wait limit.", timeout_secs),

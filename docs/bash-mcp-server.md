@@ -112,14 +112,18 @@ Built-in tool names are reserved: a command template named `exec`, `spawn`, `sta
 
 | Tool | Purpose | Key parameters |
 | :--- | :--- | :--- |
-| `exec` | Synchronous foreground execution | `command`, `timeout_secs` (1 to 86400), `diff` (`none`, `summary`, `files` or `full`), output filters (`head_lines`, `tail_lines`, `max_output_bytes`) |
-| `spawn` | Background execution with optional wait | `command`, `timeout_secs` (kill deadline, 1 to 86400), `diff`, optional nested `wait` configuration (`seconds`, `forever`, `head_lines`, `tail_lines`, `max_output_bytes`, `grep`) |
+| `exec` | Synchronous foreground execution | `command`, `env` (list of `{name, value}`; a legacy `{name: value}` map is still accepted), `timeout_secs` (1 to 86400), `diff` (`none`, `summary`, `files` or `full`), output filters (`head_lines`, `tail_lines`, `max_output_bytes`) |
+| `spawn` | Background execution with optional wait | `command`, `env` (as for `exec`), `timeout_secs` (kill deadline, 1 to 86400), `diff`, optional nested `wait` configuration (`seconds`, `forever`, `head_lines`, `tail_lines`, `max_output_bytes`, `grep`) |
 | `status` | Report a background process's state without waiting | `execution_id`, `diff`, output filters (`head_lines`, `tail_lines`, `max_output_bytes`, `grep`) |
 | `wait` | Wait on a background process | `execution_id`, `seconds` (1 to 240) or `forever`, `diff`, output filters |
 | `terminate` | Stop a background process | `execution_id`, `signal` (`SIGTERM` default, `SIGKILL`, `SIGINT`, `SIGHUP`) |
 | `read_exec_log` | Read server-owned execution logs | `execution_id`, `stream` (`stdout`/`stderr`), paging and filter options |
 | `rollback_file` | Restore the files recorded in a harnx history snapshot into the working tree; paths absent from the snapshot and the repository's HEAD, refs and index are left unchanged | `commit_id` (a snapshot id, in full or as a prefix of at least 7 hex digits: the first id on a summary line is the state before a change, the second id and the `commit <sha>` line of a full diff are the state after) |
 | Command templates | Predefined script execution | Declared template parameters, plus reserved controls (`timeout_secs`, `head_lines`, `tail_lines`, `max_output_bytes`) |
+
+Middleware that edits `env` sees the list form on model calls. See
+[Bash env is a name/value list](middleware/configuration.md#bash-env-is-a-name-value-list)
+before porting a script written for the map form.
 
 `spawn`, `status` and `wait` reject arguments they do not declare. In particular, `wait` no longer takes `timeout_secs` (use `seconds`), and a nested `wait` object does not either.
 
