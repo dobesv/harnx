@@ -20,6 +20,9 @@ pub use mapping::OutputMapping;
 // falls back to, so later error blocks can't be dropped in one layer and
 // kept in the other.
 pub use render::{error_text, is_mcp_error};
+// Inner-call image forwarding records the marker a script sees for a media
+// block with the renderer's own formatter and audience rule.
+pub use render::{is_assistant_visible, media_block_marker};
 
 /// A tool that reported an error, unless its mapping says otherwise.
 const TOOL_ERROR_EXIT_CODE: i32 = 1;
