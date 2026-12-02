@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::authenticated_http::AuthenticatedHttp;
+use crate::message_patches::MessagePatches;
 use crate::native::client_handler::PoolClientHandler;
 use crate::native::NativeConfig;
 use crate::UpstreamAuth;
@@ -138,11 +139,16 @@ pub(crate) fn negotiation_ladder() -> rmcp::service::ClientLifecycleMode {
     }
 }
 
-/// List every upstream tool, following pagination.
+/// List every upstream tool, following pagination. `--tools-list-patch`
+/// rewrites each page as received, and the patched page's `nextCursor`
+/// decides whether another page is fetched. A patch failure fails the
+/// listing the way an upstream `tools/list` error does.
 pub async fn list_all_tools(
     peer: &rmcp::service::Peer<rmcp::service::RoleClient>,
+    patches: &MessagePatches,
 ) -> anyhow::Result<Vec<rmcp::model::Tool>> {
     let mut tools = Vec::new();
+    let mut cursors = CursorsSeen::default();
     let mut cursor = None;
     loop {
         let params = cursor.map(|cursor| {
@@ -154,10 +160,31 @@ pub async fn list_all_tools(
             .list_tools(params)
             .await
             .context("list upstream tools")?;
+        let result = patches.tools_list(result).context("list upstream tools")?;
         tools.extend(result.tools);
-        cursor = result.next_cursor.clone();
-        if cursor.is_none() {
-            return Ok(tools);
+        cursor = result.next_cursor;
+        match &cursor {
+            None => return Ok(tools),
+            Some(next) => cursors.first_visit(next).context("list upstream tools")?,
         }
+    }
+}
+
+/// The cursors one listing has followed. A patched (or upstream) `nextCursor`
+/// that comes round again would page forever, so it fails the listing.
+#[derive(Default)]
+struct CursorsSeen {
+    followed: std::collections::HashSet<String>,
+}
+
+impl CursorsSeen {
+    /// The error never includes the cursor, which is upstream data.
+    fn first_visit(&mut self, cursor: &str) -> anyhow::Result<()> {
+        let first = self.followed.insert(cursor.to_owned());
+        first.then_some(()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "tools/list nextCursor repeats a cursor already followed in this listing"
+            )
+        })
     }
 }

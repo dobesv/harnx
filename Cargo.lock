@@ -4834,6 +4834,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harnx-jaq-patch"
+version = "0.36.1"
+dependencies = [
+ "bytes",
+ "jaq-core",
+ "jaq-json",
+ "jaq-std",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "harnx-k8s-creds"
 version = "0.36.1"
 dependencies = [
@@ -4922,6 +4934,7 @@ dependencies = [
  "harnx-blob-store",
  "harnx-core",
  "harnx-healthz",
+ "harnx-jaq-patch",
  "harnx-metrics",
  "harnx-nats-common",
  "harnx-runtime",
@@ -4933,9 +4946,11 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "rmcp",
+ "serde",
  "serde_json",
  "shell-words",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4960,6 +4975,7 @@ dependencies = [
  "harnx-credentials",
  "harnx-healthz",
  "harnx-http-auth",
+ "harnx-jaq-patch",
  "harnx-metrics",
  "harnx-nats-common",
  "harnx-script",
@@ -4968,6 +4984,8 @@ dependencies = [
  "harnx-toolset",
  "harnx-toolset-server",
  "log",
+ "metrics",
+ "metrics-util",
  "oauth2",
  "opentelemetry",
  "opentelemetry-proto",
@@ -5065,12 +5083,10 @@ dependencies = [
  "futures-util",
  "harnx-core",
  "harnx-http-auth",
+ "harnx-jaq-patch",
  "harnx-test-bins",
  "harnx-toolset",
  "harnx-toolset-server",
- "jaq-core",
- "jaq-json",
- "jaq-std",
  "jsonschema",
  "libc",
  "mime",

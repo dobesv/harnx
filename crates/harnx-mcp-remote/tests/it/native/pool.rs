@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harnx_credentials::Principal;
+use harnx_mcp_remote::message_patches::MessagePatches;
 use harnx_mcp_remote::native::client_handler::PoolClientHandler;
 use harnx_mcp_remote::native::pool::{
     list_all_tools, HttpUpstreamConnector, StreamableHttpClientTransportConfig, TokenAuthFactory,
@@ -148,7 +149,7 @@ async fn a_stalled_upstream_connect_does_not_block_other_principals() {
         .client(bob, &token_record("conn-b", BOB_TOKEN))
         .await
         .expect("bob connects while alice stalls");
-    let tools = list_all_tools(&bob_client.peer)
+    let tools = list_all_tools(&bob_client.peer, &MessagePatches::default())
         .await
         .expect("bob lists tools");
     assert_eq!(tools.len(), 2);
@@ -164,7 +165,7 @@ async fn a_stalled_upstream_connect_does_not_block_other_principals() {
         .await
         .expect("join")
         .expect("alice connects after release");
-    let tools = list_all_tools(&alice_client.peer)
+    let tools = list_all_tools(&alice_client.peer, &MessagePatches::default())
         .await
         .expect("alice lists tools");
     assert_eq!(tools.len(), 2);
@@ -225,7 +226,9 @@ async fn a_never_completing_upstream_connect_times_out() {
         .client(alice, &token_record("conn-1", ALICE_TOKEN))
         .await
         .expect("retry connects");
-    let tools = list_all_tools(&client.peer).await.expect("list tools");
+    let tools = list_all_tools(&client.peer, &MessagePatches::default())
+        .await
+        .expect("list tools");
     assert_eq!(tools.len(), 2);
 
     let _ = upstream.shutdown().await;
@@ -432,7 +435,9 @@ async fn concurrent_cold_calls_share_one_upstream_session() {
     }
     for call in calls {
         let client = call.await.expect("join").expect("cold call connects");
-        let tools = list_all_tools(&client.peer).await.expect("list tools");
+        let tools = list_all_tools(&client.peer, &MessagePatches::default())
+            .await
+            .expect("list tools");
         assert_eq!(tools.len(), 2);
     }
     assert_eq!(
@@ -481,7 +486,7 @@ async fn a_stale_connect_cannot_replace_a_newer_connections_entry() {
         )
         .await
         .expect("fresh connect");
-    let tools = list_all_tools(&fresh_client.peer)
+    let tools = list_all_tools(&fresh_client.peer, &MessagePatches::default())
         .await
         .expect("fresh lists tools");
     assert_eq!(tools.len(), 2);
@@ -502,7 +507,7 @@ async fn a_stale_connect_cannot_replace_a_newer_connections_entry() {
     // The fenced connection's session must end, and the newer entry's
     // session must still serve calls.
     wait_for_live_sessions(&manager, 1).await;
-    let tools = list_all_tools(&fresh_client.peer)
+    let tools = list_all_tools(&fresh_client.peer, &MessagePatches::default())
         .await
         .expect("newer session survives the fenced stale connect");
     assert_eq!(tools.len(), 2);
@@ -616,7 +621,9 @@ async fn a_refresh_outlasting_the_handshake_deadline_still_completes() {
         )
         .await
         .expect("connects after the slow refresh");
-    let tools = list_all_tools(&client.peer).await.expect("list tools");
+    let tools = list_all_tools(&client.peer, &MessagePatches::default())
+        .await
+        .expect("list tools");
     assert_eq!(tools.len(), 2);
     assert!(
         finished.load(Ordering::SeqCst),

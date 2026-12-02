@@ -9,6 +9,7 @@ mod fencing;
 pub mod fixture;
 mod http;
 mod lifecycle;
+mod message_patches;
 mod nats_structured_result;
 mod pool;
 mod security;
