@@ -17,6 +17,7 @@ mod env;
 mod host;
 mod nesting;
 mod python;
+mod vfs_files;
 mod worker;
 
 async fn run(script: &str) -> ScriptRun {
@@ -412,14 +413,13 @@ async fn cancel_interrupts_pending_foreground_command() {
     assert_eq!(command.active.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
-async fn timeout_reports_limit_and_drops_background_jobs() {
-    let command = ProbeCommand::new(Behavior::Pending);
-    let result = tokio::time::timeout(
+/// Runs `script` with `command` registered and a one-second deadline.
+async fn run_probe_with_timeout(script: &str, command: &Arc<ProbeCommand>) -> ScriptRun {
+    tokio::time::timeout(
         Duration::from_secs(3),
         BashKitBackend.run(crate::ScriptRequest {
             env: Default::default(),
-            script: "echo before; probe & sleep 100; wait",
+            script,
             python_functions: None,
             limits: ScriptLimits {
                 timeout_secs: 1,
@@ -431,7 +431,13 @@ async fn timeout_reports_limit_and_drops_background_jobs() {
         }),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn timeout_reports_limit_and_drops_background_jobs() {
+    let command = ProbeCommand::new(Behavior::Pending);
+    let result = run_probe_with_timeout("echo before; probe & sleep 100; wait", &command).await;
     assert_timeout(&result);
     assert_eq!(result.stdout, "before\n");
     command.assert_single_stopped();
