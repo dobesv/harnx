@@ -35,9 +35,11 @@ pub use startup::{run_native, NativeServer, NativeServerRuntime};
 /// knowable without touching the URL. `NativeConfig::from_cli` keeps the same
 /// static gate for direct callers.
 pub async fn run_native_mode(cli: crate::cli::Cli) -> anyhow::Result<()> {
-    if cli.oauth_token_url.is_some() {
-        anyhow::bail!(OAUTH_TOKEN_URL_NATIVE_REJECTION);
-    }
+    anyhow::ensure!(
+        cli.oauth_token_url.is_none(),
+        "{}",
+        OAUTH_TOKEN_URL_NATIVE_REJECTION
+    );
     let _ = harnx_core::logging::init(harnx_core::logging::LogSink::Stderr);
     log::info!(
         "harnx-mcp-remote v{}: starting native mode for {}",
