@@ -53,7 +53,7 @@ fn bash_parameters() -> JsonSchema {
         "properties": {
             "script": {
                 "type": "string",
-                "description": "Bash script to run. The shell commands available to the script are the tool commands in the Bash code mode instructions."
+                "description": "Bash script to run, or a Python script when the first line is #!/usr/bin/env python3. The shell commands available to the script are the tool commands in the Bash code mode instructions."
             },
             "env": {
                 "type": ["array", "null"],
@@ -154,5 +154,17 @@ mod tests {
         assert_eq!(env["type"], json!(["array", "null"]));
         assert_eq!(env["items"]["required"], json!(["name", "value"]));
         assert_eq!(env["items"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn script_parameter_mentions_the_python_shebang() {
+        let bash = synthesize_bash_declaration(&[]);
+        let script = &bash.parameters.as_value()["properties"]["script"]["description"];
+        assert!(
+            script
+                .as_str()
+                .is_some_and(|text| text.contains("#!/usr/bin/env python3")),
+            "script description: {script}"
+        );
     }
 }
