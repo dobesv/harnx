@@ -396,3 +396,28 @@ fn unknown_keywords_stay_errors_when_additional_properties_is_false_or_absent() 
         );
     }
 }
+
+#[test]
+fn name_value_lists_bind_as_lists_of_objects() {
+    let schema = json!({"type":"object","required":["url"],"properties":{
+        "url":{"type":"string"},
+        "headers":{"type":["array","null"],"items":{
+            "type":"object",
+            "properties":{"name":{"type":"string"},"value":{"type":"string"}},
+            "required":["name","value"],
+            "additionalProperties":false
+        }}
+    }});
+    let headers = json!([{"name":"Accept","value":"text/html"}]);
+    let bound = bind_python_call(
+        "fetch",
+        &schema,
+        vec![json!("https://x")],
+        [("headers".to_owned(), headers.clone())]
+            .into_iter()
+            .collect(),
+    )
+    .map_err(|e| e.0)
+    .unwrap();
+    assert_eq!(bound, json!({"url":"https://x","headers":headers}));
+}

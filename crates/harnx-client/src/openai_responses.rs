@@ -1032,7 +1032,7 @@ mod tests {
                 }),
             )),
             responses_function_tool(declaration(
-                "bash_exec",
+                "set_env",
                 json!({
                     "type": "object",
                     "properties": {

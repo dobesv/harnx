@@ -19,7 +19,7 @@ const PYTHON_TOOLS: &str = " Tools: tools.NAME(property=value, ...) (required on
 const PYTHON_END: &str = " No subprocesses or network requests.\n\n";
 
 const ARGUMENTS_HEAD: &str = "Tool arguments/discovery:\n\
-- Property names become --kebab-case flags; strings/numbers take plain values (optional ones too: --path src, not JSON), booleans use --flag / --no-flag, scalar arrays repeat flags, objects and multi-type values take quoted JSON. No positional arguments.\n\
+- Property names become --kebab-case flags; strings/numbers take plain values (optional ones too: --path src, not JSON), booleans use --flag / --no-flag, scalar arrays repeat flags, {name, value} lists repeat --flag NAME=value (split at the first =), objects and multi-type values take quoted JSON. No positional arguments.\n\
 - --json '<object>' supplies original property keys; --json - reads stdin. Flags override base keys regardless of order. Stdin is otherwise ignored by tool commands.\n\
 - Without a shell form, output defaults to structuredContent JSON when present, otherwise text, which can still carry decoration such as line numbers. -o json|text overrides rendering (not sent to the tool).\n\
 - A tool with a shell form (help <tool> shows its OUTPUT) prints like a command: a file read like cat, a search like grep -n with exit 1 when nothing matches, a command (bash_exec) like bash -c with its own exit status, so under set -e use it in if or ||, or add || true. Notes about cut-off results go to stderr, so check the report before trusting a count. -o json prints the tool's fields; help <tool> lists them under FIELDS when the tool declares them.\n";

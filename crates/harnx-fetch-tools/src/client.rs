@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,7 +60,7 @@ impl FetchClient {
     pub async fn fetch(
         &self,
         raw_url: &str,
-        headers: &HashMap<String, String>,
+        headers: &[(String, String)],
         proxy: Option<&str>,
     ) -> Result<FetchedPage, String> {
         let url = Url::parse(raw_url).map_err(|error| format!("invalid URL: {error}"))?;
@@ -115,7 +114,7 @@ fn build_client(
         .map_err(|error| format!("failed to construct HTTP client: {error}"))
 }
 
-fn parse_headers(headers: &HashMap<String, String>) -> Result<HeaderMap, String> {
+fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, String> {
     let mut parsed = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())
@@ -181,9 +180,17 @@ mod tests {
 
     #[test]
     fn rejects_invalid_headers_without_panicking() {
-        let headers = HashMap::from([("bad header".to_owned(), "value".to_owned())]);
+        let headers = [("bad header".to_owned(), "value".to_owned())];
         assert!(parse_headers(&headers)
             .unwrap_err()
             .contains("invalid header"));
+        let headers = [("x-ok".to_owned(), "line\nbreak".to_owned())];
+        assert!(parse_headers(&headers)
+            .unwrap_err()
+            .contains("invalid value for header 'x-ok'"));
+        let headers = [(String::new(), "value".to_owned())];
+        assert!(parse_headers(&headers)
+            .unwrap_err()
+            .contains("invalid header name ''"));
     }
 }
