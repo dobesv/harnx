@@ -140,7 +140,11 @@ responses (including `403`) never replay, and statusless malformed
   token (including a token retired mid-flight by rotation), so in this mode
   failed tool results (`is_error: true`), JSON-RPC errors, and
   connect/recovery failures replace untrusted upstream text with static
-  diagnostics while preserving JSON-RPC error codes and the `is_error` flag.
+  diagnostics while preserving JSON-RPC error codes and (unless rewritten by
+  `--tool-result-patch`) the `is_error` flag. `--tool-result-patch` runs after
+  this substitution, so it sees the static diagnostic instead of raw upstream
+  error text and cannot un-suppress OAuth failure output, though it may change
+  `isError` in the returned `CallToolResult`.
   Token-endpoint failures emit only static text, the HTTP status when known,
   and at most one allowlisted standard OAuth error code (`invalid_request`,
   `invalid_client`, etc.) — never provider prose, `error_description`, bodies,
@@ -151,6 +155,36 @@ responses (including `403`) never replay, and statusless malformed
   targets and `::` descendants) are excluded from OTLP exports regardless of
   `RUST_LOG` — while keeping app-owned OTLP telemetry (and other modes'
   telemetry) active. The configured URLs are never logged.
+
+## Message Patches
+
+Three repeatable, CLI-only flags (no environment-variable equivalents) rewrite MCP
+messages with [jaq](https://github.com/01mf02/jaq) expressions. They work in
+both stdio proxy and native NATS mode. Patches run in the order given, and each
+sees only its own message in MCP wire JSON (camelCase):
+
+| Flag | Input | Output type | When it runs |
+| :--- | :--- | :--- | :--- |
+| `--tools-list-patch <JAQ>` | One `tools/list` result page (`{tools, nextCursor?, _meta?}`) | `ListToolsResult` | Per page as received from upstream, before reserved-name filtering or forwarding. Native pagination follows the patched `nextCursor` |
+| `--tool-call-patch <JAQ>` | Typed `CallToolRequestParams` handed to `rmcp` (`{name, arguments?, _meta?, inputResponses?, requestState?}`) | `CallToolRequestParams` | Just before sending upstream. In proxy mode, `rmcp` moves inbound `_meta` into `RequestContext.meta`, so it isn't visible here |
+| `--tool-result-patch <JAQ>` | Completed `CallToolResult` (`{content, structuredContent?, isError?, _meta?}`) | `CallToolResult` | After credential protections run (native redacts before and after; client-credentials proxy replaces upstream `isError: true` text with its static diagnostic first), before limits and metrics. MRTR challenges and protocol errors aren't patched |
+
+Pendo recipe (hide `subId` from listed schemas and inject a fixed value on calls):
+
+```bash
+harnx-mcp-remote --url https://mcp.pendo.io/mcp \
+  --tools-list-patch '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)' \
+  --tool-call-patch '.arguments = ((.arguments // {}) + {subId: "<SUB_ID>"})'
+```
+
+Operational rules and caveats:
+
+- **Typed boundary and credential order**: Patches wrap harnx's typed `rmcp` calls (`serialize -> jaq -> deserialize`), not raw JSON-RPC frames (`rmcp` may add SDK-owned metadata when sending). Raw upstream failure text suppression and credential redaction still hold with patches enabled because they run on the original upstream result before `--tool-result-patch` (and native mode redacts again afterwards). A result patch may rewrite `isError` on that post-protection result.
+- **Blocking and renaming**: Dropping a tool in `--tools-list-patch` does not add admission enforcement; block calls with an erroring `--tool-call-patch` (`if .name == "x" then error("blocked") else . end`). Renaming a tool in `--tools-list-patch` requires a matching `--tool-call-patch` that maps `.name` back.
+- **Native recovery**: In native mode, changing `--tools-list-patch` takes effect at the next upstream listing (`list_changed` or user reconnect); startup recovery republishes each user's stored, already-patched catalog.
+- **`jaq` null-path assignment**: Unlike `jq`, `jaq` fails when assigning through a missing/`null` field (`.arguments.subId = "x"` fails when `arguments` is absent). Initialize missing objects with `// {}`, as in `.arguments = ((.arguments // {}) + {subId: "x"})` or `.annotations = ((.annotations // {}) | .title = "first")`.
+- **Failures, limits, and trust**: Expressions are trusted operator code (host-effect builtins like `env`/`now`/`debug`/`stderr`/`halt`, `$variables`, and `import`/`include` are disabled, and expressions/values are bounded to `32` stages per flag, `4,096` bytes per expression, `8 MiB` per document, and depth `128`, with no CPU/time bound). An invalid expression exits non-zero before any upstream connection. A failing call patch returns an error result and upstream is never called. A failing result patch runs after the upstream call, so it returns an error result in place of the upstream result and none of its content. A failing list patch fails the listing; native mode also fails a listing whose patched `nextCursor` repeats a cursor it already followed. Call and result patch failures, and proxy-mode list patch failures, are logged as warnings with the sanitized error and the configured server name (`remote MCP proxy` in proxy mode), never the requested tool name. Errors name only the flag, 1-based stage index, and failure kind—never expressions or message values.
+- **Patches aren't a secret channel**: Patch expressions, including any literal values in them, can show up outside the adapter: in the process argv (visible to `ps` and in tool-server config), in worker diagnostics that print a server's command line, and in `rmcp` trace logs of the patched messages. Don't put credentials or other secrets in patches; use the adapter's credential support for those.
 
 ## Transport Notes
 
@@ -203,6 +237,9 @@ Native-mode flags:
 | `--http-bind <ADDR>` | `HARNX_MCP_REMOTE_HTTP_BIND` | Bind address for the connect pages (default `127.0.0.1:0`) |
 | `--trusted-user-header <NAME>` | — | Request header that must carry the connecting user's identity (hosted deployments) |
 | `--single-user` | — | Serve only sessions without a harnx user identity (local use) |
+| `--tools-list-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each `tools/list` result page |
+| `--tool-call-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each outgoing `tools/call` params object |
+| `--tool-result-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each completed `tools/call` result |
 
 In native mode `--bearer-token` and auth values in `--header` are rejected at
 startup, so no process-wide credential can act as a fallback for another
@@ -225,7 +262,7 @@ generation, local and hosted setup, and provider recipes.
 
 ## Environment Variables
 
-Proxy command-line flags (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, and `--oauth-scope`) have corresponding environment variables:
+Proxy command-line flags (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, `--oauth-scope`, `--tools-list-patch`, `--tool-call-patch`, and `--tool-result-patch`) have corresponding environment variables:
 
 | Flag | Environment Variable | Description |
 | :--- | :--- | :--- |

@@ -32,7 +32,11 @@ the working tree, uncommitted and untracked files included, against its merge
 base with `origin/HEAD` (or `--base <rev>`) and prints `-p` arguments for every
 package whose tests the change can break, or `--workspace` when that is all of
 them. It uses guppy's determinator, so a `Cargo.lock` bump selects only the
-packages that build the bumped crate. If it prints nothing, no Rust test is
+packages that build the bumped crate. Adding a workspace crate or changing root
+`Cargo.toml` selects `--workspace` because no package or path rule in
+`.config/affected.toml` owns the root manifest; keeping a new crate free of
+`harnx-*` dependencies still scopes later edits inside that crate to itself
+and its direct dependents. If it prints nothing, no Rust test is
 affected; don't run the bare `cargo nextest run` it would expand to, which
 tests everything. It checks the merge base out with `git worktree add`, which
 fails inside Claude Code's Bash sandbox because the sandbox makes the
