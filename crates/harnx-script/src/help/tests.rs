@@ -347,3 +347,31 @@ fn python_line_with_an_unspellable_required_property_first_has_no_positionals() 
         "    PYTHON  tools.t(*, b=..., **{...})"
     );
 }
+
+#[test]
+fn name_value_lists_show_a_repeated_name_equals_value_flag() {
+    let schema = json!({"type":"object", "required":["command"], "properties":{
+        "command":{"type":"string"},
+        "env":{"type":["array","null"], "description":"Extra variables.", "items":{
+            "type":"object",
+            "properties":{"name":{"type":"string"},"value":{"type":"string"}},
+            "required":["name","value"],
+            "additionalProperties":false
+        }}
+    }});
+    assert_eq!(
+        synopsis("bash_exec", &schema, "Run a command."),
+        "bash_exec --command <string> [--env <name=value>]... [--json <object>]  # Run a command."
+    );
+    let text = help("bash_exec", &schema, "Run a command.", None, None);
+    assert!(
+        text.contains(
+            "    --env <name=value>\n        type: name=value[]; optional; repeat flag for each item\n        Extra variables.\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("PYTHON  tools.bash_exec(command, *, env=None)"),
+        "{text}"
+    );
+}

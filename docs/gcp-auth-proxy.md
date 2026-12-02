@@ -96,11 +96,20 @@ middleware:
       if additions.get("is_error") or additions.get("isError"):
           raise RuntimeError("proxy auth environment lookup failed")
       args = tool_input()["arguments"]
+      # bash_exec takes env as a list of {name, value}; older callers send a map.
       caller_env = args.get("env")
-      if not isinstance(caller_env, dict):
-          caller_env = {}
-      env = additions["env"]
-      env.update(caller_env)  # Caller environment overrides take precedence
+      if isinstance(caller_env, dict):
+          caller_env = [{"name": k, "value": v} for k, v in caller_env.items()]
+      elif not isinstance(caller_env, list):
+          caller_env = []
+      caller_names = [entry["name"] for entry in caller_env]
+      # Caller environment overrides take precedence
+      env = [
+          {"name": k, "value": v}
+          for k, v in additions["env"].items()
+          if k not in caller_names
+      ]
+      env.extend(caller_env)
       args["env"] = env
       respond(call_next(args))
     tools: [proxy_auth_environment]

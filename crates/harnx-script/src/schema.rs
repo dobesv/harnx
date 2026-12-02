@@ -32,6 +32,9 @@ impl Scalar {
 pub(crate) enum FlagKind {
     Scalar(Scalar),
     Repeated(Scalar),
+    /// A list of `{name, value}` string objects, given as repeated
+    /// `--flag NAME=value` arguments.
+    NameValue,
     Json,
 }
 
@@ -40,6 +43,21 @@ impl FlagKind {
         match self {
             Self::Scalar(scalar) => scalar.label().into(),
             Self::Repeated(scalar) => format!("{}[]", scalar.label()),
+            Self::NameValue => "name=value[]".into(),
+            Self::Json => "json".into(),
+        }
+    }
+
+    /// Whether each use of the flag appends one array item.
+    pub fn is_repeated(self) -> bool {
+        matches!(self, Self::Repeated(_) | Self::NameValue)
+    }
+
+    /// The value placeholder shown in help and synopses.
+    pub fn placeholder(self) -> String {
+        match self {
+            Self::Scalar(scalar) | Self::Repeated(scalar) => scalar.label().into(),
+            Self::NameValue => "name=value".into(),
             Self::Json => "json".into(),
         }
     }
@@ -59,8 +77,7 @@ impl Property<'_> {
     pub fn option(&self) -> String {
         match self.kind {
             FlagKind::Scalar(Scalar::Boolean) => format!("--{} / --no-{}", self.flag, self.flag),
-            FlagKind::Repeated(kind) => format!("--{} <{}>", self.flag, kind.label()),
-            _ => format!("--{} <{}>", self.flag, self.kind.label()),
+            kind => format!("--{} <{}>", self.flag, kind.placeholder()),
         }
     }
 }
@@ -178,11 +195,37 @@ fn flag_kind(schema: &Value) -> FlagKind {
         return FlagKind::Scalar(scalar);
     }
     if plain_type_name(schema) == Some("array") {
-        if let Some(item) = non_null_branch(schema).get("items").and_then(scalar) {
+        let items = non_null_branch(schema).get("items");
+        if let Some(item) = items.and_then(scalar) {
             return FlagKind::Repeated(item);
+        }
+        if items.is_some_and(is_name_value_entry) {
+            return FlagKind::NameValue;
         }
     }
     FlagKind::Json
+}
+
+/// An object with exactly two properties, `name` and `value`, both required
+/// strings: the shape model-facing tools use for variables and headers.
+fn is_name_value_entry(schema: &Value) -> bool {
+    if plain_type_name(schema) != Some("object") {
+        return false;
+    }
+    let schema = non_null_branch(schema);
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    let required = schema.get("required").and_then(Value::as_array);
+    let is_required = |key: &str| {
+        required.is_some_and(|items| items.iter().any(|item| item.as_str() == Some(key)))
+    };
+    properties.len() == 2
+        && ["name", "value"].into_iter().all(|key| {
+            properties.get(key).and_then(scalar) == Some(Scalar::String)
+                && !accepts_null(&properties[key])
+                && is_required(key)
+        })
 }
 
 /// Preserve original property keys separately; flag spelling is never reversed

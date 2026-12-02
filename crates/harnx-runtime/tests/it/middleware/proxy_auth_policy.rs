@@ -90,11 +90,20 @@ async fn run(package: &str, tool: &str, reply: Value, env: Value) -> (Value, Vec
     (result.output, calls)
 }
 
+/// Both packages ship their own copy of `proxy-auth.py`.
+const PACKAGES: [&str; 2] = ["coding", "pantheon"];
+
 #[tokio::test]
 async fn middleware_proxy_policy_merges_shipped_script_and_preserves_caller_env() {
-    for package in ["coding", "pantheon"] {
+    let caller_list =
+        json!([{"name":"HTTP_PROXY","value":"caller"}, {"name":"KEEP","value":"yes"}]);
+    for package in PACKAGES {
         for tool in ["bash_exec", "bash_spawn"] {
-            for env in [Value::Null, json!({"HTTP_PROXY":"caller", "KEEP":"yes"})] {
+            for env in [
+                Value::Null,
+                json!({"HTTP_PROXY":"caller", "KEEP":"yes"}),
+                caller_list.clone(),
+            ] {
                 let (output, calls) = Box::pin(run(
                     package,
                     tool,
@@ -103,11 +112,17 @@ async fn middleware_proxy_policy_merges_shipped_script_and_preserves_caller_env(
                 ))
                 .await;
                 assert_eq!(output["command"], "unchanged");
-                assert_eq!(output["env"]["SSL_CERT_FILE"], "ca");
-                assert_eq!(
-                    output["env"]["HTTP_PROXY"],
-                    if env.is_null() { "default" } else { "caller" }
-                );
+                // The bash tools take env as a list of {name, value}, whatever the caller sent.
+                let expected = if env.is_null() {
+                    json!([{"name":"HTTP_PROXY","value":"default"}, {"name":"SSL_CERT_FILE","value":"ca"}])
+                } else {
+                    json!([
+                        {"name":"SSL_CERT_FILE","value":"ca"},
+                        {"name":"HTTP_PROXY","value":"caller"},
+                        {"name":"KEEP","value":"yes"}
+                    ])
+                };
+                assert_eq!(output["env"], expected, "{package} {tool} {env}");
                 assert_eq!(calls, ["proxy_auth_environment", tool]);
             }
         }
@@ -122,10 +137,22 @@ async fn middleware_proxy_policy_helper_failure_never_dispatches_next() {
         json!({"env":null}),
         json!({}),
     ] {
-        for tool in ["bash_exec", "bash_spawn"] {
-            let (output, calls) = Box::pin(run("coding", tool, reply.clone(), Value::Null)).await;
-            assert_eq!(output["is_error"], true, "{output}");
-            assert_eq!(calls, ["proxy_auth_environment"]);
+        for (package, tool) in PACKAGES
+            .into_iter()
+            .flat_map(|package| ["bash_exec", "bash_spawn"].map(|tool| (package, tool)))
+        {
+            let (output, calls) = Box::pin(run(package, tool, reply.clone(), Value::Null)).await;
+            assert_eq!(output["is_error"], true, "{package} {tool}: {output}");
+            if reply.get("is_error").is_none() && reply.get("isError").is_none() {
+                // A missing env is reported, not raised as a KeyError.
+                let text = output.to_string();
+                assert!(
+                    text.contains("malformed proxy auth environment result")
+                        && !text.contains("KeyError"),
+                    "{package} {tool}: {text}"
+                );
+            }
+            assert_eq!(calls, ["proxy_auth_environment"], "{package} {tool}");
         }
     }
 }
