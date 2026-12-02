@@ -34,18 +34,11 @@ impl InteractionSession {
         }
     }
 
+    /// A round's calls finish and append from separate tasks; the backend
+    /// queues them and confirms the lease once each one's turn comes.
     pub(crate) async fn append(&self, entry: &SessionLogEntry) -> Result<u64> {
-        let entries = self.backend.load_events_latest_async().await?;
-        ensure!(
-            self.lease.revalidate_ownership().await?,
-            "session lease lost before interaction append"
-        );
         self.backend
-            .append_event_fenced_with_lease(
-                entry,
-                &self.lease,
-                entries.last().map_or(0, |(seq, _)| *seq),
-            )
+            .append_event_fenced_with_revalidated_lease(entry, &self.lease)
             .await
     }
 }

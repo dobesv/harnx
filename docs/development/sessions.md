@@ -120,6 +120,19 @@ retry and treat a conflict as a decision to re-read, never as a reason to append
 again. A `Cancel` is an ordinary log entry any holder of the session can write,
 including frontends that hold no lease. See [Interruption](../nats/interruption.md#interruption).
 
+Fenced appends from one process to one session take turns through a per-session
+queue in `nats_worker/backend.rs` (`wait_append_turn`). A tool round records each
+call's result from its own task as the call finishes, and racing those siblings
+for the tail exhausts the bounded CAS retry ("session log tail kept moving"). New
+fenced write paths must go through the backend's fenced append methods so they join
+the queue. Read the expected tail before queuing, never once the turn comes: a
+`Cancel` that lands during the wait must reach `resolve_conflict` as an entry past
+the expected tail. A lease can lapse during the wait, so a writer that confirms
+ownership does it inside its turn (`append_event_fenced_with_revalidated_lease`).
+A `Cancel` never queues: it competes through the tail CAS so it is not stuck
+behind the results of the work it stops. The CAS retry remains the guard against
+writers in other processes.
+
 A lease record carries its holder's liveness identity: pid, a one-way hash of
 the host identity (machine id, boot id and pid namespace on Linux) and, on Linux,
 process start time. A worker that finds a session lease whose holder is provably
