@@ -117,7 +117,10 @@ Only frames of the main script are rewritten; with `python3 -c` an `exec` snippe
 shares the name `<string>` and is rewritten too. BashKit parses the prelude and
 the script as one module, so a script cannot start with a `from __future__`
 import while a prelude is set; its failure carries a one-line hint saying so.
-`prelude: None` registers the builtins exactly as above.
+`prelude: None` registers the builtins exactly as above. BashKit 0.21.1 strips a
+leading `#!` line only when no prelude is prepended, so callers passing shebang
+Python without a prelude must rewrite `#!` to `#` to keep line 1 counted in
+tracebacks.
 
 A prelude is how a host gives Python an object built on one host function.
 `harnx-runtime` registers the hidden function `_harnx_call` and a prelude from
@@ -512,8 +515,9 @@ tests run the quoting patterns and generated commands against BashKit.
 `Vec<Arc<dyn ScriptCommand>>` passed to `ScriptBackend::run`. `ToolSpec` holds
 `name`, `description` and `schema: serde_json::Value`. Names are identical to direct
 tool names. Duplicate names and discovery-reserved `tools` / `help` are registration
-errors. Tool names may replace interpreter builtins; schemas don't grant access to
-tools not admitted by the executor.
+errors. Tool names may replace interpreter builtins (including `python` and
+`python3`, which shadows Monty for `python3` heredocs too); schemas don't grant
+access to tools not admitted by the executor.
 
 Implement async `InnerExecutor::call(name, args, cancel) -> CallOutcome` in the
 embedder. Share one executor across all commands in a script so background jobs

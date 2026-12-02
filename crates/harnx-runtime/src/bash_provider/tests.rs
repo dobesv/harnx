@@ -27,6 +27,7 @@ use crate::structured_provider::StructuredProvider;
 mod env;
 mod python;
 mod python_tools;
+mod shebang;
 
 /// `ToolError` is not `Debug`, so tests unwrap results through these helpers
 /// instead of `expect`/`expect_err`.
@@ -191,6 +192,10 @@ type Harness = (
     Arc<ToolEvalContext>,
 );
 
+/// Default provider fixture with `inner_declarations()`, which enables the
+/// Python `tools` prelude even when `inner` is `FakeProvider`. Tests covering
+/// no-tools Python (`python_functions: None`) must use `build_harness_with`
+/// with an empty declaration list instead.
 fn harness(inner: Arc<dyn ToolProvider>, extra: Vec<Arc<dyn ToolProvider>>) -> Harness {
     harness_with_attachments(inner, extra, None)
 }
