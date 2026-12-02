@@ -28,6 +28,17 @@ pub trait AttachmentFetcher: Send + Sync {
     /// missing blobs; reads also return `NotFound` for `None`. Must stay cheap
     /// and never consume cache budget: used by metadata probes and cold reads.
     async fn size(&self, cid: &str) -> io::Result<Option<u64>>;
+
+    /// `fetch`, plus the MIME type the store recorded for the blob, if it
+    /// records one. The embedder uses it to check what a link's claimed type
+    /// really is; the interpreter never calls it.
+    async fn fetch_with_type(
+        &self,
+        cid: &str,
+        max_bytes: u64,
+    ) -> io::Result<(Vec<u8>, Option<String>)> {
+        Ok((self.fetch(cid, max_bytes).await?, None))
+    }
 }
 
 /// Use a fresh instance per invocation. Listings are empty, including after reads:

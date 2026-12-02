@@ -3,7 +3,6 @@ use super::{json, BashOutcome, Serialize, Value};
 use crate::bash_inner::media::MediaStore;
 use harnx_core::safety::sanitize_output_text;
 use harnx_structure::overflow::{self, OverflowMode, OverflowOutline};
-use std::sync::Arc;
 
 const MIN_PREVIEW_BYTES: usize = 1024;
 const FALLBACK_BUDGET_DIVISORS: [usize; 3] = [2, 4, 8];
@@ -27,7 +26,7 @@ async fn retain(store: &dyn MediaStore, source: &str) -> Option<Retained> {
 
 impl BashOutcome {
     // qual:allow(iosp) — Resolve policy before optional retention while preserving failure and capture-limit fallbacks.
-    pub(super) async fn prepare_overflow(&mut self, store: Option<&Arc<dyn MediaStore>>) {
+    pub(super) async fn prepare_overflow(&mut self, store: Option<&dyn MediaStore>) {
         let mode = self
             .params
             .overflow_mode(self.full_payload)
@@ -38,7 +37,7 @@ impl BashOutcome {
         let opts = self.truncate_opts();
         if ![self.status == "ok", self.exit_code == 0, !self.aborted].contains(&false) {
             if let Some(store) = store {
-                self.prepare_previews(store.as_ref()).await;
+                self.prepare_previews(store).await;
             }
         }
         if mode == OverflowMode::Outline
@@ -182,6 +181,13 @@ impl BashOutcome {
     }
 
     fn minimal_overflow_payload(&self, notice: &str) -> Value {
+        let mut text = format!(
+            "[Outline unavailable; report details omitted to fit the output budget.]\n{notice}"
+        );
+        for note in self.image_notes() {
+            text.push('\n');
+            text.push_str(&note);
+        }
         json!({
             "status": self.status,
             "exit_code": self.exit_code,
@@ -191,7 +197,7 @@ impl BashOutcome {
             "stderr_capture_truncated": self.stderr_truncated,
             "capture_limited": self.limit_hit.is_some(),
             "details_omitted": true,
-            "content": [{"type":"text", "text":format!("[Outline unavailable; report details omitted to fit the output budget.]\n{notice}")}],
+            "content": [{"type":"text", "text":text}],
         })
     }
 
