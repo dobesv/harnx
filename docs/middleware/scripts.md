@@ -76,10 +76,20 @@ regenerated from effective output, not restored from the snapshot.
 This Python rewrite is equivalent to the [Bash configuration](configuration.md#configure-middleware). Put it in a
 `python:` block instead of `bash:`:
 
+Model calls send `env` as a list of `{name, value}` entries; see
+[Bash env is a name/value list](configuration.md#bash-env-is-a-name-value-list)
+for the legacy map form.
+
 ```python
 args = tool_input()["arguments"]
-args["env"] = dict(args.get("env", {}))
-args["env"]["MIDDLEWARE_LABEL"] = "reviewed"
+# bash_exec takes env as a list of {name, value} entries. Older callers may
+# send a {NAME: value} map, and env may be missing or null.
+env = args.get("env") or []
+if isinstance(env, dict):
+    env = [{"name": name, "value": value} for name, value in env.items()]
+env = [e for e in env if e["name"] != "MIDDLEWARE_LABEL"]
+env.append({"name": "MIDDLEWARE_LABEL", "value": "reviewed"})
+args["env"] = env
 result = call_next(args, id="run")
 result["output"]["reviewed"] = True
 respond(result)

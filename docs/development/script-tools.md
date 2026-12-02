@@ -11,9 +11,15 @@ three things a tool declares decide how well it works there.
 
 - **Parameter types.** A scalar, or an array of scalars, becomes a plain
   flag, and so does its nullable form (`Option<T>`: `type: [T, "null"]`,
-  `nullable: true`, or `anyOf` of one type and null). Anything else, including
-  a union of two non-null types, a `$ref` that survived inlining or a map,
-  takes one quoted JSON argument, which models get wrong more often.
+  `nullable: true`, or `anyOf` of one type and null). An array (or nullable
+  array) of objects whose only declared properties are required strings `name`
+  and `value` (`FlagKind::NameValue` in `crates/harnx-script/src/schema.rs`,
+  ignoring `additionalProperties`) becomes a repeated `--flag NAME=value`
+  option split at the first `=`, leaving duplicate-name checks to the tool,
+  while `--json` and Python `tools.NAME(...)` keep the list-of-objects shape.
+  Anything else, including a union of two non-null types, a `$ref` that
+  survived inlining or a map, takes one quoted JSON argument, which models get
+  wrong more often.
 - **Audience annotations.** A command's text output is the result's text
   blocks minus those whose `annotations.audience` doesn't include
   `assistant`. Put the data a script should pipe in an assistant-audience or
