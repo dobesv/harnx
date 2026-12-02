@@ -136,11 +136,18 @@ async fn discover(config: &Config, scope: &ServerScope) -> Arc<NatsToolProvider>
 }
 
 async fn client(ctx: &ToolEvalContext, tool: &str, kind: &str) -> Value {
-    let mut args = json!({"command":CLIENT,"env":{
-        "CALLER_VALUE":"kept", "CREDENTIAL_KIND":kind,
-        "AWS_REGION":"caller-region", "AWS_CONTAINER_CREDENTIALS_FULL_URI":"caller-uri",
-        "AWS_CONTAINER_AUTHORIZATION_TOKEN":"caller-token", "KUBECONFIG":"caller-kubeconfig",
-    }});
+    let env = [
+        ("CALLER_VALUE", "kept"),
+        ("CREDENTIAL_KIND", kind),
+        ("AWS_REGION", "caller-region"),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "caller-uri"),
+        ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "caller-token"),
+        ("KUBECONFIG", "caller-kubeconfig"),
+    ];
+    let mut args = json!({"command":CLIENT,"env":env
+        .iter()
+        .map(|(name, value)| json!({"name":name,"value":value}))
+        .collect::<Vec<_>>()});
     if tool == "bash_spawn" {
         args["wait"] = json!({"seconds":30});
     }

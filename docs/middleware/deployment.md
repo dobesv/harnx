@@ -158,9 +158,12 @@ be configured, so each `next` dispatch fires middleware only.
 examples across the [Tool Middleware](../middleware-guide.md) topic pages
 (`docs/middleware/*.md`) verbatim and executes every Bash/Python script, including the YAML script.
 It also uncomments and executes the middleware example in
-`example_config/config.yaml`. The tests use echo tools instead of launching a
-shell on the host. Existing middleware integration tests cover nesting, refs,
-helper allowlists and both error policies.
+`example_config/config.yaml`, which must match the first example in
+`docs/middleware/configuration.md`. `documentation.rs` indexes the fenced
+blocks across `docs/middleware/*.md` by position in fixed chapter order. The
+tests use echo tools instead of launching a shell on the host. Existing
+middleware integration tests cover nesting, refs, helper allowlists and both
+error policies.
 
 An ignored `middleware_noop_latency` integration test compares an empty chain,
 `next`, and `call_next()` using the real runtime context and engine with an
