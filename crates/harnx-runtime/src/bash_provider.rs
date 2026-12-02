@@ -32,6 +32,7 @@ use crate::config::BASH_TOOL_NAME;
 
 pub(crate) mod attachments;
 mod discarded_files;
+mod images;
 mod overflow;
 mod python_tools;
 mod shebang;
@@ -100,6 +101,9 @@ pub struct BashProvider {
     /// Operator commands read `stdout`, `stderr` and `trace` as fields; a
     /// model round gets them once, in the rendered report.
     full_payload: bool,
+    /// The most recent run, so tests can inspect its image registry.
+    #[cfg(test)]
+    pub(crate) last_run: Mutex<Option<Arc<crate::bash_inner::InnerCallRun>>>,
 }
 
 /// Inputs resolved before a round's evaluation context exists.
@@ -195,6 +199,8 @@ impl BashProvider {
             attachment_fetcher: None,
             media_store: None,
             full_payload,
+            #[cfg(test)]
+            last_run: Mutex::new(None),
         }
     }
 
@@ -268,6 +274,8 @@ impl BashProvider {
                 .begin_run(&context, tool_round, Some(aggregator))
                 .with_media(self.media_store.clone()),
         );
+        #[cfg(test)]
+        self.remember_run(&run);
         let adapter = Arc::new(ScriptInnerExecutor::new(Arc::clone(&run), abort.clone()));
         let commands = tool_commands(self.specs.clone(), adapter).map_err(|error| {
             ToolError::Recoverable(anyhow!("bash tool commands failed to register: {error}"))
@@ -303,9 +311,32 @@ impl BashProvider {
         };
         python_tools::report_fatal(&mut result, fatal.get());
 
-        let mut outcome = BashOutcome::new(result, abort, &run, params, self.full_payload);
-        outcome.prepare(self.media_store.as_ref(), abort).await;
+        self.finish(result, abort, &run, params).await
+    }
+
+    /// Turn the backend's result into the tool result: select stdout images,
+    /// then build the report inside the parent-abort race.
+    async fn finish(
+        &self,
+        result: harnx_script::ScriptRun,
+        abort: &AbortSignal,
+        run: &crate::bash_inner::InnerCallRun,
+        params: BashToolParams,
+    ) -> Result<ToolProviderOutput, ToolError> {
+        let mut outcome = BashOutcome::new(result, abort, run, params, self.full_payload);
+        outcome
+            .prepare(
+                self.media_store.as_deref(),
+                self.attachment_fetcher.as_deref(),
+                abort,
+            )
+            .await;
         outcome.into_provider_result()
+    }
+
+    #[cfg(test)]
+    fn remember_run(&self, run: &Arc<crate::bash_inner::InnerCallRun>) {
+        *self.last_run.lock().expect("last bash run lock") = Some(Arc::clone(run));
     }
 }
 
@@ -332,6 +363,8 @@ struct BashOutcome {
     aborted: bool,
     full_payload: bool,
     prepared_payload: Option<Value>,
+    /// Inner-call images whose markers reached stdout (#3200).
+    images: images::StdoutImages,
 }
 
 struct RenderedStream<'a> {
@@ -343,21 +376,40 @@ impl BashOutcome {
     // qual:allow(iosp) — Own the retention/cancellation race and rebuild explicit fallback presentation only after marking the outcome cancelled.
     async fn prepare(
         &mut self,
-        store: Option<&Arc<dyn crate::bash_inner::media::MediaStore>>,
+        store: Option<&dyn crate::bash_inner::media::MediaStore>,
+        fetcher: Option<&dyn harnx_script::fs_attachments::AttachmentFetcher>,
         abort: &AbortSignal,
     ) {
         tokio::select! {
-            _ = self.prepare_overflow(store) => {}
+            _ = self.prepare_presentation(store, fetcher) => {}
             _ = harnx_core::abort::wait_abort_signal(abort) => {}
         }
         // Recheck even when both futures became ready together. Never deliver
-        // a success preview prepared before the parent cancellation arrived.
+        // a success preview or image prepared before the parent cancellation
+        // arrived.
         if abort.aborted() {
             self.aborted = true;
             self.status = "cancelled";
             self.prepared_payload = None;
+            self.images.discard_resolution();
             self.prepare_overflow(None).await;
         }
+    }
+
+    /// Images first: their links shrink the budget the report is built in.
+    async fn prepare_presentation(
+        &mut self,
+        store: Option<&dyn crate::bash_inner::media::MediaStore>,
+        fetcher: Option<&dyn harnx_script::fs_attachments::AttachmentFetcher>,
+    ) {
+        let succeeded = self.succeeded();
+        self.images.resolve(succeeded, store, fetcher).await;
+        self.prepare_overflow(store).await;
+    }
+
+    /// The condition under which the result is a success, not an error.
+    fn succeeded(&self) -> bool {
+        self.status == "ok" && self.exit_code == 0 && !self.aborted
     }
 
     fn new(
@@ -368,6 +420,17 @@ impl BashOutcome {
         full_payload: bool,
     ) -> Self {
         let trace = run.trace();
+        // An operator command's output goes to the operator, not a model, so
+        // nothing is matched: no links are fetched, stored or appended.
+        let images = if full_payload {
+            images::StdoutImages::default()
+        } else {
+            images::StdoutImages::new(images::match_markers(
+                &result.stdout,
+                result.stdout_truncated,
+                &run.image_candidates(),
+            ))
+        };
         let trace_dropped = run.dropped_trace_entries();
         let first_failed = run.first_failed();
         let aborted = abort.aborted();
@@ -399,6 +462,7 @@ impl BashOutcome {
             aborted,
             full_payload,
             prepared_payload: None,
+            images,
         }
     }
 
@@ -409,10 +473,13 @@ impl BashOutcome {
         TruncateOpts {
             head_lines: self.params.head_lines.unwrap_or(defaults.head_lines),
             tail_lines: self.params.tail_lines.unwrap_or(defaults.tail_lines),
+            // Forwarded image links count against the result's budget, so
+            // every report mode is built in what they leave.
             max_output_bytes: self
                 .params
                 .max_output_bytes
-                .unwrap_or(defaults.max_output_bytes),
+                .unwrap_or(defaults.max_output_bytes)
+                .saturating_sub(self.images.link_bytes()),
             ..defaults
         }
     }
@@ -568,6 +635,31 @@ impl BashOutcome {
     /// YAML front matter + fenced stdout/stderr + trace lines, in the
     /// `bash_exec` report shape.
     fn render(&self, stdout: RenderedStream<'_>, stderr: RenderedStream<'_>) -> String {
+        let mut out = self.render_header();
+        out.push_str(&render_stream_block(
+            "stdout",
+            stdout.text,
+            stdout.truncated,
+            self.stdout_truncated,
+        ));
+        out.push('\n');
+        out.push_str(&render_stream_block(
+            "stderr",
+            stderr.text,
+            stderr.truncated,
+            self.stderr_truncated,
+        ));
+        // Before the trace heading, where `script-usage` doesn't parse rows.
+        for note in self.image_notes() {
+            out.push('\n');
+            out.push_str(&note);
+        }
+        self.render_trace(&mut out);
+        out
+    }
+
+    /// The fenced YAML front matter.
+    fn render_header(&self) -> String {
         #[derive(Serialize)]
         struct YamlHeader<'a> {
             status: &'a str,
@@ -596,39 +688,34 @@ impl BashOutcome {
         // Appended by hand rather than serialized: each path must stay a
         // one-line quoted scalar whatever characters the script put in it.
         let discarded = discarded_files::discarded_files_yaml(&self.vfs_files);
-        let mut out = format!("```yaml\n{yaml}{discarded}```\n");
-        out.push_str(&render_stream_block(
-            "stdout",
-            stdout.text,
-            stdout.truncated,
-            self.stdout_truncated,
-        ));
-        out.push('\n');
-        out.push_str(&render_stream_block(
-            "stderr",
-            stderr.text,
-            stderr.truncated,
-            self.stderr_truncated,
-        ));
-        if !self.trace.is_empty() {
-            out.push_str("\n## inner call trace\n");
-            for line in trace_lines(&self.trace, self.first_failed.as_ref()) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-            if self.trace_dropped > 0 {
-                out.push_str(&format!(
-                    "- … {trace_dropped} further inner call(s) beyond the retained-trace cap\n",
-                    trace_dropped = self.trace_dropped
-                ));
-            }
+        format!("```yaml\n{yaml}{discarded}```\n")
+    }
+
+    /// The inner call trace section, when any call ran.
+    fn render_trace(&self, out: &mut String) {
+        if self.trace.is_empty() {
+            return;
         }
-        out
+        out.push_str("\n## inner call trace\n");
+        for line in trace_lines(&self.trace, self.first_failed.as_ref()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if self.trace_dropped > 0 {
+            out.push_str(&format!(
+                "- … {trace_dropped} further inner call(s) beyond the retained-trace cap\n",
+                trace_dropped = self.trace_dropped
+            ));
+        }
+    }
+
+    fn image_notes(&self) -> Vec<String> {
+        self.images.notes(self.succeeded())
     }
 
     fn into_provider_result(self) -> Result<ToolProviderOutput, ToolError> {
         let message = self.message();
-        let payload = self.payload();
+        let mut payload = self.payload();
         if self.aborted {
             // Parent abort is terminal for the whole batch, per the provider
             // contract; the payload rides along in the error chain for
@@ -639,7 +726,12 @@ impl BashOutcome {
             )));
         }
         match self.status {
-            "ok" if self.exit_code == 0 => Ok(ToolProviderOutput::new(payload)),
+            "ok" if self.exit_code == 0 => {
+                if let Some(content) = payload["content"].as_array_mut() {
+                    content.extend(self.images.links());
+                }
+                Ok(ToolProviderOutput::new(payload))
+            }
             _ => Err(ToolError::Recoverable(error_with_partial_result(
                 anyhow!("{message}"),
                 payload,

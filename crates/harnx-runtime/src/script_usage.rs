@@ -22,4 +22,6 @@ pub use session::{FailedCall, FailureKind, ScriptRun, TimeWindow};
 pub use trace::TraceRow;
 // The bash provider's tests parse its rendered report back through this.
 #[cfg(test)]
+pub(crate) use session::analyze_session;
+#[cfg(test)]
 pub(crate) use trace::parse_report;
