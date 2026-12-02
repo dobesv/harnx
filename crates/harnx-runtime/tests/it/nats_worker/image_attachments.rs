@@ -70,3 +70,18 @@ async fn native_fetch_large_image_reaches_provider_and_replays() -> Result<()> {
 async fn native_fs_large_image_reaches_provider_and_replays() -> Result<()> {
     native::exercise(native::Source::fs()?).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bash_script_inline_image_marker_reaches_provider() -> Result<()> {
+    native::script_mode::exercise(native::script_mode::Case::Inline).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bash_script_large_image_link_marker_reaches_provider() -> Result<()> {
+    native::script_mode::exercise(native::script_mode::Case::Link).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bash_script_redirected_image_marker_never_reaches_provider() -> Result<()> {
+    native::script_mode::exercise(native::script_mode::Case::Redirected).await
+}

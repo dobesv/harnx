@@ -2,6 +2,7 @@ use super::*;
 use crate::bash_inner::media::{tests::MemoryStore, MediaStore};
 use crate::bash_provider::BashToolParams;
 use harnx_script::fs_attachments::AttachmentFetcher;
+use std::sync::Arc;
 
 struct PendingStore(tokio::sync::Notify);
 
@@ -24,7 +25,7 @@ async fn cancellation_during_overflow_retention_is_terminal_and_preserves_partia
     let mut output = outcome(&json!({"data":"x".repeat(20_000)}).to_string());
     output.params.on_overflow = Some(OverflowMode::Outline);
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(output.prepare(Some(&media), &abort), async {
+        tokio::join!(output.prepare(Some(media.as_ref()), None, &abort), async {
             store.0.notified().await;
             abort.set_ctrlc();
         });
@@ -97,6 +98,7 @@ fn outcome(source: &str) -> BashOutcome {
         aborted: false,
         full_payload: false,
         prepared_payload: None,
+        images: Default::default(),
     }
 }
 
@@ -106,7 +108,7 @@ async fn overflow_retains_exact_original_and_bounds_model_payload() {
     let store = Arc::new(MemoryStore::default());
     let media: Arc<dyn MediaStore> = store.clone();
     let mut output = outcome(&source);
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     let payload = output.payload();
     let text = payload["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("table of contents"), "{text}");
@@ -143,7 +145,11 @@ async fn raw_scripts_explicit_controls_and_missing_originals_keep_fallback() {
         }
         let before = output.payload();
         output
-            .prepare_overflow(if case == 5 { None } else { Some(&media) })
+            .prepare_overflow(if case == 5 {
+                None
+            } else {
+                Some(media.as_ref())
+            })
             .await;
         assert_eq!(output.payload(), before, "case {case}");
     }
@@ -155,11 +161,11 @@ async fn stderr_outline_can_fit_beside_plain_stdout_and_empty_stderr_is_not_cut(
     let source = json!({"data":"x".repeat(20_000)}).to_string();
     let mut output = outcome(&source);
     output.stderr.clear();
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     assert_eq!(output.payload()["stderr_truncated"], false);
     let mut output = outcome(&"plain output\n".repeat(3000));
     output.stderr = source;
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     let payload = output.payload();
     let text = payload["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("table of contents"), "{text}");
@@ -191,7 +197,7 @@ async fn unavailable_outline_preserves_small_streams_and_capture_truth() {
     let mut output = outcome(&json!({"data":"x".repeat(20_000)}).to_string());
     output.stderr = "captured stderr\n".repeat(3000);
     output.stderr_truncated = true;
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     let text = output.payload().to_string();
     assert!(text.contains("table of contents"));
     assert!(text.contains("captured preview only"));
@@ -237,14 +243,14 @@ async fn runtime_both_streams_reserve_discovery_and_lossy_capture_is_declined() 
     let mut output = outcome(&source);
     output.stderr = source;
     output.params.max_output_bytes = Some(6000);
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     let payload = output.payload();
     assert_eq!(payload.to_string().matches("table of contents").count(), 2);
     assert!(serde_json::to_vec(&payload).unwrap().len() <= 6000);
     let source = json!({"data":format!("{}\u{fffd}","x".repeat(20_000))}).to_string();
     let mut output = outcome(&source);
     let before = output.payload();
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     assert_eq!(output.payload(), before);
 }
 
@@ -253,7 +259,7 @@ async fn lossy_sibling_and_capture_fallback_do_not_claim_recoverable_bytes() {
     let media: Arc<dyn MediaStore> = Arc::new(MemoryStore::default());
     let mut output = outcome(&format!("{}\u{fffd}", "plain stdout\n".repeat(3000)));
     output.stderr = json!({"data":"x".repeat(20_000)}).to_string();
-    output.prepare_overflow(Some(&media)).await;
+    output.prepare_overflow(Some(media.as_ref())).await;
     let text = output.payload().to_string();
     assert!(text.contains("table of contents"));
     assert!(text.contains("stdout captured lossy text; exact original bytes are unavailable"));
