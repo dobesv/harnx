@@ -38,6 +38,25 @@ pub struct Cli {
     )]
     pub strict_session: bool,
 
+    /// jaq expression that rewrites each `tools/list` result page received
+    /// from the upstream (repeatable; applied in order). Native and proxy
+    /// modes. The output must still be a valid MCP `ListToolsResult`.
+    #[arg(long = "tools-list-patch", value_name = "JAQ", action = ArgAction::Append)]
+    pub tools_list_patch: Vec<String>,
+
+    /// jaq expression that rewrites each outgoing `tools/call` request params
+    /// object (`{name, arguments, _meta, ...}`) just before it is sent
+    /// upstream (repeatable; applied in order). An error blocks the call.
+    #[arg(long = "tool-call-patch", value_name = "JAQ", action = ArgAction::Append)]
+    pub tool_call_patch: Vec<String>,
+
+    /// jaq expression that rewrites each completed `tools/call` result
+    /// received from the upstream, after credential protections run
+    /// (repeatable; applied in order). The output must still be a valid MCP
+    /// `CallToolResult`.
+    #[arg(long = "tool-result-patch", value_name = "JAQ", action = ArgAction::Append)]
+    pub tool_result_patch: Vec<String>,
+
     /// Prometheus metrics endpoint address (e.g., "0.0.0.0:9090").
     /// Also reads from HARNX_METRICS_ADDR env.
     #[arg(long, env = "HARNX_METRICS_ADDR")]

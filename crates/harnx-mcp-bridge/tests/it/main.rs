@@ -4,7 +4,9 @@
 
 mod bridge_roundtrip;
 mod direct_call;
+mod message_patches;
 mod sigterm_shutdown;
+mod warnings;
 
 mod result_limits;
 mod server_result_limits;

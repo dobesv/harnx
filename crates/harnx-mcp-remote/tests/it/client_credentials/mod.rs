@@ -6,6 +6,7 @@ pub mod fixture;
 mod boundaries;
 mod config;
 mod flow;
+mod message_patches;
 mod safety;
 #[cfg(unix)]
 mod telemetry;

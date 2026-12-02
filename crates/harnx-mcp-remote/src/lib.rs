@@ -13,6 +13,7 @@
 pub mod cli;
 pub mod client_credentials;
 pub mod client_handler;
+pub mod message_patches;
 pub mod native;
 pub mod server;
 pub mod transport;
