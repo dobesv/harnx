@@ -51,7 +51,7 @@ pub fn help(
                 "optional"
             }
         ));
-        if matches!(property.kind, FlagKind::Repeated(_)) {
+        if property.kind.is_repeated() {
             text.push_str("; repeat flag for each item");
         }
         metadata(&mut text, property.schema, property.value);
@@ -197,12 +197,9 @@ fn has_unlisted_required_key(schema: &Value, properties: &[Property<'_>]) -> boo
 fn syntax_flag(property: &Property<'_>) -> String {
     let flag = match property.kind {
         FlagKind::Scalar(Scalar::Boolean) => format!("--{}|--no-{}", property.flag, property.flag),
-        FlagKind::Scalar(kind) | FlagKind::Repeated(kind) => {
-            format!("--{} <{}>", property.flag, kind.label())
-        }
-        FlagKind::Json => format!("--{} <json>", property.flag),
+        kind => format!("--{} <{}>", property.flag, kind.placeholder()),
     };
-    let repeated = matches!(property.kind, FlagKind::Repeated(_));
+    let repeated = property.kind.is_repeated();
     if property.required {
         format!("{flag}{}", if repeated { "..." } else { "" })
     } else {

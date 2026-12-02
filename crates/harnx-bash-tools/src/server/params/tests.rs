@@ -223,3 +223,144 @@ fn spawn_schema_has_timeout_and_every_params_schema_is_closed() {
         assert_eq!(schema["additionalProperties"], false);
     }
 }
+
+#[test]
+fn env_schema_is_a_closed_name_value_list() {
+    for schema in [
+        schema::<ExecCommandParams>(),
+        schema::<SpawnCommandParams>(),
+    ] {
+        let env = &schema["properties"]["env"];
+        assert_eq!(env["type"], json!(["array", "null"]));
+        assert!(env["description"].is_string());
+        let items = &env["items"];
+        assert_eq!(items["type"], "object");
+        assert_eq!(items["required"], json!(["name", "value"]));
+        assert_eq!(items["additionalProperties"], false);
+        assert_eq!(items["properties"]["name"]["type"], "string");
+        assert_eq!(items["properties"]["value"]["type"], "string");
+    }
+}
+
+fn exec_env(raw: &str) -> Result<Option<HashMap<String, String>>, String> {
+    serde_json::from_str::<ExecCommandParams>(&format!(r#"{{"command": "true", "env": {raw}}}"#))
+        .map(|params| params.env)
+        .map_err(|error| error.to_string())
+}
+
+fn spawn_env(raw: &str) -> Result<Option<HashMap<String, String>>, String> {
+    serde_json::from_str::<SpawnCommandParams>(&format!(r#"{{"command": "true", "env": {raw}}}"#))
+        .map(|params| params.env)
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn env_accepts_name_value_list_legacy_map_and_null() {
+    let expected = HashMap::from([
+        ("MODE".to_owned(), "test".to_owned()),
+        ("EQ".to_owned(), "a=b".to_owned()),
+    ]);
+    for parse in [exec_env, spawn_env] {
+        assert_eq!(
+            parse(r#"[{"name": "MODE", "value": "test"}, {"name": "EQ", "value": "a=b"}]"#)
+                .unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse(r#"{"MODE": "test", "EQ": "a=b"}"#).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(parse("null").unwrap(), None);
+        assert_eq!(parse("[]").unwrap(), Some(HashMap::new()));
+    }
+}
+
+#[test]
+fn env_rejects_duplicate_names_and_malformed_entries() {
+    for parse in [exec_env, spawn_env] {
+        for raw in [
+            r#"[{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]"#,
+            r#"{"A": "1", "A": "2"}"#,
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(error.contains("duplicate env name `A`"), "{raw}: {error}");
+        }
+        for raw in [
+            r#"[{"name": "A"}]"#,
+            r#"[{"name": "A", "value": "1", "extra": true}]"#,
+            r#"[{"name": "A", "value": 1}]"#,
+            r#""A=1""#,
+            r#"[["A", "1"]]"#,
+            r#"[{"name": ["A"], "value": "1"}]"#,
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
+}
+
+#[test]
+fn env_errors_do_not_echo_values() {
+    for parse in [exec_env, spawn_env] {
+        for (raw, message) in [
+            (
+                r#""TOKEN=secret""#,
+                "env must be a list of {name, value} entries, not a string",
+            ),
+            (r#"["TOKEN=secret"]"#, "env entry 0 must be an object"),
+            (
+                r#"[{"name": "A", "value": "1"}, ["TOKEN", "secret"]]"#,
+                "env entry 1 must be an object",
+            ),
+            (
+                r#"[{"name": "TOKEN", "value": ["secret"]}]"#,
+                "env entry 0 must be an object",
+            ),
+            (r#"{"TOKEN": ["secret"]}"#, "env `TOKEN` must be a string"),
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(error.contains(message), "{raw}: {error}");
+            assert!(!error.contains("secret"), "{raw}: {error}");
+        }
+    }
+}
+
+#[test]
+fn deserialize_env_reads_list_map_and_null_directly() {
+    let expected = Some(HashMap::from([("A".to_owned(), "1".to_owned())]));
+    assert_eq!(
+        deserialize_env(json!([{"name": "A", "value": "1"}])).unwrap(),
+        expected
+    );
+    assert_eq!(deserialize_env(json!({"A": "1"})).unwrap(), expected);
+    assert_eq!(deserialize_env(Value::Null).unwrap(), None);
+    // Env names are case-sensitive: only an exact repeat is a duplicate.
+    let env = deserialize_env(json!([
+        {"name": "a", "value": "1"},
+        {"name": "A", "value": "2"}
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(env.len(), 2);
+    let error = deserialize_env(json!({"A": ["secret-1"]}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "env `A` must be a string");
+}
+
+#[test]
+fn env_schema_items_are_closed_name_value_objects() {
+    let schema = serde_json::to_value(env_schema()).unwrap();
+    assert_eq!(schema["type"], json!(["array", "null"]));
+    assert_eq!(schema["items"]["required"], json!(["name", "value"]));
+    assert_eq!(schema["items"]["additionalProperties"], false);
+}
+
+#[test]
+fn env_scalar_errors_do_not_echo_values() {
+    for raw in ["123456789", "-987654321", "1234.5678", "true", "false"] {
+        for error in [exec_env(raw).unwrap_err(), spawn_env(raw).unwrap_err()] {
+            assert!(error.contains("invalid type"), "{raw}: {error}");
+            assert!(!error.contains(raw), "{raw}: {error}");
+        }
+    }
+}

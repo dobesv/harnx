@@ -13,7 +13,7 @@ Neither credential service is enabled in shipped packages. Copy these opt-in exa
 
 Keep your existing `bash.yaml`. Replace `my-cluster` in the service's `args` with a context from your host kubeconfig before enabling it. At least one `--context` is required; repeat the flag to allow several contexts. `--kubeconfig <path>` overrides `$KUBECONFIG` or the default `~/.kube/config`.
 
-The YAML starts `harnx-k8s-creds --tool-server` and declares middleware matching `^bash_(exec|spawn)$`. The stage calls `k8s_creds_environment {}`, overwrites the caller's `KUBECONFIG`, preserves unrelated environment keys, then calls `next`. This matches the legacy hook's precedence, unlike proxy-auth's caller-wins policy. Missing/null `env` means `{}`; non-object `env`, helper failures and malformed helper replies deny the call.
+The YAML starts `harnx-k8s-creds --tool-server` and declares middleware matching `^bash_(exec|spawn)$`. The stage calls `k8s_creds_environment {}`, replaces any caller `KUBECONFIG` entry, preserves unrelated environment entries, then calls `next`. This matches the legacy hook's precedence, unlike proxy-auth's caller-wins policy. Caller `env` is a list of `{name, value}` entries; a legacy `{NAME: value}` map is converted and missing/null `env` means none. Any other `env`, a malformed entry, a name given twice, helper failures and malformed helper replies deny the call.
 
 Runtime integration tests load the exact YAML and Python files above in managed and independently deployed configurations. Real exec/spawn children read the synthetic file and run its curl token request. A host-side fixture exec plugin proves near-expiry refresh and valid-token caching without contacting a cluster.
 
