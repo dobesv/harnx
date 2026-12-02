@@ -27,6 +27,7 @@ fn run(
         limit_hit: None,
         error: None,
         status,
+        vfs_files: Vec::new(),
     }
 }
 

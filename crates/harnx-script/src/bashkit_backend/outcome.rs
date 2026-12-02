@@ -33,6 +33,7 @@ pub(super) fn finish(
         status,
         limit_hit,
         error: capture.error.take(),
+        vfs_files: Vec::new(),
     }
 }
 
