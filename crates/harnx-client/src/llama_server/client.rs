@@ -298,6 +298,10 @@ impl crate::Client for crate::LlamaServerClient {
         &self.config.name
     }
 
+    fn provider_name(&self) -> Option<&'static str> {
+        Some(crate::semconv_provider_name(Self::NAME))
+    }
+
     fn model(&self) -> &Model {
         &self.model
     }

@@ -19,7 +19,6 @@ mod transcript_tests;
 pub(crate) use request::fetch_summary;
 #[cfg(test)]
 use transcript::render_transcript;
-use transcript::strip_data_urls;
 pub(crate) use transcript::Transcript;
 
 /// Number of recent user-turns kept verbatim (not summarized) by default.
@@ -140,28 +139,51 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 /// or the user-audience text when nothing is addressed to the model; (3) the
 /// redacted output JSON. Tiers 2 and 3 are truncated head/tail.
 pub fn render_tool_output(out: &ToolOutput, max_chars: usize) -> String {
+    render_tool_output_as(
+        out,
+        max_chars,
+        |text| media::sanitize_text(text).into_owned(),
+        media::sanitized_json,
+    )
+}
+
+/// [`render_tool_output`] for an output the shared trace redactor already
+/// redacted: the same tiers, without the summarizer's sanitizing on top.
+fn render_redacted_tool_output(out: &ToolOutput, max_chars: usize) -> String {
+    render_tool_output_as(out, max_chars, str::to_owned, |value| {
+        serde_json::to_string(value).unwrap_or_default()
+    })
+}
+
+/// The three tiers, with `text` preparing a tier-1 or tier-2 string and
+/// `json` serializing the tier-3 output.
+fn render_tool_output_as(
+    out: &ToolOutput,
+    max_chars: usize,
+    text: impl Fn(&str) -> String,
+    json: impl Fn(&serde_json::Value) -> String,
+) -> String {
     // Tier 1: explicit compaction block (MCP `_meta` extension).
-    if let Some(text) = out
+    if let Some(compaction) = out
         .output
         .get("_meta")
         .and_then(|m| m.get("harnx.dev/compaction"))
         .and_then(|v| v.as_str())
     {
-        return strip_data_urls(text).into_owned();
+        return text(compaction);
     }
     // Tier 2: what the model read. A user-audience part is a one-line summary
     // for the person watching ("Found 100+ matches"); a summarizer given only
     // that can't tell the agent what the result said.
     let non_blank = |text: &String| !text.trim().is_empty();
-    if let Some(text) = harnx_core::tool::extract_assistant_text(&out.output)
+    if let Some(summary) = harnx_core::tool::extract_assistant_text(&out.output)
         .filter(non_blank)
         .or_else(|| harnx_core::tool::extract_user_display_text(&out.output).filter(non_blank))
     {
-        return truncate_middle(&strip_data_urls(&text), max_chars);
+        return truncate_middle(&text(&summary), max_chars);
     }
     // Tier 3 also handles raw media from audio and lossless tool responses.
-    let full = media::sanitized_json(&out.output);
-    truncate_middle(&strip_data_urls(&full), max_chars)
+    truncate_middle(&json(&out.output), max_chars)
 }
 
 pub(crate) fn is_turn_prompt(message: &Message) -> bool {

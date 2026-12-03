@@ -187,6 +187,10 @@ macro_rules! client_common_fns {
             Self::name(&self.config)
         }
 
+        fn provider_name(&self) -> Option<&'static str> {
+            Some($crate::semconv_provider_name(Self::NAME))
+        }
+
         fn model(&self) -> &Model {
             &self.model
         }

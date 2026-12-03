@@ -231,6 +231,14 @@ impl SseHandler {
         self.abort_signal.aborted()
     }
 
+    /// The answer text and reasoning (`None` if none arrived) received so
+    /// far, without the `<think>` markers the display stream adds. Unlike
+    /// [`take`](Self::take), leaves the handler intact.
+    pub fn buffered_reply(&self) -> (&str, Option<&str>) {
+        let thought = (!self.thought_buffer.is_empty()).then_some(self.thought_buffer.as_str());
+        (&self.buffer, thought)
+    }
+
     pub fn tool_calls(&self) -> &[ToolCall] {
         &self.tool_calls
     }
@@ -593,5 +601,23 @@ mod tests {
 {"key": "value2"}
 {"key": "value3"}"#;
         assert_json_stream!(input, output);
+    }
+
+    #[test]
+    fn buffered_accessors_read_without_consuming_the_handler() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = SseHandler::new(tx, harnx_core::abort::create_abort_signal());
+        assert_eq!(handler.buffered_reply(), ("", None));
+
+        handler.thought("think ").unwrap();
+        handler.thought("hard").unwrap();
+        handler.text("the ").unwrap();
+        handler.text("answer").unwrap();
+
+        // The display stream's `<think>` markers stay out of the buffers.
+        assert_eq!(handler.buffered_reply(), ("the answer", Some("think hard")));
+        let (text, thought, _, _) = handler.take();
+        assert_eq!(text, "the answer");
+        assert_eq!(thought.as_deref(), Some("think hard"));
     }
 }

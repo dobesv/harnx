@@ -437,8 +437,14 @@ fn completion_data() -> ChatCompletionsData {
 async fn run_agent_side_call(llm_listener: StdTcpListener, llm_endpoint: String) -> LlmStub {
     let llm = LlmStub::spawn(llm_listener);
     let client = test_client(llm_endpoint);
-    let agent_turn =
-        tracing::info_span!(target: "harnx_runtime", "agent_turn", otel.kind = "internal");
+    // Hand-built stand-in for the runtime's `agent_turn`, named the way it
+    // exports (`invoke_agent {agent}`).
+    let agent_turn = tracing::info_span!(
+        target: "harnx_runtime",
+        "agent_turn",
+        otel.name = "invoke_agent trace-agent",
+        otel.kind = "internal"
+    );
     let output = harnx_engine::chat_completions::chat_completions_with_data(
         &client,
         completion_data(),
@@ -483,7 +489,12 @@ fn context_ids(context: &opentelemetry::Context) -> (String, String) {
 fn exercise_propagation_contracts() -> Vec<PropagatedParent> {
     let mut propagated = Vec::new();
 
-    let tool_call = tracing::info_span!(target: "harnx_engine", "tool_call", otel.kind = "client");
+    let tool_call = tracing::info_span!(
+        target: "harnx_engine",
+        "tool_call",
+        otel.name = "execute_tool contract_test",
+        otel.kind = "client"
+    );
     let mut nats_headers = async_nats::HeaderMap::new();
     tool_call.in_scope(|| harnx_telemetry::propagate::inject_current_into_nats(&mut nats_headers));
     let nats_parent = parse_traceparent(
@@ -505,7 +516,12 @@ fn exercise_propagation_contracts() -> Vec<PropagatedParent> {
     drop(tool_call);
     propagated.push(nats_parent);
 
-    let tool_call = tracing::info_span!(target: "harnx_engine", "tool_call", otel.kind = "client");
+    let tool_call = tracing::info_span!(
+        target: "harnx_engine",
+        "tool_call",
+        otel.name = "execute_tool contract_test",
+        otel.kind = "client"
+    );
     let mut params = CallToolRequestParams::new("contract_test");
     tool_call.in_scope(|| harnx_telemetry::propagate::inject_current_into_mcp(&mut params));
     // rmcp moves `_meta` from params into RequestContext before calling a server handler.
@@ -521,8 +537,12 @@ fn exercise_propagation_contracts() -> Vec<PropagatedParent> {
     drop(tool_call);
     propagated.push(mcp_parent);
 
-    let publisher =
-        tracing::info_span!(target: "harnx_runtime", "agent_turn", otel.kind = "internal");
+    let publisher = tracing::info_span!(
+        target: "harnx_runtime",
+        "agent_turn",
+        otel.name = "invoke_agent trace-agent",
+        otel.kind = "internal"
+    );
     let mut activation_headers = async_nats::HeaderMap::new();
     publisher
         .in_scope(|| harnx_telemetry::propagate::inject_current_into_nats(&mut activation_headers));
@@ -644,12 +664,15 @@ fn otlp_agent_trace_and_all_carrier_contracts_export_end_to_end() {
         let spans = collector.spans();
         assert!(!spans.is_empty(), "fake collector received exported spans");
 
+        // `llm_request` comes from the production `RequestSpan` and exports
+        // under its GenAI name.
         let llm_request = spans
             .iter()
             .find(|span| {
-                span.name == "llm_request" && bytes_hex(&span.trace_id) == http_traceparent.trace_id
+                span.name == "chat test-model"
+                    && bytes_hex(&span.trace_id) == http_traceparent.trace_id
             })
-            .expect("exported llm_request for HTTP traceparent");
+            .expect("exported `chat test-model` for HTTP traceparent");
         assert_eq!(bytes_hex(&llm_request.span_id), http_traceparent.span_id);
         assert_eq!(
             span_attribute_i64(llm_request, "gen_ai.usage.input_tokens"),
@@ -663,17 +686,32 @@ fn otlp_agent_trace_and_all_carrier_contracts_export_end_to_end() {
         let agent_turn = spans
             .iter()
             .find(|span| {
-                span.name == "agent_turn"
+                span.name == "invoke_agent trace-agent"
                     && span.trace_id == llm_request.trace_id
                     && span.span_id == llm_request.parent_span_id
             })
-            .expect("agent_turn is llm_request parent");
+            .expect("invoke_agent is the chat span's parent");
         assert!(agent_turn.parent_span_id.is_empty(), "agent_turn is root");
         assert_eq!(bytes_hex(&agent_turn.trace_id), http_traceparent.trace_id);
 
-        assert_exported_parent_link(&spans, &propagated[0], "tool_call", "tool_exec");
-        assert_exported_parent_link(&spans, &propagated[1], "tool_call", "tool_exec");
-        assert_exported_parent_link(&spans, &propagated[2], "agent_turn", "agent_activation");
+        assert_exported_parent_link(
+            &spans,
+            &propagated[0],
+            "execute_tool contract_test",
+            "tool_exec",
+        );
+        assert_exported_parent_link(
+            &spans,
+            &propagated[1],
+            "execute_tool contract_test",
+            "tool_exec",
+        );
+        assert_exported_parent_link(
+            &spans,
+            &propagated[2],
+            "invoke_agent trace-agent",
+            "agent_activation",
+        );
     });
 }
 
@@ -769,7 +807,7 @@ impl ClientHandler for LiveMcpClient {
     }
 }
 
-fn assert_live_mcp_trace(spans: &[ProtoSpan], propagated: &PropagatedParent) {
+fn assert_live_mcp_trace(spans: &[ProtoSpan], propagated: &PropagatedParent, tool_call_name: &str) {
     assert!(
         spans.iter().any(|span| span.name == "tool_exec"),
         "spawned server exported no tool_exec: {:?}",
@@ -782,7 +820,7 @@ fn assert_live_mcp_trace(spans: &[ProtoSpan], propagated: &PropagatedParent) {
             ))
             .collect::<Vec<_>>()
     );
-    assert_exported_parent_link(spans, propagated, "tool_call", "tool_exec");
+    assert_exported_parent_link(spans, propagated, tool_call_name, "tool_exec");
 }
 
 fn live_mcp_binary() -> Option<std::ffi::OsString> {
@@ -1021,8 +1059,13 @@ fn live_spawned_mcp_tool_server_continues_bridge_carrier() {
             .clone();
 
         // This is the exact public injection helper used by harnx-mcp-bridge.
-        let tool_call =
-            tracing::info_span!(target: "harnx_engine", "tool_call", otel.kind = "client");
+        let tool_call_name = format!("execute_tool {tool_name}");
+        let tool_call = tracing::info_span!(
+            target: "harnx_engine",
+            "tool_call",
+            otel.name = tool_call_name.as_str(),
+            otel.kind = "client"
+        );
         let mut params = CallToolRequestParams::new(tool_name);
         tool_call.in_scope(|| harnx_telemetry::propagate::inject_current_into_mcp(&mut params));
         let propagated_context = harnx_telemetry::propagate::extract_context_from_mcp(&params);
@@ -1049,6 +1092,101 @@ fn live_spawned_mcp_tool_server_continues_bridge_carrier() {
         telemetry.shutdown().await;
 
         let spans = collector.spans();
-        assert_live_mcp_trace(&spans, &propagated);
+        assert_live_mcp_trace(&spans, &propagated, &tool_call_name);
+    });
+}
+
+// =============================================================================
+// Content capture export safety
+// =============================================================================
+
+const CONTENT_SPAN_NAME: &str = "capture_content_span";
+const CONTENT_SPAN_COUNT: usize = 48;
+
+/// Spans that each carry four cap-sized content attributes. At the SDK's default
+/// batch size of 512 their export would be one request far above the collector's
+/// 4 MiB decode limit, which the collector rejects (dropping the whole batch).
+fn emit_cap_sized_content_spans(max_bytes: usize) {
+    let content = "x".repeat(max_bytes);
+    for _ in 0..CONTENT_SPAN_COUNT {
+        let span = tracing::info_span!(
+            target: "harnx_telemetry",
+            "capture_content_span",
+            gen_ai.system_instructions = tracing::field::Empty,
+            gen_ai.input.messages = tracing::field::Empty,
+            gen_ai.tool.definitions = tracing::field::Empty,
+            gen_ai.output.messages = tracing::field::Empty,
+        );
+        for attribute in [
+            "gen_ai.system_instructions",
+            "gen_ai.input.messages",
+            "gen_ai.tool.definitions",
+            "gen_ai.output.messages",
+        ] {
+            span.record(attribute, content.as_str());
+        }
+    }
+}
+
+// qual:allow(unsafe) reason: "nextest isolates each test in its own process and this runs before any runtime exists"
+fn enable_span_only_capture_with_default_batching() {
+    use harnx_core::trace_capture::env as capture_env;
+
+    // SAFETY: see the allow reason above.
+    unsafe {
+        for name in capture_env::ALL {
+            std::env::remove_var(name);
+        }
+        std::env::remove_var("OTEL_BSP_MAX_EXPORT_BATCH_SIZE");
+        std::env::remove_var("OTEL_BSP_MAX_QUEUE_SIZE");
+        std::env::remove_var("OTEL_BSP_SCHEDULE_DELAY");
+        std::env::set_var(capture_env::CAPTURE_MESSAGE_CONTENT, "SPAN_ONLY");
+    }
+}
+
+#[test]
+fn grpc_content_capture_exports_cap_sized_spans_in_several_requests() {
+    use harnx_core::trace_capture::TraceContentCapture;
+
+    harnx_core::require_nextest();
+    let (collector_listener, collector_endpoint) = bind_local();
+    let _env = EnvGuard::configure_for_grpc(Some(&collector_endpoint));
+    enable_span_only_capture_with_default_batching();
+    let max_bytes = TraceContentCapture::current().max_bytes;
+    assert!(TraceContentCapture::current().any_enabled());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("grpc test runtime");
+
+    runtime.block_on(async move {
+        let collector = FakeGrpcCollector::spawn(collector_listener);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let telemetry =
+            harnx_telemetry::init_telemetry("grpc-content-capture-test").expect("telemetry init");
+
+        // A single 512-span batch would carry far more than the 4 MiB collector limit.
+        assert!(CONTENT_SPAN_COUNT * 4 * max_bytes > 4 * 1024 * 1024 * 2);
+        emit_cap_sized_content_spans(max_bytes);
+        telemetry.shutdown().await;
+
+        assert!(
+            collector.wait_for_export(Duration::from_secs(5)).await,
+            "grpc collector received an export"
+        );
+        let exported = collector
+            .spans()
+            .iter()
+            .filter(|span| span.name == CONTENT_SPAN_NAME)
+            .count();
+        assert_eq!(
+            exported, CONTENT_SPAN_COUNT,
+            "every content span reaches the collector; an oversized batch would be rejected"
+        );
+        assert!(
+            collector.exports() > 1,
+            "content spans are split across several export requests, got {}",
+            collector.exports()
+        );
     });
 }

@@ -51,10 +51,18 @@ pub async fn with_purpose<F: Future>(purpose: LlmCallPurpose, future: F) -> F::O
 }
 
 /// The purpose set by the nearest [`with_purpose`], or [`LlmCallPurpose::TURN`].
+///
+/// The default only labels spans. Decisions that must fail closed, such as
+/// whether a chat span may record its request's messages, use
+/// [`explicit_purpose`] instead, so a caller that never set a purpose isn't
+/// treated as a turn.
 pub fn current_purpose() -> LlmCallPurpose {
-    PURPOSE
-        .try_with(|purpose| *purpose)
-        .unwrap_or(LlmCallPurpose::TURN)
+    explicit_purpose().unwrap_or(LlmCallPurpose::TURN)
+}
+
+/// The purpose set by the nearest [`with_purpose`], if any.
+pub fn explicit_purpose() -> Option<LlmCallPurpose> {
+    PURPOSE.try_with(|purpose| *purpose).ok()
 }
 
 /// One logical model call: its identity and the number of provider requests

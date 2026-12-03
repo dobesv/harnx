@@ -68,10 +68,30 @@ pub(crate) struct RequestSpan {
 impl RequestSpan {
     pub(crate) fn start(client: &dyn Client, stream: bool) -> Self {
         let model = client.model();
+        Self {
+            span: Self::open_span(client, model, stream),
+            model: model.clone(),
+            started: Instant::now(),
+            watched: None,
+            finished: false,
+        }
+    }
+
+    /// The span, tagged with the current call's attempt if there is one.
+    /// Every field it may record is declared up front, since `tracing`
+    /// drops values recorded into undeclared fields.
+    fn open_span(client: &dyn Client, model: &Model, stream: bool) -> tracing::Span {
+        // The exported name follows the GenAI convention (`chat {model}`);
+        // the Rust span name stays `llm_request` for `tracing` filters.
+        // `otel.name` only takes effect when set at creation.
+        let exported_name =
+            crate::semconv::span_name(crate::semconv::operation::CHAT, model.name());
         let span = tracing::info_span!(
             "llm_request",
+            otel.name = exported_name.as_str(),
             otel.kind = "client",
-            gen_ai.operation.name = "chat",
+            gen_ai.operation.name = crate::semconv::operation::CHAT,
+            gen_ai.provider.name = client.provider_name(),
             gen_ai.system = client.name(),
             gen_ai.request.model = model.name(),
             harnx.gen_ai.model.id = model.id(),
@@ -93,17 +113,28 @@ impl RequestSpan {
             harnx.gen_ai.cost.usd = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
+            // Opt-in content (`crate::chat_content`) and its companions.
+            gen_ai.system_instructions = tracing::field::Empty,
+            harnx.gen_ai.system_instructions.bytes = tracing::field::Empty,
+            harnx.gen_ai.system_instructions.truncated = tracing::field::Empty,
+            harnx.gen_ai.system_instructions.omitted = tracing::field::Empty,
+            gen_ai.input.messages = tracing::field::Empty,
+            harnx.gen_ai.input.messages.bytes = tracing::field::Empty,
+            harnx.gen_ai.input.messages.truncated = tracing::field::Empty,
+            harnx.gen_ai.input.messages.omitted = tracing::field::Empty,
+            gen_ai.tool.definitions = tracing::field::Empty,
+            harnx.gen_ai.tool.definitions.bytes = tracing::field::Empty,
+            harnx.gen_ai.tool.definitions.truncated = tracing::field::Empty,
+            harnx.gen_ai.tool.definitions.omitted = tracing::field::Empty,
+            gen_ai.output.messages = tracing::field::Empty,
+            harnx.gen_ai.output.messages.bytes = tracing::field::Empty,
+            harnx.gen_ai.output.messages.truncated = tracing::field::Empty,
+            harnx.gen_ai.output.messages.omitted = tracing::field::Empty,
         );
         if let Some(identity) = AttemptIdentity::next() {
             identity.record(&span);
         }
-        Self {
-            span,
-            model: model.clone(),
-            started: Instant::now(),
-            watched: None,
-            finished: false,
-        }
+        span
     }
 
     /// Follow a stream's progress, so the request records its first output

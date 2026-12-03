@@ -1,0 +1,226 @@
+//! D2 replay shapes and part mapping, checked on the projector directly.
+
+use super::super::project;
+use super::{call, declaration, result, text_message, INPUT_SCHEMA, SYSTEM_SCHEMA};
+use harnx_core::message::{
+    ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole,
+    ToolCallRound,
+};
+use harnx_core::tool::JsonSchema;
+use harnx_core::trace_capture::TraceContentCapture;
+use serde_json::{json, Value};
+
+fn input(messages: &[Message]) -> (Option<Value>, Value) {
+    let capture = TraceContentCapture::all_enabled();
+    let (instructions, messages) = project::input(&capture, messages, None);
+    let messages = messages.value;
+    assert!(super::schema_errors(INPUT_SCHEMA, &messages).is_empty());
+    let instructions = instructions.map(|projection| projection.value);
+    if let Some(instructions) = &instructions {
+        assert!(super::schema_errors(SYSTEM_SCHEMA, instructions).is_empty());
+    }
+    (instructions, messages)
+}
+
+fn tool_calls(calls: MessageContentToolCalls) -> Vec<Message> {
+    vec![Message::new(
+        MessageRole::Assistant,
+        MessageContent::ToolCalls(calls),
+    )]
+}
+
+/// Two calls stored the way an older session saved merged rounds: the
+/// `sequence` flag set and no round boundaries.
+fn legacy_sequence() -> MessageContentToolCalls {
+    let mut calls = MessageContentToolCalls::new(
+        vec![
+            result("read_file", json!({"path": "a"}), "call-1", json!("A")),
+            result("read_file", json!({"path": "b"}), "call-2", json!("B")),
+        ],
+        "First.\n\nSecond.".into(),
+        None,
+    );
+    calls.sequence = true;
+    calls
+}
+
+/// The single assistant + tool message pair D2 falls back to.
+fn combined(text: &str) -> Value {
+    json!([
+        {"role": "assistant", "parts": [
+            {"type": "text", "content": text},
+            {"type": "tool_call", "id": "call-1", "name": "read_file", "arguments": {"path": "a"}},
+            {"type": "tool_call", "id": "call-2", "name": "read_file", "arguments": {"path": "b"}}
+        ]},
+        {"role": "tool", "parts": [
+            {"type": "tool_call_response", "id": "call-1", "response": "A"},
+            {"type": "tool_call_response", "id": "call-2", "response": "B"}
+        ]}
+    ])
+}
+
+#[test]
+fn legacy_sequence_projects_as_one_combined_round() {
+    let (_, messages) = input(&tool_calls(legacy_sequence()));
+    assert_eq!(messages, combined("First.\n\nSecond."));
+}
+
+#[test]
+fn inconsistent_rounds_fall_back_to_one_combined_round() {
+    let mut calls = legacy_sequence();
+    calls.rounds = vec![
+        ToolCallRound {
+            tool_count: 1,
+            text: "First.".into(),
+            thought: None,
+        },
+        ToolCallRound {
+            tool_count: 2,
+            text: "Second.".into(),
+            thought: None,
+        },
+    ];
+    let (_, messages) = input(&tool_calls(calls));
+    assert_eq!(messages, combined("First.\n\nSecond."));
+}
+
+#[test]
+fn missing_ids_are_left_out_and_tool_images_follow_the_responses() {
+    let mut no_id = result("screenshot", json!({}), "unused", json!("done"));
+    no_id.call.id = None;
+    no_id.content = vec![MessageContentPart::ImageUrl {
+        image_url: ImageUrl {
+            url: "https://example.com/shot.png".into(),
+        },
+    }];
+    let calls = MessageContentToolCalls::new(vec![no_id], String::new(), None);
+    let (_, messages) = input(&tool_calls(calls));
+    assert_eq!(
+        messages,
+        json!([
+            {"role": "assistant", "parts": [
+                {"type": "tool_call", "name": "screenshot", "arguments": {}}
+            ]},
+            {"role": "tool", "parts": [
+                {"type": "tool_call_response", "response": "done"},
+                {"type": "uri", "modality": "image", "uri": "https://example.com/shot.png"}
+            ]}
+        ])
+    );
+}
+
+#[test]
+fn only_leading_system_messages_become_instructions() {
+    let messages = vec![
+        text_message(MessageRole::System, "Be terse."),
+        Message::new(
+            MessageRole::System,
+            MessageContent::Array(vec![MessageContentPart::Text {
+                text: "Use tools.".into(),
+            }]),
+        ),
+        text_message(MessageRole::User, "Hi."),
+        text_message(MessageRole::System, "Late note."),
+    ];
+    let (instructions, messages) = input(&messages);
+    assert_eq!(
+        instructions,
+        Some(json!([
+            {"type": "text", "content": "Be terse."},
+            {"type": "text", "content": "Use tools."}
+        ]))
+    );
+    assert_eq!(
+        messages,
+        json!([
+            {"role": "user", "parts": [{"type": "text", "content": "Hi."}]},
+            {"role": "system", "parts": [{"type": "text", "content": "Late note."}]}
+        ])
+    );
+}
+
+#[test]
+fn no_system_message_means_no_instructions() {
+    let (instructions, _) = input(&[text_message(MessageRole::User, "Hi.")]);
+    assert_eq!(instructions, None);
+}
+
+#[test]
+fn an_empty_reply_is_one_assistant_message_without_parts() {
+    let capture = TraceContentCapture::all_enabled();
+    let reply = super::super::Reply {
+        text: "",
+        thought: Some(""),
+        tool_calls: &[call("bash_exec", json!({"command": "ls"}), "call-1")],
+    };
+    let projection = project::output(&capture, &reply);
+    assert_eq!(
+        projection.value,
+        json!([{"role": "assistant", "parts": [
+            {"type": "tool_call", "id": "call-1", "name": "bash_exec", "arguments": {"command": "ls"}}
+        ]}])
+    );
+    assert_eq!(
+        projection.original_bytes,
+        projection.value.to_string().len()
+    );
+}
+
+/// A plain tool-role message names no tool, so the exclusion list can't be
+/// checked; its text is shown as excluded and still counted in the size.
+#[test]
+fn plain_tool_role_text_is_shown_as_excluded() {
+    let private = "AWS_SECRET_ACCESS_KEY=SENTINELsecret";
+    let messages = [Message::new(
+        MessageRole::Tool,
+        MessageContent::Text(private.into()),
+    )];
+    let capture = TraceContentCapture::all_enabled();
+    let (_, projection) = project::input(&capture, &messages, None);
+    assert_eq!(
+        projection.value,
+        json!([{"role": "tool", "parts": [
+            {"type": "text", "content": harnx_core::trace_capture::EXCLUDED}
+        ]}])
+    );
+    let original = json!([{"role": "tool", "parts": [{"type": "text", "content": private}]}]);
+    assert_eq!(projection.original_bytes, original.to_string().len());
+}
+
+#[test]
+fn tool_definitions_redact_data_uri_payloads() {
+    let mut tool = declaration("render", "Icon: data:image/png;base64,SECRETICON");
+    tool.parameters = JsonSchema::new(json!({
+        "type": "object",
+        "properties": {
+            "blob": {"type": "string", "description": "e.g. data:text/plain,SECRETDOC"},
+            "mode": {"enum": ["fast", "slow"]}
+        }
+    }));
+    let projection = project::tool_definitions(std::slice::from_ref(&tool));
+    let shown = projection.value.to_string();
+    assert!(!shown.contains("SECRET"), "{shown}");
+    let definition = &projection.value[0];
+    assert_eq!(
+        definition["description"],
+        "Icon: data:image/png;base64,[omitted 10 bytes]"
+    );
+    let blob = &definition["parameters"]["properties"]["blob"];
+    assert_eq!(blob["type"], "string");
+    assert_eq!(
+        blob["description"],
+        "e.g. data:text/plain,[omitted 9 bytes]"
+    );
+    assert_eq!(
+        definition["parameters"]["properties"]["mode"]["enum"],
+        json!(["fast", "slow"])
+    );
+    // The reported size is the definition as offered.
+    let original = json!([{
+        "type": "function",
+        "name": "render",
+        "description": tool.description,
+        "parameters": tool.parameters.as_value(),
+    }]);
+    assert_eq!(projection.original_bytes, original.to_string().len());
+}

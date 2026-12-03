@@ -329,6 +329,8 @@ A summary is the only place a tool result survives compaction, so `render_tool_o
 
 To recognize a compaction loop, read the stored summaries (`harnx dump session`): a loop's summaries name files without what they say. `--check-loop-detection` undercounts one, because most re-reads are whole files under `RESULT_REPEAT_MIN_BYTES`. A clearer measure is the share of each compaction cycle's result bytes whose content an earlier cycle already returned: 55 to 80% in looping sessions, near 0% in healthy ones.
 
+Compaction media sanitization and trace-safe transcript rendering share `walk_data_uris` / `DataUriRules` with `harnx_core::trace_capture`, validate MIME tokens with `is_mime_token`, and pass `TraceInput::Redacted` so pre-redacted JSON is not rescanned; see [tracing](tracing.md).
+
 ### Context overflow recovery
 
 When a provider rejects a request with a context-overflow error (HTTP 400/413 with recognized error phrases), the retry layer first tries configured fallbacks without a model cooldown for request incompatibility. If none succeeds and overflow is retained, `retry/failure.rs` restores the overflowing model on `Input` so the shared agent loop can force compaction and retry the chain once (`agent_loop/overflow.rs`). Threshold is ignored — this runs even when `compress_threshold: 0`. Missing credentials and incompatible fallbacks preserve that overflow; malformed requests and exhausted transport/server failures keep their own errors.
