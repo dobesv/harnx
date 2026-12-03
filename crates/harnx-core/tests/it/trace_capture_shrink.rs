@@ -660,15 +660,18 @@ fn strings_at_the_floor_are_left_alone_and_never_cut_shorter() {
             assert!(kept.len() >= TRUNCATION_FLOOR_BYTES);
         }
     }
-    // Strings no longer than the floor are never touched.
+    // Strings no longer than the floor are never touched: the oversized
+    // message is dropped whole, and the small one after it survives as is.
     let short = filler(TRUNCATION_FLOOR_BYTES, 0);
-    let value = json!([message("user", (0..50).map(|_| text(&short)).collect())]);
-    let (_, parsed) = shrink_checked(&value, ShrinkPolicy::InputMessages, 2048);
-    for message in parsed.as_array().unwrap() {
-        for part in message["parts"].as_array().unwrap() {
-            assert_eq!(part["content"], short.as_str());
-        }
-    }
+    let small = message("user", vec![text(&short)]);
+    let value = json!([
+        message("user", (0..50).map(|_| text(&short)).collect()),
+        small.clone()
+    ]);
+    let (shrunk, parsed) = shrink_checked(&value, ShrinkPolicy::InputMessages, 2048);
+    assert_eq!(shrunk.omitted, 1);
+    assert_eq!(parsed, json!([small]));
+    assert_eq!(parsed[0]["parts"][0]["content"], short.as_str());
 }
 
 #[test]

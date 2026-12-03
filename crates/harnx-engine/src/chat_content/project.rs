@@ -22,7 +22,8 @@ use harnx_core::message::{
 use harnx_core::tool::{ToolCall, ToolDeclaration, ToolResult};
 use harnx_core::trace_capture::{
     model_visible_len, omitted_placeholder, redact_data_uris, redact_model_value, serialized_len,
-    split_data_uri, walk_data_uris, DataUriRules, TraceContentCapture, EXCLUDED,
+    split_data_uri, visit_schema_text, walk_data_uri_string, walk_data_uris, DataUriRules,
+    TraceContentCapture, EXCLUDED,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -166,7 +167,14 @@ impl<'a> Projector<'a> {
                 }
                 part
             }
-            None => json!({"type": "uri", "modality": "image", "uri": url}),
+            // A URL can carry a `data:` URI in its query, for example.
+            None => {
+                let uri = redact_data_uris(url);
+                if let Cow::Owned(redacted) = &uri {
+                    self.account(serialized_len(url), serialized_len(redacted));
+                }
+                json!({"type": "uri", "modality": "image", "uri": uri})
+            }
         }
     }
 
@@ -303,7 +311,8 @@ pub(super) fn output(capture: &TraceContentCapture, reply: &Reply<'_>) -> Projec
 }
 
 /// `gen_ai.tool.definitions`, in the order the request offered them, with
-/// the payload of each `data:` URI in a description or schema replaced.
+/// the payload of each `data:` URI in a name, description or schema text
+/// replaced; see [`redact_definition`].
 pub(super) fn tool_definitions(declarations: &[ToolDeclaration]) -> Projection {
     let mut value = Value::Array(
         declarations
@@ -319,10 +328,39 @@ pub(super) fn tool_definitions(declarations: &[ToolDeclaration]) -> Projection {
             .collect(),
     );
     let original_bytes = serialized_len(&value);
-    walk_data_uris(&mut value, &DefinitionRules);
+    if let Value::Array(definitions) = &mut value {
+        definitions.iter_mut().for_each(redact_definition);
+    }
     Projection {
         value,
         original_bytes,
+    }
+}
+
+/// Replace the `data:` URI payloads in a tool definition's name and
+/// description and in the prose strings of its schema (descriptions,
+/// titles, defaults, examples). A payload anywhere else in the schema, such
+/// as a property name or an `enum` literal, can't be replaced without
+/// renaming a field or making two literals equal, so the whole schema is
+/// withheld instead: `parameters` becomes `null`.
+fn redact_definition(definition: &mut Value) {
+    let Some(fields) = definition.as_object_mut() else {
+        return;
+    };
+    for field in ["name", "description"] {
+        if let Some(Value::String(text)) = fields.get_mut(field) {
+            walk_data_uri_string(text, &DefinitionRules);
+        }
+    }
+    let Some(parameters) = fields.get_mut("parameters") else {
+        return;
+    };
+    visit_schema_text(parameters, &mut |text| {
+        walk_data_uri_string(text, &DefinitionRules);
+    });
+    // Whatever the walk would still change is outside the prose strings.
+    if walk_data_uris(&mut parameters.clone(), &DefinitionRules) {
+        *parameters = Value::Null;
     }
 }
 

@@ -31,13 +31,26 @@
 //!   Trailing `.`, `,`, `;`, `:`, `!` and `?` are left out, as sentence
 //!   punctuation after the URI.
 //!
-//! Any other byte ends the payload, and so does the start of another
-//! `data:` URI, since the alphabet includes the letters of `data`. In
-//! `data:text/plain,hello world` only `hello` is the payload; ` world` stays.
-//! Base64 wrapped across lines is cut at the first line break the same way.
+//! Any other byte ends the payload. In `data:text/plain,hello world` only
+//! `hello` is the payload; ` world` stays. Base64 wrapped across lines is
+//! cut at the first line break the same way.
+//!
+//! The alphabet includes the letters of `data`, so a payload can run into
+//! another scheme. A base64 payload ends at any scheme. A text payload ends
+//! only at one that starts a URI (its metadata reaches a comma); otherwise
+//! the scheme's bytes are payload text, so `data:,leftdata:sample` is one
+//! URI whose payload is `leftdata:sample`.
+//!
+//! A string that is one URI, apart from whitespace around it (it starts
+//! with the scheme and holds no whitespace or control byte), has no prose
+//! around it to leave alone, so a text payload there runs over every byte
+//! to the end of the string or to the next URI, punctuation included: in
+//! `data:text/plain,one(two)three` all of `one(two)three` is the payload.
 //!
 //! The scan is linear in the text: every candidate that fails is abandoned
-//! at the byte where it failed, and the search resumes there.
+//! at the byte where it failed, and the search resumes there. Checking
+//! whether a scheme inside a text payload starts a URI stops at the next
+//! scheme, so no byte is checked twice.
 
 use std::ops::Range;
 
@@ -67,10 +80,11 @@ pub const UNKNOWN_MIME: &str = "application/octet-stream";
 /// Every `data:` URI in `text`, in order and without overlap.
 pub fn find_data_uris(text: &str) -> Vec<DataUriMatch> {
     let bytes = text.as_bytes();
+    let standalone = is_standalone(bytes);
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(start) = next_scheme(bytes, at) {
-        match parse_after_scheme(bytes, start) {
+        match parse_after_scheme(bytes, start, standalone) {
             Ok(uri) => {
                 at = uri.range.end;
                 found.push(uri);
@@ -118,22 +132,9 @@ fn is_scheme_at(bytes: &[u8], index: usize) -> bool {
 /// stopped being one: whitespace, a control byte or another scheme before
 /// the comma, or no comma at all. A failed candidate always stops after
 /// `start`.
-fn parse_after_scheme(bytes: &[u8], start: usize) -> Result<DataUriMatch, usize> {
+fn parse_after_scheme(bytes: &[u8], start: usize, standalone: bool) -> Result<DataUriMatch, usize> {
     let meta_start = start + SCHEME.len();
-    let mut index = meta_start;
-    let comma = loop {
-        count_step();
-        let Some(&byte) = bytes.get(index) else {
-            return Err(index);
-        };
-        if byte == b',' {
-            break index;
-        }
-        if ends_metadata(byte) || is_scheme_at(bytes, index) {
-            return Err(index.max(start + 1));
-        }
-        index += 1;
-    };
+    let comma = metadata_end(bytes, start)?;
     let meta = &bytes[meta_start..comma];
     let mut parameters = meta.split(|&byte| byte == b';');
     let mime = parameters.next().unwrap_or_default();
@@ -141,7 +142,7 @@ fn parse_after_scheme(bytes: &[u8], start: usize) -> Result<DataUriMatch, usize>
         .next_back()
         .is_some_and(|last| last.eq_ignore_ascii_case(b"base64"));
     let payload_start = comma + 1;
-    let payload_end = payload_end(bytes, payload_start, base64);
+    let payload_end = payload_end(bytes, payload_start, base64, standalone);
     Ok(DataUriMatch {
         range: start..payload_end,
         payload: payload_start..payload_end,
@@ -150,32 +151,75 @@ fn parse_after_scheme(bytes: &[u8], start: usize) -> Result<DataUriMatch, usize>
     })
 }
 
+/// The comma that ends the metadata of the URI whose scheme starts at
+/// `start`, or the position at which the candidate failed; see
+/// [`parse_after_scheme`].
+fn metadata_end(bytes: &[u8], start: usize) -> Result<usize, usize> {
+    let mut index = start + SCHEME.len();
+    loop {
+        count_step();
+        let Some(&byte) = bytes.get(index) else {
+            return Err(index);
+        };
+        if byte == b',' {
+            return Ok(index);
+        }
+        if ends_metadata(byte) || is_scheme_at(bytes, index) {
+            return Err(index.max(start + 1));
+        }
+        index += 1;
+    }
+}
+
+/// Whether the whole of `bytes`, apart from whitespace around it, could be
+/// one URI: it starts with the scheme and holds no whitespace or control
+/// byte. A non-base64 payload then runs to the end (or to the next URI),
+/// since nothing after it can be prose.
+fn is_standalone(bytes: &[u8]) -> bool {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |last| last + 1);
+    is_scheme_at(bytes, start) && !bytes[start..end].iter().copied().any(ends_metadata)
+}
+
 /// Bytes that can't be part of a URI's metadata; see the module docs.
 fn ends_metadata(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte.is_ascii_control()
 }
 
 /// Where the payload starting at `from` ends; see the module docs.
-fn payload_end(bytes: &[u8], from: usize, base64: bool) -> usize {
-    let symbol = |byte| {
-        if base64 {
-            is_base64_symbol(byte)
-        } else {
-            is_uri_symbol(byte)
-        }
+fn payload_end(bytes: &[u8], from: usize, base64: bool, standalone: bool) -> usize {
+    let symbol = |byte| match (base64, standalone) {
+        (true, _) => is_base64_symbol(byte),
+        (false, true) => !ends_metadata(byte),
+        (false, false) => is_uri_symbol(byte),
     };
     let mut index = from;
-    while index < bytes.len() && symbol(bytes[index]) && !is_scheme_at(bytes, index) {
+    while index < bytes.len() && symbol(bytes[index]) && !ends_payload_at(bytes, index, base64) {
         count_step();
         index += 1;
     }
-    if !base64 {
+    if !base64 && !standalone {
         while index > from && is_trailing_punctuation(bytes[index - 1]) {
             count_step();
             index -= 1;
         }
     }
     index
+}
+
+/// Whether a scheme at `index` ends the payload before it. Any scheme ends
+/// a base64 payload. A text payload ends only at one that starts a URI;
+/// otherwise its bytes belong to the payload, so they are replaced with it.
+/// A failed check stops at the next scheme at the latest, so the bytes it
+/// examines are examined by no other check.
+fn ends_payload_at(bytes: &[u8], index: usize, base64: bool) -> bool {
+    is_scheme_at(bytes, index) && (base64 || metadata_end(bytes, index).is_ok())
 }
 
 fn is_base64_symbol(byte: u8) -> bool {
@@ -320,13 +364,52 @@ mod tests {
         );
         assert_eq!(payloads("(data:,secret.txt), next"), ["secret.txt"]);
         assert_eq!(payloads("'data:,a.b' [data:,c]"), ["a.b", "c"]);
-        assert_eq!(payloads("data:,a.b?!"), ["a.b"]);
+        assert_eq!(payloads("see data:,a.b?!"), ["a.b"]);
         // A base64 payload still stops at the first non-base64 byte.
         assert_eq!(payloads("data:a;base64,QUJD.private"), ["QUJD"]);
         // A redacted payload starts with `[`, so it isn't found again.
         let once = crate::trace_capture::redact_data_uris("data:,a.b.c").into_owned();
         assert_eq!(once, "data:,[omitted 5 bytes]");
         assert_eq!(crate::trace_capture::redact_data_uris(&once), once);
+    }
+
+    /// A string that is one URI has no prose to leave alone, so its text
+    /// payload runs over parentheses, quotes and trailing punctuation too.
+    #[test]
+    fn a_standalone_text_payload_runs_to_the_end() {
+        assert_eq!(payloads("data:text/plain,one(two)three"), ["one(two)three"]);
+        assert_eq!(payloads("  data:,it's[x]\"y\".?!\n"), ["it's[x]\"y\".?!"]);
+        assert_eq!(payloads("data:,a(b)data:,c(d)"), ["a(b)", "c(d)"]);
+        // Prose around a URI keeps the usual boundary.
+        assert_eq!(payloads("data:,one(two) three"), ["one"]);
+        assert_eq!(payloads("(data:,diagram), next"), ["diagram"]);
+        // A base64 payload keeps its alphabet.
+        assert_eq!(payloads("data:a;base64,QUJD(x)"), ["QUJD"]);
+        let once =
+            crate::trace_capture::redact_data_uris("data:text/plain,one(two)three").into_owned();
+        assert_eq!(once, "data:text/plain,[omitted 13 bytes]");
+        assert_eq!(crate::trace_capture::redact_data_uris(&once), once);
+    }
+
+    /// A scheme inside a text payload ends it only when it starts a URI;
+    /// otherwise its bytes would be copied out unredacted.
+    #[test]
+    fn a_scheme_that_starts_no_uri_stays_in_a_text_payload() {
+        assert_eq!(payloads("data:,leftdata:sample"), ["leftdata:sample"]);
+        assert_eq!(
+            payloads("see data:,leftdata:sample here"),
+            ["leftdata:sample"]
+        );
+        assert_eq!(payloads("data:,xdata:ydata:,z"), ["xdata:y", "z"]);
+        // Adjacent URIs are still found separately.
+        assert_eq!(payloads("data:,aaadata:,bbb"), ["aaa", "bbb"]);
+        assert_eq!(payloads("x data:,aaadata:,bbb y"), ["aaa", "bbb"]);
+        // Any scheme still ends a base64 payload.
+        assert_eq!(payloads("data:a;base64,QUJDdata:x y"), ["QUJD"]);
+        assert_eq!(
+            crate::trace_capture::redact_data_uris("data:,leftdata:sample"),
+            "data:,[omitted 15 bytes]"
+        );
     }
 
     #[test]
@@ -383,6 +466,9 @@ mod tests {
             "data:a,",
             "data:a,x.",
             "data:a,....",
+            "data:,xdata:y",
+            "data:,data:",
+            "data:,(x)",
         ];
         for unit in units {
             for k in [1_000, 20_000] {

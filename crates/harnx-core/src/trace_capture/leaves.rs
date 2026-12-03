@@ -99,7 +99,7 @@ const SCHEMA_MAPS: [&str; 5] = [
 ];
 
 // qual:allow(iosp) — recursive walk that skips structural schema keywords.
-fn visit_schema(value: &mut Value, f: &mut Visitor<'_>) {
+pub(super) fn visit_schema(value: &mut Value, f: &mut Visitor<'_>) {
     match value {
         Value::Object(fields) => {
             for (key, child) in fields.iter_mut() {

@@ -1,7 +1,7 @@
 //! D2 replay shapes and part mapping, checked on the projector directly.
 
 use super::super::project;
-use super::{call, declaration, result, text_message, INPUT_SCHEMA, SYSTEM_SCHEMA};
+use super::{call, declaration, result, text_message, INPUT_SCHEMA, SYSTEM_SCHEMA, TOOLS_SCHEMA};
 use harnx_core::message::{
     ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole,
     ToolCallRound,
@@ -223,4 +223,73 @@ fn tool_definitions_redact_data_uri_payloads() {
         "parameters": tool.parameters.as_value(),
     }]);
     assert_eq!(projection.original_bytes, original.to_string().len());
+}
+
+/// A referenced image's URL can carry a `data:` URI, in a query for
+/// example; its payload is replaced like any other, and an ordinary URL is
+/// kept as is.
+#[test]
+fn image_urls_have_their_data_uri_payloads_replaced() {
+    let embedded = "https://example.test/render?image=data:image/png;base64,QUJD";
+    let plain = "https://example.test/chart.png";
+    let parts = [embedded, plain].map(|url| MessageContentPart::ImageUrl {
+        image_url: ImageUrl { url: url.into() },
+    });
+    let messages = [Message::new(
+        MessageRole::User,
+        MessageContent::Array(parts.to_vec()),
+    )];
+    let capture = TraceContentCapture::all_enabled();
+    let (_, projection) = project::input(&capture, &messages, None);
+    assert_eq!(
+        projection.value,
+        json!([{"role": "user", "parts": [
+            {"type": "uri", "modality": "image",
+             "uri": "https://example.test/render?image=data:image/png;base64,[omitted 4 bytes]"},
+            {"type": "uri", "modality": "image", "uri": plain}
+        ]}])
+    );
+    assert!(super::schema_errors(INPUT_SCHEMA, &projection.value).is_empty());
+    let original = json!([{"role": "user", "parts": [
+        {"type": "uri", "modality": "image", "uri": embedded},
+        {"type": "uri", "modality": "image", "uri": plain}
+    ]}]);
+    assert_eq!(projection.original_bytes, original.to_string().len());
+}
+
+/// A payload in a property name or a constraint literal can't be replaced
+/// without renaming the property or making literals equal, so the schema is
+/// withheld; payloads in prose strings are still replaced in place.
+#[test]
+fn tool_definitions_withhold_schemas_with_payloads_outside_prose() {
+    let schemas = [
+        json!({"type": "object", "properties": {"data:,sample": {"type": "string"}}}),
+        json!({"type": "object", "properties": {"color": {"enum": ["data:,red", "data:,tan"]}}}),
+        json!({"type": "object", "required": ["data:,itemA"]}),
+        json!({"type": "object", "dependencies": {"a": ["data:,itemB"]}}),
+    ];
+    for schema in schemas {
+        let mut tool = declaration("render", "Icon: data:,SECRETICON");
+        tool.parameters = JsonSchema::new(schema.clone());
+        let mut kept = declaration("other", "Plain");
+        kept.parameters = JsonSchema::new(json!({
+            "type": "object",
+            "properties": {"color": {"enum": ["red", "tan"], "description": "see data:,SECRETDOC"}}
+        }));
+        let projection = project::tool_definitions(&[tool, kept]);
+        let shown = projection.value.to_string();
+        assert!(!shown.contains("SECRET"), "{shown}");
+        let withheld_text = projection.value[0].to_string();
+        for payload in ["sample", "red", "tan", "itemA", "itemB"] {
+            assert!(!withheld_text.contains(payload), "{schema}: {shown}");
+        }
+        assert!(super::schema_errors(TOOLS_SCHEMA, &projection.value).is_empty());
+        let withheld = &projection.value[0];
+        assert_eq!(withheld["name"], "render");
+        assert_eq!(withheld["description"], "Icon: data:,[omitted 10 bytes]");
+        assert_eq!(withheld["parameters"], Value::Null, "{schema}");
+        let other = &projection.value[1]["parameters"]["properties"]["color"];
+        assert_eq!(other["enum"], json!(["red", "tan"]));
+        assert_eq!(other["description"], "see data:,[omitted 9 bytes]");
+    }
 }

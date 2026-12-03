@@ -281,3 +281,25 @@ fn duplicate_key_json_strings_are_sanitized_from_their_parse() {
         assert!(args.is_object(), "{rendered}");
     }
 }
+
+/// Arguments holding a JSON string with an MCP image block: the outer
+/// serialization escapes its quotes, so no textual check of the serialized
+/// arguments would see the block.
+#[test]
+fn media_in_json_held_in_a_string_is_replaced() {
+    let block = json!({"type": "image", "data": "QUJDRA==", "mimeType": "image/png"}).to_string();
+    for arguments in [json!(block), json!({"payload": block})] {
+        let sanitized = super::media::sanitized_json(&arguments);
+        assert!(!sanitized.contains("QUJDRA=="), "{sanitized}");
+        assert!(
+            sanitized.contains("[image/png data: 4 bytes]"),
+            "{sanitized}"
+        );
+    }
+    // Nothing to replace: the value is serialized as is.
+    let plain = json!({"path": "a.txt", "note": "{\"type\": \"text\"}"});
+    assert_eq!(
+        super::media::sanitized_json(&plain),
+        serde_json::to_string(&plain).unwrap()
+    );
+}

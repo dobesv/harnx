@@ -62,7 +62,9 @@ pub use binary::{
     redact_data_uris, split_data_uri, walk_data_uri_string, walk_data_uri_text, walk_data_uris,
     DataUriRules,
 };
-use embedded::{embedded_json, redact_ambiguous_json, redact_embedded_json, Embedded};
+use embedded::{
+    embedded_json, parse_embedded, redact_ambiguous_json, redact_embedded_json, Embedded,
+};
 
 use super::serialized_len;
 
@@ -142,12 +144,44 @@ fn redact(value: &Value, view: View) -> Redacted {
 }
 
 /// Remove the blocks `view` doesn't show from every array, at any depth.
+/// The tool view also removes them from JSON held in nested strings.
 fn strip_hidden(value: &mut Value, view: View) {
-    let hidden = match view {
-        View::Tool => |block: &Value| is_user_only_block(block),
-        View::Model => |block: &Value| is_user_a2ui_resource(block),
-    };
-    strip_blocks(value, hidden);
+    match view {
+        View::Tool => {
+            strip_blocks(value, is_user_only_block);
+            strip_user_only_in_strings(value);
+        }
+        View::Model => strip_blocks(value, is_user_a2ui_resource),
+    }
+}
+
+/// Remove user-only blocks from the JSON object or array each string in
+/// `value` holds, at any depth, and serialize a string again when that
+/// removed something. Returns whether anything changed. A string whose JSON
+/// repeats a key is left for [`replace_binary`], which replaces it whole.
+// qual:allow(iosp) — recursive walk that parses, strips and re-serializes each string.
+fn strip_user_only_in_strings(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let Some(Embedded::Json(mut parsed)) = parse_embedded(text) else {
+                return false;
+            };
+            let mut changed = has_user_only_blocks(&parsed);
+            strip_blocks(&mut parsed, is_user_only_block);
+            changed |= strip_user_only_in_strings(&mut parsed);
+            if changed {
+                *text = parsed.to_string();
+            }
+            changed
+        }
+        Value::Array(items) => items.iter_mut().fold(false, |changed, item| {
+            strip_user_only_in_strings(item) | changed
+        }),
+        Value::Object(map) => map.values_mut().fold(false, |changed, item| {
+            strip_user_only_in_strings(item) | changed
+        }),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +426,29 @@ mod tests {
         );
     }
 
+    /// Keys that differ only in a payload redact alike; each keeps its
+    /// value under its own key, distinct from keys left as they were.
+    #[test]
+    fn keys_that_redact_alike_keep_their_values() {
+        let value = json!({
+            "data:,itemA": 1,
+            "data:,itemB": 2,
+            "data:,itemC": 3,
+            "data:,[omitted 5 bytes] #2": 4,
+        });
+        let redacted = redact_tool_value(&value).value;
+        let map = redacted.as_object().unwrap();
+        assert_eq!(map.len(), 4, "{redacted}");
+        assert!(!redacted.to_string().contains("item"), "{redacted}");
+        let mut values: Vec<_> = map.values().filter_map(Value::as_i64).collect();
+        values.sort_unstable();
+        assert_eq!(values, [1, 2, 3, 4]);
+        assert_eq!(map["data:,[omitted 5 bytes] #2"], 4);
+        for key in map.keys() {
+            assert!(key.starts_with("data:,[omitted 5 bytes]"), "{key}");
+        }
+    }
+
     #[test]
     fn the_model_view_keeps_plain_user_audience_blocks() {
         let value = json!({"content": [
@@ -471,6 +528,32 @@ mod tests {
         // Nested JSON with nothing to replace is kept byte for byte.
         let plain = json!({"text": "{ \"path\": \"a.txt\" }"});
         assert_eq!(redact_tool_value(&plain).value, plain);
+    }
+
+    /// The tool view removes user-only blocks from JSON held in a nested
+    /// string as it does from a root string; the model view keeps them.
+    #[test]
+    fn user_only_blocks_in_nested_json_strings_leave_the_tool_view() {
+        let blocks = json!([
+            {"type": "text", "text": "model text"},
+            {"type": "text", "text": "ui-only", "annotations": {"audience": ["user"]}},
+        ])
+        .to_string();
+        let value = json!({"text": blocks});
+        let tool = redact_tool_value(&value);
+        let shown = tool.value["text"].as_str().unwrap();
+        assert!(!shown.contains("ui-only"), "{shown}");
+        assert!(shown.contains("model text"), "{shown}");
+        assert_eq!(tool.original_bytes, serialized_len(&tool.value));
+        // Deeper strings and the root string agree.
+        let deeper = json!({"outer": json!({"inner": blocks}).to_string()});
+        let shown = redact_tool_value(&deeper).value.to_string();
+        assert!(!shown.contains("ui-only"), "{shown}");
+        let root = redact_tool_value(&Value::String(blocks.clone())).value;
+        assert_eq!(tool.value["text"], root);
+
+        let model = redact_model_value(&value).value;
+        assert_eq!(model, value);
     }
 
     #[test]

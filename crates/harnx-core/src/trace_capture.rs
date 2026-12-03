@@ -56,6 +56,15 @@ pub use redact::{
 };
 pub use shrink::{shrink, ShrinkPolicy, Shrunk, TRUNCATION_FLOOR_BYTES};
 
+/// Call `f` on each prose string of the JSON Schema `schema`: the strings
+/// the shrinker may cut in a tool definition's `parameters`. Object keys and
+/// the values of structural keywords (`enum`, `const`, `required`, `type`,
+/// `$ref`, `pattern`, property-name lists under `dependencies`, ...) are
+/// skipped, since changing them changes what the schema means.
+pub fn visit_schema_text(schema: &mut serde_json::Value, f: &mut dyn FnMut(&mut String)) {
+    leaves::visit_schema(schema, f);
+}
+
 /// Replaces the arguments and result of a credential-handling tool.
 pub const EXCLUDED: &str = "[excluded]";
 

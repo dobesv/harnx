@@ -33,25 +33,13 @@ const BASE64_GROUP_BYTES: usize = 3;
 const BASE64_GROUP_SYMBOLS: usize = 4;
 
 /// `output` serialized for the summarizer, with inline media replaced.
+/// The value is always walked: no check of its serialized text can tell
+/// whether a string in it holds JSON with an `image` block, since that
+/// JSON's quotes are escaped and its letters may be written as escapes.
 pub(super) fn sanitized_json(output: &Value) -> String {
-    let serialized = serde_json::to_string(output).unwrap_or_default();
-    if !may_hold_media(&serialized) {
-        return serialized;
-    }
     let mut sanitized = output.clone();
-    if !walk_data_uris(&mut sanitized, &Summarizer) {
-        return serialized;
-    }
+    walk_data_uris(&mut sanitized, &Summarizer);
     serde_json::to_string(&sanitized).unwrap_or_default()
-}
-
-/// Whether the compact JSON `serialized` could hold something the walk
-/// replaces: a `data:` URL (serializing escapes neither letter nor `:`) or
-/// an MCP `image`/`audio` block. Saves copying a value that has neither.
-fn may_hold_media(serialized: &str) -> bool {
-    contains_data_scheme(serialized)
-        || serialized.contains(r#""type":"image""#)
-        || serialized.contains(r#""type":"audio""#)
 }
 
 /// `text` with its `data:` URLs replaced (see [`strip_data_urls`]). Text

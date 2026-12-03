@@ -1,6 +1,7 @@
 //! Replacing inline binary data in tool values with `[omitted N bytes]`.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -134,22 +135,63 @@ pub fn walk_data_uri_text<'a>(text: &'a str, rules: &dyn DataUriRules) -> Cow<'a
 }
 
 /// Rewrite the keys of `map` with [`DataUriRules::text`]; returns whether
-/// any changed. Two keys that differ only in a payload collapse into one;
-/// the walk loses a value then, never keeps a payload.
+/// any changed. Two keys that differ only in a payload would rewrite to the
+/// same key, so a rewritten key that is already taken, by a key left as is
+/// or by an earlier rewrite, gets a ` #2`, ` #3`, ... suffix and every value
+/// is kept.
 fn rewrite_keys(map: &mut Map<String, Value>, rules: &dyn DataUriRules) -> bool {
     if !map.keys().any(|key| contains_data_scheme(key)) {
         return false;
     }
+    let entries: Vec<(Option<String>, String, Value)> = std::mem::take(map)
+        .into_iter()
+        .map(|(key, value)| {
+            let rewritten = match rules.text(&key) {
+                Cow::Owned(rewritten) => Some(rewritten),
+                Cow::Borrowed(_) => None,
+            };
+            (rewritten, key, value)
+        })
+        .collect();
+    let mut taken: HashSet<String> = entries
+        .iter()
+        .filter(|(rewritten, _, _)| rewritten.is_none())
+        .map(|(_, key, _)| key.clone())
+        .collect();
+    let mut suffixes = HashMap::new();
     let mut changed = false;
-    for (key, value) in std::mem::take(map) {
-        let rewritten = match rules.text(&key) {
-            Cow::Owned(rewritten) => Some(rewritten),
-            Cow::Borrowed(_) => None,
+    for (rewritten, key, value) in entries {
+        let key = match rewritten {
+            Some(rewritten) => {
+                changed = true;
+                distinct_key(rewritten, &mut taken, &mut suffixes)
+            }
+            None => key,
         };
-        changed |= rewritten.is_some();
-        map.insert(rewritten.unwrap_or(key), value);
+        map.insert(key, value);
     }
     changed
+}
+
+/// `key`, or `key` with the first ` #N` suffix not in `taken`; records the
+/// result in `taken`. `suffixes` remembers the next `N` to try for each
+/// `key`, so many keys rewritten alike don't retry the same suffixes.
+fn distinct_key(
+    key: String,
+    taken: &mut HashSet<String>,
+    suffixes: &mut HashMap<String, usize>,
+) -> String {
+    if taken.insert(key.clone()) {
+        return key;
+    }
+    let next = suffixes.entry(key.clone()).or_insert(2);
+    loop {
+        let candidate = format!("{key} #{next}");
+        *next += 1;
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
 }
 
 /// The span rules: payloads and binary fields become `[omitted N bytes]`.

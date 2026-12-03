@@ -240,21 +240,19 @@ fn all_capture_variables_are_listed() {
     );
 }
 
-/// A configuration no process environment produces, so a test that sees it
-/// can only have got it from an override.
+/// The process configuration with one switch flipped, so a test that sees
+/// it can only have got it from an override, whatever the environment sets.
 fn marker_config() -> TraceContentCapture {
-    let mut config = TraceContentCapture::all_enabled();
-    config.max_bytes = 12_345;
-    config
-        .excluded_suffixes
-        .push("_override_marker_tool".to_owned());
+    let mut config = (*TraceContentCapture::current()).clone();
+    config.llm_input = !config.llm_input;
     config
 }
 
 #[test]
 fn thread_override_wins_and_restores() {
+    let initial = (*TraceContentCapture::current()).clone();
     let enabled = marker_config();
-    assert_ne!(*TraceContentCapture::current(), enabled);
+    assert_ne!(initial, enabled);
     {
         let _outer = enabled.clone().override_for_thread();
         assert_eq!(*TraceContentCapture::current(), enabled);
@@ -268,6 +266,8 @@ fn thread_override_wins_and_restores() {
         }
         assert_eq!(*TraceContentCapture::current(), enabled);
     }
+    // Dropping the outer guard restores the process configuration here.
+    assert_eq!(*TraceContentCapture::current(), initial);
     // Other threads never see this thread's override.
     let _guard = enabled.clone().override_for_thread();
     let elsewhere = std::thread::spawn(TraceContentCapture::current)
