@@ -133,3 +133,170 @@ impl UpstreamAuth for TokenUpstreamAuth {
         redact_secrets(text, &self.secrets)
     }
 }
+
+/// Process-wide static credentials for shared NATS mode: the `--bearer-token`
+/// and every `--header`. Each value is treated as secret, since custom
+/// headers often carry API keys, and redacted from upstream-sourced text.
+pub(crate) struct StaticHeaderAuth {
+    headers: Vec<(HeaderName, HeaderValue)>,
+    secrets: Vec<String>,
+}
+
+/// Startup usage error for a `--bearer-token` that can't be sent as a header
+/// value. It never quotes the token.
+pub(crate) const INVALID_BEARER_MESSAGE: &str =
+    "invalid --bearer-token: the value can't be sent in an HTTP Authorization header";
+
+impl StaticHeaderAuth {
+    /// A custom `Authorization` header replaces the bearer token, matching
+    /// the header map the stdio proxy builds. A bearer token that isn't a
+    /// valid header value is a usage error rather than being dropped, which
+    /// would send every request unauthenticated.
+    pub(crate) fn new(
+        bearer: Option<&str>,
+        custom: std::collections::HashMap<HeaderName, HeaderValue>,
+    ) -> Result<Self> {
+        let bearer_header = bearer.map(Self::bearer_header).transpose()?;
+        let bearer_secrets = bearer.map(|token| [token.to_string(), format!("Bearer {token}")]);
+        let secrets = bearer_secrets
+            .into_iter()
+            .flatten()
+            .chain(
+                custom
+                    .values()
+                    .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
+                    .flat_map(Self::secret_forms),
+            )
+            .collect();
+        Ok(Self {
+            headers: Self::sensitive_headers(bearer_header, custom),
+            secrets,
+        })
+    }
+
+    fn bearer_header(token: &str) -> Result<HeaderValue> {
+        HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow::anyhow!(INVALID_BEARER_MESSAGE))
+    }
+
+    /// The headers to stamp on every request, all marked sensitive. A custom
+    /// `Authorization` header wins over the bearer token.
+    fn sensitive_headers(
+        bearer: Option<HeaderValue>,
+        custom: std::collections::HashMap<HeaderName, HeaderValue>,
+    ) -> Vec<(HeaderName, HeaderValue)> {
+        let bearer = bearer
+            .filter(|_| !custom.contains_key(&reqwest::header::AUTHORIZATION))
+            .map(|value| (reqwest::header::AUTHORIZATION, value));
+        bearer
+            .into_iter()
+            .chain(custom)
+            .map(|(name, mut value)| {
+                value.set_sensitive(true);
+                (name, value)
+            })
+            .collect()
+    }
+
+    /// The full value and, for `scheme token` values (space- or
+    /// tab-separated), the token alone.
+    fn secret_forms(text: &str) -> Vec<String> {
+        let text = text.trim();
+        let mut forms = Vec::new();
+        if text.is_empty() {
+            return forms;
+        }
+        forms.push(text.to_owned());
+        if let Some((_, token)) = text.split_once([' ', '\t']) {
+            let token = token.trim();
+            if !token.is_empty() {
+                forms.push(token.to_owned());
+            }
+        }
+        forms
+    }
+}
+
+impl UpstreamAuth for StaticHeaderAuth {
+    fn apply(&self, config: &mut StreamableHttpClientTransportConfig) {
+        for (name, value) in &self.headers {
+            config.custom_headers.insert(name.clone(), value.clone());
+        }
+    }
+
+    fn reconnect_message(&self) -> String {
+        "upstream credential rejected".into()
+    }
+
+    fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        redact_secrets(text, &self.secrets)
+    }
+}
+
+#[cfg(test)]
+mod static_header_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_bearer_and_every_header_value() {
+        harnx_core::require_nextest();
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("key-123456"),
+        );
+        let auth = StaticHeaderAuth::new(Some("tok-abcdef"), custom).expect("valid bearer");
+        let text = auth.redact("echo tok-abcdef and key-123456");
+        assert!(!text.contains("tok-abcdef"), "{text}");
+        assert!(!text.contains("key-123456"), "{text}");
+        let mut config = StreamableHttpClientTransportConfig::with_uri("");
+        auth.apply(&mut config);
+        assert_eq!(config.custom_headers.len(), 2);
+    }
+
+    #[test]
+    fn custom_authorization_header_replaces_bearer() {
+        harnx_core::require_nextest();
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static("Token custom-secret"),
+        );
+        let auth = StaticHeaderAuth::new(Some("tok-abcdef"), custom).expect("valid bearer");
+        let mut config = StreamableHttpClientTransportConfig::with_uri("");
+        auth.apply(&mut config);
+        assert_eq!(
+            config.custom_headers.get(&reqwest::header::AUTHORIZATION),
+            Some(&HeaderValue::from_static("Token custom-secret"))
+        );
+        assert!(!auth.redact("custom-secret").contains("custom-secret"));
+    }
+
+    #[test]
+    fn invalid_bearer_is_a_usage_error_that_does_not_echo_it() {
+        harnx_core::require_nextest();
+        let error = StaticHeaderAuth::new(Some("bad\ntoken-77f1"), Default::default())
+            .err()
+            .expect("invalid bearer rejected");
+        assert_eq!(error.to_string(), INVALID_BEARER_MESSAGE);
+        assert!(!format!("{error:#}").contains("token-77f1"));
+    }
+
+    #[test]
+    fn redacts_utf8_header_values_and_tab_separated_tokens() {
+        harnx_core::require_nextest();
+        let mut custom = std::collections::HashMap::new();
+        custom.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_bytes("clé-secrète-41".as_bytes()).unwrap(),
+        );
+        custom.insert(
+            HeaderName::from_static("x-auth"),
+            HeaderValue::from_static("Token\ttab-token-93"),
+        );
+        let auth = StaticHeaderAuth::new(None, custom).expect("no bearer");
+        let text = auth.redact("echo clé-secrète-41 and tab-token-93");
+        assert!(!text.contains("clé-secrète-41"), "{text}");
+        assert!(!text.contains("tab-token-93"), "{text}");
+    }
+}

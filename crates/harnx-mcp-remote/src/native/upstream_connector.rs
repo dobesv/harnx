@@ -36,6 +36,16 @@ pub struct UpstreamConnection {
     shutdown: CancellationToken,
 }
 
+impl UpstreamConnection {
+    /// End the session from the client side, as if its transport had
+    /// failed: `peer.is_transport_closed()` turns true once rmcp's service
+    /// loop exits.
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.shutdown.cancel();
+    }
+}
+
 impl Drop for UpstreamConnection {
     fn drop(&mut self) {
         // Any exit path that drops the connection without it becoming a
@@ -92,32 +102,58 @@ impl UpstreamConnector for HttpUpstreamConnector {
             http: self.http.clone(),
             auth,
         };
-        let transport = StreamableHttpClientTransport::with_client(http, config);
-        let service: RunningService<RoleClient, PoolClientHandler> =
-            rmcp::service::serve_client_with_lifecycle(handler, transport, negotiation_ladder())
-                .await
-                .context("connect to remote MCP server")?;
-        let negotiated = service
-            .peer()
-            .peer_info()
-            .map(|info| info.protocol_version.clone());
-        let peer = service.peer().clone();
-        let shutdown = CancellationToken::new();
-        let service_shutdown = shutdown.clone();
-        // Keep the RunningService alive until eviction; dropping it early
-        // can tear down the transport tasks. The connection's Drop cancels
-        // the token on every exit path, whether or not the connection ever
-        // becomes a pool entry; cancelling twice is a no-op.
-        tokio::spawn(async move {
-            service_shutdown.cancelled().await;
-            let _ = service.cancel().await;
-        });
-        Ok(UpstreamConnection {
-            peer,
-            negotiated,
-            shutdown,
-        })
+        connect_upstream(handler, http, config).await
     }
+}
+
+/// Open one upstream MCP session over the authenticated HTTP adapter with the
+/// negotiation ladder, for any client handler. Native pool entries use
+/// [`PoolClientHandler`]; shared NATS mode uses a principal-free handler.
+pub(crate) async fn connect_upstream<H>(
+    handler: H,
+    http: AuthenticatedHttp,
+    config: StreamableHttpClientTransportConfig,
+) -> Result<UpstreamConnection>
+where
+    H: rmcp::handler::client::ClientHandler,
+{
+    let transport = StreamableHttpClientTransport::with_client(http, config);
+    connect_over(handler, transport).await
+}
+
+/// Open one upstream MCP session over any client transport with the
+/// negotiation ladder. Production always passes the authenticated HTTP
+/// transport; unit tests pass an in-memory pipe to a fake upstream.
+pub(crate) async fn connect_over<H, T, E, A>(handler: H, transport: T) -> Result<UpstreamConnection>
+where
+    H: rmcp::handler::client::ClientHandler,
+    T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let service: RunningService<RoleClient, H> =
+        rmcp::service::serve_client_with_lifecycle(handler, transport, negotiation_ladder())
+            .await
+            .context("connect to remote MCP server")?;
+    let negotiated = service
+        .peer()
+        .peer_info()
+        .map(|info| info.protocol_version.clone());
+    let peer = service.peer().clone();
+    let shutdown = CancellationToken::new();
+    let service_shutdown = shutdown.clone();
+    // Keep the RunningService alive until eviction; dropping it early
+    // can tear down the transport tasks. The connection's Drop cancels
+    // the token on every exit path, whether or not the connection ever
+    // becomes a pool entry; cancelling twice is a no-op.
+    tokio::spawn(async move {
+        service_shutdown.cancelled().await;
+        let _ = service.cancel().await;
+    });
+    Ok(UpstreamConnection {
+        peer,
+        negotiated,
+        shutdown,
+    })
 }
 
 /// Same negotiation ladder as the stdio bridge (R10 parity): MRTR (SEP-2322)

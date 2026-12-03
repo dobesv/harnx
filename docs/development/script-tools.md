@@ -61,7 +61,7 @@ three things a tool declares decide how well it works there.
   (`script_result_fields_match_the_declared_schema`) checks that every key a
   real result emits is declared; it does not check types. A third-party MCP
   tool's `outputSchema` shows up the same way through both MCP routes
-  (`harnx-mcp-bridge` and `harnx-mcp-remote`'s native mode) as a summary of its
+  (`harnx-mcp-bridge` and `harnx-mcp-remote`'s shared and native modes) as a summary of its
   top-level properties, built by `output_schema_summary`.
 
   A custom script tool declares the same two things in its definition

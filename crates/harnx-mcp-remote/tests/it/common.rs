@@ -462,10 +462,14 @@ enum Spawned {
         RecordedMethods,
         CapturedStderr,
     ),
-    /// The downstream initialize was rejected. The transport is already
-    /// dropped, so rmcp kills the child (after its grace period) and the
-    /// capture reaches EOF on its own.
-    Rejected(anyhow::Error, CapturedStderr),
+    /// The downstream initialize was rejected, with rmcp's connect error.
+    /// The transport is already dropped, so rmcp kills the child (after its
+    /// grace period) and the capture reaches EOF on its own.
+    Rejected(String, CapturedStderr),
+}
+
+fn rejection_error(connect_error: &str, stderr: &str) -> anyhow::Error {
+    anyhow::anyhow!("connect MCP client to proxy stdio: {connect_error}; proxy stderr: {stderr}")
 }
 
 /// Spawns the proxy binary with extra child-environment entries and a live,
@@ -500,13 +504,7 @@ async fn spawn_proxy_client_captured(args: &[String], env: &[(&str, &str)]) -> R
     .await;
     match result {
         Ok(service) => Ok(Spawned::Served(service, methods, captured)),
-        Err(err) => Ok(Spawned::Rejected(
-            anyhow::anyhow!(
-                "connect MCP client to proxy stdio: {err}; proxy stderr: {}",
-                captured.text()
-            ),
-            captured,
-        )),
+        Err(err) => Ok(Spawned::Rejected(err.to_string(), captured)),
     }
 }
 
@@ -526,15 +524,15 @@ pub async fn spawn_proxy_client_env(
         Spawned::Served(service, methods, stderr) => Ok((service, methods, stderr)),
         // Rejections surface as the plain connect error, as before; use
         // [`spawn_proxy_client_rejected`] when the drained stderr matters.
-        Spawned::Rejected(err, _) => Err(err),
+        Spawned::Rejected(err, stderr) => Err(rejection_error(&err, &stderr.text())),
     }
 }
 
 /// Spawns the proxy expecting its downstream initialize to be rejected, then
-/// drains the child's stderr to EOF and returns the connect error alongside
-/// the complete stderr text. Tests that must prove nothing unsafe was logged
-/// before or during a rejection need the drained capture, not the prefix
-/// captured at the moment the initialize failed.
+/// drains the child's stderr to EOF and returns the connect error and the
+/// complete stderr text as separate values. Tests that must prove nothing
+/// unsafe was logged before or during a rejection need the drained capture,
+/// not the prefix captured at the moment the initialize failed.
 pub async fn spawn_proxy_client_rejected(
     args: &[String],
     env: &[(&str, &str)],
@@ -546,7 +544,11 @@ pub async fn spawn_proxy_client_rejected(
             if !stderr_wait_eof(&stderr, std::time::Duration::from_secs(10)).await {
                 anyhow::bail!("proxy child stderr never reached EOF");
             }
-            Ok((err.to_string(), stderr.text()))
+            // The connect error and the drained stderr stay separate, so
+            // an assertion on one can't pass on the other's text. A process
+            // that exits on a startup error (shared NATS mode) reports it
+            // only on stderr; assert on the second value for that.
+            Ok((err, stderr.text()))
         }
         Spawned::Served(service, _, _) => {
             service.cancel().await?;

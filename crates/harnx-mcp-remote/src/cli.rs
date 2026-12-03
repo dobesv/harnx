@@ -4,7 +4,9 @@ use clap::{ArgAction, Parser};
 
 #[derive(Debug, Clone, Parser)]
 #[command(name = "harnx-mcp-remote")]
-#[command(about = "Stdio MCP proxy for remote HTTP MCP servers")]
+#[command(
+    about = "Serve a remote HTTP MCP server's tools to harnx over NATS (or as a stdio MCP proxy with --mcp-stdio)"
+)]
 pub struct Cli {
     #[arg(long, env = "MCP_REMOTE_URL", required = true)]
     pub url: String,
@@ -30,6 +32,25 @@ pub struct Cli {
 
     #[arg(long, env = "MCP_REMOTE_TLS_CA")]
     pub tls_ca: Option<PathBuf>,
+
+    /// Serve the remote server as a stdio MCP proxy (for stdio MCP hosts such
+    /// as Claude Desktop) instead of registering its tools on NATS. Without
+    /// this flag and without --credentials-key-file, the tools are registered
+    /// directly as one harnx tool server that every caller shares. Conflicts
+    /// with --credentials-key-file and --enable-tool.
+    #[arg(long, conflicts_with = "credentials_key_file")]
+    pub mcp_stdio: bool,
+
+    /// Publish only upstream tools whose names match this glob; calls to
+    /// other tools are rejected. Repeatable. Shared NATS mode only: a usage
+    /// error with --mcp-stdio or --credentials-key-file.
+    #[arg(
+        long = "enable-tool",
+        value_name = "GLOB",
+        action = ArgAction::Append,
+        conflicts_with_all = ["mcp_stdio", "credentials_key_file"]
+    )]
+    pub enable_tool: Vec<String>,
 
     #[arg(
         long,
@@ -68,15 +89,16 @@ pub struct Cli {
     pub healthz_addr: Option<String>,
 
     // ---- Native NATS mode (user-credentials plan, T5). Supplying
-    // --credentials-key-file selects this mode; without it (and without
-    // --oauth-token-url), plain stdio proxy behavior runs unchanged. ----
+    // --credentials-key-file selects this mode; without it the shared NATS
+    // mode (or, with --mcp-stdio, the stdio proxy) runs. ----
     /// Enables native NATS mode: encrypted per-user credentials, connect
     /// pages and per-user tool registrations.
     #[arg(long, env = "HARNX_CREDENTIALS_KEY_FILE")]
     pub credentials_key_file: Option<PathBuf>,
 
-    /// Server name used for the registration and the `<server>_connect` tools.
-    /// Also reads from HARNX_MCP_REMOTE_NAME.
+    /// Tool server name used for the NATS registration (and, in native mode,
+    /// the `<server>_connect` tools). Required in native and shared NATS
+    /// modes; not used with --mcp-stdio. Also reads from HARNX_MCP_REMOTE_NAME.
     #[arg(long, env = "HARNX_MCP_REMOTE_NAME")]
     pub name: Option<String>,
 
@@ -89,27 +111,28 @@ pub struct Cli {
     )]
     pub auth_methods: String,
 
-    /// OAuth client ID (required in client-credentials proxy mode; optional in
+    /// OAuth client ID (required in client-credentials mode; optional in
     /// native mode, where dynamic client registration is attempted when omitted).
     #[arg(long)]
     pub oauth_client_id: Option<String>,
 
     /// File holding the OAuth client secret (required in client-credentials
-    /// proxy mode; optional for a pre-registered confidential client in native
+    /// mode; optional for a pre-registered confidential client in native
     /// mode). Trailing CR/LF is stripped; no environment variable is supported.
     #[arg(long)]
     pub oauth_client_secret_file: Option<PathBuf>,
 
     /// OAuth scope to request. Repeatable (sent space-joined in
-    /// client-credentials proxy mode).
+    /// client-credentials mode).
     #[arg(long, action = ArgAction::Append)]
     pub oauth_scope: Vec<String>,
 
-    /// OAuth 2.0 token endpoint for client-credentials proxy authentication.
-    /// Also reads from MCP_REMOTE_OAUTH_TOKEN_URL. Selects client-credentials
-    /// mode for the stdio proxy; requires --oauth-client-id and
-    /// --oauth-client-secret-file, and conflicts with --bearer-token, native
-    /// mode (--credentials-key-file), and custom Authorization headers.
+    /// OAuth 2.0 token endpoint for client-credentials authentication. Also
+    /// reads from MCP_REMOTE_OAUTH_TOKEN_URL. Selects client-credentials mode
+    /// for the shared NATS mode (the default) and the stdio proxy; requires
+    /// --oauth-client-id and --oauth-client-secret-file, and conflicts with
+    /// --bearer-token, native mode (--credentials-key-file), and custom
+    /// Authorization headers.
     #[arg(long, env = "MCP_REMOTE_OAUTH_TOKEN_URL", hide_env_values = true)]
     pub oauth_token_url: Option<String>,
 

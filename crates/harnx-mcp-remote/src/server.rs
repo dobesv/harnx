@@ -22,7 +22,8 @@ use rmcp::transport::streamable_http_client::StreamableHttpError;
 /// presented token (including a token that was retired mid-flight by a
 /// rotation), so no part of it can be forwarded without a redaction
 /// guarantee we cannot give here.
-const SAFE_UPSTREAM_FAILURE: &str = "remote MCP call failed; upstream error output was withheld";
+pub(crate) const SAFE_UPSTREAM_FAILURE: &str =
+    "remote MCP call failed; upstream error output was withheld";
 
 /// Maps service/transport errors to JSON-RPC error frames.
 /// Per SEP-1303, transport and lifecycle errors legitimately remain as
@@ -76,7 +77,7 @@ fn oauth_safe_transport_text(
 /// as such; every other variant — including rmcp's session-recovery errors,
 /// whose Display embeds upstream JSON-RPC message and data — is replaced
 /// with the static fallback (B1).
-fn oauth_proxy_error(err: rmcp::service::ServiceError) -> ErrorData {
+pub(crate) fn oauth_proxy_error(err: rmcp::service::ServiceError) -> ErrorData {
     match err {
         ServiceError::McpError(error) => ErrorData::new(error.code, SAFE_UPSTREAM_FAILURE, None),
         ServiceError::TransportSend(transport) => {
@@ -101,7 +102,7 @@ fn oauth_proxy_error(err: rmcp::service::ServiceError) -> ErrorData {
 /// initialize errors (`JsonRpcError`), messages/results Debug-printed by
 /// `ExpectedInitResponse`/`ExpectedInitResult`, unknown future variants —
 /// gets the static fallback (B9).
-fn oauth_connect_error_text(err: &rmcp::service::ClientInitializeError) -> String {
+pub(crate) fn oauth_connect_error_text(err: &rmcp::service::ClientInitializeError) -> String {
     match err {
         rmcp::service::ClientInitializeError::TransportError { error, .. } => {
             oauth_safe_transport_text(error.error.as_ref())
@@ -116,7 +117,7 @@ fn oauth_connect_error_text(err: &rmcp::service::ClientInitializeError) -> Strin
 /// diagnostic, preserving the failure flag and result envelope. This is an
 /// `Ok` service response, so it never went through `proxy_error`; successful
 /// results are never touched.
-fn safe_tool_error() -> CallToolResult {
+pub(crate) fn safe_tool_error() -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(SAFE_UPSTREAM_FAILURE)])
 }
 

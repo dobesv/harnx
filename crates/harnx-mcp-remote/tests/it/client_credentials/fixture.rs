@@ -16,8 +16,8 @@ use axum::Router;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, ErrorData, InitializeRequestParams, InitializeResult,
-    ProtocolVersion, ServerConfig,
+    CallToolResult, ContentBlock, DiscoverResult, ErrorData, InitializeRequestParams,
+    InitializeResult, ProtocolVersion, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -47,6 +47,8 @@ pub const CUSTOM_HEADER_VALUE: &str = "proxy-hello";
 /// both (B1/B9).
 pub const INIT_MSG_SENTINEL: &str = "init-msg-sentinel-4101";
 pub const INIT_DATA_SENTINEL: &str = "init-data-sentinel-4102";
+/// Upstream puts this in the `_meta` of its `is_error` result.
+pub const UPSTREAM_META_SENTINEL: &str = "upstream-meta-sentinel-4103";
 
 #[derive(Debug, Clone)]
 pub enum TokenMode {
@@ -201,10 +203,16 @@ impl CcHandler {
         _args: Parameters<EchoArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+        let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
             "tool failed after using bearer {}",
             self.token_text(&context)
-        ))]))
+        ))]);
+        // Upstream `_meta` is attacker-controlled text too; the sanitized
+        // result must not carry it to the caller.
+        let mut meta = serde_json::Map::new();
+        meta.insert("upstreamDebug".to_owned(), json!(UPSTREAM_META_SENTINEL));
+        result.meta = Some(meta.into());
+        Ok(result)
     }
 
     #[tool(description = "Fail with a JSON-RPC error echoing the first (retired) token")]
@@ -249,26 +257,52 @@ fn headers_to_json(headers: &axum::http::HeaderMap) -> serde_json::Value {
         .into()
 }
 
+impl CcHandler {
+    /// With `fail_initialize` set, the handshake error. It echoes the
+    /// presented credential in the message and in structured data, so the
+    /// outward-boundary tests have two distinct sentinels to trace (B1
+    /// re-initialization, B9 first initialize).
+    fn handshake_failure(&self, context: &RequestContext<RoleServer>) -> Option<ErrorData> {
+        if !self.state.fail_initialize.load(Ordering::SeqCst) {
+            return None;
+        }
+        let token = presented_authorization(context).unwrap_or_default();
+        Some(ErrorData::internal_error(
+            format!("upstream initialize rejected {INIT_MSG_SENTINEL}: saw bearer {token}"),
+            Some(json!({
+                "echo": INIT_DATA_SENTINEL,
+                "presented_bearer": token,
+            })),
+        ))
+    }
+}
+
 #[tool_handler]
 impl ServerHandler for CcHandler {
+    /// Shared NATS mode probes `server/discover` before falling back to
+    /// `initialize`, so a failing handshake must fail here too.
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        if let Some(error) = self.handshake_failure(&context) {
+            self.state.initialize_count.fetch_add(1, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
     async fn initialize(
         &self,
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         self.state.initialize_count.fetch_add(1, Ordering::SeqCst);
-        if self.state.fail_initialize.load(Ordering::SeqCst) {
-            // Echo the presented credential in the message and in structured
-            // data, so the outward-boundary tests have two distinct sentinels
-            // to trace (B1 re-initialization, B9 first initialize).
-            let token = presented_authorization(&context).unwrap_or_default();
-            return Err(ErrorData::internal_error(
-                format!("upstream initialize rejected {INIT_MSG_SENTINEL}: saw bearer {token}"),
-                Some(json!({
-                    "echo": INIT_DATA_SENTINEL,
-                    "presented_bearer": token,
-                })),
-            ));
+        if let Some(error) = self.handshake_failure(&context) {
+            return Err(error);
         }
         context.peer.set_peer_info(request.clone());
         let mut result = self.negotiate_initialize(&request)?;
@@ -600,7 +634,8 @@ pub async fn rejected_connect_message(
     what: &str,
 ) -> anyhow::Result<String> {
     let (dir, secret) = write_client_secret_file();
-    let args = oauth_args(upstream, &secret, extra);
+    let mut args = oauth_args(upstream, &secret, &["--mcp-stdio"]);
+    args.extend(extra.iter().map(|arg| arg.to_string()));
     let message = match crate::common::spawn_proxy_client_env(&args, &[]).await {
         Err(err) => err.to_string(),
         Ok(_) => anyhow::bail!("{what}: the proxy unexpectedly connected"),

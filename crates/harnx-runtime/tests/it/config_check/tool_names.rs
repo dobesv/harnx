@@ -379,7 +379,7 @@ async fn remote_server_is_unverified_without_spawning() {
     let found = with_code(&report, Code::ToolUnverified);
     assert_eq!(found.len(), 1, "{report:#?}");
     assert!(
-        found[0].message.contains("needs user credentials"),
+        found[0].message.contains("live remote server"),
         "{}",
         found[0].message
     );

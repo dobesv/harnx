@@ -122,6 +122,26 @@ Each worker also serves its own sub-agent toolset in-process. When several
 workers share a scope they all register that toolset under the same key and
 join one queue group, so any worker may serve any sub-agent request.
 
+### Remote MCP Tool Servers
+
+`harnx-mcp-remote` registers a remote HTTP MCP server's tools on NATS
+directly, with one upstream credential shared by every user, so a
+`tool_servers/*.yaml` entry runs it without `harnx-mcp-bridge`. The worker
+launches it with `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL` and the registration
+identity set. It must register within 15 seconds or the worker abandons the
+launch (#1391), and a slow token endpoint or upstream handshake can make it
+miss that window. To run it independently, set the cluster connection env vars
+and `HARNX_SERVER_SCOPE` like any other tool server:
+
+```bash
+HARNX_NATS_URL=nats://nats:4222 HARNX_NATS_TOKEN=… \
+  HARNX_SERVER_SCOPE=shared harnx-mcp-remote \
+  --url https://mcp.example.com/mcp --name example \
+  --bearer-token "$EXAMPLE_TOKEN"
+```
+
+See the [harnx-mcp-remote README](../../crates/harnx-mcp-remote/README.md).
+
 ### Per-User Credentials for Remote Tool Servers
 
 A remote MCP server can run in native mode so every user connects their own

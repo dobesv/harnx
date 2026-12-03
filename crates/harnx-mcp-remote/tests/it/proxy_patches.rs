@@ -50,6 +50,7 @@ async fn proxy_list_patch_runs_per_page_and_passes_the_cursor_through() -> Resul
     };
     let (proxy, _methods) = spawn_proxy_client_with_lifecycle(
         &[
+            "--mcp-stdio",
             "--url",
             &url,
             "--tools-list-patch",
@@ -98,6 +99,7 @@ async fn proxy_call_patch_injects_arguments_and_result_patch_rewrites_the_result
     let server = spawn_http_test_server(None, false).await?;
     let url = server.url();
     let proxy = spawn_proxy_client(&[
+        "--mcp-stdio",
         "--url",
         &url,
         "--tool-call-patch",
@@ -136,6 +138,7 @@ async fn proxy_patch_failures_are_sanitized() -> Result<()> {
     let server = spawn_http_test_server(None, false).await?;
     let list_error = format!(r#"error("{SENTINEL}" + .tools[0].name)"#);
     let args: Vec<String> = [
+        "--mcp-stdio",
         "--url",
         &server.url(),
         "--tools-list-patch",
@@ -219,7 +222,13 @@ async fn proxy_invalid_patch_expression_exits_before_connecting() -> Result<()> 
     let output = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new(bin)
-            .args(["--url", &server.url(), "--tool-call-patch", "nope(("])
+            .args([
+                "--mcp-stdio",
+                "--url",
+                &server.url(),
+                "--tool-call-patch",
+                "nope((",
+            ])
             .stdin(std::process::Stdio::null())
             .output(),
     )

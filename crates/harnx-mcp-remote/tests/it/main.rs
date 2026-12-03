@@ -23,3 +23,8 @@ mod warnings;
 mod native_oauth;
 
 mod client_credentials;
+
+// Shared-NATS tests stop the real binary with SIGTERM and reuse the Unix-only
+// OTLP telemetry helpers, so they build and run on Unix only.
+#[cfg(unix)]
+mod shared_nats;

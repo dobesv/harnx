@@ -126,9 +126,9 @@ To check tool names, the check runs every enabled tool server with
 in parallel, with 30 seconds for each. A server that can't be listed makes its
 references `tool-unverified` warnings rather than errors: its command is
 missing, it failed or timed out, or a bridged server's `npx` or `uvx` isn't
-installed. `harnx-mcp-remote` servers need each user's credentials and
-`harnx-k8s-sandbox-tools` needs a cluster, so neither is run and their tools
-are always unverified. By contrast, `harnx-openapi-tools` with a local `--spec`
+installed. `harnx-mcp-remote` lists tools from a live remote server, which offline
+validation does not contact, and `harnx-k8s-sandbox-tools` needs a cluster, so
+neither is run and their tools are always unverified. By contrast, `harnx-openapi-tools` with a local `--spec`
 lists tools offline via `--list-tools --format json` without contacting `--base-url`,
 `--oauth-token-url`, or reading `--oauth-client-secret-file` / `--tls-*` files.
 

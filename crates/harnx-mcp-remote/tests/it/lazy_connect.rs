@@ -71,7 +71,8 @@ async fn discover_flow_connects_on_first_proxied_request() -> Result<()> {
         .enumerate()
     {
         let (proxy, methods) =
-            spawn_proxy_client_with_lifecycle(&["--url", &url], auto_lifecycle()).await?;
+            spawn_proxy_client_with_lifecycle(&["--mcp-stdio", "--url", &url], auto_lifecycle())
+                .await?;
         assert_no_initialize(&methods);
         assert_eq!(server.initialize_count.load(Ordering::SeqCst), index);
 
@@ -95,7 +96,8 @@ async fn concurrent_first_requests_share_upstream_connection() -> Result<()> {
     let server = spawn_http_test_server(None, false).await?;
     let url = server.url();
     let (proxy, methods) =
-        spawn_proxy_client_with_lifecycle(&["--url", &url], auto_lifecycle()).await?;
+        spawn_proxy_client_with_lifecycle(&["--mcp-stdio", "--url", &url], auto_lifecycle())
+            .await?;
     assert_eq!(server.initialize_count.load(Ordering::SeqCst), 0);
 
     let mut requests = tokio::task::JoinSet::new();
@@ -145,7 +147,8 @@ async fn failed_lazy_connect_retries_on_same_downstream_connection() -> Result<(
         .await
     });
     let (proxy, methods) =
-        spawn_proxy_client_with_lifecycle(&["--url", &url], auto_lifecycle()).await?;
+        spawn_proxy_client_with_lifecycle(&["--mcp-stdio", "--url", &url], auto_lifecycle())
+            .await?;
     let err = timeout(Duration::from_secs(5), proxy.peer().list_tools(None))
         .await
         .context("failed upstream handshake should return a JSON-RPC error")?
@@ -193,9 +196,11 @@ async fn legacy_initialize_preserves_upstream_fields_and_proxy_identity() -> Res
         rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone()),
     )
     .await?;
-    let (proxy, methods) =
-        spawn_proxy_client_with_lifecycle(&["--url", &url], ClientLifecycleMode::Initialize)
-            .await?;
+    let (proxy, methods) = spawn_proxy_client_with_lifecycle(
+        &["--mcp-stdio", "--url", &url],
+        ClientLifecycleMode::Initialize,
+    )
+    .await?;
     let expected = upstream.peer_info().expect("upstream initialize response");
     let actual = proxy.peer_info().expect("proxy initialize response");
     assert_eq!(actual.protocol_version, expected.protocol_version);

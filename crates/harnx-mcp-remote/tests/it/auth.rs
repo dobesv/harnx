@@ -9,7 +9,7 @@ use serde_json::json;
 async fn missing_bearer_token_surfaces_remote_401() -> Result<()> {
     let server = spawn_auth_guard_server("Bearer test-token").await?;
     let url = format!("http://127.0.0.1:{}/mcp", server.port);
-    let err = spawn_proxy_client(&["--url", &url])
+    let err = spawn_proxy_client(&["--mcp-stdio", "--url", &url])
         .await
         .expect_err("expected unauthorized remote initialize to fail");
     let message = err.to_string();
@@ -26,7 +26,8 @@ async fn missing_bearer_token_surfaces_remote_401() -> Result<()> {
 async fn bearer_token_allows_proxy_calls() -> Result<()> {
     let server = spawn_auth_guard_server("Bearer test-token").await?;
     let url = format!("http://127.0.0.1:{}/mcp", server.port);
-    let proxy = spawn_proxy_client(&["--url", &url, "--bearer-token", "test-token"]).await?;
+    let proxy =
+        spawn_proxy_client(&["--mcp-stdio", "--url", &url, "--bearer-token", "test-token"]).await?;
     let peer = proxy.peer().clone();
 
     let tools = peer.list_tools(None).await?;

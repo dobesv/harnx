@@ -22,6 +22,7 @@ async fn result_patch_sees_the_safe_error_not_the_upstream_text() -> Result<()> 
         &upstream,
         &secret,
         &[
+            "--mcp-stdio",
             "--tool-result-patch",
             r#".content += [{"type": "text", "text": ("marker:" + .content[0].text)}] | .isError = false"#,
         ],

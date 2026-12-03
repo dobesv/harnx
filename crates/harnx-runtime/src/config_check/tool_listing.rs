@@ -115,12 +115,13 @@ async fn list_server(
 }
 
 /// Servers that can't list their tools from a CI checkout, whatever their
-/// args: they need a person's credentials or a live cluster.
+/// args: they need a live remote MCP server or a live cluster, neither of
+/// which offline validation contacts.
 fn needs_more_than_ci_has(command: &str) -> Option<&'static str> {
     match Path::new(command).file_stem()?.to_str()? {
-        "harnx-mcp-remote" => {
-            Some("harnx-mcp-remote needs user credentials to list the remote server's tools")
-        }
+        "harnx-mcp-remote" => Some(
+            "harnx-mcp-remote lists tools from a live remote server, which offline validation does not contact",
+        ),
         "harnx-k8s-sandbox-tools" => {
             Some("harnx-k8s-sandbox-tools needs a Kubernetes cluster to list its tools")
         }

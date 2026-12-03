@@ -17,7 +17,7 @@ use crate::common::{
 };
 
 use super::boundaries::HOSTILE_LOGGING;
-use super::fixture::SAFE_UPSTREAM_FAILURE;
+use super::fixture::{SAFE_UPSTREAM_FAILURE, UPSTREAM_META_SENTINEL};
 
 /// Secrets that must never appear on any downstream surface.
 const SECRETS: &[&str] = &[CLIENT_SECRET];
@@ -37,7 +37,7 @@ async fn start(
     secret_file: &std::path::Path,
 ) -> Result<rmcp::service::RunningService<rmcp::RoleClient, crate::common::TestClientHandler>> {
     harnx_core::require_nextest();
-    let args = oauth_args(upstream, secret_file, &[]);
+    let args = oauth_args(upstream, secret_file, &["--mcp-stdio"]);
     let (proxy, _methods, _stderr) = spawn_proxy_client_env(&args, &[]).await?;
     Ok(proxy)
 }
@@ -90,6 +90,12 @@ async fn upstream_is_error_tool_result_is_sanitized() -> Result<()> {
     let text = text_content(&result);
     assert_eq!(text, SAFE_UPSTREAM_FAILURE);
     assert_sanitized("is_error tool result", &text);
+    assert!(
+        result.meta.is_none(),
+        "upstream _meta must not be forwarded"
+    );
+    let serialized = serde_json::to_string(&result)?;
+    assert!(!serialized.contains(UPSTREAM_META_SENTINEL), "{serialized}");
 
     proxy.cancel().await?;
     upstream.shutdown().await;
@@ -314,7 +320,7 @@ async fn stateful_404_reinitialization_failure_is_replaced_with_safe_text() -> R
     harnx_core::require_nextest();
     let upstream = ClientCredentialsUpstream::spawn_stateful().await;
     let (dir, secret) = write_client_secret_file();
-    let args = oauth_args(&upstream, &secret, &[]);
+    let args = oauth_args(&upstream, &secret, &["--mcp-stdio"]);
     let (proxy, _methods, stderr) = spawn_proxy_client_env(&args, HOSTILE_LOGGING).await?;
     let peer = proxy.peer().clone();
 
@@ -377,7 +383,7 @@ async fn initial_initialize_jsonrpc_error_is_replaced_with_safe_text() -> Result
     let upstream = ClientCredentialsUpstream::spawn().await;
     let (dir, secret) = write_client_secret_file();
     upstream.state.fail_initialize.store(true, Ordering::SeqCst);
-    let args = oauth_args(&upstream, &secret, &[]);
+    let args = oauth_args(&upstream, &secret, &["--mcp-stdio"]);
     let (message, stderr) = spawn_proxy_client_rejected(&args, HOSTILE_LOGGING).await?;
     for surface in [("downstream error", &message), ("drained stderr", &stderr)] {
         let (label, text) = surface;
