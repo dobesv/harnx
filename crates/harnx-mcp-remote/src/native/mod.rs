@@ -4,10 +4,11 @@
 //!
 //! Native mode is selected by `--credentials-key-file` (and rejects
 //! `--oauth-token-url`). Its runtime, connect pages, and per-user encrypted
-//! `harnx-credentials` stores run only in native mode, leaving plain/default
-//! stdio proxy behavior in `server`/`transport` unchanged. Crate-internal HTTP
-//! auth, TLS, secret-reading, and redaction helpers live here and are shared
-//! with opt-in client-credentials proxy mode.
+//! `harnx-credentials` stores run only in native mode. The other modes are
+//! shared NATS mode (the default, in `shared_nats`) and the stdio proxy
+//! (`--mcp-stdio`, in `server`/`transport`). Both reuse the crate-internal
+//! HTTP auth, TLS, upstream connector, secret-reading, redaction and
+//! tool-transport helpers that live here.
 
 pub(crate) mod authenticated_http;
 pub mod client_handler;
@@ -22,7 +23,7 @@ mod startup;
 pub(crate) mod tls;
 pub mod toolset;
 pub(crate) mod upstream_auth;
-mod upstream_connector;
+pub(crate) mod upstream_connector;
 
 pub use config::{
     parse_credential_ttl, AuthMethods, NativeConfig, OAUTH_TOKEN_URL_NATIVE_REJECTION,

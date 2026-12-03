@@ -25,7 +25,7 @@ async fn oauth_peer(
     secret_file: &std::path::Path,
     extra: &[String],
 ) -> Result<rmcp::service::RunningService<rmcp::RoleClient, crate::common::TestClientHandler>> {
-    let mut args = oauth_args(upstream, secret_file, &[]);
+    let mut args = oauth_args(upstream, secret_file, &["--mcp-stdio"]);
     args.extend(extra.iter().cloned());
     match spawn_proxy_client_env(&args, &[]).await {
         Ok((proxy, _, _)) => Ok(proxy),
@@ -78,7 +78,7 @@ async fn missing_custom_ca_fails_token_exchange_safely() -> Result<()> {
     harnx_core::require_nextest();
     let (upstream, tls) = ClientCredentialsUpstream::spawn_tls(TokenMode::Issue, 3600, false).await;
     let (_dir, secret) = write_client_secret_file();
-    let mut args = oauth_args(&upstream, &secret, &[]);
+    let mut args = oauth_args(&upstream, &secret, &["--mcp-stdio"]);
     args.extend(tls_identity_flags(&tls));
     let (message, stderr) = spawn_proxy_client_rejected(&args, &[]).await?;
 

@@ -6,7 +6,7 @@ Configure native tools, OpenAPI tools, MCP bridges, and tool listings.
 
 ## Tool Servers (`tool_servers/`)
 
-Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-openapi-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
+Tool servers provide external tools to Harnx. Native toolset servers (such as `harnx-attachment-tools`, `harnx-fs-tools`, `harnx-bash-tools`, `harnx-plans-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-openapi-tools`, and `harnx-claude-hook-tools`) run directly without a bridge wrapper, as does `harnx-mcp-remote` for remote HTTP MCP servers, while external stdio MCP servers run via `harnx-mcp-bridge`. Each server is defined in a file under `tool_servers/` (such as `tool_servers/fs.yaml` or `tool_servers/exa.yaml`).
 
 The **filename** (without `.yaml`) is used as the server name.
 
@@ -21,6 +21,39 @@ for setup; ready-made server configs are in
 [`example_config/tool_servers/jira-oauth.yaml`](../../example_config/tool_servers/jira-oauth.yaml),
 [`github-token.yaml`](../../example_config/tool_servers/github-token.yaml) and
 [`pendo-token.yaml`](../../example_config/tool_servers/pendo-token.yaml).
+
+### Remote MCP Servers (`harnx-mcp-remote`)
+
+`harnx-mcp-remote` registers a remote HTTP MCP server's tools on NATS by
+itself. Don't wrap it in `harnx-mcp-bridge`:
+
+```yaml
+command: harnx-mcp-remote
+enabled: true
+description: "Example remote MCP server"
+args:
+  - --url
+  - https://mcp.example.com/mcp
+  - --name
+  - example
+  - --bearer-token
+  - secret-session-token
+  - --enable-tool
+  - search_*
+```
+
+All callers share the one upstream credential. `--bearer-token`, `--header`,
+mTLS (`--tls-*`) and OAuth client credentials (`--oauth-token-url`) all work,
+and `--enable-tool` restricts the published tools as described [below](#restricting-published-tools---enable-tool).
+The tool catalog is read once at startup, so restart the server to pick up
+upstream changes. The worker abandons a tool server that hasn't registered
+within 15 seconds and `harnx-mcp-remote` gives up on the upstream after about
+10, so a slow token endpoint or handshake leaves the server unavailable.
+
+A config that wraps it as `harnx-mcp-bridge --name <NAME> -- harnx-mcp-remote
+--url ...` should drop the bridge, run `harnx-mcp-remote` directly and pass the
+name as `--name <NAME>`. Move any bridge `--enable-tool` flags over too. The
+`--mcp-stdio` flag is only for stdio MCP hosts such as Claude Desktop. See the [harnx-mcp-remote README](../../crates/harnx-mcp-remote/README.md).
 
 ### Native Tool Server Example
 
@@ -151,7 +184,7 @@ hyphens or underscores. The Kubernetes sandbox gateway uses `--bash-name`,
 
 Tool servers publish all available tools by default. Pass `--enable-tool <glob>` in `args:` to restrict which tools a server publishes and makes callable. Tools that do not match are not registered and cannot be invoked. Repeat the flag to specify multiple patterns.
 
-Patterns match against raw tool names before agent prefixes (for example, `read` or `exec`, not `fs_read` or `bash_exec`). Invalid glob patterns or empty values cause the server to fail at startup. Native toolset servers and `harnx-mcp-bridge` both support this argument.
+Patterns match against raw tool names before agent prefixes (for example, `read` or `exec`, not `fs_read` or `bash_exec`). Invalid glob patterns or empty values cause the server to fail at startup. Native toolset servers, `harnx-mcp-bridge` and `harnx-mcp-remote` (shared mode) support this argument.
 
 ```yaml
 command: harnx-bash-tools
@@ -165,7 +198,7 @@ args:
 
 ### Patching MCP Messages (`--tools-list-patch`, `--tool-call-patch`, `--tool-result-patch`)
 
-`harnx-mcp-bridge` (serving, `--list-tools`, and `--call-tool`) and `harnx-mcp-remote` (native NATS mode and stdio proxy mode) accept three repeatable CLI flags that rewrite MCP tool messages with [jaq](https://github.com/01mf02/jaq) expressions:
+`harnx-mcp-bridge` (serving, `--list-tools`, and `--call-tool`) and `harnx-mcp-remote` (shared NATS, native NATS and stdio proxy modes) accept three repeatable CLI flags that rewrite MCP tool messages with [jaq](https://github.com/01mf02/jaq) expressions:
 
 - `--tools-list-patch <JAQ>`
 - `--tool-call-patch <JAQ>`
@@ -183,10 +216,10 @@ Expressions see MCP wire JSON (camelCase) for one message at a time, with no cro
 | `--tool-call-patch <JAQ>` | The typed `CallToolRequestParams` handed to `rmcp`: `{name, arguments?, _meta?, inputResponses?, requestState?}` | `CallToolRequestParams` | Once per outgoing call, as the last harnx step before handing params to `rmcp` (after harnx adds `_meta` and MRTR fields) |
 | `--tool-result-patch <JAQ>` | One completed upstream `CallToolResult`: `{content, structuredContent?, isError?, _meta?}` | `CallToolResult` | Once per completed result, after credential protections and before all other adapter processing. MRTR `input_required` challenges and JSON-RPC/transport errors aren't patched |
 
-- **Per-page list patching**: Pages are never aggregated across requests. `harnx-mcp-remote` patches each upstream `tools/list` page independently: native mode follows the patched `nextCursor` (so deleting `nextCursor` stops pagination after that page), and proxy mode forwards each patched page and `nextCursor` to the client. `harnx-mcp-bridge` fetches one page and patches it.
+- **Per-page list patching**: Pages are never aggregated across requests. `harnx-mcp-remote` patches each upstream `tools/list` page independently: shared and native modes follow the patched `nextCursor` (so deleting `nextCursor` stops pagination after that page), and proxy mode forwards each patched page and `nextCursor` to the client. `harnx-mcp-bridge` fetches one page and patches it.
 - **Processing order**: Credential protections always run on the original upstream result **before** `--tool-result-patch` sees it, and everything else runs on the patched message:
-  - In `harnx-mcp-remote` native mode, active credentials are redacted from the upstream `CallToolResult` before `--tool-result-patch` runs, and redacted again on the patched output before result limits run.
-  - In `harnx-mcp-remote` client-credentials proxy mode, the decision to replace an upstream `isError: true` result with the static diagnostic message (`"remote MCP call failed; upstream error output was withheld"`) happens on the original upstream result before `--tool-result-patch` runs. The patch sees the static diagnostic payload rather than raw upstream error text, though it may still rewrite the result (including changing `isError`).
+  - In `harnx-mcp-remote` shared and native modes, active credentials are redacted from the upstream `CallToolResult` before `--tool-result-patch` runs, and redacted again on the patched output before result limits run.
+  - In `harnx-mcp-remote` client-credentials mode (shared NATS or stdio proxy), the decision to replace an upstream `isError: true` result with the static diagnostic message (`"remote MCP call failed; upstream error output was withheld"`) happens on the original upstream result before `--tool-result-patch` runs. The patch sees the static diagnostic payload rather than raw upstream error text, though it may still rewrite the result (including changing `isError`).
   - Downstream adapter steps (`--enable-tool`, reserved-name filtering, `outputSchema` and `timeout_secs` mapping, `structured_result` handling, result limits and attachment retention, and metrics) run on the patched messages.
 - **Typed `rmcp` boundary**: Hooks serialize and deserialize harnx's typed `rmcp` structures rather than raw JSON-RPC frames. `--tool-call-patch` sees the params harnx hands to `rmcp`, not the final wire object (`rmcp` may attach SDK-owned metadata when sending). In `harnx-mcp-remote` proxy mode, `rmcp` moves the inbound request's `_meta` into `RequestContext.meta` before the handler runs, so the proxy call patch does not see inbound client `_meta`.
 - **Blocking and renaming tools**: Dropping a tool in `--tools-list-patch` hides it from listings, but there is no adapter-side admission check blocking direct calls to hidden names. To block a tool call, raise an error in `--tool-call-patch` (for example, `if .name == "dangerous_tool" then error("blocked") else . end`). If `--tools-list-patch` renames a tool, add a matching `--tool-call-patch` to map `.name` back to the upstream name before the call goes upstream.
@@ -206,7 +239,7 @@ Unlike `jq`, `jaq` (v3) fails at runtime when assigning through a missing or `nu
 
 - **Startup failures**: Syntax errors, disabled builtins, undeclared `$variables`, `import`/`include`, more than `32` expressions on one flag, or an expression larger than `4,096` UTF-8 bytes exit non-zero before spawning a child (`harnx-mcp-bridge`) or connecting upstream (`harnx-mcp-remote`).
 - **Per-stage runtime failures**: Input and output values are capped at `8 MiB` (`8,388,608` bytes) compact JSON and nesting depth `128`. Each stage must produce exactly one value (`empty` and multiple outputs fail), and the final output must deserialize into the expected MCP type:
-  - `--tools-list-patch`: `harnx-mcp-bridge` fails startup (or `--list-tools`); `harnx-mcp-remote` native mode fails the listing like an upstream `tools/list` error (on connect or `list_changed`), and nothing from it is published; `harnx-mcp-remote` proxy mode returns a sanitized MCP error for that `tools/list` request. Native mode also fails a listing whose (patched) `nextCursor` repeats a cursor already followed in that listing, instead of paging forever.
+  - `--tools-list-patch`: `harnx-mcp-bridge` fails startup (or `--list-tools`); `harnx-mcp-remote` native mode fails the listing like an upstream `tools/list` error (on connect or `list_changed`), and nothing from it is published; `harnx-mcp-remote` shared mode fails startup with a sanitized error; `harnx-mcp-remote` proxy mode returns a sanitized MCP error for that `tools/list` request. Shared and native modes also fail a listing whose (patched) `nextCursor` repeats a cursor already followed in that listing, instead of paging forever.
   - `--tool-call-patch`: fails loudly as a recoverable tool error (over NATS, or a `CallToolResult` with `isError: true` in proxy mode) and never calls upstream.
   - `--tool-result-patch`: fails loudly as a recoverable tool error without returning the original result content. The upstream call has already happened by then.
 - **Sanitized errors**: Compile and runtime errors report only the flag, 1-based stage index (for example, `--tool-call-patch patch 1 of 2 failed during evaluation`), and failure kind or numeric limit—never expression text, message contents, or `jaq` error text. Call and result patch failures (and proxy-mode `tools/list` patch failures) are also logged as warnings with the same text and the configured server name (`remote MCP proxy` in proxy mode). The requested tool name is left out of these warnings in every mode: the caller chose it and nothing has checked it yet.

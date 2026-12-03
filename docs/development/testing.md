@@ -28,6 +28,16 @@ tests, quote them with `shell_words::quote` (see `bash_script_mode.rs` and
 contain backslashes that BashKit otherwise parses as escapes, and temp
 directories can contain spaces.
 
+If an integration module depends on `#[cfg(unix)]` helpers or Unix-only commands
+(such as `kill -s TERM` or `client_credentials::telemetry` in
+`crates/harnx-mcp-remote/tests/it/main.rs`), gate its `mod` declaration with
+`#[cfg(unix)]` too. `.github/workflows/ci-rust.yaml` builds `cargo nextest archive
+--workspace` on Windows, so an ungated module that imports a Unix-only helper
+breaks Windows CI compilation even when the tests would not run there. (For
+inline `#[cfg(test)]` modules, keep `#[cfg(test)]` and `#[cfg(unix)]` as
+separate attributes rather than `#[cfg(all(test, unix))]`; see [Code quality
+gate](quality.md).)
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
@@ -102,6 +112,17 @@ keep the session busy until the moment it wants the timer to run, as
 `keep_session_active` in `crates/harnx-mcp-server/tests/it/transports.rs`
 does. Otherwise a slow `list_tools` loses its session mid-request, and the
 rmcp client waits forever for the reply.
+
+`harnx-mcp-remote`'s shared and native connectors use
+`ClientLifecycleMode::Auto` (`negotiation_ladder()` in
+`crates/harnx-mcp-remote/src/native/upstream_connector.rs`), which probes
+`server/discover` before falling back to `initialize`. `rmcp` test servers
+answer `discover` by default and negotiate protocol `2026-07-28` without
+issuing `mcp-session-id` headers. Mocks that need real session IDs (to test
+session expiry or reconnect) or `initialize` failure injection must return an
+error from `ServerHandler::discover` so the client falls back to `initialize`
+(see `crates/harnx-mcp-remote/tests/it/shared_nats/upstream.rs` and
+`crates/harnx-mcp-remote/tests/it/client_credentials/fixture.rs`).
 
 ### Asserting log warnings
 

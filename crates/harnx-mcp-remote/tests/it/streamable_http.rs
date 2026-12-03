@@ -9,7 +9,7 @@ use serde_json::json;
 async fn proxies_streamable_http_tools_and_calls() -> Result<()> {
     let server = spawn_http_test_server(None, false).await?;
     let url = format!("http://127.0.0.1:{}/mcp", server.port);
-    let proxy = spawn_proxy_client(&["--url", &url]).await?;
+    let proxy = spawn_proxy_client(&["--mcp-stdio", "--url", &url]).await?;
     let peer = proxy.peer().clone();
 
     let proxy_info = peer

@@ -30,7 +30,8 @@ impl OAuthProxy {
     async fn start(upstream: ClientCredentialsUpstream, extra: &[&str]) -> Result<Self> {
         harnx_core::require_nextest();
         let (dir, secret) = write_client_secret_file();
-        let args = oauth_args(&upstream, &secret, extra);
+        let mut args = oauth_args(&upstream, &secret, &["--mcp-stdio"]);
+        args.extend(extra.iter().map(|arg| arg.to_string()));
         let (service, _methods, _stderr) = spawn_proxy_client_env(&args, &[]).await?;
         Ok(Self {
             service,

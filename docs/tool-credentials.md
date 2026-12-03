@@ -7,8 +7,8 @@ encrypted in NATS, per user and per tool server, and users connect them
 without ever pasting a secret into chat.
 
 Only `harnx-mcp-remote` in native mode supports **per-user** stored credentials
-today. (For a single machine identity in the stdio proxy, see
-[Proxy mode: OAuth client credentials](#proxy-mode-oauth-client-credentials-machine-to-machine).)
+today. (For a single machine identity shared by every user, see
+[Shared mode: OAuth client credentials](#shared-mode-oauth-client-credentials-machine-to-machine).)
 The crate backing the storage (`harnx-credentials`) is reusable by other tool
 servers, but no other server is wired up.
 
@@ -72,9 +72,11 @@ The file looks like:
 Rules for key files:
 
 - Pass the file with `--credentials-key-file` (or `HARNX_CREDENTIALS_KEY_FILE`).
-  Supplying it selects native mode; without it (and without
-  `--oauth-token-url`), `harnx-mcp-remote` runs as the plain stdio proxy,
-  unchanged.
+  Supplying it selects native mode. Without it, `harnx-mcp-remote` uses one
+  process-wide credential and registers directly on NATS (shared mode, see
+  [below](#shared-mode-oauth-client-credentials-machine-to-machine)), or runs
+  as a stdio proxy with `--mcp-stdio`. Native mode rejects `--mcp-stdio` and
+  `--enable-tool`.
 - A missing or invalid key file is a startup error. The server never generates
   a key on its own and never derives one from the NATS token.
 - **All instances** of one tool server share the same key file. Different
@@ -270,18 +272,50 @@ To hide Pendo's fixed `subId` parameter from tool schemas and inject it on every
 
 See [`example_config/tool_servers/pendo-token.yaml`](../example_config/tool_servers/pendo-token.yaml) and [Patching MCP Messages](configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch).
 
-## Proxy mode: OAuth client credentials (machine-to-machine)
+<a id="proxy-mode-oauth-client-credentials-machine-to-machine"></a>
+
+## Shared mode: OAuth client credentials (machine-to-machine)
 
 Everything above describes native mode (`--credentials-key-file`), where each
 person connects their own account through HTTP connect pages, optional dynamic
 client registration (DCR), and per-user encrypted NATS storage.
-`harnx-mcp-remote` also supports a process-wide machine identity for the
-stdio proxy — an OAuth 2.0 `client_credentials` grant against a token
-endpoint, with the client secret in a file. Use it when the upstream belongs
-to a service account, not to any human.
+`harnx-mcp-remote` also supports a process-wide identity shared by every
+caller. By default it registers the upstream's tools directly on NATS, with no
+`harnx-mcp-bridge` in front, in every auth mode: none, `--bearer-token`,
+`--header`, mTLS (`--tls-*`) and an OAuth 2.0 `client_credentials` grant against
+a token endpoint with the client secret in a file. Use the OAuth grant when the
+upstream belongs to a service account, not to any human. Add `--mcp-stdio` to
+run the stdio proxy for a stdio MCP host instead.
+
+```yaml
+# tool_servers/mcp-example.yaml
+command: harnx-mcp-remote
+enabled: true
+description: "Example remote MCP server (service account)"
+args:
+  - --url
+  - https://mcp.example.com/api
+  - --name
+  - mcp-example
+  - --oauth-token-url
+  - https://sso.example.com/oauth2/token
+  - --oauth-client-id
+  - svc-account
+  - --oauth-client-secret-file
+  - /etc/harnx/upstream-client-secret
+  - --oauth-scope
+  - mcp.read
+```
+
+The harnx worker supplies `HARNX_SERVER_SCOPE` and `HARNX_NATS_URL` to the
+process. To run it by hand, set both, plus `HARNX_NATS_TOKEN` if the NATS
+server needs a token and `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CA`,
+`HARNX_NATS_TLS_CERT` and `HARNX_NATS_TLS_KEY` if it uses TLS. To serve a
+stdio host instead:
 
 ```sh
 harnx-mcp-remote \
+  --mcp-stdio \
   --url https://mcp.example.com/api \
   --oauth-token-url https://sso.example.com/oauth2/token \
   --oauth-client-id svc-account \
@@ -289,8 +323,8 @@ harnx-mcp-remote \
   --oauth-scope mcp.read
 ```
 
-This mode is opt-in (`--oauth-token-url` / `MCP_REMOTE_OAUTH_TOKEN_URL`) and
-never affects the plain proxy or native mode defaults. It uses no DCR, connect
+The OAuth mode is opt-in (`--oauth-token-url` / `MCP_REMOTE_OAUTH_TOKEN_URL`)
+and never affects the other modes' defaults. It uses no DCR, connect
 pages, or encrypted NATS token store: `--oauth-client-id` and
 `--oauth-client-secret-file` (file-only, trailing CR/LF stripped, no environment
 variable) are required, and tokens are cached in memory only (any returned
@@ -308,8 +342,17 @@ HTTPS policy; it never disables TLS certificate verification. The HTTP clients
 used for the grant and the MCP session ignore system proxies, never follow
 redirects, and share the `--tls-ca`/`--tls-cert`/`--tls-key` identity.
 
-Validation and token acquisition are lazy: `--healthz-addr` can report ready as
-soon as the stdio proxy starts listening, before OAuth flags, URLs, the secret
+In shared NATS mode, validation and secret-file reading happen at startup,
+before the process contacts NATS or either endpoint, and the first token
+exchange is part of the startup connect. The process connects and lists the
+upstream's tools within about 10 seconds and exits non-zero without
+registering if that fails. The harnx worker abandons a launch that hasn't
+registered within 15 seconds ([#1391](https://github.com/dobesv/harnx/issues/1391))
+and does not respawn it, so a slow token endpoint or upstream handshake can
+leave the tool server unavailable, not just late. The tool catalog is fixed at
+startup: restart the server to pick up upstream tool changes. In the stdio proxy,
+validation and token acquisition are lazy: `--healthz-addr` can report ready as
+soon as the proxy starts listening, before OAuth flags, URLs, the secret
 file, or the token endpoint are validated; endpoint validation and secret-file
 reading happen on the first upstream MCP connect (without contacting either
 endpoint on failure), and the first token exchange runs on the first
@@ -332,7 +375,9 @@ mid-flight by rotation), so failed tool results (`is_error: true`), JSON-RPC
 errors, and connect/recovery failures replace untrusted upstream text with
 static diagnostics (preserving JSON-RPC error codes and, unless rewritten by
 `--tool-result-patch`, `is_error`), while successful tool output passes through
-unchanged. Token-endpoint failures emit
+unchanged. Upstream `input_required` prompts (MRTR) are withheld the same way:
+the call fails with a static error, and shared NATS mode doesn't advertise the
+tools as able to ask for input. Token-endpoint failures emit
 only static text, the HTTP status when known, and at most one allowlisted
 standard OAuth error code. In this mode only, stderr logging is restricted to
 app-owned (`harnx*`) targets regardless of `HARNX_LOG_FILTER`/`HARNX_LOG_LEVEL`,
@@ -341,14 +386,18 @@ descendants) are excluded from OTLP exports regardless of `RUST_LOG` (while
 app-owned OTLP telemetry stays active), and configured URLs are never logged.
 
 When `--tool-result-patch` is configured, raw upstream failure text suppression
-(in client-credentials proxy mode) and credential redaction of JSON string values (in native mode)
+(in client-credentials mode) and credential redaction (in shared and native modes: every string value, plus object keys inside `structuredContent` and `_meta`)
 still hold because both run on the original upstream result **before** the
-result patch executes (and native mode redacts again afterwards). A result patch
+result patch executes (and shared and native modes redact again afterwards). A result patch
 can rewrite fields on the post-protection result—including changing `isError`—but
 cannot recover suppressed upstream errors or unredacted credentials.
 
-See the [harnx-mcp-remote README](../crates/harnx-mcp-remote/README.md) for
-the full flag list.
+Shared mode also keeps what the bridge gave you: `--enable-tool <glob>`
+(repeatable) publishes only matching upstream tools and rejects calls to the
+rest, results over the size limit overflow to attachments, and the upstream's
+`instructions_template` is forwarded. See the
+[harnx-mcp-remote README](../crates/harnx-mcp-remote/README.md) for the full
+flag list and migration notes.
 
 ## OpenAPI tool servers (`harnx-openapi-tools`)
 
@@ -454,12 +503,13 @@ Native mode (`--credentials-key-file`):
   tool server process and are encrypted at rest. Hard isolation needs scoped
   NATS credentials (a planned follow-up).
 
-Client-credentials proxy mode (`--oauth-token-url`):
+Client-credentials mode (`--oauth-token-url`):
 
 - Client secrets come only from `--oauth-client-secret-file`, tokens stay in
-  memory for the proxy process, configured URLs are never logged, upstream error
+  memory for the server process, configured URLs are never logged, upstream error
   text is replaced with static diagnostics on failed tool results and JSON-RPC
-  or connect errors (successful tool output is unmodified), and dependency
+  or connect errors (successful tool output is unmodified), upstream
+  `input_required` prompts are withheld behind a static error, and dependency
   payload targets (`rmcp`, `reqwest`, `hyper`, `hyper_util`) are excluded from
   stderr and OTLP exports.
 

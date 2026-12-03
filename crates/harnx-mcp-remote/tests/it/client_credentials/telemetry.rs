@@ -39,15 +39,15 @@ const FORBIDDEN_TARGETS: &[&str] = &["rmcp", "reqwest", "hyper", "hyper_util"];
 
 type TraceCapture = Arc<Mutex<Vec<ExportTraceServiceRequest>>>;
 
-struct TraceCollector {
-    endpoint: String,
+pub(crate) struct TraceCollector {
+    pub(crate) endpoint: String,
     capture: TraceCapture,
     stop: CancellationToken,
     task: AbortOnDropHandle<std::io::Result<()>>,
 }
 
 impl TraceCollector {
-    async fn start() -> Result<Self> {
+    pub(crate) async fn start() -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}/v1/traces", listener.local_addr()?);
         let capture = TraceCapture::default();
@@ -69,7 +69,7 @@ impl TraceCollector {
         })
     }
 
-    async fn drain(self) -> Result<Vec<ExportTraceServiceRequest>> {
+    pub(crate) async fn drain(self) -> Result<Vec<ExportTraceServiceRequest>> {
         // After child exit no more exports can start. Join the collector so
         // every accepted request is included in the assertions.
         self.stop.cancel();
@@ -90,8 +90,20 @@ async fn collect_traces(State(capture): State<TraceCapture>, body: Bytes) -> Sta
 }
 
 fn spawn_traced_proxy(args: &[String], endpoint: &str) -> Result<Child> {
+    traced_command(args, endpoint)?
+        .arg("--mcp-stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawn harnx-mcp-remote")
+}
+
+/// The binary under hostile logging with OTLP exported to `endpoint`, with a
+/// cleared environment and piped stderr. Callers add the mode and stdio.
+pub(crate) fn traced_command(args: &[String], endpoint: &str) -> Result<Command> {
     let binary = proxy_binary_path().context("harnx-mcp-remote binary not found")?;
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(args)
         .env_clear()
         .envs(HOSTILE_LOGGING.iter().copied())
@@ -101,15 +113,14 @@ fn spawn_traced_proxy(args: &[String], endpoint: &str) -> Result<Child> {
         .env("OTEL_TRACES_SAMPLER", "always_on")
         // Require shutdown to flush; don't wait for a periodic export.
         .env("OTEL_BSP_SCHEDULE_DELAY", "3600000")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawn harnx-mcp-remote")
+        .kill_on_drop(true);
+    Ok(command)
 }
 
-async fn signal_shutdown(child: &Child) -> Result<()> {
+pub(crate) async fn signal_shutdown(child: &Child) -> Result<()> {
     let pid = child.id().context("proxy exited before SIGTERM")?;
     let delivered = Command::new("kill")
         .args(["-s", "TERM", &pid.to_string()])
@@ -173,7 +184,7 @@ fn assert_allowed_targets(location: &str, attributes: &[KeyValue]) {
     }
 }
 
-fn assert_exported_spans_are_safe(exports: &[ExportTraceServiceRequest]) {
+pub(crate) fn assert_exported_spans_are_safe(exports: &[ExportTraceServiceRequest]) {
     let spans: Vec<&Span> = exports
         .iter()
         .flat_map(|batch| &batch.resource_spans)

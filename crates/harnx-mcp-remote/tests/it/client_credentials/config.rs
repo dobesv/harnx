@@ -19,9 +19,9 @@ fn args(base: &[&str]) -> Vec<String> {
 }
 
 /// Spawns the proxy expecting its eager upstream connect to be rejected, and
-/// returns the connect error alongside the EOF-drained stderr. The drained
-/// capture is the authoritative surface for "nothing unsafe was logged":
-/// the error string only embeds a stderr snapshot at failure time.
+/// returns the connect error and the EOF-drained stderr separately. The
+/// drained capture is the authoritative surface for "nothing unsafe was
+/// logged" and is where a startup rejection is reported.
 async fn rejected(base: &[&str], env: &[(&str, &str)]) -> Result<(String, String)> {
     harnx_core::require_nextest();
     spawn_proxy_client_rejected(&args(base), env).await
@@ -29,7 +29,8 @@ async fn rejected(base: &[&str], env: &[(&str, &str)]) -> Result<(String, String
 
 /// Asserts a rejected invocation end to end:
 ///
-/// - every expected static rejection text appears in the connect error;
+/// - every expected static rejection text appears on stderr, where the
+///   process reports a startup rejection before it exits;
 /// - no raw configured URL, the client secret, or any sentinel listed in
 ///   `hidden` appears on the connect error or the drained stderr;
 /// - after the fixture counters settle (quiet period), the token endpoint,
@@ -46,8 +47,8 @@ async fn assert_rejection_safety(
 ) -> Result<()> {
     for text in expected {
         assert!(
-            message.contains(text),
-            "expected rejection containing {text:?}, got: {message}"
+            stderr.contains(text),
+            "expected rejection containing {text:?} on stderr, got: {stderr}"
         );
     }
     let mut needles: Vec<String> = vec![

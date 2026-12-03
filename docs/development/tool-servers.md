@@ -65,11 +65,17 @@ Invariants in `harnx-jaq-patch` and the MCP adapters:
   text so the pre-scan cannot be bypassed and caught errors cannot echo input.
 - **Typed `rmcp` boundary and credential ordering**: Patches serialize and
   deserialize harnx's typed `rmcp` structs at call sites rather than raw
-  JSON-RPC frames. Credential protections — native `redact_value`
-  (`crates/harnx-mcp-remote/src/native/toolset/transport.rs`) and proxy
+  JSON-RPC frames. Credential protections — `redact_value`
+  (`crates/harnx-mcp-remote/src/native/toolset/json_redaction.rs`, used by
+  native and shared NATS modes) and proxy
   `safe_tool_error` (`crates/harnx-mcp-remote/src/server.rs`) — must run on
-  the original upstream `CallToolResult` **before** `--tool-result-patch` (with
-  native redaction running again afterward).
+  the original upstream `CallToolResult` **before** `--tool-result-patch`. Native
+  and shared NATS modes redact the serialized result, apply the result patch to
+  that redacted value, then redact the patched result again
+  (`patched_result` in `crates/harnx-mcp-remote/src/native/toolset/transport.rs`;
+  shared mode's `SharedToolset::tool_result` in
+  `crates/harnx-mcp-remote/src/shared_nats/toolset.rs` also replaces failed
+  OAuth results before patching).
 - **Sanitized failure logs**: Patch-failure warnings log only the sanitized
   error and configured server name (`MCP server '<name>'`, or `remote MCP proxy`
   in proxy mode), never the requested tool name, which is caller-chosen and
@@ -336,3 +342,44 @@ registration alone), so a stale instance can keep a removed principal's registra
 alive for at most one refresh interval and can never clobber or recreate a newer
 connection's. See `crates/harnx-toolset-server/src/registration_handle.rs` and
 `docs/tool-credentials.md`.
+
+### `harnx-mcp-remote` modes and secrecy invariants
+
+`crates/harnx-mcp-remote` runs in one of three modes (`src/main.rs`):
+
+- **Native NATS mode** (`--credentials-key-file`): per-user encrypted credentials and connect pages (`src/native/`); rejects `--oauth-token-url` before logging because native startup logs the raw URL.
+- **Stdio proxy** (`--mcp-stdio`): lazy upstream connect (`src/server.rs`), no `--name` or NATS, no startup connect deadline.
+- **Shared NATS mode** (default when neither flag is set): one process-wide upstream credential registered directly on NATS (`src/shared_nats.rs`).
+
+Stdio and shared modes share logging and telemetry initialization (`init_logging_and_telemetry` / `log_startup` in `src/main.rs`), and shared mode reuses stdio's credential validation and OAuth client construction (`transport::build_shared_upstream`) so credential policy and secrecy rules apply across both.
+
+**Shared-mode invariants:**
+
+- **Startup order and budget** — `shared_nats::run` first compiles
+  `MessagePatches::from_flags`; an invalid patch fails before credential
+  preflight, NATS or upstream access. It then validates in order:
+  `build_shared_upstream` (credential preflight, no network) → `--enable-tool`
+  globs → `--name` (`MISSING_NAME_MESSAGE`) → `HARNX_SERVER_SCOPE`
+  (`StandaloneMode::McpStdio`, hinting `--mcp-stdio`) →
+  `NatsEndpoint::from_env()` → NATS connect → upstream connect, tool listing,
+  and registration. Config-rejection tests rely on credential preflight failing
+  before scope or NATS is checked. `SharedUpstream::startup` bounds individual
+  connects at 8 s (`CONNECT_TIMEOUT`) and total startup connect-and-list at 10 s
+  (`STARTUP_BUDGET`) so a launch clears `ToolServerSupervisor`'s 15 s
+  `TOOL_STARTUP_TIMEOUT`
+  (`crates/harnx-runtime/src/nats_worker/tool_supervisor.rs`).
+- **No replay on session loss** — `build_shared_upstream` sets `reinit_on_expired_session = false` for shared mode only (`src/transport.rs`). A call that hits HTTP 404 or transport closure may already have executed upstream, so `SharedToolset::call` detects session loss before flattening errors, invalidates the generation-tagged `SessionSlot` (`SharedUpstream::invalidate`), and fails with `SESSION_LOST_MESSAGE` without replaying.
+- **Single-flight in-process reconnect** — `tool_supervisor.rs` (`spawn_child_monitor`) removes crashed children and their registrations without respawning them, so shared mode must stay alive and reconnect on the next call. `SharedUpstream::lease` holds `Mutex<SessionSlot>` across `open()` and propagates a failed attempt's `ConnectError` to all callers queued during that attempt (`finished_attempts` + `last_failure`) rather than serializing repeated 8 s connects.
+
+**Secrecy parity in client-credentials mode (`--oauth-token-url`) and static modes:**
+
+- **Client-credentials failure surfaces** — `SharedToolset` (`src/shared_nats/toolset.rs`) must match `RemoteProxyServer` (`src/server.rs`):
+  - Replace failed `CallToolResult`s (`is_error == Some(true)`) with a fresh `safe_tool_error()`, discarding upstream `content`, `structuredContent`, and `_meta` rather than redacting them in place.
+  - Map transport and initialize failures through `oauth_proxy_error` / `oauth_connect_detail`, allowlisting only positively identified `SafeHttpError` and static `StreamableHttpError` variants (excluding `ReinitializationFailed`, `UnexpectedServerResponse`, upstream headers, and decoded JSON-RPC errors).
+  - Withhold MRTR `input_required` prompts (both convertible challenges and `UnusableInputRequest`) with `WITHHELD_INPUT_REQUEST`, and pass `mrtr_capable = false` in `startup_catalog` so tools are not stamped `harnx:input_required`.
+  - Keep stderr filtered to `harnx`, exclude `rmcp`, `reqwest`, `hyper`, and `hyper_util` from OTLP, and emit only static startup logs/spans (`client_credentials_proxy_started`) without configured URLs.
+- **Static credential redaction** — `StaticHeaderAuth` (`src/native/upstream_auth.rs`) marks `--bearer-token` and all `--header` values sensitive, fails startup with static `INVALID_BEARER_MESSAGE` if a bearer value is not a valid HTTP header (never dropping it silently), and redacts raw tokens, `Bearer <token>`, UTF-8 header values, and space- or tab-separated `scheme token` forms from upstream errors and serialized results. `redact_value` rewrites every string value but only the object keys of provider-controlled maps (`structuredContent` and `_meta`, at any depth): rewriting a protocol key such as `audience` or `isError` would change what the result means, since a short `--header` value can be a substring of one. A redacted key that collides with another key gets a `#N` suffix, and a candidate that would itself spell a credential is skipped; the entry is dropped after 64 rejected candidates.
+- **Shared-mode challenges** — `src/shared_nats/challenge.rs` redacts a forwarded MRTR challenge's message, summary and A2UI display strings (`text`, `label`, `placeholder`, `message`, `description`, `userMessage`). A credential in a `url` challenge's link (checked literally and through up to `URL_DECODE_ROUNDS` = 3 rounds of percent-decoding and of form decoding, `+` as space then percent-decoding; a link that would still decode differently after that is withheld), anywhere else in a surface (component ids and kinds, binding paths, option values, property names), or anywhere in data sent back to the upstream (`createSurface.dataModel`, an action event's `context`, even under a `label` or `text` key) withholds the challenge with a recoverable error, since rewriting it would break the link or form or change the submitted answer. `key` and `request_state` are forwarded unchanged because the upstream reads them back on the rerun, so they reach every NATS caller and the journal unredacted; upstreams should keep them opaque.
+- **Redirects and startup log** — Shared mode's upstream client uses `Policy::none()` (tested by `shared_mode_refuses_every_redirect` in `src/transport/shared_redirect_tests.rs`). `--mcp-stdio` without OAuth flags keeps reqwest's default policy; `--mcp-stdio --oauth-token-url` uses `Policy::none()` like the other credentialed clients. Both log only the `--url` origin at startup (`log_origin` in `src/main.rs`); native mode logs the configured URL and client-credentials mode logs none.
+
+See [Writing and debugging tests](testing.md) for `tests/it/` `#[cfg(unix)]` gating and `server/discover` mock requirements.

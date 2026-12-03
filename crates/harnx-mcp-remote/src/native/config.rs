@@ -72,9 +72,9 @@ pub struct NativeConfig {
 /// message is static on purpose: the rejection must never echo the URLs.
 /// Public only so the separate binary crate can reuse the same text.
 pub const OAUTH_TOKEN_URL_NATIVE_REJECTION: &str =
-    "native mode does not accept --oauth-token-url: client-credentials proxy \
-     authentication belongs to the stdio proxy mode; native credentials are \
-     per user, never process-wide";
+    "native mode does not accept --oauth-token-url: process-wide client \
+     credentials belong to shared NATS mode (the default) or --mcp-stdio; \
+     native credentials are per user, never process-wide";
 
 /// The startup gates native mode owns: the key file is required, and the
 /// process-wide client-credentials flag is refused because native

@@ -9,6 +9,7 @@ use url::Url;
 use crate::authenticated_http::AuthenticatedHttp;
 use crate::cli::Cli;
 use crate::client_credentials::ClientCredentialsProvider;
+use crate::native::upstream_auth::StaticHeaderAuth;
 use crate::UpstreamAuth;
 use harnx_http_auth::{
     net::{has_embedded_credentials, is_http_endpoint, is_https_or_loopback},
@@ -83,7 +84,25 @@ fn parse_custom_headers(
 }
 
 pub async fn build_transport(cli: &Cli) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
-    let mut client_builder = reqwest::Client::builder();
+    let client = stdio_http_client(cli).await?;
+    let config = config_from_cli(cli)?;
+
+    Ok(StreamableHttpClientTransport::with_client(client, config))
+}
+
+/// The `--mcp-stdio` plain client keeps reqwest's default redirect policy,
+/// as it had before shared NATS mode.
+async fn stdio_http_client(cli: &Cli) -> Result<reqwest::Client> {
+    plain_http_client(cli, reqwest::redirect::Policy::default()).await
+}
+
+/// The plain (non-OAuth) HTTP client: optional mTLS identity and extra CA,
+/// with the caller's redirect policy.
+async fn plain_http_client(
+    cli: &Cli,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder().redirect(redirect);
 
     match (&cli.tls_cert, &cli.tls_key) {
         (Some(cert_path), Some(key_path)) => {
@@ -114,10 +133,60 @@ pub async fn build_transport(cli: &Cli) -> Result<StreamableHttpClientTransport<
         client_builder = client_builder.add_root_certificate(certificate);
     }
 
-    let client = client_builder.build()?;
-    let config = config_from_cli(cli)?;
+    Ok(client_builder.build()?)
+}
 
-    Ok(StreamableHttpClientTransport::with_client(client, config))
+/// Everything shared NATS mode needs to open (and reopen) upstream MCP
+/// sessions: the authenticated HTTP client and the transport config.
+pub(crate) struct SharedUpstreamParts {
+    pub http: AuthenticatedHttp,
+    pub config: StreamableHttpClientTransportConfig,
+}
+
+/// Build the shared NATS mode upstream client with the same validation and
+/// client construction the stdio proxy uses: the bearer plaintext gate and
+/// `--insecure`, custom header parsing and mTLS for plain mode, and every
+/// client-credentials check (endpoint policy, header separation, hardened
+/// client) for `--oauth-token-url`. Nothing here contacts either endpoint;
+/// the first token exchange stays lazy.
+///
+/// Process-wide credentials (bearer token and every `--header`) move into a
+/// [`StaticHeaderAuth`], so the authenticated adapter stamps them on each
+/// request and redaction covers every configured value.
+pub(crate) async fn build_shared_upstream(cli: &Cli) -> Result<SharedUpstreamParts> {
+    let mut parts = if cli.oauth_token_url.is_some() {
+        client_credentials_parts(cli).await?
+    } else {
+        static_credential_parts(cli).await?
+    };
+    // A tool call that hit an expired session may already have run upstream;
+    // rmcp's default session recovery would POST it again. Shared mode
+    // reconnects on the next call instead, so the failed call is never
+    // replayed.
+    parts.config.reinit_on_expired_session = false;
+    Ok(parts)
+}
+
+/// Shared-mode parts for every mode but client credentials: the bearer
+/// token and `--header` values move from the transport config into a
+/// [`StaticHeaderAuth`].
+async fn static_credential_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
+    let mut config = config_from_cli(cli)?;
+    let auth = StaticHeaderAuth::new(
+        config.auth_header.take().as_deref(),
+        std::mem::take(&mut config.custom_headers),
+    )?;
+    let auth: Arc<dyn UpstreamAuth> = Arc::new(auth);
+    Ok(SharedUpstreamParts {
+        http: AuthenticatedHttp {
+            // Shared mode is new: it refuses every redirect, as native
+            // mode and client-credentials mode do, so the bearer token and
+            // `--header` values only ever reach the configured endpoint.
+            http: plain_http_client(cli, reqwest::redirect::Policy::none()).await?,
+            auth,
+        },
+        config,
+    })
 }
 
 // ---- Client-credentials proxy mode (T3) ----
@@ -283,6 +352,13 @@ fn oauth_http_client(tls: &OwnedTlsPaths) -> Result<reqwest::Client> {
 pub(crate) async fn build_client_credentials_transport(
     cli: &Cli,
 ) -> Result<StreamableHttpClientTransport<AuthenticatedHttp>> {
+    let SharedUpstreamParts { http, config } = client_credentials_parts(cli).await?;
+    Ok(StreamableHttpClientTransport::with_client(http, config))
+}
+
+/// Validate client-credentials mode and build its authenticated client and
+/// transport config. Shared by the stdio proxy and shared NATS mode.
+async fn client_credentials_parts(cli: &Cli) -> Result<SharedUpstreamParts> {
     validate_client_credentials_conflicts(cli)?;
     let (token_endpoint, mcp_endpoint) = validated_oauth_endpoints(cli)?;
     let (client_id, secret_file) = required_client_credentials(cli)?;
@@ -307,33 +383,28 @@ pub(crate) async fn build_client_credentials_transport(
     // synchronous std::fs, so it runs on the blocking pool instead of the
     // Tokio worker. Every check above is pure, so rejection still happens
     // before either endpoint is contacted.
-    let transport = tokio::task::spawn_blocking(
-        move || -> Result<StreamableHttpClientTransport<AuthenticatedHttp>> {
-            // Both clients are constructed only after every URL check passed.
-            let mcp_http = oauth_http_client(&tls)?;
-            let token_http = oauth_http_client(&tls)?;
+    let http = tokio::task::spawn_blocking(move || -> Result<AuthenticatedHttp> {
+        // Both clients are constructed only after every URL check passed.
+        let mcp_http = oauth_http_client(&tls)?;
+        let token_http = oauth_http_client(&tls)?;
 
-            // First token exchange stays lazy: this only reads the secret file.
-            let provider = ClientCredentialsProvider::new(
-                token_endpoint,
-                client_id,
-                &secret_file,
-                oauth_scope,
-                token_http,
-            )?;
-            let auth: Arc<dyn UpstreamAuth> = Arc::new(provider);
-            Ok(StreamableHttpClientTransport::with_client(
-                AuthenticatedHttp {
-                    http: mcp_http,
-                    auth,
-                },
-                config,
-            ))
-        },
-    )
+        // First token exchange stays lazy: this only reads the secret file.
+        let provider = ClientCredentialsProvider::new(
+            token_endpoint,
+            client_id,
+            &secret_file,
+            oauth_scope,
+            token_http,
+        )?;
+        let auth: Arc<dyn UpstreamAuth> = Arc::new(provider);
+        Ok(AuthenticatedHttp {
+            http: mcp_http,
+            auth,
+        })
+    })
     .await
     .context("build client-credentials transport")??;
-    Ok(transport)
+    Ok(SharedUpstreamParts { http, config })
 }
 
 /// The upstream transport configuration for OAuth mode: no fixed bearer (the
@@ -350,6 +421,9 @@ fn oauth_transport_config(cli: &Cli, mcp: &Url) -> Result<StreamableHttpClientTr
     }
     Ok(config)
 }
+
+#[cfg(test)]
+mod shared_redirect_tests;
 
 #[cfg(test)]
 mod tests {

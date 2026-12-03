@@ -9,5 +9,5 @@ mod flow;
 mod message_patches;
 mod safety;
 #[cfg(unix)]
-mod telemetry;
+pub(crate) mod telemetry;
 mod tls;

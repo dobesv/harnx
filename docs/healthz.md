@@ -38,7 +38,8 @@ Readiness is tracked per process and transitions from `503` to `200` once initia
 - **NATS-consumer servers** (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`): Become ready after NATS subscriptions connect and initial queue requests are flushed. The Kubernetes sandbox gateway waits until all three of its toolset registrations are visible.
 - **A2A server** (`harnx-a2a-server`): Becomes ready only after agent validation, NATS/JetStream connection, coordination provisioning, backend initialization and the A2A listener bind succeed. This tracks startup/shutdown, not ongoing broker health or worker capacity. Example ports are `3020` for A2A, `8081` for healthz and `8456` for metrics; the optional listeners have no default ports.
 - **Worker daemon** (`harnx-worker`): Becomes ready once NATS worker services and activation streams are live.
-- **Stdio MCP bridge & remote** (`harnx-mcp-bridge`, `harnx-mcp-remote`): Become ready once their transport setup finishes.
+- **`harnx-mcp-remote`**: In its default shared NATS mode, and in native mode, it is a NATS-consumer server and becomes ready after its NATS subscriptions connect. Shared mode connects to the upstream and lists its tools first, within a 10-second budget, so it is not ready before the upstream answers. With `--mcp-stdio` it becomes ready once the stdio transport starts, before the upstream is contacted.
+- **Stdio MCP bridge** (`harnx-mcp-bridge`): Becomes ready once its transport setup finishes.
 
 ### Shutdown Behavior
 
