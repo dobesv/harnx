@@ -13,7 +13,7 @@ Read the contract relevant to the path you are changing:
 - Sub-agent dispatch and observation: [delegation](../../docs/development/delegation.md).
 - Tool execution and progress: [tool servers](../../docs/development/tool-servers.md),
   [script results](../../docs/development/script-tools.md), [progress](../../docs/development/progress.md).
-- Compaction media sanitization and trace-safe transcripts (`walk_data_uris`, `is_mime_token`, `TraceInput::Redacted`):
+- Compaction runtime/trace separation and named tool exclusions (`TraceInput::Messages`):
   [tracing](../../docs/development/tracing.md).
 
 Middleware documentation tests load the topic pages directly. Keep their readers

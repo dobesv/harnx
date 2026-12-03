@@ -59,6 +59,8 @@ pub struct MaterializedToolResult {
     pub status: InnerToolCallStatus,
     // Preserve the legacy null UI payload even though model results use DONE.
     normalized_null: bool,
+    // Transient provenance for trace projection, not part of the saved tool result.
+    pub(super) image_error_wrapped: bool,
 }
 
 impl MaterializedToolResult {
@@ -68,6 +70,7 @@ impl MaterializedToolResult {
             result,
             status,
             normalized_null: false,
+            image_error_wrapped: false,
         }
     }
 

@@ -28,7 +28,7 @@ Read the topic needed for the code you are changing. Start with [required verifi
 | Implement patch merges, progress publication, and ACP or Web projection | [Tool progress protocol](progress.md) |
 | Change terminal status, transcript links, live rows, or confirmation modals | [TUI implementation contracts](tui.md) |
 | Verify the Web UI and preserve live state, modal, and tool-update behavior | [Web and HTTP frontend contracts](web.md) |
-| Change OpenTelemetry spans, opt-in content capture, or data-URI redaction | [Tracing and content capture](tracing.md) |
+| Change OpenTelemetry spans, opt-in content capture, or binary placeholders | [Tracing and content capture](tracing.md) |
 
 ## Maintaining this documentation
 

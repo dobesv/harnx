@@ -642,9 +642,8 @@ fn emit_user_prompt_block_notice(reason: String) {
 
 type AgentModelResult = Result<(String, Option<String>, Vec<ToolCall>, CompletionTokenUsage)>;
 
-/// Every turn's model call goes through here, so this is where it is marked
-/// as a turn: only a marked turn records its request's messages on the chat
-/// span without an explicit `TraceInput`.
+/// Mark turn model calls explicitly so nested title/compaction scopes
+/// cannot change their purpose labels.
 async fn call_agent_model(ctx: &AgentLoopContext, input: &mut Input) -> AgentModelResult {
     crate::tool_context::refresh_nats_tool_declarations(&ctx.config, &ctx.instance_id).await;
     let call = async {

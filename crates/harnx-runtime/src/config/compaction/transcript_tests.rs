@@ -1,6 +1,5 @@
-use super::media::strip_data_urls;
 use super::render_tool_output;
-use super::transcript::{render_transcript, Transcript};
+use super::transcript::{render_transcript, strip_data_urls, Transcript};
 use harnx_core::message::{
     ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole,
 };
@@ -79,11 +78,8 @@ fn data_url_variants_preserve_mime_and_decoded_length() {
             "data:text/plain;charset=utf-8;base64,AQID",
             "[text/plain data: 3 bytes]",
         ),
-        // An empty payload is replaced like any other: the summarizer's
-        // copy never carries a `data:` URL, whatever its payload.
         ("data:image/png;base64,", "[image/png data: 0 bytes]"),
-        // Any `data:` URL counts; a text payload's size is its length.
-        ("data:text/plain,unencoded", "[text/plain data: 9 bytes]"),
+        ("data:text/plain,unencoded", "data:text/plain,unencoded"),
         ("DATA:image/png;BASE64,AQ-_", "[image/png data: 3 bytes]"),
     ];
     for (input, expected) in cases {
@@ -777,32 +773,6 @@ fn kept_tool_calls_beyond_the_budget_are_omitted_before_the_prompt() {
 }
 
 #[test]
-fn an_adjacent_scheme_ends_a_data_url() {
-    // `%3D` is not decoded: each escape counts as three symbols.
-    let text = "data:image/png;base64,QUJD==data:image/gif;base64,R0lGOA%3D%3Ddata:a/b;base64,eHk=";
-    assert_eq!(
-        strip_data_urls(text),
-        "[image/png data: 3 bytes][image/gif data: 9 bytes][a/b data: 2 bytes]"
-    );
-}
-
-#[test]
-fn escaped_comma_in_media_parameters_does_not_end_them() {
-    let text = "u=data:image/png;name=a%2Cb;base64,AAAA%2BSENTINEL%3D&n=1";
-    assert_eq!(strip_data_urls(text), "u=[image/png data: 13 bytes]&n=1");
-}
-
-#[test]
-fn percent_escaped_data_url_is_a_known_gap() {
-    // Nothing is percent-decoded, so an escaped scheme is left as written.
-    let text = "u=data%3Aimage%2Fpng%3Bbase64%2CQUJD&n=1";
-    assert_eq!(strip_data_urls(text), text);
-}
-
-/// Under a small budget tool results shrink to their stubs. The trace then
-/// shows each stub as the summarizer sees it: no body, no `[content
-/// omitted]` or `[excluded]` wrapper, even for an excluded tool.
-#[test]
 fn traced_rendering_shows_shrunk_tool_results_as_their_stubs() {
     use harnx_core::trace_capture::{TraceContentCapture, EXCLUDED};
     let _on = TraceContentCapture::all_enabled().override_for_thread();
@@ -835,35 +805,160 @@ fn traced_rendering_shows_shrunk_tool_results_as_their_stubs() {
     }
 }
 
-/// Message bodies, dropped or kept, go through `sanitize_text`: JSON text
-/// is sanitized through its parsed strings, so a `data:` in one string
-/// doesn't reach a comma in the next.
 #[test]
-fn message_bodies_are_sanitized_as_json() {
-    let crossing = r#"["data:foo","x,QUJD"]"#;
-    assert_ne!(strip_data_urls(crossing), crossing);
-    let dropped = [
-        msg(MessageRole::User, crossing),
-        msg(MessageRole::Assistant, "old reply"),
-    ];
-    let kept = [
-        msg(MessageRole::User, crossing),
-        msg(MessageRole::Assistant, "see data:image/png;base64,QUJD"),
-    ];
-    let rendered = Transcript::new(&dropped, 2000, None)
-        .with_kept(&kept)
-        .fit(usize::MAX);
-    let (summarized, kept_block) = rendered.split_once("</transcript>\n\n").unwrap();
-    assert!(
-        summarized.contains(&format!("<user>\n{crossing}\n</user>")),
-        "{rendered}"
+fn trace_only_typed_images_are_placeholdered_before_dropped_and_kept_flattening() {
+    use harnx_core::trace_capture::TraceContentCapture;
+    for scheme in ["data", "DATA"] {
+        let payload = "%3Csvg%3E".repeat(64);
+        let url = format!("{scheme}:image/svg+xml,{payload}");
+        let plain = "plain data:image/svg+xml,%3Ctext%3E is not a typed image";
+        let message = Message::new(
+            MessageRole::User,
+            MessageContent::Array(vec![
+                MessageContentPart::Text { text: plain.into() },
+                MessageContentPart::ImageUrl {
+                    image_url: ImageUrl { url: url.clone() },
+                },
+                MessageContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: "https://example.com/chart.svg".into(),
+                    },
+                },
+            ]),
+        );
+        let render = |capture: TraceContentCapture| {
+            let _capture = capture.override_for_thread();
+            let messages = [message.clone()];
+            let transcript = Transcript::new(&messages, 200, None).with_kept(&messages);
+            transcript.fit_traced(usize::MAX, &|_| false)
+        };
+        let (live_off, off_trace) = render(TraceContentCapture::disabled());
+        let (live_on, traced) = render(TraceContentCapture::all_enabled());
+        assert_eq!(live_on, live_off);
+        assert_eq!(off_trace, live_off);
+        assert!(live_on.contains(&url), "{live_on}");
+        let placeholder = format!("[image: [omitted {} bytes]]", payload.len());
+        assert_eq!(traced.matches(&placeholder).count(), 2, "{traced}");
+        assert!(!traced.contains(&payload), "{traced}");
+        assert_eq!(traced.matches(plain).count(), 2, "{traced}");
+        assert_eq!(
+            traced
+                .matches("[image: https://example.com/chart.svg]")
+                .count(),
+            2,
+            "{traced}"
+        );
+    }
+}
+
+// Image first and long prose after it: finite excerpts must retain the short
+// trace placeholder while still clipping the trace body, not only the live one.
+fn finite_budget_image_prompt() -> Message {
+    Message::new(
+        MessageRole::User,
+        MessageContent::Array(vec![
+            MessageContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: format!("DATA:image/svg+xml,{}", "%3Csvg%3E".repeat(128)),
+                },
+            },
+            MessageContentPart::Text {
+                text: format!("image-context {}image-tail", "bounded prose ".repeat(300)),
+            },
+        ]),
+    )
+}
+
+fn fit_finite_image_trace(
+    dropped: &[Message],
+    kept: &[Message],
+    budget: usize,
+) -> (String, String) {
+    use harnx_core::trace_capture::TraceContentCapture;
+    let baseline = {
+        let _off = TraceContentCapture::disabled().override_for_thread();
+        Transcript::new(dropped, 32_000, None)
+            .with_kept(kept)
+            .fit(budget)
+    };
+    let _on = TraceContentCapture::all_enabled().override_for_thread();
+    let (sent, traced) = Transcript::new(dropped, 32_000, None)
+        .with_kept(kept)
+        .fit_traced(budget, &|_| false);
+    assert_eq!(
+        sent, baseline,
+        "capture must not change live fitting or selection"
     );
-    assert!(
-        kept_block.contains(&format!("<user>\n{crossing}\n</user>")),
-        "{rendered}"
-    );
-    assert!(
-        kept_block.contains("see [image/png data: 3 bytes]"),
-        "{rendered}"
-    );
+    assert!(estimate_token_length(&sent) <= budget, "{sent}");
+    assert!(estimate_token_length(&traced) <= budget, "{traced}");
+    assert!(traced.contains("[image: [omitted 1152 bytes]]"), "{traced}");
+    assert!(!traced.contains("%3Csvg"), "{traced}");
+    assert!(!traced.contains("DATA:image"), "{traced}");
+    (sent, traced)
+}
+
+#[test]
+fn finite_kept_image_trace_excerpts_each_share() {
+    let dropped = [msg(MessageRole::User, "old prompt")];
+    let kept = [finite_budget_image_prompt()];
+    let (sent, traced) = fit_finite_image_trace(&dropped, &kept, 300);
+    let live_kept = sent.split_once("<kept_after_summary>").unwrap().1;
+    let trace_kept = traced.split_once("<kept_after_summary>").unwrap().1;
+    assert!(live_kept.contains("chars omitted"), "{sent}");
+    assert!(trace_kept.contains("chars omitted"), "{traced}");
+    assert!(trace_kept.contains("image-tail"), "{traced}");
+    assert!(!traced.contains("replayed elements not listed"), "{traced}");
+    assert!(estimate_token_length(trace_kept) <= 150, "{traced}");
+    assert!(sent.contains("<user>\nold prompt\n</user>"), "{sent}");
+    assert!(traced.contains("<user>\nold prompt\n</user>"), "{traced}");
+}
+
+#[test]
+fn finite_kept_image_trace_survives_excess_tool_omission() {
+    let mut round = tool(ToolFixture {
+        name: "read",
+        body: "ok",
+        failed: false,
+    });
+    if let MessageContent::ToolCalls(calls) = &mut round.content {
+        calls.text.clear();
+        // Even one of these tool frames exceeds the kept budget. All calls
+        // must go, leaving the typed-image prompt to consume the finite share.
+        calls.tool_results[0].call.name = "long-tool-name-".repeat(100);
+        calls.tool_results = vec![calls.tool_results[0].clone(); 40];
+    }
+    let dropped = [msg(MessageRole::User, "old prompt")];
+    let kept = [finite_budget_image_prompt(), round];
+    let (sent, traced) = fit_finite_image_trace(&dropped, &kept, 300);
+    for rendered in [&sent, &traced] {
+        let kept = rendered.split_once("<kept_after_summary>").unwrap().1;
+        assert!(
+            kept.contains("[40 replayed elements not listed]"),
+            "{rendered}"
+        );
+        assert!(kept.contains("<user>"), "{rendered}");
+        assert!(!kept.contains("<tool_call"), "{rendered}");
+        assert!(kept.contains("chars omitted"), "{rendered}");
+    }
+    assert!(traced.contains("image-tail"), "{traced}");
+}
+
+#[test]
+fn finite_dropped_image_trace_excerpts_its_non_tool_body() {
+    let dropped = [finite_budget_image_prompt()];
+    let kept = [msg(MessageRole::User, "kept prompt")];
+    let (sent, traced) = fit_finite_image_trace(&dropped, &kept, 300);
+    for rendered in [&sent, &traced] {
+        let dropped = rendered.split_once("</transcript>").unwrap().0;
+        assert!(dropped.contains("chars omitted"), "{rendered}");
+        assert!(dropped.contains("image-tail"), "{rendered}");
+        assert!(
+            rendered.contains("<user>\nkept prompt\n</user>"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("earlier user prompts omitted"),
+            "{rendered}"
+        );
+    }
 }

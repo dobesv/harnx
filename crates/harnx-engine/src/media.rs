@@ -32,9 +32,11 @@ pub fn extract_image_parts(output: &Value) -> Result<Vec<MessageContentPart>> {
 
 /// Project tool-controlled image syntax failures as per-call recoverable outcomes.
 /// Storage and digest checks happen later and must still fail the turn.
-pub(crate) fn prepare_tool_result_images(output: &mut Value) -> Vec<MessageContentPart> {
+/// The flag identifies only the diagnostic wrapper created here, never a
+/// tool-authored object with an `original_output` key.
+pub(crate) fn prepare_tool_result_images(output: &mut Value) -> (Vec<MessageContentPart>, bool) {
     match extract_image_parts(output) {
-        Ok(images) => images,
+        Ok(images) => (images, false),
         Err(error) => {
             // Keep the exact reply for diagnostics; replay applies the same projection
             // to the saved provider outcome without repeating tool side effects.
@@ -43,7 +45,7 @@ pub(crate) fn prepare_tool_result_images(output: &mut Value) -> Vec<MessageConte
                 "error": format!("{error:#}"),
                 "original_output": output.take(),
             });
-            Vec::new()
+            (Vec::new(), true)
         }
     }
 }
