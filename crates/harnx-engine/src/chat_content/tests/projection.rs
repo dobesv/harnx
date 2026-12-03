@@ -311,3 +311,41 @@ fn tool_names_have_their_data_uri_payloads_replaced() {
     assert!(!projection.value.to_string().contains("SECRET"));
     assert!(super::schema_errors(TOOLS_SCHEMA, &projection.value).is_empty());
 }
+
+/// A `data:` URI whose scheme starts inside a query value's payload keeps
+/// none of its own payload, and the projection is stable on a second pass.
+#[test]
+fn image_urls_keep_no_payload_of_a_uri_inside_a_value() {
+    let cases = [
+        (
+            "https://example.test/render#data:,one(data:,salt&pepper)",
+            "https://example.test/render#data:,[omitted 21 bytes])",
+        ),
+        (
+            "https://example.test/render#data:,one(data:x&y,secret)",
+            "https://example.test/render#data:,[omitted 10 bytes]&y,[omitted 6 bytes])",
+        ),
+    ];
+    let capture = TraceContentCapture::all_enabled();
+    for (url, expected) in cases {
+        let project_url = |url: &str| {
+            let messages = [Message::new(
+                MessageRole::User,
+                MessageContent::Array(vec![MessageContentPart::ImageUrl {
+                    image_url: ImageUrl { url: url.into() },
+                }]),
+            )];
+            let (_, projection) = project::input(&capture, &messages, None);
+            projection.value[0]["parts"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let shown = project_url(url);
+        assert_eq!(shown, expected, "{url}");
+        for secret in ["pepper", "salt", "secret"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert_eq!(project_url(&shown), shown);
+    }
+}

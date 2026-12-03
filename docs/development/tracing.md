@@ -33,7 +33,7 @@ Implement OpenTelemetry GenAI spans, opt-in content capture, and shared binary/m
 ## Keys, URLs and tool definitions
 
 - **Object keys (`rewrite_keys`, `distinct_key` in `redact/binary.rs`):** Every `walk_data_uris` caller rewrites keys. Keys that collide after redaction get ` #N` suffixes, and generated suffixes are reserved, so no value is dropped.
-- **Image reference URLs (`redact_url_data_uris` in `redact/uri_payloads.rs`):** A query or fragment value that starts with a `data:` URI is replaced up to the next `&` or `#`; the rest of the URL uses the normal boundary. The value pass is one forward scan, so it stays linear.
+- **Image reference URLs (`redact_url_data_uris` in `redact/uri_payloads.rs`):** When a query or fragment value starts with a `data:` URI, that URI's payload is replaced up to the next `&` or `#`; the rest of the URL uses the normal boundary. Payloads that overlap an extended one are merged with it, so every byte `redact_data_uris` would replace is still replaced. The value end comes from a forward-only cursor driven by the sorted URI matches, so nothing is allocated per delimiter and the scan stays linear.
 - **Tool definitions (`redact_definition` in `harnx-engine/src/chat_content/project.rs`, `gen_ai.tool.definitions` only):** Names, descriptions and schema prose (`visit_schema_text`: `description`, `title`, `default`, `examples`) are redacted in place. If a payload remains in a property name or a structural literal such as `required`, `enum` or `const`, `parameters` becomes `null` rather than renaming properties or making literals equal.
 
 ## Known redaction boundaries

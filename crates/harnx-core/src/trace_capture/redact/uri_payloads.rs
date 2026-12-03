@@ -29,72 +29,63 @@ pub fn redact_data_uris(text: &str) -> Cow<'_, str> {
 /// fragment value that starts with a `data:` URI is taken to be that URI
 /// whole, so its payload runs to the end of the value (the next `&` or `#`)
 /// over any bytes; elsewhere the usual payload boundary applies. Without
-/// this, `?image=data:,one(two)three` would keep `(two)three`. The payload
-/// only ever grows, so nothing [`redact_data_uris`] replaces is kept.
+/// this, `?image=data:,one(two)three` would keep `(two)three`.
+///
+/// Every payload [`redact_data_uris`] replaces is replaced here too: a
+/// payload that overlaps or touches an extended one is merged with it, so
+/// the union is replaced and no byte of either is kept. A value whose
+/// payload already starts with an `[omitted N bytes]` placeholder isn't
+/// extended, so redacting twice changes nothing.
 pub fn redact_url_data_uris(url: &str) -> Cow<'_, str> {
     if !contains_data_scheme(url) {
         return Cow::Borrowed(url);
     }
-    let values = query_values(url);
-    let mut values = values.iter().peekable();
+    let bytes = url.as_bytes();
+    let query = bytes.iter().position(|&byte| matches!(byte, b'?' | b'#'));
+    // The first `&` or `#` at or after the last URI that starts a value.
+    // URIs come in order, so it only moves forward: the scan stays linear.
+    let mut value_end = 0;
     let mut payloads: Vec<Range<usize>> = Vec::new();
     for uri in find_data_uris(url) {
-        if payloads
-            .last()
-            .is_some_and(|last| uri.range.start < last.end)
-        {
-            continue; // inside a payload already run to the end of its value
-        }
-        while values
-            .next_if(|value| value.start < uri.range.start)
-            .is_some()
-        {}
         let mut payload = uri.payload;
-        if let Some(value) = values.next_if(|value| value.start == uri.range.start) {
-            // A value already redacted is left alone, so redacting twice
-            // changes nothing.
+        if starts_value(bytes, query, uri.range.start) {
+            if value_end < uri.range.start {
+                value_end = bytes[uri.range.start..]
+                    .iter()
+                    .position(|&byte| matches!(byte, b'&' | b'#'))
+                    .map_or(bytes.len(), |offset| uri.range.start + offset);
+            }
             // (A value can end inside the metadata, before the payload.)
-            if !url
-                .get(payload.start..value.end)
-                .is_some_and(is_placeholder)
-            {
-                payload.end = payload.end.max(value.end);
+            let redacted = url
+                .get(payload.start..value_end)
+                .is_some_and(starts_with_placeholder);
+            if !redacted {
+                payload.end = payload.end.max(value_end);
             }
         }
-        payloads.push(payload);
+        match payloads.last_mut() {
+            Some(last) if payload.start <= last.end => last.end = last.end.max(payload.end),
+            _ => payloads.push(payload),
+        }
     }
     replace_payloads(url, &payloads)
 }
 
-/// The query and fragment values of `url`, in order: each run that starts
-/// after a `?`, `&`, `#` or `=` at or after the first `?` or `#`, and ends at
-/// the next `&` or `#`. Runs after an `=` overlap the run of their segment.
-fn query_values(url: &str) -> Vec<Range<usize>> {
-    let bytes = url.as_bytes();
-    let Some(query) = bytes.iter().position(|&byte| matches!(byte, b'?' | b'#')) else {
-        return Vec::new();
-    };
-    let mut values = Vec::new();
-    let mut open = values.len();
-    for (index, &byte) in bytes.iter().enumerate().skip(query) {
-        if matches!(byte, b'&' | b'#') {
-            values[open..]
-                .iter_mut()
-                .for_each(|value: &mut Range<usize>| value.end = index);
-            open = values.len();
-        }
-        if matches!(byte, b'?' | b'&' | b'#' | b'=') {
-            values.push(index + 1..bytes.len());
-        }
-    }
-    values
+/// Whether a URI whose scheme starts at `start` starts a query or fragment
+/// value: it follows a `?`, `&`, `#` or `=` at or after `query`, the first
+/// `?` or `#` in the URL.
+fn starts_value(bytes: &[u8], query: Option<usize>, start: usize) -> bool {
+    query.is_some_and(|query| start > query)
+        && matches!(bytes[start - 1], b'?' | b'&' | b'#' | b'=')
 }
 
-/// Whether `text` is exactly an `[omitted N bytes]` placeholder.
-fn is_placeholder(text: &str) -> bool {
+/// Whether `text` starts with an `[omitted N bytes]` placeholder.
+fn starts_with_placeholder(text: &str) -> bool {
     text.strip_prefix("[omitted ")
-        .and_then(|rest| rest.strip_suffix(" bytes]"))
-        .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|rest| rest.split_once(" bytes]"))
+        .is_some_and(|(count, _)| {
+            !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// `text` with each non-empty range in `payloads` (in order, without
@@ -151,6 +142,20 @@ mod tests {
                 "https://example.test/r?a=data:x&y,one(two)",
                 "https://example.test/r?a=data:x&y,[omitted 3 bytes](two)",
             ),
+            // A URI whose scheme starts inside an extended payload: the
+            // payloads are merged, so none of its payload is kept.
+            (
+                "https://example.test/r#data:,one(data:,salt&pepper)",
+                "https://example.test/r#data:,[omitted 21 bytes])",
+            ),
+            (
+                "https://example.test/r#data:,one(data:x&y,secret)",
+                "https://example.test/r#data:,[omitted 10 bytes]&y,[omitted 6 bytes])",
+            ),
+            (
+                "https://example.test/r?a=data:,one(data:,b&c)&d=1",
+                "https://example.test/r?a=data:,[omitted 13 bytes])&d=1",
+            ),
             // Outside the query: the usual boundary.
             (
                 "https://example.test/data:,one(two)?a=1",
@@ -161,9 +166,54 @@ mod tests {
             let redacted = redact_url_data_uris(url);
             assert_eq!(redacted, expected, "{url}");
             assert_eq!(redact_url_data_uris(&redacted), redacted, "{url}");
+            assert_keeps_no_redacted_byte(url, &redacted);
         }
         let plain = "https://example.test/r?a=1&b=data#x";
         assert!(matches!(redact_url_data_uris(plain), Cow::Borrowed(_)));
+    }
+
+    /// No byte [`redact_data_uris`] replaces survives in `redacted`: each
+    /// of its payloads lies inside a payload `redact_url_data_uris` replaced.
+    fn assert_keeps_no_redacted_byte(url: &str, redacted: &str) {
+        let covered = url_payloads(url, redacted);
+        for uri in find_data_uris(url) {
+            if uri.payload.is_empty() {
+                continue;
+            }
+            assert!(
+                covered
+                    .iter()
+                    .any(|range| range.start <= uri.payload.start && uri.payload.end <= range.end),
+                "{url}: {:?} kept in {redacted}",
+                &url[uri.payload]
+            );
+        }
+    }
+
+    /// The ranges of `url` that became placeholders in `redacted`, found by
+    /// walking both strings in step.
+    fn url_payloads(url: &str, redacted: &str) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let (mut at, mut out) = (0, 0);
+        while out < redacted.len() {
+            let rest = &redacted[out..];
+            let placeholder = rest
+                .strip_prefix("[omitted ")
+                .and_then(|tail| tail.split_once(" bytes]"))
+                .and_then(|(count, _)| count.parse::<usize>().ok());
+            match placeholder {
+                Some(n) if !url[at..].starts_with("[omitted ") => {
+                    ranges.push(at..at + n);
+                    at += n;
+                    out += omitted_placeholder(n).len();
+                }
+                _ => {
+                    at += 1;
+                    out += 1;
+                }
+            }
+        }
+        ranges
     }
 
     /// Many values in one URL: each byte is visited a bounded number of
@@ -173,5 +223,13 @@ mod tests {
         let url = format!("https://example.test/r?{}", "a=data:,(x)&".repeat(20_000));
         let redacted = redact_url_data_uris(&url);
         assert_eq!(redacted.matches("[omitted 3 bytes]").count(), 20_000);
+        // Delimiters with no URI after them cost nothing per delimiter.
+        let url = format!("https://example.test/r?{}data:,(x)", "&=#?".repeat(250_000));
+        let redacted = redact_url_data_uris(&url);
+        assert!(
+            redacted.ends_with("data:,[omitted 3 bytes]"),
+            "{}",
+            &redacted[redacted.len() - 40..]
+        );
     }
 }
