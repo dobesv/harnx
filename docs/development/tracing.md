@@ -27,8 +27,14 @@ Implement OpenTelemetry GenAI spans, opt-in content capture, and shared binary/m
 
 `crates/harnx-core/src/trace_capture/redact.rs` and `redact/audience.rs` implement span-faithful visibility, not a privacy guarantee:
 
-- **`execute_tool` spans (`redact_tool_value`, `visible_len`):** Remove all user-only blocks (`annotations.audience` naming `"user"` without `"assistant"`, and any user-addressed `application/a2ui+json` resource) at any array depth, including inside JSON held in strings (`strip_user_only_in_strings`). Redacted object keys that collide get ` #N` suffixes (`rewrite_keys`) so no value is dropped. Tool definitions redact only schema prose via `visit_schema_text`; a payload left in a property name or literal makes `parameters` `null` (`redact_definition` in `harnx-engine`).
-- **Model/chat spans (`redact_model_value`, `model_visible_len`):** Keep plain user-audience blocks (providers serialize the full tool output into the request) and strip only user-addressed A2UI resources (moved to `ToolResult::user_surfaces` before the model sees the output).
+- **`execute_tool` spans (`redact_tool_value`, `visible_len`):** Remove all user-only blocks (`annotations.audience` naming `"user"` without `"assistant"`, and any user-addressed `application/a2ui+json` resource) held as array entries at any depth, including inside JSON held in strings (`strip_user_only_in_strings`). A block held as a plain object field, outside any array, stays.
+- **Model/chat spans (`redact_model_value`, `model_visible_len`):** Keep plain user-audience blocks (providers serialize the full tool output into the request) and strip only user-addressed A2UI resources held as array entries (moved to `ToolResult::user_surfaces` before the model sees the output).
+
+## Keys, URLs and tool definitions
+
+- **Object keys (`rewrite_keys`, `distinct_key` in `redact/binary.rs`):** Every `walk_data_uris` caller rewrites keys. Keys that collide after redaction get ` #N` suffixes, and generated suffixes are reserved, so no value is dropped.
+- **Image reference URLs (`redact_url_data_uris` in `redact/uri_payloads.rs`):** A query or fragment value that starts with a `data:` URI is replaced up to the next `&` or `#`; the rest of the URL uses the normal boundary. The value pass is one forward scan, so it stays linear.
+- **Tool definitions (`redact_definition` in `harnx-engine/src/chat_content/project.rs`, `gen_ai.tool.definitions` only):** Names, descriptions and schema prose (`visit_schema_text`: `description`, `title`, `default`, `examples`) are redacted in place. If a payload remains in a property name or a structural literal such as `required`, `enum` or `const`, `parameters` becomes `null` rather than renaming properties or making literals equal.
 
 ## Known redaction boundaries
 

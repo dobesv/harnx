@@ -52,6 +52,7 @@ mod audience;
 mod binary;
 mod embedded;
 mod unique_keys;
+mod uri_payloads;
 
 use serde_json::Value;
 
@@ -59,12 +60,12 @@ pub use audience::{has_user_only_blocks, is_user_only_block};
 use audience::{is_user_a2ui_resource, strip_blocks};
 use binary::replace_binary;
 pub use binary::{
-    redact_data_uris, split_data_uri, walk_data_uri_string, walk_data_uri_text, walk_data_uris,
-    DataUriRules,
+    split_data_uri, walk_data_uri_string, walk_data_uri_text, walk_data_uris, DataUriRules,
 };
 use embedded::{
     embedded_json, parse_embedded, redact_ambiguous_json, redact_embedded_json, Embedded,
 };
+pub use uri_payloads::{redact_data_uris, redact_url_data_uris};
 
 use super::serialized_len;
 
@@ -155,8 +156,8 @@ fn strip_hidden(value: &mut Value, view: View) {
     }
 }
 
-/// Remove user-only blocks from the JSON object or array each string in
-/// `value` holds, at any depth, and serialize a string again when that
+/// Remove user-only blocks held as array entries (see [`strip_blocks`])
+/// from the JSON object or array each string in `value` holds, at any depth, and serialize a string again when that
 /// removed something. Returns whether anything changed. A string whose JSON
 /// repeats a key is left for [`replace_binary`], which replaces it whole.
 // qual:allow(iosp) — recursive walk that parses, strips and re-serializes each string.
@@ -554,6 +555,51 @@ mod tests {
 
         let model = redact_model_value(&value).value;
         assert_eq!(model, value);
+    }
+
+    /// JSON strings held as array entries are searched too.
+    #[test]
+    fn user_only_blocks_in_json_strings_in_arrays_leave_the_tool_view() {
+        let user_only = |text: &str| json!({"type": "text", "text": text, "annotations": {"audience": ["user"]}});
+        let blocks =
+            json!([{"type": "text", "text": "model text"}, user_only("ui-only")]).to_string();
+        let value = json!([blocks, blocks]);
+        let shown = redact_tool_value(&value).value;
+        for entry in shown.as_array().unwrap() {
+            let entry = entry.as_str().unwrap();
+            assert!(!entry.contains("ui-only"), "{entry}");
+            assert!(entry.contains("model text"), "{entry}");
+        }
+    }
+
+    /// A string whose JSON holds a user-only block directly and another in
+    /// a string inside an array: both leave, wherever the string sits.
+    #[test]
+    fn direct_and_nested_user_only_blocks_in_one_string_leave_the_tool_view() {
+        let user_only = |text: &str| json!({"type": "text", "text": text, "annotations": {"audience": ["user"]}});
+        let inner =
+            json!([user_only("ui-inner"), {"type": "text", "text": "keep-inner"}]).to_string();
+        let outer = json!([
+            user_only("ui-direct"),
+            {"type": "text", "text": inner},
+            {"type": "text", "text": "keep-outer"},
+        ])
+        .to_string();
+        for value in [
+            Value::String(outer.clone()),
+            json!({"content": [{"type": "text", "text": outer}]}),
+        ] {
+            let tool = redact_tool_value(&value);
+            let shown = tool.value.to_string();
+            for hidden in ["ui-inner", "ui-direct"] {
+                assert!(!shown.contains(hidden), "{shown}");
+            }
+            for kept in ["keep-inner", "keep-outer"] {
+                assert!(shown.contains(kept), "{shown}");
+            }
+            assert_eq!(tool.original_bytes, serialized_len(&tool.value));
+            assert_eq!(redact_model_value(&value).value, value);
+        }
     }
 
     #[test]

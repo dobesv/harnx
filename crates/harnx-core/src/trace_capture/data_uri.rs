@@ -44,13 +44,14 @@
 //! A string that is one URI, apart from whitespace around it (it starts
 //! with the scheme and holds no whitespace or control byte), has no prose
 //! around it to leave alone, so a text payload there runs over every byte
-//! to the end of the string or to the next URI, punctuation included: in
+//! up to the trailing whitespace or the next URI, punctuation included: in
 //! `data:text/plain,one(two)three` all of `one(two)three` is the payload.
 //!
 //! The scan is linear in the text: every candidate that fails is abandoned
 //! at the byte where it failed, and the search resumes there. Checking
 //! whether a scheme inside a text payload starts a URI stops at the next
-//! scheme, so no byte is checked twice.
+//! scheme, so these checks examine each byte at most once between them, and
+//! the whole scan examines each byte a bounded number of times.
 
 use std::ops::Range;
 
@@ -482,6 +483,25 @@ mod tests {
             }
         }
         assert_eq!(steps_for(&"data:a;base64,QUJD ".repeat(1_000)).0, 1_000);
+        // One comma-free text payload full of schemes that start no URI,
+        // alone or in prose: checking each scheme stops at the next one,
+        // rather than running on to the end of the text.
+        for tail in ["data:", "xdata:y"] {
+            for k in [1_000, 20_000] {
+                for text in [
+                    format!("data:,{}", tail.repeat(k)),
+                    format!("see data:,{} here", tail.repeat(k)),
+                ] {
+                    let (found, steps) = steps_for(&text);
+                    assert_eq!(found, 1, "{tail:?} x {k}");
+                    assert!(
+                        steps <= 3 * text.len() + 1,
+                        "{tail:?} x {k}: {steps} steps for {} bytes",
+                        text.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

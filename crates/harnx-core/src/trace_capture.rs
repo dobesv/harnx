@@ -51,8 +51,8 @@ pub use data_uri::{
 pub use record::{bytes_field, omitted_field, record_content, record_value, truncated_field};
 pub use redact::{
     has_user_only_blocks, is_user_only_block, model_visible_len, redact_data_uris,
-    redact_model_value, redact_tool_value, split_data_uri, visible_len, walk_data_uri_string,
-    walk_data_uri_text, walk_data_uris, DataUriRules, Redacted,
+    redact_model_value, redact_tool_value, redact_url_data_uris, split_data_uri, visible_len,
+    walk_data_uri_string, walk_data_uri_text, walk_data_uris, DataUriRules, Redacted,
 };
 pub use shrink::{shrink, ShrinkPolicy, Shrunk, TRUNCATION_FLOOR_BYTES};
 

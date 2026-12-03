@@ -21,9 +21,9 @@ use harnx_core::message::{
 };
 use harnx_core::tool::{ToolCall, ToolDeclaration, ToolResult};
 use harnx_core::trace_capture::{
-    model_visible_len, omitted_placeholder, redact_data_uris, redact_model_value, serialized_len,
-    split_data_uri, visit_schema_text, walk_data_uri_string, walk_data_uris, DataUriRules,
-    TraceContentCapture, EXCLUDED,
+    model_visible_len, omitted_placeholder, redact_data_uris, redact_model_value,
+    redact_url_data_uris, serialized_len, split_data_uri, visit_schema_text, walk_data_uri_string,
+    walk_data_uris, DataUriRules, TraceContentCapture, EXCLUDED,
 };
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -169,7 +169,7 @@ impl<'a> Projector<'a> {
             }
             // A URL can carry a `data:` URI in its query, for example.
             None => {
-                let uri = redact_data_uris(url);
+                let uri = redact_url_data_uris(url);
                 if let Cow::Owned(redacted) = &uri {
                     self.account(serialized_len(url), serialized_len(redacted));
                 }

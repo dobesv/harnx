@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::super::data_uri::{contains_data_scheme, find_data_uris};
+use super::super::data_uri::contains_data_scheme;
 use super::super::omitted_placeholder;
 use super::embedded::{parse_embedded, Embedded};
+use super::uri_payloads::redact_data_uris;
 
 /// The `data:` URI scheme, matched in any case.
 const DATA_SCHEME: &str = "data:";
@@ -28,35 +29,6 @@ pub fn split_data_uri(url: &str) -> Option<(Option<&str>, &str)> {
     let (meta, payload) = url[DATA_SCHEME.len()..].split_once(',')?;
     let mime_type = meta.split(';').next().filter(|mime| !mime.is_empty());
     Some((mime_type, payload))
-}
-
-/// `text` with the payload of each `data:` URI (see [`find_data_uris`])
-/// replaced by `[omitted N bytes]`, borrowed when there is none. `N` counts
-/// the payload as written, percent escapes and padding included.
-///
-/// Redacting twice changes nothing: the placeholder starts with `[`, which
-/// can't start a payload, so a second pass finds every URI's payload empty,
-/// and empty payloads are left alone.
-pub fn redact_data_uris(text: &str) -> Cow<'_, str> {
-    if !contains_data_scheme(text) {
-        return Cow::Borrowed(text);
-    }
-    let uris: Vec<_> = find_data_uris(text)
-        .into_iter()
-        .filter(|uri| !uri.payload.is_empty())
-        .collect();
-    if uris.is_empty() {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut copied = 0;
-    for uri in uris {
-        out.push_str(&text[copied..uri.payload.start]);
-        out.push_str(&omitted_placeholder(uri.payload.len()));
-        copied = uri.payload.end;
-    }
-    out.push_str(&text[copied..]);
-    Cow::Owned(out)
 }
 
 /// What [`walk_data_uris`] does to the parts of a JSON value that can carry
@@ -242,4 +214,41 @@ fn binary_fields(map: &Map<String, Value>) -> Vec<&'static str> {
     fields.sort_unstable();
     fields.dedup();
     fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A generated ` #N` key is reserved, so a later key that rewrites to
+    /// the same text gets a suffix of its own.
+    #[test]
+    fn generated_keys_are_reserved() {
+        let mut taken = HashSet::from(["k".to_owned()]);
+        let mut suffixes = HashMap::new();
+        assert_eq!(distinct_key("k".into(), &mut taken, &mut suffixes), "k #2");
+        assert_eq!(
+            distinct_key("k #2".into(), &mut taken, &mut suffixes),
+            "k #2 #2"
+        );
+        assert_eq!(distinct_key("k".into(), &mut taken, &mut suffixes), "k #3");
+        assert_eq!(taken.len(), 4);
+    }
+
+    /// Through the walk: the second key rewrites to the first generated
+    /// key, and all three values survive.
+    #[test]
+    fn a_key_that_rewrites_to_a_generated_key_keeps_its_value() {
+        let mut value = serde_json::json!({
+            "data:,itemA": 1,
+            "data:,itemB": 2,
+            "data:,itemC #2": 3,
+        });
+        assert!(walk_data_uris(&mut value, &Placeholders));
+        let map = value.as_object().unwrap();
+        assert_eq!(map.len(), 3, "{value}");
+        let mut values: Vec<_> = map.values().filter_map(Value::as_i64).collect();
+        values.sort_unstable();
+        assert_eq!(values, [1, 2, 3], "{value}");
+    }
 }
