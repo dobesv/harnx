@@ -12,16 +12,9 @@
 //!   (parsed once from the environment), or a test override.
 //! - [`TraceContentCapture::is_excluded_tool`] says whether a tool handles
 //!   credentials, so its arguments and results become [`EXCLUDED`].
-//! - [`redact_tool_value`] (tool span) and [`redact_model_value`] (spans of
-//!   a model request) replace inline binary data in any other tool value.
-//!   The tool span also drops user-only UI blocks; a model span keeps what
-//!   the model received and drops only user-addressed A2UI resources.
-//! - [`find_data_uris`] locates `data:` URIs in text, without percent
-//!   decoding; the compaction transcript uses it too.
-//! - [`serialized_len`] measures a value's original size before placeholders
-//!   and exclusion, which is what `harnx.<attr>.bytes` reports;
-//!   [`visible_len`] and [`model_visible_len`] measure it without the blocks
-//!   the tool or model span leaves out.
+//! - [`redact_tool_arguments`] and [`redact_model_value`] replace known
+//!   binary fields; [`redact_tool_value`] also omits actual result UI carriage.
+//! - [`serialized_len`] measures original size before placeholders and exclusion.
 //! - [`shrink`] fits a value under the byte cap while keeping its GenAI
 //!   shape: it cuts long payload strings first and then drops whole elements
 //!   as [`ShrinkPolicy`] allows. Identity fields (`role`, `type`, `id`, `name`,
@@ -33,7 +26,6 @@
 
 mod config;
 mod current;
-mod data_uri;
 mod leaves;
 mod omit;
 mod record;
@@ -45,25 +37,12 @@ pub use config::{
     MAX_MAX_BYTES, MIN_MAX_BYTES,
 };
 pub use current::ThreadCaptureOverride;
-pub use data_uri::{
-    contains_data_scheme, find_data_uris, is_mime_token, DataUriMatch, MAX_MIME_LEN, UNKNOWN_MIME,
-};
 pub use record::{bytes_field, omitted_field, record_content, record_value, truncated_field};
 pub use redact::{
-    has_user_only_blocks, is_user_only_block, model_visible_len, redact_data_uris,
-    redact_model_value, redact_tool_value, redact_url_data_uris, split_data_uri, visible_len,
-    walk_data_uri_string, walk_data_uri_text, walk_data_uris, DataUriRules, Redacted,
+    redact_model_value, redact_tool_arguments, redact_tool_value, split_data_uri, visible_len,
+    Redacted,
 };
 pub use shrink::{shrink, ShrinkPolicy, Shrunk, TRUNCATION_FLOOR_BYTES};
-
-/// Call `f` on each prose string of the JSON Schema `schema`: the strings
-/// the shrinker may cut in a tool definition's `parameters`. Object keys and
-/// the values of structural keywords (`enum`, `const`, `required`, `type`,
-/// `$ref`, `pattern`, property-name lists under `dependencies`, ...) are
-/// skipped, since changing them changes what the schema means.
-pub fn visit_schema_text(schema: &mut serde_json::Value, f: &mut dyn FnMut(&mut String)) {
-    leaves::visit_schema(schema, f);
-}
 
 /// Replaces the arguments and result of a credential-handling tool.
 pub const EXCLUDED: &str = "[excluded]";

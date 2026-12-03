@@ -8,15 +8,8 @@
 //! (see `harnx_core::trace_capture`). With capture off, or on a disabled
 //! span, nothing is projected or serialized.
 //!
-//! A caller whose request messages flatten content the span must not carry
-//! into plain text supplies a [`TraceInput`] with [`with_trace_input`]. The
-//! compaction summarizer does: its prompt quotes tool calls and results as
-//! text, so it passes the same prompt rendered with excluded tools' content
-//! left out. A request without an explicit `TraceInput` records system
-//! instructions and input messages only when its caller marked it as a turn
-//! with `with_purpose(LlmCallPurpose::TURN, ..)`, as the agent loop does.
-//! Title generation, any purpose added later and a caller that set no
-//! purpose at all record neither.
+//! Compaction supplies a trace-only message copy with named credential tools
+//! excluded before flattening. Title generation withholds its flattened input.
 
 mod project;
 
@@ -27,7 +20,6 @@ use harnx_core::trace_capture::{attr, record_value, TraceContentCapture};
 use std::future::Future;
 use tracing::Span;
 
-use crate::llm_call::{explicit_purpose, LlmCallPurpose};
 use project::Projection;
 
 /// What the chat span records as a request's input messages instead of the
@@ -35,19 +27,8 @@ use project::Projection;
 #[derive(Debug, Clone)]
 pub enum TraceInput {
     /// Record these messages. They must be the request's messages with
-    /// span-private content already removed.
+    /// excluded tools already removed.
     Messages(Vec<Message>),
-    /// Like `Messages`, for messages whose text holds `redacted`, a block the
-    /// caller already rendered from redacted values, such as compaction's
-    /// transcript. Wherever a text part holds that block, it is recorded as
-    /// is: it can quote tool values as JSON, and searching it for `data:`
-    /// URIs a second time could read from one JSON string into the next
-    /// (`["data:foo",123]` would lose its `123`). The rest of each part,
-    /// and every other part, is searched as usual.
-    Redacted {
-        messages: Vec<Message>,
-        redacted: String,
-    },
     /// Record no system instructions or input messages.
     Withheld,
 }
@@ -79,25 +60,12 @@ pub(crate) fn record_input(span: &Span, data: &ChatCompletionsData) {
     if !capture.llm_input {
         return;
     }
-    let projected = match TRACE_INPUT.try_with(|input| match input {
-        TraceInput::Messages(messages) => Some(project::input(&capture, messages, None)),
-        TraceInput::Redacted { messages, redacted } => {
-            Some(project::input(&capture, messages, Some(redacted)))
-        }
-        TraceInput::Withheld => None,
-    }) {
-        Ok(projected) => projected,
-        // Only a turn's own messages are known to keep tool content in
-        // structured form the projection can filter. Any other purpose
-        // (titles and compaction quote the transcript as plain text, and
-        // future purposes may too) records input only from an explicit,
-        // already-redacted `TraceInput`. The turn must be marked as one: an
-        // unscoped request defaults to the `TURN` label but not to this.
-        Err(_) if explicit_purpose() == Some(LlmCallPurpose::TURN) => {
-            Some(project::input(&capture, &data.messages, None))
-        }
-        Err(_) => None,
-    };
+    let projected = TRACE_INPUT
+        .try_with(|input| match input {
+            TraceInput::Messages(messages) => Some(project::input(&capture, messages)),
+            TraceInput::Withheld => None,
+        })
+        .unwrap_or_else(|_| Some(project::input(&capture, &data.messages)));
     if let Some((instructions, messages)) = projected {
         if let Some(instructions) = instructions {
             record(span, &capture, attr::SYSTEM_INSTRUCTIONS, instructions);

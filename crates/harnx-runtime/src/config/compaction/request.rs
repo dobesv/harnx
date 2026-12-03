@@ -109,12 +109,7 @@ fn trace_input(
     input.set_text(traced.clone());
     let messages = request_messages(input, config, model);
     input.set_text(text.to_owned());
-    // The transcript is rendered from redacted values; the span must not
-    // search it for `data:` URIs again (see `TraceInput::Redacted`).
-    Ok(TraceInput::Redacted {
-        messages: messages?,
-        redacted: traced,
-    })
+    Ok(TraceInput::Messages(messages?))
 }
 
 pub(crate) async fn fetch_summary(

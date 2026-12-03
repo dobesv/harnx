@@ -13,7 +13,7 @@ that matches the change:
 | NATS clients, blob storage, leases, cleanup | [NATS](../docs/development/nats.md), [identity and storage](../docs/development/identity-and-storage.md) |
 | HTTP, A2A, ACP, or MCP session frontends | [Sessions](../docs/development/sessions.md), [Web and HTTP](../docs/development/web.md), [progress](../docs/development/progress.md) |
 | Terminal and transcript rendering | [Rendering](../docs/development/rendering.md) |
-| OpenTelemetry spans, content capture, redaction | [Tracing](../docs/development/tracing.md) |
+| OpenTelemetry GenAI spans, content capture, binary placeholders | [Tracing](../docs/development/tracing.md) |
 
 New integration tests belong in `tests/it/`, declared by its `main.rs`.
 Read [testing guidance](../docs/development/testing.md) for cross-crate test

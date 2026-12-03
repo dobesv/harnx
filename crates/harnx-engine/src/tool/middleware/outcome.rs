@@ -71,13 +71,15 @@ async fn materialize_leaf_output(
                 // degrades to an error result in finalize_dispatch.
                 return Ok(ToolMiddlewareOutcome::ToolInputRequired(input));
             }
-            let (result, was_null) = materialize_successful_tool_call(evaluation, approved, output)
-                .await
-                .map_err(ToolError::Fatal)?;
+            let (result, was_null, image_error_wrapped) =
+                materialize_successful_tool_call(evaluation, approved, output)
+                    .await
+                    .map_err(ToolError::Fatal)?;
             Ok(ToolMiddlewareOutcome::Completed(MaterializedToolResult {
                 result,
                 status: InnerToolCallStatus::Ok,
                 normalized_null: was_null && !evaluation.lossless,
+                image_error_wrapped,
             }))
         }
         Err(ToolError::Recoverable(error)) => {

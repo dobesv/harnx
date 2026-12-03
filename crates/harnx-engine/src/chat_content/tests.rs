@@ -832,7 +832,7 @@ fn the_chat_span_keeps_user_audience_text_the_model_received() {
 }
 
 #[test]
-fn a_request_with_no_purpose_records_no_input() {
+fn a_request_with_no_purpose_records_ordinary_input() {
     harnx_core::require_nextest();
     let span = chat_span_as(
         None,
@@ -840,9 +840,9 @@ fn a_request_with_no_purpose_records_no_input() {
         request(false, sentinel_conversation()),
         reply_turn(),
     );
-    assert_absent(&span, SENTINEL);
-    assert!(raw(&span, attr::INPUT_MESSAGES).is_none());
-    assert!(raw(&span, attr::SYSTEM_INSTRUCTIONS).is_none());
+    assert!(raw(&span, attr::INPUT_MESSAGES).unwrap().contains(SENTINEL));
+    assert!(raw(&span, attr::INPUT_MESSAGES).is_some());
+    assert!(raw(&span, attr::SYSTEM_INSTRUCTIONS).is_some());
     assert!(raw(&span, attr::OUTPUT_MESSAGES).is_some());
 }
 
@@ -876,7 +876,7 @@ fn attachment_create_base64_arguments_stay_off_the_chat_span() {
 }
 
 #[test]
-fn uppercase_data_uris_become_placeholders_on_the_chat_span() {
+fn inline_images_are_omitted_but_prose_and_replies_are_preserved() {
     harnx_core::require_nextest();
     let messages = vec![
         Message::new(
@@ -910,7 +910,10 @@ fn uppercase_data_uris_become_placeholders_on_the_chat_span() {
     let span = chat_span(capture(true, true), request(true, messages), turn);
 
     assert_valid_content(&span, 65536);
-    assert_absent(&span, SENTINEL);
+    assert!(raw(&span, attr::INPUT_MESSAGES).unwrap().contains(SENTINEL));
+    assert!(raw(&span, attr::OUTPUT_MESSAGES)
+        .unwrap()
+        .contains(SENTINEL));
     let input = content(&span, attr::INPUT_MESSAGES);
     assert_eq!(input[0]["parts"][1]["type"], "blob");
     assert_eq!(input[0]["parts"][1]["mime_type"], "image/png");
@@ -959,20 +962,20 @@ fn withheld_trace_input_records_no_instructions_or_messages() {
 }
 
 #[test]
-fn non_turn_requests_without_a_trace_input_record_no_input() {
+fn unrelated_purposes_do_not_blanket_withhold_input() {
     harnx_core::require_nextest();
     use crate::llm_call::LlmCallPurpose;
-    // Title, compaction and any purpose added later fail closed.
+    // Flattening callers supply their own trace copy; purpose alone is no veto.
     for purpose in [
         LlmCallPurpose::TITLE,
         LlmCallPurpose::COMPACTION,
         LlmCallPurpose("some-future-purpose"),
     ] {
         let span = scoped_chat_span(purpose, None, request(false, sentinel_conversation()));
-        assert_absent(&span, SENTINEL);
-        assert!(raw(&span, attr::INPUT_MESSAGES).is_none(), "{purpose:?}");
+        assert!(raw(&span, attr::INPUT_MESSAGES).unwrap().contains(SENTINEL));
+        assert!(raw(&span, attr::INPUT_MESSAGES).is_some(), "{purpose:?}");
         assert!(
-            raw(&span, attr::SYSTEM_INSTRUCTIONS).is_none(),
+            raw(&span, attr::SYSTEM_INSTRUCTIONS).is_some(),
             "{purpose:?}"
         );
         assert!(raw(&span, attr::OUTPUT_MESSAGES).is_some(), "{purpose:?}");
@@ -991,54 +994,6 @@ fn non_turn_requests_with_a_trace_input_record_it() {
     assert_absent(&span, SENTINEL);
     let input = content(&span, attr::INPUT_MESSAGES);
     assert_eq!(input[0]["parts"][0]["content"], "redacted copy");
-}
-
-/// A caller's already-redacted block is recorded as is, so JSON inside it
-/// stays valid; the text around it, and every other part, is still
-/// searched for `data:` URIs.
-#[test]
-fn an_already_redacted_block_is_not_searched_again() {
-    harnx_core::require_nextest();
-    let block = "<tool_result name=\"list\">\n[\"data:foo\",123]\n</tool_result>";
-    let user = format!("data:a;base64,{SENTINEL} before\n{block}\nafter data:b,{SENTINEL}");
-    let system = format!("system data:c;base64,{SENTINEL}");
-    let omitted = format!("[omitted {} bytes]", SENTINEL.len());
-    let messages = vec![
-        text_message(MessageRole::System, &system),
-        text_message(MessageRole::User, &user),
-    ];
-    let span = scoped_chat_span(
-        crate::llm_call::LlmCallPurpose::COMPACTION,
-        Some(super::TraceInput::Redacted {
-            messages: messages.clone(),
-            redacted: block.to_owned(),
-        }),
-        request(false, sentinel_conversation()),
-    );
-    assert_absent(&span, SENTINEL);
-    let input = content(&span, attr::INPUT_MESSAGES);
-    let text = input[0]["parts"][0]["content"].as_str().expect("text part");
-    assert!(text.contains(block), "{text}");
-    assert!(
-        text.starts_with(&format!("data:a;base64,{omitted} before")),
-        "{text}"
-    );
-    assert!(text.ends_with(&format!("after data:b,{omitted}")), "{text}");
-    let instructions = content(&span, attr::SYSTEM_INSTRUCTIONS);
-    assert_eq!(
-        instructions[0]["content"],
-        format!("system data:c;base64,{omitted}")
-    );
-
-    // The same messages without the marker: a second search cuts the JSON.
-    let span = scoped_chat_span(
-        crate::llm_call::LlmCallPurpose::COMPACTION,
-        Some(super::TraceInput::Messages(messages)),
-        request(false, sentinel_conversation()),
-    );
-    let input = content(&span, attr::INPUT_MESSAGES);
-    let text = input[0]["parts"][0]["content"].as_str().expect("text part");
-    assert!(text.contains("[\"data:foo\",[omitted 3 bytes]]"), "{text}");
 }
 
 /// Every image in a result's content goes to the model whatever its
@@ -1075,42 +1030,38 @@ fn images_of_a_result_with_user_audience_blocks_stay_on_the_chat_span() {
     );
 }
 
-/// A user message, string-form tool arguments and a tool result, each
-/// carrying `data:` URIs whose parameters hold an apostrophe, a quoted
-/// value or backslashes.
 #[test]
-fn payloads_of_uris_with_quoted_parameters_stay_off_the_chat_span() {
+fn chat_string_arguments_replace_binary_but_string_results_stay_literal() {
     harnx_core::require_nextest();
-    let uris = [
-        format!("data:image/png;name=O'Brien.png;base64,{SENTINEL}"),
-        format!("data:text/plain;charset=\"utf-8\",{SENTINEL}"),
-        format!("data:image/png;name=C:\\dir\\a.png;base64,{SENTINEL}"),
-    ];
-    let arguments = Value::String(json!({"links": uris}).to_string());
-    let results = vec![result("fetch", arguments, "call-q", json!({"links": uris}))];
-    let mut messages = tool_round(results);
-    messages.insert(0, text_message(MessageRole::User, &uris.join(" ")));
-    let span = chat_span(capture(true, false), request(true, messages), reply_turn());
-
-    assert_valid_content(&span, 65536);
-    assert_absent(&span, SENTINEL);
-    let input = content(&span, attr::INPUT_MESSAGES);
-    let placeholder = format!("[omitted {} bytes]", SENTINEL.len());
-    // Three in the text, three in the arguments, three in the result.
-    assert_eq!(
-        input.to_string().matches(&placeholder).count(),
-        9,
-        "{input}"
+    let text = "{ \"blob\": \"QUJD\", \"label\": \"chart\" }";
+    let arguments = json!(text);
+    let messages = vec![Message::new(
+        MessageRole::Assistant,
+        MessageContent::ToolCalls(MessageContentToolCalls::new(
+            vec![result("plot", arguments.clone(), "plot-1", json!(text))],
+            String::new(),
+            None,
+        )),
+    )];
+    let span = chat_span(
+        TraceContentCapture::all_enabled(),
+        request(false, messages),
+        reply_turn(),
     );
-    let call = input
-        .as_array()
-        .expect("messages")
-        .iter()
-        .flat_map(|message| message["parts"].as_array().expect("parts"))
-        .find(|part| part["type"] == "tool_call")
-        .expect("a tool call");
-    let arguments = call["arguments"].as_str().expect("string-form arguments");
-    let parsed: Value = serde_json::from_str(arguments)
-        .unwrap_or_else(|error| panic!("arguments no longer hold JSON ({error}): {arguments}"));
-    assert_eq!(parsed["links"].as_array().map(Vec::len), Some(3));
+    assert_valid_content(&span, TraceContentCapture::all_enabled().max_bytes);
+    let recorded = content(&span, attr::INPUT_MESSAGES);
+    let shown_args: Value =
+        serde_json::from_str(recorded[0]["parts"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        shown_args,
+        json!({"blob": "[omitted 4 bytes]", "label": "chart"})
+    );
+    assert_eq!(recorded[1]["parts"][0]["response"], text);
+    let mut original = recorded;
+    original[0]["parts"][0]["arguments"] = arguments;
+    assert_eq!(
+        bytes(&span, attr::INPUT_MESSAGES),
+        harnx_core::trace_capture::serialized_len(&original) as i64
+    );
+    assert!(!truncated(&span, attr::INPUT_MESSAGES));
 }

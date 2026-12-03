@@ -493,19 +493,20 @@ impl Config {
 
 /// Ask the title model for a title of `transcript`.
 ///
-/// The transcript quotes tool calls and results as plain text, so the chat
-/// span's content capture can't filter excluded tools or binary payloads out
-/// of it. The request runs as `LlmCallPurpose::TITLE` with no `TraceInput`,
-/// which makes the span record no input content; the reply is still recorded.
+/// Tool identity is lost in this flattened input. Keep its existing trace
+/// withholding explicit; the live request and successful reply are unchanged.
 async fn fetch_title_text(
     transcript: String,
     title_agent: AgentConfig,
     config: &GlobalConfig,
 ) -> Result<String> {
     let mut input = transcript::title_input(transcript, title_agent);
-    harnx_engine::llm_call::with_purpose(
-        harnx_engine::llm_call::LlmCallPurpose::TITLE,
-        crate::config::input::fetch_chat_text(&mut input, config),
+    harnx_engine::chat_completions::with_trace_input(
+        harnx_engine::chat_completions::TraceInput::Withheld,
+        harnx_engine::llm_call::with_purpose(
+            harnx_engine::llm_call::LlmCallPurpose::TITLE,
+            crate::config::input::fetch_chat_text(&mut input, config),
+        ),
     )
     .await
 }

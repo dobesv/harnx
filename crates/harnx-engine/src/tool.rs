@@ -520,7 +520,7 @@ async fn materialize_successful_tool_call(
     evaluation: &ToolEvaluation<'_>,
     approved: &ApprovedToolCall,
     provider_output: ToolProviderOutput,
-) -> Result<(ToolResult, bool)> {
+) -> Result<(ToolResult, bool, bool)> {
     let ToolEvaluation {
         ctx,
         abort_signal: abort,
@@ -537,8 +537,8 @@ async fn materialize_successful_tool_call(
     } else {
         crate::a2ui::prepare_tool_result_surfaces(&mut value)
     };
-    let images = if lossless_media {
-        vec![]
+    let (images, image_error_wrapped) = if lossless_media {
+        (vec![], false)
     } else {
         crate::media::prepare_tool_result_images(&mut value)
     };
@@ -558,6 +558,7 @@ async fn materialize_successful_tool_call(
             execution_context,
         ),
         was_null,
+        image_error_wrapped,
     ))
 }
 
@@ -617,7 +618,7 @@ pub async fn replay_tool_call(
         work_boundary(ctx, call, abort, WorkBoundary::Accept).await?;
         let (mut value, observation) = output.into_parts();
         let surfaces = crate::a2ui::prepare_tool_result_surfaces(&mut value);
-        let images = crate::media::prepare_tool_result_images(&mut value);
+        let (images, _) = crate::media::prepare_tool_result_images(&mut value);
         if !images.is_empty() {
             crate::media::redact_image_data(&mut value);
         }

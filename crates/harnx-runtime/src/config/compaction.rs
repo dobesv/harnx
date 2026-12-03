@@ -19,6 +19,7 @@ mod transcript_tests;
 pub(crate) use request::fetch_summary;
 #[cfg(test)]
 use transcript::render_transcript;
+use transcript::strip_data_urls;
 pub(crate) use transcript::Transcript;
 
 /// Number of recent user-turns kept verbatim (not summarized) by default.
@@ -142,8 +143,14 @@ pub fn render_tool_output(out: &ToolOutput, max_chars: usize) -> String {
     render_tool_output_as(
         out,
         max_chars,
-        |text| media::sanitize_text(text).into_owned(),
-        media::sanitized_json,
+        |text| strip_data_urls(text).into_owned(),
+        |value| {
+            let serialized = media::sanitized_json(value);
+            match strip_data_urls(&serialized) {
+                std::borrow::Cow::Borrowed(_) => serialized,
+                std::borrow::Cow::Owned(stripped) => stripped,
+            }
+        },
     )
 }
 

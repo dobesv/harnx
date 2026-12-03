@@ -204,7 +204,10 @@ fn a_fatal_failure_records_arguments_but_no_result() {
 fn credential_tools_are_excluded_with_their_original_size() {
     harnx_core::require_nextest();
     for name in ["aws_creds_environment", "pkg__aws_creds_environment"] {
-        let arguments = json!({"profile": SENTINEL});
+        let arguments = json!({"profile": SENTINEL,
+            "user_surfaces": ["argument surface"],
+            "content": [{"type": "text", "text": "argument UI",
+                "annotations": {"audience": ["user"]}}]});
         let output = json!({"AWS_CONTAINER_AUTHORIZATION_TOKEN": SENTINEL});
         let tool = model_call_span(
             TraceContentCapture::all_enabled(),
@@ -384,17 +387,31 @@ fn user_audience_blocks_never_reach_the_standard_tool_span() {
         {"type": "resource", "annotations": {"audience": ["user"]},
          "resource": {"uri": "file:///note.txt", "mimeType": "text/plain", "text": SENTINEL}},
     ]});
+    let arguments = json!({
+        "user_surfaces": ["argument surface"],
+        "content": [{"type": "text", "text": SENTINEL,
+            "annotations": {"audience": ["user"]}}],
+    });
+    let mut output = output;
+    output["user_surfaces"] = json!(["result surface"]);
     let tool = model_call_span(
         TraceContentCapture::all_enabled(),
         "render",
-        json!({"blocks": [{"type": "text", "text": SENTINEL, "annotations": {"audience": ["user"]}}]}),
+        arguments.clone(),
         MockToolProvider::ok("render", Duration::ZERO, output),
     );
 
-    assert_no_sentinel(&tool);
-    assert_eq!(json_attribute(&tool, ARGUMENTS), json!({"blocks": []}));
+    assert_eq!(json_attribute(&tool, ARGUMENTS), arguments);
+    assert_eq!(
+        bytes_of(&tool, ARGUMENTS),
+        serialized_len(&arguments) as i64
+    );
     let result = json_attribute(&tool, RESULT);
-    assert!(result.to_string().contains("visible"), "{result}");
+    assert_eq!(
+        result,
+        json!({"content": [{"type": "text", "text": "visible"}]})
+    );
+    assert_eq!(bytes_of(&tool, RESULT), serialized_len(&result) as i64);
 }
 
 #[test]
@@ -500,41 +517,61 @@ fn string_form_json_arguments_are_redacted() {
     assert_no_sentinel(&tool);
 }
 
-/// `data:` URIs whose parameters hold an apostrophe, a quoted value or
-/// backslashes, with `payload` after the comma.
-fn quoted_parameter_uris(payload: &str) -> [String; 3] {
-    [
-        format!("data:image/png;name=O'Brien.png;base64,{payload}"),
-        format!("data:text/plain;charset=\"utf-8\",{payload}"),
-        format!("data:image/png;name=C:\\dir\\a.png;base64,{payload}"),
-    ]
+#[test]
+fn malformed_image_wrapper_filters_only_its_original_result_carriage() {
+    harnx_core::require_nextest();
+    let user_block = json!({"type": "text", "text": "user only",
+        "annotations": {"audience": ["user"]}});
+    let original = json!({"content": [
+        {"type": "text", "text": "visible"},
+        user_block,
+        {"type": "resource_link", "uri": "cid:media:invalid", "mimeType": "image/png"}
+    ], "user_surfaces": ["UI"], "nested": {"content": [user_block]}});
+    let error = crate::media::extract_image_parts(&original).unwrap_err();
+    let runtime =
+        json!({"is_error": true, "error": format!("{error:#}"), "original_output": original});
+    let mut visible = runtime.clone();
+    visible["original_output"]
+        .as_object_mut()
+        .unwrap()
+        .remove("user_surfaces");
+    visible["original_output"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    for name in ["render", "aws_creds_environment"] {
+        let expected_runtime = runtime.clone();
+        let provider = MockToolProvider::ok(name, Duration::ZERO, original.clone());
+        let span = traced(TraceContentCapture::all_enabled(), name, || async move {
+            let ctx = test_context(vec![Arc::new(provider)]);
+            let results = eval_tool_calls(&ctx, vec![test_call(name)], &create_abort_signal())
+                .await
+                .unwrap();
+            assert_eq!(results[0].output, expected_runtime);
+        });
+        let expected = if name == "render" {
+            visible.clone()
+        } else {
+            json!("[excluded]")
+        };
+        assert_eq!(json_attribute(&span, RESULT), expected);
+        assert_eq!(bytes_of(&span, RESULT), serialized_len(&visible) as i64);
+    }
 }
 
 #[test]
-fn uris_with_quoted_parameters_become_placeholders() {
+fn tool_authored_original_output_is_not_an_engine_wrapper() {
     harnx_core::require_nextest();
-    let uris = quoted_parameter_uris(SENTINEL);
-    // Arguments as a string of JSON, as some providers send them, where the
-    // quotes and backslashes are escaped.
-    let arguments = Value::String(json!({"links": uris}).to_string());
-    let tool = model_call_span(
+    let output = json!({"is_error": true, "error": "tool diagnostic", "original_output": {
+        "user_surfaces": ["kept nested data"],
+        "content": [{"type": "text", "text": "kept nested text", "annotations": {"audience": ["user"]}}]
+    }});
+    let span = model_call_span(
         TraceContentCapture::all_enabled(),
-        "fetch",
-        arguments,
-        MockToolProvider::ok("fetch", Duration::ZERO, json!({"links": uris})),
+        "render",
+        json!({}),
+        MockToolProvider::ok("render", Duration::ZERO, output.clone()),
     );
-
-    assert_no_sentinel(&tool);
-    let placeholder = format!("[omitted {} bytes]", SENTINEL.len());
-    let recorded = match json_attribute(&tool, ARGUMENTS) {
-        Value::String(text) => serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("arguments no longer hold JSON ({error}): {text}")),
-        object => object,
-    };
-    assert_eq!(
-        recorded["links"][0],
-        format!("data:image/png;name=O'Brien.png;base64,{placeholder}")
-    );
-    let result = json_attribute(&tool, RESULT).to_string();
-    assert_eq!(result.matches(&placeholder).count(), 3, "{result}");
+    assert_eq!(json_attribute(&span, RESULT), output);
+    assert_eq!(bytes_of(&span, RESULT), serialized_len(&output) as i64);
 }

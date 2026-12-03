@@ -12,8 +12,8 @@
 
 use harnx_core::tool::{ToolError, ToolProviderOutput};
 use harnx_core::trace_capture::{
-    attr, record_content, redact_tool_value, shrink, visible_len, Redacted, ShrinkPolicy,
-    TraceContentCapture, EXCLUDED,
+    attr, record_content, redact_tool_arguments, redact_tool_value, serialized_len, shrink,
+    visible_len, Redacted, ShrinkPolicy, TraceContentCapture, EXCLUDED,
 };
 use serde_json::Value;
 use tracing::Span;
@@ -88,14 +88,19 @@ impl ToolContentTrace {
     ///
     /// Every result, whether or not the dispatch was lossless (inner and
     /// operator calls keep their raw output at runtime), goes through the same
-    /// redaction as the chat span: user-only blocks removed and inline binary
-    /// data replaced by placeholders. `null` stays `null`.
+    /// binary placeholders as the chat span, plus omission of actual
+    /// user-only result UI. `null` stays `null`.
+    // qual:allow(iosp) — Explicit engine provenance selects which result carriage is projected.
     pub(super) fn record_outcome(&self, outcome: &Result<ToolMiddlewareOutcome, ToolError>) {
         let (Some(active), Ok(ToolMiddlewareOutcome::Completed(completed))) = (&self.0, outcome)
         else {
             return;
         };
-        active.record(attr::TOOL_CALL_RESULT, &completed.result.output);
+        if completed.image_error_wrapped {
+            active.record_image_error(&completed.result.output);
+        } else {
+            active.record(attr::TOOL_CALL_RESULT, &completed.result.output);
+        }
     }
 }
 
@@ -107,11 +112,44 @@ impl ActiveTrace {
                 value: Value::String(EXCLUDED.to_owned()),
                 // Measured without user-only blocks, so a lossless result's
                 // private UI isn't represented even by size.
-                original_bytes: visible_len(value),
+                original_bytes: if attr == attr::TOOL_CALL_ARGUMENTS {
+                    serialized_len(value)
+                } else {
+                    visible_len(value)
+                },
             }
+        } else if attr == attr::TOOL_CALL_ARGUMENTS {
+            redact_tool_arguments(value)
         } else {
             redact_tool_value(value)
         };
+        self.record_projected(attr, redacted);
+    }
+
+    /// Only materialization can mark this wrapper. Apply result UI policy to
+    /// its original carriage without treating tool-authored nested JSON as UI.
+    // qual:allow(iosp) — Count wrapper plus visible original before replacing its known carriage.
+    fn record_image_error(&self, output: &Value) {
+        let original = &output["original_output"];
+        let redacted = redact_tool_value(original);
+        let original_bytes =
+            serialized_len(output) - serialized_len(original) + redacted.original_bytes;
+        let mut value = output.clone();
+        value["original_output"] = redacted.value;
+        self.record_projected(
+            attr::TOOL_CALL_RESULT,
+            Redacted {
+                value,
+                original_bytes,
+            },
+        );
+    }
+
+    // qual:allow(iosp) — Apply named exclusion before size shrinking and recording.
+    fn record_projected(&self, attr: &str, mut redacted: Redacted) {
+        if self.excluded {
+            redacted.value = Value::String(EXCLUDED.to_owned());
+        }
         let shrunk = shrink(redacted.value, ShrinkPolicy::ToolValue, self.max_bytes);
         record_content(&self.span, attr, redacted.original_bytes, &shrunk);
     }
