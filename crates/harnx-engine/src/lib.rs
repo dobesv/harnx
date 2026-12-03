@@ -11,6 +11,7 @@
 
 pub mod a2ui;
 pub mod chat_completions;
+mod chat_content;
 pub mod engine;
 pub mod input;
 pub mod llm_call;
@@ -18,6 +19,7 @@ pub mod media;
 pub mod progress;
 mod request_span;
 pub mod retry;
+pub mod semconv;
 pub mod tool;
 
 pub use engine::Engine;

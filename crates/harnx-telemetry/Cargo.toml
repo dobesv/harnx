@@ -17,6 +17,7 @@ testing = ["opentelemetry_sdk/testing"]
 anyhow = { workspace = true }
 async-nats = { workspace = true, optional = true }
 async-trait = { workspace = true }
+harnx-core = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
 opentelemetry = { workspace = true }
@@ -35,7 +36,6 @@ tracing-subscriber = { workspace = true, default-features = false, features = ["
 async-nats = { workspace = true }
 axum = { workspace = true }
 harnx-client = { path = "../harnx-client" }
-harnx-core = { path = "../harnx-core" }
 harnx-engine = { path = "../harnx-engine" }
 opentelemetry-proto = { workspace = true, default-features = false, features = ["gen-tonic", "gen-tonic-messages", "trace"] }
 prost = { workspace = true }

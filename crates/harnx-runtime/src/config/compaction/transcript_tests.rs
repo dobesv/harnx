@@ -1,5 +1,6 @@
+use super::media::strip_data_urls;
 use super::render_tool_output;
-use super::transcript::{render_transcript, strip_data_urls, Transcript};
+use super::transcript::{render_transcript, Transcript};
 use harnx_core::message::{
     ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole,
 };
@@ -78,8 +79,11 @@ fn data_url_variants_preserve_mime_and_decoded_length() {
             "data:text/plain;charset=utf-8;base64,AQID",
             "[text/plain data: 3 bytes]",
         ),
+        // An empty payload is replaced like any other: the summarizer's
+        // copy never carries a `data:` URL, whatever its payload.
         ("data:image/png;base64,", "[image/png data: 0 bytes]"),
-        ("data:text/plain,unencoded", "data:text/plain,unencoded"),
+        // Any `data:` URL counts; a text payload's size is its length.
+        ("data:text/plain,unencoded", "[text/plain data: 9 bytes]"),
         ("DATA:image/png;BASE64,AQ-_", "[image/png data: 3 bytes]"),
     ];
     for (input, expected) in cases {
@@ -769,5 +773,97 @@ fn kept_tool_calls_beyond_the_budget_are_omitted_before_the_prompt() {
             && kept_block
                 .contains(" replayed elements not listed]\n\n<user>\nlatest prompt\n</user>"),
         "{kept_block}"
+    );
+}
+
+#[test]
+fn an_adjacent_scheme_ends_a_data_url() {
+    // `%3D` is not decoded: each escape counts as three symbols.
+    let text = "data:image/png;base64,QUJD==data:image/gif;base64,R0lGOA%3D%3Ddata:a/b;base64,eHk=";
+    assert_eq!(
+        strip_data_urls(text),
+        "[image/png data: 3 bytes][image/gif data: 9 bytes][a/b data: 2 bytes]"
+    );
+}
+
+#[test]
+fn escaped_comma_in_media_parameters_does_not_end_them() {
+    let text = "u=data:image/png;name=a%2Cb;base64,AAAA%2BSENTINEL%3D&n=1";
+    assert_eq!(strip_data_urls(text), "u=[image/png data: 13 bytes]&n=1");
+}
+
+#[test]
+fn percent_escaped_data_url_is_a_known_gap() {
+    // Nothing is percent-decoded, so an escaped scheme is left as written.
+    let text = "u=data%3Aimage%2Fpng%3Bbase64%2CQUJD&n=1";
+    assert_eq!(strip_data_urls(text), text);
+}
+
+/// Under a small budget tool results shrink to their stubs. The trace then
+/// shows each stub as the summarizer sees it: no body, no `[content
+/// omitted]` or `[excluded]` wrapper, even for an excluded tool.
+#[test]
+fn traced_rendering_shows_shrunk_tool_results_as_their_stubs() {
+    use harnx_core::trace_capture::{TraceContentCapture, EXCLUDED};
+    let _on = TraceContentCapture::all_enabled().override_for_thread();
+    let body = "new result ".repeat(100);
+    let messages = [
+        msg(MessageRole::User, "question"),
+        tool(ToolFixture {
+            name: "new",
+            body: &body,
+            failed: false,
+        }),
+        msg(MessageRole::Assistant, "answer"),
+    ];
+    let transcript = Transcript::new(&messages, 2000, None);
+    let stub = "<tool_result name=\"new\" status=\"completed\" output=\"omitted\"/>";
+    let cases: [&dyn Fn(&str) -> bool; 2] = [&|_| false, &|_| true];
+    for excluded in cases {
+        let (sent, traced) = transcript.fit_traced(100, excluded);
+        assert!(sent.contains(stub), "{sent}");
+        assert!(traced.contains(stub), "{traced}");
+        assert!(!traced.contains("new result"), "{traced}");
+        assert!(!traced.contains("<tool_result name=\"new\" status=\"completed\">"));
+        assert!(!traced.contains("[content omitted]"), "{traced}");
+        // The tool call's arguments are still shown or excluded as usual,
+        // and the stub never gets `[excluded]` after it.
+        let expected = usize::from(excluded("new"));
+        assert_eq!(traced.matches(EXCLUDED).count(), expected, "{traced}");
+        assert!(!traced.contains(&format!("{stub}{EXCLUDED}")), "{traced}");
+        assert!(!traced.contains(&format!("{stub}\n{EXCLUDED}")), "{traced}");
+    }
+}
+
+/// Message bodies, dropped or kept, go through `sanitize_text`: JSON text
+/// is sanitized through its parsed strings, so a `data:` in one string
+/// doesn't reach a comma in the next.
+#[test]
+fn message_bodies_are_sanitized_as_json() {
+    let crossing = r#"["data:foo","x,QUJD"]"#;
+    assert_ne!(strip_data_urls(crossing), crossing);
+    let dropped = [
+        msg(MessageRole::User, crossing),
+        msg(MessageRole::Assistant, "old reply"),
+    ];
+    let kept = [
+        msg(MessageRole::User, crossing),
+        msg(MessageRole::Assistant, "see data:image/png;base64,QUJD"),
+    ];
+    let rendered = Transcript::new(&dropped, 2000, None)
+        .with_kept(&kept)
+        .fit(usize::MAX);
+    let (summarized, kept_block) = rendered.split_once("</transcript>\n\n").unwrap();
+    assert!(
+        summarized.contains(&format!("<user>\n{crossing}\n</user>")),
+        "{rendered}"
+    );
+    assert!(
+        kept_block.contains(&format!("<user>\n{crossing}\n</user>")),
+        "{rendered}"
+    );
+    assert!(
+        kept_block.contains("see [image/png data: 3 bytes]"),
+        "{rendered}"
     );
 }

@@ -3,7 +3,7 @@
 use super::{MaterializedToolResult, ToolMiddlewareOutcome};
 use crate::tool::{
     materialize_failed_tool_call, materialize_successful_tool_call, work_boundary,
-    ApprovedToolCall, InnerToolCallStatus, ToolEvaluation, WorkBoundary,
+    ApprovedToolCall, InnerToolCallStatus, LeafDispatch, ToolEvaluation, WorkBoundary,
 };
 use harnx_core::{
     partial_result::{output_with_partial_result, partial_result_of},
@@ -33,7 +33,20 @@ pub(super) fn finish_middleware(
     }
 }
 
+/// Materialize a leaf dispatch, then record the result on its trace span
+/// (which stays open until here when content capture is on).
 pub(in crate::tool) async fn materialize_dispatch_result(
+    evaluation: &ToolEvaluation<'_>,
+    approved: &ApprovedToolCall,
+    leaf: LeafDispatch,
+) -> Result<ToolMiddlewareOutcome, ToolError> {
+    let LeafDispatch { output, trace } = leaf;
+    let outcome = materialize_leaf_output(evaluation, approved, output).await;
+    trace.record_outcome(&outcome);
+    outcome
+}
+
+async fn materialize_leaf_output(
     evaluation: &ToolEvaluation<'_>,
     approved: &ApprovedToolCall,
     output: Result<ToolProviderOutput, ToolError>,

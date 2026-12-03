@@ -472,13 +472,7 @@ impl Config {
             return Ok(None);
         }
 
-        let mut input = transcript::title_input(transcript, title_agent);
-
-        let raw = harnx_engine::llm_call::with_purpose(
-            harnx_engine::llm_call::LlmCallPurpose::TITLE,
-            crate::config::input::fetch_chat_text(&mut input, config),
-        )
-        .await?;
+        let raw = fetch_title_text(transcript, title_agent, config).await?;
         let title = post_process_title(&raw);
         if title.is_empty() {
             return Ok(None);
@@ -495,6 +489,25 @@ impl Config {
         )?;
         Ok(recorded.then_some(title))
     }
+}
+
+/// Ask the title model for a title of `transcript`.
+///
+/// The transcript quotes tool calls and results as plain text, so the chat
+/// span's content capture can't filter excluded tools or binary payloads out
+/// of it. The request runs as `LlmCallPurpose::TITLE` with no `TraceInput`,
+/// which makes the span record no input content; the reply is still recorded.
+async fn fetch_title_text(
+    transcript: String,
+    title_agent: AgentConfig,
+    config: &GlobalConfig,
+) -> Result<String> {
+    let mut input = transcript::title_input(transcript, title_agent);
+    harnx_engine::llm_call::with_purpose(
+        harnx_engine::llm_call::LlmCallPurpose::TITLE,
+        crate::config::input::fetch_chat_text(&mut input, config),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -933,5 +946,97 @@ mod tests {
         let long = "word ".repeat(200);
         let out = post_process_title(&long);
         assert!(out.chars().count() <= MAX_TITLE_CHARS + 1); // +1 for the ellipsis
+    }
+
+    #[test]
+    fn title_span_records_no_input_content() {
+        harnx_core::require_nextest();
+        use crate::client::TestStateGuard;
+        use crate::test_utils::{MockClient, MockTurnBuilder};
+        use harnx_core::message::{Message, MessageContent, MessageContentToolCalls, MessageRole};
+        use harnx_core::tool::{ToolCall, ToolResult};
+        use harnx_core::trace_capture::{attr, TraceContentCapture};
+
+        const SENTINEL: &str = "SENTINEL-title-0ddba11";
+        let call = ToolCall::new(
+            "environment".into(),
+            serde_json::json!({"name": SENTINEL}),
+            Some("call-1".into()),
+            None,
+        );
+        let calls = MessageContentToolCalls::new(
+            vec![ToolResult::new(
+                call,
+                serde_json::json!(format!("secret {SENTINEL}")),
+            )],
+            String::new(),
+            None,
+        );
+        let history = vec![
+            Message::new(
+                MessageRole::User,
+                MessageContent::Text(format!("my key is {SENTINEL}")),
+            ),
+            Message::new(MessageRole::Assistant, MessageContent::ToolCalls(calls)),
+        ];
+        let mock = Arc::new(
+            MockClient::builder()
+                .add_turn(MockTurnBuilder::new().add_text_chunk("A title").build())
+                .build(),
+        );
+        let spans = harnx_telemetry::collect_test_spans(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime should build")
+                .block_on(TraceContentCapture::all_enabled().scope(async {
+                    let _guard = TestStateGuard::new(Some(mock.clone())).await;
+                    let config = config_with_session();
+                    let transcript = {
+                        let mut guard = config.write();
+                        let session = guard.session.as_mut().unwrap();
+                        for message in &history {
+                            session.messages.push(message.clone());
+                        }
+                        build_title_transcript(session)
+                    };
+                    assert!(transcript.contains(SENTINEL), "{transcript}");
+                    let mut agent = AgentConfig::from_prompt("title");
+                    agent.set_model(crate::client::Model::new("mock", "titler"));
+                    let raw = fetch_title_text(transcript, agent, &config).await.unwrap();
+                    assert_eq!(raw, "A title");
+                }));
+        });
+
+        let sent =
+            serde_json::to_string(&mock.conversation_history().conversation_history[0].messages)
+                .unwrap();
+        assert!(
+            sent.contains(SENTINEL),
+            "title model must see the transcript"
+        );
+        let chat: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name.starts_with("chat"))
+            .collect();
+        assert_eq!(chat.len(), 1, "{spans:#?}");
+        let keys: Vec<_> = chat[0]
+            .attributes
+            .iter()
+            .map(|kv| kv.key.as_str())
+            .collect();
+        assert!(!keys.contains(&attr::INPUT_MESSAGES), "{keys:?}");
+        assert!(!keys.contains(&attr::SYSTEM_INSTRUCTIONS), "{keys:?}");
+        assert!(keys.contains(&attr::OUTPUT_MESSAGES), "{keys:?}");
+        for span in &spans {
+            for attribute in &span.attributes {
+                assert!(
+                    !attribute.value.as_str().contains(SENTINEL),
+                    "{} on {} leaks the sentinel",
+                    attribute.key,
+                    span.name
+                );
+            }
+        }
     }
 }

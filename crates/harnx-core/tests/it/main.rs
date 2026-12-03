@@ -10,3 +10,6 @@ mod reasoning_provenance;
 mod scope_from_env;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod test_sandbox_canary;
+mod trace_capture_config;
+mod trace_capture_record;
+mod trace_capture_shrink;

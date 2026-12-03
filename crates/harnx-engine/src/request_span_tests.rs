@@ -1,5 +1,6 @@
 use crate::chat_completions::chat_completions_streaming_with_data;
 use crate::llm_call::{LlmCallPurpose, LlmCallScope};
+use crate::request_span::{outcome, ReportedUsage, RequestSpan};
 use harnx_client::{
     ChatCompletionsData, ClientCallContext, Model, ModelData, SseHandler, StreamingUsage,
 };
@@ -115,7 +116,7 @@ fn streamed_request_records_usage_cost_and_call_identity() {
         });
     });
 
-    let request = named(&spans, "llm_request");
+    let request = named(&spans, "chat priced-model");
     let call = named(&spans, "llm_call");
     assert_eq!(request.parent_span_id, call.span_context.span_id());
     assert_eq!(
@@ -164,7 +165,7 @@ fn request_without_reported_usage_records_no_token_counts() {
         });
     });
 
-    let request = named(&spans, "llm_request");
+    let request = named(&spans, "chat priced-model");
     assert_attribute(request, "harnx.gen_ai.usage.reported", false);
     assert_attribute(request, "harnx.gen_ai.cost.status", "no_usage");
     for key in [
@@ -198,7 +199,7 @@ fn failed_stream_keeps_usage_reported_before_the_failure() {
         });
     });
 
-    let request = named(&spans, "llm_request");
+    let request = named(&spans, "chat priced-model");
     assert_attribute(request, "harnx.llm.outcome", "error");
     assert!(matches!(
         request.status,
@@ -240,7 +241,7 @@ fn dropped_request_and_call_are_recorded_as_cancelled() {
         });
     });
 
-    let request = named(&spans, "llm_request");
+    let request = named(&spans, "chat priced-model");
     assert_attribute(request, "harnx.llm.outcome", "cancelled");
     // Usage that arrived before the drop is kept.
     assert_attribute(request, "harnx.gen_ai.usage.reported", true);
@@ -267,4 +268,81 @@ fn aborted_call_is_cancelled_not_failed() {
         call.status,
         opentelemetry::trace::Status::Error { .. }
     ));
+}
+
+/// A model of the client configured under `client_name`.
+fn model_named(client_name: &str, model_name: &str) -> Model {
+    let data: ModelData = serde_json::from_value(serde_json::json!({ "name": model_name }))
+        .expect("test model data should parse");
+    Model::from_config(client_name, &[data])
+        .into_iter()
+        .next()
+        .expect("test model should exist")
+}
+
+/// Open and close one request span for `client` through the production
+/// constructor.
+fn request_spans(client: &dyn harnx_client::Client) -> Vec<SpanData> {
+    harnx_telemetry::collect_test_spans(|| {
+        RequestSpan::start(client, false).finish(outcome::OK, ReportedUsage::default(), None);
+    })
+}
+
+#[test]
+fn request_span_exports_the_provider_type_not_the_client_alias() {
+    harnx_core::require_nextest();
+    let mut config: harnx_core::provider_config::bedrock::BedrockConfig =
+        serde_json::from_value(serde_json::json!({})).expect("bedrock config should parse");
+    config.name = "aws-prod".into();
+    let client = harnx_client::BedrockClient::from_config_for_test(
+        config,
+        model_named("aws-prod", "anthropic.claude-sonnet-4-5"),
+    );
+
+    let spans = request_spans(&client);
+
+    let request = named(&spans, "chat anthropic.claude-sonnet-4-5");
+    assert_attribute(request, "gen_ai.provider.name", "aws.bedrock");
+    assert_attribute(request, "gen_ai.operation.name", "chat");
+    assert_attribute(
+        request,
+        "gen_ai.request.model",
+        "anthropic.claude-sonnet-4-5",
+    );
+    // `gen_ai.system` keeps the configured client name for compatibility.
+    assert_attribute(request, "gen_ai.system", "aws-prod");
+    assert_eq!(request.span_kind, opentelemetry::trace::SpanKind::Client);
+    assert!(!spans.iter().any(|span| span.name == "llm_request"));
+}
+
+#[test]
+fn request_span_maps_claude_to_the_anthropic_provider() {
+    harnx_core::require_nextest();
+    let mut config: harnx_core::provider_config::claude::ClaudeConfig =
+        serde_json::from_value(serde_json::json!({})).expect("claude config should parse");
+    config.name = "work-claude".into();
+    let client = harnx_client::ClaudeClient::from_config_for_test(
+        config,
+        model_named("work-claude", "claude-sonnet-4-5"),
+    );
+
+    let spans = request_spans(&client);
+
+    let request = named(&spans, "chat claude-sonnet-4-5");
+    assert_attribute(request, "gen_ai.provider.name", "anthropic");
+}
+
+#[test]
+fn request_span_without_a_known_provider_omits_the_attribute() {
+    harnx_core::require_nextest();
+    // MockClient keeps the `Client::provider_name` default.
+    let client = MockClient::builder().model(model_named("mock", "")).build();
+
+    let spans = request_spans(&client);
+
+    // An empty model name leaves the bare operation as the span name.
+    let request = named(&spans, "chat");
+    assert!(attribute(request, "gen_ai.provider.name").is_none());
+    assert_attribute(request, "gen_ai.system", "mock");
+    assert_attribute(request, "gen_ai.operation.name", "chat");
 }

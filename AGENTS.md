@@ -50,6 +50,7 @@ and [writing tests](docs/development/testing.md). For frontend changes, use the
 | Tool progress and protocol projections | [Progress](docs/development/progress.md) |
 | TUI, terminal status, transcript actions | [TUI](docs/development/tui.md), [rendering](docs/development/rendering.md) |
 | Web, HTTP session state, modals | [Web](docs/development/web.md) |
+| Tracing, GenAI spans, content capture | [Tracing](docs/development/tracing.md) |
 | CI, test selection, quality, releases | [Verification](docs/development/verification.md), [quality](docs/development/quality.md), [releases](docs/development/releases.md) |
 
 ## Issue tracker

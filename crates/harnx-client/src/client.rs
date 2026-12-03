@@ -182,6 +182,16 @@ pub trait Client: Sync + Send {
 
     fn name(&self) -> &str;
 
+    /// The provider this client talks to, as an OpenTelemetry GenAI
+    /// `gen_ai.provider.name` value (see [`semconv_provider_name`]).
+    ///
+    /// Derived from the client's type, never from [`Client::name`], which is
+    /// the user's configured alias (e.g. `aws-prod`). `None` omits the
+    /// attribute; clients that don't know their provider keep the default.
+    fn provider_name(&self) -> Option<&'static str> {
+        None
+    }
+
     fn model(&self) -> &Model;
 
     fn model_mut(&mut self) -> &mut Model;
@@ -466,6 +476,23 @@ pub fn openai_compatible_api_base(client: &str) -> Option<&'static str> {
         .into_iter()
         .find(|(name, _)| client == *name)
         .map(|(_, api_base)| api_base)
+}
+
+/// Map a harnx client type (`ClientConfig::type_name()`) to the OpenTelemetry
+/// GenAI semantic-convention `gen_ai.provider.name` value. Types with a
+/// well-known semconv value map to it; the rest keep their harnx type name.
+pub fn semconv_provider_name(client_type: &'static str) -> &'static str {
+    match client_type {
+        // Codex talks to OpenAI's API with ChatGPT credentials.
+        "openai" | "codex" => "openai",
+        "claude" => "anthropic",
+        "gemini" => "gcp.gemini",
+        "vertexai" => "gcp.vertex_ai",
+        "bedrock" => "aws.bedrock",
+        "azure-openai" => "azure.ai.openai",
+        "cohere" => "cohere",
+        other => other,
+    }
 }
 
 /// Returns true when `client` is the literal name of the

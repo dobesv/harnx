@@ -4,6 +4,8 @@
 //! Dry-run handling also stays on the harnx side because it requires
 //! `Input + Config` to compute the echo text.
 
+use crate::chat_content::{self, Reply};
+pub use crate::chat_content::{with_trace_input, TraceInput};
 use crate::request_span::{outcome, ReportedUsage, RequestSpan};
 use anyhow::{Context, Result};
 use harnx_client::{
@@ -61,6 +63,7 @@ pub async fn chat_completions_streaming_with_data(
     let abort_signal = handler.abort();
     let mut request = RequestSpan::start(client, true);
     request.watch(handler.shared_progress());
+    chat_content::record_input(request.span(), &data);
     let schemas = DeclaredSchemas::of(&data);
     let result = async {
         tokio::select! {
@@ -94,6 +97,15 @@ pub async fn chat_completions_streaming_with_data(
         Ok(()) => outcome::OK,
         Err(_) => outcome::ERROR,
     };
+    if ended == outcome::OK {
+        let (text, thought) = handler.buffered_reply();
+        let reply = Reply {
+            text,
+            thought,
+            tool_calls: handler.tool_calls(),
+        };
+        chat_content::record_output(request.span(), &reply);
+    }
     // A cancelled request isn't an error, whatever the transport said.
     let error = result.as_ref().err().filter(|_| ended == outcome::ERROR);
     request.finish(ended, ReportedUsage::from_streaming(handler.usage()), error);
@@ -229,6 +241,7 @@ pub async fn chat_completions_with_data(
     ctx: &ClientCallContext<'_>,
 ) -> Result<ChatCompletionsOutput> {
     let request = RequestSpan::start(client, false);
+    chat_content::record_input(request.span(), &data);
     let schemas = DeclaredSchemas::of(&data);
     let mut result = async {
         let reqwest_client = client.build_client(ctx)?;
@@ -249,6 +262,12 @@ pub async fn chat_completions_with_data(
     match &mut result {
         Ok(output) => {
             schemas.clean(&mut output.tool_calls);
+            let reply = Reply {
+                text: &output.text,
+                thought: output.thought.as_deref(),
+                tool_calls: &output.tool_calls,
+            };
+            chat_content::record_output(request.span(), &reply);
             let usage = ReportedUsage {
                 input: output.input_tokens,
                 output: output.output_tokens,

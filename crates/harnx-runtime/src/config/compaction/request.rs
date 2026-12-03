@@ -9,6 +9,7 @@ use harnx_core::agent_config::AgentConfig;
 use harnx_core::model::Model;
 use harnx_core::session::COMPRESS_THRESHOLD_MODEL_LIMIT_PERCENT;
 use harnx_core::text::{estimate_context_token_length, strip_think_tag};
+use harnx_engine::chat_completions::{with_trace_input, TraceInput};
 
 /// Covers message framing and small provider/retry additions, not exact tokenization.
 const REQUEST_OVERHEAD: usize = 1024;
@@ -35,12 +36,13 @@ fn request_messages(
     Ok(messages)
 }
 
+/// The request and what its chat span may record of it.
 fn prepare_request(
     input: &mut Input,
     config: &GlobalConfig,
     model: &Model,
     transcript: &Transcript,
-) -> Result<ChatCompletionsData> {
+) -> Result<(ChatCompletionsData, TraceInput)> {
     let stream = crate::config::input::stream(input, config);
     let functions = config.read().select_tools(input.agent());
     input.resolved_tools = functions.clone();
@@ -77,16 +79,41 @@ fn prepare_request(
         }
         text = reduced;
     };
+    let traced = transcript.traced_for_capture(budget, &text);
+    let trace = trace_input(input, config, model, traced, &text)?;
     // Compaction owns size reduction. In the irreducible configuration case,
     // send the minimum request instead of failing the ordinary input-size guard.
     // All content is flattened text; don't re-expand archived image attachments.
-    Ok(ChatCompletionsData {
+    let data = ChatCompletionsData {
         messages,
         temperature: input.agent().temperature(),
         top_p: input.agent().top_p(),
         functions,
         stream,
         attachments_dir: None,
+    };
+    Ok((data, trace))
+}
+
+/// The request's messages rebuilt around `traced` instead of the sent `text`.
+fn trace_input(
+    input: &mut Input,
+    config: &GlobalConfig,
+    model: &Model,
+    traced: Option<String>,
+    text: &str,
+) -> Result<TraceInput> {
+    let Some(traced) = traced else {
+        return Ok(TraceInput::Withheld);
+    };
+    input.set_text(traced.clone());
+    let messages = request_messages(input, config, model);
+    input.set_text(text.to_owned());
+    // The transcript is rendered from redacted values; the span must not
+    // search it for `data:` URIs again (see `TraceInput::Redacted`).
+    Ok(TraceInput::Redacted {
+        messages: messages?,
+        redacted: traced,
     })
 }
 
@@ -106,10 +133,9 @@ pub(crate) async fn fetch_summary(
         move |input, client, config, abort| {
             let transcript = transcript.clone();
             Box::pin(async move {
-                let data = prepare_request(input, config, client.model(), &transcript)?;
-                CompletionCall::new(input, client, config)
-                    .send(data, abort)
-                    .await
+                let (data, trace) = prepare_request(input, config, client.model(), &transcript)?;
+                let send = CompletionCall::new(input, client, config).send(data, abort);
+                with_trace_input(trace, send).await
             })
         },
     );

@@ -120,6 +120,8 @@ fn rebuild_anyhow_chain(err: &Arc<anyhow::Error>) -> anyhow::Error {
 pub enum MockResponseEvent {
     /// A text chunk to stream to the client.
     Text(String),
+    /// A reasoning chunk to stream to the client.
+    Thought(String),
     /// A tool call to include in the response.
     ToolCall(ToolCall),
     /// Block streaming until test releases gate.
@@ -145,6 +147,13 @@ impl MockResponseEvent {
             Self::Text(text) => {
                 handler.text(text)?;
                 output.text.push_str(text);
+            }
+            Self::Thought(thought) => {
+                handler.thought(thought)?;
+                output
+                    .thought
+                    .get_or_insert_with(String::new)
+                    .push_str(thought);
             }
             Self::ToolCall(tool_call) => {
                 handler.tool_call(tool_call.clone())?;
@@ -216,6 +225,10 @@ impl MockTurn {
         for event in &self.events {
             match event {
                 MockResponseEvent::Text(text) => output.text.push_str(text),
+                MockResponseEvent::Thought(thought) => output
+                    .thought
+                    .get_or_insert_with(String::new)
+                    .push_str(thought),
                 MockResponseEvent::ToolCall(tool_call) => output.tool_calls.push(tool_call.clone()),
                 MockResponseEvent::Gate { .. } => {}
                 MockResponseEvent::Error(err) => {
@@ -253,6 +266,15 @@ impl MockTurnBuilder {
     /// Add a text chunk to the response.
     pub fn add_text_chunk(mut self, chunk: impl Into<String>) -> Self {
         self.turn.events.push(MockResponseEvent::Text(chunk.into()));
+        self
+    }
+
+    /// Add a reasoning chunk to the response.
+    // qual:test_helper
+    pub fn add_thought_chunk(mut self, chunk: impl Into<String>) -> Self {
+        self.turn
+            .events
+            .push(MockResponseEvent::Thought(chunk.into()));
         self
     }
 
