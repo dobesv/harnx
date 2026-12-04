@@ -38,6 +38,17 @@ inline `#[cfg(test)]` modules, keep `#[cfg(test)]` and `#[cfg(unix)]` as
 separate attributes rather than `#[cfg(all(test, unix))]`; see [Code quality
 gate](quality.md).)
 
+Subprocess tests that run on Windows (`.config/ci-platform.filter`) and isolate
+the child with `Command::env_clear()` must restore inherited `SystemRoot` under
+`#[cfg(windows)]` when the child opens sockets: `env_clear()` passes an
+explicit environment block to `CreateProcessW`, and Winsock requires
+`%SystemRoot%` to load providers (`WSAEPROVIDERFAILEDINIT`). Keep ambient app,
+proxy, and telemetry variables cleared, and preserve `SystemRoot` via
+`std::env::var_os("SystemRoot")` or case-insensitive key matching on
+`std::env::vars_os()`. Precedents:
+`crates/harnx-mcp-remote/tests/it/native_observability_nats.rs` (`SystemRoot`)
+and `crates/harnx-serve/tests/it/access_agents.rs` (`FIXTURE_ENV_KEYS`).
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
