@@ -37,15 +37,14 @@ impl SourceReader {
             .context("Observer source cache empty")?;
         let result = match source {
             EntrySource::Raw(_) => entry.clone(),
-            EntrySource::Replacement { ordinal, .. } => {
-                let SessionLogEntry::EditEntries { replacements, .. } = entry else {
-                    anyhow::bail!("Observer replacement source is not an edit");
-                };
-                let document = replacements
-                    .get(ordinal)
-                    .context("Observer replacement document missing")?;
-                serde_yaml::from_str(document)
-                    .context("Observer replacement document no longer decodes")?
+            EntrySource::Replacement { ordinal, .. } => replacement(entry, ordinal)?,
+            EntrySource::NestedReplacement {
+                outer_ordinal,
+                inner_ordinal,
+                ..
+            } => {
+                let outer = replacement(entry, outer_ordinal)?;
+                replacement(&outer, inner_ordinal)?
             }
         };
         self.cut.validate().await?;
@@ -54,7 +53,6 @@ impl SourceReader {
 
     /// Check source classification as well as cut identity on refetch. Callers
     /// must use descriptors belonging to this reader's owning plan.
-    // qual:api -- descriptor-checked refetch for incremental projection.
     pub async fn read_descriptor(
         &mut self,
         descriptor: &EntryDescriptor,
@@ -81,4 +79,14 @@ impl SourceReader {
     pub fn clear(&mut self) {
         self.cached = None;
     }
+}
+
+fn replacement(entry: &SessionLogEntry, ordinal: usize) -> Result<SessionLogEntry> {
+    let SessionLogEntry::EditEntries { replacements, .. } = entry else {
+        anyhow::bail!("Observer replacement source is not an edit");
+    };
+    let document = replacements
+        .get(ordinal)
+        .context("Observer replacement document missing")?;
+    serde_yaml::from_str(document).context("Observer replacement document no longer decodes")
 }

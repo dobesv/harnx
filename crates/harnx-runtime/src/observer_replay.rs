@@ -6,10 +6,13 @@
 //! and identity bytes), plus a bounded read window and the largest record/edit;
 //! this is not a constant-memory index or a replacement for worker Session replay.
 
+mod controls;
 mod descriptor;
+mod projection;
 mod queries;
 mod reader;
 pub use descriptor::{EntryDescriptor, EntryKind, EntrySource, GeneratedIds};
+pub use projection::{MessageGroup, ProjectedGroup, ProjectionPlan};
 pub use reader::SourceReader;
 
 use crate::nats_session_log::{ObserverCursor, ObserverCut};
@@ -39,7 +42,6 @@ pub struct ReplayMetadata {
 }
 
 #[derive(Clone)]
-// qual:api -- fixed-cut replay handle consumed by later observer projection migrations.
 pub struct ReplayPlan {
     cut: ObserverCut,
     metadata: ReplayMetadata,
@@ -94,7 +96,6 @@ impl ReplayPlan {
         SourceReader::new(self.cut.clone())
     }
 
-    // qual:api -- loader preflight after attention repair, before canonical projection.
     pub fn validate_canonical(&self) -> Result<()> {
         let has_raw_unknown = self.metadata.has_raw_unknown;
         ensure!(

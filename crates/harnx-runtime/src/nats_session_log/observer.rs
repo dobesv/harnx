@@ -72,6 +72,11 @@ impl DurableObserver {
     /// Capture physical H and retained A using only STREAM.INFO, never MSG.GET.
     /// Deleted-sequence metadata can grow with the number of retention holes.
     pub async fn capture_cut(&mut self) -> Result<ObserverCut> {
+        self.capture_cut_through(u64::MAX).await
+    }
+
+    /// Freeze a receipt's physical prefix even when the stream has advanced.
+    pub async fn capture_cut_through(&mut self, through_seq: u64) -> Result<ObserverCut> {
         self.validate_metadata().await?;
         let stream = self.open_stream().await?;
         let info = match stream {
@@ -94,7 +99,10 @@ impl DurableObserver {
         observer.identity.stream_created_at = info.as_ref().map(|info| info.created);
         observer.validate().await?;
         let (upper_sequence, retained_tail) = match info {
-            Some(info) => (info.state.last_sequence, retained_tail(&info)?),
+            Some(info) => {
+                let upper = info.state.last_sequence.min(through_seq);
+                (upper, retained_tail(&info, upper)?)
+            }
             None => (0, 0),
         };
         *self = observer.clone();
@@ -182,6 +190,15 @@ impl ObserverCut {
 
     pub async fn validate(&self) -> Result<()> {
         self.observer.validate().await
+    }
+
+    /// Revalidate the same incarnation and capture no later than this old cut.
+    /// Consumers must separately check that previously referenced rows remain.
+    pub async fn capture_prefix(&self, through_seq: u64) -> Result<Self> {
+        self.observer
+            .clone()
+            .capture_cut_through(through_seq.min(self.upper_sequence()))
+            .await
     }
 
     /// One bounded physical page through immutable H. Confirmed holes advance
@@ -283,8 +300,8 @@ impl ObserverCursor {
     }
 }
 
-fn retained_tail(info: &Info) -> Result<u64> {
-    if info.state.messages == 0 {
+fn retained_tail(info: &Info, upper_sequence: u64) -> Result<u64> {
+    if info.state.messages == 0 || upper_sequence < info.state.first_sequence {
         return Ok(0);
     }
     let deleted = info.state.deleted.as_deref().unwrap_or_default();
@@ -296,7 +313,7 @@ fn retained_tail(info: &Info) -> Result<u64> {
     // effective transcript order must never be sorted by physical sequence.
     let mut deleted = deleted.to_vec();
     deleted.sort_unstable();
-    let mut tail = info.state.last_sequence;
+    let mut tail = upper_sequence;
     for sequence in deleted.into_iter().rev() {
         if sequence == tail {
             tail = tail.saturating_sub(1);

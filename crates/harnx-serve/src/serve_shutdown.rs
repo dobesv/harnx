@@ -1,12 +1,11 @@
+mod output;
+pub(crate) use output::close_output_on_shutdown;
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use crate::ag_ui::{
-    frame_terminal_after_lifecycle_closes, AgUiEventStream, GuardedEventStream,
-    SharedLiveStreamGuard,
-};
+use crate::ag_ui::{frame_terminal_after_lifecycle_closes, GuardedEventStream};
 use crate::ag_ui_sync::frame_run_error_event;
 
 /// Connection drain deadline and per-stream reconnect delays for server shutdown.
@@ -116,6 +115,9 @@ fn is_run_terminal_frame(frame: &Bytes) -> bool {
         event_type: String,
     }
 
+    if !frame.ends_with(b"\n\n") {
+        return false;
+    }
     frame
         .as_ref()
         .split(|byte| *byte == b'\n')
@@ -124,60 +126,20 @@ fn is_run_terminal_frame(frame: &Bytes) -> bool {
         .any(|event| matches!(event.event_type.as_str(), "RUN_FINISHED" | "RUN_ERROR"))
 }
 
+/// Compatibility adapter: existing callers still provide complete frame groups.
+/// New snapshot sources supply explicit boundaries to `close_output_on_shutdown`.
 pub(crate) fn close_stream_on_shutdown(
     guarded: GuardedEventStream,
     shutdown: ServeShutdown,
     thread_id: &str,
     run_id: &str,
-) -> AgUiEventStream {
-    struct State {
-        stream: AgUiEventStream,
-        guard: SharedLiveStreamGuard,
-        shutdown: ServeShutdown,
-        thread_id: String,
-        run_id: String,
-        done: bool,
-    }
-
-    let state = State {
-        stream: guarded.stream,
-        guard: guarded.guard,
-        shutdown,
-        thread_id: thread_id.to_string(),
-        run_id: run_id.to_string(),
-        done: false,
-    };
-    Box::pin(futures_util::stream::unfold(
-        state,
-        |mut state| async move {
-            if state.done {
-                return None;
-            }
-            tokio::select! {
-                frame = tokio_stream::StreamExt::next(&mut state.stream) => {
-                    frame.map(|frame| {
-                        state.done = is_run_terminal_frame(&frame);
-                        (frame, state)
-                    })
-                }
-                _ = state.shutdown.cancelled() => {
-                    let delay = state.shutdown.sample_stream_delay();
-                    tokio::time::sleep(delay).await;
-                    let terminal = Bytes::from(frame_run_error_event(
-                        &state.thread_id,
-                        &state.run_id,
-                        "Server is shutting down; reconnect to continue the run.",
-                    ));
-                    let frame = frame_terminal_after_lifecycle_closes(
-                        &mut state.guard.lock().expect("live stream guard"),
-                        terminal,
-                    );
-                    state.done = true;
-                    Some((frame, state))
-                }
-            }
-        },
-    ))
+) -> crate::sse_output::ByteStream {
+    use futures_util::StreamExt;
+    let stream = guarded.stream.map(|bytes| {
+        let terminal = is_run_terminal_frame(&bytes);
+        Ok(crate::sse_output::OutputChunk::complete(bytes, terminal))
+    });
+    close_output_on_shutdown(Box::pin(stream), guarded.guard, shutdown, thread_id, run_id)
 }
 #[cfg(test)]
 mod tests {
@@ -243,7 +205,8 @@ mod tests {
         let mut stream = close_stream_on_shutdown(guarded, shutdown.clone(), "thread", "run");
         let first = tokio_stream::StreamExt::next(&mut stream)
             .await
-            .expect("text start");
+            .expect("text start")
+            .expect("body");
         assert!(first
             .as_ref()
             .windows(18)
@@ -265,7 +228,8 @@ mod tests {
         )
         .await
         .expect("jittered close deadline")
-        .expect("terminal frame");
+        .expect("terminal frame")
+        .expect("body");
         let terminal = std::str::from_utf8(&terminal).expect("utf8 terminal frames");
         let end = terminal.find("TEXT_MESSAGE_END").expect("lifecycle end");
         let error = terminal.find("RUN_ERROR").expect("run error");
@@ -292,7 +256,8 @@ mod tests {
         )
         .await
         .expect("remaining drain budget must cap jitter")
-        .expect("RUN_ERROR frame");
+        .expect("RUN_ERROR frame")
+        .expect("body");
         assert!(std::str::from_utf8(&terminal)
             .expect("utf8 RUN_ERROR")
             .contains("RUN_ERROR"));

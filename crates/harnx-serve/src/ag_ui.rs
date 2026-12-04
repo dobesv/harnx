@@ -63,9 +63,7 @@ use harnx_runtime::{
     config::{Config, GlobalConfig},
     AgentCallFn,
 };
-use http::{Response, StatusCode};
-use http_body_util::{BodyExt, StreamBody};
-use hyper::body::Frame;
+use http::StatusCode;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
 #[cfg(test)]
 use tokio_stream::wrappers::BroadcastStream;
@@ -1447,21 +1445,11 @@ async fn route_resume_decisions(
 }
 
 fn ag_ui_event_response(
-    stream: AgUiEventStream,
+    stream: crate::sse_output::ByteStream,
     unsubscribe_guard: UnsubscribeOnDrop,
     thread_id: ThreadId,
 ) -> Result<AppResponse, AgUiError> {
-    let stream = tokio_stream::StreamExt::map(stream, move |frame| {
-        let _guard = &unsubscribe_guard;
-        Ok::<_, std::io::Error>(Frame::data(frame))
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/event-stream")
-        .header("Cache-Control", "no-cache")
-        .header("Connection", "keep-alive")
-        .header("X-Thread-Id", thread_id.to_string())
-        .body(BodyExt::boxed(StreamBody::new(stream)))
+    crate::sse_output::response(stream, &thread_id.to_string(), unsubscribe_guard)
         .map_err(|err| AgUiError::Internal(format!("failed to build AG-UI response: {err}")))
 }
 
@@ -1665,7 +1653,10 @@ fn image_attachment_values(content: &MessageContent) -> Vec<JsonValue> {
         .collect()
 }
 
-fn message_attachments_event(message_id: MessageId, content: &MessageContent) -> Option<Event> {
+pub(crate) fn message_attachments_event(
+    message_id: MessageId,
+    content: &MessageContent,
+) -> Option<Event> {
     let attachments = image_attachment_values(content);
     message_attachments_event_from_values(message_id, attachments)
 }

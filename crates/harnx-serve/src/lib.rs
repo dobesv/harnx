@@ -33,6 +33,11 @@ mod session_claim_reservation;
 mod session_history;
 pub(crate) mod session_pagination;
 pub mod session_routes;
+// T3 introduces these sources before T4/T5 migrate actor and remote callers.
+#[cfg_attr(not(test), allow(dead_code))]
+mod snapshot_source;
+#[cfg_attr(not(test), allow(dead_code))]
+mod sse_output;
 mod stalled_turn;
 mod transcript_snapshot;
 mod upload_storage;

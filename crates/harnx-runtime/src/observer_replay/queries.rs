@@ -14,6 +14,7 @@ impl TurnEntry for EntryDescriptor {
             id,
             role,
             is_context,
+            ..
         } = &self.kind
         else {
             return None;
@@ -101,7 +102,6 @@ impl ReplayPlan {
     }
 
     /// Existing raw legacy approval semantics: Cancel clears pending requests.
-    // qual:api -- metadata-only query for subsequent serve observer migrations.
     pub fn pending_approval_sources(&self) -> Vec<EntrySource> {
         let mut pending = Vec::<(&str, EntrySource)>::new();
         for entry in self.raw() {

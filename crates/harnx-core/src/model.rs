@@ -252,32 +252,37 @@ impl Model {
     }
 
     pub fn messages_tokens(&self, messages: &[Message]) -> usize {
-        let messages_len = messages.len();
         messages
             .iter()
             .enumerate()
-            .map(|(i, v)| match &v.content {
-                MessageContent::Text(text) => {
-                    if v.role.is_assistant() && i != messages_len - 1 {
-                        estimate_context_token_length(&strip_think_tag(text))
-                    } else {
-                        estimate_context_token_length(text)
-                    }
-                }
-                MessageContent::Array(list) => list
-                    .iter()
-                    .map(|v| match v {
-                        MessageContentPart::Text { text } => estimate_context_token_length(text),
-                        MessageContentPart::ImageUrl { .. } => 0,
-                    })
-                    .sum(),
-                MessageContent::ToolCalls(MessageContentToolCalls {
-                    tool_results,
-                    text,
-                    thought,
-                    ..
-                }) => {
+            .map(|(index, message)| Self::message_tokens(message, index + 1 == messages.len()))
+            .sum()
+    }
+
+    /// Per-message estimate with explicit tail status for incremental replay.
+    pub fn message_tokens(message: &Message, is_last: bool) -> usize {
+        match &message.content {
+            MessageContent::Text(text) => {
+                if message.role.is_assistant() && !is_last {
+                    estimate_context_token_length(&strip_think_tag(text))
+                } else {
                     estimate_context_token_length(text)
+                }
+            }
+            MessageContent::Array(list) => list
+                .iter()
+                .map(|v| match v {
+                    MessageContentPart::Text { text } => estimate_context_token_length(text),
+                    MessageContentPart::ImageUrl { .. } => 0,
+                })
+                .sum(),
+            MessageContent::ToolCalls(MessageContentToolCalls {
+                tool_results,
+                text,
+                thought,
+                ..
+            }) => {
+                estimate_context_token_length(text)
                         // Conservative fallback: clients decide which reasoning
                         // is replayable; a provider count supersedes this estimate.
                         + thought.as_deref().map_or(0, estimate_context_token_length)
@@ -290,9 +295,8 @@ impl Model {
                                     + estimate_tool_output_tokens(v)
                             })
                             .sum::<usize>()
-                }
-            })
-            .sum()
+            }
+        }
     }
 
     /// Rough request size for mid-turn compaction decisions.
@@ -328,16 +332,27 @@ impl Model {
     }
 
     pub fn total_tokens(&self, messages: &[Message]) -> usize {
-        if messages.is_empty() {
-            return 0;
-        }
-        let num_messages = messages.len();
-        let message_tokens = self.messages_tokens(messages);
-        if messages[num_messages - 1].role.is_user() {
-            num_messages * PER_MESSAGES_TOKENS + message_tokens
+        Self::total_tokens_from_parts(
+            messages.len(),
+            self.messages_tokens(messages),
+            messages
+                .last()
+                .is_some_and(|message| message.role.is_user()),
+        )
+    }
+
+    /// Apply the same per-row overhead after payloads have been released.
+    pub fn total_tokens_from_parts(
+        count: usize,
+        message_tokens: usize,
+        last_is_user: bool,
+    ) -> usize {
+        let overhead_rows = if last_is_user {
+            count
         } else {
-            (num_messages - 1) * PER_MESSAGES_TOKENS + message_tokens
-        }
+            count.saturating_sub(1)
+        };
+        overhead_rows * PER_MESSAGES_TOKENS + message_tokens
     }
 
     pub fn guard_max_input_tokens(&self, messages: &[Message]) -> Result<()> {

@@ -1,5 +1,7 @@
 //! Derivation of pending interactions from durable session log.
 
+pub(crate) mod selection;
+
 use anyhow::Result;
 use harnx_core::{
     interaction::InteractionRequest, session::SessionLogEntry,
@@ -41,22 +43,28 @@ pub fn derive_pending_interactions(
     entries: &[(u64, SessionLogEntry)],
 ) -> Result<Vec<PendingInteraction>> {
     let effective = apply_log_mutations_nats(entries)?;
-    let mut pending = Vec::new();
-    for round_seq in open_rounds(&effective) {
-        let round_entries = entries_for_round(&effective, round_seq);
-        let Some(manifest) = latest_suspension_ready(round_entries, round_seq) else {
-            continue;
-        };
-        for interaction_id in manifest {
-            if has_interaction_response(round_entries, interaction_id) {
-                continue;
-            }
-            if let Some(req) = find_interaction_request(round_entries, round_seq, interaction_id) {
-                pending.push(req);
-            }
-        }
-    }
-    Ok(pending)
+    Ok(selection::pending_indices(&effective)
+        .into_iter()
+        .filter_map(|index| {
+            let (seq, entry) = &effective[index];
+            let SessionLogEntry::InteractionRequested {
+                tool_round_seq,
+                tool_call_id,
+                interaction_id,
+                ..
+            } = entry
+            else {
+                return None;
+            };
+            Some(PendingInteraction {
+                request_seq: *seq,
+                tool_round_seq: *tool_round_seq,
+                tool_call_id: tool_call_id.clone(),
+                interaction_id: interaction_id.clone(),
+                request: interaction_request_from_entry(entry)?,
+            })
+        })
+        .collect())
 }
 
 /// Reconstruct an `InteractionRequest` from a log entry, if it is `InteractionRequested`.
@@ -87,45 +95,14 @@ pub fn interaction_request_from_entry(entry: &SessionLogEntry) -> Option<Interac
 }
 
 pub(crate) fn open_rounds(entries: &[(u64, SessionLogEntry)]) -> Vec<u64> {
-    let mut open = Vec::new();
-    let mut current = None;
-    for (seq, entry) in entries {
-        match entry {
-            SessionLogEntry::ToolCalls { .. } => {
-                if let Some(prev) = current.replace(*seq) {
-                    open.push(prev);
-                }
-            }
-            SessionLogEntry::ToolResults { .. } => current = None,
-            SessionLogEntry::Cancel { .. } | SessionLogEntry::Clear => {
-                open.clear();
-                current = None;
-            }
-            _ => {}
-        }
-    }
-    open.extend(current);
-    open
+    selection::open_rounds(entries)
 }
 
 pub(crate) fn entries_for_round(
     entries: &[(u64, SessionLogEntry)],
     round_seq: u64,
 ) -> &[(u64, SessionLogEntry)] {
-    let start = entries.partition_point(|(seq, _)| *seq <= round_seq);
-    let end = entries[start..]
-        .iter()
-        .position(|(_, entry)| {
-            matches!(
-                entry,
-                SessionLogEntry::ToolCalls { .. }
-                    | SessionLogEntry::ToolResults { .. }
-                    | SessionLogEntry::Cancel { .. }
-                    | SessionLogEntry::Clear
-            )
-        })
-        .map_or(entries.len(), |offset| start + offset);
-    &entries[start..end]
+    &entries[selection::round_range(entries, round_seq)]
 }
 
 pub(crate) fn latest_suspension_ready(
@@ -143,46 +120,6 @@ pub(crate) fn latest_suspension_ready(
             } if *tool_round_seq == round_seq => Some(pending.as_slice()),
             _ => None,
         })
-}
-
-pub(crate) fn has_interaction_response(
-    round_entries: &[(u64, SessionLogEntry)],
-    interaction_id: &str,
-) -> bool {
-    round_entries.iter().any(|(_, entry)| match entry {
-        SessionLogEntry::InteractionResponse {
-            interaction_id: id, ..
-        } => id == interaction_id,
-        _ => false,
-    })
-}
-
-pub(crate) fn find_interaction_request(
-    round_entries: &[(u64, SessionLogEntry)],
-    round_seq: u64,
-    interaction_id: &str,
-) -> Option<PendingInteraction> {
-    round_entries.iter().find_map(|(seq, entry)| {
-        if let SessionLogEntry::InteractionRequested {
-            tool_round_seq,
-            tool_call_id,
-            interaction_id: id,
-            ..
-        } = entry
-        {
-            if *tool_round_seq == round_seq && id == interaction_id {
-                let request = interaction_request_from_entry(entry)?;
-                return Some(PendingInteraction {
-                    request_seq: *seq,
-                    tool_round_seq: *tool_round_seq,
-                    tool_call_id: tool_call_id.clone(),
-                    interaction_id: id.clone(),
-                    request,
-                });
-            }
-        }
-        None
-    })
 }
 
 pub(crate) fn find_request_by_id(

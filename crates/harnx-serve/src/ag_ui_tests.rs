@@ -2470,7 +2470,7 @@ where
 {
     let mut body = response.into_body().into_data_stream();
     let mut read = SseRead::default();
-    let mut partial = String::new();
+    let mut partial = Vec::new();
 
     while !done(&read) {
         let next = tokio::time::timeout(timeout, tokio_stream::StreamExt::next(&mut body))
@@ -2479,10 +2479,13 @@ where
         let chunk = next
             .expect("sse stream ended before expected frame")
             .expect("stream chunk");
-        partial.push_str(std::str::from_utf8(&chunk).expect("sse utf8"));
+        partial.extend_from_slice(&chunk);
 
-        while let Some(idx) = partial.find("\n\n") {
-            let frame = partial[..idx].trim().to_string();
+        while let Some(idx) = partial.windows(2).position(|bytes| bytes == b"\n\n") {
+            let frame = std::str::from_utf8(&partial[..idx])
+                .expect("sse utf8")
+                .trim()
+                .to_string();
             partial.drain(..idx + 2);
             if frame.is_empty() {
                 continue;
@@ -4444,4 +4447,24 @@ async fn promptless_idle_attach_skips_legacy_sub_agent_starts() {
         &["RUN_STARTED", "CUSTOM", "MESSAGES_SNAPSHOT", "RUN_FINISHED"],
     );
     assert_attach_boundary(&events[1], 3);
+}
+
+#[tokio::test]
+async fn read_sse_until_accepts_utf8_split_at_every_transport_byte() {
+    let value = serde_json::json!({"type":"CUSTOM","name":"chunk-test","value":"雪🦀 \\\n\""});
+    let expected = value.clone();
+    let output = crate::sse_output::produce(
+        crate::sse_output::OutputBudget {
+            chunk_bytes: 1,
+            queue_slots: 1,
+        },
+        move |writer| async move { writer.event(value, false, true).await },
+    );
+    let bytes = tokio_stream::StreamExt::map(output, |chunk| chunk.map(|chunk| chunk.bytes));
+    let response = crate::sse_output::response(Box::pin(bytes), "thread", ()).unwrap();
+    let read = read_sse_until(response, Duration::from_secs(5), |read| {
+        !read.events.is_empty()
+    })
+    .await;
+    assert_eq!(read.events, vec![expected]);
 }

@@ -12,13 +12,24 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EntrySource {
     Raw(u64),
-    Replacement { edit_seq: u64, ordinal: usize },
+    Replacement {
+        edit_seq: u64,
+        ordinal: usize,
+    },
+    /// Existing snapshot replay executes a second mutation pass over default_view.
+    NestedReplacement {
+        edit_seq: u64,
+        outer_ordinal: usize,
+        inner_ordinal: usize,
+    },
 }
 
 impl EntrySource {
     pub fn sequence(self) -> u64 {
         match self {
-            Self::Raw(seq) | Self::Replacement { edit_seq: seq, .. } => seq,
+            Self::Raw(seq)
+            | Self::Replacement { edit_seq: seq, .. }
+            | Self::NestedReplacement { edit_seq: seq, .. } => seq,
         }
     }
 }
@@ -31,6 +42,7 @@ pub enum EntryKind {
         id: Option<String>,
         role: MessageRole,
         is_context: bool,
+        has_cid_attachments: bool,
     },
     ToolCalls {
         call_ids: Vec<Option<String>>,
@@ -45,11 +57,15 @@ pub enum EntryKind {
     },
     InteractionRequested {
         tool_round_seq: u64,
+        interaction_id: String,
     },
     SuspensionReady {
         tool_round_seq: u64,
+        pending: Vec<String>,
     },
-    InteractionResponse,
+    InteractionResponse {
+        interaction_id: String,
+    },
     SurfaceAction,
     DataUrls,
     Compress,
@@ -166,6 +182,15 @@ fn generated_id(seed: &[u8], source: EntrySource, slot: usize) -> String {
             hash.update([1]);
             hash.update((ordinal as u64).to_le_bytes());
         }
+        EntrySource::NestedReplacement {
+            outer_ordinal,
+            inner_ordinal,
+            ..
+        } => {
+            hash.update([2]);
+            hash.update((outer_ordinal as u64).to_le_bytes());
+            hash.update((inner_ordinal as u64).to_le_bytes());
+        }
     }
     hash.update((slot as u64).to_le_bytes());
     let digest = hash.finalize();
@@ -177,7 +202,7 @@ fn generated_id(seed: &[u8], source: EntrySource, slot: usize) -> String {
         .to_string()
 }
 
-// qual:allow(complexity, max_function_lines=87) reason: "exhaustive metadata classification mirrors the durable enum; splitting it hides coverage of new variants"
+// qual:allow(complexity, max_function_lines=100) reason: "exhaustive metadata classification mirrors the durable enum; splitting it hides coverage of new variants"
 pub(super) fn classify_kind(entry: &SessionLogEntry) -> EntryKind {
     use SessionLogEntry as E;
     match entry {
@@ -188,6 +213,7 @@ pub(super) fn classify_kind(entry: &SessionLogEntry) -> EntryKind {
             role: *role,
             is_context: harnx_core::runtime_note::is_runtime_context_id(id.as_deref())
                 || harnx_core::timing_identity::is_timing_notice(&content.to_text()),
+            has_cid_attachments: matches!(content, harnx_core::message::MessageContent::Array(parts) if parts.iter().any(|part| matches!(part, harnx_core::message::MessageContentPart::ImageUrl { image_url } if image_url.url.starts_with(harnx_core::attachments::CID_PREFIX)))),
         },
         E::ToolCalls { calls, .. } => EntryKind::ToolCalls {
             call_ids: calls.iter().map(|call| call.id.clone()).collect(),
@@ -209,13 +235,25 @@ pub(super) fn classify_kind(entry: &SessionLogEntry) -> EntryKind {
         E::ToolCallCompleted { tool_round_seq, .. } => EntryKind::ToolCallCompleted {
             tool_round_seq: *tool_round_seq,
         },
-        E::InteractionRequested { tool_round_seq, .. } => EntryKind::InteractionRequested {
+        E::InteractionRequested {
+            tool_round_seq,
+            interaction_id,
+            ..
+        } => EntryKind::InteractionRequested {
             tool_round_seq: *tool_round_seq,
+            interaction_id: interaction_id.clone(),
         },
-        E::SuspensionReady { tool_round_seq, .. } => EntryKind::SuspensionReady {
+        E::SuspensionReady {
+            tool_round_seq,
+            pending,
+            ..
+        } => EntryKind::SuspensionReady {
             tool_round_seq: *tool_round_seq,
+            pending: pending.clone(),
         },
-        E::InteractionResponse { .. } => EntryKind::InteractionResponse,
+        E::InteractionResponse { interaction_id, .. } => EntryKind::InteractionResponse {
+            interaction_id: interaction_id.clone(),
+        },
         E::SurfaceAction { .. } => EntryKind::SurfaceAction,
         E::EditEntries { from, to, .. } => EntryKind::EditEntries {
             from: *from,

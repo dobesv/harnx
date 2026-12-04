@@ -1,6 +1,7 @@
 //! Required real-NATS differential observer replay tests (no capability skips).
 
 mod fixture;
+mod projection;
 mod resources;
 
 use anyhow::Result;
