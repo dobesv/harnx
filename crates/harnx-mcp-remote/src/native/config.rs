@@ -47,6 +47,8 @@ pub struct NativeConfig {
     pub tls_key: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
     pub strict_session: bool,
+    pub metrics_addr: Option<String>,
+    pub healthz_addr: Option<String>,
     pub auth_methods: AuthMethods,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret_file: Option<PathBuf>,
@@ -102,10 +104,7 @@ impl NativeConfig {
             cli.bearer_token.is_none(),
             "native mode does not accept --bearer-token: credentials are per user, never process-wide"
         );
-        let token_header: HeaderName = cli
-            .token_header
-            .parse()
-            .with_context(|| format!("invalid --token-header '{}'", cli.token_header))?;
+        let token_header = parse_native_header(&cli.token_header, "--token-header")?;
         validate_static_headers(cli, &token_header)?;
         let auth_methods = AuthMethods::parse(&cli.auth_methods)?;
         let token_scheme = parse_token_scheme(&cli.token_scheme)?;
@@ -121,10 +120,7 @@ impl NativeConfig {
             .map(parse_public_base_url)
             .transpose()?;
         let trusted_user_header = match &cli.trusted_user_header {
-            Some(raw) => Some(
-                raw.parse()
-                    .with_context(|| format!("invalid --trusted-user-header '{raw}'"))?,
-            ),
+            Some(raw) => Some(parse_native_header(raw, "--trusted-user-header")?),
             None => None,
         };
         validate_upstream_url(cli)?;
@@ -137,6 +133,8 @@ impl NativeConfig {
             tls_key: cli.tls_key.clone(),
             tls_ca: cli.tls_ca.clone(),
             strict_session: cli.strict_session,
+            metrics_addr: cli.metrics_addr.clone(),
+            healthz_addr: cli.healthz_addr.clone(),
             auth_methods,
             oauth_client_id: cli.oauth_client_id.clone(),
             oauth_client_secret_file: cli.oauth_client_secret_file.clone(),
@@ -275,4 +273,9 @@ fn validate_upstream_url(cli: &crate::cli::Cli) -> Result<()> {
             );
     }
     Ok(())
+}
+
+fn parse_native_header(raw: &str, flag: &str) -> Result<HeaderName> {
+    raw.parse()
+        .with_context(|| format!("invalid {flag} '{raw}'"))
 }

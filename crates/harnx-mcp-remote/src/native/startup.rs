@@ -95,10 +95,13 @@ pub async fn run_native(config: NativeConfig) -> Result<()> {
 }
 
 async fn run_native_inner(config: NativeConfig) -> Result<()> {
-    let metrics_addr = std::env::var("HARNX_METRICS_ADDR").ok();
-    harnx_metrics::init(&harnx_metrics::MetricsFlags { metrics_addr })?;
-    let healthz_addr = std::env::var("HARNX_HEALTHZ_ADDR").ok();
-    let readiness = harnx_healthz::init(&harnx_healthz::HealthzFlags { healthz_addr }).await?;
+    harnx_metrics::init(&harnx_metrics::MetricsFlags {
+        metrics_addr: config.metrics_addr.clone(),
+    })?;
+    let readiness = harnx_healthz::init(&harnx_healthz::HealthzFlags {
+        healthz_addr: config.healthz_addr.clone(),
+    })
+    .await?;
 
     let endpoint = harnx_nats_common::connect::NatsEndpoint::from_env()?;
     let client = endpoint.connect().await?;
