@@ -6,11 +6,9 @@
 //! edges it cannot see live in `.config/affected.toml`.
 
 use std::collections::BTreeSet;
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{id, Command};
 
 use anyhow::{anyhow, bail, Context, Result};
 use determinator::rules::DeterminatorRules;
@@ -19,7 +17,9 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use guppy::graph::{DependencyDirection, PackageGraph};
 use guppy::MetadataCommand;
 use serde::Deserialize;
+use tempfile::TempDir;
 
+use crate::export;
 use crate::git::{self, output as git_output};
 
 const CONFIG_PATH: &str = ".config/affected.toml";
@@ -53,12 +53,17 @@ pub fn affected(args: AffectedArgs) -> Result<()> {
         None => git::default_base(&root, "HEAD")?,
     };
     let config = AffectedConfig::load(&root.join(CONFIG_PATH))?;
-    let changed = changed_paths(&root, &base)?;
-    let new = package_graph(&root)?;
-    let old = BaseCheckout::create(&root, &base)?.package_graph()?;
-    let selection = select(&old, &new, &config, &changed)?;
+    let selection = select_from_checkout(&root, &base, &config)?;
     println!("{}", selection.cargo_args().join(" "));
     Ok(())
+}
+
+/// The selection for the working tree at `root` against `base`.
+fn select_from_checkout(root: &Path, base: &str, config: &AffectedConfig) -> Result<Selection> {
+    let changed = changed_paths(root, base)?;
+    let new = package_graph(root)?;
+    let old = BaseCheckout::create(root, base)?.package_graph()?;
+    select(&old, &new, config, &changed)
 }
 
 /// Which packages to test: every package, or the named ones (possibly none).
@@ -207,12 +212,24 @@ fn deserialize_globs<'de, D: serde::Deserializer<'de>>(
 fn changed_paths(root: &Path, base: &str) -> Result<Vec<String>> {
     let tracked = git_output(root, &["diff", "--name-only", "--no-renames", base])?;
     let untracked = git_output(root, &["ls-files", "--others", "--exclude-standard"])?;
+    let untracked = untracked.lines().filter(|path| trackable(&root.join(path)));
     Ok(tracked
         .lines()
-        .chain(untracked.lines())
+        .chain(untracked)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect())
+}
+
+/// Whether git could add `path`. Agent sandboxes bind `/dev/null` over
+/// dotfiles such as `.bashrc` in the checkout. Git lists them as untracked,
+/// because the directory entry under each mount is a regular file, so
+/// counting them would select the whole workspace on every sandboxed run.
+fn trackable(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or(true, |metadata| {
+        let kind = metadata.file_type();
+        kind.is_file() || kind.is_symlink()
+    })
 }
 
 fn package_graph(dir: &Path) -> Result<PackageGraph> {
@@ -220,41 +237,29 @@ fn package_graph(dir: &Path) -> Result<PackageGraph> {
         .with_context(|| format!("failed to load the package graph in {}", dir.display()))
 }
 
-/// A detached worktree of the base commit, removed on drop.
+/// Every tracked file of the base commit, exported to a scratch directory
+/// that is removed on drop. `cargo metadata` needs the manifests, the lock
+/// file, the cargo config and toolchain file, and the files cargo discovers
+/// targets from; exporting the whole tree is as fast as a checkout and keeps
+/// that list from going stale.
 struct BaseCheckout {
-    root: PathBuf,
-    path: PathBuf,
+    scratch: TempDir,
 }
 
 impl BaseCheckout {
     fn create(root: &Path, base: &str) -> Result<Self> {
-        let path = env::temp_dir().join(format!("harnx-affected-base-{}", id()));
-        let path_arg = utf8(path.as_os_str())?;
-        git_output(
-            root,
-            &["worktree", "add", "--quiet", "--detach", path_arg, base],
-        )?;
-        Ok(Self {
-            root: root.to_owned(),
-            path,
-        })
+        let scratch = export::scratch_dir("affected")?;
+        let tree = scratch.path().join("tree");
+        export::export_revision(root, base, &tree, &scratch.path().join("index"), &[])?;
+        Ok(Self { scratch })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.scratch.path().join("tree")
     }
 
     fn package_graph(&self) -> Result<PackageGraph> {
-        package_graph(&self.path)
-    }
-}
-
-impl Drop for BaseCheckout {
-    fn drop(&mut self) {
-        let removed = Command::new("git")
-            .current_dir(&self.root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&self.path)
-            .status();
-        if !matches!(removed, Ok(status) if status.success()) {
-            eprintln!("warning: failed to remove worktree {}", self.path.display());
-        }
+        package_graph(&self.path())
     }
 }
 
@@ -372,6 +377,142 @@ mod tests {
             Selection::Workspace
         );
         assert_eq!(select_paths(&[".gitattributes"]), Selection::Workspace);
+    }
+
+    /// A git repository holding a three-crate workspace, committed: `app`
+    /// depends on `lib`, and `tool` stands alone.
+    struct Fixture {
+        scratch: TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self {
+                scratch: export::scratch_dir("affected-test").expect("scratch dir"),
+            };
+            fixture.write(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"lib\", \"tool\"]\nresolver = \"2\"\n",
+            );
+            fixture.write_manifest("app", "lib = { path = \"../lib\" }\n");
+            fixture.write_manifest("lib", "");
+            fixture.write_manifest("tool", "");
+            for name in ["app", "lib", "tool"] {
+                fixture.write(&format!("{name}/src/lib.rs"), "");
+            }
+            fixture.git(&["init", "--quiet", "--initial-branch=main"]);
+            // cargo metadata writes the lock file, which the base must hold.
+            package_graph(&fixture.root()).expect("fixture package graph");
+            fixture.git(&["add", "--all"]);
+            fixture.git(&[
+                "-c",
+                "user.name=xtask",
+                "-c",
+                "user.email=xtask@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--message=base",
+            ]);
+            fixture
+        }
+
+        fn root(&self) -> PathBuf {
+            self.scratch.path().join("repo")
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            write_file(&self.root().join(path), text);
+        }
+
+        fn write_manifest(&self, name: &str, dependencies: &str) {
+            self.write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+                ),
+            );
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_output(&self.root(), args).expect("git")
+        }
+
+        /// What `cargo xtask affected --base HEAD` selects in `checkout`.
+        fn select_in(&self, checkout: &Path, rules: &str) -> Selection {
+            let config = AffectedConfig::parse(rules).expect("rules");
+            select_from_checkout(checkout, "HEAD", &config).expect("selection")
+        }
+
+        fn select(&self, rules: &str) -> Selection {
+            self.select_in(&self.root(), rules)
+        }
+    }
+
+    fn write_file(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        fs::write(path, text).expect("write");
+    }
+
+    fn names(names: &[&str]) -> Selection {
+        Selection::Packages(names.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    #[test]
+    fn checkout_without_changes_selects_nothing() {
+        assert_eq!(Fixture::new().select(""), names(&[]));
+    }
+
+    #[test]
+    fn checkout_source_change_selects_the_crate_and_its_dependents() {
+        let fixture = Fixture::new();
+        fixture.write("lib/src/lib.rs", "pub fn changed() {}\n");
+        assert_eq!(fixture.select(""), names(&["app", "lib"]));
+    }
+
+    #[test]
+    fn checkout_dependency_change_selects_the_changed_manifest() {
+        let fixture = Fixture::new();
+        fixture.write_manifest("tool", "lib = { path = \"../lib\" }\n");
+        assert_eq!(fixture.select(""), names(&["tool"]));
+    }
+
+    #[test]
+    fn checkout_path_rule_marks_its_packages_changed() {
+        let fixture = Fixture::new();
+        fixture.write("docs/guide.md", "new\n");
+        let rules =
+            "[[determinator.path-rule]]\nglobs = [\"docs/**\"]\nmark-changed = [\"tool\"]\n";
+        assert_eq!(fixture.select(rules), names(&["tool"]));
+        assert_eq!(fixture.select(""), Selection::Workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_and_symlinks_are_trackable() {
+        let scratch = export::scratch_dir("affected-test").expect("scratch dir");
+        let file = scratch.path().join("file");
+        let link = scratch.path().join("link");
+        write_file(&file, "");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+
+        assert!(trackable(&file));
+        assert!(trackable(&link));
+        // Vanished since git listed it: keep it rather than guess.
+        assert!(trackable(&scratch.path().join("missing")));
+        // What the sandbox binds over dotfiles in the checkout.
+        assert!(!trackable(Path::new("/dev/null")));
+    }
+
+    #[test]
+    fn linked_worktree_selects_like_the_main_checkout() {
+        let fixture = Fixture::new();
+        let linked = fixture.scratch.path().join("linked");
+        let linked_arg = linked.to_str().expect("UTF-8 path");
+        fixture.git(&["worktree", "add", "--quiet", "--detach", linked_arg, "HEAD"]);
+        write_file(&linked.join("lib/src/lib.rs"), "pub fn changed() {}\n");
+        assert_eq!(fixture.select_in(&linked, ""), names(&["app", "lib"]));
     }
 
     #[test]
