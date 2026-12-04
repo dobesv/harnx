@@ -10,7 +10,7 @@ use bytes::Bytes;
 use harnx_core::session::SessionLogEntry;
 use tokio::time::timeout;
 
-/// A single page reads at most this many records.
+/// A single page examines at most this many physical sequences, including holes.
 pub const SCAN_RECORD_LIMIT: usize = 1_000;
 
 /// A single page reads at most this many raw payload bytes. A single entry
@@ -47,6 +47,12 @@ struct ScannedEntry {
 }
 
 impl LogWindow {
+    /// Raw bytes decoded by this page; at most the byte budget plus one record.
+    // qual:api -- exposes raw-window accounting to downstream observer consumers.
+    pub fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
+    }
+
     /// Record a scanned entry. `capped` flips on when the byte cap is crossed
     /// while the requested range continues past this sequence.
     fn push(&mut self, scanned: ScannedEntry, range_end: u64) {
@@ -118,14 +124,14 @@ impl NatsSessionLog {
 
     /// Walk the inclusive range under the scan caps. Purged sequences are
     /// confirmed gaps, not errors, and still advance scan progress.
-    async fn scan_window(
+    pub(super) async fn scan_window(
         &self,
         stream: &jetstream::stream::Stream,
         range: ScanRange,
     ) -> Result<LogWindow> {
         let mut window = LogWindow::default();
-        for seq in range.start..=range.end {
-            if window.entries.len() >= SCAN_RECORD_LIMIT {
+        for (examined, seq) in (range.start..=range.end).enumerate() {
+            if examined >= SCAN_RECORD_LIMIT {
                 window.capped = true;
                 break;
             }
@@ -152,13 +158,13 @@ impl NatsSessionLog {
 }
 
 /// Inclusive durable-sequence range a scan should walk.
-struct ScanRange {
-    start: u64,
-    end: u64,
+pub(super) struct ScanRange {
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 /// Outcome of looking up one durable sequence during a scan.
-enum ScanFetch {
+pub(super) enum ScanFetch {
     Entry {
         sequence: u64,
         payload: Bytes,
@@ -167,16 +173,16 @@ enum ScanFetch {
     Missing,
 }
 
-async fn fetch_scan_entry(
+pub(super) async fn fetch_scan_entry(
     stream: &jetstream::stream::Stream,
     seq: u64,
     session_id: &str,
 ) -> Result<ScanFetch> {
     match timeout(READ_TIMEOUT, stream.get_raw_message(seq)).await {
-        Ok(Ok(raw)) => Ok(ScanFetch::Entry {
-            sequence: raw.sequence,
-            payload: raw.payload,
-        }),
+        Ok(Ok(raw)) => {
+            anyhow::ensure!(raw.sequence == seq, "Unexpected observer stream sequence: requested {seq}, got {}", raw.sequence);
+            Ok(ScanFetch::Entry { sequence: raw.sequence, payload: raw.payload })
+        },
         Ok(Err(error)) if error.kind() == LastRawMessageErrorKind::NoMessageFound => {
             Ok(ScanFetch::Missing)
         }
@@ -192,7 +198,11 @@ async fn fetch_scan_entry(
     }
 }
 
-fn window_entry(payload: &[u8], sequence: u64, session_id: &str) -> Result<SessionLogEntry> {
+pub(super) fn window_entry(
+    payload: &[u8],
+    sequence: u64,
+    session_id: &str,
+) -> Result<SessionLogEntry> {
     deserialize_entry(payload).with_context(|| {
         format!(
             "Failed to deserialize session log entry for session '{session_id}' \

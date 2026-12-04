@@ -7,7 +7,7 @@ use crate::session_actor::{
 };
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::{body::Incoming, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1001,7 +1001,7 @@ pub(crate) fn json_rpc_response(status: StatusCode, data: Value) -> anyhow::Resu
     Ok(Response::builder()
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?)
+        .body(crate::full_body(Bytes::from(data.to_string())))?)
 }
 
 #[cfg(test)]

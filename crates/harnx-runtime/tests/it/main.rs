@@ -47,6 +47,7 @@ mod nats_middleware_handoff;
 mod nats_middleware_interaction;
 #[cfg(feature = "fault-injection")]
 mod nats_middleware_recovery;
+mod nats_observer;
 mod nats_read_convergence;
 mod nats_read_reconcile_heal;
 mod nats_read_restart_persistence;

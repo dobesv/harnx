@@ -6,9 +6,9 @@ use crate::history_projection::split_history_reasoning;
 use crate::transcript_snapshot::history_messages_for_snapshot;
 use crate::transcript_snapshot::{HistorySnapshot, SnapshotFeatures};
 
+use std::collections::HashMap;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::Duration;
-use std::{collections::HashMap, convert::Infallible};
 
 use serde_json::json;
 
@@ -64,7 +64,7 @@ use harnx_runtime::{
     AgentCallFn,
 };
 use http::{Response, StatusCode};
-use http_body_util::{combinators::BoxBody, BodyExt, StreamBody};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use tokio::sync::{broadcast, mpsc::UnboundedSender};
 #[cfg(test)]
@@ -186,7 +186,7 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const TEST_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
 
-pub type AppResponse = Response<BoxBody<Bytes, Infallible>>;
+pub type AppResponse = crate::AppResponse;
 pub(crate) type AgUiEventStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Bytes> + Send + Sync + 'static>>;
 pub(crate) type SharedLiveStreamGuard = Arc<Mutex<LiveStreamGuard>>;
@@ -1453,7 +1453,7 @@ fn ag_ui_event_response(
 ) -> Result<AppResponse, AgUiError> {
     let stream = tokio_stream::StreamExt::map(stream, move |frame| {
         let _guard = &unsubscribe_guard;
-        Ok::<_, Infallible>(Frame::data(frame))
+        Ok::<_, std::io::Error>(Frame::data(frame))
     });
     Response::builder()
         .status(StatusCode::OK)

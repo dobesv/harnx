@@ -1,0 +1,100 @@
+//! Wake-up/advisory attachment without materializing a transcript.
+
+use super::{events_subject, AdvisoryEnvelope, LiveEventState};
+use crate::nats_session_log::{DurableObserver, NatsSessionLog, ObserverCut};
+use crate::nats_session_metadata::SessionMetadataStore;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+
+/// Advisory subscription plus a fixed, payload-free initial cut. Neither this
+/// attachment nor its periodic identity checks fetch transcript payloads.
+///
+/// async-nats's existing count-bounded subscription remains unchanged. This is
+/// not a byte-bounded broker queue or a promise of lossless transient delivery.
+pub struct SessionObserver {
+    reader: DurableObserver,
+    cut: ObserverCut,
+    subscriber: async_nats::Subscriber,
+    live: LiveEventState,
+    pending: Option<AdvisoryEnvelope>,
+}
+
+impl SessionObserver {
+    pub async fn attach(
+        jetstream: async_nats::jetstream::Context,
+        storage_key: &str,
+        store: SessionMetadataStore,
+        metadata_created_at: DateTime<Utc>,
+    ) -> Result<Self> {
+        // Use the cut reader's connection: its later STREAM.INFO round trip
+        // must follow SUB on the broker, even if callers own other clients.
+        // flush alone writes bytes; it is not a server acknowledgment.
+        let client = jetstream.client();
+        let subscriber = client.subscribe(events_subject(storage_key)).await?;
+        client
+            .flush()
+            .await
+            .context("Flush observer subscription")?;
+        let mut reader = DurableObserver::new(
+            NatsSessionLog::new(jetstream, storage_key),
+            store,
+            metadata_created_at,
+        );
+        let cut = reader.capture_cut().await?;
+        Ok(Self {
+            reader,
+            cut,
+            subscriber,
+            live: LiveEventState::default(),
+            pending: None,
+        })
+    }
+
+    pub fn cut(&self) -> &ObserverCut {
+        &self.cut
+    }
+
+    /// Capture later work without changing the initial cut or delivery fence.
+    /// Callers own discovery cursors separately from ordered output authority.
+    pub async fn capture_cut(&mut self) -> Result<ObserverCut> {
+        self.reader.capture_cut().await
+    }
+
+    pub async fn validate(&self) -> Result<()> {
+        self.reader.validate().await
+    }
+
+    pub fn live_state(&self) -> &LiveEventState {
+        &self.live
+    }
+
+    /// Same lower fence as materialized attachment. Equality permits distinct
+    /// chunks following the same committed row; after_seq is not an event ID.
+    pub fn should_render(&self, envelope: &AdvisoryEnvelope) -> bool {
+        self.live.should_render(envelope, self.cut.retained_tail())
+    }
+
+    /// Retain an envelope across select cancellation during identity checks.
+    /// Missing/recreated known streams fail closed rather than attaching again.
+    pub async fn next(&mut self) -> Result<Option<AdvisoryEnvelope>> {
+        loop {
+            if self.pending.is_none() {
+                let Some(message) = self.subscriber.next().await else {
+                    return Ok(None);
+                };
+                match AdvisoryEnvelope::from_bytes(&message.payload) {
+                    Ok(envelope) => self.pending = Some(envelope),
+                    Err(error) => {
+                        log::warn!("skipping malformed NATS advisory payload: {error:#}");
+                        continue;
+                    }
+                }
+            }
+            // Also adopts an initially absent stream under the original
+            // metadata identity, but never widens the original gate/cut.
+            self.reader.capture_cut().await?;
+            return Ok(self.pending.take());
+        }
+    }
+}

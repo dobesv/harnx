@@ -489,11 +489,14 @@ async fn reserved_session_accepts_events_and_rpc_prompt_before_header_exists() {
     let session_id = reserve_session(&config, "plain").await;
 
     let target = crate::session_routes::AgentSessionRef::local("plain", &session_id);
-    let event_stream = crate::session_routes::attach_agent_session(&config, target)
+    let (event_stream, read_sub) = crate::session_routes::attach_agent_session(&config, target)
         .await
         .expect("reserved session event route");
-    assert!(event_stream.history().is_empty());
-    let mut updates = Box::pin(crate::session_routes::session_updates(event_stream));
+    assert_eq!(event_stream.cut().upper_sequence(), 0);
+    let mut updates = Box::pin(crate::session_routes::session_observer_updates(
+        event_stream,
+        read_sub,
+    ));
 
     // Exercise production's lazy worker startup after the browser has already
     // attached, rather than injecting an already-ready worker into the registry.
@@ -522,7 +525,8 @@ async fn reserved_session_accepts_events_and_rpc_prompt_before_header_exists() {
     let update = tokio::time::timeout(Duration::from_secs(15), updates.next())
         .await
         .expect("session update timeout")
-        .expect("session update stream ended");
+        .expect("session update stream ended")
+        .expect("session update body failed");
     assert!(
         String::from_utf8_lossy(&update).starts_with("event: session-updated\n"),
         "unexpected session update: {}",

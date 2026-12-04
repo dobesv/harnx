@@ -107,7 +107,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -128,7 +127,13 @@ static LOCAL_NATS_HANDLES: LazyLock<
 /// Enforced during streaming to prevent OOM from oversized payloads.
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
-type AppResponse = Response<BoxBody<Bytes, Infallible>>;
+// Fallible bodies let observers abort after response commitment without a
+// successful-looking EOF. Ordinary finite responses remain infallible.
+type AppResponse = Response<BoxBody<Bytes, std::io::Error>>;
+
+fn full_body(bytes: Bytes) -> BoxBody<Bytes, std::io::Error> {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
 
 /// Log a redacted snapshot of the process environment relevant to credential
 /// and config-path resolution for child processes.
@@ -747,7 +752,7 @@ impl Server {
         let data = json!({ "data": self.models });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -922,7 +927,7 @@ impl Server {
         let response = Response::builder()
             .header("Content-Type", content_type)
             .header(http::header::CONTENT_LENGTH, metadata.len())
-            .body(Full::new(body).boxed())?;
+            .body(crate::full_body(body))?;
         Ok(Some(response))
     }
 
@@ -1076,7 +1081,7 @@ impl Server {
         let html = format!("<h1>agent: {}</h1>", escape_html_text(agent));
         let res = Response::builder()
             .header("Content-Type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(html)).boxed())?;
+            .body(crate::full_body(Bytes::from(html)))?;
         Ok(res)
     }
 
@@ -1084,7 +1089,7 @@ impl Server {
         let html = format!("<h1>session: {}</h1>", escape_html_text(session));
         let res = Response::builder()
             .header("Content-Type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(html)).boxed())?;
+            .body(crate::full_body(Bytes::from(html)))?;
         Ok(res)
     }
 
@@ -1176,7 +1181,7 @@ impl Server {
             .header(http::header::CONTENT_TYPE, mime_type)
             .header("X-Content-Type-Options", "nosniff")
             .header(http::header::CACHE_CONTROL, "private, max-age=86400")
-            .body(Full::new(Bytes::from(bytes)).boxed())?;
+            .body(crate::full_body(Bytes::from(bytes)))?;
         Ok(response)
     }
 
@@ -1627,7 +1632,7 @@ impl Server {
         let data = json!({ "data": self.rags });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -1652,7 +1657,7 @@ impl Server {
         let data = json!({ "data": rag_result });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -1722,7 +1727,7 @@ impl Server {
         });
         let res = Response::builder()
             .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(output.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(output.to_string())))?;
         Ok(res)
     }
 
@@ -1788,7 +1793,7 @@ impl Server {
         });
         let res = Response::builder()
             .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(output.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(output.to_string())))?;
         Ok(res)
     }
 }
@@ -1990,7 +1995,7 @@ fn error_body(message: &str, code: Option<&str>) -> AppResponse {
     }
     Response::builder()
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())
+        .body(crate::full_body(Bytes::from(data.to_string())))
         .unwrap()
 }
 
@@ -2708,7 +2713,7 @@ fn content_type_is_json(headers: &http::HeaderMap) -> bool {
 fn json_response(data: Value) -> Result<AppResponse> {
     let res = Response::builder()
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(data.to_string())))?;
     Ok(res)
 }
 
@@ -2716,7 +2721,7 @@ fn json_response_with_status(status: StatusCode, data: Value) -> Result<AppRespo
     let res = Response::builder()
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(data.to_string())))?;
     Ok(res)
 }
 
@@ -2726,7 +2731,9 @@ fn attachment_error_response(status: StatusCode, message: &str) -> Result<AppRes
         .header("Content-Type", "application/json; charset=utf-8")
         .header("X-Content-Type-Options", "nosniff")
         .header(http::header::CACHE_CONTROL, "private, no-store")
-        .body(Full::new(Bytes::from(json!({ "error": message }).to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(
+            json!({ "error": message }).to_string(),
+        )))?;
     Ok(response)
 }
 
