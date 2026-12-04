@@ -49,6 +49,7 @@ pub mod nats_session_metadata;
 pub mod nats_tool_confirmation;
 pub mod nats_tool_provider;
 pub mod nats_worker;
+pub mod observer_replay;
 pub mod operator_tools;
 pub mod remote_session_cleanup;
 mod script_shape;

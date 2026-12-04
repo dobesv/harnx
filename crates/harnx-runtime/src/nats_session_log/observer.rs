@@ -44,7 +44,6 @@ struct ObserverBounds {
 
 /// Discovery progress, not delivery authority. Polling must never advance the
 /// writer's advisory fence: only ordered authoritative output can do that.
-// qual:api -- shared bounded discovery cursor for downstream replay-plan and tail consumers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObserverCursor {
     identity: Option<ObserverIdentity>,
@@ -262,7 +261,6 @@ impl ObserverCursor {
 
     /// Advances atomically after a completely validated page. Dropped/failed
     /// reads leave both positions unchanged. Payload ownership passes to caller.
-    // qual:api -- payload-bounded discovery used by subsequent observer migrations.
     pub async fn read_next(&mut self, cut: &ObserverCut) -> Result<LogWindow> {
         if let Some(identity) = &self.identity {
             ensure!(
