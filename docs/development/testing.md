@@ -76,6 +76,17 @@ A test that skips on timeout hides real failures. Guard skips with an explicit c
 
 A probe must not skip on its own mistakes either. `harnx-sandbox-run`'s integration tests skipped from the day they were written, because their probe passed flags the binary never accepted. When the probe's own invocation is rejected, such as by a usage error, fail the test; skip only when the capability is missing.
 
+### Paused Tokio time and loopback HTTP
+
+A paused Tokio runtime can jump to a request deadline while the OS is still
+delivering a loopback response. In the MCP client-credentials tests, this
+showed up as a 30-second token timeout a fraction of a second into the run.
+For exact cache-expiry tests, `hold_paused_clock` in
+`crates/harnx-mcp-remote/src/client_credentials/tests.rs` keeps time fixed
+across socket I/O and lets the test advance it explicitly. For a deliberate
+timeout, wait until the request reaches the intended stage before pausing
+time, then resume it before the recovery request.
+
 ### Broker-backed tests and wall-clock margins
 
 Group membership is by test name, not by what the test does: the `broker-e2e` override in
