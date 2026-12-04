@@ -159,7 +159,7 @@ opentelemetry_sdk = "0.33"
 prost = "0.14"
 multer = "3"
 metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 metrics-util = { version = "0.20.4", default-features = false, features = ["debugging"] }
 hudsucker = { version = "0.25.0", features = ["rcgen-ca"] }
 hyper = { version = "1.0", features = ["full"] }
