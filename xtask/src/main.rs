@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 mod affected;
+mod export;
 mod git;
 mod quality;
 
