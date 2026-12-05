@@ -38,9 +38,11 @@ packages that build the bumped crate. Adding a workspace crate or changing root
 `harnx-*` dependencies still scopes later edits inside that crate to itself
 and its direct dependents. If it prints nothing, no Rust test is
 affected; don't run the bare `cargo nextest run` it would expand to, which
-tests everything. It checks the merge base out with `git worktree add`, which
-fails inside Claude Code's Bash sandbox because the sandbox makes the
-repository's `.git/worktrees` read-only; run that one command outside it.
+tests everything. It exports the merge base's tracked files to a directory
+under `TMPDIR` through a throwaway index, writing nothing under `.git`, so it
+runs inside agent sandboxes that keep `.git/worktrees` read-only. Untracked
+paths that git could never add, such as the `/dev/null` mounts a sandbox binds
+over dotfiles in the checkout, don't count as changes.
 
 Cargo's graph cannot see tests that launch another workspace binary by path,
 or read files outside their crate (`packages/`, `example_config/`, an

@@ -22,7 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::{cargo_metadata, command_failure, executable_name, git, run_command};
 use findings::{Comparison, Finding, Regression};
-use trees::{ScratchDir, Trees};
+use trees::Trees;
 
 /// The crate that pins rustqual's version; see the comment in it.
 const RUSTQUAL_MANIFEST: &str = "xtask/rustqual/Cargo.toml";
@@ -64,7 +64,7 @@ pub fn quality(args: QualityArgs) -> Result<()> {
     let head = args.head.as_deref();
     let base = merge_base(&root, args.base.as_deref(), head.unwrap_or("HEAD"))?;
     let rustqual = build_rustqual(&root)?;
-    let scratch = ScratchDir::create("quality")?;
+    let scratch = crate::export::scratch_dir("quality")?;
     let trees = Trees::export(&root, &base, head, scratch.path())?;
     let config = root.join(CONFIG);
     // rustqual analyses on one thread, so the two trees run side by side.

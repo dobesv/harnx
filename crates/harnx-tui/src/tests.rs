@@ -2436,7 +2436,7 @@ async fn test_screen_overflow_and_word_wrap() {
             .build(),
     );
 
-    let _guard = TestStateGuard::new(Some(mock_client.clone())).await;
+    let _guard = TestStateGuard::new(Some(mock_client)).await;
 
     let mut harness = TuiTestHarness::with_size(40, 10).await;
     harness.tui().clear_transcript();
@@ -2456,23 +2456,14 @@ async fn test_screen_overflow_and_word_wrap() {
         .await
         .unwrap();
 
+    let timeout = Duration::from_secs(5);
     harness
-        .sync()
-        .wait_until_mock_exhausted(mock_client.as_ref(), Duration::from_secs(5))
+        .wait_until_screen_contains("awkwardly.", timeout)
         .await
         .unwrap();
-
-    loop {
-        match harness.tui().event_rx.try_recv() {
-            Ok(event) => harness.tui().handle_tui_event(event).await.unwrap(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-            Err(e) => panic!("Unexpected error receiving event: {e}"),
-        }
-    }
-    harness.render();
-
+    // The text can render before the turn ends and the input spinner clears.
     harness
-        .wait_until_screen_contains("awkwardly.", Duration::from_secs(2))
+        .wait_until_screen_contains("• Input", timeout)
         .await
         .unwrap();
 
