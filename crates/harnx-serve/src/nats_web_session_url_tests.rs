@@ -166,3 +166,76 @@ async fn configured_public_url_replaces_an_inferred_address_but_not_one_an_agent
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_experiment_http_extensions_keep_both_arms_and_custom_text_after_removal() -> Result<()>
+{
+    use harnx_core::agent_config::{ExperimentArm, ExperimentState};
+    use harnx_runtime::nats_session_metadata::{
+        apply_to_initializer, SESSION_PROPERTIES_NAMESPACE,
+    };
+    harnx_core::require_nextest();
+    let fixture = fixture(None)
+        .await?
+        .expect("nats-server required for experiment HTTP visibility");
+    let global = Arc::new(ConfigLock::new(fixture.config.clone()));
+    let server = Arc::new(Server::new(&global, PathBuf::from("web-assets")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let handle = server.run(listener, crate::DEFAULT_DRAIN_TIMEOUT).await?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    for (session, arm) in [
+        ("baseline", ExperimentArm::Baseline),
+        ("variant", ExperimentArm::Variant),
+    ] {
+        let state = ExperimentState::Assigned {
+            label: "public-trial".into(),
+            arm,
+        };
+        let mut initializer = SessionInitializer::named("plain", Default::default())
+            .with_experiment_state(state.clone())?;
+        let patch = serde_json::from_value(
+            json!({"properties":{"set":[{"name":"experiment","value":"old custom text"}]}}),
+        )?;
+        apply_to_initializer(&mut initializer, &patch)?;
+        fixture
+            .store
+            .create(&SessionMetadata::new(session, initializer))
+            .await?
+            .expect("fresh session");
+        for declaration in [true, false] {
+            fixture._sandbox.write_agent_with_front_matter("plain", if declaration { "model: openai:gpt-4o\nexperiment:\n  label: public-trial\n  patches: '.temperature = 0.2'" } else { "model: openai:gpt-4o" }, "You are plain.");
+            assert_eq!(
+                harnx_runtime::config::agent::load(
+                    &harnx_core::config_paths::config_dir().join("agents/plain.md")
+                )?
+                .experiment()
+                .is_some(),
+                declaration
+            );
+            let response = client
+                .get(format!(
+                    "http://{address}/v1/agents/plain/sessions/{session}/metadata"
+                ))
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let view: serde_json::Value = response.json().await?;
+            assert_eq!(
+                view["extensions"][SESSION_PROPERTIES_NAMESPACE]["_experiment"],
+                json!({"value": state, "inherit": true}),
+                "{view}"
+            );
+            assert_eq!(
+                view["extensions"][SESSION_PROPERTIES_NAMESPACE]["experiment"]["value"],
+                "old custom text"
+            );
+            assert!(
+                view.get("experiment").is_none(),
+                "no new top-level schema field"
+            );
+        }
+    }
+    handle.shutdown().await?;
+    Ok(())
+}

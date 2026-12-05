@@ -42,6 +42,58 @@ pub(super) const DEFAULT_BUSY_WAIT_MAX: Duration = Duration::from_secs(6 * 60 * 
 /// the same session fall back to a delayed NAK.
 pub(super) const DEFAULT_BUSY_WAITER_CAPACITY: usize = 4;
 
+/// One-shot deterministic pause gate for activation tests: when `armed`,
+/// notifies `reached` once and waits for `resume` (or worker shutdown).
+#[derive(Debug, Default)]
+pub struct ActivationPause {
+    pub armed: std::sync::atomic::AtomicBool,
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+impl ActivationPause {
+    // qual:test_helper
+    pub fn armed() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+/// Blocks listener task destruction until the test releases (or drops) its sender.
+/// The sender stays test-owned so an early test failure cannot strand destruction.
+#[derive(Debug)]
+pub struct ControlListenerDropGate {
+    armed: std::sync::atomic::AtomicBool,
+    pub reached: tokio::sync::Notify,
+    resume: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ControlListenerDropGate {
+    // qual:test_helper
+    pub fn armed() -> (std::sync::Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (resume, receiver) = std::sync::mpsc::channel();
+        (
+            std::sync::Arc::new(Self {
+                armed: std::sync::atomic::AtomicBool::new(true),
+                reached: tokio::sync::Notify::new(),
+                resume: parking_lot::Mutex::new(receiver),
+            }),
+            resume,
+        )
+    }
+
+    pub(super) fn block_destruction(&self) {
+        if !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.reached.notify_one();
+        let _ = self.resume.lock().recv();
+    }
+}
+
 /// Fault injection seams for broker-backed activation tests. Nothing in
 /// production sets these; the claim chain only reads them at the marked
 /// points so tests can exercise error paths deterministically.
@@ -68,6 +120,26 @@ pub struct ActivationFaults {
     /// Holds a waiter's shutdown disposition flush open forever, so the
     /// shutdown settle timeout must abort and join the waiter.
     pub stall_shutdown_flush: std::sync::atomic::AtomicBool,
+    /// Pauses after `prepare_activation_control` subscribes and flushes the
+    /// control listener, before preparation reads metadata or settles enrollment.
+    pub after_control: Option<std::sync::Arc<ActivationPause>>,
+    /// Blocks actual listener task destruction, not the cleanup caller.
+    pub control_listener_drop: Option<std::sync::Arc<ControlListenerDropGate>>,
+    /// Pauses after `prepare_activation_agent` finishes, before
+    /// `prepare_session_services` demands tool servers.
+    pub after_agent_prepare: Option<std::sync::Arc<ActivationPause>>,
+    /// Pauses on preparation failure after stopping/awaiting the control
+    /// listener and releasing the lease, before NAK or termination.
+    pub after_preparation_cleanup: Option<std::sync::Arc<ActivationPause>>,
+}
+
+#[derive(Clone)]
+pub(super) struct TestServerLauncher(std::sync::Arc<dyn super::server_reconciler::ServerLauncher>);
+
+impl std::fmt::Debug for TestServerLauncher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TestServerLauncher(..)")
+    }
 }
 
 /// Live view of the busy-waiter registry for broker-backed tests: how many
@@ -111,8 +183,11 @@ pub struct WorkerDaemonConfig {
     pub(super) activation_faults: Option<std::sync::Arc<ActivationFaults>>,
     /// Test-only busy-waiter registry view (see `BusyWaiterProbe`).
     pub(super) busy_waiter_probe: Option<std::sync::Arc<BusyWaiterProbe>>,
+    /// Test-only tool-server launcher override for `ServerReconciler`.
+    pub(super) server_launcher: Option<TestServerLauncher>,
 }
 
+// qual:allow(dry, boilerplate) reason: "small explicit test-option builders match existing daemon configuration API without a new derive dependency"
 impl WorkerDaemonConfig {
     /// Shared construction for the public entry points: everything except the
     /// connection/activation-routing choices is the same for every worker.
@@ -136,6 +211,7 @@ impl WorkerDaemonConfig {
             tool_server_linger: Duration::from_secs(60),
             activation_faults: None,
             busy_waiter_probe: None,
+            server_launcher: None,
         }
     }
 
@@ -238,6 +314,14 @@ impl WorkerDaemonConfig {
         self.busy_waiter_probe.clone()
     }
 
+    pub(super) fn server_launcher(
+        &self,
+    ) -> Option<std::sync::Arc<dyn super::server_reconciler::ServerLauncher>> {
+        self.server_launcher
+            .as_ref()
+            .map(|wrapped| wrapped.0.clone())
+    }
+
     /// Wires test-only fault seams into the claim chain.
     #[doc(hidden)]
     pub fn with_activation_faults_for_test(
@@ -255,6 +339,17 @@ impl WorkerDaemonConfig {
         probe: std::sync::Arc<BusyWaiterProbe>,
     ) -> Self {
         self.busy_waiter_probe = Some(probe);
+        self
+    }
+
+    /// Overrides tool-server process spawning in `ServerReconciler` for tests.
+    #[doc(hidden)]
+    // qual:test_helper
+    pub fn with_server_launcher_for_test(
+        mut self,
+        launcher: std::sync::Arc<dyn super::server_reconciler::ServerLauncher>,
+    ) -> Self {
+        self.server_launcher = Some(TestServerLauncher(launcher));
         self
     }
 }

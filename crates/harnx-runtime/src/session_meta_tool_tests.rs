@@ -193,6 +193,7 @@ async fn write_applies_the_change_and_returns_the_new_view() {
     assert_eq!(
         view["properties"],
         json!({
+            "_experiment": {"value": {"state": "pending"}, "inherit": false},
             "github_owner_repo": {"value": "dobesv/harnx", "inherit": true},
             "github_pull_request": {"value": 2300, "inherit": true},
             "customer": {"value": "acme", "inherit": true},
@@ -223,7 +224,7 @@ async fn write_reports_bad_arguments_as_recoverable_errors() {
     let read = call(&provider, READ_TOOL_NAME, json!({})).await.unwrap();
     assert_eq!(
         read["properties"],
-        json!({}),
+        json!({"_experiment": {"value": {"state": "pending"}, "inherit": false}}),
         "a rejected change writes nothing"
     );
 }
@@ -295,5 +296,40 @@ async fn metadata_providers_preserve_text_and_opt_into_schema_matching_objects()
                 text_only = Some(text.to_string());
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn experiment_read_tool_exposes_both_arms_separately_from_writable_custom_text() {
+    use crate::nats_session_metadata::{ExperimentArm, ExperimentState};
+    for arm in [ExperimentArm::Baseline, ExperimentArm::Variant] {
+        let state = ExperimentState::Assigned {
+            label: "trial".into(),
+            arm,
+        };
+        let metadata = SessionMetadata::new(
+            "abc123",
+            SessionInitializer::named("helper", Default::default())
+                .with_experiment_state(state.clone())
+                .unwrap(),
+        );
+        let provider = provider_for(metadata);
+        call(
+            &provider,
+            WRITE_TOOL_NAME,
+            json!({"set":[{"name":"experiment","value":"old custom text"}]}),
+        )
+        .await
+        .unwrap();
+        let view = call(&provider, READ_TOOL_NAME, json!({})).await.unwrap();
+        assert_eq!(
+            view["properties"]["_experiment"],
+            json!({"value":state,"inherit":true})
+        );
+        assert_eq!(view["properties"]["experiment"]["value"], "old custom text");
+        assert!(view.get("experiment").is_none());
+        meta_output_validator()
+            .validate(&view)
+            .expect("existing output schema admits internal properties");
     }
 }

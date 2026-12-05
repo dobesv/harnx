@@ -68,6 +68,10 @@ configured cluster.
 The source session keeps its agent configuration, history, hooks, persistence
 backend, and lease. The target's normal activation independently loads its
 metadata, acquires its lease, reconciles its hooks, and drains the queued turn.
+Handoffs do not inherit the source session's experiment cohort: a new target
+starts as an ordinary `pending` root session and enrolls independently for the
+target agent's `experiment` declaration, while an existing target keeps its
+existing state (see [Sub-Agent Inheritance and Agent Handoffs](experiments.md#sub-agent-inheritance-and-agent-handoffs)).
 Web and TUI clients follow the confirmed target; one-shot CLI output reports the
 handoff without automatically following it.
 

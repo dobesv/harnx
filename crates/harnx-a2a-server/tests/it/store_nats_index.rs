@@ -565,16 +565,17 @@ async fn store_index_stale_cleanup_fences() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_index_size_limit_clear_error_does_not_write_task() -> Result<()> {
-    let (_broker, metadata) = start_small_store(512).await?;
+    let (_broker, metadata) = start_small_store(1024).await?;
     let store = A2aStore::new(metadata.clone());
     let export = export("pkg/agent");
     let local_id = "size-limit-ctx";
     let key = bind(&metadata, &store, &export, local_id).await?;
 
-    // Fill compact index near the configured 512-byte limit.
+    // Leave room for session metadata (including protected properties), then fill
+    // the compact index near the configured 1024-byte limit.
     let now = Utc::now();
     let mut index = TaskIndex::new();
-    for i in 0..3 {
+    for i in 0..7 {
         index.add(TaskIndexEntry::new(
             format!("{local_id}.existing-task-{i}"),
             IndexState::Completed,
@@ -583,7 +584,7 @@ async fn store_index_size_limit_clear_error_does_not_write_task() -> Result<()> 
     }
     metadata.put_a2a_task_index(&key, &index, None).await?;
 
-    // Creating a new task will exceed 512 bytes
+    // Creating a new task will exceed 1024 bytes.
     let task_id = new_task_id(local_id);
     let seed = submitted_seed(&task_id, local_id, now);
 

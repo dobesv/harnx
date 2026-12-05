@@ -19,6 +19,9 @@ pub use admission::{
 };
 mod child_patch;
 mod execution_context;
+mod experiment;
+pub use experiment::experiment_state;
+pub use harnx_core::agent_config::{ExperimentArm, ExperimentState};
 mod initializer;
 mod model;
 mod read_state;
@@ -52,9 +55,9 @@ pub use run_limits::{
 pub use session_properties::{
     property_definition, session_properties, user_principals, Inheritance, PropertyAssignment,
     PropertyDefinition, PropertySource, SessionProperties, SessionPropertiesUpdate,
-    SessionProperty, CUSTOM_PROPERTIES_MAX, LABELS_PROPERTY, PROPERTY_DEFINITIONS,
-    SESSION_LABELS_MAX, SESSION_PROPERTIES_NAMESPACE, USER_PRINCIPALS_PROPERTY,
-    WEB_SESSION_URL_PROPERTY,
+    SessionProperty, CUSTOM_PROPERTIES_MAX, EXPERIMENT_PROPERTY, LABELS_PROPERTY,
+    PROPERTY_DEFINITIONS, SESSION_LABELS_MAX, SESSION_PROPERTIES_NAMESPACE,
+    USER_PRINCIPALS_PROPERTY, WEB_SESSION_URL_PROPERTY,
 };
 pub use store::{
     a2a_message_key, a2a_session_prefix, a2a_task_index_key, a2a_task_key, a2a_tasks_prefix,

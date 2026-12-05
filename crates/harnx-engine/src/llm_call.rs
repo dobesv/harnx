@@ -17,6 +17,7 @@
 //! Counters are recorded as `i64`. `tracing-opentelemetry` exports `u32` and
 //! `u64` span fields as string attributes, which trace backends can't sum.
 
+use harnx_core::agent_config::{ExperimentArm, ExperimentTelemetry};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -68,6 +69,7 @@ pub struct LlmCallScope {
     purpose: LlmCallPurpose,
     session_id: Option<String>,
     agent_name: Option<String>,
+    experiment: Option<ExperimentTelemetry>,
     attempts: AtomicU32,
     finished: AtomicBool,
     span: tracing::Span,
@@ -79,6 +81,17 @@ impl LlmCallScope {
         session_id: Option<String>,
         agent_name: Option<String>,
     ) -> Arc<Self> {
+        Self::new_with_experiment(purpose, session_id, agent_name, None)
+    }
+
+    /// Open a logical call with the active session's assignment, independently
+    /// of the helper agent/model used for accounting.
+    pub fn new_with_experiment(
+        purpose: LlmCallPurpose,
+        session_id: Option<String>,
+        agent_name: Option<String>,
+        experiment: Option<ExperimentTelemetry>,
+    ) -> Arc<Self> {
         let call_id = uuid::Uuid::new_v4().to_string();
         let span = tracing::info_span!(
             "llm_call",
@@ -87,17 +100,22 @@ impl LlmCallScope {
             harnx.llm.call.purpose = purpose.0,
             harnx.session.id = session_id.as_deref(),
             harnx.agent.name = agent_name.as_deref(),
+            harnx.experiment.label = tracing::field::Empty,
+            harnx.experiment.arm = tracing::field::Empty,
+            harnx.experiment.applied = tracing::field::Empty,
             harnx.llm.call.attempts = tracing::field::Empty,
             harnx.llm.outcome = tracing::field::Empty,
             harnx.gen_ai.model.id = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             otel.status_description = tracing::field::Empty,
         );
+        record_experiment(&span, experiment.as_ref());
         Arc::new(Self {
             call_id,
             purpose,
             session_id,
             agent_name,
+            experiment,
             attempts: AtomicU32::new(0),
             finished: AtomicBool::new(false),
             span,
@@ -164,6 +182,22 @@ impl Drop for LlmCallScope {
     }
 }
 
+/// Record assignment on a span that declares all three experiment fields.
+/// Unenrolled sessions omit the fields instead of exporting an empty cohort.
+pub fn record_experiment(span: &tracing::Span, experiment: Option<&ExperimentTelemetry>) {
+    if let Some(experiment) = experiment {
+        span.record("harnx.experiment.label", experiment.label.as_str());
+        span.record(
+            "harnx.experiment.arm",
+            match experiment.arm {
+                ExperimentArm::Baseline => "baseline",
+                ExperimentArm::Variant => "variant",
+            },
+        );
+        span.record("harnx.experiment.applied", experiment.applied);
+    }
+}
+
 /// The identity a provider request records on its `llm_request` span.
 pub(crate) struct AttemptIdentity {
     pub call: Arc<LlmCallScope>,
@@ -185,6 +219,7 @@ impl AttemptIdentity {
     }
 
     pub(crate) fn record(&self, span: &tracing::Span) {
+        record_experiment(span, self.call.experiment.as_ref());
         span.record("harnx.llm.call.id", self.call.call_id.as_str());
         span.record("harnx.llm.call.purpose", self.call.purpose.0);
         span.record("harnx.llm.attempt", i64::from(self.attempt));

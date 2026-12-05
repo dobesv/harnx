@@ -315,3 +315,125 @@ fn turn_records_its_input_messages_when_capture_is_on() {
         .as_str();
     assert!(messages.contains("SENTINEL-TURN-PROMPT"), "{messages}");
 }
+
+#[test]
+fn experiment_turn_and_request_exports_follow_assigned_not_current_definition() {
+    use harnx_core::agent_config::{ExperimentArm, ExperimentState};
+    harnx_core::require_nextest();
+    let cases = [
+        (Some("trial"), Some(ExperimentArm::Baseline), false),
+        (Some("trial"), Some(ExperimentArm::Variant), true),
+        (None, Some(ExperimentArm::Baseline), false),
+        (None, Some(ExperimentArm::Variant), false),
+        (Some("different"), Some(ExperimentArm::Baseline), false),
+        (Some("different"), Some(ExperimentArm::Variant), false),
+    ];
+    let spans = traced(async {
+        for (definition, arm, _) in cases {
+            let state = arm.map(|arm| ExperimentState::Assigned {
+                label: "trial".into(),
+                arm,
+            });
+            run_experiment_turn(definition, state.as_ref()).await;
+        }
+        for state in [
+            Some(ExperimentState::Pending),
+            Some(ExperimentState::None),
+            None,
+        ] {
+            run_experiment_turn(Some("trial"), state.as_ref()).await;
+        }
+    });
+    let turns: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "invoke_agent coder")
+        .collect();
+    assert_eq!(turns.len(), 9);
+    for (index, turn) in turns.iter().enumerate() {
+        let call = spans
+            .iter()
+            .find(|s| s.name == "llm_call" && s.parent_span_id == turn.span_context.span_id())
+            .unwrap();
+        let request = spans
+            .iter()
+            .find(|s| s.parent_span_id == call.span_context.span_id())
+            .unwrap();
+        for span in [*turn, call, request] {
+            assert_experiment_attributes(
+                span,
+                cases
+                    .get(index)
+                    .map(|(_, arm, applied)| (arm.unwrap(), *applied)),
+            );
+        }
+        assert_attribute(request, "harnx.agent.name", "coder");
+        assert_attribute(
+            request,
+            "harnx.gen_ai.model.id",
+            priced_metrics_model().id(),
+        );
+    }
+}
+
+async fn run_experiment_turn(
+    definition: Option<&str>,
+    state: Option<&harnx_core::agent_config::ExperimentState>,
+) {
+    let model = priced_metrics_model();
+    let markdown = definition.map(|label| format!("---\nexperiment:\n  label: {label}\n  patches: '.temperature = 0.2'\n---\nYou write code.")).unwrap_or_else(|| "You write code.".into());
+    let mut agent = Agent::new(AgentConfig::from_markdown("coder", &markdown).unwrap());
+    agent.set_model(model.clone());
+    let mut config = Config {
+        data: harnx_core::config_data::ConfigData {
+            stream: false,
+            ..Default::default()
+        },
+        model: model.clone(),
+        agent: Some(agent),
+        ..Default::default()
+    };
+    config
+        .apply_session_agent_treatment(&Default::default(), &Default::default(), state)
+        .unwrap();
+    let (config, _) = session_config(config);
+    let mock = Arc::new(
+        MockClient::builder()
+            .model(model)
+            .add_turn(metrics_mock_turn("done", None, (1, 1, 0, 0)))
+            .build(),
+    );
+    let _guard = TestStateGuard::new(Some(mock)).await;
+    let ctx = metrics_loop_context(config);
+    let input = crate::config::input::from_str(&ctx.config, "work", None);
+    run_agent_loop(&ctx, input).await.unwrap();
+}
+
+fn assert_experiment_attributes(
+    span: &SpanData,
+    expected: Option<(harnx_core::agent_config::ExperimentArm, bool)>,
+) {
+    use harnx_core::agent_config::ExperimentArm;
+    if let Some((arm, applied)) = expected {
+        assert_attribute(span, "harnx.experiment.label", "trial");
+        assert_attribute(
+            span,
+            "harnx.experiment.arm",
+            match arm {
+                ExperimentArm::Baseline => "baseline",
+                ExperimentArm::Variant => "variant",
+            },
+        );
+        assert_attribute(span, "harnx.experiment.applied", applied);
+    } else {
+        for key in [
+            "harnx.experiment.label",
+            "harnx.experiment.arm",
+            "harnx.experiment.applied",
+        ] {
+            assert!(
+                attribute(span, key).is_none(),
+                "unexpected {key}: {span:#?}"
+            );
+        }
+    }
+}

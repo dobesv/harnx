@@ -154,7 +154,20 @@ pub struct SessionMetadata {
 }
 
 impl SessionMetadata {
-    pub fn new(session_id: impl Into<String>, initializer: SessionInitializer) -> Self {
+    pub fn new(session_id: impl Into<String>, mut initializer: SessionInitializer) -> Self {
+        // Eligibility belongs in the first canonical record. A trusted child
+        // initializer can supply terminal state before this root default runs.
+        if initializer
+            .properties
+            .get(super::EXPERIMENT_PROPERTY)
+            .is_none()
+        {
+            initializer.properties.put(
+                super::EXPERIMENT_PROPERTY,
+                serde_json::json!({"state": "pending"}),
+                Some(false),
+            );
+        }
         let mut extensions = BTreeMap::new();
         if !initializer.tool_context.is_empty() {
             extensions.insert(
@@ -223,6 +236,7 @@ impl SessionMetadata {
         self.agent.validate()?;
         validate_extensions(&self.extensions)?;
         super::tool_context(self)?;
+        super::experiment_state(self)?;
         Ok(())
     }
 

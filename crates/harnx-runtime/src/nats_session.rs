@@ -769,6 +769,29 @@ impl NatsSession {
         config: NatsSessionConfig,
         connections: NatsSessionConnections,
     ) -> Result<(Self, SessionMetadataClaim)> {
+        Self::new_with_resolved_options_initializer(
+            config,
+            connections,
+            |initializer| std::future::ready(Ok(initializer)),
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// Finalize creation state only after canonical existence checks. Existing
+    /// sessions and race winners keep their metadata and skip preparation.
+    /// Verify caller-specific creation claims before repairing activity or opening
+    /// a creation-capable transcript, including winners recovered after errors.
+    pub(crate) async fn new_with_resolved_options_initializer<F, Fut>(
+        config: NatsSessionConfig,
+        connections: NatsSessionConnections,
+        prepare: F,
+        verify_claim: impl FnOnce(&SessionMetadataClaim, &str) -> Result<()>,
+    ) -> Result<(Self, SessionMetadataClaim)>
+    where
+        F: FnOnce(SessionInitializer) -> Fut,
+        Fut: std::future::Future<Output = Result<SessionInitializer>>,
+    {
         let NatsSessionConnections {
             replicas,
             client,
@@ -789,8 +812,10 @@ impl NatsSession {
             &metadata_transcript,
             &session_id,
             &config.initializer,
+            prepare,
         )
         .await?;
+        verify_claim(&claim, &session_id)?;
         enforce_claim(&metadata_store, &session_id, &claim).await?;
 
         open_explicit_transcript(&config, metadata_transcript, replicas).await?;
