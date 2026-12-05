@@ -4,6 +4,9 @@
 use super::{EntryDescriptor, EntryKind, ReplayPlan};
 use std::{io, mem::size_of};
 
+#[cfg(test)]
+mod tests;
+
 impl EntryDescriptor {
     fn dynamic_bytes(&self) -> usize {
         self.generated.message.capacity()

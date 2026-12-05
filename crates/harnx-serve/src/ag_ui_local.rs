@@ -96,7 +96,7 @@ pub(crate) fn same_incarnation(
                 && old.metadata_created_at == new.metadata_created_at
                 && (old.stream_created_at.is_none()
                     || old.stream_created_at == new.stream_created_at),
-            "Local observer incarnation changed"
+            harnx_runtime::nats_session_log::ObserverIdentityLost::SessionChanged
         );
     }
     Ok(())

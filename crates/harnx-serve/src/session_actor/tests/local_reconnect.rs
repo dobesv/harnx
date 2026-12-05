@@ -1,18 +1,5 @@
 use super::*;
 
-async fn http_server(config: &Config, registry: SessionRegistry) -> (crate::ServerHandle, String) {
-    let global = Arc::new(harnx_runtime::config::ConfigLock::new(config.clone()));
-    let mut server = crate::Server::new(&global, std::path::PathBuf::from("web-assets"));
-    server.session_registry = registry;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let serving = Arc::new(server)
-        .run(listener, crate::DEFAULT_DRAIN_TIMEOUT)
-        .await
-        .unwrap();
-    (serving, base)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn promptless_http_reconnect_follows_real_worker_and_disconnect_does_not_cancel() {
     harnx_core::require_nextest();

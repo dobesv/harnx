@@ -91,3 +91,6 @@ async fn observed_compact_skip(
     let entry = plan.reader().read_descriptor(row).await?;
     Ok(decide_compact_submit(&[(row.source.sequence(), entry)]))
 }
+
+#[cfg(test)]
+mod tests;

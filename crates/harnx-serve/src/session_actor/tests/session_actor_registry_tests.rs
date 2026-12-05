@@ -258,6 +258,7 @@ async fn reap_predicate_rejects_buffered_mailbox_commands() {
         reap_deadline: Some(Instant::now() - Duration::from_millis(1)),
         history_warnings: Vec::new(),
         observer: None,
+        identity_lost: false,
         worker_active: false,
         web_address: Default::default(),
         actor_config: SessionActorConfig {

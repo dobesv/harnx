@@ -17,7 +17,7 @@ async fn subscribe(handle: &SessionHandle) -> SubscribeResult {
     response.await.unwrap()
 }
 
-fn response(
+pub(super) fn response(
     output: crate::sse_output::OutputStream,
     guard: crate::ag_ui::SharedLiveStreamGuard,
 ) -> crate::AppResponse {
@@ -32,7 +32,7 @@ fn response(
     .unwrap()
 }
 
-async fn frames(response: crate::AppResponse) -> Vec<serde_json::Value> {
+pub(super) async fn frames(response: crate::AppResponse) -> Vec<serde_json::Value> {
     let bytes = tokio::time::timeout(Duration::from_secs(10), response.into_body().collect())
         .await
         .unwrap()
@@ -46,7 +46,7 @@ async fn frames(response: crate::AppResponse) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn terminal() -> Event {
+pub(super) fn terminal() -> Event {
     serde_json::from_value(serde_json::json!({
         "type": "RUN_FINISHED", "threadId": uuid::Uuid::nil(), "runId": uuid::Uuid::nil()
     }))

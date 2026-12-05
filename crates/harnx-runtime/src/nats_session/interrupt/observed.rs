@@ -4,67 +4,9 @@ use super::{
 };
 use anyhow::{Context, Result};
 
-impl NatsSession {
-    /// Session-wide serve stop. Conflicts rediscover descriptors, never an
-    /// unbounded payload suffix, and every attempt retains the actor's pin.
-    pub async fn interrupt_observed_session(
-        &self,
-        expected: Option<&crate::nats_session_log::ObserverCut>,
-        reason: &str,
-    ) -> Result<InterruptOutcome> {
-        let reader = if let Some(expected) = expected {
-            expected.validate().await?;
-            anyhow::ensure!(
-                expected.identity().storage_key == self.storage_key,
-                "observer belongs to another session"
-            );
-            expected.durable_observer()
-        } else {
-            // A headless cancel may be the first command sent to this actor.
-            // Capture its authorized incarnation without hydrating a Session.
-            Box::pin(self.observer_plan())
-                .await?
-                .cut()
-                .durable_observer()
-        };
-        let mut session = self.clone();
-        session.observer_admission = Some(std::sync::Arc::new(tokio::sync::Mutex::new(reader)));
-        tokio::time::timeout(INTERRUPT_APPEND_TIMEOUT, async {
-            let request = InterruptRequest {
-                session_id: self.storage_key.clone(), cluster: self.config.cluster.clone(),
-                replicas: self.attachment_replicas, cancellation_id: uuid::Uuid::now_v7().to_string(),
-                requested_by: self.requester_label(), reason: reason.into(),
-            };
-            let log = NatsSessionLog::new(self.jetstream.clone(), &self.storage_key);
-            let mut plan = Box::pin(session.observer_plan()).await?;
-            let window_start = plan.raw().last().map_or(0, |row| row.source.sequence());
-            for _ in 0..MAX_CAS_ATTEMPTS {
-                let window = &plan.raw()[plan.raw().partition_point(|row| row.source.sequence() < window_start)..];
-                if let Some(outcome) = decide_observed_window(window) {
-                    return Ok(outcome);
-                }
-                let tail = plan.cut().upper_sequence();
-                plan.cut().validate().await?;
-                let entry = SessionLogEntry::cancel_request(request.cancellation_id.clone(), request.requested_by.clone());
-                if let Some(cancel_seq) = log.try_append_fenced(&entry, tail, &request.cancellation_id).await? {
-                    announce(&self.jetstream, &self.client, &self.config.activation_route, Accepted::new(&request, cancel_seq), true);
-                    return Ok(InterruptOutcome::Accepted { cancel_seq });
-                }
-                let newer = Box::pin(session.observer_plan()).await?;
-                let mut reader = newer.reader();
-                for row in newer.raw().iter().filter(|row| row.source.sequence() > tail && matches!(row.kind, crate::observer_replay::EntryKind::Cancel)) {
-                    if matches!(reader.read_descriptor(row).await?, SessionLogEntry::Cancel { cancellation_id: Some(id), .. } if id == request.cancellation_id) {
-                        let cancel_seq = row.source.sequence();
-                        announce(&self.jetstream, &self.client, &self.config.activation_route, Accepted::new(&request, cancel_seq), true);
-                        return Ok(InterruptOutcome::Accepted { cancel_seq });
-                    }
-                }
-                plan = newer;
-            }
-            anyhow::bail!("session log tail kept moving; interrupt not appended after {MAX_CAS_ATTEMPTS} attempts")
-        }).await.context("timed out appending the interrupt; retry")?
-    }
+mod session;
 
+impl NatsSession {
     /// Serve's invocation-scoped stop uses the same admission head and CAS
     /// fence as the legacy stop, but keeps payloads in the durable log.
     // qual:allow(complexity, max_cognitive=22) reason: "CAS retry preserves terminal, parked and timeout precedence before appending cancellation."
@@ -112,7 +54,9 @@ impl NatsSession {
                     announce(&self.jetstream, &self.client, &self.config.activation_route, Accepted::new(&request, cancel_seq), false);
                     return Ok(InterruptOutcome::Accepted { cancel_seq });
                 }
-                let newer = Box::pin(self.observer_plan()).await?;
+                let mut newer = plan;
+                let cut = newer.cut().durable_observer().capture_cut().await?;
+                Box::pin(newer.advance(cut)).await?;
                 let mut reader = newer.reader();
                 for row in newer.raw().iter().filter(|row| row.source.sequence() > tail && matches!(row.kind, EntryKind::Cancel)) {
                     if matches!(reader.read_descriptor(row).await?, SessionLogEntry::Cancel { cancellation_id: Some(id), .. } if id == request.cancellation_id) {
@@ -126,32 +70,4 @@ impl NatsSession {
             anyhow::bail!("session log tail kept moving; interrupt not appended after {MAX_CAS_ATTEMPTS} attempts")
         }).await.context("invocation cancellation unconfirmed; external cleanup unknown")?
     }
-}
-
-fn decide_observed_window(
-    window: &[crate::observer_replay::EntryDescriptor],
-) -> Option<InterruptOutcome> {
-    use crate::observer_replay::EntryKind;
-    if window.is_empty() {
-        return Some(InterruptOutcome::Idle);
-    }
-    let terminal = window.iter().rposition(|row| {
-        matches!(
-            row.kind,
-            EntryKind::Cancel | EntryKind::Error | EntryKind::TurnEnd { .. }
-        )
-    })?;
-    if window[terminal + 1..]
-        .iter()
-        .any(|row| matches!(&row.kind, EntryKind::Message { role, .. } if role.is_user()))
-    {
-        return None;
-    }
-    Some(if matches!(window[terminal].kind, EntryKind::Cancel) {
-        InterruptOutcome::AlreadyInterrupted {
-            cancel_seq: window[terminal].source.sequence(),
-        }
-    } else {
-        InterruptOutcome::Idle
-    })
 }

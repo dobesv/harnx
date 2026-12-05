@@ -1,4 +1,5 @@
 use super::*;
+use harnx_runtime::nats_session_log::ObserverIdentityLost;
 
 impl SessionActor {
     pub(super) async fn subscription(&self) -> SubscribeResult {
@@ -17,6 +18,62 @@ impl SessionActor {
             result.snapshot = self.injected_history_snapshot().await;
         }
         result
+    }
+
+    pub(super) async fn reply_to_subscription(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<SubscribeResult>,
+        events: crate::local_events::LocalEventReceiver,
+        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+    ) {
+        match self.identity_lost {
+            true => self.answer_retired_subscription(reply).await,
+            false => {
+                self.answer_current_subscription(reply, events, reap_sleep)
+                    .await
+            }
+        }
+    }
+
+    async fn answer_retired_subscription(
+        &self,
+        reply: tokio::sync::oneshot::Sender<SubscribeResult>,
+    ) {
+        let mut subscription = self.subscription().await;
+        subscription.observer_error = Some("Session identity lost; attach again".into());
+        let _ = reply.send(subscription);
+    }
+
+    async fn answer_current_subscription(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<SubscribeResult>,
+        events: crate::local_events::LocalEventReceiver,
+        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+    ) {
+        self.republish_pending_activation().await;
+        let observer_error = Box::pin(self.follow_external_work(reap_sleep))
+            .await
+            .err()
+            .map(|error| format!("Failed to follow session: {error:#}"));
+        let mut subscription = self.subscription().await;
+        subscription.observer_error = observer_error;
+        subscription.events = events;
+        let _ = reply.send(subscription);
+    }
+
+    pub(super) async fn answer_observe(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<SubscribeResult>,
+    ) {
+        self.refresh_history_snapshot().await;
+        let _ = reply.send(self.subscription().await);
+    }
+
+    pub(super) fn publish_attachment_metadata(&self) {
+        if let Some(observer) = &self.observer {
+            self.broadcast_tx
+                .output(LocalEvent::Attachments(observer.clone()))
+        }
     }
 
     pub(super) async fn injected_history_snapshot(&self) -> HistorySnapshot {
@@ -39,7 +96,20 @@ impl SessionActor {
     }
 
     pub(super) async fn refresh_history_snapshot(&mut self) {
-        let loaded = self.load_history_snapshot().await;
+        match self.identity_lost {
+            true => {}
+            false => self.refresh_attached_history().await,
+        }
+    }
+
+    async fn refresh_attached_history(&mut self) {
+        match self.load_history_snapshot().await {
+            Ok(loaded) => self.apply_loaded_history(loaded),
+            Err(error) => self.handle_history_refresh_error(error),
+        }
+    }
+
+    fn apply_loaded_history(&mut self, loaded: LoadedHistorySnapshot) {
         if self.active_run.is_none() && !matches!(self.state, SessionState::Interrupting) {
             self.state = loaded.state.unwrap_or(SessionState::Idle);
         }
@@ -51,44 +121,103 @@ impl SessionActor {
         self.history_warnings = loaded.warnings;
     }
 
-    // qual:allow(dry, boilerplate) reason: "Successful load and failed-refresh preservation construct different states; neither is a base for the other."
-    async fn load_history_snapshot(&self) -> LoadedHistorySnapshot {
-        if self.actor_config.call_fn.is_some() {
-            return LoadedHistorySnapshot::default();
+    // qual:allow(coupling, deh) reason: "Classify typed anyhow errors at the observer boundary: missing never-attached metadata is recoverable; other identity loss retires the actor."
+    fn handle_history_refresh_error(&mut self, error: anyhow::Error) {
+        match (
+            self.observer.is_none(),
+            error.downcast_ref::<ObserverIdentityLost>(),
+        ) {
+            (true, Some(ObserverIdentityLost::SessionMissing)) => self.reset_unattached_history(),
+            (_, Some(_)) => self.retire_identity(),
+            (_, None) => self.warn_history_read_error(error),
         }
-        let result = async {
-            if let Some(previous) = &self.observer {
-                previous.replay.cut().validate().await?;
-            }
-            let observer = Arc::new(
-                LocalObserver::load(&self.actor_config.base_config, &self.key, None).await?,
-            );
-            if let Some(previous) = &self.observer {
-                previous.replay.cut().validate().await?;
-            }
-            crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
-            let state = observer.state(self.lease_acquisition_timeout()).await?;
-            let warnings = observer.warnings(self.key.session());
-            Ok::<_, anyhow::Error>(LoadedHistorySnapshot {
-                observer: Some(observer),
-                state: Some(state),
-                warnings,
-            })
+    }
+
+    fn reset_unattached_history(&mut self) {
+        // A never-attached actor has no old generation to retire.
+        if self.active_run.is_none() {
+            self.state = SessionState::Idle;
         }
-        .await;
-        match result {
-            Ok(loaded) => loaded,
-            Err(error) if self.observer.is_none() && error.to_string().contains("Not Found") => {
-                Default::default()
+        self.history_warnings.clear();
+        self.worker_active = false;
+    }
+
+    fn warn_history_read_error(&mut self, error: anyhow::Error) {
+        // An outage or failed presentation doesn't prove identity loss.
+        self.history_warnings = vec![format!("Failed to load session history: {error:#}")];
+    }
+
+    fn retire_identity(&mut self) {
+        self.identity_lost = true;
+        self.observer = None;
+        self.worker_active = false;
+        self.history_warnings.clear();
+        self.pending.clear();
+        self.state = SessionState::Idle;
+        // Close admission immediately, including handles already handed out.
+        // An active execution task still settles normally; don't abort it.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+        self.deregister();
+    }
+
+    pub(super) async fn answer_get(&mut self, reply: tokio::sync::oneshot::Sender<SessionInfo>) {
+        self.refresh_history_snapshot().await;
+        let info = self.session_info().await;
+        // Materialization is fallible and can outlive the refresh's identity
+        // check. Never pair an invalidated transcript with cached pending state.
+        let info = match self.retire_if_identity_lost().await {
+            true => self.session_info().await,
+            false => info,
+        };
+        let _ = reply.send(info);
+    }
+
+    async fn retire_if_identity_lost(&mut self) -> bool {
+        if let Some(previous) = &self.observer {
+            if let Err(error) = previous.replay.cut().validate().await {
+                if error.is::<ObserverIdentityLost>() {
+                    self.retire_identity();
+                    return true;
+                }
             }
-            Err(error) => LoadedHistorySnapshot {
-                observer: self.observer.clone(),
-                state: Some(self.state.clone()),
-                warnings: vec![format!("Failed to load session history: {error:#}")],
-            },
+        }
+        false
+    }
+
+    async fn load_history_snapshot(&self) -> anyhow::Result<LoadedHistorySnapshot> {
+        match self.actor_config.call_fn.is_some() {
+            true => Ok(LoadedHistorySnapshot::default()),
+            false => self.load_observed_history().await,
+        }
+    }
+
+    async fn load_observed_history(&self) -> anyhow::Result<LoadedHistorySnapshot> {
+        self.validate_cached_history().await?;
+        let observer =
+            Arc::new(LocalObserver::load(&self.actor_config.base_config, &self.key, None).await?);
+        self.validate_cached_history().await?;
+        crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
+        let state = observer.state(self.lease_acquisition_timeout()).await?;
+        observer.replay.cut().validate().await?;
+        let warnings = observer.warnings(self.key.session());
+        Ok(LoadedHistorySnapshot {
+            observer: Some(observer),
+            state: Some(state),
+            warnings,
+        })
+    }
+
+    async fn validate_cached_history(&self) -> anyhow::Result<()> {
+        match &self.observer {
+            Some(previous) => previous.replay.cut().validate().await,
+            None => Ok(()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod incarnation_tests;

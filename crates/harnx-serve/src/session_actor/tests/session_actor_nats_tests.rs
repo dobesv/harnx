@@ -5,6 +5,8 @@ use harnx_runtime::config::LOCAL_CLUSTER_KEY;
 
 #[path = "local_reconnect.rs"]
 mod reconnect;
+#[path = "reconnect_dedup.rs"]
+mod reconnect_dedup;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_state_is_reconstructed_from_durable_hitl_entries() {
@@ -223,6 +225,19 @@ async fn reserve_session(config: &Config, agent: &str) -> String {
     Config::reserve_new_session_id(&scoped)
         .await
         .expect("reserve session")
+}
+
+async fn http_server(config: &Config, registry: SessionRegistry) -> (crate::ServerHandle, String) {
+    let global = Arc::new(harnx_runtime::config::ConfigLock::new(config.clone()));
+    let mut server = crate::Server::new(&global, std::path::PathBuf::from("web-assets"));
+    server.session_registry = registry;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let serving = Arc::new(server)
+        .run(listener, crate::DEFAULT_DRAIN_TIMEOUT)
+        .await
+        .unwrap();
+    (serving, base)
 }
 
 async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {

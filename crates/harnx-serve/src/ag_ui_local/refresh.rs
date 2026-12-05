@@ -112,16 +112,22 @@ impl LocalOutput {
         if let Some(observer) = &read.observer {
             same_incarnation(self.previous.as_deref(), observer).map_err(io::Error::other)?;
             preflight(observer).await.map_err(io::Error::other)?;
-            if let Ok(source) = observer.source() {
-                source
-                    .write(
-                        &self.writer,
-                        self.run.features,
-                        Some(self.delivery_guard.clone()),
-                    )
-                    .await
-                    .map_err(io::Error::other)?;
-            }
+            let source = observer.source().map_err(|error| {
+                io::Error::other(format!(
+                    "Failed to prepare snapshot during local lag recovery: {error:#}"
+                ))
+            })?;
+            source
+                .write(
+                    &self.writer,
+                    self.run.features,
+                    Some(self.delivery_guard.clone()),
+                )
+                .await
+                .map_err(io::Error::other)?;
+            // Queued bytes don't cover lost advisories until the complete
+            // replacement and its required companion cross the delivery owner.
+            self.writer.delivered().await?;
             self.accept_refresh(observer.clone());
             return Ok(());
         }
@@ -154,3 +160,6 @@ impl LocalOutput {
         self.previous = Some(read);
     }
 }
+
+#[cfg(test)]
+mod tests;

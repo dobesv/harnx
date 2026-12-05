@@ -233,3 +233,6 @@ impl LocalEventReceiver {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

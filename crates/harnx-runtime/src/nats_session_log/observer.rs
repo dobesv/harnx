@@ -12,6 +12,29 @@ use chrono::{DateTime, Utc};
 use harnx_core::session::SessionLogEntry;
 use tokio::time::timeout;
 
+/// Confirmed loss of an observer's authorized session identity, not a read outage.
+/// Callers must discard cached state rather than retry into a new incarnation.
+#[derive(Debug)]
+pub enum ObserverIdentityLost {
+    SessionMissing,
+    SessionChanged,
+    StreamChanged,
+}
+
+impl std::fmt::Display for ObserverIdentityLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SessionMissing => formatter.write_str("Not Found"),
+            Self::SessionChanged => formatter.write_str("Observer session incarnation changed"),
+            Self::StreamChanged => {
+                formatter.write_str("Observer stream disappeared or incarnation changed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ObserverIdentityLost {}
+
 /// Identity authorized at attachment, independent of mutable KV revisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObserverIdentity {
@@ -120,10 +143,10 @@ impl DurableObserver {
             .store
             .get(self.log.storage_key())
             .await?
-            .context("Not Found")?;
+            .ok_or(ObserverIdentityLost::SessionMissing)?;
         ensure!(
             record.metadata.created_at == self.identity.metadata_created_at,
-            "Observer session incarnation changed"
+            ObserverIdentityLost::SessionChanged
         );
         Ok(())
     }
@@ -152,7 +175,7 @@ impl DurableObserver {
         if let Some(created) = self.identity.stream_created_at {
             ensure!(
                 info.is_some_and(|info| info.created == created),
-                "Observer stream disappeared or incarnation changed"
+                ObserverIdentityLost::StreamChanged
             );
         }
         Ok(())

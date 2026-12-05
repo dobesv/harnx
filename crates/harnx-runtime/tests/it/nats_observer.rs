@@ -1,5 +1,7 @@
 //! Required real-broker observer cut/cursor tests. No capability skips.
 
+mod attach;
+
 use crate::common::{self, NatsServerHandle};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;

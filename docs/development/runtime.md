@@ -275,13 +275,23 @@ trip per session log entry; driven from the loop, a 300-entry session's Ctrl+C
 spent 22 seconds attaching and then timed out inside its two-second append
 budget on every retry. Don't hand the loop a bare future to poll.
 
-Reads on the interrupt path stay at one entry. `interrupt_session`, the
-worker's hint check and the fenced-append tail lookups use
-`NatsSessionLog::last_entry_async` and decide from the log's last entry; the
-fenced append's conflict brings back anything newer. A whole-log read there
-costs one JetStream request per entry and put long sessions past the two-second
-append budget on remote clusters. The known cost is a stray `Cancel` when an
-idle session's last entry is a mutation or control entry.
+Initial reads on the session-wide interrupt path stay at one retained entry.
+`interrupt_session`, the worker's hint check and fenced-append tail lookups use
+`NatsSessionLog::last_entry_async`. Serve's `interrupt_observed_session` instead
+captures an incarnation-pinned `ObserverCut` from metadata and reads its retained
+tail directly, without discovering a `ReplayPlan`. The append fences on the
+cut's physical upper sequence, which can exceed the retained tail after deletes.
+A CAS conflict reads only newer rows; the observer path folds bounded windows
+into terminal/user-message state instead of retaining the suffix. The original
+cancellation ID survives retries and identifies a lost-ack receipt. Capture,
+classification and append share the existing two-second deadline. A whole-log
+read there costs one JetStream request per entry and puts long sessions past
+that budget; unreadable historical rows must not block a healthy-tail stop.
+The known cost is a stray `Cancel` when an idle session's last entry is a
+mutation or control entry. Invocation-scoped stops still need their prompt's
+replay for ownership checks, but advance that same plan on conflict instead of
+restarting full discovery. Existing archive-validation passes still apply to
+invocation-scoped replay when compaction markers are present.
 
 ### One-shot timeout/abort select loop purity
 

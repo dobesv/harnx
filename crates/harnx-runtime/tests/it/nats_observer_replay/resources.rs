@@ -1,3 +1,5 @@
+mod accounting;
+
 use super::{assert_parity, fixture::*};
 use anyhow::Result;
 use harnx_core::{session::SessionLogEntry, tool::ToolCall};
@@ -169,6 +171,30 @@ async fn nats_observer_replay_metadata_size_independent_of_historical_payload_by
         assert!(!String::from_utf8_lossy(&large_bytes).contains(forbidden));
     }
     assert!(small_bytes.len() < 20_000);
+    assert!(small_plan.metadata_bytes() > 0);
+    assert_eq!(small_plan.metadata_bytes(), large_plan.metadata_bytes());
+    assert!(small_plan.control_identity_bytes() > 0);
+    assert_eq!(
+        small_plan.control_identity_bytes(),
+        large_plan.control_identity_bytes()
+    );
+    let small_projection = harnx_runtime::observer_replay::ProjectionPlan::prepare(
+        std::sync::Arc::new(small_plan),
+        true,
+        false,
+    )
+    .await?;
+    let large_projection = harnx_runtime::observer_replay::ProjectionPlan::prepare(
+        std::sync::Arc::new(large_plan),
+        true,
+        false,
+    )
+    .await?;
+    assert!(small_projection.metadata_bytes() > 0);
+    assert_eq!(
+        small_projection.metadata_bytes(),
+        large_projection.metadata_bytes()
+    );
     eprintln!("real NATS observer metadata proof: {} retained JSON bytes for equal identity/row counts with {}-byte payload fields; no payload sentinel retained", large_bytes.len(), payload.len());
     Ok(())
 }

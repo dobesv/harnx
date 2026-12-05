@@ -50,3 +50,6 @@ impl SessionActor {
 fn compaction_control_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
+
+#[cfg(test)]
+mod tests;

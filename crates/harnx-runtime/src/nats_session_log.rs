@@ -17,7 +17,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded physical inspection reads (plan #1550 Task 4): one-page scans with
 /// record/byte caps, purged-range-safe progress, and continuation lookup.
 mod observer;
-pub use observer::{DurableObserver, ObserverCursor, ObserverCut, ObserverIdentity};
+pub use observer::{
+    DurableObserver, ObserverCursor, ObserverCut, ObserverIdentity, ObserverIdentityLost,
+};
 mod window;
 
 pub use window::{LogWindow, SCAN_BYTE_LIMIT, SCAN_RECORD_LIMIT};

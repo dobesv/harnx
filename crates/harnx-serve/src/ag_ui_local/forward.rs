@@ -84,3 +84,6 @@ impl stream::LocalOutput {
         Ok(terminal)
     }
 }
+
+#[cfg(test)]
+mod tests;

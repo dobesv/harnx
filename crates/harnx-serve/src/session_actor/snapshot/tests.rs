@@ -165,3 +165,5 @@ async fn broadcast_lag_recovers_compaction_metadata_before_snapshot() {
 mod mid_turn;
 
 mod local_output;
+
+mod local_refresh;

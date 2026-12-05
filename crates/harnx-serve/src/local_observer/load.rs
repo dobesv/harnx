@@ -1,10 +1,10 @@
 use super::LocalObserver;
 use crate::{session_actor_types::SessionKey, Config};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use harnx_runtime::observer_replay::ReplayPlan;
 use harnx_runtime::{
-    nats_session_log::{DurableObserver, NatsSessionLog, ObserverCut},
+    nats_session_log::{DurableObserver, NatsSessionLog, ObserverCut, ObserverIdentityLost},
     nats_session_metadata::SessionMetadataStore,
     observer_replay::{EntryDescriptor, EntryKind},
 };
@@ -28,16 +28,16 @@ impl LocalRead {
         let js = crate::serve_nats_jetstream(config, key.cluster()).await?;
         let store = crate::session_access::open_session_metadata_readonly(config, key.cluster())
             .await?
-            .context("Not Found")?;
+            .ok_or(ObserverIdentityLost::SessionMissing)?;
         let storage_key = key.storage_key();
         let metadata = store
             .get(&storage_key)
             .await?
-            .context("Not Found")?
+            .ok_or(ObserverIdentityLost::SessionMissing)?
             .metadata;
         anyhow::ensure!(
             metadata.base_session().agent_name.as_deref() == Some(key.agent()),
-            "Session agent changed"
+            ObserverIdentityLost::SessionChanged
         );
         let lease = crate::worker_lease_sample(&js, &storage_key, key.session()).await?;
         let log = NatsSessionLog::new(js.clone(), storage_key);

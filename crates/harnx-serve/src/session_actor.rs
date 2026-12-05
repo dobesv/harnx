@@ -9,6 +9,7 @@ mod test_executor;
 mod test_log;
 
 mod cancellation;
+mod commands;
 mod compaction;
 mod control;
 mod handoff;
@@ -132,6 +133,7 @@ struct SessionActor {
     reap_ttl: Duration,
     reap_deadline: Option<Instant>,
     observer: Option<Arc<LocalObserver>>,
+    identity_lost: bool,
     history_warnings: Vec<String>,
     /// Lease sample from the last durable read: a worker is running a turn this
     /// server never started.
@@ -275,6 +277,7 @@ fn make_session_actor(
         reap_ttl,
         reap_deadline: None,
         observer: None,
+        identity_lost: false,
         history_warnings: Vec::new(),
         worker_active: false,
         web_address,
@@ -533,7 +536,7 @@ impl SessionActor {
 
         loop {
             tokio::select! {
-                maybe_cmd = self.rx.recv() => {
+                maybe_cmd = self.rx.recv(), if !self.identity_lost => {
                     let Some(cmd) = maybe_cmd else {
                         if let Some(active_run) = &self.active_run {
                             active_run.abort_signal.set_ctrlc();
@@ -554,7 +557,7 @@ impl SessionActor {
                     self.refresh_history_snapshot().await;
                     let _ = done.reply.send(done.result);
                 }
-                _ = &mut reap_sleep, if self.reap_deadline.is_some() => {
+                _ = &mut reap_sleep, if self.reap_deadline.is_some() && !self.identity_lost => {
                     if self.reap_now() {
                         break;
                     }
@@ -564,6 +567,11 @@ impl SessionActor {
                         self.cancel_reap(&mut reap_sleep);
                     }
                 }
+            }
+            // Keep an already executing turn alive, but never accept another
+            // command or bind a new generation through this actor.
+            if self.identity_lost && self.active_run.is_none() {
+                break;
             }
         }
     }
@@ -579,19 +587,9 @@ impl SessionActor {
         // stamp so each writer can fence them against its delivered cut.
         let events = self.broadcast_tx.subscribe();
         self.refresh_history_snapshot().await;
-        self.republish_pending_activation().await;
-        let observer_error = Box::pin(self.follow_external_work(reap_sleep))
-            .await
-            .err()
-            .map(|error| format!("Failed to follow session: {error:#}"));
-        let mut subscription = self.subscription().await;
-        subscription.observer_error = observer_error;
-        subscription.events = events;
-        let _ = reply.send(subscription);
+        self.reply_to_subscription(reply, events, reap_sleep).await;
     }
 
-    // qual:allow(complexity, max_cyclomatic=14) reason: "Exhaustive actor command dispatch keeps reply ownership and state transitions in one place."
-    // qual:allow(complexity, max_function_lines=63) reason: "Command variants dispatch to scoped handlers; Observe adds a payload-free reply without another actor task."
     async fn handle_command(
         &mut self,
         cmd: SessionCommand,
@@ -603,10 +601,7 @@ impl SessionActor {
                 text,
                 options,
                 reply,
-            } => {
-                let result = self.handle_prompt(text, options, reap_sleep).await;
-                let _ = reply.send(result);
-            }
+            } => self.answer_prompt(text, options, reply, reap_sleep).await,
             SessionCommand::Cancel { reply } => self.answer_interrupt(reply).await,
             SessionCommand::Compact { reply } => self.answer_compact(reply).await,
             SessionCommand::HitlApprovalDecision {
@@ -630,90 +625,15 @@ impl SessionActor {
             SessionCommand::SurfaceAction { submission, reply } => {
                 self.answer_surface_action(submission, reply)
             }
-            SessionCommand::Observe { reply } => {
-                self.refresh_history_snapshot().await;
-                let _ = reply.send(self.subscription().await);
-            }
-            SessionCommand::Get { reply } => {
-                self.refresh_history_snapshot().await;
-                let _ = reply.send(self.session_info().await);
-            }
-            SessionCommand::Unsubscribe => {
-                self.subscribers = self.subscribers.saturating_sub(1);
-                if self.subscribers == 0 && self.following_external && self.pending.is_empty() {
-                    // Dropping observation never sets the worker's abort signal.
-                    self.run_done_task = None;
-                    self.active_run = None;
-                    self.following_external = false;
-                    self.refresh_history_snapshot().await;
-                }
-                if self.subscribers == 0 && !self.is_running() {
-                    self.arm_reap(reap_sleep);
-                }
-            }
+            SessionCommand::Observe { reply } => self.answer_observe(reply).await,
+            SessionCommand::Get { reply } => self.answer_get(reply).await,
+            SessionCommand::Unsubscribe => self.handle_unsubscribe(reap_sleep).await,
             #[cfg(test)]
             SessionCommand::EmitTestEvent { event } => {
                 let _ = self.broadcast_tx.send(event);
             }
             #[cfg(test)]
             SessionCommand::Panic => panic!("test-triggered session actor panic"),
-        }
-    }
-
-    async fn handle_prompt(
-        &mut self,
-        text: String,
-        mut options: SessionPromptOptions,
-        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
-    ) -> PromptResult {
-        if self.actor_config.call_fn.is_none() {
-            match self.admit_prompt(&text, &options).await {
-                Ok(admitted) => {
-                    options.admitted = Some(admitted);
-                    if !options.attachment_refs.is_empty() {
-                        self.broadcast_attachment_metadata().await;
-                    }
-                }
-                Err(error) => {
-                    return PromptResult::Rejected {
-                        reason: format!("{error:#}"),
-                    }
-                }
-            }
-        }
-        let message_id = options
-            .admitted
-            .as_ref()
-            .map(|admitted| crate::ag_ui_sync::wire_message_id(admitted.user_msg_id()).to_string());
-        let Some(active_run) = &self.active_run else {
-            let run_id = self.start_run(text, options, reap_sleep).await;
-            return PromptResult::Accepted {
-                run_id: run_id.to_string(),
-                message_id,
-            };
-        };
-
-        // Test executors support same-turn injection. Real turns queue the
-        // complete prompt for a fresh turn after completion.
-        let run_id = active_run.run_id.clone();
-        let injected = active_run
-            .inject_tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(text.clone()).is_ok());
-        if !injected {
-            self.pending.push_back(PendingPrompt { text, options });
-        }
-        PromptResult::Enqueued {
-            run_id: run_id.to_string(),
-            message_id,
-        }
-    }
-
-    async fn broadcast_attachment_metadata(&mut self) {
-        self.refresh_history_snapshot().await;
-        if let Some(observer) = &self.observer {
-            self.broadcast_tx
-                .output(LocalEvent::Attachments(observer.clone()));
         }
     }
 
@@ -733,6 +653,13 @@ impl SessionActor {
         self.active_run = None;
         self.following_external = false;
         self.refresh_history_snapshot().await;
+        if self.identity_lost {
+            match &done.result {
+                Err(error) => self.fail_run(&done, error),
+                Ok(_) => self.finish_completed_run(&done),
+            }
+            return;
+        }
         self.broadcast_pending_interaction();
         match &done.result {
             Ok(harnx_runtime::LoopResult::Completed)

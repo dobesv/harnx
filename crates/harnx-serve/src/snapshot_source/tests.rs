@@ -1,4 +1,5 @@
 mod controls;
+mod dedup;
 mod failures;
 mod fixture;
 mod interactions;

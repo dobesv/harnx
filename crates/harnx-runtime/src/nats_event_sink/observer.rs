@@ -31,11 +31,22 @@ impl SessionObserver {
         // must follow SUB on the broker, even if callers own other clients.
         // flush alone writes bytes; it is not a server acknowledgment.
         let client = jetstream.client();
-        let subscriber = client.subscribe(events_subject(storage_key)).await?;
-        client
-            .flush()
+        // Flush can wait indefinitely while this client reconnects. Keep the
+        // subscriber inside the bounded setup future so failure drops it too.
+        let subscriber =
+            tokio::time::timeout(harnx_nats_common::recovery::RECOVERY_TIMEOUT, async {
+                let subscriber = client
+                    .subscribe(events_subject(storage_key))
+                    .await
+                    .context("Subscribe observer to session events")?;
+                client
+                    .flush()
+                    .await
+                    .context("Flush observer subscription")?;
+                Ok::<_, anyhow::Error>(subscriber)
+            })
             .await
-            .context("Flush observer subscription")?;
+            .context("Timed out setting up observer subscription")??;
         let mut reader = DurableObserver::new(
             NatsSessionLog::new(jetstream, storage_key),
             store,

@@ -804,3 +804,5 @@ async fn remote_attach_does_not_adopt_subscriptions_prompt_from_recreated_stream
     };
     assert!(error.contains("incarnation"), "{error}");
 }
+
+mod terminal_fallback;
