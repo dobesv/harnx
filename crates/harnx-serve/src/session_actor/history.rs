@@ -1,121 +1,114 @@
 use super::*;
 
-impl LoadedHistorySnapshot {
-    fn from_loaded(loaded: crate::LoadedNatsSession) -> Self {
-        let mut warnings = loaded.session.replay_warnings.clone();
-        let snapshot = HistorySnapshot::from_entries(
-            &loaded.entries,
-            &loaded.base_session,
-            loaded.worker_active,
-        )
-        .unwrap_or_else(|error| {
-            warnings.push(format!("Failed to build session transcript: {error:#}"));
-            HistorySnapshot::default()
-        });
-        // A presentation failure must not discard durable control state or lease status.
-        Self {
-            snapshot,
-            tokens_usage: Some(crate::ag_ui::UsageContextSnapshot::from_session(
-                &loaded.session,
-            )),
-            warnings,
-            entries: Some(loaded.entries),
-            session_base: Some(loaded.base_session),
-            worker_active: loaded.worker_active,
-            pending_prompt_admitted_at: loaded.pending_prompt_admitted_at,
-            pending_prompt_seq: loaded.pending_prompt_seq,
-        }
-    }
-}
-
 impl SessionActor {
-    pub(super) fn subscription(&self) -> SubscribeResult {
-        SubscribeResult {
-            snapshot: self.history_snapshot.clone(),
+    pub(super) async fn subscription(&self) -> SubscribeResult {
+        let mut result = SubscribeResult {
+            observer_error: None,
+            observer: self.observer.clone(),
+            snapshot: HistorySnapshot::default(),
             history_warnings: self.history_warnings.clone(),
             state: self.state.clone(),
             events: self.broadcast_tx.subscribe(),
-            log_entries: self.log_entries.clone(),
-            tokens_usage: self.tokens_usage.clone(),
-            session_base: self.session_base.clone(),
-        }
-    }
-
-    pub(super) async fn refresh_history_snapshot(&mut self) {
-        let loaded = self.load_history_snapshot().await;
-        self.apply_history_snapshot(loaded);
-    }
-
-    fn apply_history_snapshot(&mut self, loaded: LoadedHistorySnapshot) {
-        // `Interrupting` is this actor's own append. The actor answers one
-        // command at a time, so today no refresh can run while one is in
-        // flight; the guard is here to keep the state machine right if the
-        // append ever moves off the command path.
-        if self.active_run.is_none() && !matches!(self.state, SessionState::Interrupting) {
-            // Judged at read time, not cached: whether a lease-less prompt has
-            // waited past its worker deadline changes with every second that
-            // passes without a claim.
-            self.state = derive_state_from_read(
-                loaded.entries.as_deref(),
-                loaded.worker_active,
-                loaded.pending_prompt_seq,
-                loaded.pending_prompt_admitted_at,
-                self.lease_acquisition_timeout(),
-                Utc::now(),
-            );
-        }
-        self.history_snapshot = loaded.snapshot;
-        self.history_warnings = loaded.warnings;
-        self.log_entries = loaded.entries;
-        self.tokens_usage = loaded.tokens_usage;
-        self.session_base = loaded.session_base;
-        self.worker_active = loaded.worker_active;
-    }
-
-    async fn load_history_snapshot(&self) -> LoadedHistorySnapshot {
+            log_entries: None,
+            tokens_usage: None,
+            session_base: None,
+        };
         if self.actor_config.call_fn.is_some() {
-            return self.test_history_snapshot().await;
+            result.snapshot = self.injected_history_snapshot().await;
         }
-        match crate::load_nats_session_state(
-            &self.actor_config.base_config,
-            self.key.target(),
-            &self.key.session,
-        ).await {
-            Ok(loaded) if loaded.session.agent_name.as_deref() == Some(self.key.agent()) => {
-                LoadedHistorySnapshot::from_loaded(loaded)
+        // Remote attachment is migrated in T5. Preserve its existing on-demand
+        // compatibility input without ever storing that payload in this actor.
+        if self.key.cluster() != harnx_runtime::config::LOCAL_CLUSTER_KEY {
+            if let Ok(loaded) = crate::load_nats_session_state(
+                &self.actor_config.base_config,
+                self.key.target(),
+                self.key.session(),
+            )
+            .await
+            {
+                result.snapshot = HistorySnapshot::from_entries(
+                    &loaded.entries,
+                    &loaded.base_session,
+                    loaded.worker_active,
+                )
+                .unwrap_or_default();
+                result.tokens_usage = Some(crate::ag_ui::UsageContextSnapshot::from_session(
+                    &loaded.session,
+                ));
+                result.session_base = Some(loaded.base_session);
+                result.log_entries = Some(loaded.entries);
             }
-            Ok(loaded) => LoadedHistorySnapshot {
-                warnings: vec![format!(
-                    "Failed to load session history: session belongs to agent '{}' rather than '{}'",
-                    loaded.session.agent_name.as_deref().unwrap_or("unknown"), self.key.agent()
-                )],
-                ..Default::default()
-            },
-            Err(error) if error.to_string().contains("Not Found") => Default::default(),
-            Err(error) => LoadedHistorySnapshot {
-                warnings: vec![format!("Failed to load session history: {error:#}")],
-                ..Default::default()
-            },
         }
+        result
     }
 
-    async fn test_history_snapshot(&self) -> LoadedHistorySnapshot {
-        let prompt_config = prompt_config_for_agent_session_from_global(
+    pub(super) async fn injected_history_snapshot(&self) -> HistorySnapshot {
+        if self.actor_config.call_fn.is_none() {
+            return HistorySnapshot::default();
+        }
+        let config = prompt_config_for_agent_session_from_global(
             &self.actor_config.base_config,
             &self.key,
             true,
         )
         .await;
-        let snapshot = prompt_config
+        let snapshot = config
             .read()
             .session
             .as_ref()
             .map(|session| HistorySnapshot::from_messages(&session.messages))
             .unwrap_or_default();
-        // The test executor has no durable NATS log or metadata base.
-        LoadedHistorySnapshot {
-            snapshot,
-            ..Default::default()
+        snapshot
+    }
+
+    pub(super) async fn refresh_history_snapshot(&mut self) {
+        let loaded = self.load_history_snapshot().await;
+        if self.active_run.is_none() && !matches!(self.state, SessionState::Interrupting) {
+            self.state = loaded.state.unwrap_or(SessionState::Idle);
+        }
+        self.worker_active = loaded
+            .observer
+            .as_ref()
+            .is_some_and(|read| read.worker_active);
+        self.observer = loaded.observer;
+        self.history_warnings = loaded.warnings;
+    }
+
+    // qual:allow(dry, boilerplate) reason: "Successful load and failed-refresh preservation construct different states; neither is a base for the other."
+    async fn load_history_snapshot(&self) -> LoadedHistorySnapshot {
+        if self.actor_config.call_fn.is_some() {
+            return LoadedHistorySnapshot::default();
+        }
+        let result = async {
+            if let Some(previous) = &self.observer {
+                previous.replay.cut().validate().await?;
+            }
+            let observer = Arc::new(
+                LocalObserver::load(&self.actor_config.base_config, &self.key, None).await?,
+            );
+            if let Some(previous) = &self.observer {
+                previous.replay.cut().validate().await?;
+            }
+            crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
+            let state = observer.state(self.lease_acquisition_timeout()).await?;
+            let warnings = observer.warnings(self.key.session());
+            Ok::<_, anyhow::Error>(LoadedHistorySnapshot {
+                observer: Some(observer),
+                state: Some(state),
+                warnings,
+            })
+        }
+        .await;
+        match result {
+            Ok(loaded) => loaded,
+            Err(error) if self.observer.is_none() && error.to_string().contains("Not Found") => {
+                Default::default()
+            }
+            Err(error) => LoadedHistorySnapshot {
+                observer: self.observer.clone(),
+                state: Some(self.state.clone()),
+                warnings: vec![format!("Failed to load session history: {error:#}")],
+            },
         }
     }
 }

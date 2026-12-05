@@ -38,6 +38,20 @@ impl NatsSession {
         interaction_id: &str,
         response: &harnx_core::interaction::InteractionResponse,
     ) -> Result<crate::interactions::InteractionDecisionOutcome> {
+        if self.observer_admission.is_some() {
+            let plan = self.observer_plan().await?;
+            if let Some((prompt, _)) = self.observed_hitl_root(&plan, reference).await? {
+                let wake = super::steered_covered_through(plan.raw(), prompt).map_or(prompt, |through| {
+                    use crate::observer_replay::EntryKind;
+                    plan.raw().iter().find(|row| row.source.sequence() > through && matches!(&row.kind, EntryKind::Message { role, is_context: false, .. } if role.is_user()))
+                        .map_or(prompt, |row| row.source.sequence())
+                });
+                self.publish_activation(wake, None, None).await?;
+            }
+            return self
+                .decide_interaction(interaction_id, reference.request_seq, response)
+                .await;
+        }
         let entries = self.load_durable_entries().await?;
         if let Some((prompt_seq, _)) = self.hitl_invocation_root(reference, &entries).await? {
             // While the root round is still parked mid-round, its prompt is
@@ -75,6 +89,9 @@ impl NatsSession {
         approved: bool,
         note: Option<String>,
     ) -> Result<HitlDecisionOutcome> {
+        if self.observer_admission.is_some() {
+            return self.decide_observed_hitl(reference, approved, note).await;
+        }
         let entries = self.load_durable_entries().await?;
         let Some((prompt_seq, prompt_id)) = self.hitl_invocation_root(reference, &entries).await?
         else {
@@ -172,6 +189,11 @@ impl NatsSession {
         approved: bool,
         note: Option<String>,
     ) -> Result<bool> {
+        if self.observer_admission.is_some() {
+            return self
+                .decide_observed_hitl_legacy(tool_call_id, approved, note)
+                .await;
+        }
         let intent = HitlApprovalIntent {
             tool_call_id,
             approved,

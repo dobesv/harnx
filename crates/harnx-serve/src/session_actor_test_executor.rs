@@ -1,9 +1,8 @@
 use std::{path::PathBuf, sync::Arc};
 
-use ag_ui_core::event::Event;
 use harnx_core::{abort::AbortSignal, sink::with_agent_event_sink};
 use harnx_runtime::{config::GlobalConfig, AgentCallFn};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use super::{build_input, build_loop_ctx, BroadcastEventSender};
 
@@ -14,7 +13,7 @@ pub(super) struct LocalTestTurnParams {
     pub abort_signal: AbortSignal,
     pub inject_rx: mpsc::Receiver<String>,
     pub working_dir: Option<PathBuf>,
-    pub event_tx: broadcast::Sender<Event>,
+    pub event_tx: crate::local_events::LocalEventSender,
     pub text: String,
     pub attachment_refs: Vec<String>,
     pub sink: Arc<BroadcastEventSender>,

@@ -175,6 +175,11 @@ impl DurableObserver {
 }
 
 impl ObserverCut {
+    /// Continue bounded discovery under this cut's pinned incarnation.
+    pub fn durable_observer(&self) -> DurableObserver {
+        self.observer.clone()
+    }
+
     pub fn identity(&self) -> &ObserverIdentity {
         &self.observer.identity
     }
@@ -267,7 +272,6 @@ impl ObserverCursor {
 
     /// Start tail discovery after an already-discovered cut, without treating
     /// discovery as delivery of that cut to an HTTP client.
-    // qual:api -- starts bounded tail discovery after an initial replay cut.
     pub fn after_cut(cut: &ObserverCut) -> Self {
         Self {
             identity: Some(cut.identity().clone()),

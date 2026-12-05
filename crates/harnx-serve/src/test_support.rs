@@ -106,6 +106,11 @@ impl TestConfigSandbox {
     }
 
     pub fn write_mock_openai_client(&self, api_base: &str) {
+        const DEFAULT_TEST_CONTEXT: usize = 32_000;
+        self.write_mock_openai_client_with_limit(api_base, DEFAULT_TEST_CONTEXT);
+    }
+
+    pub fn write_mock_openai_client_with_limit(&self, api_base: &str, input_limit: usize) {
         fs::write(
             self.root.join("config.yaml"),
             "save: false\nstream: true\nclient: mock\nmodel: mock:test\n",
@@ -114,7 +119,7 @@ impl TestConfigSandbox {
         fs::write(
             self.root.join("clients/mock.yaml"),
             format!(
-                "type: openai-compatible\nname: mock\napi_base: {api_base:?}\napi_key: test-key\nmodels:\n  - name: test\n    max_input_tokens: 32000\n    max_output_tokens: 1024\n"
+                "type: openai-compatible\nname: mock\napi_base: {api_base:?}\napi_key: test-key\nmodels:\n  - name: test\n    max_input_tokens: {input_limit}\n    max_output_tokens: 1024\n"
             ),
         )
         .expect("write mock client config");

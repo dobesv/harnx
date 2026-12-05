@@ -20,7 +20,7 @@ use bytes::Bytes;
 
 use crate::ag_ui_events::frame_event;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct LiveStreamGuard {
     started_text_messages: HashSet<MessageId>,
     seen_tool_call_ids: Vec<ToolCallId>,

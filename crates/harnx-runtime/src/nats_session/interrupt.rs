@@ -12,12 +12,12 @@ use std::future::Future;
 use std::time::Duration;
 
 /// How often [`await_prompt_interrupt`] re-reads the log while a turn runs.
-const PROMPT_INTERRUPT_POLL: Duration = Duration::from_millis(250);
+pub(super) const PROMPT_INTERRUPT_POLL: Duration = Duration::from_millis(250);
 
 /// How many consecutive failed reads the interrupt watch absorbs before it
 /// gives up. A broker hiccup must not be reported as an interruption, and a
 /// broker that is really gone must still be reported.
-const PROMPT_INTERRUPT_READ_ATTEMPTS: usize = 5;
+pub(super) const PROMPT_INTERRUPT_READ_ATTEMPTS: usize = 5;
 
 /// The append has two seconds to land. Longer than that is a broker problem a
 /// caller should hear about rather than keep waiting on.
@@ -825,3 +825,5 @@ fn announce(
         }
     });
 }
+
+mod observed;

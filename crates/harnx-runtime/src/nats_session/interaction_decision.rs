@@ -21,6 +21,17 @@ impl NatsSession {
         request_seq: u64,
         response: &InteractionResponse,
     ) -> Result<InteractionDecisionOutcome> {
+        self.submit_interaction_decision(interaction_id, request_seq, response)
+            .await
+    }
+
+    // qual:allow(iosp) — Control retries keep authoritative acknowledgement ahead of storage recovery and stale timeout classification.
+    async fn submit_interaction_decision(
+        &self,
+        interaction_id: &str,
+        request_seq: u64,
+        response: &InteractionResponse,
+    ) -> Result<InteractionDecisionOutcome> {
         let command = ControlCommand::InteractionResponse {
             interaction_id: interaction_id.to_string(),
             request_seq,
@@ -30,6 +41,11 @@ impl NatsSession {
         let payload: bytes::Bytes = command.to_bytes()?.into();
         let subject = control_subject(&self.storage_key);
         let deadline = tokio::time::Instant::now() + CONTROL_RECOVERY_TIMEOUT;
+        let mut observer = if self.observer_admission.is_some() {
+            Some(self.observer_plan().await?)
+        } else {
+            None
+        };
         loop {
             // A fast resumed call can finish before the client reads its receipt.
             // Return the lease holder's decision, not a later terminal projection.
@@ -44,17 +60,15 @@ impl NatsSession {
                 }
             }
 
-            let entries = self.load_durable_entries().await?;
-            let effective = apply_log_mutations_nats(&entries)?;
-
-            if let Some(outcome) =
-                evaluate_interaction_outcome(&effective, interaction_id, request_seq, response)
-            {
+            let (found, outcome) = self
+                .recover_interaction_outcome(&mut observer, interaction_id, request_seq, response)
+                .await?;
+            if let Some(outcome) = outcome {
                 return Ok(outcome);
             }
 
             if tokio::time::Instant::now() >= deadline {
-                if find_request_by_id(&effective, interaction_id).is_none() {
+                if !found {
                     return Ok(InteractionDecisionOutcome::Stale);
                 }
                 anyhow::bail!(
@@ -64,9 +78,30 @@ impl NatsSession {
             tokio::time::sleep(CONTROL_ACK_RETRY_DELAY).await;
         }
     }
+    // qual:allow(iosp) — Reader mode selects targeted observer recovery or the standalone materialized compatibility oracle.
+    async fn recover_interaction_outcome(
+        &self,
+        observer: &mut Option<crate::observer_replay::ReplayPlan>,
+        interaction_id: &str,
+        request_seq: u64,
+        response: &InteractionResponse,
+    ) -> Result<(bool, Option<InteractionDecisionOutcome>)> {
+        let result = if let Some(plan) = observer {
+            self.advance_observer_plan(plan).await?;
+            Self::observed_interaction_outcome(plan, interaction_id, request_seq, response).await?
+        } else {
+            let entries = self.load_durable_entries().await?;
+            let effective = apply_log_mutations_nats(&entries)?;
+            (
+                find_request_by_id(&effective, interaction_id).is_some(),
+                evaluate_interaction_outcome(&effective, interaction_id, request_seq, response),
+            )
+        };
+        Ok(result)
+    }
 }
 
-fn evaluate_interaction_outcome(
+pub(super) fn evaluate_interaction_outcome(
     entries: &[(u64, SessionLogEntry)],
     interaction_id: &str,
     request_seq: u64,

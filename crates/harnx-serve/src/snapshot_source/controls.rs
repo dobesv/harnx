@@ -12,8 +12,42 @@ impl SnapshotSource {
         writer: &SseWriter,
         tokens: Option<&UsageContextSnapshot>,
     ) -> Result<()> {
-        let plan = self.projection.replay();
-        let mut reader = self.projection.reader();
+        ControlSource {
+            replay: self.projection.replay(),
+        }
+        .write_controls(writer, tokens)
+        .await
+    }
+}
+
+/// Controls remain available if canonical transcript projection fails.
+pub(crate) struct ControlSource<'a> {
+    pub replay: &'a harnx_runtime::observer_replay::ReplayPlan,
+}
+
+impl ControlSource<'_> {
+    pub(crate) async fn read_source(
+        &self,
+        source: EntrySource,
+        reader: &mut harnx_runtime::observer_replay::SourceReader,
+    ) -> Result<SessionLogEntry> {
+        let descriptor = self
+            .replay
+            .raw()
+            .iter()
+            .chain(self.replay.effective())
+            .find(|row| row.source == source)
+            .context("Observer control source missing")?;
+        reader.read_descriptor(descriptor).await
+    }
+
+    pub(crate) async fn write_controls(
+        &self,
+        writer: &SseWriter,
+        tokens: Option<&UsageContextSnapshot>,
+    ) -> Result<()> {
+        let plan = self.replay;
+        let mut reader = self.replay.reader();
         self.write_surfaces(writer, &mut reader).await?;
         let last_turn = plan
             .raw()
@@ -43,7 +77,7 @@ impl SnapshotSource {
         for source in plan.pending_approval_sources() {
             let row = (
                 source.sequence(),
-                self.projection.read_source(source, &mut reader).await?,
+                self.read_source(source, &mut reader).await?,
             );
             for event in crate::ag_ui::control_snapshot_events(std::slice::from_ref(&row), None) {
                 writer.event(event, false, false).await?;
@@ -59,7 +93,7 @@ impl SnapshotSource {
         reader: &mut harnx_runtime::observer_replay::SourceReader,
     ) -> Result<()> {
         // Surface history precedes handoffs/usage, regardless of raw interleaving.
-        for descriptor in self.projection.replay().raw().iter().filter(|entry| {
+        for descriptor in self.replay.raw().iter().filter(|entry| {
             matches!(
                 entry.kind,
                 EntryKind::ToolResults {
@@ -85,8 +119,8 @@ impl SnapshotSource {
         writer: &SseWriter,
         reader: &mut harnx_runtime::observer_replay::SourceReader,
     ) -> Result<()> {
-        if self.projection.replay().has_raw_suspension_ready() {
-            let sources = self.projection.replay().pending_interaction_sources();
+        if self.replay.has_raw_suspension_ready() {
+            let sources = self.replay.pending_interaction_sources();
             let value = if let Some(source) = sources.first() {
                 self.pending_interaction_value(*source, sources.len() - 1, reader)
                     .await?
@@ -113,13 +147,13 @@ impl SnapshotSource {
         Ok(())
     }
 
-    async fn pending_interaction_value(
+    pub(crate) async fn pending_interaction_value(
         &self,
         source: EntrySource,
         pending_count: usize,
         reader: &mut harnx_runtime::observer_replay::SourceReader,
     ) -> Result<serde_json::Value> {
-        let entry = self.projection.read_source(source, reader).await?;
+        let entry = self.read_source(source, reader).await?;
         let SessionLogEntry::InteractionRequested {
             tool_round_seq,
             tool_call_id,

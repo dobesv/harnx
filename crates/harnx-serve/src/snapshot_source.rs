@@ -1,6 +1,7 @@
 //! Payload-light snapshot handle for observer attach and refresh writers.
 
 mod controls;
+pub(crate) use controls::ControlSource;
 mod write;
 
 use crate::{
@@ -15,7 +16,6 @@ use std::sync::Arc;
 
 /// No Session, HistorySnapshot, messages, summaries or serialized bodies retained.
 /// Clones share metadata. Callers authorize/capture the cut before construction.
-// qual:test_helper -- exercised by differential tests until T4/T5 migrate production attach/follow.
 // qual:allow(srp, god_struct) reason: "one-field handle owns preparation and streaming of the same immutable cut"
 #[derive(Clone)]
 pub(crate) struct SnapshotSource {
@@ -188,37 +188,45 @@ impl SnapshotSource {
         let source = self.clone();
         sse_output::produce(budget, move |writer| async move {
             source
-                .write_replacement(&writer, features, None, false)
+                .write_hydration(&writer, features, tokens, warning_session)
                 .await
-                .map_err(std::io::Error::other)?;
-            if let Some(name) = warning_session {
-                for warning in source
-                    .projection
-                    .warning_messages(&name)
-                    .map_err(std::io::Error::other)?
-                {
-                    writer
-                        .event(
-                            crate::ag_ui_sync::history_warning_event(warning),
-                            false,
-                            false,
-                        )
-                        .await?;
-                }
-            }
-            source
-                .write_attachments(&writer)
-                .await
-                .map_err(std::io::Error::other)?;
-            source
-                .write_controls(&writer, tokens.as_ref())
-                .await
-                .map_err(std::io::Error::other)?;
-            writer.end_unit().await
         })
     }
 
-    // qual:test_helper -- tested staged interface; T4/T5 add production callers.
+    pub(crate) async fn write_hydration(
+        &self,
+        writer: &crate::sse_output::SseWriter,
+        features: SnapshotFeatures,
+        tokens: Option<crate::ag_ui::UsageContextSnapshot>,
+        warning_session: Option<String>,
+    ) -> std::io::Result<()> {
+        self.write_replacement(writer, features, None, false)
+            .await
+            .map_err(std::io::Error::other)?;
+        if let Some(name) = warning_session {
+            for warning in self
+                .projection
+                .warning_messages(&name)
+                .map_err(std::io::Error::other)?
+            {
+                writer
+                    .event(
+                        crate::ag_ui_sync::history_warning_event(warning),
+                        false,
+                        false,
+                    )
+                    .await?;
+            }
+        }
+        self.write_attachments(writer)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.write_controls(writer, tokens.as_ref())
+            .await
+            .map_err(std::io::Error::other)?;
+        writer.end_unit().await
+    }
+
     pub(crate) async fn context_usage(
         &self,
         model: &harnx_core::model::Model,
@@ -237,3 +245,47 @@ impl SnapshotSource {
 
 #[cfg(test)]
 mod tests;
+
+impl SnapshotSource {
+    pub(crate) async fn contains_message_id(
+        &self,
+        id: &ag_ui_core::types::ids::MessageId,
+    ) -> Result<bool> {
+        use harnx_runtime::observer_replay::{EntryKind, MessageGroup};
+        let mut reader = self.projection.reader();
+        for (index, group) in self.projection.groups().iter().enumerate() {
+            let candidates: &[usize] = match group {
+                MessageGroup::Message(row) => std::slice::from_ref(row),
+                MessageGroup::Round { calls, .. } => std::slice::from_ref(calls),
+            };
+            let possible = candidates.iter().any(|row| {
+                let descriptor = &self.projection.entries()[*row];
+                let persisted = match &descriptor.kind {
+                    EntryKind::Message { id, .. } => id.as_deref(),
+                    _ => None,
+                };
+                persisted
+                    .into_iter()
+                    .chain(std::iter::once(descriptor.generated.message.as_str()))
+                    .chain(std::iter::once(descriptor.generated.runtime_note.as_str()))
+                    .chain(descriptor.generated.tool_results.iter().map(String::as_str))
+                    .any(|candidate| crate::ag_ui_sync::wire_message_id(candidate) == *id)
+            });
+            if possible {
+                let group = self.projection.read_group(*group, &mut reader).await?;
+                if crate::history_projection::project_message_with_ids(
+                    &group.message,
+                    index,
+                    Some(&group.generated),
+                )
+                .rows
+                .iter()
+                .any(|row| row.id() == id)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}

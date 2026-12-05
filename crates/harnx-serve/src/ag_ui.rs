@@ -263,12 +263,16 @@ impl std::error::Error for AgUiError {}
 pub(crate) enum AgUiEventTx {
     Unbounded(UnboundedSender<Event>),
     Broadcast(broadcast::Sender<Event>),
+    Local(crate::local_events::LocalEventSender),
 }
 
 impl AgUiEventTx {
     fn send(&self, event: Event) {
         match self {
             Self::Unbounded(tx) => {
+                let _ = tx.send(event);
+            }
+            Self::Local(tx) => {
                 let _ = tx.send(event);
             }
             Self::Broadcast(tx) => {
@@ -278,6 +282,7 @@ impl AgUiEventTx {
     }
 }
 
+// qual:allow(dry, boilerplate) reason: "Sender variants are lightweight adapters; no derive dependency is needed for three explicit conversions."
 impl From<UnboundedSender<Event>> for AgUiEventTx {
     fn from(value: UnboundedSender<Event>) -> Self {
         Self::Unbounded(value)
@@ -287,6 +292,13 @@ impl From<UnboundedSender<Event>> for AgUiEventTx {
 impl From<broadcast::Sender<Event>> for AgUiEventTx {
     fn from(value: broadcast::Sender<Event>) -> Self {
         Self::Broadcast(value)
+    }
+}
+
+// qual:allow(dry, boilerplate) reason: "Local sender conversion preserves existing generic event sink constructors."
+impl From<crate::local_events::LocalEventSender> for AgUiEventTx {
+    fn from(value: crate::local_events::LocalEventSender) -> Self {
+        Self::Local(value)
     }
 }
 
@@ -346,19 +358,12 @@ impl AgUiSink {
         Self::with_snapshot_and_context(tx, message_id, false, None, None)
     }
 
-    pub(crate) fn new_broadcast_with_snapshot_and_context(
-        tx: broadcast::Sender<Event>,
+    pub(crate) fn new_local_with_context(
+        tx: crate::local_events::LocalEventSender,
         message_id: MessageId,
-        history_snapshot: Arc<dyn Fn() -> HistorySnapshot + Send + Sync>,
         session_context: Arc<dyn Fn() -> Option<UsageContextSnapshot> + Send + Sync>,
     ) -> Self {
-        Self::with_snapshot_and_context(
-            tx,
-            message_id,
-            true,
-            Some(history_snapshot),
-            Some(session_context),
-        )
+        Self::with_snapshot_and_context(tx, message_id, true, None, Some(session_context))
     }
 
     #[cfg(test)]
@@ -1369,7 +1374,7 @@ fn build_ag_ui_event_stream(
         events,
         log_entries,
         tokens_usage,
-        session_base: _,
+        ..
     } = subscription;
     let attached_seq = log_entries
         .as_deref()
@@ -1507,6 +1512,7 @@ impl AgUiRunRequest<'_> {
     }
 }
 
+// qual:allow(complexity, max_function_lines=80) reason: "Route performs shared admission before selecting local source output or the unchanged remote compatibility transport."
 pub(crate) async fn ag_ui_run_for_target(
     base_config: &Config,
     registry: &SessionRegistry,
@@ -1535,15 +1541,31 @@ pub(crate) async fn ag_ui_run_for_target(
         handle: handle.clone(),
     };
     let local_is_active = session_state_is_active(&subscription.state);
-    let requested_prompt = (!is_resume)
-        .then(|| pending_user_prompt(&run_input, &subscription.snapshot.messages))
-        .flatten();
-    if let Some(text) = requested_prompt.as_deref() {
-        admit_run_prompt(&handle, text, prompt_options, target.agent(), session).await?;
-    }
+    let requested_prompt = requested_user_prompt(is_resume, &run_input, &subscription).await?;
+    let watched_message = if let Some(text) = requested_prompt.as_deref() {
+        admit_run_prompt(&handle, text, prompt_options, target.agent(), session).await?
+    } else {
+        None
+    };
 
     let thread_id = derive_thread_id(session);
     let thread_id_text = thread_id.to_string();
+    if target.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
+        return local_run_response(
+            handle.clone(),
+            subscription,
+            crate::ag_ui_local::LocalRun {
+                prompted: requested_prompt.is_some(),
+                watched_message,
+                features,
+                run_id: run_id.clone(),
+                thread_id: thread_id_text.clone(),
+            },
+            shutdown,
+            unsubscribe_guard,
+        )
+        .await;
+    }
     let stream = if let Some(stream) = crate::ag_ui_remote_follow::resolve_event_stream(
         crate::ag_ui_remote_follow::EventStreamParams {
             config: base_config,
@@ -1577,18 +1599,69 @@ pub(crate) async fn ag_ui_run_for_target(
     ag_ui_event_response(stream, unsubscribe_guard, thread_id)
 }
 
+async fn local_run_response(
+    handle: SessionHandle,
+    subscription: SubscribeResult,
+    run: crate::ag_ui_local::LocalRun,
+    shutdown: crate::serve_shutdown::ServeShutdown,
+    unsubscribe_guard: UnsubscribeOnDrop,
+) -> Result<AppResponse, AgUiError> {
+    let thread_id = derive_thread_id(&run.thread_id);
+    let thread_text = run.thread_id.clone();
+    let run_id = run.run_id.clone();
+    let (stream, guard) = crate::ag_ui_local::build(handle, subscription, run).await?;
+    let stream = crate::serve_shutdown::close_output_on_shutdown(
+        stream,
+        guard,
+        shutdown,
+        &thread_text,
+        &run_id,
+    );
+    ag_ui_event_response(stream, unsubscribe_guard, thread_id)
+}
+
+async fn requested_user_prompt(
+    is_resume: bool,
+    run_input: &RunAgentInput<JsonValue>,
+    subscription: &SubscribeResult,
+) -> Result<Option<String>, AgUiError> {
+    let prompt = if is_resume {
+        None
+    } else if let Some(observer) = &subscription.observer {
+        match run_input.messages.last() {
+            Some(AgUiMessage::User { id, content, .. }) if !content.trim().is_empty() => {
+                (!observer
+                    .source()
+                    .map_err(|e| AgUiError::Internal(format!("{e:#}")))?
+                    .contains_message_id(id)
+                    .await
+                    .map_err(|e| AgUiError::Internal(format!("{e:#}")))?)
+                .then(|| content.clone())
+            }
+            _ => None,
+        }
+    } else {
+        pending_user_prompt(run_input, &subscription.snapshot.messages)
+    };
+    Ok(prompt)
+}
+
 async fn admit_run_prompt(
     handle: &SessionHandle,
     text: &str,
     options: SessionPromptOptions,
     agent: &str,
     session: &str,
-) -> Result<(), AgUiError> {
-    if let PromptResult::Rejected { reason } = prompt(handle, text, options).await {
-        log::warn!("AG-UI prompt rejected for agent {agent} session {session}: {reason}");
-        return Err(AgUiError::Conflict(reason));
+) -> Result<Option<String>, AgUiError> {
+    match prompt(handle, text, options).await {
+        PromptResult::Rejected { reason } => {
+            log::warn!("AG-UI prompt rejected for agent {agent} session {session}: {reason}");
+            Err(AgUiError::Conflict(reason))
+        }
+        PromptResult::Accepted { message_id, .. } | PromptResult::Enqueued { message_id, .. } => {
+            Ok(message_id)
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2090,3 +2163,32 @@ mod subagent_tests;
 #[cfg(test)]
 #[path = "ag_ui_timeout_tests.rs"]
 mod timeout_tests;
+
+// qual:allow(complexity, error_handling) reason: "Private compaction tickets are constructed only from CompactingCompleted; another variant is an internal invariant violation."
+pub(crate) fn compacting_completed_event(
+    event: SessionEvent,
+    compaction: Option<&crate::transcript_snapshot::SessionCompaction>,
+) -> Event {
+    let SessionEvent::CompactingCompleted {
+        compaction_id,
+        outcome,
+    } = event
+    else {
+        unreachable!("compaction ticket")
+    };
+    let mut payload = json!({ "outcome": outcome });
+    if let Some(id) = compaction_id {
+        payload["compaction_id"] = json!(id);
+    }
+    if let Some(compaction) = compaction {
+        compaction.extend_completed(&mut payload);
+    }
+    Event::Custom(CustomEvent {
+        base: BaseEvent {
+            timestamp: None,
+            raw_event: None,
+        },
+        name: "session_compacting_completed".into(),
+        value: payload,
+    })
+}

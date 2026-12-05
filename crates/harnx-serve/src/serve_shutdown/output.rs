@@ -106,16 +106,31 @@ fn abort_unfinished(mut state: State) -> Option<(io::Result<Bytes>, State)> {
     ))
 }
 
+// qual:allow(complexity, max_cyclomatic=11) reason: "Delivery owner arbitrates admission, event/unit boundaries and terminal completion before forwarding bytes."
 fn accept(
     chunk: Option<io::Result<crate::sse_output::OutputChunk>>,
     mut state: State,
 ) -> Option<(io::Result<Bytes>, State)> {
     match chunk {
         Some(Ok(mut chunk)) => {
+            if let Some(admission) = chunk.admission.take() {
+                let allow = (admission.allow)();
+                let _ = admission.result.send(allow);
+                if !allow {
+                    return Some((Ok(Bytes::new()), state));
+                }
+            }
+            if let Some(delivered) = chunk.delivered.take() {
+                delivered();
+            }
             if let Some(accepted) = chunk.accepted.take() {
                 let _ = accepted.send(());
             }
-            state.unit_open = !chunk.unit_end;
+            // A delivery barrier acknowledges prior output without opening a
+            // new semantic unit. Empty end-unit chunks still close hydration.
+            if !chunk.bytes.is_empty() || chunk.end {
+                state.unit_open = !chunk.unit_end;
+            }
             state.done = chunk.end && chunk.terminal;
             if state.done {
                 state.stream = Box::pin(futures_util::stream::empty());

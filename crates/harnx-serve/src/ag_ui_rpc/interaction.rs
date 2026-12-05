@@ -62,13 +62,17 @@ pub(super) async fn handle(
     let identity = (params.interaction_id.clone(), params.request_seq);
     let result = route(&handle, params).await;
     let recorded = if matches!(result, Ok(InteractionDecisionOutcome::Conflicting)) {
-        // Reading display details must not change the durable rejection outcome.
-        recorded::response(config, &key, &identity.0, identity.1)
-            .await
-            .unwrap_or_else(|error| {
+        match recorded::response(config, &key, &identity.0, identity.1).await {
+            Ok(recorded) => recorded,
+            // A failed local source read is not proof that no answer was recorded.
+            Err(error) if key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY => {
+                return response(id, Err(format!("{error:#}")), None);
+            }
+            Err(error) => {
                 log::warn!("cannot read recorded interaction response: {error:#}");
                 None
-            })
+            }
+        }
     } else {
         None
     };

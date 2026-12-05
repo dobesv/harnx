@@ -13,6 +13,7 @@
 
 mod activity;
 mod admission;
+pub(crate) use admission::view::{AdmissionKind, AdmissionView};
 pub use admission::{
     AdmissionAuthority, AdmissionOrigin, InvocationAdmission, JoinedDispatch, SessionBusy,
     VoidJoinRelease,

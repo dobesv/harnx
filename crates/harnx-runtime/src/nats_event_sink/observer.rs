@@ -51,6 +51,29 @@ impl SessionObserver {
         })
     }
 
+    pub(crate) fn durable_reader(&self) -> DurableObserver {
+        self.reader.clone()
+    }
+
+    /// Advisory-only intake for an execution follower that validates identity
+    /// and polls durable state on its own cadence, not once per token.
+    pub async fn next_advisory(&mut self) -> Result<Option<AdvisoryEnvelope>> {
+        loop {
+            let Some(message) = self.subscriber.next().await else {
+                return Ok(None);
+            };
+            match AdvisoryEnvelope::from_bytes(&message.payload) {
+                Ok(envelope) => return Ok(Some(envelope)),
+                Err(error) => log::warn!("skipping malformed NATS advisory payload: {error:#}"),
+            }
+        }
+    }
+
+    /// Nonblocking final drain after validating the pinned durable reader.
+    pub(crate) fn try_next_advisory(&mut self) -> Option<AdvisoryEnvelope> {
+        super::try_buffered_advisory(&mut self.pending, &mut self.subscriber)
+    }
+
     pub fn cut(&self) -> &ObserverCut {
         &self.cut
     }

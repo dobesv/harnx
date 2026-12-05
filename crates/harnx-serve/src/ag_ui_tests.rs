@@ -1599,13 +1599,16 @@ async fn ag_ui_run_returns_conflict_when_prompt_is_rejected() {
         else {
             panic!("run must subscribe before prompting");
         };
-        let (_event_tx, event_rx) = tokio::sync::broadcast::channel(1);
+        let event_tx = crate::local_events::LocalEventSender::channel(1);
+        let event_rx = event_tx.subscribe();
         assert!(reply
             .send(SubscribeResult {
+                observer_error: None,
                 snapshot: HistorySnapshot::default(),
                 history_warnings: vec![],
                 state: SessionState::Idle,
                 events: event_rx,
+                observer: None,
                 log_entries: None,
                 tokens_usage: None,
                 session_base: None,

@@ -1,12 +1,14 @@
 pub use crate::transcript_snapshot::SessionCompaction;
+#[cfg(test)]
+use ag_ui_core::event::Event;
 use ag_ui_core::types::ids::RunId;
-use ag_ui_core::{event::Event, types::message::Message as AgUiMessage};
+use ag_ui_core::types::message::Message as AgUiMessage;
 use chrono::{DateTime, Utc};
 use harnx_core::abort::AbortSignal;
 use harnx_runtime::{
     config::LOCAL_CLUSTER_KEY, nats_session::CompactSubmit, nats_session::InterruptOutcome,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ResolvedAgentTarget {
@@ -129,10 +131,25 @@ pub(crate) struct PendingPrompt {
     pub(crate) options: SessionPromptOptions,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PromptReceipt {
+    Local(Box<harnx_runtime::nats_session::ObservedPrompt>),
+    Remote(harnx_runtime::nats_session::AppendedPrompt),
+}
+
+impl PromptReceipt {
+    pub(crate) fn user_msg_id(&self) -> &str {
+        match self {
+            Self::Local(receipt) => receipt.user_msg_id(),
+            Self::Remote(receipt) => receipt.user_msg_id(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionPromptOptions {
     pub(crate) runtime_parent: Option<Box<harnx_runtime::nats_session_metadata::RunLimitsRecord>>,
-    pub(crate) admitted: Option<harnx_runtime::nats_session::AppendedPrompt>,
+    pub(crate) admitted: Option<PromptReceipt>,
     pub working_dir: Option<std::path::PathBuf>,
     pub attachment_refs: Vec<String>,
     /// The Web UI base inferred from the request the prompt came through,
@@ -189,6 +206,9 @@ pub enum SessionCommand {
     SurfaceAction {
         submission: harnx_runtime::surfaces::SurfaceActionSubmission,
         reply: oneshot::Sender<Result<harnx_runtime::surfaces::SurfaceActionOutcome, String>>,
+    },
+    Observe {
+        reply: oneshot::Sender<SubscribeResult>,
     },
     Get {
         reply: oneshot::Sender<SessionInfo>,
@@ -261,10 +281,12 @@ mod identity_tests {
     }
 }
 pub struct SubscribeResult {
+    pub(crate) observer_error: Option<String>,
     pub(crate) snapshot: crate::transcript_snapshot::HistorySnapshot,
     pub history_warnings: Vec<String>,
     pub state: SessionState,
-    pub events: broadcast::Receiver<Event>,
+    pub events: crate::local_events::LocalEventReceiver,
+    pub(crate) observer: Option<std::sync::Arc<crate::local_observer::LocalObserver>>,
     /// Durable log entries for control-state hydration (promptless attach).
     /// Populated by the session actor when refreshing history from NATS.
     pub log_entries: Option<Vec<(u64, harnx_core::session::SessionLogEntry)>>,

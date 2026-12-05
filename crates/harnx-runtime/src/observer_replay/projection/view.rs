@@ -4,7 +4,6 @@ use super::{EntryDescriptor, EntryKind, EntrySource, ReplayPlan};
 use anyhow::{ensure, Result};
 use harnx_core::{session::SessionLogEntry, session_reconstruct::apply_log_mutation};
 
-// qual:allow(complexity, max_function_lines=67) reason: "second canonical mutation pass stages only descriptors and validates the cut before returning"
 pub(super) async fn snapshot_entries(replay: &ReplayPlan) -> Result<Vec<EntryDescriptor>> {
     // The materialized snapshot validates its input before applying its second
     // mutation pass. Raw Unknown rows discarded by default_view are not input.
@@ -15,10 +14,19 @@ pub(super) async fn snapshot_entries(replay: &ReplayPlan) -> Result<Vec<EntryDes
             .any(|entry| matches!(entry.kind, EntryKind::Unknown)),
         "unsupported or legacy entry found in canonical NATS transcript"
     );
+    mutation_pass(replay, replay.default_view()).await
+}
+
+/// Reuse canonical mutation semantics for control helpers that historically
+/// replay their already-effective input again, without decoding other rows.
+pub(crate) async fn mutation_pass(
+    replay: &ReplayPlan,
+    entries: &[EntryDescriptor],
+) -> Result<Vec<EntryDescriptor>> {
     let seed = crate::observer_replay::id_seed(replay.cut())?;
     let mut effective = Vec::new();
     let mut reader = replay.reader();
-    for descriptor in replay.default_view() {
+    for descriptor in entries {
         let seq = usize::try_from(descriptor.source.sequence())?;
         match descriptor.kind {
             EntryKind::EditEntries { .. } => {
@@ -62,7 +70,7 @@ pub(super) async fn snapshot_entries(replay: &ReplayPlan) -> Result<Vec<EntryDes
                     |_, _| descriptor.clone(),
                 );
             }
-            EntryKind::TurnEnd { .. } | EntryKind::AdmissionClosed { .. } => {}
+            EntryKind::TurnEnd { .. } | EntryKind::AdmissionClosed { .. } | EntryKind::Unknown => {}
             _ => effective.push((seq, descriptor.clone())),
         }
     }

@@ -9,9 +9,9 @@ use harnx_core::event::{
 use harnx_core::session::SessionLogEntry;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_READ_FAILURES: usize = 3;
+pub(super) const MAX_READ_FAILURES: usize = 3;
 
 #[cfg(test)]
 #[path = "completion_tests.rs"]

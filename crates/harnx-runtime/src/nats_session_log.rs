@@ -139,6 +139,25 @@ impl NatsSessionLog {
         message_id: &str,
     ) -> Result<FencedAppend> {
         match self
+            .try_append_fenced(entry, expected_tail, message_id)
+            .await?
+        {
+            Some(seq) => Ok(FencedAppend::Appended(seq)),
+            None => Ok(FencedAppend::Conflict {
+                entries: self.load_events_after_async(expected_tail).await?,
+            }),
+        }
+    }
+
+    /// Same tail CAS without materializing a conflict suffix. Observer callers
+    /// must validate their pinned bounded view before deciding whether to retry.
+    pub(crate) async fn try_append_fenced(
+        &self,
+        entry: &SessionLogEntry,
+        expected_tail: u64,
+        message_id: &str,
+    ) -> Result<Option<u64>> {
+        match self
             .append_event_with_expected_last_sequence_and_message_id_async(
                 entry,
                 expected_tail,
@@ -146,10 +165,8 @@ impl NatsSessionLog {
             )
             .await
         {
-            Ok(seq) => Ok(FencedAppend::Appended(seq)),
-            Err(error) if is_sequence_conflict(&error) => Ok(FencedAppend::Conflict {
-                entries: self.load_events_after_async(expected_tail).await?,
-            }),
+            Ok(seq) => Ok(Some(seq)),
+            Err(error) if is_sequence_conflict(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }

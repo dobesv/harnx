@@ -12,7 +12,7 @@ use harnx_runtime::observer_replay::{EntryKind, EntrySource};
 use std::collections::{BTreeMap, HashMap};
 
 impl SnapshotSource {
-    pub(super) async fn write(
+    pub(crate) async fn write(
         &self,
         writer: &SseWriter,
         features: SnapshotFeatures,
@@ -21,7 +21,7 @@ impl SnapshotSource {
         self.write_replacement(writer, features, guard, true).await
     }
 
-    pub(super) async fn write_replacement(
+    pub(crate) async fn write_replacement(
         &self,
         writer: &SseWriter,
         features: SnapshotFeatures,
@@ -29,6 +29,18 @@ impl SnapshotSource {
         unit_end: bool,
     ) -> Result<()> {
         let compaction = self.compaction().await?;
+        self.write_replacement_with_compaction(writer, features, guard, unit_end, compaction)
+            .await
+    }
+
+    pub(crate) async fn write_replacement_with_compaction(
+        &self,
+        writer: &SseWriter,
+        features: SnapshotFeatures,
+        guard: Option<SharedLiveStreamGuard>,
+        unit_end: bool,
+        compaction: Option<crate::transcript_snapshot::SessionCompaction>,
+    ) -> Result<()> {
         writer
             .event(compaction_event(compaction.as_ref()), false, false)
             .await?;

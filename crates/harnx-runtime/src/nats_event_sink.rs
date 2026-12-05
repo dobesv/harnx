@@ -712,16 +712,7 @@ impl SessionEventStream {
     /// Drain already-buffered events only after `refresh_generation` has completed.
     /// Unlike polling `next`, this cannot consume a message then abandon its fence read.
     pub fn try_next(&mut self) -> Option<AdvisoryEnvelope> {
-        use futures_util::{FutureExt, StreamExt};
-        if self.pending.is_some() {
-            return self.pending.take();
-        }
-        loop {
-            let message = self.subscriber.next().now_or_never()??;
-            if let Ok(envelope) = AdvisoryEnvelope::from_bytes(&message.payload) {
-                return Some(envelope);
-            }
-        }
+        try_buffered_advisory(&mut self.pending, &mut self.subscriber)
     }
 
     /// Check if an advisory envelope should be rendered.
@@ -802,3 +793,19 @@ mod tests {
 #[cfg(test)]
 #[path = "nats_event_sink/isolation_tests.rs"]
 mod isolation_tests;
+
+fn try_buffered_advisory(
+    pending: &mut Option<AdvisoryEnvelope>,
+    subscriber: &mut async_nats::Subscriber,
+) -> Option<AdvisoryEnvelope> {
+    use futures_util::{FutureExt, StreamExt};
+    if pending.is_some() {
+        return pending.take();
+    }
+    loop {
+        let message = subscriber.next().now_or_never()??;
+        if let Ok(envelope) = AdvisoryEnvelope::from_bytes(&message.payload) {
+            return Some(envelope);
+        }
+    }
+}

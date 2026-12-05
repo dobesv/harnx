@@ -67,28 +67,23 @@ fn relay(
     key: SessionKey,
 ) -> (
     Arc<dyn AgentEventSink>,
-    TurnEventRelay,
-    broadcast::Receiver<Event>,
+    crate::local_events::LocalEventReceiver,
 ) {
-    let (tx, events) = broadcast::channel(BROADCAST_BUFFER);
+    let tx = LocalEventSender::channel(BROADCAST_BUFFER);
+    let events = tx.subscribe();
     let config = Arc::new(ConfigLock::new(config));
     let sink = Arc::new(BroadcastEventSender::new(
-        tx,
+        tx.clone(),
         MessageId::random(),
-        SessionEventContext::new(config.clone(), HistorySnapshot::default()),
+        SessionEventContext::new(config.clone()),
     ));
-    let (tx, rx) = mpsc::unbounded_channel();
     (
         Arc::new(TurnEventSender {
             tx,
-            config: config.clone(),
-        }),
-        TurnEventRelay {
-            rx,
             sink,
             config,
             key,
-        },
+        }),
         events,
     )
 }
@@ -109,24 +104,28 @@ async fn relay_refreshes_compaction_before_later_events_and_turn_return() {
     let Some(key) = seed(&config, 6).await else {
         return;
     };
-    let (sender, relay, mut events) = relay(config, key);
+    let (sender, mut events) = relay(config, key);
     let turn = async move {
         sender.emit(completed());
         sender.emit(AgentEvent::Session(SessionEvent::CompactingStarted {
             compaction_id: None,
         }));
     };
-    relay.run(Box::pin(turn)).await;
-    assert_relay_events(&mut events);
+    turn.await;
+    assert_relay_events(&mut events).await;
 }
 
-fn assert_relay_events(events: &mut broadcast::Receiver<Event>) {
-    let completed = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+async fn assert_relay_events(events: &mut crate::local_events::LocalEventReceiver) {
+    let completed = serde_json::to_value(events.recv().await.unwrap()).unwrap();
     assert_eq!(completed["value"]["compaction_seq"], 5);
-    for expected in expected(6).live_events() {
-        assert_eq!(events.try_recv().unwrap(), expected);
+    for expected in expected(6).events_for(crate::transcript_snapshot::SnapshotFeatures::default())
+    {
+        assert_eq!(
+            serde_json::to_value(events.recv().await.unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
     }
-    let later = serde_json::to_value(events.try_recv().unwrap()).unwrap();
+    let later = serde_json::to_value(events.recv().await.unwrap()).unwrap();
     assert_eq!(later["name"], "session_compacting_started");
 }
 
@@ -141,7 +140,8 @@ async fn broadcast_lag_recovers_compaction_metadata_before_snapshot() {
     };
     let registry = SessionRegistry::new(config);
     let handle = registry.get_or_spawn(key);
-    let (tx, rx) = broadcast::channel(1);
+    let tx = LocalEventSender::channel(1);
+    let rx = tx.subscribe();
     tx.send(crate::transcript_snapshot::compaction_event(None))
         .unwrap();
     tx.send(crate::transcript_snapshot::compaction_event(None))
@@ -163,3 +163,5 @@ async fn broadcast_lag_recovers_compaction_metadata_before_snapshot() {
 }
 
 mod mid_turn;
+
+mod local_output;

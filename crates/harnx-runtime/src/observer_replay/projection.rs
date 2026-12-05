@@ -3,6 +3,8 @@
 mod layout;
 mod view;
 
+pub(crate) use view::mutation_pass;
+
 use super::{EntryDescriptor, EntryKind, EntrySource, GeneratedIds, ReplayPlan, SourceReader};
 use crate::config::session::replay::assembly;
 use anyhow::{Context, Result};

@@ -4,6 +4,8 @@
 //! or inherited runtime work — never inferred from message role, missing parent,
 //! or transport. This distinction is central to nonrenewing run deadlines: only a
 //! trusted external admission mints a new run boundary.
+const OBSERVER_CAS_ATTEMPTS: usize = 16;
+
 use super::{InvocationIdentity, RunIdentity, RunLimitsRecord, SessionMetadataStore};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -11,6 +13,8 @@ use harnx_core::session::SessionLogEntry;
 use serde::{Deserialize, Serialize};
 
 mod joined;
+pub(crate) mod view;
+pub(crate) use view::AdmissionView;
 
 pub use joined::{JoinedDispatch, VoidJoinRelease};
 
@@ -154,6 +158,7 @@ impl std::error::Error for SessionBusy {}
 /// binding, and a copy is skipped — otherwise a turn that covered the
 /// original (TurnEnd through_seq) leaves the admission looking non-terminal
 /// and the next prompt coalesces into the completed invocation.
+#[cfg(test)]
 fn repeated_user_row_copies(effective: &[(u64, SessionLogEntry)]) -> Vec<bool> {
     let mut earlier_ids = std::collections::HashSet::<&str>::new();
     effective
@@ -165,49 +170,6 @@ fn repeated_user_row_copies(effective: &[(u64, SessionLogEntry)]) -> Vec<bool> {
             _ => false,
         })
         .collect()
-}
-
-fn invocation_prompt_candidates(
-    effective: &[(u64, SessionLogEntry)],
-) -> impl Iterator<Item = (u64, &str)> {
-    let repeated = repeated_user_row_copies(effective);
-    effective
-        .iter()
-        .zip(repeated)
-        .rev()
-        .filter_map(|((seq, entry), is_copy)| {
-            if is_copy {
-                return None;
-            }
-            let prompt = match entry {
-                SessionLogEntry::Message {
-                    id: Some(prompt),
-                    role,
-                    ..
-                } if role.is_user() => prompt,
-                SessionLogEntry::CompactRequest { compaction_id, .. } => compaction_id,
-                _ => return None,
-            };
-            Some((*seq, prompt.as_str()))
-        })
-}
-
-fn raw_root_prompt_seq(
-    entries: &[(u64, SessionLogEntry)],
-    id: &str,
-    fixed: Option<&crate::nats_session::fixed_admission::FixedAdmissionTicket>,
-) -> Option<u64> {
-    entries.iter().find_map(|(seq, entry)| match entry {
-        SessionLogEntry::Message {
-            id: Some(prompt),
-            role,
-            ..
-        } if role.is_user() && (prompt == id || fixed.is_some_and(|t| t.prompt_id() == prompt)) => {
-            Some(*seq)
-        }
-        SessionLogEntry::CompactRequest { compaction_id, .. } if compaction_id == id => Some(*seq),
-        _ => None,
-    })
 }
 
 impl SessionMetadataStore {
@@ -259,11 +221,20 @@ impl SessionMetadataStore {
         id: &str,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<Option<u64>> {
-        let effective = harnx_core::session_reconstruct::apply_log_mutations_nats(entries)?;
-        for (seq, prompt) in invocation_prompt_candidates(&effective) {
+        self.invocation_prompt_seq_view(storage, id, AdmissionView::Materialized(entries))
+            .await
+    }
+
+    pub(crate) async fn invocation_prompt_seq_view(
+        &self,
+        storage: &str,
+        id: &str,
+        view: AdmissionView<'_>,
+    ) -> Result<Option<u64>> {
+        for (seq, prompt) in view.candidates()? {
             if prompt == id
                 || self
-                    .prompt_admission(storage, prompt)
+                    .prompt_admission(storage, &prompt)
                     .await?
                     .is_some_and(|admission| admission.invocation_id.as_str() == id)
             {
@@ -276,7 +247,7 @@ impl SessionMetadataStore {
             .admission(storage, id)
             .await?
             .and_then(|a| a.fixed_ticket);
-        Ok(raw_root_prompt_seq(entries, id, fixed.as_ref()))
+        Ok(view.root(id, fixed.as_ref().map(|ticket| ticket.prompt_id())))
     }
 
     /// Reserve one execution invocation. Its log terminal permits replacement.
@@ -289,10 +260,19 @@ impl SessionMetadataStore {
         intent: &InvocationAdmission,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<InvocationAdmission> {
+        self.reserve_admission_view(storage, intent, AdmissionView::Materialized(entries))
+            .await
+    }
+
+    pub(crate) async fn reserve_admission_view(
+        &self,
+        storage: &str,
+        intent: &InvocationAdmission,
+        view: AdmissionView<'_>,
+    ) -> Result<InvocationAdmission> {
         let id = intent.invocation_id.as_str();
         ensure!(
-            intent.fixed_ticket.is_some()
-                || !crate::nats_session::fixed_admission::admission_closed(entries, id, id),
+            intent.fixed_ticket.is_some() || !view.closed(id, id),
             "fixed admission closed without prompt; cannot reserve ordinary replay"
         );
         if let Some(ticket) = &intent.fixed_ticket {
@@ -312,7 +292,7 @@ impl SessionMetadataStore {
                 "fixed admission identity or content mismatch"
             );
         }
-        self.win_admission_head(storage, &frozen, entries).await
+        self.win_admission_head_view(storage, &frozen, view).await
     }
 
     /// The stored admission for this prompt id, or a create-only write of the
@@ -348,11 +328,11 @@ impl SessionMetadataStore {
     /// #2672, review F3); CAS exhaustion is the other typed refusal.
     /// `pub(crate)` so the dispatch race regressions can drive the win with
     /// a hand-held stale frozen snapshot (CodeRabbit A).
-    pub(crate) async fn win_admission_head(
+    pub(crate) async fn win_admission_head_view(
         &self,
         storage: &str,
         frozen: &InvocationAdmission,
-        entries: &[(u64, SessionLogEntry)],
+        view: AdmissionView<'_>,
     ) -> Result<InvocationAdmission> {
         // Fence (CodeRabbit A): a frozen snapshot can go stale when a joined
         // record's void recovery recontents the stored candidate — the head
@@ -373,7 +353,7 @@ impl SessionMetadataStore {
         }
         let id = frozen.invocation_id.as_str();
         let head = head_key(storage);
-        for _ in 0..16 {
+        for _ in 0..OBSERVER_CAS_ATTEMPTS {
             let current = self.leader_entry(&head).await?;
             let revision = current.as_ref().map_or(0, |entry| entry.revision);
             if let Some(entry) = &current {
@@ -382,7 +362,7 @@ impl SessionMetadataStore {
                     return Ok(frozen.clone());
                 }
                 if !self
-                    .admission_is_terminal(storage, current_id, entries)
+                    .admission_is_terminal_view(storage, current_id, view)
                     .await?
                 {
                     return Err(SessionBusy::ActiveInvocation {
@@ -411,13 +391,22 @@ impl SessionMetadataStore {
         storage: &str,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<Option<InvocationAdmission>> {
+        self.active_admission_view(storage, AdmissionView::Materialized(entries))
+            .await
+    }
+
+    pub(crate) async fn active_admission_view(
+        &self,
+        storage: &str,
+        view: AdmissionView<'_>,
+    ) -> Result<Option<InvocationAdmission>> {
         let head = head_key(storage);
         let bytes = self.leader_value(&head).await?;
         let Some(bytes) = bytes else {
             return Ok(None);
         };
         let id = std::str::from_utf8(&bytes)?;
-        if self.admission_is_terminal(storage, id, entries).await? {
+        if self.admission_is_terminal_view(storage, id, view).await? {
             return Ok(None);
         }
         Ok(Some(
@@ -436,6 +425,16 @@ impl SessionMetadataStore {
         id: &str,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<bool> {
+        self.admission_is_terminal_view(storage, id, AdmissionView::Materialized(entries))
+            .await
+    }
+
+    pub(crate) async fn admission_is_terminal_view(
+        &self,
+        storage: &str,
+        id: &str,
+        view: AdmissionView<'_>,
+    ) -> Result<bool> {
         if let Some(ticket) = self
             .admission(storage, id)
             .await?
@@ -446,17 +445,15 @@ impl SessionMetadataStore {
                 ticket.storage_key() == storage && ticket.invocation_id() == id,
                 "fixed admission identity mismatch"
             );
-            match ticket.outcome(entries)? {
+            match ticket.outcome_view(view)? {
                 FixedAdmissionOutcome::Closed { .. } | FixedAdmissionOutcome::Fenced { .. } => {
                     return Ok(true)
                 }
                 _ => {}
             }
         }
-        let prompt = self.invocation_prompt_seq(storage, id, entries).await?;
-        Ok(prompt.is_some_and(|seq| {
-            crate::nats_session::invocation_terminal_seq(entries, seq).is_some()
-        }))
+        let prompt = self.invocation_prompt_seq_view(storage, id, view).await?;
+        Ok(prompt.is_some_and(|seq| view.terminal(seq).is_some()))
     }
 
     pub async fn bind_prompt_admission(

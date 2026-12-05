@@ -94,6 +94,26 @@ pub(super) async fn ensure_session_metadata_claim(
     .await
 }
 
+/// Same nonempty-orphan predicate as legacy open, without decoding history.
+pub(super) async fn ensure_observed_metadata_claim(
+    store: &SessionMetadataStore,
+    session_id: &str,
+    initializer: &SessionInitializer,
+) -> Result<SessionMetadataClaim> {
+    let key = initializer.session_key(session_id);
+    let probe = async {
+        let name = stream_name_for_session(&key);
+        match store.jetstream().get_stream(&name).await {
+            Ok(stream) => Ok(stream.cached_info().state.messages > 0),
+            Err(error) if stream_missing(&error.kind()) => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to inspect session stream '{name}'"))
+            }
+        }
+    };
+    create_or_read_metadata(store, &key, session_id, initializer, probe).await
+}
+
 async fn create_or_read_metadata(
     store: &SessionMetadataStore,
     key: &str,

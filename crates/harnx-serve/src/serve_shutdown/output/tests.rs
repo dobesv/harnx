@@ -51,6 +51,8 @@ fn partial(bytes: &'static [u8]) -> OutputChunk {
         terminal: false,
         unit_end: false,
         accepted: None,
+        delivered: None,
+        admission: None,
     }
 }
 
@@ -75,6 +77,8 @@ async fn shutdown_mid_snapshot_finishes_required_reasoning_before_reconnect_erro
         terminal: false,
         unit_end: false,
         accepted: None,
+        delivered: None,
+        admission: None,
     }))
     .await
     .unwrap();
@@ -150,6 +154,8 @@ async fn split_terminal_owns_stream_only_after_final_delimiter() {
         terminal: true,
         unit_end: true,
         accepted: None,
+        delivered: None,
+        admission: None,
     }))
     .await
     .unwrap();
@@ -204,4 +210,77 @@ async fn expired_shutdown_deadline_wins_even_when_more_partial_bytes_are_ready()
         io::ErrorKind::TimedOut
     );
     assert!(response.body_mut().frame().await.is_none());
+}
+
+#[tokio::test]
+async fn advisory_admission_rechecks_interrupt_at_first_http_byte() {
+    for cancel in [false, true] {
+        let live = harnx_runtime::nats_event_sink::LiveEventState::default();
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let producer_live = live.clone();
+        let producer_delivered = delivered.clone();
+        let (queued, ready) = tokio::sync::oneshot::channel();
+        let stream = sse_output::produce(
+            sse_output::OutputBudget {
+                chunk_bytes: 7,
+                queue_slots: 2,
+            },
+            move |writer| async move {
+                let _ = queued.send(());
+                for delta in ["first", "second"] {
+                    let live = producer_live.clone();
+                    let delivered = producer_delivered.clone();
+                    let frame = format!(
+                        "data: {{\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"{delta}\"}}\n\n"
+                    );
+                    writer
+                        .framed_checked(
+                            frame.into(),
+                            false,
+                            true,
+                            move || live.should_render_after(10, 10),
+                            move || {
+                                delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            },
+                        )
+                        .await?;
+                }
+                writer
+                    .framed(
+                        Bytes::from_static(b"data: {\"type\":\"RUN_FINISHED\"}\n\n"),
+                        true,
+                        true,
+                    )
+                    .await
+            },
+        );
+        let shutdown = ServeShutdown::new(StreamDrainConfig::default());
+        let stream = close_output_on_shutdown(
+            stream,
+            Arc::new(Mutex::new(LiveStreamGuard::default())),
+            shutdown,
+            "thread",
+            "run",
+        );
+        let response = sse_output::response(stream, "thread", ()).unwrap();
+        ready.await.unwrap();
+        // Producer has run while HTTP has never been polled. Cancellation
+        // retires its queued advisory, not only future intake.
+        if cancel {
+            live.accept_interrupt(11);
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(body.contains("first"), !cancel, "{body}");
+        assert_eq!(body.contains("second"), !cancel, "{body}");
+        assert_eq!(
+            delivered.load(std::sync::atomic::Ordering::SeqCst),
+            if cancel { 0 } else { 2 }
+        );
+        assert_eq!(body.matches("RUN_FINISHED").count(), 1);
+        for frame in body.split("\n\n").filter(|part| !part.is_empty()) {
+            serde_json::from_str::<serde_json::Value>(frame.strip_prefix("data: ").unwrap())
+                .unwrap();
+        }
+    }
 }

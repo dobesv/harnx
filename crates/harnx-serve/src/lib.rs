@@ -34,6 +34,9 @@ mod session_history;
 pub(crate) mod session_pagination;
 pub mod session_routes;
 // T3 introduces these sources before T4/T5 migrate actor and remote callers.
+mod ag_ui_local;
+mod local_events;
+mod local_observer;
 #[cfg_attr(not(test), allow(dead_code))]
 mod snapshot_source;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2389,10 +2392,8 @@ pub(crate) struct LoadedNatsSession {
     /// When the log's unanswered prompt was admitted, when that can be
     /// established. Stall detection ages the prompt from it; `None` on paths
     /// that had no admission to read or when the record is unavailable.
+    #[cfg(test)]
     pub(crate) pending_prompt_admitted_at: Option<DateTime<Utc>>,
-    /// The read's `pending_prompt_seq` answer, resolved once so state
-    /// derivation and the admission lookup share it.
-    pub(crate) pending_prompt_seq: Option<u64>,
 }
 
 pub(crate) async fn load_nats_session_state(
@@ -2437,7 +2438,7 @@ pub(crate) async fn load_nats_session_state(
     // Pending/Idle/Interrupted on leased sessions too. This is that
     // derivation's one replay of the log's mutations, not an extra one.
     let prompt_seq = harnx_core::session_reconstruct::pending_prompt_seq(&entries);
-    let pending_prompt_admitted_at = if worker_active {
+    let _pending_prompt_admitted_at = if worker_active {
         None
     } else {
         pending_prompt_admitted_at(&metadata_store, &storage_key, prompt_seq, &entries).await
@@ -2462,8 +2463,8 @@ pub(crate) async fn load_nats_session_state(
         entries,
         base_session,
         worker_active,
-        pending_prompt_admitted_at,
-        pending_prompt_seq: prompt_seq,
+        #[cfg(test)]
+        pending_prompt_admitted_at: _pending_prompt_admitted_at,
     })
 }
 

@@ -1,6 +1,5 @@
 use crate::ag_ui::AppResponse;
 use crate::interrupt_resume::{parse_resume_params, InterruptResumeParam};
-use crate::load_nats_session;
 use crate::session_actor::{
     PromptResult, ResolvedAgentTarget, SessionCommand, SessionHandle, SessionInfo, SessionKey,
     SessionPromptOptions, SessionRegistry, SessionState,
@@ -826,13 +825,6 @@ async fn session_exists(
     config: &harnx_runtime::config::Config,
     key: &SessionKey,
 ) -> anyhow::Result<bool> {
-    match load_nats_session(config, key.target(), &key.session).await {
-        Ok((session, _entries)) => {
-            return Ok(session.agent_name.as_deref() == Some(key.agent()));
-        }
-        Err(error) if error.to_string() == "Not Found" => {}
-        Err(error) => return Err(error),
-    }
     crate::session_routes::canonical_agent_session_exists(
         config,
         crate::session_routes::AgentSessionRef::from_key(key),

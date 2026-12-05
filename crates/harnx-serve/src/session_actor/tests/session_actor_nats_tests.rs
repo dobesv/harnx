@@ -3,6 +3,9 @@ use ag_ui_core::types::message::Message as AgUiMessage;
 use futures_util::StreamExt;
 use harnx_runtime::config::LOCAL_CLUSTER_KEY;
 
+#[path = "local_reconnect.rs"]
+mod reconnect;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_state_is_reconstructed_from_durable_hitl_entries() {
     harnx_core::require_nextest();
@@ -202,18 +205,13 @@ fn nats_server_available() -> bool {
     .is_ok()
 }
 
-fn live_worker_binary() -> Option<std::path::PathBuf> {
-    if !nats_server_available() {
-        eprintln!("skipping serve NATS smoke: nats-server not available");
-        return None;
-    }
-    match harnx_runtime::local_orchestrator::resolve_worker_binary() {
-        Ok(binary) => Some(binary),
-        Err(error) => {
-            eprintln!("skipping serve NATS smoke: {error:#}");
-            None
-        }
-    }
+fn live_worker_binary() -> std::path::PathBuf {
+    assert!(
+        nats_server_available(),
+        "real-worker coverage requires NATS_SERVER_BIN"
+    );
+    harnx_runtime::local_orchestrator::resolve_worker_binary()
+        .expect("real-worker coverage requires built harnx-worker on PATH")
 }
 
 async fn reserve_session(config: &Config, agent: &str) -> String {
@@ -259,6 +257,7 @@ struct ServeSmokeOpenAi {
     first_request: tokio::sync::oneshot::Receiver<Vec<u8>>,
     release_first: tokio::sync::oneshot::Sender<()>,
     second_request: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    release_second: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -271,6 +270,7 @@ async fn start_serve_smoke_openai() -> ServeSmokeOpenAi {
     let (first_tx, first_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+    let (release_second, release_second_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let (mut first, _) = listener.accept().await.expect("first model request");
         let request = read_http_request(&mut first).await;
@@ -293,59 +293,153 @@ async fn start_serve_smoke_openai() -> ServeSmokeOpenAi {
         let (mut second, _) = listener.accept().await.expect("second model request");
         let request = read_http_request(&mut second).await;
         let _ = second_tx.send(request);
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        if release_second_rx.await.is_ok() {
+            second
+                .write_all(response.as_bytes())
+                .await
+                .expect("second response");
+        }
     });
     ServeSmokeOpenAi {
         api_base: format!("http://{address}/v1"),
         first_request: first_rx,
         release_first: release_tx,
         second_request: second_rx,
+        release_second,
         task,
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// qual:allow(complexity, max_function_lines=205) reason: "One gated HTTP scenario asserts queued receipt ownership, each append once, terminal polling and both worker releases."
 async fn serve_replays_prompt_queued_during_active_run() {
     harnx_core::require_nextest();
-    let Some(binary) = live_worker_binary() else {
-        return;
-    };
+    let binary = live_worker_binary();
     let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
     let sandbox = TestConfigSandbox::new();
     let mut mock = start_serve_smoke_openai().await;
-    sandbox.write_mock_openai_client(&mock.api_base);
+    sandbox.write_mock_openai_client_with_limit(&mock.api_base, 2_000_000);
     sandbox.write_agent_with_front_matter(
         "plain",
-        "model: mock:test\nstream: true",
+        "model: mock:test\nstream: true\ncompress_threshold: 0",
         "Complete the turn.",
     );
     let config = sandbox.config();
+    let session_id = format!("serve-nats-replay-{}", uuid::Uuid::new_v4());
+    let messages: Vec<_> = (0..16)
+        .flat_map(|index| {
+            [
+                harnx_core::message::MessageRole::User,
+                harnx_core::message::MessageRole::Assistant,
+            ]
+            .into_iter()
+            .map(move |role| {
+                Message::new(
+                    role,
+                    harnx_core::message::MessageContent::Text(format!(
+                        "old-history-{index} {}",
+                        "x".repeat(64 * 1024)
+                    )),
+                )
+            })
+        })
+        .collect();
+    assert!(
+        crate::test_support::seed_nats_session(
+            &config,
+            crate::test_support::NatsSessionSeed {
+                agent: "plain",
+                session_id: &session_id,
+                messages: &messages,
+            }
+        )
+        .await
+    );
+    let js = config.nats_jetstream(LOCAL_CLUSTER_KEY).await.unwrap();
+    let log = harnx_runtime::nats_session_log::NatsSessionLog::new(
+        js,
+        harnx_core::session_identity::session_key(Some("plain"), &session_id),
+    );
+    log.append_event_async(&harnx_core::session::SessionLogEntry::TurnEnd {
+        through_seq: 32,
+        fence_token: 1,
+        timestamp: None,
+        usage: None,
+        context_tokens: None,
+    })
+    .await
+    .unwrap();
     let supervisor = LocalWorkerSupervisor::start_with_worker_binary(binary, create_abort_signal())
         .await
-        .expect("start local worker");
-    let registry = SessionRegistry::new_with_local_worker_for_tests(config, supervisor);
-    let session_id = format!("serve-nats-replay-{}", uuid::Uuid::new_v4());
+        .expect("start real local worker");
+    let registry = SessionRegistry::new_with_local_worker_for_tests(config.clone(), supervisor);
     let handle = registry.get_or_spawn(key("plain", &session_id));
-    let _events = subscribe(&handle).await.events;
-
-    assert!(matches!(
-        prompt(&handle, "first prompt").await,
-        PromptResult::Accepted { .. }
-    ));
-    mock.first_request
+    let global = Arc::new(harnx_runtime::config::ConfigLock::new(config));
+    let mut server = crate::Server::new(&global, std::path::PathBuf::from("web-assets"));
+    server.session_registry = registry;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/agents/plain/sessions/{session_id}",
+        listener.local_addr().unwrap()
+    );
+    let server = Arc::new(server);
+    let serving = server
+        .clone()
+        .run(listener, crate::DEFAULT_DRAIN_TIMEOUT)
         .await
-        .expect("first mock request notifier dropped");
-    let queued_id = match prompt(&handle, "queued follow-up").await {
-        PromptResult::Enqueued {
-            message_id: Some(id),
-            ..
-        } => id,
-        other => panic!("expected an enqueued prompt with a durable message ID, got {other:?}"),
-    };
-    assert!(subscribe(&handle)
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let first = client
+        .post(&url)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({
+            "messages": [{"id":"first-input", "role":"user", "content":"first prompt"}]
+        }))
+        .send()
         .await
-        .snapshot
-        .messages
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut first_body = tokio::spawn(async move { first.text().await.unwrap() });
+    tokio::select! {
+        request = mock.first_request => { request.expect("first mock request notifier dropped"); }
+        body = &mut first_body => panic!("HTTP run ended before model request: {}", body.unwrap()),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("first worker request timed out"),
+    }
+    let second = client
+        .post(&url)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .json(&json!({
+            "messages": [{"id":"queued-input", "role":"user", "content":"queued follow-up"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let second_body = tokio::spawn(async move { second.text().await.unwrap() });
+    let queued = subscribe(&handle).await;
+    assert!(queued.snapshot.messages.is_empty());
+    assert!(queued.log_entries.is_none());
+    let source = queued.observer.expect("local subscription owns a source");
+    let queued_seq = source.replay.latest_prompt_sequence().unwrap();
+    let queued_id = source
+        .replay
+        .raw()
+        .iter()
+        .find_map(|row| match &row.kind {
+            harnx_runtime::observer_replay::EntryKind::Message { id, role, .. }
+                if row.source.sequence() == queued_seq && role.is_user() =>
+            {
+                id.clone()
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(source.replay.prompt_sources(&queued_id).count(), 1);
+    assert!(get_info(&handle)
+        .await
+        .history_snapshot
         .iter()
         .any(|message| {
             matches!(message, AgUiMessage::User { id, content, .. }
@@ -357,17 +451,70 @@ async fn serve_replays_prompt_queued_during_active_run() {
             .is_err(),
         "queued prompt started before active run completed"
     );
-
-    let _ = mock.release_first.send(());
-    let second_request = tokio::time::timeout(Duration::from_secs(15), mock.second_request)
-        .await
-        .expect("queued NATS session turn did not reach worker")
-        .expect("second mock request notifier dropped");
-    assert!(
-        String::from_utf8_lossy(&second_request).contains("queued follow-up"),
-        "second model request did not contain queued prompt"
-    );
-    cancel(&handle).await;
+    mock.release_first.send(()).unwrap();
+    let second_request = tokio::time::timeout(Duration::from_secs(30), mock.second_request).await;
+    if second_request.is_err() {
+        let read = get_info(&handle).await;
+        let rows = log.load_events_latest_async().await.unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(seq, row)| {
+                (
+                    *seq,
+                    match row {
+                        harnx_core::session::SessionLogEntry::Message { role, content, .. } => {
+                            format!(
+                                "{role:?}: {}",
+                                content.to_text().chars().take(40).collect::<String>()
+                            )
+                        }
+                        other => format!("{other:?}"),
+                    },
+                )
+            })
+            .collect();
+        panic!(
+            "queued turn timed out: state={:?} rows={rows:?} first HTTP={:?}",
+            read.state,
+            first_body.await
+        );
+    }
+    let second_request = second_request.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&second_request).contains("queued follow-up"));
+    mock.release_second.send(()).unwrap();
+    for body in [first_body, second_body] {
+        let body = tokio::time::timeout(Duration::from_secs(30), body)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.contains("RUN_FINISHED"), "{body}");
+        assert!(
+            !body.contains("MESSAGES_SNAPSHOT"),
+            "prompted attachment must stay delta-only"
+        );
+        assert!(
+            !body.contains("old-history-"),
+            "history leaked into prompted output"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let entries = log.load_events_latest_async().await.unwrap();
+            let ended = entries.iter().any(|(_, entry)| matches!(entry,
+                harnx_core::session::SessionLogEntry::TurnEnd { through_seq, .. } if *through_seq >= queued_seq));
+            if ended {
+                for expected in ["first prompt", "queued follow-up"] {
+                    assert_eq!(entries.iter().filter(|(_, entry)| matches!(entry,
+                        harnx_core::session::SessionLogEntry::Message { role, content, .. }
+                        if role.is_user() && content.to_text() == expected)).count(), 1);
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("queued prompt durably settled");
+    handle.tx.send(SessionCommand::Unsubscribe).await.unwrap();
+    serving.shutdown().await.unwrap();
     mock.task.abort();
 }
 
@@ -422,9 +569,7 @@ async fn frontend_owner_elects_local_broker_despite_operator_env() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_local_turn_completes_with_operator_env_present() {
     harnx_core::require_nextest();
-    let Some(binary) = live_worker_binary() else {
-        return;
-    };
+    let binary = live_worker_binary();
     let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
     let sandbox = TestConfigSandbox::new();
     // SAFETY: TestConfigSandbox serializes environment-mutating serve tests and
@@ -473,9 +618,7 @@ async fn serve_local_turn_completes_with_operator_env_present() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserved_session_accepts_events_and_rpc_prompt_before_header_exists() {
     harnx_core::require_nextest();
-    let Some(_binary) = live_worker_binary() else {
-        return;
-    };
+    let _binary = live_worker_binary();
     let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
     let sandbox = TestConfigSandbox::new();
     let mock = start_serve_smoke_openai().await;
@@ -544,7 +687,7 @@ async fn reserved_session_accepts_events_and_rpc_prompt_before_header_exists() {
 }
 
 async fn assert_first_turn_streamed_and_finished(
-    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    events: &mut crate::local_events::LocalEventReceiver,
 ) {
     let saw_chunk = tokio::time::timeout(Duration::from_secs(15), async {
         let mut saw_chunk = false;
@@ -562,7 +705,7 @@ async fn assert_first_turn_streamed_and_finished(
     assert!(saw_chunk, "NATS advisory did not reach AG-UI text stream");
 }
 
-async fn wait_for_interrupted_run(events: &mut tokio::sync::broadcast::Receiver<Event>) {
+async fn wait_for_interrupted_run(events: &mut crate::local_events::LocalEventReceiver) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match events.recv().await.expect("interrupted turn event") {
@@ -614,9 +757,7 @@ async fn assert_cancel_reached_worker(config: &harnx_runtime::config::Config, se
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serve_local_nats_smoke_streams_sse_events_and_cancel_publishes_control() {
     harnx_core::require_nextest();
-    let Some(binary) = live_worker_binary() else {
-        return;
-    };
+    let binary = live_worker_binary();
     let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
     let sandbox = TestConfigSandbox::new();
     let mock = start_serve_smoke_openai().await;
@@ -672,9 +813,7 @@ async fn local_live_sse_manual_cancel_emits_run_finished() {
 async fn assert_local_live_sse_interrupt(timeout: bool) {
     use http_body_util::BodyExt;
     harnx_core::require_nextest();
-    let Some(binary) = live_worker_binary() else {
-        return;
-    };
+    let binary = live_worker_binary();
     let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
     let sandbox = TestConfigSandbox::new();
     let mock = start_serve_smoke_openai().await;
