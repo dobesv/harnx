@@ -45,43 +45,21 @@ async fn run_concurrent_context_updates(
     store: &SessionMetadataStore,
     session_id: &str,
 ) -> Result<()> {
-    let context_store = store.clone();
-    let context_session = session_id.to_string();
-    let context_update = tokio::spawn(async move {
-        for index in 0..=EXECUTION_CONTEXT_MAX_RETAINED {
-            context_store
-                .merge_execution_contexts(
-                    &context_session,
-                    &[execution_context(
-                        &format!("github.com/acme/repo-{index}"),
-                        "main",
-                        index,
-                    )],
-                )
-                .await?;
-        }
-        Ok::<_, anyhow::Error>(())
-    });
-    let title_store = store.clone();
-    let title_session = session_id.to_string();
-    let title_update = tokio::spawn(async move {
-        title_store
-            .patch(&title_session, |metadata| {
-                metadata.title.value = Some("Concurrent title".to_string());
-                Ok(())
-            })
-            .await
-    });
-    let extension_store = store.clone();
-    let extension_session = session_id.to_string();
-    let extension_update = tokio::spawn(async move {
-        extension_store
-            .replace_extension(&extension_session, "client", json!({"ok": true}))
-            .await
-    });
-    context_update.await??;
-    title_update.await??;
-    extension_update.await??;
+    // Fill the retained history before racing the three writers. A stream of
+    // setup writes can legitimately exhaust the store's bounded CAS retries.
+    let contexts: Vec<_> = (0..=EXECUTION_CONTEXT_MAX_RETAINED)
+        .map(|index| execution_context(&format!("github.com/acme/repo-{index}"), "main", index))
+        .collect();
+    let (newest, history) = contexts.split_last().unwrap();
+    store.merge_execution_contexts(session_id, history).await?;
+    tokio::try_join!(
+        store.merge_execution_contexts(session_id, std::slice::from_ref(newest)),
+        store.patch(session_id, |metadata| {
+            metadata.title.value = Some("Concurrent title".to_string());
+            Ok(())
+        }),
+        store.replace_extension(session_id, "client", json!({"ok": true})),
+    )?;
     Ok(())
 }
 
