@@ -13,6 +13,11 @@ async fn broker_supports_conditional_publish_dedup_ttl_and_capacity_rejection() 
     harnx_core::require_nextest();
     let (_broker, _, client) = Broker::start().await?;
     assert_eq!(client.server_info().max_payload, 1_048_576);
+    // Inventory of nats-server 2.11.6, where this module last ran; it has not
+    // been run on the pinned 2.15.3. There, on this single-server R1 stream,
+    // the retry in `assert_publication_capabilities` is refused as
+    // WrongLastSequence instead of answered as a duplicate, so re-take the
+    // inventory before moving this version.
     assert_eq!(client.server_info().version, "2.11.6");
     let js = async_nats::jetstream::new(client);
     let mut probe = js

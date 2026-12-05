@@ -5067,6 +5067,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "harnx-core",
+ "harnx-test-bins",
  "log",
  "rcgen",
  "rustls-native-certs",

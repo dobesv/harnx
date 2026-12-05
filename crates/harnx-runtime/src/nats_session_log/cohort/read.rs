@@ -1,0 +1,230 @@
+//! Reading a session's entries by number. Entry `n` is the newest message
+//! on `<prefix>.<n>`, and a range is walked in stream order with
+//! `next_by_subject` over `<prefix>.*`, so a neighbouring session's messages
+//! are never read and each entry costs one request.
+
+use super::{cohort_entry, decode, leader_read, open_stream, tail, CohortEntry};
+use crate::nats_session_log::{READ_POLL_INTERVAL, READ_TIMEOUT};
+use crate::session_log_layout::CohortLocation;
+use anyhow::{Context as _, Result};
+use async_nats::jetstream::{stream::Stream, Context};
+use harnx_core::session::SessionLogEntry;
+use std::ops::ControlFlow;
+use tokio::time::Instant;
+
+/// Entry `number`, or `None` when the prefix has no such entry.
+pub(in crate::nats_session_log) async fn entry(
+    js: &Context,
+    loc: &CohortLocation,
+    number: u64,
+) -> Result<Option<CohortEntry>> {
+    if number == 0 {
+        return Ok(None);
+    }
+    let stream = open_stream(js, loc).await?;
+    find_entry(&stream, loc, number).await
+}
+
+/// Entries numbered `first..=last` that exist, in order.
+pub(in crate::nats_session_log) async fn entries(
+    js: &Context,
+    loc: &CohortLocation,
+    first: u64,
+    last: u64,
+) -> Result<Vec<CohortEntry>> {
+    let mut found = Vec::new();
+    walk(js, loc, first, last, |entry| {
+        found.push(entry);
+        Ok(ControlFlow::Continue(()))
+    })
+    .await?;
+    Ok(found)
+}
+
+/// The entries after `after` up to the tail as it is now, decoded; `None`
+/// when the prefix holds no entries. Past the tail this is the tail read
+/// alone.
+pub(in crate::nats_session_log) async fn entries_after(
+    js: &Context,
+    loc: &CohortLocation,
+    after: u64,
+) -> Result<Option<Vec<(u64, SessionLogEntry)>>> {
+    let Some(tail) = tail(js, loc).await? else {
+        return Ok(None);
+    };
+    let Some(first) = after.checked_add(1) else {
+        return Ok(Some(Vec::new()));
+    };
+    entries(js, loc, first, tail.number)
+        .await?
+        .into_iter()
+        .map(|entry| decode(loc, entry))
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// Wait until the tail is entry `min` or later, or until `READ_TIMEOUT`
+/// passes; the caller reads whatever is there either way.
+pub(in crate::nats_session_log) async fn wait_for_entry(
+    js: &Context,
+    loc: &CohortLocation,
+    min: u64,
+) -> Result<()> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    while min > 0 && Instant::now() < deadline {
+        if tail(js, loc).await?.is_some_and(|tail| tail.number >= min) {
+            break;
+        }
+        tokio::time::sleep(READ_POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+/// Hand `visit` the entries numbered `first..=last` that exist, in order,
+/// until it breaks. Entry `first` is looked up by its subject; without it,
+/// the walk looks from the start of the stream for the first entry after it.
+// qual:allow(iosp) reason: "Each pass reads one entry and decides at once whether to stop; splitting the loop from its stop rule would spread one decision over two functions."
+pub(in crate::nats_session_log) async fn walk(
+    js: &Context,
+    loc: &CohortLocation,
+    first: u64,
+    last: u64,
+    mut visit: impl FnMut(CohortEntry) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let mut wanted = WantedRange::new(first, last);
+    if wanted.holds_none() {
+        return Ok(());
+    }
+    let mut walk = PrefixWalk::open_at(js, loc, wanted.first).await?;
+    while let Some(entry) = walk.next_entry().await? {
+        match wanted.admit(entry.number) {
+            WalkStep::Skip => {}
+            WalkStep::Stop => break,
+            WalkStep::Take { last } => {
+                if visit(entry)?.is_break() || last {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The newest message on entry `number`'s subject.
+async fn find_entry(
+    stream: &Stream<()>,
+    loc: &CohortLocation,
+    number: u64,
+) -> Result<Option<CohortEntry>> {
+    let subject = loc.entry_subject(number);
+    let raw = leader_read(|| stream.get_last_raw_message_by_subject(&subject))
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to read entry {number} of session log '{}'",
+                loc.prefix
+            )
+        })?;
+    raw.map(|raw| cohort_entry(loc, raw)).transpose()
+}
+
+/// Which entries a walk takes.
+struct WantedRange {
+    first: u64,
+    last: u64,
+    /// The number of the entry taken last.
+    taken: Option<u64>,
+}
+
+enum WalkStep {
+    Take {
+        last: bool,
+    },
+    /// Before `first`: the walk is still looking for it.
+    Skip,
+    Stop,
+}
+
+impl WantedRange {
+    fn new(first: u64, last: u64) -> Self {
+        Self {
+            first: first.max(1),
+            last,
+            taken: None,
+        }
+    }
+
+    fn holds_none(&self) -> bool {
+        self.first > self.last
+    }
+
+    /// Numbers only rise within one log. One that doesn't belongs to a log
+    /// started again under the same prefix while the walk ran, so the walk
+    /// ends with the entries it already has.
+    fn admit(&mut self, number: u64) -> WalkStep {
+        if number > self.last || self.taken.is_some_and(|taken| number <= taken) {
+            return WalkStep::Stop;
+        }
+        if number < self.first {
+            return WalkStep::Skip;
+        }
+        self.taken = Some(number);
+        WalkStep::Take {
+            last: number == self.last,
+        }
+    }
+}
+
+/// The prefix's entries in stream order, one request each.
+struct PrefixWalk<'a> {
+    stream: Stream<()>,
+    loc: &'a CohortLocation,
+    filter: String,
+    /// The stream sequence the next request looks from.
+    from: u64,
+    /// The entry looked up by subject, which the walk returns first.
+    found: Option<CohortEntry>,
+}
+
+impl<'a> PrefixWalk<'a> {
+    async fn open_at(js: &Context, loc: &'a CohortLocation, first: u64) -> Result<Self> {
+        let stream = open_stream(js, loc).await?;
+        let found = find_entry(&stream, loc, first).await?;
+        Ok(Self {
+            stream,
+            loc,
+            filter: loc.entries_filter(),
+            from: 1,
+            found,
+        })
+    }
+
+    async fn next_entry(&mut self) -> Result<Option<CohortEntry>> {
+        let entry = match self.found.take() {
+            Some(found) => Some(found),
+            None => self.next_after_cursor().await?,
+        };
+        if let Some(entry) = &entry {
+            self.from = entry.stream_seq + 1;
+        }
+        Ok(entry)
+    }
+
+    async fn next_after_cursor(&self) -> Result<Option<CohortEntry>> {
+        let raw = leader_read(|| {
+            self.stream
+                .raw_message_builder()
+                .sequence(self.from)
+                .next_by_subject(self.filter.clone())
+                .send()
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to read session log '{}' from stream sequence {}",
+                self.loc.prefix, self.from
+            )
+        })?;
+        raw.map(|raw| cohort_entry(self.loc, raw)).transpose()
+    }
+}

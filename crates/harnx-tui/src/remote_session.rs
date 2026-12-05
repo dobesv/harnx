@@ -108,20 +108,19 @@ async fn target_initializer(
         .await?
         .context("session target no longer exists")?
         .metadata;
-    let initializer = harnx_runtime::SessionInitializer {
-        agent: metadata.agent.clone(),
-        variables: metadata.variables.clone(),
-        overrides: metadata.overrides.clone(),
-        tool_context: harnx_runtime::nats_session_metadata::tool_context(&metadata)?,
-        properties: Default::default(),
-        parent: metadata.parent.clone(),
-        // The target already exists; creation metadata was applied when its
-        // record was first written, so a reload adds no new patch. Its
-        // creation provenance stays on the canonical record, not the
-        // reconstructed initializer.
-        metadata_patch: None,
-        creation_invocation: None,
-    };
+    // A reload never creates a log, so the legacy layout `for_agent` gives
+    // is never used.
+    let mut initializer = harnx_runtime::SessionInitializer::for_agent(
+        metadata.agent.clone(),
+        metadata.variables.clone(),
+    );
+    initializer.overrides = metadata.overrides.clone();
+    initializer.tool_context = harnx_runtime::nats_session_metadata::tool_context(&metadata)?;
+    initializer.parent = metadata.parent.clone();
+    // The target already exists; creation metadata was applied when its
+    // record was first written, so a reload adds no new patch. Its
+    // creation provenance stays on the canonical record, not the
+    // reconstructed initializer.
     Ok((metadata.session_id, initializer))
 }
 

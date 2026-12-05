@@ -72,6 +72,36 @@ the 503 mappers include `crates/harnx-serve/src/attachments/upload_store.rs` and
 unavailable source reads as absent and gets the blob route's own 404
 (`cid.rs::can_access_cid`).
 
+### Expected-sequence refusals depend on the replica count
+
+A publish that loses an expected-sequence check is not answered the same way on
+every stream, and a single-server test shows only one of the answers:
+
+- A stream-wide `Nats-Expected-Last-Sequence` is refused with JetStream error
+  10071, which async-nats 0.53 types as `PublishErrorKind::WrongLastSequence`.
+- A per-subject expectation with a wildcard filter
+  (`Nats-Expected-Last-Subject-Sequence` plus
+  `Nats-Expected-Last-Subject-Sequence-Subject: <prefix>.*`) is refused with
+  10071 too, but a replicated stream answers some of the losers of a race with
+  10164 ("wrong last sequence", no number). async-nats leaves that one as
+  `PublishErrorKind::Other` with the code on its `jetstream::Error` source.
+  `is_sequence_conflict` in
+  `crates/harnx-runtime/src/nats_session_log/conflict.rs` accepts both; classify
+  through it rather than matching the kind alone.
+- A retried publish (same `Nats-Msg-Id`, same expectation) whose first copy was
+  stored is refused with 10071 on a single-replica stream, which checks the
+  expectation first, and acknowledged with `duplicate: true` and the original
+  sequence on a three-replica stream, which dedupes first. A writer that must
+  survive a lost ack therefore has to recognise its own entry by message id
+  after a refusal, as the cohort append does.
+- nats-server 2.11 accepts stale wildcard per-subject expectations often enough
+  to be useless as a fence (14 to 16 of 20 runs in one measurement); 2.15
+  enforces it.
+
+`crates/harnx-runtime/tests/it/nats_cohort_contract.rs` pins each of these
+against a real server, the replicated ones on a three-node cluster. Add to it
+before relying on another publish answer.
+
 ### Reading KV state that was just written
 
 async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`

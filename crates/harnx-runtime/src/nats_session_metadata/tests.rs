@@ -88,6 +88,26 @@ fn initializer_persists_a_private_tool_context_snapshot() {
 }
 
 #[test]
+fn redacted_metadata_omits_where_the_log_is_kept() {
+    let init = SessionInitializer::named("metis", AgentVariables::default())
+        .with_log_layout(crate::session_log_layout::SessionLogLayout::Cohort)
+        .unwrap();
+    let value = SessionMetadata::new("session-log", init);
+    assert!(value.extensions.contains_key(SESSION_LOG_NAMESPACE));
+
+    let redacted = RedactedSessionMetadata::new(
+        MetadataRecord {
+            metadata: value,
+            revision: 1,
+        },
+        None,
+    );
+    assert!(!serde_json::to_string(&redacted)
+        .unwrap()
+        .contains(SESSION_LOG_NAMESPACE));
+}
+
+#[test]
 fn metadata_rejects_an_unknown_private_tool_context_version() {
     let mut value = metadata();
     value.extensions.insert(

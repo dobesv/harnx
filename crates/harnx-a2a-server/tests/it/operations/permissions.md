@@ -1,8 +1,8 @@
 # NATS service permission tests
 
-`nats-permissions.conf` is an executable **sandbox** profile for NATS 2.11.6.
-It has known passwords and an anonymous admin for test setup; don't deploy it as
-production authentication. Operational setup and rollout are in
+`nats-permissions.conf` is an executable **sandbox** profile for the pinned NATS
+server (2.15.3). It has known passwords and an anonymous admin for test setup;
+don't deploy it as production authentication. Operational setup and rollout are in
 [`docs/a2a-operations.md`](../../../../../docs/a2a-operations.md).
 
 `permissions.rs` checks provisioning/CAS/leader APIs, event conditional publication,
