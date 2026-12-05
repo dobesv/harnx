@@ -10,19 +10,10 @@ pub(super) async fn response(
     interaction_id: &str,
     request_seq: u64,
 ) -> anyhow::Result<Option<InteractionResponse>> {
-    if key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-        let read = crate::local_observer::LocalObserver::load(config, key, None).await?;
-        // Keep reconstruction failures visible, even if the requested answer
-        // itself survives mutations. No transcript payload is built here.
-        read.source()?;
-        return from_replay(&read.replay, interaction_id, request_seq).await;
-    }
-    // Remote compatibility remains materialized until its T5 migration.
-    let (_, entries) = crate::load_nats_session(config, key.target(), key.session()).await?;
-    let effective = harnx_core::session_reconstruct::apply_log_mutations_nats(&entries)?;
-    Ok(effective
-        .into_iter()
-        .find_map(|(_, entry)| matching_response(entry, interaction_id, request_seq)))
+    let read = crate::local_observer::LocalObserver::load(config, key, None).await?;
+    // Keep reconstruction failures visible even if the requested answer survives.
+    read.source()?;
+    from_replay(&read.replay, interaction_id, request_seq).await
 }
 
 async fn from_replay(

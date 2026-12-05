@@ -1,5 +1,5 @@
 use super::*;
-use crate::ag_ui_remote_follow::{
+use crate::ag_ui_remote_follow::reference::{
     event_frames, remote_terminal_frame, terminal_after_lease_poll, terminal_from_history,
     AdvisoryForwarder, QueuedEvent, RemoteFollowTerminal, LEASE_ABSENT_THRESHOLD,
     WORKER_LOST_MESSAGE,
@@ -180,7 +180,7 @@ async fn completed_remote_path_orders_boundary_before_hydrated_handoff() {
         frame_event(&snapshot_event(vec![user_msg("remote test")])).expect("snapshot frame"),
     ));
 
-    let stream = crate::ag_ui_remote_follow::completed_remote_stream(
+    let stream = crate::ag_ui_remote_follow::reference::completed_remote_stream(
         initial_frames,
         snapshot_frame,
         control_frames,
@@ -272,7 +272,7 @@ async fn remote_attach_suppresses_completed_tool_tail_without_forwarded_start() 
     let thread_id = Uuid::new_v4().to_string();
     let run_id = Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut forwarder = crate::ag_ui_remote_follow::AdvisoryForwarder::new(tx);
+    let mut forwarder = crate::ag_ui_remote_follow::reference::AdvisoryForwarder::new(tx);
 
     assert!(
         forwarder
@@ -318,7 +318,7 @@ async fn remote_poll_terminal_closes_text_when_final_advisory_is_missing() {
     let thread_id = Uuid::new_v4().to_string();
     let run_id = Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut forwarder = crate::ag_ui_remote_follow::AdvisoryForwarder::new(tx);
+    let mut forwarder = crate::ag_ui_remote_follow::reference::AdvisoryForwarder::new(tx);
 
     assert!(
         forwarder

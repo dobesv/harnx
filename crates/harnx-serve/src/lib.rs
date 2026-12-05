@@ -74,8 +74,11 @@ use session_access::list_target_sessions;
 pub(crate) use agent_resolve::{is_safe_agent_path, is_safe_path_segment, resolve_agent_target};
 pub(crate) use nats_access::{
     nats_cluster_unavailable, sanitize_nats_cluster_error, sanitize_nats_session_error,
-    serve_nats_client, serve_nats_jetstream,
+    serve_nats_jetstream,
 };
+
+#[cfg(test)]
+pub(crate) use nats_access::serve_nats_client;
 
 use crate::ag_ui::AgUiError;
 use crate::ag_ui_rpc::{handle_ag_ui_rpc, PersistenceKind, RpcContext};
@@ -2388,6 +2391,7 @@ pub(crate) struct LoadedNatsSession {
     pub(crate) session: harnx_core::session::Session,
     pub(crate) entries: Vec<(u64, harnx_core::session::SessionLogEntry)>,
     pub(crate) base_session: harnx_core::session::Session,
+    #[cfg(test)]
     pub(crate) worker_active: bool,
     /// When the log's unanswered prompt was admitted, when that can be
     /// established. Stall detection ages the prompt from it; `None` on paths
@@ -2396,6 +2400,7 @@ pub(crate) struct LoadedNatsSession {
     pub(crate) pending_prompt_admitted_at: Option<DateTime<Utc>>,
 }
 
+// qual:allow(complexity, max_function_lines=68) reason: "On-demand compatibility materializer preserves existing lease, attention and session reconstruction order; observers use LocalObserver instead."
 pub(crate) async fn load_nats_session_state(
     config: &Config,
     target: &ResolvedAgentTarget,
@@ -2462,6 +2467,7 @@ pub(crate) async fn load_nats_session_state(
         session: loaded,
         entries,
         base_session,
+        #[cfg(test)]
         worker_active,
         #[cfg(test)]
         pending_prompt_admitted_at: _pending_prompt_admitted_at,

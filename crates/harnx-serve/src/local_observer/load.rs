@@ -26,7 +26,9 @@ impl LocalRead {
     ) -> Result<(Self, ObserverCut)> {
         crate::ensure_frontend_nats_owner(key.cluster()).await?;
         let js = crate::serve_nats_jetstream(config, key.cluster()).await?;
-        let store = SessionMetadataStore::ensure(&js, 1).await?;
+        let store = crate::session_access::open_session_metadata_readonly(config, key.cluster())
+            .await?
+            .context("Not Found")?;
         let storage_key = key.storage_key();
         let metadata = store
             .get(&storage_key)

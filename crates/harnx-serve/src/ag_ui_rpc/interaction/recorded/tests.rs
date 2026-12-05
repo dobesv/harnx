@@ -25,6 +25,7 @@ impl Fixture {
         sandbox.write_agent("plain", "Read history.");
         let mut config = sandbox.config();
         config.use_agent_by_name("plain").unwrap();
+        // qual:allow(dry, fragment) reason: "Independent broker fixtures keep session identity and configuration setup visible in each subsystem test."
         let js = config.nats_jetstream(LOCAL_CLUSTER_KEY).await.unwrap();
         let key = SessionKey::local("plain", "recorded-answer");
         SessionMetadataStore::ensure(&js, 1)

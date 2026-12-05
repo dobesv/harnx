@@ -229,6 +229,7 @@ impl ObserverCut {
             LogWindow::default()
         };
         self.observer.validate().await?;
+        log::debug!(target: "harnx_observer_resources", "observer_resource window_records={} window_raw_bytes={} window_record_limit={} window_byte_limit={}", window.entries.len(), window.scanned_bytes(), super::window::SCAN_RECORD_LIMIT, super::window::SCAN_BYTE_LIMIT);
         Ok(window)
     }
 

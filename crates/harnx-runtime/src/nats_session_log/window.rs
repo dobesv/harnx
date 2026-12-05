@@ -48,7 +48,6 @@ struct ScannedEntry {
 
 impl LogWindow {
     /// Raw bytes decoded by this page; at most the byte budget plus one record.
-    // qual:api -- exposes raw-window accounting to downstream observer consumers.
     pub fn scanned_bytes(&self) -> usize {
         self.scanned_bytes
     }

@@ -213,6 +213,30 @@ When implementing `--follow` or live-tail rendering (CLI or TUI):
 
 Session-level unread state tracks sessions requiring user attention. Key endpoints:
 
+### HTTP observer reads
+
+`harnx-serve` attach/follow uses `SessionObserver`, an immutable incarnation-bound
+cut and payload-light `ReplayPlan`, not `SessionEventStream::history()`.
+Subscription precedes discovery. Bounded polling runs independently of HTTP
+output until a watched outcome wins; discovery progress isn't delivery authority.
+One ordered writer advances its delivered fence only after the whole output unit
+and required companions. A separate cancellation fence can retire queued live
+output while HTTP is stalled.
+
+Remote completion stops ordinary intake and freezes its committed ordinal before
+waiting on output. The physical covering terminal row fences unattributed live
+advisories; it does **not** cap completion snapshot content. Successful poll
+completion retains its full read cut, including later queued prompts and post-turn
+rows already read. Errors and biased interrupts don't gain a hydration point.
+Missed durable controls recover at existing attach/Finished-with-base hydration
+points, or on reattach after a nonhydrated error. Historical text never becomes
+ordinary live deltas.
+
+See [observer memory](observer-memory.md) for measured costs, queue ownership,
+remaining count-bounded transport exposure and reproduction commands. The
+materialized CLI/TUI recipe above and standalone history API contracts remain
+unchanged.
+
 - **TUI**: In the session picker, press `'u'` or `'U'` to toggle unread on the selected session.
 - **Web**: SSE `/v1/agents/{agent}/sessions/{session}/events` emits `event: read-updated` when read-state changes, triggering session list refresh.
 - **JSON-RPC**: `session/mark_read` and `session/mark_unread` methods control state.

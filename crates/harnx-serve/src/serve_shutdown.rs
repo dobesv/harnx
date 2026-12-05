@@ -2,10 +2,13 @@ mod output;
 pub(crate) use output::close_output_on_shutdown;
 use std::{sync::Arc, time::Duration};
 
+#[cfg(test)]
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use crate::ag_ui::{frame_terminal_after_lifecycle_closes, GuardedEventStream};
+use crate::ag_ui::frame_terminal_after_lifecycle_closes;
+#[cfg(test)]
+use crate::ag_ui::GuardedEventStream;
 use crate::ag_ui_sync::frame_run_error_event;
 
 /// Connection drain deadline and per-stream reconnect delays for server shutdown.
@@ -108,6 +111,7 @@ impl Default for ServeShutdown {
     }
 }
 
+#[cfg(test)]
 fn is_run_terminal_frame(frame: &Bytes) -> bool {
     #[derive(serde::Deserialize)]
     struct EventType {
@@ -128,6 +132,7 @@ fn is_run_terminal_frame(frame: &Bytes) -> bool {
 
 /// Compatibility adapter: existing callers still provide complete frame groups.
 /// New snapshot sources supply explicit boundaries to `close_output_on_shutdown`.
+#[cfg(test)]
 pub(crate) fn close_stream_on_shutdown(
     guarded: GuardedEventStream,
     shutdown: ServeShutdown,

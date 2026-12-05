@@ -1512,7 +1512,7 @@ impl AgUiRunRequest<'_> {
     }
 }
 
-// qual:allow(complexity, max_function_lines=80) reason: "Route performs shared admission before selecting local source output or the unchanged remote compatibility transport."
+// qual:allow(complexity, max_function_lines=80) reason: "Route performs shared admission before selecting local or remote source output."
 pub(crate) async fn ag_ui_run_for_target(
     base_config: &Config,
     registry: &SessionRegistry,
@@ -1532,7 +1532,6 @@ pub(crate) async fn ag_ui_run_for_target(
         .map_err(|err| AgUiError::BadRequest(format!("invalid AG-UI resume: {err}")))?;
     let run_input = parse_run_input(req_body)?;
     let key = crate::session_actor::SessionKey::new(target.clone(), session);
-    let cluster = target.cluster().to_string();
     let handle = registry.get_or_spawn(key);
     let is_resume = !resume.is_empty();
     route_resume_decisions(&handle, resume).await?;
@@ -1550,53 +1549,53 @@ pub(crate) async fn ag_ui_run_for_target(
 
     let thread_id = derive_thread_id(session);
     let thread_id_text = thread_id.to_string();
+    let local_run = crate::ag_ui_local::LocalRun {
+        prompted: requested_prompt.is_some(),
+        watched_message,
+        features,
+        run_id: run_id.clone(),
+        thread_id: thread_id_text.clone(),
+    };
     if target.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
         return local_run_response(
             handle.clone(),
             subscription,
-            crate::ag_ui_local::LocalRun {
-                prompted: requested_prompt.is_some(),
-                watched_message,
-                features,
-                run_id: run_id.clone(),
-                thread_id: thread_id_text.clone(),
-            },
+            local_run,
             shutdown,
             unsubscribe_guard,
         )
         .await;
     }
-    let stream = if let Some(stream) = crate::ag_ui_remote_follow::resolve_event_stream(
+    if let Some((stream, guard)) = Box::pin(crate::ag_ui_remote_follow::resolve_event_stream(
         crate::ag_ui_remote_follow::EventStreamParams {
             config: base_config,
-            cluster: &cluster,
-            session_id: &harnx_core::session_identity::session_key(Some(target.agent()), session),
+            key: &crate::session_actor::SessionKey::new(target.clone(), session),
             run_id: &run_id,
             thread_id: &thread_id_text,
             subscription: &subscription,
             features,
             eligible: requested_prompt.is_none() && !local_is_active,
         },
-    )
+    ))
     .await?
     {
-        stream
-    } else {
-        build_ag_ui_event_stream(
-            &handle,
-            LiveEventContext {
-                run_id: &run_id,
-                thread_id: &thread_id_text,
-            },
-            subscription,
-            requested_prompt.is_some(),
-            features,
-        )
-    };
-    let stream =
-        crate::serve_shutdown::close_stream_on_shutdown(stream, shutdown, &thread_id_text, &run_id);
-
-    ag_ui_event_response(stream, unsubscribe_guard, thread_id)
+        let stream = crate::serve_shutdown::close_output_on_shutdown(
+            stream,
+            guard,
+            shutdown,
+            &thread_id_text,
+            &run_id,
+        );
+        return ag_ui_event_response(stream, unsubscribe_guard, thread_id);
+    }
+    local_run_response(
+        handle.clone(),
+        subscription,
+        local_run,
+        shutdown,
+        unsubscribe_guard,
+    )
+    .await
 }
 
 async fn local_run_response(

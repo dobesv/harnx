@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    ag_ui_lifecycle::LiveStreamGuard, test_support::TestConfigSandbox,
-    transcript_snapshot::HistorySnapshot,
-};
+use crate::{ag_ui_lifecycle::LiveStreamGuard, transcript_snapshot::HistorySnapshot};
 use harnx_core::{
     message::{MessageContent, MessageRole},
     session::Session,
@@ -47,19 +44,14 @@ async fn queued_remote_snapshot_and_reasoning_share_one_fenced_batch() {
 
 #[tokio::test]
 async fn remote_attach_completed_before_follow_hydrates_opted_in_reasoning() {
-    let sandbox = TestConfigSandbox::new();
-    let config = sandbox.config();
     let history = reply_history();
     for opted_in in [false, true] {
         let stream = complete_remote_attach(
             RemoteEventStreamParams {
-                config: &config,
-                cluster: "local",
                 session_id: "remote-reasoning",
                 run_id: "run",
                 thread_id: "thread",
                 snapshot_frame: None,
-                attachment_frames: vec![],
                 session_base: Some(Session::default()),
                 features: features(opted_in),
             },

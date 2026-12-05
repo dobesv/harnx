@@ -1661,6 +1661,7 @@ impl NatsSession {
 
     /// Admit and durably append a composed prompt before acknowledging it to a
     /// caller. Publication failure remains recoverable through the returned ID.
+    // qual:api — Materialized admission remains public for CLI and external runtime callers.
     pub async fn admit_input(
         &self,
         input: &crate::config::Input,

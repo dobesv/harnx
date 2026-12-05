@@ -13,6 +13,7 @@ mod projection;
 pub(crate) use projection::mutation_pass;
 mod queries;
 mod reader;
+pub mod resources;
 pub use descriptor::{EntryDescriptor, EntryKind, EntrySource, GeneratedIds};
 pub use projection::{MessageGroup, ProjectedGroup, ProjectionPlan};
 pub use reader::SourceReader;

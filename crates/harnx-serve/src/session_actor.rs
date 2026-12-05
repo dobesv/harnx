@@ -339,18 +339,9 @@ async fn run_nats_actor_turn(
         result => result?,
     };
     if let Some(admitted) = params.admitted {
-        let result = match admitted {
-            crate::session_actor_types::PromptReceipt::Local(receipt) => {
-                session
-                    .follow_observed_prompt(*receipt, sink, None, Default::default())
-                    .await
-            }
-            crate::session_actor_types::PromptReceipt::Remote(receipt) => {
-                session
-                    .follow_admitted_prompt(receipt, sink, None, None, Default::default())
-                    .await
-            }
-        };
+        let result = session
+            .follow_observed_prompt(*admitted, sink, None, Default::default())
+            .await;
         return check_admitted_turn_result(result);
     }
     let input = build_input(&params.prompt_config, &params.text, &params.attachment_refs)?;
@@ -365,24 +356,16 @@ async fn run_nats_actor_turn(
             .context("invalid session ID for attachment lookup")?,
         )
     };
-    if params.key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-        let receipt = session
-            .clone()
-            .with_external_admission()
-            .admit_observed_input(&input, attachments_dir.as_deref())
-            .await?;
-        check_admitted_turn_result(
-            session
-                .follow_observed_prompt(receipt, sink, None, Default::default())
-                .await,
-        )
-    } else {
+    let receipt = session
+        .clone()
+        .with_external_admission()
+        .admit_observed_input(&input, attachments_dir.as_deref())
+        .await?;
+    check_admitted_turn_result(
         session
-            .with_external_admission()
-            .run_turn_input(&input, attachments_dir.as_deref(), sink, None)
-            .await
-            .map(|_| harnx_runtime::LoopResult::Completed)
-    }
+            .follow_observed_prompt(receipt, sink, None, Default::default())
+            .await,
+    )
 }
 
 async fn run_actor_turn_supervised(
@@ -925,9 +908,7 @@ impl SessionActor {
         self.start_run(
             String::new(),
             SessionPromptOptions {
-                admitted: Some(crate::session_actor_types::PromptReceipt::Local(Box::new(
-                    receipt,
-                ))),
+                admitted: Some(Box::new(receipt)),
                 ..Default::default()
             },
             reap_sleep,
@@ -1289,14 +1270,10 @@ async fn open_frontend_session(
     global: &GlobalConfig,
     abort: AbortSignal,
 ) -> anyhow::Result<NatsSession> {
-    if config.cluster == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-        Box::pin(NatsSession::from_global_config_observed(
-            config, global, abort,
-        ))
-        .await
-    } else {
-        NatsSession::from_global_config(config, global, abort).await
-    }
+    Box::pin(NatsSession::from_global_config_observed(
+        config, global, abort,
+    ))
+    .await
 }
 
 #[cfg(test)]

@@ -16,29 +16,6 @@ impl SessionActor {
         if self.actor_config.call_fn.is_some() {
             result.snapshot = self.injected_history_snapshot().await;
         }
-        // Remote attachment is migrated in T5. Preserve its existing on-demand
-        // compatibility input without ever storing that payload in this actor.
-        if self.key.cluster() != harnx_runtime::config::LOCAL_CLUSTER_KEY {
-            if let Ok(loaded) = crate::load_nats_session_state(
-                &self.actor_config.base_config,
-                self.key.target(),
-                self.key.session(),
-            )
-            .await
-            {
-                result.snapshot = HistorySnapshot::from_entries(
-                    &loaded.entries,
-                    &loaded.base_session,
-                    loaded.worker_active,
-                )
-                .unwrap_or_default();
-                result.tokens_usage = Some(crate::ag_ui::UsageContextSnapshot::from_session(
-                    &loaded.session,
-                ));
-                result.session_base = Some(loaded.base_session);
-                result.log_entries = Some(loaded.entries);
-            }
-        }
         result
     }
 

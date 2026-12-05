@@ -30,6 +30,7 @@ impl SnapshotSource {
     ) -> Result<Self> {
         let projection =
             Arc::new(ProjectionPlan::prepare(replay, preserve_pending, ignore_system).await?);
+        report_resources(&projection);
         let source = Self { projection };
         source.preflight().await?;
         Ok(source)
@@ -52,7 +53,6 @@ impl SnapshotSource {
     /// Remote refresh may reuse only the previous validated cut, never a newer
     /// tail. Select this before writing any replacement bytes. Local callers keep
     /// their existing completion-only error branch instead of using this helper.
-    // qual:test_helper -- tested staged interface; T4/T5 add production callers.
     // qual:allow(iosp) — One pre-event decision validates candidate coverage and falls back only under the old identity and receipt prefix.
     pub(crate) async fn refresh_or_fallback(
         candidate: Result<Self>,
@@ -287,5 +287,18 @@ impl SnapshotSource {
             }
         }
         Ok(false)
+    }
+}
+
+fn report_resources(projection: &ProjectionPlan) {
+    if log::log_enabled!(target: "harnx_observer_resources", log::Level::Debug) {
+        let replay = projection.replay();
+        let replay_bytes = replay.metadata_bytes();
+        let projection_bytes = projection.metadata_bytes();
+        let control_identity_bytes = replay.control_identity_bytes();
+        let control_bytes =
+            harnx_runtime::observer_replay::resources::serialized_bytes(replay.metadata())
+                .unwrap_or_default();
+        log::debug!(target: "harnx_observer_resources", "observer_resource raw_rows={} metadata_bytes={replay_bytes} projection_bytes={projection_bytes} serialized_metadata_bytes={control_bytes} control_identity_bytes={control_identity_bytes}", replay.raw().len());
     }
 }

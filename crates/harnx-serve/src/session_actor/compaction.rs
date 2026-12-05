@@ -35,14 +35,10 @@ impl SessionActor {
             .await
             .map_err(compaction_control_error)?
             .ok_or_else(|| "session not found".to_string())?;
-        let session = if self.key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-            session
-                .with_observer_reads_pinned(self.observer.as_ref().map(|read| read.replay.cut()))
-                .await
-                .map_err(compaction_control_error)?
-        } else {
-            session
-        };
+        let session = session
+            .with_observer_reads_pinned(self.observer.as_ref().map(|read| read.replay.cut()))
+            .await
+            .map_err(compaction_control_error)?;
         session
             .with_external_admission()
             .request_compaction(Some("web".to_string()))

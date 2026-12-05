@@ -131,20 +131,7 @@ pub(crate) struct PendingPrompt {
     pub(crate) options: SessionPromptOptions,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PromptReceipt {
-    Local(Box<harnx_runtime::nats_session::ObservedPrompt>),
-    Remote(harnx_runtime::nats_session::AppendedPrompt),
-}
-
-impl PromptReceipt {
-    pub(crate) fn user_msg_id(&self) -> &str {
-        match self {
-            Self::Local(receipt) => receipt.user_msg_id(),
-            Self::Remote(receipt) => receipt.user_msg_id(),
-        }
-    }
-}
+pub(crate) type PromptReceipt = Box<harnx_runtime::nats_session::ObservedPrompt>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionPromptOptions {

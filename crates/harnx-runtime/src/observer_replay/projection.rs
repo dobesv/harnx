@@ -96,6 +96,12 @@ impl ProjectionPlan {
         }))
     }
 
+    /// Allocations owned by projection layout, excluding its shared replay plan.
+    pub fn metadata_bytes(&self) -> usize {
+        super::resources::descriptor_bytes(&self.entries, self.entries.capacity())
+            + self.groups.capacity() * std::mem::size_of::<MessageGroup>()
+    }
+
     pub fn reader(&self) -> SourceReader {
         self.replay.reader()
     }
@@ -107,7 +113,9 @@ impl ProjectionPlan {
         group: MessageGroup,
         reader: &mut SourceReader,
     ) -> Result<ProjectedGroup> {
-        Self::read_from(&self.entries, group, reader).await
+        let result = Self::read_from(&self.entries, group, reader).await?;
+        super::resources::report_group(&result.message);
+        Ok(result)
     }
 
     async fn read_from(

@@ -52,21 +52,13 @@ impl SessionActor {
                     .with_admission_timeout(timeout_override)
             }
         };
-        if self.key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-            Box::pin(session.admit_observed_input_pinned(
-                &input,
-                source_dir.as_deref(),
-                self.observer.as_ref().map(|read| read.replay.cut()),
-            ))
-            .await
-            .map(Box::new)
-            .map(crate::session_actor_types::PromptReceipt::Local)
-        } else {
-            session
-                .admit_input(&input, source_dir.as_deref())
-                .await
-                .map(crate::session_actor_types::PromptReceipt::Remote)
-        }
+        Box::pin(session.admit_observed_input_pinned(
+            &input,
+            source_dir.as_deref(),
+            self.observer.as_ref().map(|read| read.replay.cut()),
+        ))
+        .await
+        .map(Box::new)
     }
 
     /// Clamp client timeout request against configured agent policy.
@@ -222,20 +214,14 @@ impl SessionActor {
     // qual:allow(iosp) — Activation selection keeps cancellation wind-up ahead of resumable prompt work.
     async fn publish_pending_activation(&self) -> anyhow::Result<bool> {
         match self.control_session().await? {
-            Some(session) => {
-                if self.key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY {
-                    match &self.observer {
-                        Some(observer) => {
-                            session
-                                .republish_observed_activation(observer.replay.cut())
-                                .await
-                        }
-                        None => Ok(false),
-                    }
-                } else {
-                    session.republish_pending_activation().await
+            Some(session) => match &self.observer {
+                Some(observer) => {
+                    session
+                        .republish_observed_activation(observer.replay.cut())
+                        .await
                 }
-            }
+                None => Ok(false),
+            },
             None => Ok(false),
         }
     }
@@ -271,7 +257,7 @@ impl SessionActor {
 
     async fn interrupt_session(&self) -> anyhow::Result<InterruptOutcome> {
         match self.control_session().await? {
-            Some(session) if self.key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY => {
+            Some(session) => {
                 session
                     .interrupt_observed_session(
                         self.observer.as_ref().map(|observer| observer.replay.cut()),
@@ -279,7 +265,6 @@ impl SessionActor {
                     )
                     .await
             }
-            Some(session) => session.interrupt("user interrupt from web").await,
             None => Ok(InterruptOutcome::Idle),
         }
     }

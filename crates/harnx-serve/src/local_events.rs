@@ -37,8 +37,8 @@ impl std::fmt::Debug for LocalEvent {
 }
 
 impl LocalEvent {
-    /// Materialized compatibility for the unmigrated remote writer and test
-    /// oracles. Production local streams consume source tickets directly.
+    /// Materialized compatibility for standalone event adapters and test
+    /// oracles. Migrated HTTP local/remote streams consume source tickets.
     pub async fn legacy_events(
         self,
         features: crate::transcript_snapshot::SnapshotFeatures,
@@ -141,6 +141,7 @@ impl LocalEventSender {
         &self,
         event: Event,
     ) -> Result<usize, Box<broadcast::error::SendError<LocalEvent>>> {
+        self.record_payload(&event);
         let stamp = self
             .advisory
             .as_ref()
@@ -153,7 +154,26 @@ impl LocalEventSender {
             .map_err(Box::new)
     }
     pub fn output(&self, event: LocalEvent) {
+        if log::log_enabled!(target: "harnx_observer_resources", log::Level::Debug) {
+            match &event {
+                LocalEvent::Event(event) | LocalEvent::Advisory { event, .. } => {
+                    self.record_payload(event)
+                }
+                _ => {
+                    log::debug!(target: "harnx_observer_resources", "observer_resource local_ticket_bytes={} local_retained_count={}", std::mem::size_of::<LocalEvent>(), self.tx.len())
+                }
+            }
+        }
         let _ = self.tx.send(event);
+    }
+
+    // qual:allow(srp, slm) reason: "Private sender diagnostic is kept beside send paths; it never touches payloads unless explicitly enabled."
+    fn record_payload(&self, event: &Event) {
+        if log::log_enabled!(target: "harnx_observer_resources", log::Level::Debug) {
+            if let Ok(bytes) = harnx_runtime::observer_replay::resources::serialized_bytes(event) {
+                log::debug!(target: "harnx_observer_resources", "observer_resource local_event_payload_bytes={bytes} local_retained_count={}", self.tx.len());
+            }
+        }
     }
     pub fn subscribe(&self) -> LocalEventReceiver {
         LocalEventReceiver {

@@ -3,6 +3,9 @@
 //! Transport Bytes are not events. Only `end` commits an SSE delimiter; only
 //! `unit_end` permits shutdown between a snapshot and its required companions.
 
+mod producer;
+use producer::ProducerStream;
+
 mod chunk_sink;
 use chunk_sink::ChunkSink;
 
@@ -12,7 +15,6 @@ use serde::Serialize;
 use std::{
     io::{self, Write},
     pin::Pin,
-    task::{Context, Poll},
 };
 use tokio::sync::mpsc;
 
@@ -85,6 +87,29 @@ pub(crate) struct SseWriter {
 }
 
 impl SseWriter {
+    /// Decide whole-envelope eligibility before mapping or touching lifecycle
+    /// state. First-byte admission is checked again when its first frame starts.
+    pub(crate) async fn admit_unit(
+        &self,
+        allow: impl FnOnce() -> bool + Send + Sync + 'static,
+    ) -> io::Result<bool> {
+        let (result, admission) = tokio::sync::oneshot::channel();
+        self.send(OutputChunk {
+            bytes: Bytes::new(),
+            end: false,
+            terminal: false,
+            unit_end: false,
+            accepted: None,
+            delivered: None,
+            admission: Some(OutputAdmission {
+                allow: Box::new(allow),
+                result,
+            }),
+        })
+        .await?;
+        admission.await.map_err(|_| disconnected())
+    }
+
     /// Admit at the first delivered byte, not while serializing ahead of HTTP.
     /// Once started, a frame finishes even if cancellation arrives mid-event.
     // qual:allow(dry, boilerplate) reason: "First chunk carries admission; final delimiter carries delivery completion. Explicit flags keep those boundaries auditable."
@@ -266,42 +291,13 @@ impl SseWriter {
     }
 
     async fn send(&self, chunk: OutputChunk) -> io::Result<()> {
+        producer::report_queue(&self.tx, chunk.bytes.len(), self.chunk_bytes);
         self.tx.send(Ok(chunk)).await.map_err(|_| disconnected())
     }
 }
 
 fn disconnected() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "SSE response dropped")
-}
-
-struct ProducerStream {
-    rx: mpsc::Receiver<io::Result<OutputChunk>>,
-    producer: tokio::task::JoinHandle<()>,
-    finished: bool,
-}
-
-impl Stream for ProducerStream {
-    type Item = io::Result<OutputChunk>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(None) if !self.finished => {
-                use std::future::Future;
-                match Pin::new(&mut self.producer).poll(cx) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(result) => {
-                        self.finished = true;
-                        Poll::Ready(result.err().map(|error| Err(io::Error::other(error))))
-                    }
-                }
-            }
-            result => result,
-        }
-    }
-}
-impl Drop for ProducerStream {
-    fn drop(&mut self) {
-        self.producer.abort();
-    }
 }
 
 /// One producer per response, not one task per blocked send. Dropping the body

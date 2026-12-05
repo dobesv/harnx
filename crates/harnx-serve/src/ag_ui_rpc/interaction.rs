@@ -64,13 +64,9 @@ pub(super) async fn handle(
     let recorded = if matches!(result, Ok(InteractionDecisionOutcome::Conflicting)) {
         match recorded::response(config, &key, &identity.0, identity.1).await {
             Ok(recorded) => recorded,
-            // A failed local source read is not proof that no answer was recorded.
-            Err(error) if key.cluster() == harnx_runtime::config::LOCAL_CLUSTER_KEY => {
-                return response(id, Err(format!("{error:#}")), None);
-            }
+            // A failed source read is not proof that no answer was recorded.
             Err(error) => {
-                log::warn!("cannot read recorded interaction response: {error:#}");
-                None
+                return response(id, Err(format!("{error:#}")), None);
             }
         }
     } else {

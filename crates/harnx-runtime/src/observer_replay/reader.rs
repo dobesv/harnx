@@ -29,6 +29,10 @@ impl SourceReader {
             // Evict before awaiting: cancellation never retains both records.
             self.cached = None;
             let entry = self.cut.read_entry(seq).await?;
+            if log::log_enabled!(target: "harnx_observer_resources", log::Level::Debug) {
+                let bytes = super::resources::serialized_bytes(&entry)?;
+                log::debug!(target: "harnx_observer_resources", "observer_resource cache_records=1 decoded_record_bytes={bytes}");
+            }
             self.cached = Some((seq, entry));
         }
         let (_, entry) = self

@@ -31,6 +31,7 @@ impl Write for ChunkSink {
                 &mut self.buffer,
                 Vec::with_capacity(self.chunk_bytes),
             ));
+            super::producer::report_queue(&self.tx, bytes.len(), self.chunk_bytes);
             self.tx
                 .blocking_send(Ok(OutputChunk {
                     bytes,

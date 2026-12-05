@@ -25,6 +25,27 @@ impl LocalObserver {
         read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
     }
 
+    /// Subscribe-before-read callers supply the immutable attachment cut.
+    pub(crate) async fn load_cut(
+        config: &Config,
+        key: &SessionKey,
+        cut: harnx_runtime::nats_session_log::ObserverCut,
+    ) -> Result<Self> {
+        let (read, current) =
+            load::LocalRead::capture(config, key, Some(cut.upper_sequence())).await?;
+        let old = cut.identity();
+        let new = current.identity();
+        anyhow::ensure!(
+            old.storage_key == new.storage_key
+                && old.metadata_created_at == new.metadata_created_at
+                && (old.stream_created_at.is_none()
+                    || old.stream_created_at == new.stream_created_at),
+            "Observer incarnation changed"
+        );
+        cut.validate().await?;
+        read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
+    }
+
     pub(crate) async fn from_replay(
         replay: Arc<ReplayPlan>,
         base: harnx_core::session::Session,
@@ -39,7 +60,7 @@ impl LocalObserver {
                 Box::pin(SnapshotSource::prepare(
                     replay.clone(),
                     worker_active,
-                    false,
+                    !base.agent_instructions.is_empty(),
                 ))
                 .await
             }
