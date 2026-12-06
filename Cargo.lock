@@ -3533,7 +3533,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4364,8 +4364,8 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "lru 0.19.2",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.21.0",
  "parking_lot 0.13.0",
  "process-wrap 10.0.2",
  "reqwest",
@@ -4897,8 +4897,8 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.21.0",
  "parking_lot 0.13.0",
  "rand 0.10.4",
  "reqwest",
@@ -4979,8 +4979,8 @@ dependencies = [
  "harnx-toolset",
  "harnx-toolset-server",
  "log",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.21.0",
  "oauth2",
  "opentelemetry",
  "opentelemetry-proto",
@@ -5040,9 +5040,9 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
- "metrics",
+ "metrics 0.24.6",
  "metrics-exporter-prometheus",
- "metrics-util",
+ "metrics-util 0.21.0",
  "tokio",
  "tower",
  "tracing",
@@ -5295,8 +5295,8 @@ dependencies = [
  "jsonschema",
  "libc",
  "log",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.21.0",
  "nu-ansi-term",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -5582,8 +5582,8 @@ dependencies = [
  "harnx-test-bins",
  "harnx-toolset",
  "log",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.21.0",
  "opentelemetry",
  "rmcp",
  "serde",
@@ -7113,6 +7113,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7125,8 +7135,8 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
- "metrics-util",
+ "metrics 0.24.6",
+ "metrics-util 0.20.4",
  "quanta",
  "thiserror 2.0.21",
  "tokio",
@@ -7142,14 +7152,30 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "indexmap 2.14.2",
- "metrics",
- "ordered-float 5.5.0",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.4",
- "rand_xoshiro",
+ "rand_xoshiro 0.7.0",
  "rapidhash",
- "sketches-ddsketch",
+ "sketches-ddsketch 0.3.1",
+]
+
+[[package]]
+name = "metrics-util"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
+dependencies = [
+ "crossbeam-utils",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "loom",
+ "metrics 0.25.1",
+ "ordered-float 5.5.0",
+ "rand 0.10.4",
+ "rand_xoshiro 0.8.2",
+ "rapidhash",
+ "sketches-ddsketch 0.4.2",
 ]
 
 [[package]]
@@ -9001,6 +9027,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_xoshiro"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rapidhash"
 version = "4.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10324,6 +10359,12 @@ name = "sketches-ddsketch"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c6f73aeb92d671e0cc4dca167e59b2deb6387c375391bc99ee743f326994a2b"
+
+[[package]]
+name = "sketches-ddsketch"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
 
 [[package]]
 name = "slab"
