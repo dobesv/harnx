@@ -188,6 +188,16 @@ impl NatsSessionLog {
         message_id: String,
         expected_tail: Option<u64>,
     ) -> Result<u64> {
+        by_layout::off_stack(|| self.append_where_cached(entry, message_id, expected_tail)).await
+    }
+
+    /// [`Self::append_entry`], starting from the layout the cache names.
+    async fn append_where_cached(
+        &self,
+        entry: &SessionLogEntry,
+        message_id: String,
+        expected_tail: Option<u64>,
+    ) -> Result<u64> {
         let cached = resolve(&self.jetstream, &self.session_id, Freshness::Cached).await?;
         let mut target = self.append_target(cached).await?;
         loop {
@@ -199,7 +209,10 @@ impl NatsSessionLog {
             };
             let payload = Bytes::from(serialize_entry(entry)?);
             let writer = self.cohort_writer();
-            match cohort::append(&writer, &loc, payload, expected_tail, &message_id).await? {
+            let appending = by_layout::off_stack(|| {
+                cohort::append(&writer, &loc, payload, expected_tail, &message_id)
+            });
+            match appending.await? {
                 Appended::Entry(number) => return Ok(number),
                 Appended::Conflict => return Err(TailConflict.into()),
                 Appended::Moved(moved) => target = self.append_target(moved).await?,
@@ -801,3 +814,7 @@ mod re_creation_tests;
 #[cfg(test)]
 #[path = "nats_session_log/stale_window_tests.rs"]
 mod stale_window_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/future_size_tests.rs"]
+mod future_size_tests;

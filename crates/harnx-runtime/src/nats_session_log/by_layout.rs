@@ -10,6 +10,7 @@ use anyhow::Result;
 use async_nats::jetstream::stream::Stream;
 use harnx_core::session::SessionLogEntry;
 use std::future::Future;
+use std::pin::Pin;
 
 /// What a read answers when a fresh read of the metadata says the session's
 /// transcript was deleted.
@@ -37,6 +38,23 @@ enum LegacyRead {
     Moved(CohortLocation),
 }
 
+/// The future `start` returns, on the heap.
+///
+/// An unoptimized build gives every future a function creates its own place
+/// in that function's stack frame, so each caller in a chain pays for a
+/// future's size several times over. The server's deepest call chains leave
+/// little of a worker thread's stack, and the cohort paths' futures were
+/// enough to overflow it from reads of legacy logs, which never run them. So
+/// each operation's future is boxed where it starts, and its callers hold a
+/// pointer. Within an operation, the paths only a cohort session takes are
+/// boxed again, so that a legacy session's frames don't carry them.
+///
+/// `start` is called in this function's frame, which is gone by the time
+/// the future is polled.
+pub(super) fn off_stack<F: Future>(start: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(start())
+}
+
 impl NatsSessionLog {
     /// Run `cohort` on a cohort session's log and `legacy` on a legacy one,
     /// with the stream `legacy` reads (`None`: missing, for a handle that
@@ -60,15 +78,48 @@ impl NatsSessionLog {
         Legacy: Future<Output = Result<T>>,
         Cohort: Future<Output = Result<Option<T>>>,
     {
+        off_stack(|| self.read_where_cached(if_deleted, legacy, cohort)).await
+    }
+
+    /// [`Self::read_by_layout`], from the layout the cache names.
+    async fn read_where_cached<T, Legacy, Cohort>(
+        &self,
+        if_deleted: IfDeleted,
+        legacy: impl Fn(Option<Stream>) -> Legacy,
+        cohort: impl Fn(CohortLocation) -> Cohort,
+    ) -> Result<T>
+    where
+        T: Default,
+        Legacy: Future<Output = Result<T>>,
+        Cohort: Future<Output = Result<Option<T>>>,
+    {
         let cached = match resolve(&self.jetstream, &self.session_id, Freshness::Cached).await? {
             LogLocation::Legacy => {
                 return match self.open_legacy_for_read().await? {
                     LegacyRead::Opened(stream) => legacy(stream.map(|stream| *stream)).await,
-                    LegacyRead::Moved(fresh) => self.read_fresh(if_deleted, fresh, cohort).await,
+                    LegacyRead::Moved(fresh) => {
+                        off_stack(|| self.read_fresh(if_deleted, fresh, cohort)).await
+                    }
                 }
             }
             LogLocation::Cohort(loc) => loc,
         };
+        off_stack(|| self.read_cohort(if_deleted, cached, legacy, cohort)).await
+    }
+
+    /// Read the log at the cohort location the cache named.
+    async fn read_cohort<T, Legacy, Cohort>(
+        &self,
+        if_deleted: IfDeleted,
+        cached: CohortLocation,
+        legacy: impl Fn(Option<Stream>) -> Legacy,
+        cohort: impl Fn(CohortLocation) -> Cohort,
+    ) -> Result<T>
+    where
+        T: Default,
+        Legacy: Future<Output = Result<T>>,
+        Cohort: Future<Output = Result<Option<T>>>,
+    {
         if !cached.closed {
             if let Some(answer) = cohort(cached.clone()).await? {
                 return Ok(answer);
@@ -144,6 +195,12 @@ impl NatsSessionLog {
     /// what marks a started cohort log has to be settled before anything
     /// does.
     pub async fn load_events_latest_required_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
+        off_stack(|| self.required_read()).await
+    }
+
+    /// [`Self::load_events_latest_required_async`], from the layout the cache
+    /// names.
+    async fn required_read(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
         if resolve(&self.jetstream, &self.session_id, Freshness::Cached).await?
             == LogLocation::Legacy
         {

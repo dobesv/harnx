@@ -88,7 +88,9 @@ pub(crate) async fn resolve(
         }
         cache.issue_ticket()
     };
-    let observed = read(jetstream, storage_key, ticket).await?;
+    // Boxed so that a cached answer, which makes no request, doesn't carry
+    // the read's future.
+    let observed = Box::pin(read(jetstream, storage_key, ticket)).await?;
     let location = observed.location.clone().unwrap_or(LogLocation::Legacy);
     lock_cache().remember(storage_key, observed);
     Ok(location)
