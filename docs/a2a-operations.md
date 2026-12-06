@@ -71,7 +71,7 @@ field list and coverage details.
 
 ## Provisioning and limits
 
-Verified dependency pair: **NATS Server 2.11.6 / async-nats 0.50.0**. The lease
+Verified dependency pair: **NATS Server 2.15.3 / async-nats 0.53.0**. The lease
 bucket uses the server's message-TTL and limit-marker features. Don't infer support
 from the older minimum version for conditional publication alone.
 
@@ -276,7 +276,7 @@ Before rolling back to a version without interactive tool approval:
 
 ## Measured scope and capacity gaps
 
-Task7 tests use Linux light sandbox, actual NATS 2.11.6 file storage and R1. The
+Task7 measurements used Linux light sandbox, actual NATS 2.11.6 file storage and R1. The
 224 KiB answer case emits 69 chunks through a real worker and independent reader,
 retains 65 events at about 478 KiB, and completes in about 9.5 seconds (100 ms
 coalescing plus test barriers). Checkpointed authority is about 690 KiB; the full pending terminal authority

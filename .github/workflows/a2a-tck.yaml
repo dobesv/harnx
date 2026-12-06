@@ -43,9 +43,9 @@ jobs:
       - name: Install nats-server
         run: |
           set -euo pipefail
-          VERSION=v2.11.6
+          VERSION=v2.15.3
           ASSET="nats-server-${VERSION}-linux-amd64.tar.gz"
-          SHA256=5e5272dd1bdb8da020aedc8cf883fb26c128441809a992f156e0b1ccb28ac5b7
+          SHA256=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797
           BINDIR="${HOME}/.local/bin"
           DOWNLOAD_DIR="$(mktemp -d)"
           trap 'rm -rf "$DOWNLOAD_DIR"' EXIT

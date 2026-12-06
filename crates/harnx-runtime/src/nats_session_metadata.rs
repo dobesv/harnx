@@ -23,6 +23,7 @@ mod initializer;
 mod model;
 mod read_state;
 pub mod run_limits;
+mod session_log;
 mod session_properties;
 mod store;
 mod tool_context;
@@ -49,6 +50,8 @@ pub use run_limits::{
     CallTimeoutOverride, EffectiveDeadline, InvocationEdgeKind, InvocationIdentity,
     ParentInvocationLink, RunIdentity, RunLimitsError, RunLimitsPolicySource, RunLimitsRecord,
 };
+pub(crate) use session_log::recorded_session_log_location;
+pub use session_log::{session_log_location, SESSION_LOG_NAMESPACE};
 pub use session_properties::{
     property_definition, session_properties, user_principals, Inheritance, PropertyAssignment,
     PropertyDefinition, PropertySource, SessionProperties, SessionPropertiesUpdate,

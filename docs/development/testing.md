@@ -200,7 +200,20 @@ CI runs integration tests against an isolated `nats-server` per test via
 `spawn_nats_server` in `crates/harnx-runtime/tests/it/common/mod.rs`. The CI
 workflow installs `nats-server` on all platforms (`.github/workflows/ci-rust.yaml`);
 tests that skip when the binary is absent still pass, but real coverage requires
-the installed binary.
+the installed binary. Tests expect the `nats-server` version pinned in that
+workflow, currently 2.15.3; an older server fails the per-subject sequence
+checks the session log tests rely on. If the `nats-server` on your `PATH` is
+an asdf shim, set `NATS_SERVER_BIN="$(asdf which nats-server)"` for the run:
+the shim exits 126 when it runs with a `HOME` that has no `.tool-versions`,
+and the broker tests that start it that way fail without saying why.
+
+A test about replica counts above 1 needs a cluster, because a single 2.15
+server refuses them (JetStream error 10074) and answers some requests
+differently from a replicated stream (see "Expected-sequence refusals depend on
+the replica count" in [NATS](nats.md)). `harnx_test_bins::spawn_nats_cluster`
+starts three routed servers that can already place a stream on every one, and
+retries with new route ports when another process takes one. It costs about
+three brokers' startup, so keep such tests few and inside the broker groups.
 
 In-module `#[cfg(test)]` tests that gate on `HARNX_NATS_TEST_URL` (unset in CI)
 **do not run in CI** — they skip when that env var is missing. The test

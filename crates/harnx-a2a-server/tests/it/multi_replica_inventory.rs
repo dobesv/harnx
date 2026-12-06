@@ -3,7 +3,11 @@ use crate::support::{Broker, DEADLINE};
 use anyhow::{Context, Result};
 use async_nats::{
     header::{NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_MESSAGE_ID, NATS_MESSAGE_TTL},
-    jetstream::stream,
+    jetstream::{
+        context::{PublishError, PublishErrorKind},
+        publish::PublishAck,
+        stream,
+    },
 };
 use harnx_runtime::nats_session_metadata::{SessionMetadataStore, SESSION_METADATA_BUCKET};
 use std::time::Duration;
@@ -13,7 +17,10 @@ async fn broker_supports_conditional_publish_dedup_ttl_and_capacity_rejection() 
     harnx_core::require_nextest();
     let (_broker, _, client) = Broker::start().await?;
     assert_eq!(client.server_info().max_payload, 1_048_576);
-    assert_eq!(client.server_info().version, "2.11.6");
+    // Inventory of the pinned nats-server 2.15.3, where this module was last
+    // run. Re-take it before moving the pin: what a retried conditional
+    // publish is answered with has changed between versions.
+    assert_eq!(client.server_info().version, "2.15.3");
     let js = async_nats::jetstream::new(client);
     let mut probe = js
         .create_stream(stream::Config {
@@ -29,7 +36,6 @@ async fn broker_supports_conditional_publish_dedup_ttl_and_capacity_rejection() 
         })
         .await?;
     let mut headers = async_nats::HeaderMap::new();
-    headers.insert(NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, "0");
     headers.insert(NATS_MESSAGE_ID, "stable-commit");
     headers.insert(NATS_MESSAGE_TTL, "30s");
     assert_publication_capabilities(&js, &mut probe, headers).await?;
@@ -141,38 +147,56 @@ no_auth_user: admin
     Ok(())
 }
 
+/// `headers` with `Nats-Expected-Last-Subject-Sequence: sequence`.
+fn expecting(headers: &async_nats::HeaderMap, sequence: u64) -> async_nats::HeaderMap {
+    let mut headers = headers.clone();
+    headers.insert(NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, sequence.to_string());
+    headers
+}
+
+/// Publish to the probe subject; the outer error is the send, the inner
+/// one the server's answer.
+async fn publish_probe(
+    js: &async_nats::jetstream::Context,
+    headers: async_nats::HeaderMap,
+) -> Result<Result<PublishAck, PublishError>> {
+    Ok(js
+        .publish_with_headers("a2a.probe.task", headers, "event".into())
+        .await?
+        .await)
+}
+
+fn assert_wrong_last_sequence(answer: Result<PublishAck, PublishError>, what: &str) {
+    assert_eq!(
+        answer.expect_err(what).kind(),
+        PublishErrorKind::WrongLastSequence,
+        "{what}"
+    );
+}
+
 async fn assert_publication_capabilities(
     js: &async_nats::jetstream::Context,
     probe: &mut stream::Stream,
     mut headers: async_nats::HeaderMap,
 ) -> Result<()> {
-    let first = js
-        .publish_with_headers("a2a.probe.task", headers.clone(), "event".into())
-        .await?
-        .await?;
-    let retry = js
-        .publish_with_headers("a2a.probe.task", headers.clone(), "event".into())
-        .await?
-        .await?;
+    let first = publish_probe(js, expecting(&headers, 0)).await??;
+    // On this single-server R1 stream, 2.15.3 checks the expected sequence
+    // before deduplication: a retry that repeats the header is refused
+    // instead of answered as a duplicate.
+    assert_wrong_last_sequence(
+        publish_probe(js, expecting(&headers, 0)).await?,
+        "a retry repeating the expected sequence was accepted",
+    );
+    // Without the header, deduplication answers the retry.
+    let retry = publish_probe(js, headers.clone()).await??;
     assert!(retry.duplicate);
     assert_eq!(retry.sequence, first.sequence);
     headers.insert(NATS_MESSAGE_ID, "different-commit");
-    let stale = js
-        .publish_with_headers("a2a.probe.task", headers.clone(), "event".into())
-        .await?
-        .await;
-    assert_eq!(
-        stale.expect_err("stale publish accepted").kind(),
-        async_nats::jetstream::context::PublishErrorKind::WrongLastSequence
+    assert_wrong_last_sequence(
+        publish_probe(js, expecting(&headers, 0)).await?,
+        "stale publish accepted",
     );
-    headers.insert(
-        NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
-        first.sequence.to_string(),
-    );
-    let full = js
-        .publish_with_headers("a2a.probe.task", headers, "event".into())
-        .await?
-        .await;
+    let full = publish_probe(js, expecting(&headers, first.sequence)).await?;
     assert!(
         full.is_err(),
         "per-subject DiscardNew rejects instead of evicting predecessor"

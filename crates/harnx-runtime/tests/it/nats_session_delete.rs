@@ -172,9 +172,10 @@ async fn session_delete_removes_attachments_and_is_idempotent() -> Result<()> {
 
 /// Raising replicas on the session metadata bucket after it already exists
 /// must not fail startup, same as the lease and tool registry buckets.
-/// Does not exercise a genuine "the cluster refused the raise" rejection —
-/// see `harnx-nats-common`'s `registry_ttl.rs` tests for why a single-node
-/// test server can't demonstrate that for an existing stream.
+/// A single-node test server refuses the raise outright, so this pins down
+/// that a refused raise is not fatal and leaves the bucket as it was. That
+/// the raise lands on a cluster is covered by `harnx-nats-common`'s
+/// `registry_ttl.rs` tests, which share the reconcile path.
 #[tokio::test]
 async fn session_metadata_bucket_raising_replicas_does_not_fail_startup() -> Result<()> {
     require_nextest();
@@ -199,7 +200,10 @@ async fn session_metadata_bucket_raising_replicas_does_not_fail_startup() -> Res
         .await
         .context("stream info")?
         .clone();
-    assert_eq!(info.config.num_replicas, 3, "the raise must actually apply");
+    assert_eq!(
+        info.config.num_replicas, 1,
+        "a refused raise leaves the bucket as it was"
+    );
     Ok(())
 }
 

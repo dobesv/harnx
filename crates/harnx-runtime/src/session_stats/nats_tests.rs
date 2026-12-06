@@ -14,6 +14,7 @@ use crate::nats_test_common::spawn_nats_server;
 use anyhow::{ensure, Context as _, Result};
 use async_nats::jetstream;
 use async_nats::jetstream::kv;
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use chrono::{Duration, Utc};
 use futures_util::StreamExt;
@@ -783,16 +784,18 @@ async fn nats_session_stats_detail_reports_resources_without_stream() -> Result<
 }
 
 /// Publish a store-style marker for `key` whose own TTL is short, then wait
-/// for nats-server's expiry sweep to replace it with the artifact a harnx
-/// tombstone leaves behind once its own TTL runs out: the latest revision
-/// carries `Nats-Marker-Reason` and no `KV-Operation` header. Returns the
-/// marker's reason so the test can pin what the server actually wrote.
+/// for nats-server's expiry sweep to remove it. Where the server leaves its
+/// own marker behind, as a harnx tombstone does once its TTL runs out, the
+/// latest revision carries `Nats-Marker-Reason` and no `KV-Operation` header,
+/// and this returns that reason so the test can pin what the server wrote.
+/// `None` means the key has no revision left: nats-server 2.15 leaves no
+/// marker behind an expired purge marker, where 2.11 left a `MaxAge` one.
 async fn publish_marker_await_server_expiry(
     js: &jetstream::Context,
     bucket: &str,
     key: &str,
     operation: &str,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let mut headers = async_nats::HeaderMap::new();
     headers.insert("KV-Operation", operation);
     headers.insert(async_nats::header::NATS_MESSAGE_TTL, "2s");
@@ -803,10 +806,18 @@ async fn publish_marker_await_server_expiry(
     let stream_handle = js.get_stream(format!("KV_{bucket}")).await?;
     let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
     loop {
-        let message = stream_handle
+        let message = match stream_handle
             .get_last_raw_message_by_subject(&subject)
             .await
-            .context("read the latest revision while waiting for expiry")?;
+        {
+            Ok(message) => message,
+            Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => {
+                return Ok(None)
+            }
+            Err(error) => {
+                return Err(error).context("read the latest revision while waiting for expiry")
+            }
+        };
         if let Some(reason) = message
             .headers
             .get(async_nats::header::NATS_MARKER_REASON)
@@ -816,39 +827,36 @@ async fn publish_marker_await_server_expiry(
                 message.headers.get("KV-Operation").is_none(),
                 "the server's expiry marker still carries a KV-Operation header"
             );
-            return Ok(reason);
+            return Ok(Some(reason));
         }
         ensure!(
             tokio::time::Instant::now() < deadline,
-            "nats-server never replaced the TTL'd {operation} marker for {key}"
+            "nats-server never expired the TTL'd {operation} marker for {key}"
         );
         tokio::time::sleep(StdDuration::from_millis(250)).await;
     }
 }
 
-/// A deleted session's tombstone expires after `DELETION_MARKER_TTL`; the
-/// revision nats-server leaves in its place is a marker with a reason header
-/// only. The bulk metadata snapshot must decode it as not-a-Put — the
-/// leader-read decoder — instead of treating the session as live or failing
-/// the whole snapshot on its empty payload.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nats_session_stats_snapshot_decodes_server_expiry_marker_metadata() -> Result<()> {
-    harnx_core::require_nextest();
-    let Some(server) = spawn_nats_server().await? else {
-        return Ok(());
-    };
-    let client = async_nats::connect(server.url()).await?;
+/// Seed a live and a doomed session, expire a TTL'd `operation` marker on the
+/// doomed one's metadata key, and check that the bulk metadata snapshot and
+/// the cluster inputs treat it as gone while the live session stays. Returns
+/// the reason of the marker the server left, if it left one.
+async fn expire_session_metadata_marker(url: &str, operation: &str) -> Result<Option<String>> {
+    let client = async_nats::connect(url).await?;
     let js = jetstream::new(client.clone());
     let store = SessionMetadataStore::ensure(&js, 1).await?;
     let live = seed_session(&js, &store, "alpha", "live", false).await?;
     let expired = seed_session(&js, &store, "alpha", "expired", false).await?;
 
-    let reason =
-        publish_marker_await_server_expiry(&js, "harnx_sessions", &metadata_key(&expired), "PURGE")
-            .await?;
+    let reason = publish_marker_await_server_expiry(
+        &js,
+        "harnx_sessions",
+        &metadata_key(&expired),
+        operation,
+    )
+    .await?;
     // The server's own KV view agrees the key is gone; the shared decoder
     // must reach the same conclusion from the same headers.
-    assert_eq!(reason, "MaxAge", "the per-message TTL expiry reason");
     assert!(store
         .kv_store()
         .get(metadata_key(&expired))
@@ -856,14 +864,18 @@ async fn nats_session_stats_snapshot_decodes_server_expiry_marker_metadata() -> 
         .is_none());
 
     let snapshot = store.snapshot().await?;
-    let entry = snapshot
-        .get(&metadata_key(&expired))
-        .expect("the expiry marker is a fact, not an absent key");
-    assert_ne!(
-        entry.operation,
-        kv::Operation::Put,
-        "a server expiry marker must not decode as a live revision"
-    );
+    match (&reason, snapshot.get(&metadata_key(&expired))) {
+        (Some(_), Some(entry)) => assert_ne!(
+            entry.operation,
+            kv::Operation::Put,
+            "a server expiry marker must not decode as a live revision"
+        ),
+        (Some(_), None) => panic!("the expiry marker is a fact, not an absent key"),
+        (None, entry) => assert!(
+            entry.is_none(),
+            "a key with no revision left has nothing to decode"
+        ),
+    }
     assert_eq!(
         snapshot
             .get(&metadata_key(&live))
@@ -881,8 +893,42 @@ async fn nats_session_stats_snapshot_decodes_server_expiry_marker_metadata() -> 
     assert_eq!(
         storage_keys,
         vec![live.as_str()],
-        "only the live session counts; the tombstone-expired session is gone"
+        "only the live session counts; the expired session is gone"
     );
+    Ok(reason)
+}
+
+/// The revision nats-server leaves in place of an expired metadata marker
+/// carries a reason header only. The bulk metadata snapshot must decode it as
+/// not-a-Put — the leader-read decoder — instead of treating the session as
+/// live or failing the whole snapshot on its empty payload. An expired Delete
+/// marker leaves one on both 2.11 and 2.15, as the lease test below relies on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_session_stats_snapshot_decodes_server_expiry_marker_metadata() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let reason = expire_session_metadata_marker(server.url(), "DEL").await?;
+    assert_eq!(
+        reason.as_deref(),
+        Some("MaxAge"),
+        "the per-message TTL expiry reason"
+    );
+    drop(server);
+    Ok(())
+}
+
+/// A deleted session's purge tombstone expires after `DELETION_MARKER_TTL`.
+/// Whether the server leaves a marker behind depends on its version; either
+/// way the snapshot and the cluster inputs must treat the session as gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_session_stats_snapshot_drops_expired_session_tombstone() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    expire_session_metadata_marker(server.url(), "PURGE").await?;
     drop(server);
     Ok(())
 }
@@ -908,7 +954,11 @@ async fn nats_lease_stats_snapshot_decodes_server_expiry_marker_leases() -> Resu
     put_lease(&leases, &released).await?;
 
     let reason = publish_marker_await_server_expiry(&js, "harnx_leases", &released, "DEL").await?;
-    assert_eq!(reason, "MaxAge", "the per-message TTL expiry reason");
+    assert_eq!(
+        reason.as_deref(),
+        Some("MaxAge"),
+        "the per-message TTL expiry reason"
+    );
 
     let keys = tokio::time::timeout(
         StdDuration::from_secs(60),

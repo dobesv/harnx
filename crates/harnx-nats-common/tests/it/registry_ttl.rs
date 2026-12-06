@@ -147,6 +147,17 @@ pub(crate) async fn test_jetstream(server: &NatsServerHandle) -> Result<jetstrea
     Ok(jetstream::new(client))
 }
 
+/// A JetStream context on the first server of a test cluster. The cluster's
+/// servers take no token.
+async fn cluster_jetstream(
+    cluster: &[harnx_test_bins::NatsServerHandle],
+) -> Result<jetstream::Context> {
+    let client = async_nats::connect(cluster[0].url())
+        .await
+        .context("connect test NATS client to the cluster")?;
+    Ok(jetstream::new(client))
+}
+
 /// The live replica count on a bucket's backing stream, read back from the
 /// server rather than assumed — the assertion every test in this file that
 /// claims to check a reconcile outcome actually needs.
@@ -227,18 +238,13 @@ async fn ensure_bucket_reconciles_replicas_noop_when_already_matching() -> Resul
 /// Raising the replica count on a bucket that already exists must never stop
 /// harnx starting, even on a dev server that cannot really host 3 copies.
 ///
-/// This does not exercise a genuine "the cluster refused the raise" rejection:
-/// against a single, non-clustered `nats-server` (verified against 2.11.6),
-/// `update_stream` accepts any `num_replicas` value unconditionally --
-/// unlike creating a brand-new stream, which does reject `num_replicas > 1`
-/// with "replicas > 1 not supported in non-clustered mode". So on this
-/// harness the raise actually succeeds; what this test pins down is that
-/// `ensure_bucket_with_ttl` returns `Ok` either way, that the raise actually
-/// lands on the live stream, and that the `if let Err(..) =
-/// reconcile_bucket_config(..)` wrapping around the update in
-/// `ensure_bucket_with_ttl` is still in place and non-fatal. Demonstrating an
-/// actual rejection would need a real under-provisioned cluster (e.g. 2 nodes
-/// asked for `replicas: 3`), which this test suite does not stand up.
+/// A single, non-clustered `nats-server` refuses the raise outright
+/// (`replicas > 1 not supported in non-clustered mode`, error 10074), the same
+/// answer it gives a brand-new stream, so this exercises a genuine rejection: the
+/// `if let Err(..) = reconcile_bucket_config(..)` wrapping around the update in
+/// `ensure_bucket_with_ttl` must keep it non-fatal and leave the bucket as it
+/// was. That the raise lands where the cluster can host it is
+/// `raising_replicas_on_existing_bucket_applies_on_a_cluster`.
 #[tokio::test]
 async fn ensure_bucket_raising_replicas_on_existing_bucket_does_not_fail_startup() -> Result<()> {
     harnx_core::require_nextest();
@@ -257,6 +263,50 @@ async fn ensure_bucket_raising_replicas_on_existing_bucket_does_not_fail_startup
 
     assert_eq!(
         live_num_replicas(&jetstream, "raise_replicas").await?,
+        1,
+        "a refused raise leaves the bucket as it was"
+    );
+    Ok(())
+}
+
+/// Where the cluster can host the copies, raising `replicas` on a bucket that
+/// already exists actually raises the live stream's replica count, through
+/// both reconcile paths: the TTL buckets' and the one the lease and session
+/// metadata buckets use.
+#[tokio::test]
+async fn raising_replicas_on_existing_bucket_applies_on_a_cluster() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some(cluster) = harnx_test_bins::spawn_nats_cluster().await? else {
+        eprintln!("skipping: no nats-server binary available");
+        return Ok(());
+    };
+    let jetstream = cluster_jetstream(&cluster).await?;
+
+    ensure_bucket_with_ttl(&jetstream, "raise_with_ttl", REGISTRATION_TTL, 1)
+        .await
+        .context("create TTL bucket at replicas=1")?;
+    ensure_bucket_with_ttl(&jetstream, "raise_with_ttl", REGISTRATION_TTL, 3)
+        .await
+        .context("raise replicas on an existing TTL bucket")?;
+    assert_eq!(
+        live_num_replicas(&jetstream, "raise_with_ttl").await?,
+        3,
+        "the raise must actually apply to a TTL bucket"
+    );
+
+    jetstream
+        .create_key_value(kv::Config {
+            bucket: "raise_plain".to_string(),
+            num_replicas: 1,
+            ..Default::default()
+        })
+        .await
+        .context("create bucket at replicas=1")?;
+    reconcile_bucket_replicas(&jetstream, "raise_plain", 3)
+        .await
+        .context("raise replicas on an existing bucket")?;
+    assert_eq!(
+        live_num_replicas(&jetstream, "raise_plain").await?,
         3,
         "the raise must actually apply"
     );
@@ -272,20 +322,19 @@ async fn ensure_bucket_raising_replicas_on_existing_bucket_does_not_fail_startup
 #[tokio::test]
 async fn reconcile_bucket_replicas_never_lowers_an_existing_higher_count() -> Result<()> {
     harnx_core::require_nextest();
-    let Some(server) = spawn_nats_server().await? else {
+    let Some(cluster) = harnx_test_bins::spawn_nats_cluster().await? else {
         eprintln!("skipping: no nats-server binary available");
         return Ok(());
     };
-    let jetstream = test_jetstream(&server).await?;
+    let jetstream = cluster_jetstream(&cluster).await?;
 
     ensure_bucket_with_ttl(&jetstream, "no_lower", REGISTRATION_TTL, 1)
         .await
         .context("create bucket at replicas=1")?;
 
     // Raise it out-of-band (bypassing our reconcile function) to stand in
-    // for a bucket a real cluster already correctly reconciled up to 3;
-    // `update_stream` accepts this unconditionally even on this
-    // non-clustered test server (see the doc comment two tests up).
+    // for a bucket a real cluster already correctly reconciled up to 3. A
+    // single server refuses any count above 1, hence the cluster.
     let mut config = jetstream
         .get_stream("KV_no_lower")
         .await
