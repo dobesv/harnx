@@ -25,25 +25,28 @@ pub(in crate::nats_session_log) async fn entry(
     find_entry(&stream, loc, number).await
 }
 
-/// Entries numbered `first..=last` that exist, in order.
+/// Entries numbered `first..=last` that exist, in order, for a log whose
+/// tail was entry `last` when it was read. `None` when the walk ended short
+/// of that tail: the log was purged or started again since, and part of it
+/// is no answer.
 pub(in crate::nats_session_log) async fn entries(
     js: &Context,
     loc: &CohortLocation,
     first: u64,
     last: u64,
-) -> Result<Vec<CohortEntry>> {
+) -> Result<Option<Vec<CohortEntry>>> {
     let mut found = Vec::new();
-    walk(js, loc, first, last, |entry| {
+    let walked = walk(js, loc, first, last, |entry| {
         found.push(entry);
         Ok(ControlFlow::Continue(()))
     })
     .await?;
-    Ok(found)
+    Ok((walked == Walked::Through).then_some(found))
 }
 
 /// The entries after `after` up to the tail as it is now, decoded; `None`
-/// when the prefix holds no entries. Past the tail this is the tail read
-/// alone.
+/// when the prefix holds no entries, or stopped holding the ones up to that
+/// tail while they were read. Past the tail this is the tail read alone.
 pub(in crate::nats_session_log) async fn entries_after(
     js: &Context,
     loc: &CohortLocation,
@@ -55,8 +58,10 @@ pub(in crate::nats_session_log) async fn entries_after(
     let Some(first) = after.checked_add(1) else {
         return Ok(Some(Vec::new()));
     };
-    entries(js, loc, first, tail.number)
-        .await?
+    let Some(found) = entries(js, loc, first, tail.number).await? else {
+        return Ok(None);
+    };
+    found
         .into_iter()
         .map(|entry| decode(loc, entry))
         .collect::<Result<_>>()

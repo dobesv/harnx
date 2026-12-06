@@ -22,9 +22,9 @@ const MEASURED: &str = "harnx.test.measured";
 impl Observer {
     async fn start(url: &str, calls: async_nats::Client) -> Self {
         let observer = async_nats::connect(url).await.unwrap();
-        let messages = observer.subscribe(">").await.unwrap();
-        // A round trip, so the server has the subscription before any call.
-        observer.flush().await.unwrap();
+        // The echo the helper waits for is seen by this subscription too;
+        // `requests_of` passes over it as it does any other subject.
+        let messages = subscribe_registered(&observer, ">").await;
         Self { messages, calls }
     }
 

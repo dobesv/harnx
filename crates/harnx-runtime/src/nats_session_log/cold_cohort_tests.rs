@@ -84,8 +84,7 @@ async fn a_cold_process_uses_the_cohort_log_and_makes_no_legacy_stream() {
 /// and forward every other JetStream request made under the `FAULT` prefix.
 async fn fail_first_lookup_of(client: async_nats::Client, stream: String) {
     use futures_util::StreamExt;
-    let mut requests = client.subscribe("FAULT.>").await.unwrap();
-    client.flush().await.unwrap();
+    let mut requests = subscribe_registered(&client, "FAULT.>").await;
     tokio::spawn(async move {
         let lookup = format!("FAULT.STREAM.INFO.{stream}");
         let mut failed = false;

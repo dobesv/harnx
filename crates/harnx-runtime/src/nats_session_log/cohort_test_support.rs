@@ -195,3 +195,24 @@ pub(super) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: 
         .unwrap();
     put_record(js, &with_location(metadata, new)).await;
 }
+
+/// Subscribe `client` to `subject` and return once the server has the
+/// subscription. `Client::flush` only empties the client's write buffer; the
+/// server handles one connection's commands in order, so a message this
+/// connection publishes afterwards and gets back shows the subscription is
+/// in place before another connection publishes to it.
+pub(super) async fn subscribe_registered(
+    client: &async_nats::Client,
+    subject: &str,
+) -> async_nats::Subscriber {
+    use futures_util::StreamExt;
+    let subscription = client.subscribe(subject.to_string()).await.unwrap();
+    let echo = client.new_inbox();
+    let mut echoed = client.subscribe(echo.clone()).await.unwrap();
+    client.publish(echo, "".into()).await.unwrap();
+    tokio::time::timeout(READ_TIMEOUT, echoed.next())
+        .await
+        .expect("the server echoes within the read timeout")
+        .expect("the connection stays open");
+    subscription
+}

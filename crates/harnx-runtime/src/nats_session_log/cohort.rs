@@ -29,6 +29,8 @@ mod append;
 mod read;
 
 pub(super) use append::append;
+#[cfg(test)]
+pub(super) use read::entries;
 pub(super) use read::{entries_after, entry, wait_for_entry, walk, Walked};
 
 pub(super) struct CohortEntry {

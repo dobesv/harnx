@@ -235,9 +235,9 @@ impl NatsSessionLog {
 
     /// A required read of the cohort location a fresh read of the metadata
     /// named. An open location with no entries answers an empty transcript,
-    /// whether the session never started or its entries were lost: nothing
-    /// marks a started cohort log yet, which is safe only while nothing
-    /// creates cohort sessions.
+    /// whether the session never started, its entries were lost, or its log
+    /// was purged during the read: nothing marks a started cohort log yet,
+    /// which is safe only while nothing creates cohort sessions.
     async fn required_cohort_read(
         &self,
         fresh: &CohortLocation,

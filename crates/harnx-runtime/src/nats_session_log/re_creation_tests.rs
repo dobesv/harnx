@@ -59,8 +59,7 @@ async fn lose_a_round_to_a_re_creation(
 ) {
     use futures_util::StreamExt;
     let js = jetstream::new(client.clone());
-    let mut requests = client.subscribe("FAULT.>").await.unwrap();
-    client.flush().await.unwrap();
+    let mut requests = subscribe_registered(&client, "FAULT.>").await;
     let key = metadata.storage_key();
     tokio::spawn(async move {
         let tail_read = format!("FAULT.STREAM.MSG.GET.{}", old.stream);
