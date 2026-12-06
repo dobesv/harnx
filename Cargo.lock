@@ -3533,7 +3533,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -4307,7 +4307,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "path-absolutize",
  "pretty_assertions",
- "process-wrap",
+ "process-wrap 10.0.2",
  "rand 0.10.4",
  "ratatui",
  "ratatui-textarea",
@@ -4367,7 +4367,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "parking_lot 0.13.0",
- "process-wrap",
+ "process-wrap 10.0.2",
  "reqwest",
  "serde",
  "serde_json",
@@ -4397,7 +4397,7 @@ dependencies = [
  "harnx-toolset",
  "harnx-toolset-server",
  "parking_lot 0.13.0",
- "process-wrap",
+ "process-wrap 10.0.2",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4477,7 +4477,7 @@ dependencies = [
  "libc",
  "log",
  "minijinja",
- "process-wrap",
+ "process-wrap 10.0.2",
  "regex",
  "reqwest",
  "rmcp",
@@ -8548,6 +8548,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+dependencies = [
+ "futures",
+ "indexmap 2.14.2",
+ "nix 0.32.0",
+ "tokio",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "prodash"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9373,9 +9386,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
+checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -9392,7 +9405,7 @@ dependencies = [
  "pastey",
  "percent-encoding",
  "pin-project-lite",
- "process-wrap",
+ "process-wrap 11.0.0",
  "rand 0.10.4",
  "reqwest",
  "rmcp-macros",
@@ -9415,9 +9428,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.12.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c1bf063ba32333267a8bc282ec33ae0edf56bf74890118cb0c7bf910a7a1c0"
+checksum = "770b1a7541a18229dcd4a79c60ef01b0ac44b6559cc93bb1b379df1eaf6cffa4"
 dependencies = [
  "darling 0.24.0",
  "proc-macro2",
