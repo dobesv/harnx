@@ -4364,7 +4364,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "lru 0.19.2",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "parking_lot 0.13.0",
  "process-wrap",
@@ -4897,7 +4897,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "parking_lot 0.13.0",
  "rand 0.10.4",
@@ -4979,7 +4979,7 @@ dependencies = [
  "harnx-toolset",
  "harnx-toolset-server",
  "log",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "oauth2",
  "opentelemetry",
@@ -5040,7 +5040,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "metrics-util",
  "tokio",
@@ -5294,7 +5294,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "log",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "nu-ansi-term",
  "opentelemetry",
@@ -5581,7 +5581,7 @@ dependencies = [
  "harnx-test-bins",
  "harnx-toolset",
  "log",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "opentelemetry",
  "rmcp",
@@ -7112,6 +7112,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7124,7 +7134,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -7142,7 +7152,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.16.1",
  "indexmap 2.14.2",
- "metrics",
+ "metrics 0.24.6",
  "ordered-float 5.5.0",
  "quanta",
  "rand 0.9.4",
