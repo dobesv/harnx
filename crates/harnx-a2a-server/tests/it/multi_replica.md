@@ -110,11 +110,14 @@ async-nats 0.50.0. The workspace has since moved to async-nats 0.53.0, and
 CI installs nats-server 2.15.3. Workspace features include server_2_10, server_2_11, ring, jetstream, kv,
 object-store and websockets. `multi_replica_inventory.rs` exercises stable message
 IDs, expected-last-subject-sequence rejection, accepted message TTL headers,
-per-subject DiscardNew and finite-byte rejection against that broker. This does
-not test TTL expiry or deduplication beyond its window. This suite has not been
-run on the pinned nats-server 2.15.3, where a retried publish to an R1 stream
-with the same message ID and an expected-sequence header is refused with
-WrongLastSequence instead of answered as a duplicate.
+per-subject DiscardNew and finite-byte rejection. This does not test TTL expiry
+or deduplication beyond its window.
+
+The inventory module alone was re-taken on the pinned nats-server 2.15.3, and
+asserts that version. There, on a single-server R1 stream, a retried publish
+that repeats the message ID and the expected-sequence header is refused with
+WrongLastSequence; the same retry without the header is answered as a
+duplicate. Everything else the inventory checks answered as it did on 2.11.6.
 
 | Resource / budget | Current evidence |
 |---|---|
