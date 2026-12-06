@@ -1,0 +1,454 @@
+use super::cohort_test_support::*;
+use super::fenced_tests::{cancel_after_the_tail_conflicts, user};
+use super::location::{resolve, Freshness, LogLocation};
+use super::*;
+use crate::nats_session_metadata::{metadata_key, SessionMetadataStore};
+use crate::session_log_layout::{CohortLocation, SessionLogLayout};
+use async_nats::jetstream::Context;
+use futures_util::TryStreamExt;
+
+/// The newest message under the location's prefix, read straight from the
+/// broker; `None` when the prefix or the stream is empty or missing.
+async fn raw_tail(js: &Context, location: &CohortLocation) -> Option<StreamMessage> {
+    let stream = js.get_stream(&location.stream).await.ok()?;
+    match stream
+        .get_last_raw_message_by_subject(&location.entries_filter())
+        .await
+    {
+        Ok(message) => Some(message),
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => None,
+        Err(error) => panic!("tail read failed: {error:?}"),
+    }
+}
+
+async fn stream_messages(js: &Context, location: &CohortLocation) -> u64 {
+    let mut stream = js.get_stream(&location.stream).await.unwrap();
+    stream.info().await.unwrap().state.messages
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_number_from_one() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    for (expected, text) in [(1, "one"), (2, "two"), (3, "three")] {
+        assert_eq!(log.append_event_async(&user(text)).await.unwrap(), expected);
+    }
+    let (number, last) = log.last_entry_async().await.unwrap().unwrap();
+    assert_eq!((number, last), (3, user("three")));
+
+    let date = metadata.created_at.format("%Y%m%d");
+    js.get_stream(format!("SESSIONS_{date}_agent__a"))
+        .await
+        .expect("the cohort stream holds the log");
+    let legacy = js
+        .get_stream(stream_name_for_session(log.storage_key()))
+        .await;
+    assert!(
+        legacy.is_err(),
+        "a cohort session must not get its own stream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fenced_append_reports_the_cancel_that_moved_the_tail() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    cancel_after_the_tail_conflicts(&log).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_sharing_a_stream_do_not_conflict() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (a, b) = two_sessions(&js).await;
+    assert_eq!(a.append_event_async(&user("a1")).await.unwrap(), 1);
+    assert_eq!(b.append_event_async(&user("b1")).await.unwrap(), 1);
+    assert_eq!(b.append_event_async(&user("b2")).await.unwrap(), 2);
+    assert_eq!(
+        location_of(&js, &a).await.stream,
+        location_of(&js, &b).await.stream
+    );
+
+    match a.append_fenced(&user("a2"), 1, "a-2").await.unwrap() {
+        FencedAppend::Appended(number) => assert_eq!(number, 2),
+        FencedAppend::Conflict { entries } => {
+            panic!("another session's entries moved this tail: {entries:?}")
+        }
+    }
+    assert_eq!(a.last_entry_async().await.unwrap().unwrap().0, 2);
+    assert_eq!(b.last_entry_async().await.unwrap().unwrap().0, 2);
+    let shared = location_of(&js, &a).await;
+    assert_eq!(stream_messages(&js, &shared).await, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_writers_to_one_session_produce_dense_numbers() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    let writers: Vec<_> = (0..8)
+        .map(|writer| {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut numbers = Vec::new();
+                for i in 0..5 {
+                    let entry = user(&format!("{writer}-{i}"));
+                    numbers.push(log.append_event_async(&entry).await.unwrap());
+                }
+                numbers
+            })
+        })
+        .collect();
+    let mut numbers = Vec::new();
+    for writer in writers {
+        numbers.extend(writer.await.unwrap());
+    }
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=40).collect::<Vec<u64>>());
+    let location = location_of(&js, &log).await;
+    let tail = raw_tail(&js, &location).await.expect("the log has a tail");
+    assert_eq!(tail.subject.as_str(), location.entry_subject(40));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_expected_tail_ahead_of_the_log_conflicts() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    match log.append_fenced(&user("x"), 5, "m-5").await.unwrap() {
+        FencedAppend::Conflict { entries } => assert!(entries.is_empty(), "{entries:?}"),
+        FencedAppend::Appended(number) => panic!("append past a missing tail landed as {number}"),
+    }
+    let location = location_of(&js, &log).await;
+    assert!(raw_tail(&js, &location).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expected_sequence_append_errors_with_a_sequence_conflict() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    log.append_event_async(&user("one")).await.unwrap();
+    log.append_event_async(&user("two")).await.unwrap();
+    let error = log
+        .append_event_with_expected_last_sequence_async(&user("late"), 1)
+        .await
+        .unwrap_err();
+    assert!(is_sequence_conflict(&error), "{error:?}");
+    assert_eq!(log.last_entry_async().await.unwrap().unwrap().0, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_with_the_same_id_stores_one_entry() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    let first = log
+        .append_event_with_message_id_async(&user("e"), "m")
+        .await
+        .unwrap();
+    let second = log
+        .append_event_with_message_id_async(&user("e"), "m")
+        .await
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(log.last_entry_async().await.unwrap().unwrap().0, first);
+    assert_eq!(stream_messages(&js, &location_of(&js, &log).await).await, 1);
+}
+
+/// A writer that lost the ack of a fenced append repeats it with the same
+/// expected tail and id. A single-replica stream refuses the repeat, so the
+/// writer has to recognise the entry it already stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_a_fenced_append_with_the_same_id_returns_the_stored_entry() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let log = cohort_log(&js, AGENT, &id).await;
+    let tail = log.append_event_async(&user("go")).await.unwrap();
+    // A second writer has read the tail, so it holds entry 1's stream
+    // sequence and publishes without reading the tail again.
+    let retrying = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(retrying.last_entry_async().await.unwrap().unwrap().0, tail);
+
+    let mut answers = Vec::new();
+    for writer in [&log, &log, &retrying] {
+        match writer.append_fenced(&user("x"), tail, "m").await.unwrap() {
+            FencedAppend::Appended(number) => answers.push(number),
+            FencedAppend::Conflict { entries } => panic!("repeat conflicted: {entries:?}"),
+        }
+    }
+    assert_eq!(answers, [2, 2, 2]);
+    assert_eq!(stream_messages(&js, &location_of(&js, &log).await).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreated_session_restarts_at_one_and_is_not_deduplicated() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let log = cohort_log(&js, AGENT, &id).await;
+    assert_eq!(
+        log.append_event_with_message_id_async(&user("before"), "prompt-stop:1")
+            .await
+            .unwrap(),
+        1
+    );
+    let deleted = location_of(&js, &log).await;
+
+    // Delete the session the way the cascade does, then create it again.
+    js.get_stream(&deleted.stream)
+        .await
+        .unwrap()
+        .purge()
+        .filter(deleted.entries_filter())
+        .await
+        .unwrap();
+    let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+    store
+        .kv_store()
+        .delete(metadata_key(log.storage_key()))
+        .await
+        .unwrap();
+    create_record(&js, &record(AGENT, &id, SessionLogLayout::Cohort)).await;
+
+    let again = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(
+        again
+            .append_event_with_message_id_async(&user("after"), "prompt-stop:1")
+            .await
+            .unwrap(),
+        1
+    );
+    let recreated = location_of(&js, &again).await;
+    assert_ne!(recreated.incarnation, deleted.incarnation);
+    let stored = raw_tail(&js, &recreated)
+        .await
+        .expect("the entry is stored");
+    assert_eq!(stored.subject.as_str(), recreated.entry_subject(1));
+    assert_eq!(deserialize_entry(&stored.payload).unwrap(), user("after"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_existing_handle_does_not_create_a_first_entry() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    create_record(&js, &record(AGENT, &id, SessionLogLayout::Cohort)).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    let error = log.append_event_async(&user("x")).await.unwrap_err();
+    assert!(is_stream_not_found(&error), "{error:?}");
+    assert!(raw_tail(&js, &location_of(&js, &log).await).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_location_refuses_appends() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let mut location = location_in(&metadata);
+    location.closed = true;
+    put_record(&js, &with_location(&metadata, &location)).await;
+
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    let error = log.append_event_async(&user("x")).await.unwrap_err();
+    assert!(format!("{error:#}").contains("deleted"), "{error:#}");
+    assert!(log.append_fenced(&user("x"), 0, "m").await.is_err());
+    assert!(raw_tail(&js, &location).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_location_is_refreshed_before_a_first_entry() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let key = metadata.storage_key();
+    let a = location_in(&metadata);
+    assert_eq!(
+        resolve(&js, &key, Freshness::Fresh).await.unwrap(),
+        LogLocation::Cohort(a.clone())
+    );
+
+    let b = CohortLocation::mint(
+        Some(AGENT),
+        &key,
+        metadata.created_at - chrono::Duration::days(1),
+    )
+    .unwrap();
+    put_record(&js, &with_location(&metadata, &b)).await;
+    assert_eq!(
+        resolve(&js, &key, Freshness::Cached).await.unwrap(),
+        LogLocation::Cohort(a.clone()),
+        "the cache still answers with the old location"
+    );
+
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(log.append_event_async(&user("first")).await.unwrap(), 1);
+    let stored = raw_tail(&js, &b).await.expect("the entry is under B");
+    assert_eq!(stored.subject.as_str(), b.entry_subject(1));
+    assert!(raw_tail(&js, &a).await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_session_is_untouched() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    create_record(&js, &record(AGENT, &id, SessionLogLayout::Legacy)).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(log.append_event_async(&user("x")).await.unwrap(), 1);
+    js.get_stream(stream_name_for_session(log.storage_key()))
+        .await
+        .expect("a legacy session keeps its own stream");
+    let names: Vec<String> = js.stream_names().try_collect().await.unwrap();
+    assert!(
+        !names.iter().any(|name| name.starts_with("SESSIONS_")),
+        "{names:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fenced_append_after_zero_on_a_non_empty_log_conflicts() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let writer = cohort_log(&js, AGENT, &id).await;
+    assert_eq!(writer.append_event_async(&user("first")).await.unwrap(), 1);
+    // An open-existing handle must see the conflict too, not "no transcript".
+    let reader = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    for log in [&reader, &writer] {
+        match log.append_fenced(&user("late"), 0, "m-0").await.unwrap() {
+            FencedAppend::Conflict { entries } => {
+                assert_eq!(entries, [(1, user("first"))]);
+            }
+            FencedAppend::Appended(number) => panic!("append after 0 landed as {number}"),
+        }
+    }
+    assert_eq!(
+        stream_messages(&js, &location_of(&js, &writer).await).await,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_closed_location_is_refreshed_before_refusing() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let deleted = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &deleted).await;
+    let key = deleted.storage_key();
+    let mut closed = location_in(&deleted);
+    closed.closed = true;
+    put_record(&js, &with_location(&deleted, &closed)).await;
+    assert_eq!(
+        resolve(&js, &key, Freshness::Fresh).await.unwrap(),
+        LogLocation::Cohort(closed)
+    );
+
+    // The session is created again; this process still caches the closed record.
+    let recreated = record(AGENT, &id, SessionLogLayout::Cohort);
+    put_record(&js, &recreated).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(log.append_event_async(&user("after")).await.unwrap(), 1);
+    let open = location_in(&recreated);
+    let stored = raw_tail(&js, &open).await.expect("the entry is stored");
+    assert_eq!(stored.subject.as_str(), open.entry_subject(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_location_is_refreshed_before_reporting_an_empty_tail() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let key = metadata.storage_key();
+    let a = location_in(&metadata);
+    assert_eq!(
+        resolve(&js, &key, Freshness::Fresh).await.unwrap(),
+        LogLocation::Cohort(a.clone())
+    );
+
+    // Move the session to B and give it an entry there, without touching
+    // this process's cached answer.
+    move_to_another_day(&js, &metadata, &[user("in b")]).await;
+    assert_eq!(
+        resolve(&js, &key, Freshness::Cached).await.unwrap(),
+        LogLocation::Cohort(a),
+        "the cache still answers with the old location"
+    );
+
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    assert_eq!(
+        log.last_entry_async().await.unwrap(),
+        Some((1, user("in b")))
+    );
+}
+
+/// On a replicated stream a writer that loses a race can be refused with
+/// either "wrong last sequence" code. Neither may reach the caller: an
+/// unfenced append retries until it lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_on_a_replicated_stream_produce_dense_numbers() {
+    let Some(cluster) = harnx_test_bins::spawn_nats_cluster().await.unwrap() else {
+        return;
+    };
+    let js = jetstream::new(async_nats::connect(cluster[0].url()).await.unwrap());
+    let id = new_id();
+    create_record(&js, &record(AGENT, &id, SessionLogLayout::Cohort)).await;
+    // Entry 1 creates the stream. Until every server has learned of a new
+    // stream, a publish through one that hasn't finds no stream; this test is
+    // about the races after that.
+    let first = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(cluster.len());
+    assert_eq!(first.append_event_async(&user("first")).await.unwrap(), 1);
+    const WRITERS: usize = 8;
+    const APPENDS: u64 = 10;
+    let mut writers = Vec::with_capacity(WRITERS);
+    for (writer, server) in cluster.iter().cycle().take(WRITERS).enumerate() {
+        let js = jetstream::new(async_nats::connect(server.url()).await.unwrap());
+        let log = NatsSessionLog::for_agent(js, AGENT, &id).with_replicas(cluster.len());
+        writers.push(tokio::spawn(async move {
+            let mut numbers = Vec::new();
+            for i in 0..APPENDS {
+                let entry = user(&format!("{writer}-{i}"));
+                numbers.push(log.append_event_async(&entry).await.unwrap());
+            }
+            numbers
+        }));
+    }
+    let mut numbers = Vec::new();
+    for writer in writers {
+        numbers.extend(writer.await.unwrap());
+    }
+    numbers.sort_unstable();
+    let total = WRITERS as u64 * APPENDS + 1;
+    assert_eq!(numbers, (2..=total).collect::<Vec<u64>>());
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    assert_eq!(log.load_events_async().await.unwrap().len() as u64, total);
+}

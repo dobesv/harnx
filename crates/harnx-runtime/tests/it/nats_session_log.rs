@@ -75,18 +75,49 @@ async fn session_stream_creation_uses_configured_replicas() -> Result<()> {
     Ok(())
 }
 
+/// The reply a JetStream API gives for a stream that doesn't exist.
+fn stream_not_found() -> bytes::Bytes {
+    serde_json::to_vec(
+        &json!({"error": {"code": 404, "err_code": 10059, "description": "stream not found"}}),
+    )
+    .unwrap()
+    .into()
+}
+
+/// Whether `subject` asks a JetStream API for the session metadata bucket.
+/// Answering it with [`stream_not_found`] makes every session a legacy one
+/// with no record, so a read goes on to its log stream.
+fn asks_for_metadata_bucket(subject: &str) -> bool {
+    subject.ends_with(".STREAM.INFO.KV_harnx_sessions")
+}
+
 #[tokio::test]
 async fn read_only_session_log_propagates_non_not_found_errors() -> Result<()> {
+    use futures_util::StreamExt;
     require_nextest();
 
     let Some(server) = spawn_nats_server().await? else {
         return Ok(());
     };
     let client = async_nats::connect(server.url()).await?;
+    let mut requests = client
+        .subscribe("UNREACHABLE_JETSTREAM_API.STREAM.INFO.KV_harnx_sessions")
+        .await?;
+    client.flush().await?;
+    let responder_client = client.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(request) = requests.next().await {
+            responder_client
+                .publish(request.reply.unwrap(), stream_not_found())
+                .await
+                .unwrap();
+        }
+    });
     let jetstream = async_nats::jetstream::with_prefix(client, "UNREACHABLE_JETSTREAM_API");
     let result = NatsSessionLog::new(jetstream, "read-only-request-error")
         .load_events_async()
         .await;
+    responder.abort();
 
     let error = result.expect_err("a non-STREAM_NOT_FOUND lookup error must propagate");
     assert!(
@@ -169,7 +200,9 @@ async fn nats_session_log_rejects_transport_errors_instead_of_skipping_entries()
     client.flush().await?;
     let responder = tokio::spawn(async move {
         while let Some(request) = requests.next().await {
-            let payload = if request.subject.as_str().contains(".MSG.GET.") {
+            let payload = if asks_for_metadata_bucket(request.subject.as_str()) {
+                stream_not_found()
+            } else if request.subject.as_str().contains(".MSG.GET.") {
                 serde_json::to_vec(&json!({"error": {"code": 503, "err_code": 10008, "description": "injected storage failure"}})).unwrap().into()
             } else {
                 info.clone()

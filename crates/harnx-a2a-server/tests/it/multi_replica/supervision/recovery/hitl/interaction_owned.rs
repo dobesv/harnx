@@ -310,6 +310,7 @@ async fn append_handoff_tool_results(
             output: json!({"status": "handoff"}),
             markdown: None,
             content: vec![],
+            user_surfaces: vec![],
             switch_agent: Some(SwitchAgentData {
                 agent: "atlas".into(),
                 prompt: "execute plan".into(),
@@ -336,6 +337,7 @@ async fn fixture_1_setup(t: &TwoBackends) -> Result<InteractionOwnedSetup> {
             output: json!({"status": "ok"}),
             markdown: None,
             content: vec![],
+            user_surfaces: vec![],
             switch_agent: None,
         },
         private_snapshot: "snap-1".into(),

@@ -17,6 +17,7 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 harnx-core = { path = "../harnx-core" }
+harnx-test-bins = { path = "../harnx-test-bins" }
 rcgen = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

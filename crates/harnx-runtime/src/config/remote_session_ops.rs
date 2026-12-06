@@ -598,12 +598,10 @@ fn cas_retry_delay(attempt: usize) -> std::time::Duration {
     std::time::Duration::from_millis(millis)
 }
 
+/// Every error reaching this comes from an expected-sequence append, whose
+/// conflicts are typed in both log layouts.
 fn is_stream_advanced_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.to_string().contains("wrong last sequence")
-            || cause.to_string().contains("expected last sequence")
-            || cause.to_string().contains("stream sequence does not match")
-    })
+    crate::nats_session_log::is_sequence_conflict(err)
 }
 
 pub(crate) struct RemoteRenderState {
@@ -678,6 +676,31 @@ pub(crate) async fn load_remote_session_for_render(
         logical_targets,
         last_seen_stream_seq,
     })
+}
+
+#[cfg(test)]
+mod stream_advanced_tests {
+    use super::is_stream_advanced_error;
+    use crate::nats_session_log::TailConflict;
+    use async_nats::jetstream::context::{PublishError, PublishErrorKind};
+
+    #[test]
+    fn typed_tail_conflicts_are_stream_advances() {
+        let cohort = anyhow::Error::new(TailConflict).context("append mutation");
+        assert!(is_stream_advanced_error(&cohort));
+        let legacy = anyhow::Error::new(PublishError::new(PublishErrorKind::WrongLastSequence))
+            .context("append mutation");
+        assert!(is_stream_advanced_error(&legacy));
+    }
+
+    #[test]
+    fn other_append_failures_are_not_stream_advances() {
+        let timed_out = anyhow::Error::new(PublishError::new(PublishErrorKind::TimedOut));
+        assert!(!is_stream_advanced_error(&timed_out));
+        assert!(!is_stream_advanced_error(&anyhow::anyhow!(
+            "permission denied"
+        )));
+    }
 }
 
 #[cfg(test)]

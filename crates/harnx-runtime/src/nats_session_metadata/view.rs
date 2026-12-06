@@ -37,8 +37,8 @@ pub struct RedactedSessionMetadata {
     pub overrides: SessionOverrides,
     pub variables: BTreeMap<String, VariableStatus>,
     pub activity: Option<SessionActivity>,
-    /// Namespaced client-visible state. The private execution-context
-    /// namespace is always removed.
+    /// Namespaced client-visible state. The private execution-context,
+    /// tool-context and session-log namespaces are always removed.
     pub extensions: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_contexts: Option<Vec<RedactedRepositoryContext>>,
@@ -91,6 +91,7 @@ impl RedactedSessionMetadata {
         let mut extensions = record.metadata.extensions;
         extensions.remove(harnx_core::execution_context::EXECUTION_CONTEXT_NAMESPACE);
         extensions.remove(super::TOOL_CONTEXT_NAMESPACE);
+        extensions.remove(super::SESSION_LOG_NAMESPACE);
         Self {
             schema_version: record.metadata.schema_version,
             session_id: record.metadata.session_id,

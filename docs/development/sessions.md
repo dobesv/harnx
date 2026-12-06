@@ -101,6 +101,42 @@ Client/control code can append to another session's log via
 through the session log backend while holding the lease, so the append is fenced
 on the tail the turn last observed and a `Cancel` that landed meanwhile stops it.
 
+Read and write a session's log only through `NatsSessionLog`; don't name a
+`SESSION_<hash>` stream in new code. Where the log lives comes from the
+session's metadata record (`nats_session_log/location.rs`): a record with the
+`dev.harnx.session_log` extension is a cohort session, whose entries are
+subjects under one prefix of a shared stream (see
+[storage](../nats/storage.md#jetstream-resources)), and anything else is a
+`SESSION_<hash>` stream. The numbers the API takes and returns are entry
+numbers, counting from 1 within the session. They equal stream sequences only
+for a `SESSION_<hash>` stream, so never pass one to a raw JetStream call.
+
+A process that has not read a session's record takes it for a legacy session
+and tries its `SESSION_<hash>` stream first, so a legacy log costs no metadata
+request and keeps working while the metadata bucket is unavailable. Only when
+that stream is missing is the record read, and only what was read is cached.
+This rests on one invariant: **a cohort session never has a `SESSION_<hash>`
+stream.** Nothing creates one before a fresh read of the record says the
+session is legacy, and the release that starts creating cohort sessions must
+refuse to while a legacy stream exists for the storage key.
+
+The record is read again where a stale answer would do harm: before writing
+entry 1, before reporting a log as empty or its stream as missing, before
+refusing an append to a location marked closed, and before answering a page
+whose walk ended short of the tail it had just read. A read past the tail of a
+non-empty cohort log does not re-check, which keeps idle polls at one broker
+request. That is only correct
+if a session's location is replaced after its old prefix has been purged, so
+code that deletes or moves a cohort session must purge first.
+
+A cohort entry's message id starts with `<storage key>:<incarnation>:`. A
+session deleted and created again on the same day keeps its stream and prefix
+but gets a new incarnation, so an append that finds another incarnation's
+entry at the tail reads the record again before writing. A refused append
+reads the entry it tried to write and returns it when the message id is its
+own, so a retry after a lost ack finds its entry even after others have
+followed it.
+
 The worker appends the durable `HandoffCommitted` entry **before** emitting the advisory
 `SessionEvent::HandoffCommitted` (see `agent_loop.rs:979-1001`). This guarantees a live
 handoff's sequence is strictly greater than any attach boundary captured before the commit,

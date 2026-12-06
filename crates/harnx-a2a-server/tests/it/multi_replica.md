@@ -105,12 +105,19 @@ race winners; startup uses readiness helpers.
 
 ## Broker inventory (baseline 2a00be06)
 
-Observed binary: nats-server 2.11.6. `Cargo.lock` pins async-nats 0.50.0;
-workspace features include server_2_10, server_2_11, ring, jetstream, kv,
+Observed at the baseline: nats-server 2.11.6, with `Cargo.lock` pinning
+async-nats 0.50.0. The workspace has since moved to async-nats 0.53.0, and
+CI installs nats-server 2.15.3. Workspace features include server_2_10, server_2_11, ring, jetstream, kv,
 object-store and websockets. `multi_replica_inventory.rs` exercises stable message
 IDs, expected-last-subject-sequence rejection, accepted message TTL headers,
-per-subject DiscardNew and finite-byte rejection against that broker. This does
-not test TTL expiry or deduplication beyond its window.
+per-subject DiscardNew and finite-byte rejection. This does not test TTL expiry
+or deduplication beyond its window.
+
+The inventory module alone was re-taken on the pinned nats-server 2.15.3, and
+asserts that version. There, on a single-server R1 stream, a retried publish
+that repeats the message ID and the expected-sequence header is refused with
+WrongLastSequence; the same retry without the header is answered as a
+duplicate. Everything else the inventory checks answered as it did on 2.11.6.
 
 | Resource / budget | Current evidence |
 |---|---|
@@ -222,6 +229,7 @@ terminal events removed during handoff. Readers create zero server consumers.
 PROTOC=/usr/bin/protoc HARNX_TEST_SANDBOX=light cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(multi_replica::streaming)' --stress-count=20
 ```
 
-The 100 ms broker duplicate-window minimum is tested on pinned NATS 2.11.6. The
+The 100 ms broker duplicate-window minimum was observed on NATS 2.11.6; this
+suite has not been run on 2.15.3. The
 expiry wait doesn't choose a race winner; barriers and confirmed broker state do.
 Global cleanup, permissions and production stream capacity remain separate checks.
