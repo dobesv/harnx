@@ -129,12 +129,20 @@ impl NatsSessionLog {
         }
     }
 
-    /// Read a retained admission transcript, refusing a deleted stream or an
-    /// empty retention gap instead of treating it as a new session.
+    /// Read a retained admission transcript. For a legacy session, a deleted
+    /// stream or an empty retention gap is refused instead of being treated
+    /// as a new session.
     ///
     /// A cohort log is read only where a fresh read of the metadata puts it,
     /// so a closed location or a removed record fails the read. So does a
-    /// missing legacy stream whose record still says legacy.
+    /// missing legacy stream whose record still says legacy. An open cohort
+    /// location whose prefix holds no entries reads as an empty transcript,
+    /// though: a legacy session gets an empty stream when it is created, so
+    /// a missing one means lost entries, but a cohort session has no such
+    /// marker, and a session that never started looks the same as one whose
+    /// entries were lost. That is safe while nothing creates cohort sessions;
+    /// what marks a started cohort log has to be settled before anything
+    /// does.
     pub async fn load_events_latest_required_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
         if resolve(&self.jetstream, &self.session_id, Freshness::Cached).await?
             == LogLocation::Legacy
@@ -167,7 +175,10 @@ impl NatsSessionLog {
     }
 
     /// A required read of the cohort location a fresh read of the metadata
-    /// named.
+    /// named. An open location with no entries answers an empty transcript,
+    /// whether the session never started or its entries were lost: nothing
+    /// marks a started cohort log yet, which is safe only while nothing
+    /// creates cohort sessions.
     async fn required_cohort_read(
         &self,
         fresh: &CohortLocation,

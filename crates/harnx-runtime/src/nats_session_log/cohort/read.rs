@@ -194,6 +194,14 @@ impl<'a> PrefixWalk<'a> {
             stream,
             loc,
             filter: loc.entries_filter(),
+            // Without entry `first`, look from the start of the stream so a
+            // gap reads as the entries after it rather than as nothing.
+            // Entries are never removed one at a time (deleting a session
+            // purges its whole prefix), so a gap means a purge in progress or
+            // a damaged single-replica stream. The filter is this session's
+            // prefix, so the scan reads only its own entries, and the ones
+            // before `first` that it skips don't count against a window's
+            // caps.
             from: 1,
             found,
         })
