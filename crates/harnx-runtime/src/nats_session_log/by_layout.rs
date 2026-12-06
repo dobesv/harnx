@@ -211,7 +211,7 @@ impl NatsSessionLog {
                 let stream = self.jetstream.get_stream(&self.stream_name).await?;
                 self.legacy_latest_required(stream).await
             }
-            LogLocation::Cohort(fresh) => self.required_cohort_read(&fresh).await,
+            LogLocation::Cohort(fresh) => off_stack(|| self.required_cohort_read(&fresh)).await,
         }
     }
 
@@ -223,7 +223,9 @@ impl NatsSessionLog {
             Ok(stream) => self.legacy_latest_required(stream).await,
             Err(error) if stream_missing(&error.kind()) => {
                 match resolve(&self.jetstream, &self.session_id, Freshness::Fresh).await? {
-                    LogLocation::Cohort(fresh) => self.required_cohort_read(&fresh).await,
+                    LogLocation::Cohort(fresh) => {
+                        off_stack(|| self.required_cohort_read(&fresh)).await
+                    }
                     LogLocation::Legacy => Err(error.into()),
                 }
             }

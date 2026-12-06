@@ -228,12 +228,12 @@ async fn cohort_window(
     cohort_window_through(js, loc, tail.number, index_min, index_max).await
 }
 
-/// The page for a log whose tail was entry `tail` when it was read. Entries
-/// are dense, so a walk that ends without a cap has taken every number up
-/// to the range's end. One that stopped short ran over a log purged or
-/// started again since the tail was read: it answers `None`, so the caller
-/// reads the record again instead of moving a cursor past entries nobody
-/// examined.
+/// The page for a log whose tail was entry `tail` when it was read. A walk
+/// that ends without a cap has examined every number up to the range's end,
+/// and a number it didn't take is a lost entry. One that stopped short ran
+/// over a log purged or started again since the tail was read: it answers
+/// `None`, so the caller reads the record again instead of moving a cursor
+/// past entries nobody examined.
 pub(super) async fn cohort_window_through(
     js: &jetstream::Context,
     loc: &CohortLocation,
@@ -247,13 +247,17 @@ pub(super) async fn cohort_window_through(
         return Ok(Some(LogWindow::default()));
     }
     let mut window = LogWindow::default();
-    cohort::walk(js, loc, start, end, |entry| {
+    let walked = cohort::walk(js, loc, start, end, |entry| {
         window.take_cohort_entry(loc, entry, end)
     })
     .await?;
-    if !window.capped && window.scanned_through != Some(end) {
+    if window.capped {
+        return Ok(Some(window));
+    }
+    if walked == cohort::Walked::Short {
         return Ok(None);
     }
+    window.scanned_through = Some(end);
     Ok(Some(window))
 }
 

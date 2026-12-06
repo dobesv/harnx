@@ -56,6 +56,16 @@ fn a_caller_holds_an_operation_by_pointer() {
             size(|log, entry| log.append_event_with_expected_last_sequence_async(entry, 0)),
         ),
         (
+            "append_event_with_expected_last_sequence_and_message_id",
+            size(|log, entry| {
+                log.append_event_with_expected_last_sequence_and_message_id_async(
+                    entry,
+                    0,
+                    String::new(),
+                )
+            }),
+        ),
+        (
             "append_fenced",
             size(|log, entry| log.append_fenced(entry, 0, "id")),
         ),

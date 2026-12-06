@@ -29,7 +29,7 @@ mod append;
 mod read;
 
 pub(super) use append::append;
-pub(super) use read::{entries_after, entry, wait_for_entry, walk};
+pub(super) use read::{entries_after, entry, wait_for_entry, walk, Walked};
 
 pub(super) struct CohortEntry {
     pub number: u64,

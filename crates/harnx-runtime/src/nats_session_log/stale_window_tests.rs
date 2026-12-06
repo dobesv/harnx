@@ -94,3 +94,21 @@ async fn a_capped_page_keeps_its_shape_past_a_stale_tail() {
         );
     }
 }
+
+/// A walk that meets an entry past the range's end has examined the whole
+/// range: the log goes on, so a number it didn't take is a lost entry, not
+/// the sign of a log purged or started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_entry_at_the_range_s_end_is_a_gap_in_the_page() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let location = log_with_entries(&js, 2).await;
+    store_entries(&js, &location, 4, 4).await;
+
+    let page = cohort_window_through(&js, &location, 4, Some(1), Some(3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shape(&page), (vec![1, 2], Some(3), false));
+}

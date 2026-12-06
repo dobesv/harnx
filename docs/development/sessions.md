@@ -121,8 +121,9 @@ session is legacy, and the release that starts creating cohort sessions must
 refuse to while a legacy stream exists for the storage key.
 
 The record is read again where a stale answer would do harm: before writing
-entry 1, before reporting a log as empty or its stream as missing, and before
-refusing an append to a location marked closed. A read past the tail of a
+entry 1, before reporting a log as empty or its stream as missing, before
+refusing an append to a location marked closed, and before answering a page
+whose walk ended short of the tail it had just read. A read past the tail of a
 non-empty cohort log does not re-check, which keeps idle polls at one broker
 request. That is only correct
 if a session's location is replaced after its old prefix has been purged, so

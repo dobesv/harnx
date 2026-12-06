@@ -90,24 +90,28 @@ pub(in crate::nats_session_log) async fn walk(
     first: u64,
     last: u64,
     mut visit: impl FnMut(CohortEntry) -> Result<ControlFlow<()>>,
-) -> Result<()> {
+) -> Result<Walked> {
     let mut wanted = WantedRange::new(first, last);
     if wanted.holds_none() {
-        return Ok(());
+        return Ok(Walked::Through);
     }
     let mut walk = PrefixWalk::open_at(js, loc, wanted.first).await?;
     while let Some(entry) = walk.next_entry().await? {
         match wanted.admit(entry.number) {
             WalkStep::Skip => {}
-            WalkStep::Stop => break,
+            WalkStep::Past => return Ok(Walked::Through),
+            WalkStep::Restarted => return Ok(Walked::Short),
             WalkStep::Take { last } => {
-                if visit(entry)?.is_break() || last {
-                    break;
+                if visit(entry)?.is_break() {
+                    return Ok(Walked::Short);
+                }
+                if last {
+                    return Ok(Walked::Through);
                 }
             }
         }
     }
-    Ok(())
+    Ok(Walked::Short)
 }
 
 /// The newest message on entry `number`'s subject.
@@ -142,7 +146,21 @@ enum WalkStep {
     },
     /// Before `first`: the walk is still looking for it.
     Skip,
-    Stop,
+    /// After `last`: the log goes on past the range.
+    Past,
+    /// Not after the entry taken last: another log under the same prefix.
+    Restarted,
+}
+
+/// How a walk ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::nats_session_log) enum Walked {
+    /// It examined every number in its range: it took entry `last`, or met
+    /// a later entry, so any number it didn't take is a lost entry.
+    Through,
+    /// It stopped before the range's end: `visit` broke, the prefix ran out,
+    /// or the log was started again under it.
+    Short,
 }
 
 impl WantedRange {
@@ -162,8 +180,11 @@ impl WantedRange {
     /// started again under the same prefix while the walk ran, so the walk
     /// ends with the entries it already has.
     fn admit(&mut self, number: u64) -> WalkStep {
-        if number > self.last || self.taken.is_some_and(|taken| number <= taken) {
-            return WalkStep::Stop;
+        if self.taken.is_some_and(|taken| number <= taken) {
+            return WalkStep::Restarted;
+        }
+        if number > self.last {
+            return WalkStep::Past;
         }
         if number < self.first {
             return WalkStep::Skip;
@@ -197,11 +218,12 @@ impl<'a> PrefixWalk<'a> {
             // Without entry `first`, look from the start of the stream so a
             // gap reads as the entries after it rather than as nothing.
             // Entries are never removed one at a time (deleting a session
-            // purges its whole prefix), so a gap means a purge in progress or
-            // a damaged single-replica stream. The filter is this session's
-            // prefix, so the scan reads only its own entries, and the ones
-            // before `first` that it skips don't count against a window's
-            // caps.
+            // purges its whole prefix), so entry `first` is missing only
+            // from a log purged or started again since the caller read its
+            // tail, or from a damaged single-replica stream. The filter is
+            // this session's prefix, so the scan reads only its own entries,
+            // and the ones before `first` that it skips don't count against
+            // a window's caps.
             from: 1,
             found,
         })
