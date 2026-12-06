@@ -22,6 +22,9 @@
 //! - Supports future HA/lease wraps around the same `session_log_backend` seam
 
 mod activation;
+mod activation_agent;
+#[cfg(test)]
+mod activation_agent_tests;
 mod activation_delivery;
 mod activation_failure;
 mod activation_transport;
@@ -72,6 +75,8 @@ mod agent_patch_tests;
 #[cfg(test)]
 mod compaction_tests;
 #[cfg(test)]
+mod experiment_patch_tests;
+#[cfg(test)]
 mod fenced_append_tests;
 #[cfg(test)]
 mod session_start_hook_tests;
@@ -108,9 +113,9 @@ pub use daemon::{
     publish_targeted_session_activate, resolve_worker_scope, run_worker_daemon,
     run_worker_daemon_with_shutdown, targeted_consumer_name, targeted_notify_subject,
     targeted_worker_ready_subject, validate_worker_id, worker_ready_subject, ActivationFaults,
-    BusyWaiterProbe, DaemonRunOptions, LocalWorkerTarget, NatsConnectionSource, SessionActivate,
-    SessionActivationRoute, WorkerActivationMode, WorkerDaemonConfig,
-    WorkerShutdownDeadlineExceeded, WORKER_SHUTDOWN_TIMEOUT,
+    ActivationPause, BusyWaiterProbe, ControlListenerDropGate, DaemonRunOptions, LocalWorkerTarget,
+    NatsConnectionSource, SessionActivate, SessionActivationRoute, WorkerActivationMode,
+    WorkerDaemonConfig, WorkerShutdownDeadlineExceeded, WORKER_SHUTDOWN_TIMEOUT,
 };
 #[doc(hidden)]
 pub use daemon_background::{

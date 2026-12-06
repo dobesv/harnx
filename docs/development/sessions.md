@@ -213,7 +213,12 @@ line in `harnx_write_session_meta`'s description and whether sub-agent
 sessions inherit it. Identity-bearing properties (`user_id`,
 `user_principals`) are the opposite: `read_only: true` and written only by
 trusted creation code through `SessionInitializer`, because access rules and
-agent tailoring trust what they hold. See [Session properties](../nats/storage.md#session-properties).
+agent tailoring trust what they hold. Internal lifecycle state that must stay
+unwritable by clients and agents—such as `_experiment`—uses a leading-underscore
+key inside `dev.harnx.session_properties` outside `PROPERTY_DEFINITIONS` and
+outside public custom-property name grammar, skipped by generic `inherited()` and
+`custom_count()` and updated only at trusted creation or fenced activation
+boundaries. See [Session properties](../nats/storage.md#session-properties).
 
 `SessionInitializer` is never serialized, so it can carry in-memory-only
 fields (`metadata_patch` in `nats_session_metadata/initializer.rs`, applied
@@ -221,7 +226,11 @@ by `SessionMetadata::new` before the first KV create) without touching the
 wire schema. Creation-time settings must ride the initializer so they are in
 the initial record; reserve-then-mutate leaves the session briefly durable
 without its intended settings, and the first-write regression tests in
-`nats_session_creation.rs` reject that shape.
+`nats_session_creation.rs` reject that shape. When a caller has creation-provenance
+constraints (such as sub-agent parent inheritance), `NatsSession::new_with_resolved_options_initializer`
+(`crates/harnx-runtime/src/nats_session.rs`) verifies the resolved `SessionMetadataClaim`—including
+a winner recovered after a create error—before repairing activity or opening a
+creation-capable transcript.
 
 ## Durable vs Advisory Event Contract
 

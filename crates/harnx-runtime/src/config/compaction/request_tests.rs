@@ -614,3 +614,51 @@ fn live_compaction_request_is_independent_of_content_capture() {
     assert!(sent.contains("SENTINELstringArgs"), "{sent}");
     assert!(sent.contains("SENTINELpercent"), "{sent}");
 }
+
+#[test]
+fn experiment_compaction_request_exports_active_session_cohort_not_helper_identity() {
+    harnx_core::require_nextest();
+    let spans = harnx_telemetry::collect_test_spans(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mock = Arc::new(
+                    MockClient::builder()
+                        .model(model(Some(1_000_000)))
+                        .add_turn(MockTurnBuilder::new().add_text_chunk("Summary.").build())
+                        .build(),
+                );
+                let _guard = TestStateGuard::new(Some(mock)).await;
+                let mut config = Config::default();
+                let mut session =
+                    crate::config::session::new(&config, "compaction-trace", None).unwrap();
+                crate::config::session::attach_memory_log(&mut session);
+                config.session = Some(session);
+                let mut active = AgentConfig::from_markdown("active", "active").unwrap();
+                active.set_experiment_telemetry(Some(
+                    harnx_core::agent_config::ExperimentTelemetry {
+                        label: "trial".into(),
+                        arm: harnx_core::agent_config::ExperimentArm::Variant,
+                        applied: false,
+                    },
+                ));
+                config.agent = Some(crate::config::Agent::new(active));
+                let config = Arc::new(ConfigLock::new(config));
+                let mut helper = AgentConfig::from_markdown("compactor", "summarize").unwrap();
+                helper.set_model(model(Some(1_000_000)));
+                assert_eq!(
+                    fetch_summary(source(), helper, &config).await.unwrap(),
+                    "Summary."
+                );
+            });
+    });
+    crate::test_utils::assert_experiment_helper_request(
+        &spans,
+        "summarizer",
+        "compactor",
+        "compaction",
+        "variant",
+    );
+}

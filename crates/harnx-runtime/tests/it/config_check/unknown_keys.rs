@@ -439,3 +439,29 @@ async fn a_cross_file_error_is_still_reported() {
         report.findings[1]
     );
 }
+
+#[tokio::test]
+async fn experiment_declaration_is_known_but_nested_typos_fail() {
+    for patches in [
+        "'.model = \"alternate\"'",
+        "[ '.instructions = \"variant\"', '.' ]",
+    ] {
+        let content =
+            format!("---\nexperiment:\n  label: trial\n  patches: {patches}\n---\nPrompt\n");
+        let report = check_holding(&[("agents/a.md", &content)]).await;
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+    let finding = only_finding(
+        &[(
+            "agents/a.md",
+            "---\nexperiment:\n  label: trial\n  patches: '.'\n  weights: 50\n---\nPrompt\n",
+        )],
+        Code::ParseError,
+        "agents/a.md",
+    )
+    .await;
+    assert!(
+        finding.message.contains("unknown field `weights`"),
+        "{finding:#?}"
+    );
+}

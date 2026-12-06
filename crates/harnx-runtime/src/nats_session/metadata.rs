@@ -42,10 +42,10 @@ pub async fn create_or_read_session_metadata(
     let key = initializer.session_key(session_id);
     create_or_read_metadata(
         store,
-        &key,
         session_id,
         initializer,
         transcript_exists(store.jetstream(), &key),
+        |initializer| std::future::ready(Ok(initializer)),
     )
     .await
 }
@@ -66,13 +66,17 @@ async fn transcript_exists(jetstream: &jetstream::Context, key: &str) -> Result<
 /// [`SessionMetadataClaim`] instead of a collapsed `()` outcome. Existing
 /// records repair activity before use; legacy or inconsistent sessions and
 /// create races without a winner stay errors.
-pub(super) async fn ensure_session_metadata_claim(
+pub(super) async fn ensure_session_metadata_claim<F, Fut>(
     store: &SessionMetadataStore,
     transcript: &NatsSessionLog,
     session_id: &str,
     initializer: &SessionInitializer,
-) -> Result<SessionMetadataClaim> {
-    let key = initializer.session_key(session_id);
+    prepare: F,
+) -> Result<SessionMetadataClaim>
+where
+    F: FnOnce(SessionInitializer) -> Fut,
+    Fut: Future<Output = Result<SessionInitializer>>,
+{
     // Legacy opens reject only a nonempty transcript without metadata, and
     // repair activity before use. Keep both behaviors out of the claim path.
     let has_entries = async {
@@ -86,43 +90,68 @@ pub(super) async fn ensure_session_metadata_claim(
     // and KV futures off their stack.
     Box::pin(create_or_read_metadata(
         store,
-        &key,
         session_id,
         initializer,
         has_entries,
+        prepare,
     ))
     .await
 }
 
-async fn create_or_read_metadata(
+async fn create_or_read_metadata<F, Fut>(
     store: &SessionMetadataStore,
-    key: &str,
     session_id: &str,
     initializer: &SessionInitializer,
     probe_transcript: impl Future<Output = Result<bool>>,
-) -> Result<SessionMetadataClaim> {
-    let existing = if let Some(record) = store.get(key).await? {
+    prepare: F,
+) -> Result<SessionMetadataClaim>
+where
+    F: FnOnce(SessionInitializer) -> Fut,
+    Fut: Future<Output = Result<SessionInitializer>>,
+{
+    let key = initializer.session_key(session_id);
+    let existing = if let Some(record) = store.get(&key).await? {
         record
     } else if probe_transcript.await? {
         // A creator may have reserved metadata and opened the stream since
         // the first read. Check the leader again before calling it an orphan.
-        let Some(record) = store.get(key).await? else {
+        let Some(record) = store.get(&key).await? else {
             return Ok(SessionMetadataClaim::Orphaned);
         };
         record
     } else {
-        let metadata = SessionMetadata::new(session_id, initializer.clone());
-        if let Some(revision) = store.create(&metadata).await? {
-            return Ok(SessionMetadataClaim::Created(MetadataRecord {
-                metadata,
-                revision,
-            }));
+        // Failed preparation or a lost create acknowledgement may race a
+        // successful creator. All winners return through the same claim path.
+        let outcome = prepare_and_create(store, session_id, initializer, prepare).await;
+        if let Ok(Some(record)) = outcome {
+            return Ok(SessionMetadataClaim::Created(record));
         }
-        let Some(winner) = store.get(key).await? else {
-            return Ok(SessionMetadataClaim::Vanished);
+        let Some(winner) = store.get(&key).await? else {
+            return match outcome {
+                Err(error) => Err(error),
+                _ => Ok(SessionMetadataClaim::Vanished),
+            };
         };
         winner
     };
     existing.metadata.validate_initializer(initializer)?;
     Ok(SessionMetadataClaim::Existing(existing))
+}
+
+async fn prepare_and_create<F, Fut>(
+    store: &SessionMetadataStore,
+    session_id: &str,
+    initializer: &SessionInitializer,
+    prepare: F,
+) -> Result<Option<MetadataRecord>>
+where
+    F: FnOnce(SessionInitializer) -> Fut,
+    Fut: Future<Output = Result<SessionInitializer>>,
+{
+    let prepared = prepare(initializer.clone()).await?;
+    let metadata = SessionMetadata::new(session_id, prepared);
+    Ok(store
+        .create(&metadata)
+        .await?
+        .map(|revision| MetadataRecord { metadata, revision }))
 }

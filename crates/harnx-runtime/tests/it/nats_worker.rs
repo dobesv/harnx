@@ -47,6 +47,8 @@ mod compaction_continuity;
 mod dispatch_and_fencing;
 #[path = "nats_worker/event_hook_seam.rs"]
 mod event_hook_seam;
+#[path = "nats_worker/experiments.rs"]
+mod experiments;
 #[path = "nats_worker/interaction_owned_guard.rs"]
 mod interaction_owned_guard;
 #[path = "nats_worker/leader_reads.rs"]

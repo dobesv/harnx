@@ -83,6 +83,7 @@ The current OS is {{__os__}} and the shell is {{__shell__}}.
 | `instructions` | `string` | none | If set, overrides the Markdown body as the system prompt. |
 | `compress_threshold` | `integer` | global `compress_threshold` | Context size, in tokens, at which this agent's sessions compact. A session override wins over it, and the model's input limit still caps it at 90%. Raise it for agents that need many files in view at once, such as researchers on a model with a 1M-token window. See [compression](../faq.md). |
 | `patches` | `string` or `list` | none | jaq filters that rewrite the agent config at session activation with caller principals bound as `$user`. See [Agent Patches (`patches`)](patches.md#agent-patches-patches). |
+| `experiment` | `object` | none | Named baseline/variant A/B experiment (`label` and `patches`). See [Agent A/B experiments (`experiment`)](experiments.md). |
 | `middleware` | `list` | `[]` | In-process tool-call scripts, including durable confirmations. See [Tool middleware and confirmation](hooks-and-middleware.md#tool-middleware-and-confirmation). |
 | `hooks` | `object` | none | Per-agent lifecycle event hooks. See [Hooks](hooks-and-middleware.md#hooks). |
 

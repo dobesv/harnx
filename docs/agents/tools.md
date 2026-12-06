@@ -228,6 +228,8 @@ Each property holds a value and an `inherit` flag. A sub-agent session started f
 
 Any other name that starts with a lowercase letter and uses only lowercase letters, digits, `_`, `-` and `.` is a custom property holding text, copied only on request. A session keeps at most 32 custom properties and 50 labels.
 
+Harnx also stores internal experiment assignment state under `_experiment` inside `dev.harnx.session_properties`. It is read-only for agents and callers, appears in `harnx_read_session_meta` (`properties._experiment`), leaves any custom `properties.experiment` text separate, and does not count against the 32-custom-property limit on upgraded writers (see [Agent A/B experiments](experiments.md#rollout-mixed-version-quota-caveat-and-recovery) for the mixed-version quota caveat).
+
 ```json
 {
   "set": [

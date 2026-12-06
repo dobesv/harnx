@@ -59,9 +59,11 @@ prompt is dispatched.
 Semantics and limits:
 
 - **Strict object.** Only `title`, `variables`, and `properties` are accepted. Execution
-  overrides, raw extensions, unknown fields, and read-only identity properties (such as
-  `user_id` and `user_principals`) are rejected before anything is reserved, created, or
-  mutated — an invalid update dispatches no prompt.
+  overrides, raw extensions, unknown fields, and read-only identity or internal properties (such as
+  `user_id`, `user_principals`, and `_experiment`) are rejected before anything is reserved, created, or
+  mutated — an invalid update dispatches no prompt. New child sessions inherit their trusted parent's
+  assigned experiment cohort at creation; existing children and creation retries keep their own state
+  (see [Sub-Agent Inheritance and Agent Handoffs](experiments.md#sub-agent-inheritance-and-agent-handoffs)).
 - **Title.** `value` is stored trimmed; a null or blank value clears the title and its manual
   flag. `manual` defaults to false; pass `true` to stop a later automatic title replacement from
   overwriting it.
@@ -90,12 +92,14 @@ Semantics and limits:
 
 `session_load` returns the child's **current** metadata as a safe `metadata` field next to the
 transcript page: identity (`session_id`, `agent`, `created_at`), `title`, session `properties`
-(including the recorded `web_session_url`, returned whole or omitted — never clipped into a
+(including `_experiment` and the recorded `web_session_url`, returned whole or omitted — never clipped into a
 misleading link), and `observed_repositories`. Raw execution extensions, overrides, and
 worker-resolved defaults are never disclosed. The read happens only after namespace and
 prompt-binding validation, and it is pure: loading never creates, activates, resumes, or repairs
 the child, and a child edit made after the prompt being inspected still shows up — metadata is
-current session state, not a snapshot of that prompt's turn.
+current session state, not a snapshot of that prompt's turn. (Because `metadata` is bounded by
+`min(4096 bytes, read.max_output_bytes / 4)`, pass a larger `read.max_output_bytes` if `properties._experiment`
+is omitted due to truncation.)
 
 Variables are **opt-in**: by default no variable values or previews appear. Pass
 `include_variables: true` to get `metadata.variables`, a key-sorted object of bounded previews

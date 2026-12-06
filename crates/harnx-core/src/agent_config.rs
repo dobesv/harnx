@@ -144,7 +144,6 @@ enum PatchesValue {
     Many(Vec<String>),
 }
 
-// qual:api — referenced only through serde's `deserialize_with` string attribute, which rustqual cannot see as a call site
 pub fn deserialize_patches<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -162,6 +161,9 @@ where
         Some(PatchesValue::Many(filters)) => filters,
     })
 }
+
+mod experiment;
+pub use experiment::{AgentExperiment, ExperimentArm, ExperimentState, ExperimentTelemetry};
 
 // --- AgentConfig --------------------------------------------------------------
 
@@ -242,6 +244,8 @@ pub struct AgentConfig {
         deserialize_with = "deserialize_patches"
     )]
     patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<AgentExperiment>,
     #[serde(default)]
     pub role: AgentRole,
     #[serde(default)]
@@ -261,6 +265,8 @@ pub struct AgentConfig {
     /// state, not part of the agent file.
     #[serde(skip, default)]
     user_principals: Option<UserPrincipals>,
+    #[serde(skip, default)]
+    experiment_telemetry: Option<ExperimentTelemetry>,
 }
 
 /// The jaq global names (with their `$` prefix) available to `patches`
@@ -278,6 +284,7 @@ struct PatchRuntimeState {
     tools: Tools,
     resolved_model: Model,
     user_principals: Option<UserPrincipals>,
+    experiment_telemetry: Option<ExperimentTelemetry>,
     middleware_origin: Option<crate::middleware::MiddlewareOrigin>,
     hook_origin: Option<crate::middleware::MiddlewareOrigin>,
 }
@@ -329,6 +336,7 @@ impl AgentConfig {
             loop_detection: frontmatter.loop_detection,
             run_limits: frontmatter.run_limits,
             patches: frontmatter.patches,
+            experiment: frontmatter.experiment,
             role: frontmatter.role,
             prompt,
             ..Default::default()
@@ -515,6 +523,22 @@ impl AgentConfig {
         &self.patches
     }
 
+    /// Configured trial, without making an enrollment decision.
+    pub fn experiment(&self) -> Option<&AgentExperiment> {
+        self.experiment.as_ref()
+    }
+
+    /// Assigned cohort and treatment context for turn/request instrumentation.
+    pub fn experiment_telemetry(&self) -> Option<&ExperimentTelemetry> {
+        self.experiment_telemetry.as_ref()
+    }
+
+    /// Stamp worker-prepared context; never serialized into agent definitions.
+    // qual:allow(dry, boilerplate) reason: "Runtime context stays private and serde-skipped; accessor follows AgentConfig's principal snapshot interface."
+    pub fn set_experiment_telemetry(&mut self, telemetry: Option<ExperimentTelemetry>) {
+        self.experiment_telemetry = telemetry;
+    }
+
     /// The caller principals this activation was tailored for, stamped by the
     /// worker when it installs the session's effective agent. `None` outside a
     /// session (CLI, tests, frontends).
@@ -550,16 +574,35 @@ impl AgentConfig {
     /// behaves as if the patched values had been in the agent file
     /// (invariant I3). A changed `model` id is left unresolved for the
     /// caller, which owns the client catalog.
-    // qual:allow(iosp) — one fail-closed pipeline: serialize, filter, validate, restore; each step's error names the agent, and splitting it would spread that context across helpers
     pub fn apply_user_patches(&mut self, user: &UserPrincipals) -> Result<()> {
-        if self.patches.is_empty() {
+        self.apply_patch_filters(user, &self.patches.clone(), "patches", false)
+    }
+
+    /// Apply the declared variant without changing caller tailoring or enrollment.
+    /// Model resolution and semantic validation follow final caller composition.
+    pub fn apply_experiment_patches(&mut self, user: &UserPrincipals) -> Result<()> {
+        let Some(experiment) = &self.experiment else {
+            return Ok(());
+        };
+        self.apply_patch_filters(user, &experiment.patches.clone(), "experiment", true)
+    }
+
+    // qual:allow(iosp) — serialize/filter/validate/restore must publish atomically on success
+    fn apply_patch_filters(
+        &mut self,
+        user: &UserPrincipals,
+        filters: &[String],
+        stage: &str,
+        protect_caller_patches: bool,
+    ) -> Result<()> {
+        if filters.is_empty() {
             return Ok(());
         }
         let agent_name = self.name.clone();
         let mut output = serde_json::to_value(&*self)
-            .with_context(|| format!("serialize agent '{agent_name}' for `patches`"))?;
+            .with_context(|| format!("serialize agent '{agent_name}' for `{stage}`"))?;
         let globals = Self::patch_globals(user);
-        for (index, filter) in self.patches.iter().enumerate() {
+        for (index, filter) in filters.iter().enumerate() {
             output = crate::jaq::eval_filters_single_with_globals(
                 std::slice::from_ref(filter),
                 output,
@@ -567,25 +610,35 @@ impl AgentConfig {
             )
             .with_context(|| {
                 format!(
-                    "agent '{agent_name}': `patches` filter {} failed",
+                    "agent '{agent_name}': `{stage}` filter {} failed",
                     index + 1
                 )
             })?;
             anyhow::ensure!(
                 output.is_object(),
-                "agent '{agent_name}': `patches` filter {} {filter:?} must output a JSON object, got {}",
+                "agent '{agent_name}': `{stage}` filter {} {filter:?} must output a JSON object, got {}",
                 index + 1,
                 json_kind(&output)
             );
         }
         let patched = serde_json::from_value::<AgentConfig>(output).with_context(|| {
-            format!("agent '{agent_name}': `patches` produced an invalid agent config")
+            format!("agent '{agent_name}': `{stage}` produced an invalid agent config")
         })?;
         anyhow::ensure!(
             patched.name == agent_name,
-            "agent '{agent_name}': `patches` must not change the agent `name` (saw '{}')",
+            "agent '{agent_name}': `{stage}` must not change the agent `name` (saw '{}')",
             patched.name
         );
+        anyhow::ensure!(
+            patched.experiment == self.experiment,
+            "agent '{agent_name}': `{stage}` must not change the experiment declaration"
+        );
+        if protect_caller_patches {
+            anyhow::ensure!(
+                patched.patches == self.patches,
+                "agent '{agent_name}': `{stage}` must not change caller `patches`"
+            );
+        }
         let runtime = self.take_runtime_state();
         *self = patched;
         self.restore_runtime_state(runtime);
@@ -605,6 +658,7 @@ impl AgentConfig {
             tools: std::mem::take(&mut self.tools),
             resolved_model: std::mem::take(&mut self.model),
             user_principals: self.user_principals.take(),
+            experiment_telemetry: self.experiment_telemetry.take(),
             middleware_origin: self.middleware.origin.take(),
             hook_origin,
         }
@@ -621,6 +675,7 @@ impl AgentConfig {
             tools,
             resolved_model,
             user_principals,
+            experiment_telemetry,
             middleware_origin,
             hook_origin,
         } = runtime;
@@ -631,6 +686,7 @@ impl AgentConfig {
             self.model = resolved_model;
         }
         self.user_principals = user_principals;
+        self.experiment_telemetry = experiment_telemetry;
         self.middleware.origin = middleware_origin;
         if let Some(hooks) = &mut self.hooks {
             hooks.origin = hook_origin;
@@ -901,6 +957,8 @@ pub struct AgentFrontMatter {
         deserialize_with = "deserialize_patches"
     )]
     patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<AgentExperiment>,
     #[serde(default)]
     role: AgentRole,
 }
@@ -932,6 +990,7 @@ impl AgentFrontMatter {
             loop_detection: config.loop_detection,
             run_limits: config.run_limits,
             patches: config.patches.clone(),
+            experiment: config.experiment.clone(),
             role: config.role,
         }
     }
@@ -986,6 +1045,7 @@ impl AgentFrontMatter {
     fn is_empty(&self) -> bool {
         self.model_is_empty()
             && self.content_is_empty()
+            && self.experiment.is_none()
             && self.compaction_is_empty()
             && self.title_is_empty()
             && self.loop_detection_is_empty()
@@ -1950,3 +2010,7 @@ pub struct AgentVariable {
     #[serde(skip_serializing, skip_deserializing, default)]
     pub value: String,
 }
+
+#[cfg(test)]
+#[path = "agent_config/experiment_tests.rs"]
+mod experiment_tests;
