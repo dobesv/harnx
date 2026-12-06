@@ -157,14 +157,13 @@ async fn append_unfenced(
 ) -> Result<Appended> {
     let deadline = Instant::now() + RECOVERY_TIMEOUT;
     let mut lost = 0;
-    let mut incarnation_checked = false;
     loop {
+        // Each round's tail: the session can be created again while the
+        // loop waits out a lost race. `moved_since` reads the record only
+        // for another incarnation's tail, and an unchanged record carries on.
         let tail = tail(writer.js, loc).await?;
-        if !incarnation_checked {
-            incarnation_checked = true;
-            if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
-                return Ok(Appended::Moved(moved));
-            }
+        if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
+            return Ok(Appended::Moved(moved));
         }
         let after = tail.map_or(Position::EMPTY, |entry| entry.position());
         match publish_after(writer, loc, payload.clone(), after, message_id).await? {
@@ -226,6 +225,11 @@ async fn publish_after(
         }
         Err(error) if is_sequence_conflict(&error) => {
             let tail = tail_after_refusal(writer.js, loc, after).await?;
+            // A held position skips the tail read, so the refusal can be
+            // this append's first sight of a session created again.
+            if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
+                return Ok(Appended::Moved(moved));
+            }
             own_entry_or_conflict(writer, loc, tail, after.number, message_id).await
         }
         Err(error) => Err(error),

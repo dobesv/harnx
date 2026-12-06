@@ -7,46 +7,6 @@ use super::fenced_tests::user;
 use super::location::{forget, resolve, Freshness};
 use super::*;
 use crate::session_log_layout::SessionLogLayout;
-use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
-use async_nats::jetstream::Context;
-
-/// Store `entry` as entry `number` of `location` with `message_id`, as
-/// another process would, without touching this process's cache.
-async fn store_directly(
-    js: &Context,
-    location: &crate::session_log_layout::CohortLocation,
-    number: u64,
-    message_id: &str,
-    entry: &SessionLogEntry,
-) {
-    let mut headers = HeaderMap::new();
-    headers.insert(NATS_MESSAGE_ID, message_id);
-    js.publish_with_headers(
-        location.entry_subject(number),
-        headers,
-        Bytes::from(serialize_entry(entry).unwrap()),
-    )
-    .await
-    .unwrap()
-    .await
-    .unwrap();
-}
-
-async fn tail_message_id(
-    js: &Context,
-    location: &crate::session_log_layout::CohortLocation,
-) -> String {
-    js.get_stream(&location.stream)
-        .await
-        .unwrap()
-        .get_last_raw_message_by_subject(&location.entries_filter())
-        .await
-        .unwrap()
-        .headers
-        .get(NATS_MESSAGE_ID)
-        .unwrap()
-        .to_string()
-}
 
 /// The ack of entry 2 was lost and another writer appended entry 3 before
 /// the retry: the retry finds its own entry 2 behind the new tail.
@@ -120,9 +80,8 @@ async fn an_append_after_a_same_day_re_creation_uses_the_new_incarnation() {
         );
         js.get_or_create_stream(old.stream_config(1)).await.unwrap();
 
-        let mut new = old.clone();
-        new.incarnation = uuid::Uuid::new_v4().simple().to_string();
-        put_record(&js, &with_location(&metadata, &new)).await;
+        let new = another_incarnation(&old);
+        re_create_at(&js, &metadata, &new).await;
         store_directly(&js, &new, 1, &new.message_id(&key, "first"), &user("1")).await;
 
         let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);

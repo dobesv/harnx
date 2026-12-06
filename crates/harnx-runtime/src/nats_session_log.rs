@@ -793,3 +793,11 @@ mod foreign_location_tests;
 #[cfg(test)]
 #[path = "nats_session_log/append_recovery_tests.rs"]
 mod append_recovery_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/re_creation_tests.rs"]
+mod re_creation_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/stale_window_tests.rs"]
+mod stale_window_tests;

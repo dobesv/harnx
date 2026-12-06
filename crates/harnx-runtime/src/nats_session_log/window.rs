@@ -215,9 +215,7 @@ impl NatsSessionLog {
 }
 
 /// A cohort session's page: the same caps and fields, over entry numbers;
-/// `None` when the prefix holds no entries. Entries are dense, so once the
-/// walk ends without a cap, every number up to the range's end has been
-/// examined.
+/// `None` when the prefix holds no entries.
 async fn cohort_window(
     js: &jetstream::Context,
     loc: &CohortLocation,
@@ -227,8 +225,24 @@ async fn cohort_window(
     let Some(tail) = cohort::tail(js, loc).await? else {
         return Ok(None);
     };
+    cohort_window_through(js, loc, tail.number, index_min, index_max).await
+}
+
+/// The page for a log whose tail was entry `tail` when it was read. Entries
+/// are dense, so a walk that ends without a cap has taken every number up
+/// to the range's end. One that stopped short ran over a log purged or
+/// started again since the tail was read: it answers `None`, so the caller
+/// reads the record again instead of moving a cursor past entries nobody
+/// examined.
+pub(super) async fn cohort_window_through(
+    js: &jetstream::Context,
+    loc: &CohortLocation,
+    tail: u64,
+    index_min: Option<u64>,
+    index_max: Option<u64>,
+) -> Result<Option<LogWindow>> {
     let start = index_min.unwrap_or(1).max(1);
-    let end = index_max.unwrap_or(u64::MAX).min(tail.number);
+    let end = index_max.unwrap_or(u64::MAX).min(tail);
     if end < start {
         return Ok(Some(LogWindow::default()));
     }
@@ -237,8 +251,8 @@ async fn cohort_window(
         window.take_cohort_entry(loc, entry, end)
     })
     .await?;
-    if !window.capped {
-        window.scanned_through = Some(end);
+    if !window.capped && window.scanned_through != Some(end) {
+        return Ok(None);
     }
     Ok(Some(window))
 }

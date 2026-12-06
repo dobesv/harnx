@@ -7,6 +7,7 @@ use crate::nats_session_metadata::{
 };
 use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
 use crate::session_log_layout::{CohortLocation, SessionLogLayout};
+use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::Context;
 use harnx_core::agent_config::AgentVariables;
 
@@ -137,4 +138,60 @@ pub(super) async fn move_to_another_day(
         .unwrap();
     }
     moved
+}
+
+/// Store `entry` as entry `number` of `location` with `message_id`, as
+/// another process would, without touching this process's cache.
+pub(super) async fn store_directly(
+    js: &Context,
+    location: &CohortLocation,
+    number: u64,
+    message_id: &str,
+    entry: &SessionLogEntry,
+) {
+    let mut headers = HeaderMap::new();
+    headers.insert(NATS_MESSAGE_ID, message_id);
+    js.publish_with_headers(
+        location.entry_subject(number),
+        headers,
+        Bytes::from(serialize_entry(entry).unwrap()),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+}
+
+pub(super) async fn tail_message_id(js: &Context, location: &CohortLocation) -> String {
+    js.get_stream(&location.stream)
+        .await
+        .unwrap()
+        .get_last_raw_message_by_subject(&location.entries_filter())
+        .await
+        .unwrap()
+        .headers
+        .get(NATS_MESSAGE_ID)
+        .unwrap()
+        .to_string()
+}
+
+/// `old` after the session is deleted and created again on the same day:
+/// the same stream and prefix under a new incarnation.
+pub(super) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
+    let mut new = old.clone();
+    new.incarnation = uuid::Uuid::new_v4().simple().to_string();
+    new
+}
+
+/// Delete the session and create it again at `new`, as another process
+/// would: purge the prefix, then point the record at `new`.
+pub(super) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: &CohortLocation) {
+    js.get_stream(&new.stream)
+        .await
+        .unwrap()
+        .purge()
+        .filter(new.entries_filter())
+        .await
+        .unwrap();
+    put_record(js, &with_location(metadata, new)).await;
 }
