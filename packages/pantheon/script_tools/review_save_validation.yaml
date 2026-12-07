@@ -4,8 +4,8 @@ description: >-
   assigned reviewer's findings-<reviewer>) and save the complete result as compiled-findings, or as
   final-validation with final set, plus invalid-results; without the JSON passing through you. A final
   run also writes .agent/reviews/<slug>.json with every record and the discourse-* Judge verdicts.
-  Records that are missing or unusable are left out of validation and listed, so their assignments show
-  as coverage gaps. Returns the state, errors, gaps and one line per finding.
+  Records that are missing or unusable, including findings saved before the current review-snapshot,
+  are left out of validation and listed, so their assignments show as coverage gaps. Returns the state, errors, gaps and one line per finding.
 parameters:
   type: object
   properties:
@@ -31,6 +31,7 @@ bash: |
   esac
 
   notes='{}'
+  written='{}'
   cursor=""
   while :; do
     if [ -n "$cursor" ]; then
@@ -42,9 +43,13 @@ bash: |
       name=${url##*/}
       case "$name" in
         review-snapshot|review-plan|review-assignments|findings-*|discourse-*)
-          body=$(plans_get_note --plan "$plan" --note-id "$name" | jq -r .body)
+          got=$(plans_get_note --plan "$plan" --note-id "$name")
+          body=$(printf '%s' "$got" | jq -r .body)
           notes=$(jq -n --argjson notes "$notes" --arg name "$name" --arg body "$body" \
             '$notes + {($name): $body}')
+          # Write times let validation reject findings older than the current snapshot.
+          written=$(printf '%s' "$got" | jq --argjson written "$written" --arg name "$name" \
+            '$written + {($name): (.updated_at // .created_at)}')
           ;;
       esac
     done
@@ -55,8 +60,8 @@ bash: |
   worktree=$(printf '%s' "$notes" | jq -r '.["review-snapshot"] // empty | fromjson | .worktree') \
     || { echo "the review-snapshot note is not the JSON review_save_snapshot saves" >&2; exit 1; }
   [ -n "$worktree" ] || { echo "the plan has no review-snapshot note" >&2; exit 1; }
-  request=$(jq -n --argjson notes "$notes" --argjson final "$final" --arg slug "$slug" \
-    '{notes: $notes, final: $final, slug: $slug}')
+  request=$(jq -n --argjson notes "$notes" --argjson written "$written" --argjson final "$final" \
+    --arg slug "$slug" '{notes: $notes, written: $written, final: $final, slug: $slug}')
   # Named by content, so overlapping calls never read each other's request.
   digest=$(printf '%s' "$request" | sha256sum | cut -c1-16)
   input="$worktree/.agent/reviews/$slug-validation-input-$digest.json"

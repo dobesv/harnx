@@ -28,8 +28,11 @@ file (`<worktree>/.agent/reviews/<slug>-plan-input-<digest>.json` or
 share one, and excluded from the snapshot) and returns the notes and files to write, so
 `review_state.py` stays read-only. A note may hold its JSON inside one Markdown code fence.
 An assigned reviewer with no `findings-<reviewer>` note is listed in the summary's
-`missing_results`. A record that does not parse or has a malformed envelope or coverage list
-is listed in `invalid-results` with the reason, and the final artifact keeps its body. Either
+`missing_results`. A record that does not parse, has a malformed envelope or coverage list, or was saved
+before the current `review-snapshot` note (it reviewed an earlier snapshot) is listed in
+`invalid-results` with the reason, and the final artifact keeps its body.
+`review_save_snapshot` leaves the snapshot note alone when its `input_id` is unchanged, so capturing the same
+snapshot again doesn't make every record look stale. Either
 way the record is left out of validation and its assignment counts as missing coverage. The
 slug is the last segment of the plan URL.
 

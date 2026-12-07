@@ -8,11 +8,13 @@ bodies and return the notes (and final artifact) for the calling script tool to 
 copy review JSON from one tool into another.
 """
 
+from datetime import datetime
 import difflib
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -448,7 +450,24 @@ def record_plan(request):
     return {"notes": notes_out, "files": [], "summary": summary}
 
 
-def collect_results(notes, assignments):
+def written_at(note, stamp):
+    """Parse a plan note's RFC 3339 write time. Python before 3.11 reads at most six fractional digits."""
+    if not isinstance(stamp, str):
+        raise ValueError(f"plan note {note} has no write time")
+    try:
+        return datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", stamp).replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(f"plan note {note} has an unreadable write time {stamp!r}") from None
+
+
+def collect_results(notes, assignments, written=None):
+    """Split assigned specialist records into usable, unusable and absent ones.
+
+    With note write times, a record older than review-snapshot is unusable: it reviewed an earlier
+    snapshot, and its coverage would otherwise count for files that have changed since.
+    """
+    written = written or {}
+    since = written_at("review-snapshot", written["review-snapshot"]) if "review-snapshot" in written else None
     results, invalid, missing = [], [], []
     for assignment in assignments:
         reviewer = assignment.get("reviewer") if isinstance(assignment, dict) else None
@@ -459,6 +478,8 @@ def collect_results(notes, assignments):
             missing.append(reviewer)
             continue
         try:
+            if since is not None and name in written and written_at(name, written[name]) < since:
+                raise ValueError("written before the current review-snapshot; the reviewer must review again")
             result = note_json(notes, name)
             check_result_shape(result)
             if result["reviewer"] != reviewer:
@@ -483,7 +504,10 @@ def record_validate(request):
     assignments = note_json(notes, "review-assignments")
     if not isinstance(assignments, list):
         raise ValueError("review-assignments must be a JSON array")
-    results, invalid, missing = collect_results(notes, assignments)
+    written = request.get("written") or {}
+    if not isinstance(written, dict):
+        raise ValueError("written must map note names to write times")
+    results, invalid, missing = collect_results(notes, assignments, written)
     data = {"snapshot": snapshot, "assignments": assignments, "results": results}
     if plan is not None:
         data["plan"] = plan
