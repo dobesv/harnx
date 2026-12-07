@@ -43,6 +43,7 @@ fn session_picker_modal(
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn failed_reservation_event(seq: u64, error: &str, restore: ReservationFailureRe
         selected,
         origin_agent: origin_agent.map(str::to_string),
         origin_session: origin_session.map(str::to_string),
+        match_context: None,
     }
 }
 
@@ -473,6 +475,7 @@ async fn ctrl_c_cancels_pending_picker_info_and_reservation_jobs() {
         selected: 0,
         origin_agent: None,
         origin_session: None,
+        match_context: None,
     });
     assert!(tui.new_session_reservation_abort.is_some());
 
@@ -521,6 +524,7 @@ async fn picker_sessions_completion_updates_open_picker_and_tracks_selection() {
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     });
     tui.picker_refresh_abort = Some(harnx_runtime::utils::create_abort_signal());
     tui.handle_tui_event(crate::types::TuiEvent::PickerSessionsLoaded {
@@ -529,6 +533,7 @@ async fn picker_sessions_completion_updates_open_picker_and_tracks_selection() {
         target: tui.current_picker_target(),
         sessions: vec![picker_meta("new-c"), picker_meta("old-b")],
         fetch_error: Some("fetch error".to_string()),
+        match_context: None,
     })
     .await
     .unwrap();
@@ -600,6 +605,7 @@ async fn new_session_reservation_events_switch_or_restore() {
         origin_agent,
         origin_session,
         error,
+        ..
     }) = &tui.app.modal
     else {
         panic!("failed reservation must restore the session picker");

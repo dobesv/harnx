@@ -94,7 +94,7 @@ pub(super) type TestPickerSessionsFn = Arc<
     dyn Fn(
             GlobalConfig,
             AbortSignal,
-        ) -> Pin<Box<dyn Future<Output = (Vec<SessionMeta>, Option<String>)> + Send>>
+        ) -> Pin<Box<dyn Future<Output = crate::lifecycle::PickerSessions> + Send>>
         + Send
         + Sync,
 >;
@@ -317,6 +317,12 @@ pub struct Tui {
     #[cfg(test)]
     pub(super) picker_sessions_override: Option<TestPickerSessionsFn>,
     #[cfg(test)]
+    pub(super) resume_load_override: Option<crate::resume_candidates::TestResumeLoader>,
+    /// Test seam: the next one-step resume fails to switch the session
+    /// with this error, after its agent was activated.
+    #[cfg(test)]
+    pub(super) resume_session_failure: Option<String>,
+    #[cfg(test)]
     pub(super) info_overlay_override: Option<TestInfoOverlayFn>,
     #[cfg(test)]
     pub(super) history_repair_retry_delay_override: Option<Duration>,
@@ -413,6 +419,12 @@ pub struct Tui {
     pub(super) picker_incarnation: u64,
     /// Target `(cluster, agent)` of the currently active picker refresh slot.
     pub(super) picker_refresh_target: Option<PickerTarget>,
+    /// Activation error of a failed one-step resume, tagged with the
+    /// session-picker incarnation it was opened in. Refreshes of that
+    /// picker keep showing it; any later picker drops it.
+    pub(super) picker_activation_error: Option<(u64, String)>,
+    /// The agent picker's in-flight resume load.
+    pub(super) resume_load: crate::resume_candidates::ResumeLoad,
     /// Abort signal of the in-flight background "New session" reservation
     /// started from the session picker; superseded by a newer reservation
     /// and cancelled by Ctrl-C.
@@ -934,9 +946,13 @@ pub(super) enum ModalState {
     /// Agent selection
     AgentPicker {
         agents: Vec<String>,
+        /// Index among the selectable rows (resume rows, then agent rows);
+        /// see [`ModalState::agent_picker_rows`].
         selected: usize,
         /// Live filter string typed by the user; empty means show all.
         query: String,
+        /// Resume suggestions shown above the agents while `query` is empty.
+        resume: ResumeSection,
     },
     /// Session selection.
     /// The agent is always activated before this picker is shown.
@@ -955,10 +971,66 @@ pub(super) enum ModalState {
         /// in the picker so users know the cluster was unreachable, rather
         /// than seeing an empty list and assuming no sessions exist.
         error: Option<String>,
+        /// Context the listing was sorted against; rows whose session
+        /// matches it get the match marker. Stored so rendering never runs
+        /// git. `None` while loading or after a failed listing.
+        match_context: Option<Arc<harnx_runtime::config::PickerQueryContext>>,
     },
 }
 
+/// Header above the resume suggestions in the agent picker.
+pub(crate) const RESUME_SECTION_HEADER: &str = "Resume session:";
+/// Header between the resume suggestions and the agent list.
+pub(crate) const AGENT_SECTION_HEADER: &str = "Or pick an agent";
+
+/// Agent-picker state beyond the agent list: resume suggestions and the
+/// error of a failed one-step resume.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ResumeSection {
+    /// Suggestions, newest first, at most `RESUME_LIMIT`.
+    pub candidates: Vec<crate::resume_candidates::ResumeCandidate>,
+    /// Shown as a non-selectable line until the next query edit,
+    /// navigation or accept.
+    pub error: Option<String>,
+    /// The user navigated or typed since the picker opened; arriving
+    /// suggestions then keep the highlighted row instead of selecting the
+    /// first suggestion.
+    pub touched: bool,
+}
+
+/// Stable identity of a selectable agent-picker row.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AgentPickerItem {
+    Resume {
+        cluster: String,
+        agent: String,
+        session_id: String,
+    },
+    /// An agent row, by picker display name.
+    Agent(String),
+}
+
+/// One displayed agent-picker row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AgentPickerRow<'a> {
+    Header(&'static str),
+    Resume(&'a crate::resume_candidates::ResumeCandidate),
+    Agent(&'a str),
+}
+
+impl AgentPickerRow<'_> {
+    /// Selection identity; `None` for rows that can't be selected.
+    pub(crate) fn item(&self) -> Option<AgentPickerItem> {
+        match self {
+            Self::Header(_) => None,
+            Self::Resume(candidate) => Some(candidate.item()),
+            Self::Agent(name) => Some(AgentPickerItem::Agent((*name).to_string())),
+        }
+    }
+}
+
 impl std::fmt::Debug for ModalState {
+    // qual:allow(complexity, max_function_lines=64) reason: "one debug arm per modal variant, listing each field"
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ConfirmDelete { from, to, target } => f
@@ -997,11 +1069,13 @@ impl std::fmt::Debug for ModalState {
                 agents,
                 selected,
                 query,
+                resume,
             } => f
                 .debug_struct("AgentPicker")
                 .field("agents", agents)
                 .field("selected", selected)
                 .field("query", query)
+                .field("resume", resume)
                 .finish(),
             Self::SessionPicker {
                 sessions,
@@ -1009,6 +1083,7 @@ impl std::fmt::Debug for ModalState {
                 origin_agent,
                 origin_session,
                 error,
+                match_context,
             } => f
                 .debug_struct("SessionPicker")
                 .field("sessions", sessions)
@@ -1016,6 +1091,7 @@ impl std::fmt::Debug for ModalState {
                 .field("origin_agent", origin_agent)
                 .field("origin_session", origin_session)
                 .field("error", error)
+                .field("match_context", match_context)
                 .finish(),
         }
     }
@@ -1053,10 +1129,12 @@ impl Clone for ModalState {
                 agents,
                 selected,
                 query,
+                resume,
             } => Self::AgentPicker {
                 agents: agents.clone(),
                 selected: *selected,
                 query: query.clone(),
+                resume: resume.clone(),
             },
             Self::SessionPicker {
                 sessions,
@@ -1064,12 +1142,14 @@ impl Clone for ModalState {
                 origin_agent,
                 origin_session,
                 error,
+                match_context,
             } => Self::SessionPicker {
                 sessions: sessions.clone(),
                 selected: *selected,
                 origin_agent: origin_agent.clone(),
                 origin_session: origin_session.clone(),
                 error: error.clone(),
+                match_context: match_context.clone(),
             },
         }
     }
@@ -1112,8 +1192,41 @@ fn same_tool_confirmation(a: &ConfirmToolUseState, b: &ConfirmToolUseState) -> b
     )
 }
 
+/// Every `SessionPicker` field, borrowed, for equality.
+type SessionPickerKey<'a> = (
+    &'a [harnx_runtime::config::SessionMeta],
+    usize,
+    &'a Option<String>,
+    &'a Option<String>,
+    &'a Option<String>,
+    &'a Option<Arc<harnx_runtime::config::PickerQueryContext>>,
+);
+
+impl ModalState {
+    fn session_picker_key(&self) -> Option<SessionPickerKey<'_>> {
+        match self {
+            Self::SessionPicker {
+                sessions,
+                selected,
+                origin_agent,
+                origin_session,
+                error,
+                match_context,
+            } => Some((
+                sessions,
+                *selected,
+                origin_agent,
+                origin_session,
+                error,
+                match_context,
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl PartialEq for ModalState {
-    // qual:allow(complexity, max_function_lines=76) reason: "the eq match grows one arm per modal variant"
+    // qual:allow(complexity, max_function_lines=64) reason: "one comparison arm per modal variant, naming each field"
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -1158,34 +1271,22 @@ impl PartialEq for ModalState {
                     agents: a_agents,
                     selected: a_selected,
                     query: a_query,
+                    resume: a_resume,
                 },
                 Self::AgentPicker {
                     agents: b_agents,
                     selected: b_selected,
                     query: b_query,
-                },
-            ) => a_agents == b_agents && a_selected == b_selected && a_query == b_query,
-            (
-                Self::SessionPicker {
-                    sessions: a_sessions,
-                    selected: a_selected,
-                    origin_agent: a_origin_agent,
-                    origin_session: a_origin_session,
-                    error: a_error,
-                },
-                Self::SessionPicker {
-                    sessions: b_sessions,
-                    selected: b_selected,
-                    origin_agent: b_origin_agent,
-                    origin_session: b_origin_session,
-                    error: b_error,
+                    resume: b_resume,
                 },
             ) => {
-                a_sessions == b_sessions
+                a_agents == b_agents
                     && a_selected == b_selected
-                    && a_origin_agent == b_origin_agent
-                    && a_origin_session == b_origin_session
-                    && a_error == b_error
+                    && a_query == b_query
+                    && a_resume == b_resume
+            }
+            (a @ Self::SessionPicker { .. }, b @ Self::SessionPicker { .. }) => {
+                a.session_picker_key() == b.session_picker_key()
             }
             _ => false,
         }
@@ -1206,8 +1307,82 @@ impl ModalState {
         }
     }
 
+    /// A fresh agent picker over `agents`: first row selected, no query,
+    /// no suggestions yet.
+    pub(crate) fn agent_picker(agents: Vec<String>) -> Self {
+        Self::AgentPicker {
+            agents,
+            selected: 0,
+            query: String::new(),
+            resume: ResumeSection::default(),
+        }
+    }
+
+    /// Every agent-picker row in display order. This is the one mapping
+    /// between rows and selection: `selected` counts only the rows whose
+    /// [`AgentPickerRow::item`] is `Some`, so headers are skipped. The
+    /// resume section shows only while the query is empty. `resume.error`
+    /// is not a row: it renders above the list so scrolling can't hide it.
+    pub(crate) fn agent_picker_rows<'a>(
+        agents: &'a [String],
+        resume: &'a ResumeSection,
+        query: &str,
+    ) -> Vec<AgentPickerRow<'a>> {
+        let mut rows = Vec::new();
+        if query.is_empty() && !resume.candidates.is_empty() {
+            rows.push(AgentPickerRow::Header(RESUME_SECTION_HEADER));
+            rows.extend(resume.candidates.iter().map(AgentPickerRow::Resume));
+            rows.push(AgentPickerRow::Header(AGENT_SECTION_HEADER));
+        }
+        let q = query.to_lowercase();
+        rows.extend(
+            agents
+                .iter()
+                .filter(|agent| q.is_empty() || agent.to_lowercase().contains(&q))
+                .map(|agent| AgentPickerRow::Agent(agent)),
+        );
+        rows
+    }
+
+    /// Identities of the selectable agent-picker rows, in order.
+    pub(crate) fn agent_picker_items(
+        agents: &[String],
+        resume: &ResumeSection,
+        query: &str,
+    ) -> Vec<AgentPickerItem> {
+        Self::agent_picker_rows(agents, resume, query)
+            .iter()
+            .filter_map(AgentPickerRow::item)
+            .collect()
+    }
+
+    /// Identity of the selectable row at `selected`, if any.
+    pub(crate) fn agent_picker_item(
+        agents: &[String],
+        resume: &ResumeSection,
+        query: &str,
+        selected: usize,
+    ) -> Option<AgentPickerItem> {
+        Self::agent_picker_items(agents, resume, query)
+            .into_iter()
+            .nth(selected)
+    }
+
+    /// Selectable index of `item`, if it is currently shown.
+    pub(crate) fn agent_picker_index(
+        agents: &[String],
+        resume: &ResumeSection,
+        query: &str,
+        item: &AgentPickerItem,
+    ) -> Option<usize> {
+        Self::agent_picker_items(agents, resume, query)
+            .iter()
+            .position(|candidate| candidate == item)
+    }
+
     /// Return the subset of agents matching the current query (case-insensitive
     /// substring). Returns all agents when the query is empty.
+    #[cfg(test)]
     pub(super) fn filtered_agents(agents: &[String], query: &str) -> Vec<String> {
         let q = query.to_lowercase();
         agents
@@ -1695,6 +1870,13 @@ pub(crate) enum TuiEvent {
         target: PickerTarget,
         sessions: Vec<harnx_runtime::config::SessionMeta>,
         fetch_error: Option<String>,
+        match_context: Option<Arc<harnx_runtime::config::PickerQueryContext>>,
+    },
+    /// One cluster's resume suggestions for the agent picker finished
+    /// loading. Applied only while the agent picker of load `seq` is open.
+    AgentPickerResumeLoaded {
+        seq: u64,
+        candidates: Vec<crate::resume_candidates::ResumeCandidate>,
     },
     /// A backgrounded "New session" reservation from the session picker
     /// finished; applying it switches the session and reconciles. `seq`
@@ -1715,6 +1897,7 @@ pub(crate) enum TuiEvent {
         selected: usize,
         origin_agent: Option<String>,
         origin_session: Option<String>,
+        match_context: Option<Arc<harnx_runtime::config::PickerQueryContext>>,
     },
     /// A backgrounded picker unread toggle (`u`/`U`) finished. The picker
     /// re-lists only if it is still the current view; `seq` fences stale

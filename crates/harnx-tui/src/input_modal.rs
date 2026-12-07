@@ -4,6 +4,7 @@ use crate::tool_confirmation::{ConfirmDecision, TOOL_CONFIRM_IDLE_GATE};
 use crate::types::{ModalState, Tui};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harnx_render::pretty_error_string;
 use harnx_runtime::config::ConfigLock;
 
 // Escape differs between startup and a picker opened from an existing session.
@@ -27,11 +28,7 @@ impl Tui {
             if agents.is_empty() {
                 return;
             }
-            self.app.modal = Some(crate::types::ModalState::AgentPicker {
-                agents,
-                selected: 0,
-                query: String::new(),
-            });
+            self.show_agent_picker(agents);
         } else if no_session {
             self.open_session_picker();
         }
@@ -39,11 +36,14 @@ impl Tui {
 
     pub(crate) async fn open_agent_picker(&mut self) {
         let agents = Self::assistant_agents_for_display(&self.config).await;
-        self.app.modal = Some(crate::types::ModalState::AgentPicker {
-            agents,
-            selected: 0,
-            query: String::new(),
-        });
+        self.show_agent_picker(agents);
+    }
+
+    /// Open the agent picker at once and load its resume suggestions in the
+    /// background; they fill in as each cluster's listing lands.
+    fn show_agent_picker(&mut self, agents: Vec<String>) {
+        self.app.modal = Some(ModalState::agent_picker(agents));
+        self.spawn_resume_load();
     }
 
     /// Open the session picker immediately and load its list in the
@@ -69,6 +69,7 @@ impl Tui {
         origin_agent: Option<String>,
         origin_session: Option<String>,
     ) {
+        self.retire_resume_load();
         self.retire_picker_refresh();
         self.cancel_inflight_picker_unread_toggle();
         self.app.modal = Some(crate::types::ModalState::SessionPicker {
@@ -77,6 +78,7 @@ impl Tui {
             origin_agent,
             origin_session,
             error: Some("Loading NATS sessions…".to_string()),
+            match_context: None,
         });
         self.spawn_picker_sessions_refresh();
     }
@@ -289,12 +291,13 @@ impl Tui {
                 selected,
                 agents,
                 query,
-            }) => (
-                selected,
-                ModalState::filtered_agents(agents, query)
-                    .len()
-                    .saturating_sub(1),
-            ),
+                resume,
+            }) => {
+                resume.touched = true;
+                resume.error = None;
+                let rows = ModalState::agent_picker_items(agents, resume, query).len();
+                (selected, rows.saturating_sub(1))
+            }
             // Session row zero is "New session"; remaining rows are sessions.
             Some(ModalState::SessionPicker {
                 selected, sessions, ..
@@ -310,11 +313,16 @@ impl Tui {
 
     fn edit_agent_picker_query(&mut self, key: KeyCode) {
         let Some(ModalState::AgentPicker {
-            query, selected, ..
+            query,
+            selected,
+            resume,
+            ..
         }) = self.app.modal.as_mut()
         else {
             return;
         };
+        resume.touched = true;
+        resume.error = None;
         match key {
             KeyCode::Char(ch) => {
                 query.push(ch);
@@ -339,37 +347,44 @@ impl Tui {
         Ok(())
     }
 
-    async fn accept_agent_picker(&mut self, modal: ModalState) -> Result<()> {
+    async fn accept_agent_picker(&mut self, mut modal: ModalState) -> Result<()> {
         let ModalState::AgentPicker {
             agents,
             selected,
             query,
-        } = modal
+            resume,
+        } = &mut modal
         else {
             return Ok(());
         };
-        let filtered = ModalState::filtered_agents(&agents, &query);
-        let Some(agent_name) = filtered.get(selected).cloned() else {
-            self.app.modal = Some(ModalState::AgentPicker {
-                agents,
-                selected,
-                query,
-            });
-            return Ok(());
+        resume.error = None;
+        // Accepting is a user choice: if it fails and the picker stays
+        // open, later suggestions must not move the highlight off it.
+        resume.touched = true;
+        let item = ModalState::agent_picker_item(agents, resume, query, *selected);
+        let agent_name = match item {
+            Some(crate::types::AgentPickerItem::Agent(name)) => name,
+            Some(item @ crate::types::AgentPickerItem::Resume { .. }) => {
+                let candidate = resume
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.item() == item)
+                    .cloned();
+                if let Some(candidate) = candidate {
+                    self.accept_resume_candidate(modal, candidate).await;
+                } else {
+                    self.app.modal = Some(modal);
+                }
+                return Ok(());
+            }
+            None => {
+                self.app.modal = Some(modal);
+                return Ok(());
+            }
         };
-        let prev_session = self
-            .config
-            .read()
-            .session
-            .as_ref()
-            .map(|session| session.id().to_string());
-        let prev_agent = self.config.read().active_agent_ref();
+        let (prev_agent, prev_session) = self.picker_origin();
         if let Err(error) = self.config.write().use_agent_by_name(&agent_name) {
-            self.app.modal = Some(ModalState::AgentPicker {
-                agents,
-                selected,
-                query,
-            });
+            self.app.modal = Some(modal);
             return Err(error);
         }
         self.retire_pending_title_rename();
@@ -387,46 +402,65 @@ impl Tui {
             selected,
             origin_agent,
             origin_session,
+            match_context,
             ..
         } = modal
         else {
             return Ok(());
+        };
+        // Accepting a row ends the failed resume this picker may show.
+        self.picker_activation_error = None;
+        let picker = crate::lifecycle::NewSessionSelection {
+            sessions,
+            selected,
+            origin_agent,
+            origin_session,
+            match_context,
         };
         if selected == 0 {
             self.retire_picker_refresh();
             // Reserving the new session id can wait on managed-local
             // acquisition; it runs as cancellable background work and
             // completes as a `NewSessionReserved`/`...Failed` event.
-            self.select_new_session(crate::lifecycle::NewSessionSelection {
-                sessions,
-                selected,
-                origin_agent,
-                origin_session,
-            });
+            self.select_new_session(picker);
             return Ok(());
         }
-        let Some(session) = sessions.get(selected - 1) else {
-            self.app.modal = Some(ModalState::SessionPicker {
-                sessions,
-                selected,
-                origin_agent,
-                origin_session,
-                error: None,
-            });
+        let Some(session) = picker.sessions.get(selected - 1) else {
+            self.app.modal = Some(picker.into_picker(None));
             return Ok(());
         };
         let session_name = session.id.clone();
         let unread = session.unread;
         if let Err(error) = self.config.write().use_session(Some(&session_name)) {
-            self.app.modal = Some(ModalState::SessionPicker {
-                sessions,
-                selected,
-                origin_agent,
-                origin_session,
-                error: None,
-            });
+            self.app.modal = Some(picker.into_picker(None));
             return Err(error);
         }
+        let crate::lifecycle::NewSessionSelection {
+            origin_agent,
+            origin_session,
+            ..
+        } = picker;
+        self.finish_picker_session_switch(unread, origin_agent, origin_session)
+            .await;
+        Ok(())
+    }
+
+    /// Agent and session active before a picker flow switches them; the
+    /// session picker's Esc restores them and reconciling compares to them.
+    fn picker_origin(&self) -> (Option<String>, Option<String>) {
+        let cfg = self.config.read();
+        let session = cfg.session.as_ref().map(|session| session.id().to_string());
+        (cfg.active_agent_ref(), session)
+    }
+
+    /// Work after a picker switched to an existing session, shared by the
+    /// session picker and one-step resume so both end in the same state.
+    async fn finish_picker_session_switch(
+        &mut self,
+        unread: bool,
+        origin_agent: Option<String>,
+        origin_session: Option<String>,
+    ) {
         self.retire_pending_title_rename();
         self.retire_picker_refresh();
         self.app.current_session_unread = unread;
@@ -436,7 +470,46 @@ impl Tui {
         // Reconcile against the origin of the full agent/session picker flow.
         self.reconcile_transcript_after_command(origin_session, origin_agent, ".session")
             .await;
-        Ok(())
+    }
+
+    /// Resume `candidate` in one step: its agent, then its session, ending
+    /// as picking both in turn would. If the agent can't be activated the
+    /// picker stays open with the error; if the session can't, the normal
+    /// session picker for the now-active agent opens with the error and the
+    /// pre-switch origin, so Esc behaves as in the two-step flow.
+    // qual:allow(iosp) — each step's failure picks where the user lands; the ordered fallbacks read best in one place.
+    async fn accept_resume_candidate(
+        &mut self,
+        mut picker: ModalState,
+        candidate: crate::resume_candidates::ResumeCandidate,
+    ) {
+        let (prev_agent, prev_session) = self.picker_origin();
+        if let Err(error) = self.config.write().use_agent_by_name(&candidate.display) {
+            if let ModalState::AgentPicker { resume, .. } = &mut picker {
+                resume.error = Some(pretty_error_string(&error));
+            }
+            self.app.modal = Some(picker);
+            return;
+        }
+        self.retire_resume_load();
+        self.retire_pending_title_rename();
+        self.retire_info_overlay();
+        let switched = self.resume_use_session(&candidate.session.id);
+        if let Err(error) = switched {
+            self.open_session_picker_with_origin(prev_agent, prev_session);
+            self.show_picker_activation_error(pretty_error_string(&error));
+            return;
+        }
+        self.finish_picker_session_switch(candidate.session.unread, prev_agent, prev_session)
+            .await;
+    }
+
+    fn resume_use_session(&mut self, session_id: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.resume_session_failure.take() {
+            anyhow::bail!(error);
+        }
+        self.config.write().use_session(Some(session_id))
     }
 
     fn picker_cancel_action(&self) -> PickerCancelAction {
@@ -459,6 +532,9 @@ impl Tui {
     }
 
     async fn cancel_picker_selection(&mut self) {
+        if matches!(self.app.modal, Some(ModalState::AgentPicker { .. })) {
+            self.retire_resume_load();
+        }
         match self.picker_cancel_action() {
             PickerCancelAction::RestoreOrigin => self.restore_picker_origin().await,
             PickerCancelAction::BackToAgents => {

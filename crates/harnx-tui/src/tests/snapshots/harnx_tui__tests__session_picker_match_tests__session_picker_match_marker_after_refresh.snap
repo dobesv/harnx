@@ -1,0 +1,16 @@
+---
+source: crates/harnx-tui/src/tests/session_picker_match_tests.rs
+expression: refreshed
+---
+Welcome to harnx [VERSION]  •  Type .help for commands, Tab to complete.
+
+
+  ┌Select Session────────────────────────────────────────────────────────────┐
+  │✦ New session                                                             │
+  │◆ s-main  Release prep  ·  github.com/acme/other @ main                   │
+  │s-branch  Same branch elsewhere  ·  github.com/elsewhere/tool @ feat-x    │
+  │s-feat  Fix picker  ·  github.com/acme/harnx @ feat-x                     │
+  │                                                                          │
+  │↑↓ navigate  Enter select  u/unread  Esc cancel                           │
+  └──────────────────────────────────────────────────────────────────────────┘
+• Input

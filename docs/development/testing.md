@@ -258,9 +258,9 @@ the local broker in the test's harnx data directory. Under the sandbox that is
 a private one, and the test pays for starting it. In an unsandboxed run it is
 your real one: the test joins your broker, or starts it and waits for
 nats-server to recover its whole JetStream store (3s for a 4 GB store), then
-stops it on exit for the next test process to start again. That is why
-`Tui::init` skips its unread lookup under `cfg(test)` and tool rounds skip
-discovery without `HARNX_NATS_URL`. To check a test, run it with
+stops it on exit for the next test process to start again. That is why under `cfg(test)` `Tui::init` skips its unread lookup,
+`Tui::resolve_initial_modal` is skipped, `spawn_resume_load` requires
+`resume_load_override`, and tool rounds skip discovery without `HARNX_NATS_URL`. To check a test, run it with
 `HARNX_TEST_SANDBOX=off` and `HARNX_DATA_DIR` set to an empty directory, and
 see whether `nats/v1` appears there.
 

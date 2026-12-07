@@ -275,6 +275,7 @@ impl Drop for Tui {
         self.stop_subagent_monitors();
         self.cancel_inflight_history_rebuild();
         self.abort_history_repair_retry();
+        self.retire_resume_load();
     }
 }
 

@@ -11,6 +11,17 @@ struct UseRemoteAgentParams<'a> {
 
 use harnx_core::agent_ref::AgentRef;
 
+/// Activation route of a picker agent name, from [`Config::agent_route`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AgentRoute {
+    /// Agent name sessions are stored under (no `@cluster` suffix).
+    pub agent: String,
+    /// Cluster key whose session store holds the agent's sessions.
+    pub cluster: String,
+    /// True when activation sets `remote_agent` (sessions match in Remote mode).
+    pub remote: bool,
+}
+
 fn local_agent_configs() -> HashMap<String, AgentConfig> {
     self::agent::list_local_agent_names()
         .into_iter()
@@ -299,6 +310,27 @@ impl Config {
             }
         }
         Ok(agent)
+    }
+
+    /// Where [`Config::use_agent_by_name`] would route `name`: the cluster
+    /// whose session store holds that agent's sessions, the agent name those
+    /// sessions are stored under, and whether activation goes through
+    /// `set_remote_agent`. Pickers use this to join listed sessions to the
+    /// agent entry that would activate them, without a second routing rule.
+    pub fn agent_route(&self, name: &str) -> AgentRoute {
+        let (agent, cluster, remote) = match self.remote_agent_target(name) {
+            Some((agent, cluster)) => (agent, cluster, true),
+            None => (
+                name.to_string(),
+                self.default_cluster_key().to_string(),
+                false,
+            ),
+        };
+        AgentRoute {
+            agent,
+            cluster,
+            remote,
+        }
     }
 
     fn remote_agent_target(&self, name: &str) -> Option<(String, String)> {

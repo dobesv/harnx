@@ -231,3 +231,36 @@ async fn cluster_routing_activates_bare_agent_as_remote() {
     );
     assert!(config.agent.is_none());
 }
+
+#[test]
+fn agent_route_follows_use_agent_by_name_routing() {
+    let mut config = Config::default();
+    assert_eq!(
+        config.agent_route("coder"),
+        AgentRoute {
+            agent: "coder".into(),
+            cluster: LOCAL_CLUSTER_KEY.into(),
+            remote: false,
+        },
+        "default routing loads bare names as local agents"
+    );
+    assert_eq!(
+        config.agent_route("coder@other"),
+        AgentRoute {
+            agent: "coder".into(),
+            cluster: "other".into(),
+            remote: true,
+        }
+    );
+    config.nats_routing = NatsRouting::Cluster("shared".into());
+    assert_eq!(
+        config.agent_route("coder"),
+        AgentRoute {
+            agent: "coder".into(),
+            cluster: "shared".into(),
+            remote: true,
+        },
+        "cluster-client mode routes bare names to the default cluster"
+    );
+    assert_eq!(config.agent_route("coder@other").cluster, "other");
+}

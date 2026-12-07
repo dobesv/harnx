@@ -1635,7 +1635,11 @@ impl Tui {
         #[cfg(test)]
         let picker_override = self.picker_sessions_override.clone();
         tokio::spawn(async move {
-            let (sessions, fetch_error) = tokio::select! {
+            let crate::lifecycle::PickerSessions {
+                sessions,
+                error: fetch_error,
+                match_context,
+            } = tokio::select! {
                 biased;
                 _ = wait_abort_signal(&abort) => return,
                 loaded = load_picker_sessions(
@@ -1654,6 +1658,7 @@ impl Tui {
                 target,
                 sessions,
                 fetch_error,
+                match_context,
             });
         });
     }
@@ -1662,11 +1667,12 @@ impl Tui {
     /// picker consumes it. The highlighted session keeps its highlight in
     /// the new list (falling back to a clamped index); a closed or replaced
     /// modal discards the result.
-    pub(crate) fn apply_picker_sessions(
-        &mut self,
-        sessions: Vec<harnx_runtime::config::SessionMeta>,
-        fetch_error: Option<String>,
-    ) {
+    pub(crate) fn apply_picker_sessions(&mut self, loaded: crate::lifecycle::PickerSessions) {
+        let crate::lifecycle::PickerSessions {
+            sessions,
+            error: fetch_error,
+            match_context,
+        } = loaded;
         let picker = {
             let Some(crate::types::ModalState::SessionPicker {
                 selected,
@@ -1689,6 +1695,7 @@ impl Tui {
             )
         };
         let (selected, highlighted, origin_agent, origin_session) = picker;
+        let fetch_error = self.with_picker_activation_error(fetch_error);
         let selected = highlighted
             .and_then(|id| {
                 sessions
@@ -1703,7 +1710,38 @@ impl Tui {
             origin_agent,
             origin_session,
             error: fetch_error,
+            match_context,
         });
+    }
+
+    /// Show `error` (a failed one-step resume) in the session picker that
+    /// was just opened, and keep it there across that picker's refreshes.
+    pub(crate) fn show_picker_activation_error(&mut self, error: String) {
+        self.picker_activation_error = Some((self.picker_incarnation, error.clone()));
+        if let Some(crate::types::ModalState::SessionPicker { error: shown, .. }) =
+            self.app.modal.as_mut()
+        {
+            *shown = Some(error);
+        }
+    }
+
+    /// The error line for a refreshed session picker: a still-current
+    /// activation error first, then the listing error, if any.
+    fn with_picker_activation_error(&mut self, fetch_error: Option<String>) -> Option<String> {
+        let activation = match &self.picker_activation_error {
+            Some((incarnation, error)) if *incarnation == self.picker_incarnation => {
+                Some(error.clone())
+            }
+            Some(_) => {
+                self.picker_activation_error = None;
+                None
+            }
+            None => None,
+        };
+        match (activation, fetch_error) {
+            (Some(activation), Some(fetch)) => Some(format!("{activation} ({fetch})")),
+            (activation, fetch) => activation.or(fetch),
+        }
     }
 
     /// Schedule the picker's "New session" reservation as cancellable
@@ -1727,6 +1765,7 @@ impl Tui {
             selected,
             origin_agent,
             origin_session,
+            match_context,
         } = restore;
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -1763,6 +1802,7 @@ impl Tui {
                         selected,
                         origin_agent,
                         origin_session,
+                        match_context,
                     });
                 }
             }
@@ -1890,6 +1930,7 @@ impl Tui {
                 target,
                 sessions,
                 fetch_error,
+                match_context,
             } => {
                 if seq != self.picker_refresh_seq
                     || picker_incarnation != self.picker_incarnation
@@ -1899,7 +1940,11 @@ impl Tui {
                 }
                 self.picker_refresh_abort = None;
                 self.picker_refresh_target = None;
-                self.apply_picker_sessions(sessions, fetch_error);
+                self.apply_picker_sessions(crate::lifecycle::PickerSessions {
+                    sessions,
+                    error: fetch_error,
+                    match_context,
+                });
             }
             TuiEvent::NewSessionReserved {
                 seq,
@@ -1924,6 +1969,7 @@ impl Tui {
                 selected,
                 origin_agent,
                 origin_session,
+                match_context,
             } => {
                 if seq != self.new_session_reservation_seq {
                     return;
@@ -1931,10 +1977,13 @@ impl Tui {
                 self.new_session_reservation_abort = None;
                 self.apply_new_session_reservation_failed(
                     error,
-                    sessions,
-                    selected,
-                    origin_agent,
-                    origin_session,
+                    crate::lifecycle::NewSessionSelection {
+                        sessions,
+                        selected,
+                        origin_agent,
+                        origin_session,
+                        match_context,
+                    },
                 );
             }
             TuiEvent::PickerUnreadToggleFinished { seq } => {
@@ -2042,7 +2091,10 @@ async fn load_snapshot_items(
     }
 }
 
-fn supersede_abort_slot(slot: &mut Option<AbortSignal>, seq: &mut u64) -> (u64, AbortSignal) {
+pub(crate) fn supersede_abort_slot(
+    slot: &mut Option<AbortSignal>,
+    seq: &mut u64,
+) -> (u64, AbortSignal) {
     if let Some(previous) = slot.take() {
         previous.set_ctrlc();
     }
@@ -2052,7 +2104,7 @@ fn supersede_abort_slot(slot: &mut Option<AbortSignal>, seq: &mut u64) -> (u64, 
     (*seq, abort)
 }
 
-fn retire_abort_slot(slot: &mut Option<AbortSignal>, seq: &mut u64) {
+pub(crate) fn retire_abort_slot(slot: &mut Option<AbortSignal>, seq: &mut u64) {
     if let Some(previous) = slot.take() {
         previous.set_ctrlc();
     }
@@ -2063,7 +2115,7 @@ async fn load_picker_sessions(
     config: &harnx_runtime::config::GlobalConfig,
     abort: &AbortSignal,
     #[cfg(test)] picker_override: Option<crate::types::TestPickerSessionsFn>,
-) -> (Vec<harnx_runtime::config::SessionMeta>, Option<String>) {
+) -> crate::lifecycle::PickerSessions {
     #[cfg(test)]
     if let Some(override_fn) = picker_override {
         return override_fn(config.clone(), abort.clone()).await;

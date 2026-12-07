@@ -50,6 +50,7 @@ mod credentials;
 mod detail_view;
 mod operator_tools;
 mod remote_session;
+mod resume_candidates;
 
 #[cfg(test)]
 mod tests;

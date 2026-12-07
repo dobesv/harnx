@@ -120,6 +120,7 @@ pub(super) async fn open_session_picker_and_select(tui: &mut Tui, target_session
         origin_agent: Some("test-agent".to_string()),
         origin_session: active_session_id(tui),
         error: None,
+        match_context: None,
     });
     send_key(tui, KeyCode::Enter, KeyModifiers::NONE).await;
 }
@@ -902,6 +903,7 @@ pub(super) fn archive_session_picker(target_session: &str, origin_session: &str)
         origin_agent: Some("archive".to_string()),
         origin_session: Some(origin_session.to_string()),
         error: None,
+        match_context: None,
     }
 }
 

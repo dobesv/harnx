@@ -632,6 +632,7 @@ async fn nats_background_mark_read_target_switch_while_pending_marks_captured_se
         origin_agent: Some(AGENT_NAME.to_string()),
         origin_session: Some(session_a.clone()),
         error: None,
+        match_context: None,
     });
     dispatch_key_unblocked(
         &mut harness,
