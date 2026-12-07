@@ -619,6 +619,29 @@ class ReviewStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewer name"):
             review.validate({**data, "results": [{"coverage": [], "findings": []}]})
 
+    def test_record_validate_rejects_findings_saved_before_the_current_snapshot(self):
+        self.write("module/a.py", "changed\n")
+        self.write("other/b.py", "changed\n")
+        data = self.planned_data()
+        stale, fresh = data["results"][0]["reviewer"], data["results"][1]["reviewer"]
+        notes = self.record_notes(data)
+        # The plans server writes RFC 3339 with up to nine fractional digits.
+        written = {"review-snapshot": "2026-12-06T20:00:00.000000005+00:00",
+                   "findings-" + stale: "2026-12-06T19:59:59.999999999+00:00",
+                   "findings-" + fresh: "2026-12-06T20:00:01Z"}
+        summary = review.record_validate({"notes": notes, "written": written})["summary"]
+        [invalid] = summary["invalid_results"]
+        self.assertEqual(invalid["reviewer"], stale)
+        self.assertIn("written before the current review-snapshot", invalid["problem"])
+        self.assertEqual(summary["state"], "partial")
+        self.assertIn(stale, {gap["reviewer"] for gap in summary["gaps"]})
+        self.assertNotIn(fresh, {gap["reviewer"] for gap in summary["gaps"]})
+        written["findings-" + stale] = "2026-12-06T20:05:00+00:00"
+        self.assertEqual(review.record_validate({"notes": notes, "written": written})["summary"]["state"],
+                         "complete")
+        with self.assertRaisesRegex(ValueError, "unreadable write time"):
+            review.record_validate({"notes": notes, "written": {**written, "review-snapshot": "yesterday"}})
+
     def test_final_record_returns_the_review_artifact_with_judge_verdicts(self):
         self.write("code.py", "def run():\n    return 2\n")
         data = self.data()
