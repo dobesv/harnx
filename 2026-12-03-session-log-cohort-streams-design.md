@@ -1,0 +1,343 @@
+# Session logs in cohort streams
+
+Design for [#3250](https://github.com/dobesv/harnx/issues/3250). Status: draft for review, 2026-12-03.
+
+## Why
+
+Every session has its own JetStream stream, `SESSION_<sha256(storage key)>`. Staging holds about
+15,000 of them at R3, and each replicated stream is its own Raft group whether or not anything is
+being written to it. Measured on 2026-12-03:
+
+- 11,400 streams on each of the three original NATS servers, 5,800 on the two newer ones.
+- 5.2–7.5 GiB resident and 1.3–2.6 cores per loaded server, with about 55 consumers in the whole
+  cluster. The cost is the streams.
+- The streams are small: about 200 messages and 1.6 MB each. The cluster writes about 2 session-log
+  messages a second.
+- The 14-day session GC holds the count steady at roughly 1,000 new sessions a day.
+
+The staging manifests already work around the count: `minReadySeconds: 300`, a 60 s route write
+deadline so a restarted server can catch up, and a scale-down block because a node move makes
+thousands of streams elect leaders and stalls harnx for minutes.
+
+## Goals
+
+- Cut the number of session-log streams by more than an order of magnitude at the current session
+  volume. The target is hundreds, not thousands.
+- Every session stays at the cluster's configured replica count, idle or not, so a single NATS
+  server restart or crash never makes a session unavailable.
+- A fault in one stream affects a small, nameable set of sessions (about 1–2% at worst).
+- Code above `NatsSessionLog` keeps seeing what it sees today: entry numbers that start at 1 and
+  increase by 1 within a session.
+
+## Non-goals
+
+- Cold storage outside NATS (S3 and the like), or longer retention.
+- Changing the KV buckets, the attachment store, the invocation journal or the activation streams.
+- Converting existing sessions. They stay on their old streams until they expire.
+- Faster transcript reads. A read may cost the same number of round trips as today.
+
+## Anti-goals
+
+- No session may read or write another session's entries, including through a by-number read such
+  as the history tool's continuation selector.
+- No lower replica count for idle sessions.
+- No silent split, where two supported binaries write the same session to different places.
+
+## Constraints found in the code
+
+- Nearly all access goes through `NatsSessionLog` (`crates/harnx-runtime/src/nats_session_log.rs`,
+  about 80 constructor call sites). Nine other places touch the stream directly; they are listed
+  under "Code that changes".
+- Several places assume entry numbers are contiguous within a session:
+  `nats_session/fixed_admission/ticket.rs` (the prompt must be at `predecessor + 1`),
+  `async_session/observation/snapshot.rs` (any jump is a gap), `observation/output.rs` (the last 32
+  rows are the last 32 numbers), `transcript_view/kept_count.rs`, and `Session::next_seq()`. About
+  116 test assertions use literal entry numbers. This rules out exposing raw stream sequences from a
+  shared stream.
+- "The stream exists" stands in for "the session has a log" in the creation claim
+  (`nats_session/metadata.rs::transcript_exists`), in open-existing-only appends (`Cancel`,
+  `CompactRequest`, fixed admission) and in the deletion cascade, which deletes the stream first so
+  nothing can append meanwhile.
+- The dedup window is per stream today, so several `Nats-Msg-Id` values are only unique within one
+  session: the client-supplied A2A `messageId`, `prompt-stop:{seq}`, `invocation-stop:{id}`, the
+  timing notice ids and others.
+- `sessions.<key>.events` and `sessions.<key>.control` are core NATS subjects in the same
+  namespace as today's log subject `sessions.<key>.log`.
+- `SessionMetadata` denies unknown fields, so an older binary fails to read any record that
+  carries a new typed field.
+- The NATS server used locally and in tests is 2.11.6; staging runs 2.15. async-nats is 0.53.
+
+## Approaches considered
+
+1. **Cohort streams by agent and creation date (chosen).** One stream per agent per UTC day. With
+   30–50 agents active a day and 14-day retention that is about 560 streams, each server hosting
+   about 340. The busiest agent produces about 20% of output tokens, so the largest stream holds an
+   estimated 200 sessions. When a day's sessions have all expired the stream is deleted whole, old
+   days go quiet, and `nats stream ls` reads as a per-agent, per-day storage report. The cost is a
+   lookup, because the creation date isn't derivable from the session key.
+2. **Fixed hash shards.** 16 or 256 streams keyed by the first hex characters of the storage key.
+   No lookup, but the streams live forever, every session delete is an interior purge, and a
+   stream's contents mean nothing to an operator. Changing the count later needs a migration.
+3. **Archive idle sessions.** Keep one stream per session while it is active, and freeze idle ones
+   into an object. Inside NATS the archive is itself one shared stream holding most of the data, so
+   it combines sessions anyway, and it adds a freeze/thaw state machine that races with appends
+   that hold no lease.
+4. **Drop idle streams to R1.** Removes the Raft group with no data movement, but an idle session
+   is unavailable while its one server restarts and can't be resumed until it returns. Rejected
+   against the second goal.
+
+Within the chosen approach, three ways to number entries were considered:
+
+- **One subject per entry (chosen).** The entry number is the last subject token. An entry is
+  addressable by number in one request and the tail is one request.
+- **One subject per session, raw stream sequences as entry numbers.** Rejected: the numbers become
+  sparse, which breaks the contiguity assumptions above, and a by-number read could return another
+  session's message unless every reader checks the subject.
+- **One subject per session, entry number in a header.** Keeps subject counts low but needs a
+  position cache to find entry `n`. This is the fallback if per-entry subjects cost too much memory
+  (see "Unverified").
+
+## Design
+
+### Layout
+
+| Thing | Value |
+| --- | --- |
+| Stream name | `SESSIONS_<yyyymmdd>_<label>`, for example `SESSIONS_20261203_pantheon__atlas` |
+| Stream subjects | `slog.<yyyymmdd>.<label>.*.*` |
+| Entry subject | `slog.<yyyymmdd>.<label>.<storage key>.<n>`, `n` counting from 1 |
+| Stream config | Limits retention, file storage, 120 s duplicate window, the cluster's `replicas`, no `max_age`, description naming the agent and date |
+
+`<yyyymmdd>` is the UTC date of the session's `created_at`. `<label>` is the agent name lowercased
+with `/` replaced by `__`. Agent names must match `[A-Za-z0-9_/-]+` (the rule already in
+`cid_url.rs::validate_agent_name`) and fit a length limit; the function that builds the stream name
+rejects anything else, so a bad name fails at session creation with a clear error.
+
+Sessions with no agent name use the label `inline`. They are a supported path today, not only an
+internal one: `SessionInitializer::from_config` and `named_from_config` produce an inline session
+whenever the CLI, TUI or serve starts a NATS session without a named agent, and
+`tool_reservation_client.rs` creates one for `harnx call tool` and `harnx-mcp-server`. Making them
+an error is a separate change.
+
+The label doesn't have to be unique per agent. Two agents whose labels collide (`Alpha` and `alpha`,
+or `a/_b` and `a_/b`) share a stream, which is harmless: the storage key in the subject keeps their
+sessions apart, and nothing decodes the label. Lowercasing exists because JetStream uses the stream
+name as a directory name and macOS filesystems fold case.
+
+The `slog.` prefix is new so that no stream subject overlaps the core subjects under `sessions.`.
+
+### Where a session's log lives
+
+The session's canonical metadata record (`sessions/<storage key>/meta` in the `harnx_sessions` KV
+bucket, which already holds every session's identity and settings) records the log location in a
+new reserved extension, `dev.harnx.session_log`: the stream name, the subject prefix up to and
+including the storage key, and the incarnation token. `SessionMetadata::new` sets it from the agent
+name and `created_at` when the creation switch is on (see Rollout). A record without the extension
+is a legacy session on `SESSION_<hash>`.
+
+The namespace joins the reserved list in `validate_mutable_namespace`, so the generic extension
+APIs can't replace or delete it, and it gets its own typed accessor like
+`dev.harnx.session_properties`.
+
+An extension, not a typed field: `SessionMetadataStore::list()` fails on the first record it can't
+decode, so a typed field would break session listing and retention GC in any older binary on the
+same broker. The staged rollout below is what keeps an older binary from mistaking a cohort session
+for an empty legacy one.
+
+`NatsSessionLog` resolves the location itself, so its call sites don't change:
+
+- It reads `sessions/<key>/meta` from the KV leader on first use and caches the location per
+  process.
+- Before it reports a cohort log as empty, or writes entry 1, it reads the metadata again. A
+  session that was deleted and created again on a later date has a new location, and a stale cached
+  one must not be written to.
+- No metadata record, or a record without the extension: use the legacy stream, exactly as today.
+
+### Appending
+
+To append after entry `n`, publish to `<prefix>.<n+1>` with:
+
+- `Nats-Expected-Last-Subject-Sequence`: the stream sequence of entry `n`, or 0 when the log is
+  empty.
+- `Nats-Expected-Last-Subject-Sequence-Subject`: `<prefix>.*`.
+- `Nats-Msg-Id`: `<storage key>:<incarnation>:<the caller's id>`. The incarnation is a random token
+  minted with the log location and stored beside it.
+
+The server accepts the publish only if the newest message under `<prefix>.*` is still entry `n`.
+That is the same guarantee today's stream-wide `Nats-Expected-Last-Sequence` gives, scoped to one
+session: it rejects an append when another writer got there first, and when the log was purged.
+A rejection maps to the existing `FencedAppend::Conflict`, with the entries after `n`.
+
+Details:
+
+- The writer needs the stream sequence of entry `n`. It has it from the tail read or the previous
+  publish ack; otherwise one tail read fetches it. If the tail turns out to be past `n`, that is a
+  conflict. If it is before `n`, that is a conflict with no entries, as today.
+- Appends with no expected tail read the tail, publish against it, and retry on conflict. They can
+  no longer be blind publishes, because the entry number has to be chosen.
+- When the server answers a publish as a duplicate, its ack carries the original message's stream
+  sequence. Read that message and take the entry number from its subject.
+- Prefixing every `Nats-Msg-Id` with the storage key, in `NatsSessionLog`, fixes all the ids that
+  are only unique within a session.
+- A session deleted and created again on the same UTC day gets the same stream and prefix, and the
+  stream's 120 s duplicate window outlives the deletion. The incarnation token keeps a deterministic
+  id such as `prompt-stop:{seq}` from being answered as a duplicate of the deleted session's
+  message. The prefix itself is reused: it is empty after the purge.
+- `backend.rs` keeps its per-session append queue and retry bound. The expected tail it seeds from
+  `NatsEventSink` must be the session's tail, not the stream's `last_sequence`.
+
+### Reading
+
+| Read | How |
+| --- | --- |
+| Tail | `STREAM.MSG.GET` with `last_by_subj: <prefix>.*`; the entry number is the last subject token |
+| Entry `n` | `STREAM.MSG.GET` with `last_by_subj: <prefix>.<n>` |
+| All entries, or entries after `n` | Find the stream sequence to start from (1, or entry `n+1`'s), then walk with `next_by_subj: <prefix>.*` |
+| Follow (`session_watcher.rs`) | Ordered consumer with `filter_subject: <prefix>.*`, starting after the cursor entry's stream sequence |
+| Advisory `after_seq` (`nats_event_sink.rs`) | The session's tail entry number |
+
+All of these are leader reads, as today. Every read takes the entry number from the subject and
+never returns a message whose subject is outside `<prefix>.`.
+
+The legacy layout keeps today's code: stream sequence is the entry number.
+
+### Creating and deleting
+
+- **Stream creation.** A creation-capable handle gets or creates the stream named in the metadata.
+  The config is derived from the name, so any process can recreate a missing stream.
+- **Empty log.** A cohort session with metadata and no entries is a valid state (a reserved session
+  that hasn't had its first prompt). The explicit empty-stream bootstraps in
+  `nats_session.rs::open_explicit_transcript`, `tool_reservation_client.rs`, `operator_tools/cli.rs`
+  and `harnx-a2a-server/src/runner/admission.rs` reduce to ensuring the stream exists.
+- **Creation claim.** The claim probe (`nats_session/metadata.rs`) checks for entries under the
+  prefix the new session would get. Entries with no metadata still mean `Orphaned`.
+- **Deleting a session.** The cascade keeps its order with two changes:
+  1. First, mark the metadata's log location as closed with a compare-and-swap, and carry the new
+     revision forward as the one the final purge is conditioned on. A closed location refuses
+     appends, including first appends, and reads report the transcript as deleted. This replaces
+     "delete the stream first so nothing can append", and it keeps fixed admission failing closed
+     between the purge and the final metadata purge.
+  2. Where the cascade deleted the stream, purge `<prefix>.*` instead. Never pass a `seq` with the
+     filter: `docs/a2a-operations.md` records NATS 2.11.6 treating a filtered purge at `seq=1` as a
+     full purge.
+- **Deleting a stream.** The hourly GC deletes a `SESSIONS_` stream when its date is at least two
+  days old, it holds no messages, and no metadata record references it. New locations are only
+  ever minted for the current date, so no writer can target such a stream.
+
+### GC, stats and CLI
+
+- **Orphans.** In a cohort stream an orphan is a prefix with entries whose storage key has no
+  metadata, or whose metadata names a different prefix. The hourly sweep and
+  `harnx list orphan-streams` list prefixes per stream with a `STREAM.INFO` subjects filter and
+  apply the existing guards (leases, unresolved A2A tasks, retention age from the tail entry's
+  timestamp). The legacy `SESSION_` sweep stays until legacy streams are gone.
+- **Stats.** NATS reports message counts per subject but not bytes. Per session, report the stream
+  name, the entry count (the tail's number), and the last write (the tail's timestamp). Report bytes
+  per stream. A single-session detail view may sum bytes by walking the log. The manual cleanup
+  preview reports entries, not bytes, for cohort sessions.
+- **Report shapes.** `SessionStreamSummary`, `SessionStreamTotals` and the orphan report need
+  fields for the cohort layout. Their legacy fields stay while legacy streams exist.
+
+### Rollout
+
+Four releases, each deployed everywhere before the next:
+
+1. **Understands both, creates legacy.** All the code in this design, with a creation switch that
+   is off. Every binary can read, append to, delete, sweep and report cohort sessions, but none
+   creates one outside tests. Because nothing creates cohort sessions yet, this release can be
+   built and merged as several pull requests, one at a time.
+2. **Creates cohort.** The switch turns on. New sessions use cohort streams; existing ones stay on
+   `SESSION_<hash>` and expire through the retention GC. Rolling back to release 1 is safe, since
+   it handles the cohort sessions that already exist.
+3. **Stops reading legacy, sweeps it.** At least one retention window (14 days in staging) after
+   release 2. Legacy log reading and writing is removed. A sweeper deletes the remaining
+   `SESSION_` streams and their sessions' other state.
+4. **No legacy knowledge.** The sweeper and the rest of the legacy code are removed.
+
+Retention counts from a session's last activity, so a session that is still being used when
+release 3 arrives is still on its legacy stream and release 3 deletes it. Release 3 should print
+how many such sessions exist before it deletes them. Copying them into cohort streams instead is
+possible (legacy sequences are already dense) but is not planned.
+
+A binary older than release 1 sees a cohort session as empty and would write a legacy copy of its
+log if it prompted it. Don't run one against a broker after release 2.
+
+Other rollout work:
+
+- The staging manifest comments about per-stream memory and catch-up, and the NATS permission
+  sample (`sessions.*.log`), need updating. The first is in the k8s-manifests repo.
+- The change needs a changeset and updates to `docs/nats/{storage,retention,failover,recovery,latency}.md`,
+  `docs/development/{sessions,identity-and-storage}.md`, `docs/a2a-operations.md`,
+  `docs/cli/storage.md`, `crates/harnx-worker/README.md` and `crates/harnx-serve/docs/identity.md`.
+
+## Code that changes
+
+Beyond `nats_session_log.rs` and `nats_session_log/window.rs`:
+
+| File | What it assumes today |
+| --- | --- |
+| `nats_session_metadata/model.rs`, `initializer.rs` | No log location on the record |
+| `nats_event_sink.rs` (`create`, `LiveSeq`) | Stream `last_sequence` is the session tail |
+| `nats_worker/session_watcher.rs` | The consumer is on the session's own stream |
+| `nats_session/metadata.rs` | A stream existing means a transcript exists |
+| `nats_admin.rs` (`delete_session_stream`, `delete_session_state`) | Deleting the stream deletes the log and fences writers |
+| `session_stream_orphans.rs`, `session_stream_gc.rs`, `harnx/src/orphan_streams_cmd.rs` | One `SESSION_` stream per session; stream age is session age |
+| `session_stats/{snapshot,aggregate,detail,report}.rs`, `harnx/src/session_stats_render.rs` | Stream bytes, messages and sequence range are the session's |
+| `manual_session_cleanup/candidate.rs`, `report.rs` | Stream bytes are the session's size |
+| `nats_session_log.rs::load_events_latest_required_async` and its fixed-admission callers | An empty stream with an advanced sequence means the log was removed |
+| `config/remote_session_ops.rs::is_stream_advanced_error` | Classifies conflicts by error text; should use the typed `is_sequence_conflict` |
+
+Eight test files create `SESSION_` streams directly (13 calls), and about 33 reference the stream
+or subject helpers.
+
+## Unverified
+
+None of this has been tested. A spike script exists at
+`/tmp/claude-1000/s/437083021375/scratchpad/spike/spike.sh` (written for an earlier subject layout;
+not run). The first implementation step settles these as throwaway tests on the repo's NATS test
+harness, against NATS 2.11.6 and 2.15. A local synthetic run is enough to decide; staging confirms
+after rollout.
+
+1. `Nats-Expected-Last-Subject-Sequence-Subject` with a wildcard: that it checks the newest message
+   under the filter, accepts 0 for an empty filter, rejects after a purge, which error code it
+   returns (10071 or 10164) and how async-nats 0.53 maps it.
+   - Works on both versions: proceed.
+   - Works on 2.15 only: raise the minimum NATS version for local use and CI, and say so in the
+     changeset.
+   - Doesn't work as described on 2.15: use the fallback layout (one subject per session, entry
+     number in a header).
+2. Whether the server checks `Nats-Msg-Id` duplicates before the expected-sequence headers. The
+   lost-ack retry relies on the same order it relies on today. If the order differs for the
+   per-subject check, handle a conflict on retry by looking for the caller's own entry, as
+   `prompt_append.rs` already does.
+3. Memory and restart time on a three-node 2.15 cluster holding 500 R3 streams, 15,000 sessions and
+   2.5 million entries. Small payloads are fine; the question is the subject count.
+   - Pass: under 2 GiB resident per server once settled (today's servers hold 5.2–7.5 GiB), and one
+     restarted server healthy again within 60 seconds.
+   - Fail: use the fallback layout.
+   The invocation journal already keeps a subject per tool call in one stream, which suggests the
+   subject count is tolerable, but it hasn't been measured.
+4. How NATS handles a damaged block in one replica of a shared stream, and how quickly a filtered
+   purge returns disk space. These inform the operations docs. If a damaged block makes the whole
+   stream unreadable with two healthy replicas left, stop and bring it back for a decision.
+
+## Decided with the developer
+
+- Combine sessions into shared streams, grouped by agent and creation date.
+- Idle sessions keep full replication; no R1 for idle streams.
+- Agent names map to stream names by forbidding special characters and replacing `/` with `__`,
+  not by hashing or escaping.
+- A staged rollout over four releases, as above.
+- Sessions with no agent name go under `inline`; it doesn't matter much.
+
+## Left to the builder
+
+- The field name and shape for the log location, and how "closed" is represented.
+- The location cache (size, eviction) and whether full reads walk or fetch entries by number
+  concurrently.
+- How to list prefixes in a stream efficiently for the orphan sweep and stats.
+- The agent-name length limit.
+- The form of the creation switch (config key, environment variable or both) and its name.
+- How to split release 1 into pull requests. All of it has to be merged and deployed before the
+  switch turns on, including the GC, stats and CLI changes: nothing deletes empty cohort streams or
+  sweeps cohort orphans without them.
