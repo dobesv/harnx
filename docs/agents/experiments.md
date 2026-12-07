@@ -109,7 +109,7 @@ Harnx stores experiment state under the internal key `_experiment` inside `dev.h
 No new top-level metadata schema field is added. `_experiment` appears in existing property projections:
 
 - **`harnx_read_session_meta`**: Returned under `properties._experiment`.
-- **`session_load`**: Returned under `metadata.properties._experiment` when it fits the `min(4096 bytes, read.max_output_bytes / 4)` metadata allowance. A larger `read.max_output_bytes` helps only when the budget is below 16384 bytes, so its quarter is under the 4096-byte cap; the default 131072-byte budget already reaches the cap. If properties are still truncated, read `_experiment` through `harnx_read_session_meta` or `harnx info session --format json` instead.
+- **`session_load`**: Returned under `metadata.properties._experiment` when it fits the `min(4096 bytes, read.max_output_bytes / 4)` metadata allowance. A larger `read.max_output_bytes` helps only when the budget is below 16384 bytes, so its quarter is under the 4096-byte cap; the default 131072-byte budget already reaches the cap. If properties are still truncated, read `_experiment` with `harnx info session <agent-name> <session-id> --format json` instead.
 - **HTTP redacted metadata and `harnx info session --format json`**: Returned under `extensions["dev.harnx.session_properties"]["_experiment"]`.
 
 ### OpenTelemetry Attributes

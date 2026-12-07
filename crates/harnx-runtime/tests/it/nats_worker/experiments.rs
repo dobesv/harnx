@@ -292,12 +292,17 @@ fn control_listener_absent(reply: Result<()>) -> Result<bool> {
         Ok(()) => Ok(false), // An ACK still proves a live listener; keep polling.
         // The broker may not have processed the listener's unsubscribe yet, so
         // a silent request is not yet proof of absence. The caller's overall
-        // deadline bounds the polling.
+        // deadline bounds the polling. `request_control_command` wraps the
+        // request in `tokio::time::timeout`, whose `Elapsed` usually fires
+        // before async-nats' own (longer) request timeout.
         Err(error)
             if error.chain().any(|cause| {
-                cause
-                    .downcast_ref::<async_nats::RequestError>()
-                    .is_some_and(|request| request.kind() == async_nats::RequestErrorKind::TimedOut)
+                cause.is::<tokio::time::error::Elapsed>()
+                    || cause
+                        .downcast_ref::<async_nats::RequestError>()
+                        .is_some_and(|request| {
+                            request.kind() == async_nats::RequestErrorKind::TimedOut
+                        })
             }) =>
         {
             Ok(false)
@@ -327,6 +332,20 @@ fn experiment_control_absence_requires_typed_no_responders() {
     );
     let timeout = async_nats::RequestError::from(async_nats::RequestErrorKind::TimedOut);
     assert!(!control_listener_absent(Err(timeout.into())).unwrap());
+    let elapsed = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::ZERO, std::future::pending::<()>()).await
+        })
+        .unwrap_err();
+    assert!(
+        !control_listener_absent(Err(anyhow::Error::new(elapsed)
+            .context("timed out waiting for session control acknowledgement")))
+        .unwrap(),
+        "the outer tokio timeout must keep polling, not abort"
+    );
     assert!(
         control_listener_absent(Err(anyhow::anyhow!("transport failure: NoResponders"))).is_err()
     );
@@ -503,7 +522,8 @@ async fn experiment_post_control_enrollment_write_failure_stops_listener_release
         after_preparation_cleanup: Some(Arc::clone(&after_cleanup)),
         ..Default::default()
     });
-    let Some(fixture) = ExperimentWorkerFixture::start("worker-exp-store-write", faults).await?
+    let Some(fixture) =
+        ExperimentWorkerFixture::start_pause_safe("worker-exp-store-write", faults).await?
     else {
         return Ok(());
     };

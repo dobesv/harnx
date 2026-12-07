@@ -98,8 +98,10 @@ worker-resolved defaults are never disclosed. The read happens only after namesp
 prompt-binding validation, and it is pure: loading never creates, activates, resumes, or repairs
 the child, and a child edit made after the prompt being inspected still shows up — metadata is
 current session state, not a snapshot of that prompt's turn. (Because `metadata` is bounded by
-`min(4096 bytes, read.max_output_bytes / 4)`, pass a larger `read.max_output_bytes` if `properties._experiment`
-is omitted due to truncation.)
+`min(4096 bytes, read.max_output_bytes / 4)`, a larger `read.max_output_bytes` helps only when the
+budget is below 16384 bytes, so its quarter is under the 4096-byte cap; the default 131072-byte
+budget already reaches the cap. If `properties._experiment` is still omitted due to truncation, read
+it with `harnx info session <agent-name> <session-id> --format json` instead.)
 
 Variables are **opt-in**: by default no variable values or previews appear. Pass
 `include_variables: true` to get `metadata.variables`, a key-sorted object of bounded previews
