@@ -906,8 +906,14 @@ fn normalize_invocation_parent(invocation: &mut ToolInvocation) -> Result<(), To
                     .and_then(Value::as_str),
             )?;
         }
+        // A blank transport scope means "absent"; inserting it would make the
+        // handler's own parent check reject the trusted parent.
         if let (Some(parent), Some(object)) = (
-            invocation.context.invoking_session_id.clone(),
+            invocation
+                .context
+                .invoking_session_id
+                .clone()
+                .filter(|parent| !parent.trim().is_empty()),
             invocation.args.as_object_mut(),
         ) {
             object.insert(
@@ -1553,6 +1559,43 @@ fn standalone_context() -> ToolInvocationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_transport_scope_is_not_reinserted_as_parent_argument() {
+        let context = ToolInvocationContext {
+            call_id: "blank-scope".into(),
+            invoking_session_id: Some("  ".into()),
+            invoking_session: Some(harnx_toolset::SessionRef {
+                agent: Some("parent-agent".into()),
+                session_id: "parent".into(),
+            }),
+            ..Default::default()
+        };
+        let trusted = harnx_core::session_identity::session_key(Some("parent-agent"), "parent");
+        for tool in [SUBAGENT_SESSION_NEW_TOOL, SUBAGENT_SESSION_PROMPT_TOOL] {
+            let mut invocation = ToolInvocation {
+                tool: tool.into(),
+                args: json!({}),
+                context: context.clone(),
+                cancel: CancellationToken::new(),
+            };
+            normalize_invocation_parent(&mut invocation).unwrap();
+            assert!(
+                invocation.args.get("__harnx_parent_session_id").is_none(),
+                "{tool}: blank scope must not be inserted: {}",
+                invocation.args
+            );
+            let supplied = invocation
+                .args
+                .get("__harnx_parent_session_id")
+                .and_then(Value::as_str);
+            assert_eq!(
+                checked_parent_scope(&invocation.context, supplied).unwrap(),
+                Some(trusted.clone()),
+                "{tool}: handler resolves the trusted parent"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn child_without_parent_identity_uses_worker_route_default() {

@@ -1,6 +1,6 @@
 //! One committed treatment shared by service demand and session execution.
 
-use super::daemon::{install_loaded_session_agent, load_session_agent};
+use super::daemon::{install_loaded_session_agent, load_session_agent, rebind_session_variables};
 use crate::config::{ConfigLock, GlobalConfig, ToolServerConfig};
 use crate::nats_session_metadata::{
     experiment_state, ExperimentArm, ExperimentState, SessionMetadata, SessionMetadataStore,
@@ -64,7 +64,7 @@ pub(super) async fn prepare_activation_agent(
         }
     }
     let agent_setup = baseline
-        .and_then(|agent| install_loaded_session_agent(&per_session, &metadata, agent))
+        .and_then(|agent| install_settled_agent(&per_session, &metadata, agent))
         .and_then(|()| {
             super::daemon_session_exec::ensure_named_agent_has_model(&per_session, &metadata)
         });
@@ -73,4 +73,16 @@ pub(super) async fn prepare_activation_agent(
         per_session,
         agent_setup,
     })
+}
+
+/// Settlement returns the latest metadata, which a concurrent child-metadata
+/// patch may have changed since the baseline load. Rebind variable values to
+/// it but keep the loaded definition, so demand and execution share one shape.
+pub(super) fn install_settled_agent(
+    per_session: &GlobalConfig,
+    metadata: &SessionMetadata,
+    mut agent: crate::config::Agent,
+) -> Result<()> {
+    rebind_session_variables(&mut agent, &metadata.variables)?;
+    install_loaded_session_agent(per_session, metadata, agent)
 }

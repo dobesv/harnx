@@ -46,8 +46,9 @@ pub(super) fn put_experiment_state(
 impl super::SessionMetadataStore {
     /// Commit a first-activation candidate only while eligibility is pending.
     /// The caller samples once, outside CAS retries, and uses the returned winner.
-    /// Live lease ownership is revalidated before every write, retaining the metadata
-    /// fence and revision CAS. Lease loss after that check is not atomically excluded.
+    /// Live lease ownership is revalidated before every publish, including a
+    /// transport resend at an unchanged revision, retaining the metadata fence
+    /// and revision CAS. Lease loss after that check is not atomically excluded.
     pub async fn settle_pending_experiment(
         &self,
         session_id: &str,

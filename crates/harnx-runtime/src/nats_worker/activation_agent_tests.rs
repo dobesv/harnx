@@ -332,3 +332,103 @@ async fn nats_experiment_lost_lease_before_successor_metadata_write_cannot_enrol
         successor.release().await.unwrap();
     }
 }
+
+const REQUIRED_BY_VARIANT: &str = "---\nmodel: openai:test-model\nvariables:\n  - name: color\n    description: Color\nexperiment:\n  label: trial\n  patches: '.variables = [{name: \"color\", description: \"Color\", default: \"teal\"}]'\n---\ncolor={{ color }}\n";
+
+/// A required variable the baseline cannot supply must not block enrollment:
+/// loading leaves it unresolved, the pending session settles, and only the
+/// final composed treatment is validated, so the variant can supply it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_experiment_variant_supplies_required_variable_missing_from_baseline() {
+    harnx_core::require_nextest();
+    let _env = crate::test_environment::env_lock_async().await;
+    let fixture = AgentFixture::open(REQUIRED_BY_VARIANT);
+    let (store, _server, _dir, url) = broker().await;
+    let session = |id: &str| {
+        SessionMetadata::new(
+            id,
+            SessionInitializer::named("tailored", Default::default()),
+        )
+    };
+
+    let pending = session("required-pending");
+    let key = pending.storage_key();
+    store.create(&pending).await.unwrap().unwrap();
+    let lease = acquire_lease(&url, &key, "pending-worker").await;
+    let prepared = prepare_activation_agent(&fixture.global(), &store, &key, &lease)
+        .await
+        .unwrap();
+    let state = experiment_state(&prepared.metadata).unwrap();
+    assert!(
+        matches!(&state, Some(ExperimentState::Assigned { label, .. }) if label == "trial"),
+        "missing baseline value must not leave the session pending: {state:?}"
+    );
+    assert_eq!(
+        prepared.agent_setup.is_ok(),
+        state == Some(assigned(ExperimentArm::Variant)),
+        "only the variant can satisfy the required variable"
+    );
+
+    for (id, arm) in [
+        ("required-variant", ExperimentArm::Variant),
+        ("required-baseline", ExperimentArm::Baseline),
+    ] {
+        let metadata = session(id);
+        let key = metadata.storage_key();
+        store.create(&metadata).await.unwrap().unwrap();
+        let lease = acquire_lease(&url, &key, id).await;
+        store
+            .settle_pending_experiment(&key, &lease, assigned(arm))
+            .await
+            .unwrap();
+        let prepared = prepare_activation_agent(&fixture.global(), &store, &key, &lease)
+            .await
+            .unwrap();
+        match arm {
+            ExperimentArm::Variant => {
+                prepared.agent_setup.unwrap();
+                let cfg = prepared.per_session.read();
+                let agent = cfg.agent.as_ref().unwrap();
+                assert_eq!(
+                    agent.interpolated_instructions().unwrap().trim(),
+                    "color=teal"
+                );
+            }
+            ExperimentArm::Baseline => {
+                let error = format!("{:#}", prepared.agent_setup.unwrap_err());
+                assert!(error.contains("required"), "{error}");
+            }
+        }
+    }
+}
+
+/// Settlement can return metadata newer than the read used to load the
+/// baseline. The treatment must use the settled variable values while keeping
+/// the already-loaded definition.
+#[test]
+fn settled_metadata_variables_rebind_loaded_agent_without_reloading_definition() {
+    harnx_core::require_nextest();
+    let _env = crate::test_environment::env_lock();
+    let fixture = AgentFixture::open(
+        "---\nmodel: openai:test-model\nvariables:\n  - name: color\n    description: Color\n---\ncolor={{ color }}\n",
+    );
+    let config = fixture.global();
+    let mut loaded_from = fixture.metadata(&UserPrincipals::default());
+    loaded_from.variables.insert("color".into(), "blue".into());
+    let loaded = super::daemon::load_session_agent(&config, &loaded_from).unwrap();
+    // A definition edit after the load must not leak into this activation.
+    std::fs::write(
+        crate::config::Config::agent_file("tailored"),
+        "---\nmodel: openai:test-model\n---\nreloaded\n",
+    )
+    .unwrap();
+    let mut settled = loaded_from.clone();
+    settled.variables.insert("color".into(), "green".into());
+    super::activation_agent::install_settled_agent(&config, &settled, loaded).unwrap();
+    let cfg = config.read();
+    let agent = cfg.agent.as_ref().unwrap();
+    assert_eq!(
+        agent.interpolated_instructions().unwrap().trim(),
+        "color=green"
+    );
+}

@@ -167,7 +167,8 @@ impl SessionMetadataStore {
             .await
     }
 
-    /// Recheck external write authority immediately before every CAS attempt.
+    /// Recheck external write authority immediately before every publish: each
+    /// CAS attempt and each same-revision transport resend inside `cas::update`.
     /// This is separate from the metadata fence and is not a cross-bucket transaction.
     pub(in crate::nats_session_metadata) async fn patch_guarded_if_changed_checked<F, C, Fut>(
         &self,
@@ -198,9 +199,8 @@ impl SessionMetadataStore {
             );
             guard.apply_fence(&mut record.metadata);
             record.metadata.validate_storage_key(session_id)?;
-            check().await?;
             match self
-                .update_metadata(&record.metadata, record.revision)
+                .update_metadata_checked(&record.metadata, record.revision, &mut check)
                 .await
             {
                 Ok(revision) => {
@@ -239,6 +239,23 @@ impl SessionMetadataStore {
         metadata: &SessionMetadata,
         revision: u64,
     ) -> Result<u64> {
+        self.update_metadata_checked(metadata, revision, || async { Ok(()) })
+            .await
+    }
+
+    /// [`Self::update_metadata`] with `check` run before every publish,
+    /// including a resend after an ambiguous acknowledgement read back an
+    /// unchanged revision. A check failure is returned unchanged.
+    async fn update_metadata_checked<C, Fut>(
+        &self,
+        metadata: &SessionMetadata,
+        revision: u64,
+        check: C,
+    ) -> Result<u64>
+    where
+        C: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let key = metadata_key(&metadata.storage_key());
         let payload = serde_json::to_vec(metadata).with_context(|| {
             format!(
@@ -246,12 +263,21 @@ impl SessionMetadataStore {
                 metadata.session_id
             )
         })?;
-        harnx_nats_common::cas::update(&self.store, key.clone(), payload.into(), revision)
-            .await
-            .map_err(anyhow::Error::from)
-            .with_context(|| {
-                format!("Failed to CAS-update session metadata '{key}' at revision {revision}")
-            })
+        harnx_nats_common::cas::update_checked(
+            &self.store,
+            key.clone(),
+            payload.into(),
+            revision,
+            check,
+        )
+        .await
+        .map_err(|error| match error {
+            harnx_nats_common::cas::CheckedUpdateError::Check(error) => error,
+            harnx_nats_common::cas::CheckedUpdateError::Update(error) => anyhow::Error::from(error)
+                .context(format!(
+                    "Failed to CAS-update session metadata '{key}' at revision {revision}"
+                )),
+        })
     }
 
     pub(in crate::nats_session_metadata) async fn publish_invalidation(

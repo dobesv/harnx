@@ -120,6 +120,16 @@ impl Fixture {
             .context("child exists")
     }
 
+    /// Every live key in the session metadata bucket.
+    async fn metadata_keys(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut keys = self.toolset.session_metadata.kv_store().keys().await?;
+        let mut all = std::collections::BTreeSet::new();
+        while let Some(key) = keys.next().await {
+            all.insert(key?);
+        }
+        Ok(all)
+    }
+
     async fn invoke_public(
         &self,
         request: &harnx_toolset::ToolRequest,
@@ -425,6 +435,9 @@ async fn nats_experiment_unavailable_or_malformed_parent_fails_actual_new_creati
     let reads = ParentReads::install(&mut fixture, &parent).await?;
     reads.unavailable();
     for generated in [true, false] {
+        // A generated request reserves a timestamp candidate, so checking one
+        // explicit ID is not enough: compare the whole bucket around the attempt.
+        let keys_before = fixture.metadata_keys().await?;
         let mut args = json!({"message":"work"});
         if !generated {
             args["session_id"] = json!("must-not-exist");
@@ -455,6 +468,11 @@ async fn nats_experiment_unavailable_or_malformed_parent_fails_actual_new_creati
             ))
             .await?
             .is_none());
+        assert_eq!(
+            fixture.metadata_keys().await?,
+            keys_before,
+            "failed parent read must not create any child record (generated={generated})"
+        );
     }
     reads.fail.store(false, Ordering::SeqCst);
     let record = fixture
@@ -475,6 +493,7 @@ async fn nats_experiment_unavailable_or_malformed_parent_fails_actual_new_creati
             serde_json::to_vec(&malformed)?.into(),
         )
         .await?;
+    let keys_before = fixture.metadata_keys().await?;
     let request = fixture
         .request(
             "session_send",
@@ -491,6 +510,11 @@ async fn nats_experiment_unavailable_or_malformed_parent_fails_actual_new_creati
     assert!(
         error.to_string().contains("load parent session metadata"),
         "{error}"
+    );
+    assert_eq!(
+        fixture.metadata_keys().await?,
+        keys_before,
+        "malformed parent must not create any child record"
     );
     Ok(())
 }

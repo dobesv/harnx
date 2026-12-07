@@ -100,11 +100,30 @@ struct ExperimentWorkerFixture {
 }
 
 impl ExperimentWorkerFixture {
-    async fn start(worker_id: &str, faults: Arc<ActivationFaults>) -> Result<Self> {
-        require_nextest();
-        let server = common::spawn_nats_server()
-            .await?
-            .expect("nats-server binary required for broker experiment tests");
+    /// `Ok(None)` when `nats-server` is unavailable, so callers skip. Startup
+    /// errors with the binary present still propagate.
+    async fn start(worker_id: &str, faults: Arc<ActivationFaults>) -> Result<Option<Self>> {
+        Self::launch(worker_id, faults, None).await
+    }
+
+    /// Like [`Self::start`], with an activation ack wait longer than any
+    /// pause. Fault tests that hold a delivery across a pause use it so
+    /// JetStream cannot redeliver before the test resumes.
+    async fn start_pause_safe(
+        worker_id: &str,
+        faults: Arc<ActivationFaults>,
+    ) -> Result<Option<Self>> {
+        Self::launch(worker_id, faults, Some(PAUSE_SAFE_ACK_WAIT)).await
+    }
+
+    async fn launch(
+        worker_id: &str,
+        faults: Arc<ActivationFaults>,
+        ack_wait: Option<Duration>,
+    ) -> Result<Option<Self>> {
+        let Some(server) = worker::require_nats_server().await? else {
+            return Ok(None);
+        };
         let root = tempfile::tempdir()?;
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(config_dir.join("clients"))?;
@@ -146,16 +165,19 @@ impl ExperimentWorkerFixture {
         let launcher = Arc::new(RecordingLauncher::default());
         let mut ready = client.subscribe(worker_ready_subject("local")).await?;
         client.flush().await?;
-        let daemon_config = WorkerDaemonConfig::managing("local", worker_id)
+        let mut daemon_config = WorkerDaemonConfig::managing("local", worker_id)
             .with_activation_faults_for_test(faults)
             .with_server_launcher_for_test(launcher.clone());
+        if let Some(ack_wait) = ack_wait {
+            daemon_config = daemon_config.with_activation_ack_wait_for_test(ack_wait);
+        }
         let call_fn = recording_call_fn(Arc::clone(&views));
         let mut daemon = AbortOnDropHandle::new(tokio::spawn(async move {
             run_worker_daemon(config, daemon_config, Some(call_fn), None).await
         }));
         worker::await_worker_ready(&mut daemon, &mut ready).await?;
 
-        Ok(Self {
+        Ok(Some(Self {
             _server: server,
             root,
             _env: env,
@@ -165,7 +187,7 @@ impl ExperimentWorkerFixture {
             views,
             launcher,
             daemon,
-        })
+        }))
     }
 
     fn write_agent(&self, name: &str, body: &str) -> Result<()> {
@@ -195,16 +217,36 @@ impl ExperimentWorkerFixture {
         .await
     }
 
+    /// Write [`TRIAL_AGENT`] as `exp-agent`, open `session_id` on it and
+    /// start a turn there, then wait until the activation holds at
+    /// `after_control` with its control listener answering. Returns the
+    /// running turn and the storage key.
+    async fn spawn_trial_turn_to_control(
+        &self,
+        session_id: &str,
+        after_control: &ActivationPause,
+    ) -> Result<(SpawnedTurn, String)> {
+        self.write_agent("exp-agent", TRIAL_AGENT)?;
+        let session = self.open_session("exp-agent", session_id).await?;
+        let key = harnx_core::session_identity::session_key(Some("exp-agent"), session_id);
+        let turn = spawn_turn(&session, "hello");
+        tokio::time::timeout(CI_SAFE_TIMEOUT, after_control.reached.notified()).await?;
+        assert_control_live(&self.client, &key).await?;
+        Ok((turn, key))
+    }
+
+    /// Stop the worker, then remove its config and state directories, which
+    /// it reads until it exits.
     async fn finish(self) {
         self.daemon.abort();
         let _ = self.daemon.await;
+        self.root.close().expect("remove fixture directory");
     }
 }
 
-fn spawn_turn(
-    session: &NatsSession,
-    prompt: &'static str,
-) -> AbortOnDropHandle<Result<harnx_runtime::nats_session::NatsTurnResult>> {
+type SpawnedTurn = AbortOnDropHandle<Result<harnx_runtime::nats_session::NatsTurnResult>>;
+
+fn spawn_turn(session: &NatsSession, prompt: &'static str) -> SpawnedTurn {
     let session = session.clone();
     AbortOnDropHandle::new(tokio::spawn(async move {
         session
@@ -248,6 +290,18 @@ async fn assert_control_live(client: &async_nats::Client, key: &str) -> Result<(
 fn control_listener_absent(reply: Result<()>) -> Result<bool> {
     match reply {
         Ok(()) => Ok(false), // An ACK still proves a live listener; keep polling.
+        // The broker may not have processed the listener's unsubscribe yet, so
+        // a silent request is not yet proof of absence. The caller's overall
+        // deadline bounds the polling.
+        Err(error)
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<async_nats::RequestError>()
+                    .is_some_and(|request| request.kind() == async_nats::RequestErrorKind::TimedOut)
+            }) =>
+        {
+            Ok(false)
+        }
         Err(error)
             if error.chain().any(|cause| {
                 cause
@@ -272,7 +326,7 @@ fn experiment_control_absence_requires_typed_no_responders() {
             .unwrap()
     );
     let timeout = async_nats::RequestError::from(async_nats::RequestErrorKind::TimedOut);
-    assert!(control_listener_absent(Err(timeout.into())).is_err());
+    assert!(!control_listener_absent(Err(timeout.into())).unwrap());
     assert!(
         control_listener_absent(Err(anyhow::anyhow!("transport failure: NoResponders"))).is_err()
     );
@@ -289,6 +343,27 @@ async fn assert_no_control_listener(client: &async_nats::Client, session_key: &s
     })
     .await
     .context("control listener from failed activation still answers")
+}
+
+/// Longer than every pause window in the fault tests (each wait is bounded by
+/// `CI_SAFE_TIMEOUT`), so JetStream cannot redeliver a held activation.
+const PAUSE_SAFE_ACK_WAIT: Duration = Duration::from_secs(300);
+
+/// The held activation was delivered exactly once so far. Redelivery during a
+/// pause would rerun the failing preparation before the test restores state.
+async fn assert_single_delivery(js: &async_nats::jetstream::Context) -> Result<()> {
+    let stream = js.get_stream("WORK_NOTIFY_local").await?;
+    let mut consumer: async_nats::jetstream::consumer::PullConsumer = stream
+        .get_consumer("workers")
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let info = consumer.info().await?;
+    anyhow::ensure!(
+        info.delivered.consumer_sequence == 1,
+        "activation redelivered during pause: consumer sequence {}",
+        info.delivered.consumer_sequence
+    );
+    Ok(())
 }
 
 async fn assert_lease_released(
@@ -353,16 +428,14 @@ async fn experiment_post_control_metadata_read_failure_stops_listener_releases_l
         after_preparation_cleanup: Some(Arc::clone(&after_cleanup)),
         ..Default::default()
     });
-    let fixture = ExperimentWorkerFixture::start("worker-exp-meta-read", faults).await?;
-    fixture.write_agent("exp-agent", TRIAL_AGENT)?;
-    let session = fixture.open_session("exp-agent", "meta-read-fail").await?;
-    let storage_key =
-        harnx_core::session_identity::session_key(Some("exp-agent"), "meta-read-fail");
-
-    let turn = spawn_turn(&session, "hello");
-
-    tokio::time::timeout(CI_SAFE_TIMEOUT, after_control.reached.notified()).await?;
-    assert_control_live(&fixture.client, &storage_key).await?;
+    let Some(fixture) =
+        ExperimentWorkerFixture::start_pause_safe("worker-exp-meta-read", faults).await?
+    else {
+        return Ok(());
+    };
+    let (turn, storage_key) = fixture
+        .spawn_trial_turn_to_control("meta-read-fail", &after_control)
+        .await?;
 
     fixture
         .store
@@ -389,6 +462,7 @@ async fn experiment_post_control_metadata_read_failure_stops_listener_releases_l
     tokio::time::timeout(CI_SAFE_TIMEOUT, after_cleanup.reached.notified()).await?;
     assert_no_control_listener(&fixture.client, &storage_key).await?;
     assert_lease_released(&fixture.js, &storage_key).await?;
+    assert_single_delivery(&fixture.js).await?;
     assert!(fixture.launcher.started().is_empty());
     assert!(fixture.views.lock().expect("views lock").is_empty());
 
@@ -429,18 +503,13 @@ async fn experiment_post_control_enrollment_write_failure_stops_listener_release
         after_preparation_cleanup: Some(Arc::clone(&after_cleanup)),
         ..Default::default()
     });
-    let fixture = ExperimentWorkerFixture::start("worker-exp-store-write", faults).await?;
-    fixture.write_agent("exp-agent", TRIAL_AGENT)?;
-    let session = fixture
-        .open_session("exp-agent", "enroll-write-fail")
+    let Some(fixture) = ExperimentWorkerFixture::start("worker-exp-store-write", faults).await?
+    else {
+        return Ok(());
+    };
+    let (turn, storage_key) = fixture
+        .spawn_trial_turn_to_control("enroll-write-fail", &after_control)
         .await?;
-    let storage_key =
-        harnx_core::session_identity::session_key(Some("exp-agent"), "enroll-write-fail");
-
-    let turn = spawn_turn(&session, "hello");
-
-    tokio::time::timeout(CI_SAFE_TIMEOUT, after_control.reached.notified()).await?;
-    assert_control_live(&fixture.client, &storage_key).await?;
 
     // Advance committed fence above any worker lease revision so CAS enrollment fails in KV.
     fixture
@@ -480,7 +549,11 @@ async fn experiment_post_control_enrollment_write_failure_stops_listener_release
 /// enrolls on a later activation once the agent definition is valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn experiment_baseline_load_failure_leaves_pending_and_fails_durably() -> Result<()> {
-    let fixture = ExperimentWorkerFixture::start("worker-exp-baseline-err", Arc::default()).await?;
+    let Some(fixture) =
+        ExperimentWorkerFixture::start("worker-exp-baseline-err", Arc::default()).await?
+    else {
+        return Ok(());
+    };
     let session = fixture
         .open_session("missing-agent", "baseline-err")
         .await?;
@@ -517,7 +590,11 @@ async fn experiment_baseline_load_failure_leaves_pending_and_fails_durably() -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn experiment_post_enrollment_setup_failure_retains_assigned_starts_no_servers_and_recovers(
 ) -> Result<()> {
-    let fixture = ExperimentWorkerFixture::start("worker-exp-setup-err", Arc::default()).await?;
+    let Some(fixture) =
+        ExperimentWorkerFixture::start("worker-exp-setup-err", Arc::default()).await?
+    else {
+        return Ok(());
+    };
     fixture.write_agent(
         "broken-setup",
         "---\nmodel: openai:test-model\nuse_tools: [alpha_*]\nexperiment:\n  label: prompt-v2\n  patches: '.instructions = \"variant instructions\"'\npatches:\n  - '.model = \"missing-client:missing-model\"'\n---\nbaseline instructions\n",
@@ -580,7 +657,9 @@ async fn experiment_definition_edit_after_prepare_uses_one_config_then_reloads()
         after_agent_prepare: Some(Arc::clone(&after_prepare)),
         ..Default::default()
     });
-    let fixture = ExperimentWorkerFixture::start("worker-exp-split", faults).await?;
+    let Some(fixture) = ExperimentWorkerFixture::start("worker-exp-split", faults).await? else {
+        return Ok(());
+    };
     fixture.write_agent(
         "split-agent",
         "---\nmodel: openai:test-model\nuse_tools: [alpha_*]\nexperiment:\n  label: prompt-v2\n  patches: '.instructions = (.instructions // .prompt) + \" variant\"'\n---\nv1 baseline\n",
@@ -675,13 +754,14 @@ async fn experiment_post_control_enrollment_kv_rejection_never_executes_uncommit
         after_preparation_cleanup: Some(after_cleanup.clone()),
         ..Default::default()
     });
-    let fixture = ExperimentWorkerFixture::start("worker-exp-kv-reject", faults).await?;
-    fixture.write_agent("exp-agent", TRIAL_AGENT)?;
-    let session = fixture.open_session("exp-agent", "kv-reject").await?;
-    let key = harnx_core::session_identity::session_key(Some("exp-agent"), "kv-reject");
-    let turn = spawn_turn(&session, "hello");
-    tokio::time::timeout(CI_SAFE_TIMEOUT, after_control.reached.notified()).await?;
-    assert_control_live(&fixture.client, &key).await?;
+    let Some(fixture) =
+        ExperimentWorkerFixture::start_pause_safe("worker-exp-kv-reject", faults).await?
+    else {
+        return Ok(());
+    };
+    let (turn, key) = fixture
+        .spawn_trial_turn_to_control("kv-reject", &after_control)
+        .await?;
     let pending = fixture.store.get(&key).await?.unwrap();
     let mut metadata_stream = fixture.js.get_stream("KV_harnx_sessions").await?;
     let mut config = metadata_stream.info().await?.config.clone();
@@ -693,6 +773,7 @@ async fn experiment_post_control_enrollment_kv_rejection_never_executes_uncommit
     tokio::time::timeout(CI_SAFE_TIMEOUT, after_cleanup.reached.notified()).await?;
     assert_no_control_listener(&fixture.client, &key).await?;
     assert_lease_released(&fixture.js, &key).await?;
+    assert_single_delivery(&fixture.js).await?;
     assert!(fixture.launcher.started().is_empty());
     assert!(fixture.views.lock().expect("views lock").is_empty());
     let retained = fixture.store.get(&key).await?.unwrap();

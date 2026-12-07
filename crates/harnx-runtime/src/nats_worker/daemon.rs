@@ -161,6 +161,22 @@ pub(super) fn load_session_agent(
     Ok(agent)
 }
 
+/// Rebind an already-loaded agent's variable values to `variables` without
+/// reloading its definition or rereading file-backed defaults. Missing
+/// required values stay unresolved; the treatment validates the final shape.
+pub(super) fn rebind_session_variables(
+    agent: &mut crate::config::Agent,
+    variables: &harnx_core::agent_config::AgentVariables,
+) -> Result<()> {
+    let resolved = if agent.defined_variables().is_empty() {
+        variables.clone()
+    } else {
+        crate::config::agent::init_agent_variables(agent.defined_variables(), variables, true)?
+    };
+    agent.set_shared_variables(resolved);
+    Ok(())
+}
+
 fn apply_session_overrides(
     config: &mut crate::config::Config,
     overrides: &crate::nats_session_metadata::SessionOverrides,
