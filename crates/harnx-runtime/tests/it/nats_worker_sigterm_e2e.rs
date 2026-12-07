@@ -6,7 +6,7 @@ use crate::common;
 use crate::worker;
 
 use anyhow::{Context, Result};
-use async_nats::jetstream::consumer::{pull, DeliverPolicy, PullConsumer};
+use async_nats::jetstream::consumer::{pull, DeliverPolicy};
 use futures_util::StreamExt;
 use harnx_core::{event::NullSink, instance::ServerScope, session::SessionLogEntry};
 use harnx_runtime::{
@@ -449,26 +449,28 @@ async fn wait_for_lease_state(
     Ok(())
 }
 
-async fn worker_consumer(jetstream: &async_nats::jetstream::Context) -> Result<PullConsumer> {
-    let stream = jetstream
-        .get_stream(&format!("WORK_NOTIFY_{CLUSTER}"))
+/// Subscribe to JetStream's NAK advisories for the workers' activation
+/// consumer. The consumer's `num_redelivered` can't show a handoff: it counts
+/// redelivered messages not yet acknowledged, so an earlier scenario's
+/// redelivery being acknowledged can cancel this one out.
+async fn activation_naks(
+    jetstream: &async_nats::jetstream::Context,
+) -> Result<async_nats::Subscriber> {
+    let client = jetstream.client();
+    let naks = client
+        .subscribe(format!(
+            "$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED.WORK_NOTIFY_{CLUSTER}.workers"
+        ))
         .await?;
-    stream
-        .get_consumer("workers")
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    client.flush().await?;
+    Ok(naks)
 }
 
-async fn assert_redelivery_after(consumer: &PullConsumer, baseline: usize) -> Result<()> {
-    tokio::time::timeout(CI_TIMEOUT, async {
-        loop {
-            if consumer.get_info().await?.num_redelivered > baseline {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+async fn assert_activation_naked(naks: &mut async_nats::Subscriber) -> Result<()> {
+    tokio::time::timeout(CI_TIMEOUT, naks.next())
+        .await
+        .context("worker never returned its activation for redelivery")?
+        .context("activation NAK advisories closed")?;
     Ok(())
 }
 
@@ -614,8 +616,7 @@ async fn signal_and_wait_for_handoff(fixture: &Fixture, scenario: &RunningScenar
         .await?
         .messages()
         .await?;
-    let consumer = worker_consumer(&fixture.jetstream).await?;
-    let baseline = consumer.get_info().await?.num_redelivered;
+    let mut naks = activation_naks(&fixture.jetstream).await?;
     let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
     let health_url = scenario.first_health_url.clone();
     let not_ready = tokio::spawn(async move { observe_not_ready(&health_url, armed_tx).await });
@@ -644,7 +645,7 @@ async fn signal_and_wait_for_handoff(fixture: &Fixture, scenario: &RunningScenar
     })
     .await
     .context("worker did not explicitly release its lease after SIGTERM")??;
-    assert_redelivery_after(&consumer, baseline).await?;
+    assert_activation_naked(&mut naks).await?;
     wait_for_lease_state(&fixture.jetstream, &scenario.session_key, true)
         .await
         .context("replacement worker never acquired the released session lease")

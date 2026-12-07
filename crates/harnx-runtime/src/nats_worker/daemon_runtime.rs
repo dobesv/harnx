@@ -386,10 +386,18 @@ impl WorkerRuntime {
                 .await;
             self.notify_session_released(&session_id).await;
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.client.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                log::warn!("failed to flush worker NATS client during shutdown: {error}");
+        // Activation acks and NAKs go out on the JetStream connection, which a
+        // named cluster keeps apart from `self.client`; flush both.
+        let jetstream_client = self.jetstream.client();
+        let flushed = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(self.client.flush(), jetstream_client.flush())
+        })
+        .await;
+        match flushed {
+            Ok((client, jetstream)) => {
+                for error in [client.err(), jetstream.err()].into_iter().flatten() {
+                    log::warn!("failed to flush worker NATS client during shutdown: {error}");
+                }
             }
             Err(error) => {
                 log::warn!("timed out flushing worker NATS client during shutdown: {error}");
@@ -555,7 +563,12 @@ impl WorkerRuntime {
             // shutdown settle timeout has to abort and join this waiter.
             std::future::pending::<()>().await;
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.client.flush()).await {
+        // The NAK went out on the activation consumer's JetStream connection.
+        // A named cluster gives `self.client` a connection of its own, so
+        // flushing that one would let the process exit with the NAK still
+        // buffered, and the activation would wait out its ack wait.
+        let jetstream_client = self.jetstream.client();
+        match tokio::time::timeout(Duration::from_secs(2), jetstream_client.flush()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 log::warn!("failed to flush shutdown activation NAK: {error}");

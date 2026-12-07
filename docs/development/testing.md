@@ -192,6 +192,9 @@ cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi
 ```
 
 A change elsewhere can also stop the suite from compiling, and nothing reports it.
+The same goes for `harnx-runtime`'s own tests behind its `fault-injection`
+feature, such as `nats_middleware_handoff`: after changing a type they build,
+run `cargo clippy -p harnx-runtime --all-targets --features fault-injection`.
 
 ### HTTP Test Clients and Proxy Environments
 

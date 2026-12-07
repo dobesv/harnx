@@ -71,7 +71,7 @@ async fn recovery_a2ui_custom_action_committed_before_following() -> Result<()> 
 async fn recovery_a2ui_parked_challenge_reply_on_new_replica() -> Result<()> {
     let t = TwoBackends::start_script(Script::A2uiTool).await?;
     let (session, before) = start_parked(&t).await?;
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     assert_readonly_inspection(&t, &session, before.revision).await?;
     let task = task_value(&before);
     let response =

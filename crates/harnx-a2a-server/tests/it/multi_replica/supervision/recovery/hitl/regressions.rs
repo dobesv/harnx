@@ -119,7 +119,7 @@ async fn parked_deadline(background: bool) -> Result<()> {
     let task_id = &active.snapshot.task.id;
     let ticket = ticket(&before, session.storage_key())?;
     // No publisher remains to project the detached worker deadline.
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     if background {
         supervise(&t, &t.b);
     }
@@ -201,11 +201,7 @@ async fn append_crash_decision(
 async fn recovery_hitl_foreground_get_repairs_ownerless_working_following() -> Result<()> {
     let t = TwoBackends::start_script(Script::Tool).await?;
     let (session, before) = start_parked(&t).await?;
-    // A shuts down only after its publisher has detached from the parked
-    // invocation: shutdown stops a turn it is still following, and the stop
-    // would cancel the invocation this test resumes.
-    await_owner_unbusy(&t, &session).await?;
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     let active = before.document.state.active.as_ref().unwrap();
     let request = &active.hitl_checkpoint.as_ref().unwrap().request;
     // Crash after durable decision/Following, before activation or follower attach.

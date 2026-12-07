@@ -551,6 +551,7 @@ async fn seed_pre_t2_2_legacy_log(
             output: json!({"status": "ok"}),
             markdown: None,
             content: vec![],
+            user_surfaces: Vec::new(),
             switch_agent: Some(SwitchAgentData {
                 agent: "target_agent".to_string(),
                 session_id: Some(target_sess.to_string()),
