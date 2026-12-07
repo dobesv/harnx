@@ -108,8 +108,41 @@ async fn shipped_review_templates_bind_inputs_and_return_json() {
             assert_eq!(parsed["state"], "complete");
         }
     }
+    review_record_works_from_note_bodies(&toolset, &data["snapshot"]).await;
     large_review_plan_can_be_retrieved(&toolset).await;
     toolset.cleanup_log_dir().await.expect("cleanup logs");
+}
+
+/// `review_record` backs the review script tools: it takes plan note bodies
+/// from a file and returns the notes to save.
+#[cfg(unix)]
+async fn review_record_works_from_note_bodies(toolset: &BashToolset, snapshot: &Value) {
+    let input = tempfile::NamedTempFile::new().expect("record input file");
+    let mut notes = json!({"review-snapshot": snapshot.to_string()});
+    let write = |notes: &Value| {
+        std::fs::write(input.path(), json!({"notes": notes}).to_string()).expect("write notes")
+    };
+    write(&notes);
+    let call = |action: &str| {
+        super::script_results::call(
+            toolset,
+            "review_record",
+            json!({"action": action, "data_file": input.path()}),
+            true,
+        )
+    };
+    let planned = review_template_json(&call("plan").await);
+    assert_eq!(planned["summary"]["groups"], json!([]));
+    assert_eq!(planned["notes"][0]["id"], "review-plan");
+    notes["review-plan"] = planned["notes"][0]["body"].clone();
+    notes["review-assignments"] = json!("[]");
+    write(&notes);
+    let validated = review_template_json(&call("validate").await);
+    assert_eq!(validated["summary"]["state"], "complete");
+    assert_eq!(
+        validated["summary"]["notes_saved"],
+        json!(["compiled-findings", "invalid-results"])
+    );
 }
 
 #[cfg(unix)]

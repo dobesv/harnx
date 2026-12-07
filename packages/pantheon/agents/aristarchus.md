@@ -9,8 +9,9 @@ model_fallbacks:
 compaction_agent: compact-reviewer
 compress_threshold: 200000
 use_tools:
-  - bash_review_plan
-  - bash_review_validate
+  - review_save_snapshot
+  - review_save_plan
+  - review_save_validation
   - aeacus_session_prompt
   - aeacus_session_send
   - aeacus_session_wait
