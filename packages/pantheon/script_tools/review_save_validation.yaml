@@ -1,0 +1,88 @@
+name: review_save_validation
+description: >-
+  Validate the review from the plan's notes (review-snapshot, review-plan, review-assignments and each
+  assigned reviewer's findings-<reviewer>) and save the complete result as compiled-findings, or as
+  final-validation with final set, plus invalid-results; without the JSON passing through you. A final
+  run also writes .agent/reviews/<slug>.json with every record and the discourse-* Judge verdicts.
+  Records that are missing or unusable are left out of validation and listed, so their assignments show
+  as coverage gaps. Returns the state, errors, gaps and one line per finding.
+parameters:
+  type: object
+  properties:
+    plan:
+      type: string
+      description: Canonical cid:plan:... URL of the review plan
+    final:
+      type: boolean
+      description: Save as final-validation and write the review's JSON artifact (default false)
+  required: [plan]
+  additionalProperties: false
+tools: [bash_review_record, plans_list_notes, plans_get_note, plans_add_note, plans_update_note, fs_write]
+output: text
+timeout: 600s
+bash: |
+  set -e
+  args=$(tool_input)
+  plan=$(printf '%s' "$args" | jq -r .plan)
+  final=$(printf '%s' "$args" | jq '.final == true')
+  slug=${plan##*/}
+  case "$slug" in
+    ""|.*|*[!A-Za-z0-9._-]*) echo "cannot take a file-safe slug from the plan URL: $plan" >&2; exit 2 ;;
+  esac
+
+  notes='{}'
+  cursor=""
+  while :; do
+    if [ -n "$cursor" ]; then
+      page=$(plans_list_notes --plan "$plan" --limit 100 --cursor "$cursor")
+    else
+      page=$(plans_list_notes --plan "$plan" --limit 100)
+    fi
+    for url in $(printf '%s' "$page" | jq -r '.items[].id'); do
+      name=${url##*/}
+      case "$name" in
+        review-snapshot|review-plan|review-assignments|findings-*|discourse-*)
+          body=$(plans_get_note --plan "$plan" --note-id "$name" | jq -r .body)
+          notes=$(jq -n --argjson notes "$notes" --arg name "$name" --arg body "$body" \
+            '$notes + {($name): $body}')
+          ;;
+      esac
+    done
+    cursor=$(printf '%s' "$page" | jq -r '.next_cursor // empty')
+    [ -n "$cursor" ] || break
+  done
+
+  worktree=$(printf '%s' "$notes" | jq -r '.["review-snapshot"] // empty | fromjson | .worktree') \
+    || { echo "the review-snapshot note is not the JSON review_save_snapshot saves" >&2; exit 1; }
+  [ -n "$worktree" ] || { echo "the plan has no review-snapshot note" >&2; exit 1; }
+  request=$(jq -n --argjson notes "$notes" --argjson final "$final" --arg slug "$slug" \
+    '{notes: $notes, final: $final, slug: $slug}')
+  # Named by content, so overlapping calls never read each other's request.
+  digest=$(printf '%s' "$request" | sha256sum | cut -c1-16)
+  input="$worktree/.agent/reviews/$slug-validation-input-$digest.json"
+  fs_write --path "$input" --content "$request" --diff none >/dev/null
+  # The cap only has to exceed the result; the jq check below catches a cut one.
+  out=$(bash_review_record --action validate --data-file "$input" --max-output-bytes 268435456)
+  printf '%s' "$out" | jq -e '.summary' >/dev/null \
+    || { echo "review validation did not return complete JSON" >&2; exit 1; }
+
+  count=$(printf '%s' "$out" | jq '.notes | length')
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    id=$(printf '%s' "$out" | jq -r ".notes[$i].id")
+    body=$(printf '%s' "$out" | jq -r ".notes[$i].body")
+    if ! plans_add_note --plan "$plan" --id "$id" --body "$body" \
+        --summary "review accounting JSON from review_save_validation" >/dev/null 2>&1; then
+      plans_update_note --plan "$plan" --note-id "$id" --replace-body "$body" >/dev/null
+    fi
+    i=$((i + 1))
+  done
+  count=$(printf '%s' "$out" | jq '.files | length')
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    path=$(printf '%s' "$out" | jq -r ".files[$i].path")
+    content=$(printf '%s' "$out" | jq -r ".files[$i].content")
+    fs_write --path "$path" --content "$content" --diff none >/dev/null
+    i=$((i + 1))
+  done
+  printf '%s' "$out" | jq -c '.summary'

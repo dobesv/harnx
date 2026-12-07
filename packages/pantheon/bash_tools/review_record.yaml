@@ -1,0 +1,23 @@
+name: review_record
+description: >-
+  Internal step of the review_save_plan and review_save_validation script tools: plan or validate a review from
+  saved plan notes and return the notes to save. Agents call those script tools instead. Reads only.
+parameters:
+  action:
+    type: string
+    required: true
+    enum: [plan, validate]
+    description: plan or validate
+  data_file:
+    type: string
+    required: true
+    description: Absolute path to the JSON input holding the plan note bodies
+sandbox:
+  read:
+    - "$HARNX_PACKAGE_DIR/scripts/review_state.py"
+    - "$HARNX_PACKAGE_DIR/scripts/review_plan.py"
+  env: ["HARNX_PACKAGE_DIR"]
+template: false
+script: |
+  set -eu
+  exec python3 "$HARNX_PACKAGE_DIR/scripts/review_state.py" "record-$ACTION-file" "$DATA_FILE"

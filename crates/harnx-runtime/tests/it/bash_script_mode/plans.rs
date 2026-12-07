@@ -87,6 +87,16 @@ PY
     assert_eq!(output["status"], "ok", "{output}");
     assert_eq!(stdout_block(&output), expected.join("\n"), "{output}");
 
+    // review_save_plan tells an absent note from a failed read by this text.
+    let output = run_bash_script(
+        &config,
+        &scope,
+        &format!("plans_get_note --plan {PLAN} --note-id absent 2>/tmp/err || cat /tmp/err"),
+    )
+    .await?;
+    assert_eq!(output["status"], "ok", "{output}");
+    assert!(stdout_block(&output).contains("note not found"), "{output}");
+
     let output = run_bash_script(
         &config,
         &scope,

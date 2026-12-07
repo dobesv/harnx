@@ -39,13 +39,13 @@ Save a `working-tree-state` plan note listing unstaged, staged and untracked fil
 the changes are in the working tree or committed history, so Aristarchus and the Muses know the
 review scope.
 
-For Aristarchus, call `bash_review_snapshot` as delegated and save its full JSON unchanged
-as `review-snapshot`. Its frozen refs, file IDs and version hashes are authoritative for
-this review, including any caller-supplied base/head overrides; do not replace them with
-live refs. Include its complete file inventory in `changed-files` and record exclusions.
-If the snapshot output is truncated, repeat the read-only call with a sufficiently larger
-`max_output_bytes` or retrieve its complete stdout log, and verify the full JSON before
-saving it. An outline or preview cannot replace the captured manifest.
+For Aristarchus, the `review-snapshot` note holds the review's frozen refs, file IDs and
+version hashes. They are authoritative for this review, including any caller-supplied
+base/head overrides; do not replace them with live refs. When Aristarchus delegates the
+capture (a PR review whose head SHA and merge base you look up), call `review_save_snapshot`
+with the plan URL: it saves the note itself and returns the file list, so never copy
+snapshot JSON into a note. Include every file in that list in `changed-files`, with its
+`file_id`, and record exclusions.
 Propose related file IDs as semantic groups in `review-group-proposals`, using relationships
 such as implementation/interface/test or a shared feature. These are hints, not exclusions:
 the planner bounds groups and fills omissions. Keep repository guidance and linked-document

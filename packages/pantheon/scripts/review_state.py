@@ -3,7 +3,9 @@
 """Read-only review input capture, coverage accounting and excerpt anchoring.
 
 The Bash tools pass arguments through the environment, stdin or a JSON file. No review state is written here:
-plans own the records, and concurrent reviewers never mutate a shared file.
+plans own the records, and concurrent reviewers never mutate a shared file. The record modes take plan note
+bodies and return the notes (and final artifact) for the calling script tool to save, so no model has to
+copy review JSON from one tool into another.
 """
 
 import difflib
@@ -281,6 +283,38 @@ def verify_plan(plan, snapshot):
         raise ValueError("review plan or scoped guidance changed; prepare a new plan")
 
 
+def check_result_shape(result):
+    if not isinstance(result, dict) or not isinstance(result.get("reviewer"), str):
+        raise ValueError("each reviewer result needs a reviewer name")
+    if not isinstance(result.get("coverage"), list) or not isinstance(result.get("findings"), list):
+        raise ValueError("each reviewer result needs coverage and findings arrays")
+    if "domain_summary" in result and not isinstance(result["domain_summary"], str):
+        raise ValueError("domain_summary must be a string")
+    for finding in result["findings"]:
+        if not isinstance(finding, dict):
+            raise ValueError("findings must be objects")
+        # These fields are looked up in sets and dicts, where a list or object raises TypeError.
+        for key in ("file_id", "side", "severity", "confidence", "disposition"):
+            if finding.get(key) is not None and not isinstance(finding[key], str):
+                raise ValueError(f"finding {key} must be a string")
+
+
+def check_coverage(reviewer, entries, ids):
+    reported = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{reviewer}: coverage entries must be objects")
+        file_id = entry.get("file_id")
+        if file_id not in ids or file_id in reported:
+            raise ValueError(f"{reviewer}: unexpected or duplicate coverage {file_id}")
+        if entry.get("status") not in ("reviewed", "skipped"):
+            raise ValueError("coverage status must be reviewed or skipped")
+        if not isinstance(entry.get("evidence"), str) or not entry["evidence"].strip():
+            raise ValueError("coverage needs evidence (or a concrete skip reason)")
+        reported[file_id] = entry
+    return reported
+
+
 def validate(request):
     if not isinstance(request, dict) or not isinstance(request.get("snapshot"), dict):
         raise ValueError("validation input and snapshot must be JSON objects")
@@ -302,12 +336,9 @@ def validate(request):
     reviewers = set()
     results = {}
     for result in request["results"]:
+        check_result_shape(result)
         reviewer = result["reviewer"]
-        if not isinstance(result.get("coverage"), list) or not isinstance(result.get("findings"), list):
-            raise ValueError("each reviewer result needs coverage and findings arrays")
         if "domain_summary" in result:
-            if not isinstance(result["domain_summary"], str):
-                raise ValueError("domain_summary must be a string")
             summaries.append({"reviewer": reviewer, "summary": result["domain_summary"]})
         if reviewer in results:
             raise ValueError(f"duplicate result for {reviewer}")
@@ -322,16 +353,7 @@ def validate(request):
             raise ValueError(f"{reviewer}: assignment needs unique snapshot file_ids")
         assigned.update(ids)
         result = results.get(reviewer, {})
-        reported = {}
-        for entry in result.get("coverage", []):
-            file_id = entry["file_id"]
-            if file_id not in ids or file_id in reported:
-                raise ValueError(f"{reviewer}: unexpected or duplicate coverage {file_id}")
-            if entry["status"] not in ("reviewed", "skipped"):
-                raise ValueError("coverage status must be reviewed or skipped")
-            if not isinstance(entry.get("evidence"), str) or not entry["evidence"].strip():
-                raise ValueError("coverage needs evidence (or a concrete skip reason)")
-            reported[file_id] = entry
+        reported = check_coverage(reviewer, result.get("coverage", []), ids)
         for file_id in ids:
             entry = reported.get(file_id, {"file_id": file_id, "status": "missing", "evidence": "no coverage record"})
             row = {**entry, "reviewer": reviewer, "path": files[file_id]["path"]}
@@ -371,6 +393,148 @@ def validate(request):
     return result
 
 
+SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def note_json(notes, name, required=True):
+    """Parse a plan note that holds one JSON value, tolerating one Markdown code fence around it."""
+    body = notes.get(name)
+    if body is None:
+        if required:
+            raise ValueError(f"plan note {name} is missing")
+        return None
+    if not isinstance(body, str):
+        raise ValueError(f"plan note {name} must be text")
+    text = body.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[text.index("\n") + 1 if "\n" in text else 3:-3].strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"plan note {name} is not valid JSON: {error}") from None
+
+
+def saved(note_id, value):
+    return {"id": note_id, "body": json.dumps(value, ensure_ascii=True)}
+
+
+def record_plan(request):
+    """Plan from saved notes; returns every note to save and a summary small enough for the coordinator."""
+    from review_plan import group_payload
+
+    notes = request["notes"]
+    snapshot = note_json(notes, "review-snapshot")
+    if request.get("groups") is not None:
+        groups, source = request["groups"], "groups argument"
+    elif "review-group-proposals" in notes:
+        groups, source = note_json(notes, "review-group-proposals"), "review-group-proposals note"
+    else:
+        groups, source = [], "directory groups"
+    limits = {key: request[key] for key in ("max_files", "max_context_bytes") if request.get(key) is not None}
+    plan = prepare_plan({"snapshot": snapshot, "groups": groups, **limits})
+    # The bundles come from the plan just verified, so rebuilding it per group would only repeat that work.
+    bundles = [saved("review-group-" + group["group_id"], group_payload(plan, snapshot, group["group_id"]))
+               for group in plan["groups"]]
+    paths = {item["file_id"]: item["path"] for item in plan["files"]}
+    summary = {"plan_id": plan["plan_id"], "input_id": plan["input_id"], "proposals_from": source,
+               "max_files": plan["max_files"], "max_context_bytes": plan["max_context_bytes"],
+               "groups": [{"group_id": group["group_id"], "label": group["label"],
+                           "context_bytes": group["context_bytes"],
+                           "files": [{"file_id": i, "path": paths[i]} for i in group["file_ids"]]}
+                          for group in plan["groups"]],
+               "deferred": plan["deferred"], "source_count": len(plan["sources"])}
+    notes_out = [saved("review-plan", plan), *bundles]
+    summary["notes_saved"] = [note["id"] for note in notes_out]
+    return {"notes": notes_out, "files": [], "summary": summary}
+
+
+def collect_results(notes, assignments):
+    results, invalid, missing = [], [], []
+    for assignment in assignments:
+        reviewer = assignment.get("reviewer") if isinstance(assignment, dict) else None
+        if not isinstance(reviewer, str) or not reviewer:
+            raise ValueError("review-assignments entries need reviewer names")
+        name = "findings-" + reviewer
+        if name not in notes:
+            missing.append(reviewer)
+            continue
+        try:
+            result = note_json(notes, name)
+            check_result_shape(result)
+            if result["reviewer"] != reviewer:
+                raise ValueError(f"record names reviewer {result['reviewer']!r}, expected {reviewer!r}")
+            ids = assignment.get("file_ids") if isinstance(assignment.get("file_ids"), list) else []
+            check_coverage(reviewer, result["coverage"], ids)
+        except ValueError as error:
+            invalid.append({"reviewer": reviewer, "note": name, "problem": str(error)})
+            continue
+        results.append(result)
+    return results, invalid, missing
+
+
+def record_validate(request):
+    """Validate from saved notes. Unusable specialist records are left out and listed, never dropped silently."""
+    notes = request["notes"]
+    final = request.get("final", False)
+    if not isinstance(final, bool):
+        raise ValueError("final must be boolean")
+    snapshot = note_json(notes, "review-snapshot")
+    plan = note_json(notes, "review-plan", required=False)
+    assignments = note_json(notes, "review-assignments")
+    if not isinstance(assignments, list):
+        raise ValueError("review-assignments must be a JSON array")
+    results, invalid, missing = collect_results(notes, assignments)
+    data = {"snapshot": snapshot, "assignments": assignments, "results": results}
+    if plan is not None:
+        data["plan"] = plan
+    validation = validate(data)
+    note_id = "final-validation" if final else "compiled-findings"
+    notes_out = [saved(note_id, validation), saved("invalid-results", invalid)]
+    files = []
+    if final:
+        slug = request.get("slug")
+        if not isinstance(slug, str) or not slug or set(slug) - SLUG_CHARS or slug.startswith("."):
+            raise ValueError("a final validation needs the review plan's slug")
+        verdicts = {}
+        for name in sorted(notes):
+            if name.startswith("discourse-"):
+                try:
+                    verdicts[name[len("discourse-"):]] = note_json(notes, name)
+                except ValueError:
+                    verdicts[name[len("discourse-"):]] = notes[name]
+        # The artifact keeps each unusable record's body so its concerns survive; the summary stays compact.
+        unusable = [{**item, "body": notes[item["note"]]} for item in invalid]
+        artifact = {"schema_version": SCHEMA_VERSION, "snapshot": snapshot, "plan": plan,
+                    "assignments": assignments, "results": results, "invalid_results": unusable,
+                    "missing_results": missing, "validation": validation, "judge_verdicts": verdicts}
+        files.append({"path": str(Path(snapshot["worktree"]) / ".agent" / "reviews" / (slug + ".json")),
+                      "content": json.dumps(artifact, ensure_ascii=True, indent=1)})
+    summary = {
+        "state": validation["state"], "input_id": validation["input_id"], "plan_id": validation.get("plan_id"),
+        "notes_saved": [note["id"] for note in notes_out], "artifact": files[0]["path"] if files else None,
+        "errors": validation["errors"], "missing_results": missing, "invalid_results": invalid,
+        "gaps": [{key: row.get(key) for key in ("reviewer", "path", "status", "evidence")}
+                 for row in validation["coverage"] if row["status"] != "reviewed"],
+        "domain_summaries_from": [item["reviewer"] for item in validation["domain_summaries"]],
+        "findings": [compact_finding(finding) for finding in validation["findings"]],
+    }
+    return {"notes": notes_out, "files": files, "summary": summary}
+
+
+def compact_finding(finding):
+    anchor = finding.get("anchor", {})
+    where = finding.get("path")
+    if anchor.get("status") == "anchored":
+        where = f"{where}:{anchor['start_line']}-{anchor['end_line']} ({anchor['side']})"
+    return {"finding_id": finding["finding_id"], "reviewer": finding["reviewer"], "location": where,
+            "anchor": anchor.get("status"),
+            **{key: finding.get(key) for key in ("severity", "confidence", "disposition", "summary")}}
+
+
+FILE_COMMANDS = {"plan-file": prepare_plan, "validate-file": validate,
+                 "record-plan-file": record_plan, "record-validate-file": record_validate}
+
+
 def main():
     try:
         command = sys.argv[1] if len(sys.argv) >= 2 else None
@@ -381,17 +545,20 @@ def main():
             request = {"worktree": os.environ["WORKTREE"], "base": os.environ.get("BASE") or "origin/HEAD",
                        "head": os.environ.get("HEAD") or "HEAD", "include_worktree": include == "true"}
             result = capture(request)
-        elif command in ("validate-file", "plan-file") and len(sys.argv) == 3:
+        elif command in FILE_COMMANDS and len(sys.argv) == 3:
             path = Path(sys.argv[2])
             if not path.is_absolute():
                 raise ValueError("data_file must be an absolute path")
             request = json.loads(path.read_text(encoding="utf-8"))
-            result = prepare_plan(request) if command == "plan-file" else validate(request)
+            if not isinstance(request, dict):
+                raise ValueError("input must be a JSON object")
+            result = FILE_COMMANDS[command](request)
         elif command in ("validate", "plan") and len(sys.argv) == 2:
             request = json.load(sys.stdin)
             result = prepare_plan(request) if command == "plan" else validate(request)
         else:
-            raise ValueError("usage: review_state.py snapshot | validate | plan | validate-file/plan-file <absolute path>")
+            raise ValueError("usage: review_state.py snapshot | validate | plan | "
+                             "validate-file/plan-file/record-plan-file/record-validate-file <absolute path>")
         print(json.dumps(result, ensure_ascii=True))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired) as error:
         print(f"review_state: {error}", file=sys.stderr)
