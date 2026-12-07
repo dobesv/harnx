@@ -58,7 +58,7 @@ impl Tui {
         let hints = if selected.is_some() {
             "↑↓ select · Enter view · d remove · Esc back"
         } else {
-            "↑ select · Ctrl+A attach"
+            "↑ select · Ctrl+O attach"
         };
         let mut lines = vec![Line::from(format!(
             " Pending attachments ({count}) · {hints}"
