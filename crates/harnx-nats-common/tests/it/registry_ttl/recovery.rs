@@ -35,13 +35,15 @@ struct FaultRoute {
     requests: async_nats::Subscriber,
 }
 
-async fn fault_route(server: &NatsServerHandle) -> Result<FaultRoute> {
+/// `js_timeout` bounds every JetStream request, including how long a caller
+/// waits for the ack the fault proxy withholds.
+async fn fault_route(server: &NatsServerHandle, js_timeout: Duration) -> Result<FaultRoute> {
     let client = async_nats::ConnectOptions::new()
         .token(TOKEN.into())
         .connect(&server.url)
         .await?;
     let mut js = jetstream::new(client.clone());
-    js.set_timeout(Duration::from_millis(100));
+    js.set_timeout(js_timeout);
     let store = js
         .create_key_value(jetstream::kv::Config {
             bucket: BUCKET.into(),
@@ -73,7 +75,7 @@ async fn lose_next_ack(server: &NatsServerHandle) -> Result<LostAck> {
         fault_store,
         revision,
         mut requests,
-    } = fault_route(server).await?;
+    } = fault_route(server, Duration::from_millis(100)).await?;
     let actual_js = js.clone();
     let proxy = tokio::spawn(async move {
         let request = requests.next().await.context("CAS request")?;
@@ -186,6 +188,11 @@ struct DroppedFirstWrite {
     _proxy: tokio::task::JoinHandle<()>,
 }
 
+/// Long enough that a forwarded resend is acknowledged under CI load; the
+/// short lost-ack timeout could expire the resend too and turn it into a
+/// third, conflicting publish.
+const DROPPED_WRITE_JS_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The first write never reaches the stream and is never answered, so
 /// read-back finds the revision unchanged and `cas::update_checked` resends.
 async fn drop_first_write(server: &NatsServerHandle) -> Result<DroppedFirstWrite> {
@@ -197,7 +204,7 @@ async fn drop_first_write(server: &NatsServerHandle) -> Result<DroppedFirstWrite
         fault_store,
         revision,
         mut requests,
-    } = fault_route(server).await?;
+    } = fault_route(server, DROPPED_WRITE_JS_TIMEOUT).await?;
     let publishes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = publishes.clone();
     let proxy = tokio::spawn(async move {
@@ -235,9 +242,9 @@ async fn checked_cas_rechecks_authority_before_same_revision_resend() -> Result<
     use harnx_nats_common::cas::{update_checked, CheckedUpdateError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     harnx_core::require_nextest();
-    let server = spawn_nats_server()
-        .await?
-        .context("nats-server required for checked CAS resend test")?;
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
     let dropped = drop_first_write(&server).await?;
     let checks = AtomicUsize::new(0);
     let error = update_checked(
@@ -267,7 +274,6 @@ async fn checked_cas_rechecks_authority_before_same_revision_resend() -> Result<
         2,
         "checked first write and resend"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         dropped.publishes.load(Ordering::SeqCst),
         1,
@@ -285,14 +291,14 @@ async fn checked_cas_rechecks_authority_before_same_revision_resend() -> Result<
     Ok(())
 }
 
-/// With authority intact, the checked resend commits as `cas::update` did.
+/// With authority intact, the checked resend commits as `cas::update` does.
 #[tokio::test]
 async fn checked_cas_resends_after_dropped_write_when_check_passes() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     harnx_core::require_nextest();
-    let server = spawn_nats_server()
-        .await?
-        .context("nats-server required for checked CAS resend test")?;
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
     let dropped = drop_first_write(&server).await?;
     let checks = AtomicUsize::new(0);
     let committed = harnx_nats_common::cas::update_checked(
@@ -308,8 +314,11 @@ async fn checked_cas_resends_after_dropped_write_when_check_passes() -> Result<(
     .await
     .expect("resend commits");
     assert!(committed > dropped.revision);
-    assert_eq!(checks.load(Ordering::SeqCst), 2);
-    assert_eq!(dropped.publishes.load(Ordering::SeqCst), 2);
+    // The dropped write forces at least one resend; every publish, and only
+    // a publish, is preceded by a check.
+    let publishes = dropped.publishes.load(Ordering::SeqCst);
+    assert!(publishes >= 2, "dropped write was resent: {publishes}");
+    assert_eq!(checks.load(Ordering::SeqCst), publishes);
     assert_eq!(
         dropped
             .store

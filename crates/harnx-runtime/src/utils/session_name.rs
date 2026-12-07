@@ -119,7 +119,12 @@ where
     loop {
         let candidate = encode_timestamp_session_id(seconds);
         match reservation.existing(&candidate).await? {
-            ReservationStatus::Own => return Ok(candidate),
+            // A replay can find metadata that an earlier attempt committed
+            // without its activity; finish the reservation before reusing it.
+            ReservationStatus::Own => {
+                reservation.confirm_own(&candidate).await?;
+                return Ok(candidate);
+            }
             ReservationStatus::Occupied => {
                 seconds += 1;
                 continue;
@@ -264,25 +269,24 @@ mod tests {
         assert_eq!(decode_timestamp_session_id("!!!!!!"), None);
     }
 
-    /// A create whose metadata committed but whose activity is missing (lost
-    /// ACK, or failed activity create plus failed rollback) must not be
-    /// reported as a finished reservation until activity exists.
-    #[tokio::test]
-    async fn failed_create_recovery_completes_reserved_activity_for_own_record(
-    ) -> anyhow::Result<()> {
-        harnx_core::require_nextest();
-        let (url, mut nats, _dir) = crate::nats_worker::tests::spawn_test_nats()
-            .await
-            .expect("nats-server required");
+    const ORPHAN_SECONDS: u64 = 1_780_000_000;
+
+    /// Seed the half of a reservation a failed create leaves: metadata owned
+    /// by `parent/call` with no activity record. Returns `None` (skip) when
+    /// `nats-server` is not installed.
+    async fn seed_metadata_without_activity() -> anyhow::Result<Option<OrphanReservation>> {
+        let Some((url, nats, dir)) = crate::nats_worker::tests::spawn_test_nats().await else {
+            eprintln!("skipping: nats-server binary not found");
+            return Ok(None);
+        };
         let js = async_nats::jetstream::new(async_nats::connect(&url).await?);
         let store = crate::nats_session_metadata::SessionMetadataStore::ensure(&js, 1).await?;
         let initializer = crate::SessionInitializer::named("metis", Default::default());
-        let candidate = encode_timestamp_session_id(1_780_000_000);
+        let candidate = encode_timestamp_session_id(ORPHAN_SECONDS);
         let key = initializer.session_key(&candidate);
         let mut metadata =
             crate::nats_session_metadata::SessionMetadata::new(&candidate, initializer.clone());
         metadata.creation_invocation = Some("parent/call".into());
-        // Metadata only: the half of the reservation a failed create leaves.
         store
             .kv_store()
             .create(
@@ -291,7 +295,43 @@ mod tests {
             )
             .await?;
         assert!(store.get_activity(&key).await?.is_none());
+        Ok(Some(OrphanReservation {
+            nats,
+            _dir: dir,
+            store,
+            initializer,
+            candidate,
+            key,
+        }))
+    }
 
+    struct OrphanReservation {
+        nats: crate::nats_worker::tests::TestNatsServer,
+        _dir: tempfile::TempDir,
+        store: crate::nats_session_metadata::SessionMetadataStore,
+        initializer: crate::SessionInitializer,
+        candidate: String,
+        key: String,
+    }
+
+    /// A create whose metadata committed but whose activity is missing (lost
+    /// ACK, or failed activity create plus failed rollback) must not be
+    /// reported as a finished reservation until activity exists.
+    #[tokio::test]
+    async fn nats_failed_create_recovery_completes_reserved_activity_for_own_record(
+    ) -> anyhow::Result<()> {
+        harnx_core::require_nextest();
+        let Some(OrphanReservation {
+            mut nats,
+            _dir,
+            store,
+            initializer,
+            candidate,
+            key,
+        }) = seed_metadata_without_activity().await?
+        else {
+            return Ok(());
+        };
         let reservation = InvocationReservation {
             store: &store,
             initializer: &initializer,
@@ -314,6 +354,40 @@ mod tests {
             !foreign
                 .recover_failed_create(&candidate, anyhow::anyhow!("injected create error"))
                 .await?
+        );
+        let _ = nats.kill();
+        let _ = nats.wait();
+        Ok(())
+    }
+
+    /// Replaying the same invocation after a partial create reuses the own
+    /// record without re-running preparation, and repairs missing activity.
+    #[tokio::test]
+    async fn nats_own_reservation_replay_completes_reserved_activity() -> anyhow::Result<()> {
+        harnx_core::require_nextest();
+        let Some(OrphanReservation {
+            mut nats,
+            _dir,
+            store,
+            initializer,
+            candidate,
+            key,
+        }) = seed_metadata_without_activity().await?
+        else {
+            return Ok(());
+        };
+        let reserved = reserve_invocation_session_id_with_initializer(
+            &store,
+            &initializer,
+            "parent/call",
+            ORPHAN_SECONDS * 1000,
+            |_| async { anyhow::bail!("replay must not re-run preparation") },
+        )
+        .await?;
+        assert_eq!(reserved, candidate);
+        assert!(
+            store.get_activity(&key).await?.is_some(),
+            "own-reservation replay must complete reserved activity"
         );
         let _ = nats.kill();
         let _ = nats.wait();
