@@ -35,6 +35,7 @@ Non-goals: UI work, progressive rendering, new SSE events or durable entry types
 - [x] **G1–G2:** Guard-authorized incarnation binding (`503 INCARNATION_CHANGED`) and surface coverage (`8dd0760ce`)
 - [x] **H1:** Resume resubscribe `503` on retired actor and handoff tests (`e1ac72b07`)
 - [x] **I1–I2:** Cohort session-log integration with `main` (`24bc5c12c`), `nats-server 2.15.3` alignment, and 29 cohort write-path tests (`78b861e7b`, `f13b39f63`)
+- [x] **P1:** Gate `session_routes.rs` observer test re-exports to `cfg(all(test, unix))` to fix Windows unused-import build error (`b873112e3`)
 
 ## Decisions and learnings
 
@@ -44,10 +45,11 @@ Non-goals: UI work, progressive rendering, new SSE events or durable entry types
 - **Generation binding across HTTP guard and actor:** `guard_session_request` attaches `AuthorizedIncarnation(created_at)` to request extensions; `session/get`, `ag_ui::actor_calls::attach_for_run`, and `resume` verify the attached actor's incarnation and fail closed with HTTP `503` instead of leaking cross-owner state after delete/recreate.
 - **Tail-only observed cancellation:** Session-wide cancel captures metadata pin, reads only the retained tail, and folds bounded newer suffixes after append conflicts to stay within the two-second stop budget even on long or damaged histories.
 - **Cohort log integration:** `ObserverIdentity` tracks `ObservedLog::{Legacy, Cohort}` and `cohort::tail` entry-number bounds while gating reads with per-page incarnation checks; observed writes use fenced entry numbers. Follow-up before cohort creation is enabled in production: enforce pinned-incarnation `Appended::Moved` rejection on observed writers and switch `/events` ticker to `refresh_identity` for cohort logs.
+- **Windows test-reexport gating:** `session_routes.rs` test re-exports (`attach_agent_session`, `session_observer_updates`) are only used by `#[cfg(unix)]` tests in `session_actor_nats_tests.rs`, so gating them under `#[cfg(all(test, unix))]` resolves Windows `x86_64-pc-windows-gnu` unused-import failures while keeping Linux/macOS test coverage unchanged.
 - **Paired resource measurements (legacy layout, `nats-server 2.15.3`):** On 16-turn / 256 KiB payload fixtures with 4 stalled followers:
   - Remote retained heap: `83.27 -> 8.45 MiB`; RSS: `437.36 -> 88.93 MiB`
   - Local retained heap: `93.24 -> 8.59 MiB`; RSS: `433.51 -> 85.75 MiB`
   - Wake `/events` retained heap: `55.32 -> 2.79 MiB`; transcript GETs: `332 -> 0`
   - 64-turn attach peak heap: remote `381.57 -> 12.22 MiB`, local `838.44 -> 14.45 MiB`
   - Trade-off: extra JetStream GETs on attach, compaction, and completion (not a throughput fix).
-- **Testing & NATS 2.15.3:** Workspace checks pass against `nats-server 2.15.3` (`11,146/11,146` workspace nextest at `78b861e7b`, `3,635` `harnx-runtime` nextest at `f13b39f63`, `fmt`, `clippy -D warnings`, `xtask quality`, `check_changesets.py`). `spawn_test_nats_honors_binary_override_and_preserves_guards` was updated so decoy `nats-server` runs without stripping `PATH` needed by shims such as `asdf`.
+- **Testing & NATS 2.15.3:** Workspace checks pass against `nats-server 2.15.3` (`11,146/11,146` workspace nextest at `78b861e7b`, `3,635` `harnx-runtime` nextest at `f13b39f63`, `850` `harnx-serve` nextest and `x86_64-pc-windows-gnu` workspace check at `b873112e3`, `fmt`, `clippy -D warnings`, `xtask quality`, `check_changesets.py`). `spawn_test_nats_honors_binary_override_and_preserves_guards` was updated so decoy `nats-server` runs without stripping `PATH` needed by shims such as `asdf`.
