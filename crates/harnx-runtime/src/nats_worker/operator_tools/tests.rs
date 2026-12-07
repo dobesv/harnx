@@ -418,7 +418,7 @@ impl LiveOperatorFixture {
         assert_eq!(view["session_id"], "active-operator");
         assert_eq!(
             view["properties"],
-            json!({"github_issue": {"value": 2296, "inherit": true}})
+            json!({"_experiment": {"value": {"state": "pending"}, "inherit": false}, "github_issue": {"value": 2296, "inherit": true}})
         );
         Ok(())
     }

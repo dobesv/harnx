@@ -211,28 +211,41 @@ async fn send_and_wait_fail_closed_without_trusted_parent_scope() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn send_sanitizes_model_supplied_parent_args_before_dispatch() -> anyhow::Result<()> {
+async fn nats_send_rejects_conflicting_parent_args_before_dispatch() -> anyhow::Result<()> {
     harnx_core::require_nextest();
     let fixture = WiringFixture::new().await?;
     let context = fixture.trusted_context("wiring-send-2").await?;
 
-    // `__harnx_parent_session_id` is transport-owned: the toolset impl
-    // overwrites any model-supplied value with the attested scope before the
-    // dispatcher sees the arguments, so a forged value can neither poison the
-    // child session's parent nor trip the arg/scope disagreement check.
-    let sent = fixture
+    let error = fixture
         .invoke(
             SUBAGENT_SESSION_SEND_TOOL,
             json!({
-                "message": "sanitize hidden args",
+                "message": "reject hidden mismatch",
+                "session_id": SESSION,
                 "__harnx_parent_session_id": "forged-parent",
             }),
             context,
         )
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    assert_eq!(sent["dispatch"], json!("confirmed"));
-    assert_eq!(sent["status"], json!("pending"));
-
+        .unwrap_err();
+    assert!(matches!(error, ToolInvokeError::Recoverable(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("parent session argument disagrees"),
+        "{error}"
+    );
+    let key = harnx_core::session_identity::session_key(Some("helper"), SESSION);
+    assert!(fixture.toolset.session_metadata.get(&key).await?.is_none());
+    assert!(fixture
+        .toolset
+        .session_metadata
+        .admission(&key, "wiring-send-2")
+        .await?
+        .is_none());
+    let events = NatsSessionLog::new(fixture.js.clone(), key)
+        .load_events_latest_async()
+        .await?;
+    assert!(events.is_empty(), "rejected public call appended no prompt");
     Ok(())
 }

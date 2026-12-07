@@ -109,6 +109,7 @@ fn unadmitted_prompt(prompt_id: &str) -> anyhow::Error {
 }
 
 pub(super) struct SessionExecutionInputs {
+    pub(super) agent: super::activation_agent::PreparedActivationAgent,
     pub(super) activation: SessionActivate,
     pub(super) activation_failure_key: String,
     pub(super) lease: Arc<NatsSessionLease>,
@@ -206,7 +207,7 @@ struct RunningSessionRuntime {
 /// enforced upstream at `SessionInitializer::from_config` ("inline NATS sessions
 /// require a resolved model"), so an unset model can't reach here for them; the
 /// early return keeps this from being a second, divergent gate on that path.
-fn ensure_named_agent_has_model(
+pub(super) fn ensure_named_agent_has_model(
     per_session: &crate::config::GlobalConfig,
     metadata: &crate::nats_session_metadata::SessionMetadata,
 ) -> Result<()> {
@@ -355,22 +356,6 @@ impl WorkerRuntime {
         self.complete_session_execution(running, outcome).await
     }
 
-    /// Load the canonical session metadata for an activation, refusing to run
-    /// without it — a worker never invents identity for a session it claimed.
-    async fn load_activation_metadata(
-        &self,
-        session_id: &str,
-    ) -> Result<crate::nats_session_metadata::SessionMetadata> {
-        Ok(self
-            .session_metadata
-            .get(session_id)
-            .await?
-            .with_context(|| {
-                format!("refusing activation without canonical session metadata: {session_id}")
-            })?
-            .metadata)
-    }
-
     fn session_backend(
         &self,
         activation: &SessionActivate,
@@ -383,30 +368,6 @@ impl WorkerRuntime {
         )
         .with_after_seq_observer(after_seq_observer)
         .with_metadata_store(Some(self.session_metadata.clone()))
-    }
-
-    /// Load the canonical session metadata, or classify the failure after
-    /// stopping the control listener so the activation settles durably. The
-    /// control task is handed back on success for the runtime startup.
-    async fn metadata_or_pre_turn_failure(
-        &self,
-        activation: &SessionActivate,
-        activation_failure_key: &str,
-        lease: &NatsSessionLease,
-        control_task: JoinHandle<()>,
-    ) -> Result<(
-        crate::nats_session_metadata::SessionMetadata,
-        JoinHandle<()>,
-    )> {
-        match self.load_activation_metadata(&activation.session_id).await {
-            Ok(metadata) => Ok((metadata, control_task)),
-            Err(error) => {
-                Self::stop_execution_tasks([control_task]).await;
-                Err(self
-                    .classify_pre_turn_failure(activation, activation_failure_key, lease, error)
-                    .await)
-            }
-        }
     }
 
     /// The activation's event sink, wrapping the client and JetStream handle
@@ -430,6 +391,7 @@ impl WorkerRuntime {
         inputs: SessionExecutionInputs,
     ) -> Result<SessionRuntimeStartup> {
         let SessionExecutionInputs {
+            agent,
             activation,
             activation_failure_key,
             lease,
@@ -440,29 +402,22 @@ impl WorkerRuntime {
             execution,
             shutdown,
         } = inputs;
-        let (metadata, control_task) = self
-            .metadata_or_pre_turn_failure(
-                &activation,
-                &activation_failure_key,
-                &lease,
-                control_task,
-            )
-            .await?;
+        let super::activation_agent::PreparedActivationAgent {
+            metadata,
+            per_session,
+            agent_setup,
+        } = agent;
         self.record_web_session_url(&activation.session_id, &metadata)
             .await;
         let (execution_abort, abort_relay, shutdown_relay) =
             Self::spawn_execution_abort_relays(abort_signal, shutdown.clone());
-        let mut config = self.config.read().clone();
-        config.maintenance_abort = Some(execution_abort.clone());
-        let per_session = Arc::new(crate::config::ConfigLock::new(config));
+        per_session.write().maintenance_abort = Some(execution_abort.clone());
         self.configure_tool_confirmation(
             &per_session,
             activation.tool_confirmation_subject.as_ref(),
             &metadata.session_id,
             &execution_abort,
         );
-        let agent_setup = super::daemon::install_session_metadata_agent(&per_session, &metadata)
-            .and_then(|()| ensure_named_agent_has_model(&per_session, &metadata));
         let event_sink = self.activation_event_sink(&activation).await;
         let backend = self.session_backend(&activation, event_sink.after_seq_handle());
         let after_seq_observer = event_sink.after_seq_handle();

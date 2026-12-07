@@ -16,6 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Internal state, deliberately outside public property definitions and name grammar.
+pub const EXPERIMENT_PROPERTY: &str = "_experiment";
 /// Reserved metadata namespace holding [`SessionProperties`].
 pub const SESSION_PROPERTIES_NAMESPACE: &str = "dev.harnx.session_properties";
 /// The property holding the address that opens a session in the Web UI.
@@ -289,7 +291,9 @@ impl SessionProperties {
             self.0
                 .iter()
                 .filter(|(name, property)| {
-                    property.inherit && inheritance(name) != Inheritance::Never
+                    name.as_str() != EXPERIMENT_PROPERTY
+                        && property.inherit
+                        && inheritance(name) != Inheritance::Never
                 })
                 .map(|(name, property)| (name.clone(), property.clone()))
                 .collect(),
@@ -356,10 +360,14 @@ impl SessionProperties {
             .unwrap_or_default()
     }
 
+    // Older writers preserve this entry but count it as one custom slot.
+    // Upgrade property writers before filling the custom quota on new records.
     fn custom_count(&self) -> usize {
         self.0
             .keys()
-            .filter(|name| property_definition(name).is_none())
+            .filter(|name| {
+                name.as_str() != EXPERIMENT_PROPERTY && property_definition(name).is_none()
+            })
             .count()
     }
 }
@@ -451,6 +459,10 @@ impl SessionPropertiesUpdate {
 
 /// `name` when an agent may set or clear it.
 fn writable_name(name: &str) -> Result<&str> {
+    ensure!(
+        name != EXPERIMENT_PROPERTY,
+        "{name} is set by Harnx and can't be changed"
+    );
     match property_definition(name) {
         Some(definition) if definition.read_only => {
             bail!("{name} is set by Harnx and can't be changed")

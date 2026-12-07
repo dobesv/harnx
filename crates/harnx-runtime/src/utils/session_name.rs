@@ -82,25 +82,150 @@ pub async fn reserve_invocation_session_id(
     invocation: &str,
     started_at_ms: u64,
 ) -> anyhow::Result<String> {
-    let mut seconds = started_at_ms / 1000;
+    reserve_invocation_session_id_with_initializer(
+        store,
+        initializer,
+        invocation,
+        started_at_ms,
+        |initializer| std::future::ready(Ok(initializer)),
+    )
+    .await
+}
+
+/// Prepare initial state once, after checking for a same-invocation reservation.
+/// Candidate collisions reuse preparation, never another invocation's record.
+/// A failed preparation may reuse only a same-invocation race winner.
+pub(crate) async fn reserve_invocation_session_id_with_initializer<F, Fut>(
+    store: &crate::nats_session_metadata::SessionMetadataStore,
+    initializer: &crate::nats_session_metadata::SessionInitializer,
+    invocation: &str,
+    started_at_ms: u64,
+    prepare: F,
+) -> anyhow::Result<String>
+where
+    F: FnOnce(crate::SessionInitializer) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<crate::SessionInitializer>>,
+{
+    let reservation = InvocationReservation {
+        store,
+        initializer,
+        invocation,
+    };
+    // Keep even invoking the callback lazy: an existing reservation must not
+    // execute any part of child initialization.
+    let mut prepare = std::pin::pin!(async { prepare(initializer.clone()).await });
+    let mut prepared = None;
+    let mut seconds = std::time::Duration::from_millis(started_at_ms).as_secs();
     loop {
         let candidate = encode_timestamp_session_id(seconds);
-        if let Some(existing) = store.get(&initializer.session_key(&candidate)).await? {
-            if existing.metadata.creation_invocation.as_deref() == Some(invocation) {
-                existing.metadata.validate_initializer(initializer)?;
-                return Ok(candidate);
+        match reservation.existing(&candidate).await? {
+            ReservationStatus::Own => return Ok(candidate),
+            ReservationStatus::Occupied => {
+                seconds += 1;
+                continue;
             }
-            seconds += 1;
-            continue;
+            ReservationStatus::Vacant => {}
         }
-        let mut metadata =
-            crate::nats_session_metadata::SessionMetadata::new(&candidate, initializer.clone());
-        metadata.creation_invocation = Some(invocation.into());
-        if store.create(&metadata).await?.is_some() {
+        let initial = match &prepared {
+            Some(initial) => initial,
+            None => match prepare.as_mut().await {
+                Ok(initial) => prepared.insert(initial),
+                Err(error) => return reservation.recover_preparation(seconds, error).await,
+            },
+        };
+        if reservation.create(&candidate, initial).await? {
             return Ok(candidate);
         }
-        // Retry this candidate after a competing reservation, including a
+        // Recheck this candidate after a competing reservation, including a
         // concurrent observer recovering the very same invocation.
+    }
+}
+
+enum ReservationStatus {
+    Own,
+    Occupied,
+    Vacant,
+}
+
+struct InvocationReservation<'a> {
+    store: &'a crate::nats_session_metadata::SessionMetadataStore,
+    initializer: &'a crate::SessionInitializer,
+    invocation: &'a str,
+}
+
+impl InvocationReservation<'_> {
+    async fn existing(&self, candidate: &str) -> anyhow::Result<ReservationStatus> {
+        let Some(existing) = self
+            .store
+            .get(&self.initializer.session_key(candidate))
+            .await?
+        else {
+            return Ok(ReservationStatus::Vacant);
+        };
+        if existing.metadata.creation_invocation.as_deref() != Some(self.invocation) {
+            return Ok(ReservationStatus::Occupied);
+        }
+        existing.metadata.validate_initializer(self.initializer)?;
+        Ok(ReservationStatus::Own)
+    }
+
+    async fn create(
+        &self,
+        candidate: &str,
+        initial: &crate::SessionInitializer,
+    ) -> anyhow::Result<bool> {
+        let mut metadata =
+            crate::nats_session_metadata::SessionMetadata::new(candidate, initial.clone());
+        metadata.creation_invocation = Some(self.invocation.into());
+        match self.store.create(&metadata).await {
+            Ok(revision) => Ok(revision.is_some()),
+            Err(error) => self.recover_failed_create(candidate, error).await,
+        }
+    }
+
+    /// `store.create` can fail after its metadata write committed (lost ACK,
+    /// or activity creation failed and rollback lost to a concurrent edit).
+    /// Accept our own record only once its reserved activity exists too.
+    async fn recover_failed_create(
+        &self,
+        candidate: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Result<bool> {
+        match self.existing(candidate).await? {
+            ReservationStatus::Own => {
+                self.confirm_own(candidate).await?;
+                Ok(true)
+            }
+            ReservationStatus::Occupied => Ok(false),
+            ReservationStatus::Vacant => Err(error),
+        }
+    }
+
+    /// Idempotently complete the two-key reservation for a recovered record.
+    async fn confirm_own(&self, candidate: &str) -> anyhow::Result<()> {
+        self.store
+            .confirm_reserved_activity(&self.initializer.session_key(candidate))
+            .await
+    }
+
+    /// A concurrent attempt can commit while this attempt's parent read fails.
+    /// Scan occupied candidates as usual, but never accept a foreign winner.
+    async fn recover_preparation(
+        &self,
+        mut seconds: u64,
+        error: anyhow::Error,
+    ) -> anyhow::Result<String> {
+        loop {
+            let candidate = encode_timestamp_session_id(seconds);
+            match self.existing(&candidate).await? {
+                ReservationStatus::Own => {
+                    self.confirm_own(&candidate).await?;
+                    return Ok(candidate);
+                }
+                ReservationStatus::Occupied => seconds += 1,
+                ReservationStatus::Vacant => return Err(error),
+            }
+        }
     }
 }
 
@@ -137,6 +262,62 @@ mod tests {
         assert_eq!(decode_timestamp_session_id("short"), None);
         assert_eq!(decode_timestamp_session_id("toolong7"), None);
         assert_eq!(decode_timestamp_session_id("!!!!!!"), None);
+    }
+
+    /// A create whose metadata committed but whose activity is missing (lost
+    /// ACK, or failed activity create plus failed rollback) must not be
+    /// reported as a finished reservation until activity exists.
+    #[tokio::test]
+    async fn failed_create_recovery_completes_reserved_activity_for_own_record(
+    ) -> anyhow::Result<()> {
+        harnx_core::require_nextest();
+        let (url, mut nats, _dir) = crate::nats_worker::tests::spawn_test_nats()
+            .await
+            .expect("nats-server required");
+        let js = async_nats::jetstream::new(async_nats::connect(&url).await?);
+        let store = crate::nats_session_metadata::SessionMetadataStore::ensure(&js, 1).await?;
+        let initializer = crate::SessionInitializer::named("metis", Default::default());
+        let candidate = encode_timestamp_session_id(1_780_000_000);
+        let key = initializer.session_key(&candidate);
+        let mut metadata =
+            crate::nats_session_metadata::SessionMetadata::new(&candidate, initializer.clone());
+        metadata.creation_invocation = Some("parent/call".into());
+        // Metadata only: the half of the reservation a failed create leaves.
+        store
+            .kv_store()
+            .create(
+                &crate::nats_session_metadata::metadata_key(&key),
+                serde_json::to_vec(&metadata)?.into(),
+            )
+            .await?;
+        assert!(store.get_activity(&key).await?.is_none());
+
+        let reservation = InvocationReservation {
+            store: &store,
+            initializer: &initializer,
+            invocation: "parent/call",
+        };
+        let recovered = reservation
+            .recover_failed_create(&candidate, anyhow::anyhow!("injected create error"))
+            .await?;
+        assert!(recovered, "own committed record is the reservation");
+        assert!(
+            store.get_activity(&key).await?.is_some(),
+            "recovery must complete reserved activity before reporting success"
+        );
+
+        let foreign = InvocationReservation {
+            invocation: "parent/other",
+            ..reservation
+        };
+        assert!(
+            !foreign
+                .recover_failed_create(&candidate, anyhow::anyhow!("injected create error"))
+                .await?
+        );
+        let _ = nats.kill();
+        let _ = nats.wait();
+        Ok(())
     }
 
     #[test]

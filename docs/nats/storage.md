@@ -253,6 +253,18 @@ descriptions are one table, `PROPERTY_DEFINITIONS` in
 `crates/harnx-runtime/src/nats_session_metadata/session_properties.rs`; a new
 row there is all a new property needs.
 
+Internal experiment lifecycle state uses the reserved key `_experiment` inside
+`dev.harnx.session_properties`, deliberately outside `PROPERTY_DEFINITIONS` and
+outside the public custom-property name grammar (which requires a leading
+lowercase ASCII letter). Public writes, clears, inheritance toggles, and raw
+extension replacements cannot set or alter `_experiment`; generic `inherited()`
+and `inherited_identity()` skip it so trusted child creation handles cohort
+inheritance explicitly, and upgraded writers exclude it from the
+32-custom-property limit. User-written custom `properties.experiment` text and
+arbitrary `dev.harnx.experiment` extension values remain separate user data and
+are never treated as enrollment state. See
+[Agent A/B experiments](../agents/experiments.md).
+
 Writes go through the same compare-and-swap loop as other mutable metadata. A
 worker writes under its lease fence, so a worker that lost its session can't
 overwrite the properties its replacement recorded. Generic extension APIs
@@ -274,6 +286,15 @@ the unpatched configuration). Once all workers are upgraded, update frontends
 to capture caller principals at session creation, and enable agent `patches`
 last. When rolling back, remove `patches` from agent definitions before
 rolling back workers.
+
+For agent `experiment` declarations, upgrade session-creation writers
+(`harnx-serve`, `harnx-a2a-server`, frontends) and workers **before** enabling
+`experiment` in agent definitions. Old workers preserve `_experiment` as an
+unknown extension entry, ignore `experiment` front matter (running baseline
+without enforcing treatments), and count `_experiment` as one custom property
+against the 32-custom-property limit because only upgraded writers exclude it
+from custom-property quota accounting. Upgrade all property writers before
+filling custom properties near 32 on new sessions.
 
 harnx-serve records `web_session_url` when it sends a session a prompt. It
 builds the address from `serve_public_url` (`HARNX_SERVE_PUBLIC_URL`, or

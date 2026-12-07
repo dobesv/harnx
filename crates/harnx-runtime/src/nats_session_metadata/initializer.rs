@@ -133,6 +133,14 @@ impl SessionInitializer {
         self
     }
 
+    /// Supply trusted child state before the first KV create. Public metadata
+    /// and child patches cannot write this internal property.
+    pub fn with_experiment_state(mut self, state: super::ExperimentState) -> Result<Self> {
+        state.validate()?;
+        super::experiment::put_experiment_state(&mut self.properties, &state)?;
+        Ok(self)
+    }
+
     /// Set an explicit identity for creation. Existing metadata is never changed by an initializer.
     #[must_use]
     pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {

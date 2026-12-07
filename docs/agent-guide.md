@@ -10,6 +10,7 @@ An agent combines a Markdown system prompt with model settings, tools, variables
 | Design compaction and planning prompts or evaluate review judgment | [Designing agent prompts](agents/prompts.md) |
 | Select tools, script mode, attachments, and session metadata tools | [Agent tools and attachments](agents/tools.md) |
 | Tailor agent configuration using trusted caller principals | [Agent patches and caller tailoring](agents/patches.md) |
+| Run named baseline/variant A/B experiments across agent sessions | [Agent A/B experiments](agents/experiments.md) |
 | Add lifecycle hooks or tool confirmation middleware | [Agent hooks and middleware](agents/hooks-and-middleware.md) |
 | Run agents, hand off work, and copy complete examples | [Using agents and examples](agents/usage.md) |
 | Create child sessions, send work, wait for results, and stream progress | [Sub-agents and async delegation](agents/delegation.md) |
@@ -53,6 +54,13 @@ Existing section links are kept here; each link opens the topic page.
   - <a id="where-caller-principals-come-from"></a>[Where Caller Principals Come From](agents/patches.md#where-caller-principals-come-from)
   - <a id="caveats-and-boundaries"></a>[Caveats and Boundaries](agents/patches.md#caveats-and-boundaries)
   - <a id="rolling-upgrades-and-fleet-deployment"></a>[Rolling Upgrades and Fleet Deployment](agents/patches.md#rolling-upgrades-and-fleet-deployment)
+- <a id="agent-ab-experiments-experiment"></a>[Agent A/B experiments (`experiment`)](agents/experiments.md)
+  - <a id="configuration-experiment"></a>[Configuration](agents/experiments.md#configuration)
+  - <a id="enrollment-and-sticky-lifecycle"></a>[Enrollment and Sticky Lifecycle](agents/experiments.md#enrollment-and-sticky-lifecycle)
+  - <a id="composition-validation-and-failures"></a>[Composition, Validation, and Failures](agents/experiments.md#composition-validation-and-failures)
+  - <a id="sub-agent-inheritance-and-agent-handoffs"></a>[Sub-Agent Inheritance and Agent Handoffs](agents/experiments.md#sub-agent-inheritance-and-agent-handoffs)
+  - <a id="inspecting-assignments-and-telemetry"></a>[Inspecting Assignments and Telemetry](agents/experiments.md#inspecting-assignments-and-telemetry)
+  - <a id="rollout-mixed-version-quota-caveat-and-recovery"></a>[Rollout, Mixed-Version Quota Caveat, and Recovery](agents/experiments.md#rollout-mixed-version-quota-caveat-and-recovery)
 - <a id="documents-rag"></a>[Documents (RAG)](agents/definition.md#documents-rag)
 - <a id="tool-middleware-and-confirmation"></a>[Tool middleware and confirmation](agents/hooks-and-middleware.md#tool-middleware-and-confirmation)
 - <a id="hooks"></a>[Hooks](agents/hooks-and-middleware.md#hooks)

@@ -13,9 +13,7 @@ impl SessionMetadataStore {
                     .map(Some)
             }
             Ok(Some(_)) | Ok(None) => Ok(None),
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to read session activity key '{key}'"))
-            }
+            Err(error) => Err(error).with_context(|| read_failure(&key)),
         }
     }
 
@@ -41,9 +39,7 @@ impl SessionMetadataStore {
                 }
             }
             Ok(Some(_)) | Ok(None) => Ok(None),
-            Err(error) => {
-                Err(error).with_context(|| format!("Failed to read session activity key '{key}'"))
-            }
+            Err(error) => Err(error).with_context(|| read_failure(&key)),
         }
     }
 
@@ -105,6 +101,22 @@ impl SessionMetadataStore {
             .map_err(anyhow::Error::from)
     }
 
+    /// Recovery variant of [`Self::ensure_reserved_activity`]: confirm a live
+    /// activity key with a leader read first and write only when it is missing.
+    /// An existing key is the common recovery case, and the leader read avoids
+    /// relying on the KV create conflict path to report it.
+    pub(crate) async fn confirm_reserved_activity(&self, session_id: &str) -> Result<()> {
+        let key = activity_key(session_id);
+        let existing = self
+            .leader_entry(&key)
+            .await
+            .with_context(|| read_failure(&key))?;
+        if matches!(existing, Some(entry) if matches!(entry.operation, kv::Operation::Put)) {
+            return Ok(());
+        }
+        self.ensure_reserved_activity(session_id).await
+    }
+
     pub(crate) async fn ensure_reserved_activity(&self, session_id: &str) -> Result<()> {
         let key = activity_key(session_id);
         let payload = serde_json::to_vec(&SessionActivity::reserved())?;
@@ -115,6 +127,10 @@ impl SessionMetadataStore {
                 .with_context(|| format!("Failed to create session activity key '{key}'")),
         }
     }
+}
+
+fn read_failure(key: &str) -> String {
+    format!("Failed to read session activity key '{key}'")
 }
 
 fn next_activity(previous: Option<SessionActivity>, activation: bool) -> SessionActivity {

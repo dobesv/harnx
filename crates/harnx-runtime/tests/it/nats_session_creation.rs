@@ -254,3 +254,146 @@ async fn reserved_session_carries_its_creation_patch_in_the_first_metadata_write
     );
     Ok(())
 }
+
+/// Each case uses an empty bucket: KV revisions are stream-global, so only
+/// that fixture proves the state landed in the initial create, not a repair.
+async fn assert_experiment_first_write(
+    state: Option<harnx_runtime::nats_session_metadata::ExperimentState>,
+    generated: bool,
+) -> Result<()> {
+    use anyhow::Context;
+    use harnx_runtime::nats_session_metadata::{experiment_state, ExperimentState};
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let client = async_nats::connect(server.url()).await?;
+    let jetstream = jetstream::new(client.clone());
+    let store = SessionMetadataStore::ensure(&jetstream, 1).await?;
+    let mut config = config("experiment-first-write");
+    if let Some(state) = &state {
+        config.initializer = config.initializer.with_experiment_state(state.clone())?;
+    }
+    let session_id = if generated {
+        harnx_runtime::utils::session_name::reserve_short_session_id(&store, &config.initializer)
+            .await?
+    } else {
+        "experiment-first-write".into()
+    };
+    config.session_id = Some(session_id.clone());
+    let session = NatsSession::new(
+        config.clone(),
+        client.clone(),
+        jetstream.clone(),
+        create_abort_signal(),
+    )
+    .await?;
+    let record = store
+        .get(session.storage_key())
+        .await?
+        .context("created metadata")?;
+    assert_eq!(record.revision, 1);
+    assert_eq!(
+        experiment_state(&record.metadata)?,
+        Some(state.unwrap_or(ExperimentState::Pending))
+    );
+    // Reopening with a different initializer cannot reset a stored terminal state.
+    config.initializer = SessionInitializer::named("test-agent", Default::default());
+    NatsSession::new(config, client, jetstream, create_abort_signal()).await?;
+    let reopened = store.get(session.storage_key()).await?.unwrap();
+    assert_eq!(reopened.revision, record.revision);
+    assert_eq!(reopened.metadata, record.metadata);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experiment_roots_and_supplied_children_have_state_at_revision_one() -> Result<()> {
+    require_nextest();
+    use harnx_runtime::nats_session_metadata::{ExperimentArm, ExperimentState};
+    for generated in [false, true] {
+        for state in [
+            None,
+            Some(ExperimentState::None),
+            Some(ExperimentState::Assigned {
+                label: "trial".into(),
+                arm: ExperimentArm::Baseline,
+            }),
+            Some(ExperimentState::Assigned {
+                label: "trial".into(),
+                arm: ExperimentArm::Variant,
+            }),
+        ] {
+            assert_experiment_first_write(state, generated).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experiment_legacy_forgery_stays_user_owned_on_resume() -> Result<()> {
+    use harnx_runtime::nats_session_metadata::{
+        experiment_state, SessionMetadata, SessionPropertiesUpdate, EXPERIMENT_PROPERTY,
+        SESSION_PROPERTIES_NAMESPACE,
+    };
+    use serde_json::json;
+    require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let client = async_nats::connect(server.url()).await?;
+    let jetstream = jetstream::new(client.clone());
+    let store = SessionMetadataStore::ensure(&jetstream, 1).await?;
+    for (index, forged) in [
+        json!("old user text"),
+        json!({"arbitrary": [1]}),
+        json!({"state": "assigned", "label": "trial", "arm": "variant"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let config = config(&format!("legacy-experiment-{index}"));
+        let id = config.session_id.as_deref().unwrap();
+        let mut metadata = SessionMetadata::new(id, config.initializer.clone());
+        metadata.extensions.insert(
+            SESSION_PROPERTIES_NAMESPACE.into(),
+            json!({"experiment": {"value": "old custom text", "inherit": true}}),
+        );
+        metadata
+            .extensions
+            .insert("dev.harnx.experiment".into(), forged.clone());
+        store.create(&metadata).await?;
+        let key = metadata.storage_key();
+        let before = store.get(&key).await?.unwrap();
+        NatsSession::new(
+            config,
+            client.clone(),
+            jetstream.clone(),
+            create_abort_signal(),
+        )
+        .await?;
+        let after = store.get(&key).await?.unwrap();
+        assert_eq!(before.revision, after.revision);
+        assert_eq!(before.metadata, after.metadata);
+        assert_eq!(experiment_state(&after.metadata)?, None);
+        assert!(after.metadata.extensions[SESSION_PROPERTIES_NAMESPACE]
+            .get(EXPERIMENT_PROPERTY)
+            .is_none());
+        let update: SessionPropertiesUpdate =
+            serde_json::from_value(json!({"set": [{"name": "git_branch", "value": "main"}]}))?;
+        let updated = store.update_session_properties(&key, &update, None).await?;
+        assert_eq!(experiment_state(&updated.metadata)?, None);
+        assert_eq!(updated.metadata.extensions["dev.harnx.experiment"], forged);
+        assert_eq!(
+            updated.metadata.extensions[SESSION_PROPERTIES_NAMESPACE]["experiment"]["value"],
+            "old custom text"
+        );
+        // This namespace is still public data, including assignment-shaped values.
+        store
+            .replace_extension(&key, "dev.harnx.experiment", forged.clone())
+            .await?;
+        assert_eq!(
+            experiment_state(&store.get(&key).await?.unwrap().metadata)?,
+            None
+        );
+    }
+    Ok(())
+}

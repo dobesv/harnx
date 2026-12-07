@@ -128,11 +128,13 @@ async fn assert_inherited_context(metadata: &SessionMetadataStore, session_id: &
         context.values.get("sandbox"),
         Some(&json!({"version": 1, "sandbox_id": "sandbox-inherited"}))
     );
-    // Only the properties the parent marked inherit carry over.
+    // Only inheritable parent properties carry over. The first completed
+    // activation settles this child's own eligibility to none (no declaration).
     let child = metadata.get(&key).await.unwrap().unwrap();
     assert_eq!(
         serde_json::to_value(session_properties(&child.metadata).unwrap()).unwrap(),
         json!({
+            "_experiment": {"value": {"state": "none"}, "inherit": false},
             "github_issue": {"value": 2296, "inherit": true},
             "user_id": {"value": "parent-owner", "inherit": true},
             "customer": {"value": "acme", "inherit": true},

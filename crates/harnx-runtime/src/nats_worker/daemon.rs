@@ -55,8 +55,8 @@ pub use super::activation_transport::{
     validate_worker_id, worker_ready_subject, LocalWorkerTarget,
 };
 pub use super::daemon_config::{
-    resolve_worker_scope, ActivationFaults, BusyWaiterProbe, NatsConnectionSource,
-    WorkerActivationMode, WorkerDaemonConfig,
+    resolve_worker_scope, ActivationFaults, ActivationPause, BusyWaiterProbe,
+    ControlListenerDropGate, NatsConnectionSource, WorkerActivationMode, WorkerDaemonConfig,
 };
 
 pub(crate) fn should_append_control_log_entry(lease: &NatsSessionLease) -> bool {
@@ -135,7 +135,7 @@ pub(super) async fn ensure_session_metadata(
         .context("failed to ensure canonical harnx_sessions metadata bucket")
 }
 
-fn load_session_agent(
+pub(super) fn load_session_agent(
     per_session: &GlobalConfig,
     metadata: &crate::nats_session_metadata::SessionMetadata,
 ) -> Result<crate::config::Agent> {
@@ -159,6 +159,22 @@ fn load_session_agent(
         agent.set_shared_variables(metadata.variables.clone());
     }
     Ok(agent)
+}
+
+/// Rebind an already-loaded agent's variable values to `variables` without
+/// reloading its definition or rereading file-backed defaults. Missing
+/// required values stay unresolved; the treatment validates the final shape.
+pub(super) fn rebind_session_variables(
+    agent: &mut crate::config::Agent,
+    variables: &harnx_core::agent_config::AgentVariables,
+) -> Result<()> {
+    let resolved = if agent.defined_variables().is_empty() {
+        variables.clone()
+    } else {
+        crate::config::agent::init_agent_variables(agent.defined_variables(), variables, true)?
+    };
+    agent.set_shared_variables(resolved);
+    Ok(())
 }
 
 fn apply_session_overrides(
@@ -226,32 +242,31 @@ fn apply_limit_overrides(
 /// an agent like `pantheon/sisyphus` fails with an undefined value on its
 /// first render.
 ///
-/// This is the one shared effective-agent builder: baseline agent load →
-/// session overrides → the agent's own `patches` (with the session's
-/// caller-principals snapshot bound as `$user`) → runtime resolution (a
-/// patched `model` id re-resolves here). It runs before anything reads
-/// `Config.agent`, so server selection, hooks, middleware, run limits, prompt
-/// rendering and Input rebuilds all see the effective agent. A `patches`
-/// failure is fatal for the activation (G6): workers never run the unpatched
-/// config.
-///
-/// A missing or invalid named agent is fatal; workers never substitute their
-/// own active configuration for the session's immutable identity.
-///
-/// `pub(super)`: also used by `server_reconciler::tool_servers_for_activation`
-/// to resolve which servers a session's agent needs, on a throwaway config
-/// clone, before the real per-session config below is built.
+/// Compose session overrides, matching committed variant, then caller patches.
+/// Operators use this loading wrapper without enrolling pending sessions;
+/// activation preparation passes its already-loaded baseline to the installer.
+/// Configuration errors never substitute the worker's own agent.
 pub(super) fn install_session_metadata_agent(
     per_session: &GlobalConfig,
     metadata: &crate::nats_session_metadata::SessionMetadata,
 ) -> Result<()> {
     let agent = load_session_agent(per_session, metadata)?;
+    install_loaded_session_agent(per_session, metadata, agent)
+}
+
+pub(super) fn install_loaded_session_agent(
+    per_session: &GlobalConfig,
+    metadata: &crate::nats_session_metadata::SessionMetadata,
+    agent: crate::config::Agent,
+) -> Result<()> {
+    let experiment = crate::nats_session_metadata::experiment_state(metadata)?;
     let mut cfg = per_session.write();
     cfg.use_agent_obj(agent).context("activate session agent")?;
     apply_session_overrides(&mut cfg, &metadata.overrides)?;
-    cfg.apply_session_agent_patches(
+    cfg.apply_session_agent_treatment(
         &crate::nats_session_metadata::user_principals(metadata),
         &metadata.variables,
+        experiment.as_ref(),
     )
 }
 

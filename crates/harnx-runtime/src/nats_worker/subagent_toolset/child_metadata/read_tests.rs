@@ -231,6 +231,8 @@ fn variable_previews_are_sorted_bounded_and_exact() {
 #[test]
 fn variable_keys_and_entries_are_whole_or_omitted() {
     let mut record = metadata("child-1");
+    // Isolate the exact variable/title budget from optional property entries.
+    record.extensions.remove(SESSION_PROPERTIES_NAMESPACE);
     record.variables.insert("a-short-key".into(), "v".into());
     let long_key = "k".repeat(120);
     record.variables.insert(long_key.clone(), "v".into());
@@ -311,6 +313,8 @@ fn web_url_survives_where_later_properties_are_dropped() {
 #[test]
 fn variable_summary_matches_previews_after_entry_is_evicted() {
     let mut record = metadata("child1");
+    // Isolate the exact variable/title budget from optional property entries.
+    record.extensions.remove(SESSION_PROPERTIES_NAMESPACE);
     record.variables.insert("x".into(), "v".repeat(21));
 
     let view = projection_view(&projection(&record, true, 256)).clone();
@@ -332,6 +336,8 @@ fn metadata_wrapper_allowance_includes_escaping_and_multibyte_values() {
     for total_budget in [1024, 16_384] {
         let allowance = metadata_allowance(total_budget);
         let mut record = metadata("child1");
+        // Isolate the exact variable/title budget from optional property entries.
+        record.extensions.remove(SESSION_PROPERTIES_NAMESPACE);
         let base = projection_view(&projection(&record, false, 4096)).clone();
         let old_view_budget = allowance - "\"metadata\":".len();
 
@@ -362,4 +368,15 @@ fn metadata_wrapper_allowance_includes_escaping_and_multibyte_values() {
         );
         assert_eq!(view["truncated"], json!(true));
     }
+}
+
+#[test]
+fn experiment_internal_property_is_visible_with_sufficient_budget() {
+    let record = metadata("child-1");
+    let view = projection_view(&projection(&record, false, 4096)).clone();
+    assert_eq!(
+        view["properties"]["_experiment"],
+        json!({"value": {"state": "pending"}, "inherit": false})
+    );
+    assert_eq!(view["truncated"], false);
 }

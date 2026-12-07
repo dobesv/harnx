@@ -100,19 +100,20 @@ Agents can adapt their tools and system prompts based on the caller who created 
   - `users`: Expanded user aliases from `users.yaml` (includes `user_id`), or empty.
   - `groups`: Resolved groups from headers and `users.yaml`, or empty.
   - `roles`: Resolved roles from headers and `users.yaml`, or empty.
-- **Timing and frequency**: Evaluated once per session activation on the worker. Reconciled scratch installs also evaluate patches so MCP server demand reflects patched tool selectors.
+- **Timing and frequency**: Evaluated once per session activation on the worker and shared between tool-server startup and turn execution. (See [Agent Patches](../agents/patches.md) and [Agent A/B Experiments](../agents/experiments.md).)
 - **Evaluation order**:
   1. Base agent configuration (including package patches)
   2. Persisted session overrides (e.g. `.set use_tools`)
-  3. Agent `patches` (with `$user` bound)
-  4. Runtime resolution (re-resolving the model if changed, middleware validation, server selection, run limits)
+  3. Matching [`experiment.patches`](../agents/experiments.md#composition-validation-and-failures) (when assigned `variant` for the agent's current `experiment.label`)
+  4. Agent `patches` (with `$user` bound)
+  5. Runtime resolution (re-resolving the model if changed, middleware validation, server selection, and run limits)
 
 Because `patches` runs after session overrides, overrides cannot re-add tools removed by a patch. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools` or `bash_tools`. A branch that needs a real restriction must set an explicit allowlist without wildcards.
 
 - **Invariants**: Serde-skipped runtime state (variables, agent-owned tools, unchanged model, middleware origin, hook package directories) is preserved. The baseline agent in memory and on disk is never modified.
 - **Strict single output**: The filter must output exactly one JSON object. Empty, multiple, or non-object outputs fail activation.
-- **Name preservation**: A patch must not modify the agent `name`.
-- **Fail closed**: Filter syntax is validated when the agent is loaded. At session activation, any compile error, runtime evaluation error, invalid output, changed name, or deserialization failure terminates the activation with an error naming the agent and filter. On upgraded workers, the session never runs unpatched.
+- **Immutable fields**: A caller patch must not modify the agent `name` or `experiment` declaration. (`experiment.patches` also cannot change `name`, `experiment`, or caller `patches`.)
+- **Fail closed**: Filter syntax is validated when the agent is loaded. At session activation, any compile error, runtime evaluation error, invalid output, immutable-field edit, or deserialization failure terminates the activation with an error naming the agent and filter. On upgraded workers, the session never runs unpatched.
 
 #### Example
 
@@ -128,11 +129,11 @@ Callers with `groups: [developers]` retain all four tools. Callers without that 
 
 - **Fixed at creation**: Caller principals are captured once when the session is created. Subsequent callers prompting an existing session receive the creator's tailoring.
 - **Membership changes**: Updates to group or role memberships take effect in new sessions only.
-- **Inheritance**: Sub-agents and handoff sessions inherit the parent session's snapshot verbatim.
+- **Inheritance**: Sub-agents and handoff sessions inherit the parent session's caller-principals snapshot verbatim. (For experiment cohorts, only sub-agents inherit at creation; handoffs do not — see [Sub-Agent Inheritance and Agent Handoffs](../agents/experiments.md#sub-agent-inheritance-and-agent-handoffs).)
 - **Not an access-control boundary**: `use_tools` and `bash_tools` are independent selectors. If a tool is in both, removing it from `use_tools` does not remove it from script mode (`bash_tools`); a patch must update both selectors. Tool dispatch also does not yet reject model calls to undeclared tools ([issue #2770](https://github.com/dobesv/harnx/issues/2770)). Do not rely on `patches` for security authorization.
 - **Authorization uses live memberships**: Access control (`access.yaml` and A2A owner binding) always evaluates live request memberships, never the session customization snapshot.
 - **Rolling upgrade order**: Upgrade workers before `harnx-serve`, `harnx-a2a-server`, and other frontends. Deploy `patches` in agent definitions and expand user access last. Older workers do not recognize `patches` and run the unpatched configuration. Rollback requires removing `patches` before rolling back workers.
-- **Filter termination and determinism**: Patches must terminate; jaq filters have no execution timeout. Filters run more than once per activation (server reconciliation and turn install), so avoid non-deterministic built-ins like `now` or `env`. Avoid copying `$user` fields into config values that could be rejected and logged in server error diagnostics.
+- **Filter termination and determinism**: Patches must terminate; jaq filters have no execution timeout. Each activation evaluates patches once and shares the prepared configuration between tool-server startup and turn execution; still avoid non-deterministic built-ins like `now` or `env` across restarts. Avoid copying `$user` fields into config values that could be rejected and logged in server error diagnostics.
 
 ## Example Configuration
 

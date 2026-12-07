@@ -320,3 +320,75 @@ async fn load_is_pure_and_never_mutates_the_child_record() -> anyhow::Result<()>
     assert_eq!(f.activation_count().await?, activations);
     Ok(())
 }
+
+#[tokio::test]
+async fn nats_experiment_public_metadata_and_load_keep_both_arms_after_treatment_removal(
+) -> anyhow::Result<()> {
+    use crate::config::{Agent, Config};
+    use crate::nats_session_metadata::{ExperimentArm, ExperimentState, SessionInitializer};
+    use harnx_core::agent_config::AgentConfig;
+    for arm in [ExperimentArm::Baseline, ExperimentArm::Variant] {
+        let f = LoadFixture::new().await?;
+        let state = ExperimentState::Assigned {
+            label: "trial".into(),
+            arm,
+        };
+        let mut initializer = SessionInitializer::named("helper", Default::default())
+            .with_experiment_state(state.clone())?;
+        apply_to_initializer(
+            &mut initializer,
+            &metadata_patch(vec![], &[("experiment", json!("old custom text"))]),
+        )?;
+        let record = SessionMetadata::new(LoadFixture::SESSION, initializer);
+        let store = SessionMetadataStore::ensure(f.js(), 1).await?;
+        store.create(&record).await?.expect("fresh session");
+        f.log().append_event_async(&user("entry")).await?;
+        for declaration in [true, false] {
+            let markdown = if declaration {
+                "---\nexperiment:\n  label: trial\n  patches: '.temperature = 0.2'\n---\nhelp"
+            } else {
+                "help"
+            };
+            let mut config = Config {
+                agent: Some(Agent::new(AgentConfig::from_markdown("helper", markdown)?)),
+                ..Default::default()
+            };
+            config.apply_session_agent_treatment(
+                &Default::default(),
+                &Default::default(),
+                Some(&state),
+            )?;
+            assert_eq!(
+                config
+                    .agent
+                    .as_ref()
+                    .unwrap()
+                    .experiment_telemetry()
+                    .unwrap()
+                    .applied,
+                declaration && arm == ExperimentArm::Variant
+            );
+            let current = store
+                .get(&record.storage_key())
+                .await?
+                .expect("record retained");
+            let meta = crate::session_meta_tool::session_meta_view(&current.metadata)?;
+            let page = f
+                .load(
+                    json!({"session_id": LoadFixture::SESSION, "read":{"max_output_bytes":131072}}),
+                )
+                .await?;
+            for view in [&meta, &page["metadata"]] {
+                assert_eq!(
+                    view["properties"]["_experiment"],
+                    json!({"value":state,"inherit":true}),
+                    "{view}"
+                );
+                assert_eq!(view["properties"]["experiment"]["value"], "old custom text");
+                assert!(view.get("experiment").is_none());
+            }
+            assert_eq!(page["metadata"]["truncated"], false);
+        }
+    }
+    Ok(())
+}

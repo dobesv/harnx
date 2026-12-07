@@ -22,28 +22,11 @@ pub(in crate::nats_worker::subagent_toolset) struct DispatchedPrompt {
 pub(in crate::nats_worker::subagent_toolset) fn trusted_parent_scope(
     context: &ToolInvocationContext,
 ) -> Result<String, ToolInvokeError> {
-    let from_identity = context.invoking_session.as_ref().map(|session| {
-        harnx_core::session_identity::session_key(session.agent.as_deref(), &session.session_id)
-    });
-    let from_transport = context
-        .invoking_session_id
-        .as_ref()
-        .filter(|key| !key.trim().is_empty());
-    if let (Some(identity), Some(transport)) = (&from_identity, from_transport) {
-        if identity != transport {
-            return Err(ToolInvokeError::Fatal(
-                "trusted parent session identity disagrees with storage scope".into(),
-            ));
-        }
-    }
-    from_identity
-        .or_else(|| from_transport.cloned())
-        .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| {
-            ToolInvokeError::Fatal(
-                "async sub-agent dispatch requires trusted parent storage scope".into(),
-            )
-        })
+    super::super::optional_trusted_parent_scope(context)?.ok_or_else(|| {
+        ToolInvokeError::Fatal(
+            "async sub-agent dispatch requires trusted parent storage scope".into(),
+        )
+    })
 }
 
 /// The metadata gate for a send, with its fresh-content validation. The
@@ -337,21 +320,19 @@ async fn checkpointed_session(
                 // A patch-bearing create folds its metadata into the
                 // reservation initializer, so the reservation's atomic
                 // `creation_invocation` stamp is the creation guard.
-                let config = toolset
-                    .session_config_with_creation(None, Some(parent), tool_call_id, creation)
-                    .await?;
-                crate::utils::session_name::reserve_invocation_session_id(
-                    &toolset.session_metadata,
-                    &config.initializer,
-                    &context.call_id,
-                    context
-                        .run_context
-                        .as_ref()
-                        .expect("validated inherited context")
-                        .started_at_ms,
-                )
-                .await
-                .map_err(recoverable)?
+                toolset
+                    .reserve_child_session_id(
+                        Some(parent),
+                        tool_call_id,
+                        creation,
+                        &context.call_id,
+                        context
+                            .run_context
+                            .as_ref()
+                            .expect("validated inherited context")
+                            .started_at_ms,
+                    )
+                    .await?
             }
         },
     };

@@ -25,12 +25,13 @@ patches:
   - `users`: List of expanded user identities from `users.yaml` aliases (includes `user_id`), or empty.
   - `groups`: List of group memberships resolved from request headers and `users.yaml`, or empty.
   - `roles`: List of role memberships resolved from request headers and `users.yaml`, or empty.
-- **Evaluation timing**: The worker evaluates `patches` once per session activation when installing the effective agent. Scratch installs for MCP server reconciliation also evaluate it so server demand matches the patched selectors.
+- **Evaluation timing**: The worker prepares the effective agent once per session activation (after settling any pending [experiment](experiments.md) assignment) and shares that snapshot between tool-server startup and turn execution.
 - **Evaluation order**:
   1. Base agent configuration (including package patches)
   2. Persisted session overrides (such as `.set use_tools`)
-  3. Agent `patches` (with `$user` bound)
-  4. Runtime resolution (re-resolving the model if `model` changed, re-validating middleware, server selection, and run limits)
+  3. Matching [`experiment.patches`](experiments.md#composition-validation-and-failures) (when the session is assigned `variant` for the agent's current `experiment.label`)
+  4. Agent `patches` (with `$user` bound)
+  5. Runtime resolution (re-resolving the model if `model` changed, re-validating middleware, server selection, and run limits)
 
 Because `patches` runs after session overrides, a session override cannot re-add tools that the patch removes. But removing tools by name does not block `*` or glob selectors (such as `fs_*`) in `use_tools` or `bash_tools`. A branch that needs a real restriction must set an explicit allowlist without wildcards.
 
@@ -39,7 +40,7 @@ Because `patches` runs after session overrides, a session override cannot re-add
 - **State preservation**: Serde-skipped runtime state (agent-owned tools, shared and session variables, resolved model when the model ID is unchanged, middleware package origin, hook package directories, and the stamped principal snapshot) is preserved across the patch round-trip. If a patch changes the `model` ID, the worker re-resolves the new model from its client catalog.
 - **Base agent immutable**: The baseline agent definition in memory and on disk is never modified. Each activation derives its effective configuration fresh from the baseline agent and that session's stored snapshot.
 - **Single object output**: Each filter must produce exactly one JSON object. Empty output, multiple outputs, or non-object output are errors.
-- **Name preservation**: A patch must not modify the agent `name`.
+- **Immutable fields**: A caller patch must not modify the agent `name` or `experiment` declaration. (`experiment.patches` also cannot change `name`, `experiment`, or caller `patches`.)
 
 ### Validation and Fail-Closed Behavior
 
@@ -49,7 +50,7 @@ At session activation, patch execution fails closed:
 - Compilation or runtime filter errors
 - Empty or multiple filter outputs
 - Non-object output
-- Modifying the agent `name`
+- Modifying the agent `name` or `experiment` declaration
 - Output that fails AgentConfig deserialization
 
 Any of these conditions terminates the activation with an error naming the agent and filter. On upgraded workers, the session never falls back to the unpatched (more permissive) configuration.
@@ -57,7 +58,7 @@ Any of these conditions terminates the activation with an error naming the agent
 ### Filter Termination and Determinism
 
 - **Filter termination**: jaq filters run synchronously on worker threads without a timeout or step limit. Filters must terminate; a non-terminating filter (such as `repeat(1) | select(false)`) will hang worker activation indefinitely.
-- **Multiple evaluations**: The worker evaluates `patches` more than once per activation: first during scratch installation for MCP server reconciliation (to determine server demand), and again during real installation before turn execution. Authors should avoid non-deterministic jaq built-ins such as `now` or `env`, which could cause those evaluations to diverge.
+- **Determinism across activations**: Each worker activation evaluates `patches` once and shares the resulting effective config between tool-server startup and turn execution. Still avoid non-deterministic jaq built-ins such as `now` or `env` so re-activations and restarts produce consistent settings.
 - **Diagnostics and sensitive data**: When a patch produces invalid configuration or fails to deserialize, error diagnostics log the failing fields. Avoid copying sensitive `$user` values into configuration fields that could fail validation or be exposed in error sinks.
 
 ### Example: Role-Based Tool Tailoring
@@ -94,7 +95,7 @@ You are a Jira assistant.
 
 - **Fixed at creation**: Caller principals are captured once when the session is created. If another user prompts an existing session, the session retains the creator's tailoring.
 - **Membership changes**: Updates to group or role memberships apply to new sessions only.
-- **Inheritance**: Sub-agents (`*_session_new`, `*_session_prompt`, `*_session_send`) and handoffs inherit the parent session's snapshot verbatim.
+- **Inheritance**: Sub-agents (`*_session_new`, `*_session_prompt`, `*_session_send`) and handoffs inherit the parent session's caller-principals snapshot verbatim. (For experiment cohorts, only sub-agents inherit at creation; handoffs do not — see [Sub-Agent Inheritance and Agent Handoffs](experiments.md#sub-agent-inheritance-and-agent-handoffs).)
 - **Not an access-control boundary**: `use_tools` and `bash_tools` are independent selectors. If a tool is in both, removing it from `use_tools` does not remove it from script mode (`bash_tools`); a patch must update both selectors. Tool dispatch also does not yet reject model calls to undeclared tools ([issue #2770](https://github.com/dobesv/harnx/issues/2770)). Do not treat `patches` as an authorization boundary.
 - **Authorization uses live memberships**: Access control (`access.yaml` rules and A2A context owner bindings) continues to evaluate live request memberships on every call, never the session's customization snapshot.
 
