@@ -24,7 +24,7 @@ https://github.com/dobesv/harnx/issues/3297
   - `CHANGELOG.md` left untouched.
 
 ## Tasks
-- [x] T1: Rebind the picker to Ctrl+O, restore Ctrl+A, update references, tests and the changeset (completed)
+- [x] T1: Rebind the picker to Ctrl+O, restore Ctrl+A, update references, tests and the changeset (closed)
 
 ## Decisions and learnings
 - **Decisions:**
@@ -34,6 +34,7 @@ https://github.com/dobesv/harnx/issues/3297
   - Workspace builds in this environment require `PROTOC=/usr/bin/protoc` due to a `noexec` cargo registry mount.
   - Because queueing retains the draft text in the editor, unqueueing clears both `app.pending_message` and `shared_pending_message` while keeping the editor text intact.
   - Added portable regression test `ctrl_a_moves_to_line_start_and_never_opens_the_picker`, and strengthened the Unix-only picker tests (`attachment_picker_hotkey_restores_terminal_hooks_and_keeps_original_file` and `failed_or_cancelled_picker_preserves_a_queued_message`) using `tui_before_editor` hook launch counts (proving the picker was reached 1/2/3 times) and checking both local and shared pending-message state.
+  - Review follow-up strengthened `failed_or_cancelled_picker_preserves_a_queued_message` to assert exact transcript error messages for missing/failed file attachments and verify cancellation (`exit 130`) emits no extra error, with `transcript_errors` gated by `#[cfg(unix)]`.
 - **Verification & review:**
-  - `cargo fmt`, `cargo clippy`, workspace build, `cargo xtask affected` under `cargo nextest` (5,619 passed across `harnx`, `harnx-a2a-server`, `harnx-runtime`, `harnx-tui`), 20x stress run of the 3 picker/shortcut tests, quality gate (0 added findings), and `python3 scripts/check_changesets.py` all passed.
-  - Code review approved at `71cee21a2` (an optional suggestion to assert `"Ctrl+O attach"` in a render test was deferred).
+  - Initial pass: `cargo fmt`, `cargo clippy`, workspace build, `cargo xtask affected` under `cargo nextest` (5,619 passed across `harnx`, `harnx-a2a-server`, `harnx-runtime`, `harnx-tui`), 20x stress run of the 3 picker/shortcut tests, quality gate (0 added findings), and `python3 scripts/check_changesets.py` all passed; code review approved (an optional suggestion to assert `"Ctrl+O attach"` in a render test was deferred).
+  - Follow-up verification: `cargo fmt --all --check`, `cargo clippy -p harnx-tui --all-targets -- -D warnings`, `cargo nextest run -p harnx-tui -E 'test(/pending_attachment_tests/)'` (10 passed), and `git diff --check` all passed; code review approved.
