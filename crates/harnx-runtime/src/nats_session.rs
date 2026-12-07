@@ -37,9 +37,7 @@ use async_nats::jetstream;
 use harnx_core::event::{AgentEvent, AgentEventSink, ModelEvent, SessionEvent, UserEvent};
 use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::session::SessionLogEntry;
-use harnx_core::session_reconstruct::{
-    active_context_window, reconstruct_state_from_nats, ActiveContextWindow,
-};
+use harnx_core::session_reconstruct::{active_context_window, ActiveContextWindow};
 use harnx_core::tool::{ToolCall, ToolDeclaration};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -71,6 +69,8 @@ pub use hitl::{
 use metadata::ensure_session_metadata_claim;
 pub use metadata::{create_or_read_session_metadata, SessionMetadataClaim};
 pub mod interrupt;
+mod observed;
+pub use observed::{ObservedEventSink, ObservedPrompt};
 mod prompt_append;
 mod steering;
 mod surface_action;
@@ -82,6 +82,8 @@ pub mod fixed_admission;
 #[cfg(feature = "fault-injection")]
 pub mod fixed_admission_faults;
 pub use interrupt::{interrupt_session, InterruptOutcome, InterruptRequest};
+#[cfg(test)]
+pub(crate) mod cohort_layout_support;
 #[cfg(test)]
 mod replay_tests;
 
@@ -346,17 +348,28 @@ pub(crate) fn requested_seq_status_with_effective(
     effective: &[(u64, SessionLogEntry)],
     requested_seq: u64,
 ) -> RequestedSeqStatus {
-    if harnx_core::session_reconstruct::prompt_is_covered(entries, requested_seq) {
+    requested_seq_status_metadata(entries, effective, requested_seq)
+}
+
+fn requested_seq_status_metadata<
+    T: harnx_core::session_reconstruct::turn_metadata::ExecutionEntry,
+>(
+    entries: &[T],
+    effective: &[T],
+    requested_seq: u64,
+) -> RequestedSeqStatus {
+    if harnx_core::session_reconstruct::turn_metadata::covering_terminal(entries, requested_seq)
+        .is_some()
+    {
         return RequestedSeqStatus::Covered;
     }
 
-    let requested_still_exists = effective.iter().any(|(seq, _)| *seq == requested_seq);
+    let requested_still_exists = effective.iter().any(|row| row.sequence() == requested_seq);
     if requested_still_exists {
         return RequestedSeqStatus::Pending;
     }
 
-    let reconstructed = reconstruct_state_from_nats(entries);
-    if reconstructed.next_turn_messages.is_empty() && reconstructed.resumable_ctx.is_none() {
+    if !harnx_core::session_reconstruct::turn_metadata::has_pending_execution(effective) {
         RequestedSeqStatus::Covered
     } else {
         RequestedSeqStatus::Pending
@@ -383,33 +396,10 @@ pub fn steered_rows_outstanding(
     entries: &[(u64, SessionLogEntry)],
     prompt_seq: u64,
 ) -> anyhow::Result<bool> {
-    // Terminators only exist on the raw log: the mutation resolver drops
-    // TurnEnd rows from the effective view, so coverage is computed from the
-    // raw entries while row-level retractions and compaction copies are
-    // read from the effective view.
     let effective = harnx_core::session_reconstruct::apply_log_mutations_nats(entries)?;
-    let Some(through) = steered_covered_through(entries, prompt_seq) else {
-        return Ok(false);
-    };
-    let mut seen_ids = std::collections::HashSet::new();
-    for (seq, entry) in &effective {
-        if *seq <= through {
-            if let Some(Some(id)) = crate::nats_worker::executable_user_message_id(entry) {
-                seen_ids.insert(id);
-            }
-        }
-    }
-    Ok(effective.iter().any(|(seq, entry)| {
-        if *seq <= through {
-            return false;
-        }
-        match crate::nats_worker::executable_user_message_id(entry) {
-            // A later copy of an already-covered row is compaction history.
-            Some(Some(id)) => seen_ids.insert(id),
-            Some(None) => true,
-            None => false,
-        }
-    }))
+    Ok(observed::steered_rows_outstanding_metadata(
+        entries, &effective, prompt_seq,
+    ))
 }
 
 /// The furthest coverage of `prompt_seq`'s invocation on the raw log:
@@ -418,29 +408,48 @@ pub fn steered_rows_outstanding(
 /// covering TurnEnd. Continuation rounds that answer steered rows extend
 /// TurnEnd coverage past the prompt's own terminator; an abnormal terminator
 /// ends the invocation, covering everything before it.
-fn steered_covered_through(effective: &[(u64, SessionLogEntry)], prompt_seq: u64) -> Option<u64> {
+fn steered_covered_through<T: harnx_core::session_reconstruct::turn_metadata::TurnEntry>(
+    entries: &[T],
+    prompt_seq: u64,
+) -> Option<u64> {
+    steered_coverage_metadata(entries, prompt_seq).0
+}
+
+fn steered_coverage_metadata<T: harnx_core::session_reconstruct::turn_metadata::TurnEntry>(
+    entries: &[T],
+    prompt_seq: u64,
+) -> (Option<u64>, Option<u64>) {
+    use harnx_core::session_reconstruct::turn_metadata::TerminalKind;
     let mut through = None;
     let mut last_turn_end = None;
     let mut abnormal = None;
-    for (seq, entry) in effective.iter().filter(|(seq, _)| *seq > prompt_seq) {
-        match entry {
-            SessionLogEntry::TurnEnd { through_seq, .. } if *through_seq >= prompt_seq => {
-                through = Some(through.map_or(*through_seq, |t: u64| t.max(*through_seq)));
-                last_turn_end = Some(last_turn_end.map_or(*seq, |te: u64| te.max(*seq)));
+    for row in entries.iter().filter(|row| row.sequence() > prompt_seq) {
+        let seq = row.sequence();
+        match row.terminal_kind() {
+            Some(TerminalKind::Finished { through_seq }) if through_seq >= prompt_seq => {
+                through = Some(through.map_or(through_seq, |t: u64| t.max(through_seq)));
+                last_turn_end = Some(last_turn_end.map_or(seq, |te: u64| te.max(seq)));
             }
-            // The first abnormal terminator past the last covering TurnEnd
-            // ends the invocation: steered rows before it are interrupted,
-            // never answered, and rows after it belong to another invocation
-            // (see the invariant on steered_rows_outstanding).
-            SessionLogEntry::Cancel { .. } | SessionLogEntry::Error { .. }
-                if abnormal.is_none() && last_turn_end.is_none_or(|te| *seq > te) =>
+            Some(TerminalKind::Cancel | TerminalKind::Error)
+                if abnormal.is_none() && last_turn_end.is_none_or(|te| seq > te) =>
             {
-                abnormal = Some(*seq);
+                abnormal = Some(seq)
             }
             _ => {}
         }
     }
-    abnormal.or(through)
+    (abnormal.or(through), abnormal.or(last_turn_end))
+}
+
+fn steered_terminal_metadata<T: harnx_core::session_reconstruct::turn_metadata::TurnEntry>(
+    entries: &[T],
+    prompt_seq: u64,
+) -> Option<u64> {
+    let first =
+        harnx_core::session_reconstruct::turn_metadata::covering_terminal(entries, prompt_seq)?
+            .sequence();
+    let end = steered_coverage_metadata(entries, prompt_seq).1?;
+    (end > first).then_some(end)
 }
 
 /// Seq of the terminator that ends `prompt_seq`'s invocation when strict
@@ -451,24 +460,7 @@ fn steered_covered_through(effective: &[(u64, SessionLogEntry)], prompt_seq: u64
 /// cannot be misread (A2A admits no second invocation before the first task
 /// settles).
 pub fn steered_terminal_seq(entries: &[(u64, SessionLogEntry)], prompt_seq: u64) -> Option<u64> {
-    let first = invocation_terminal_seq(entries, prompt_seq)?;
-    let mut last_turn_end = None;
-    let mut abnormal = None;
-    for (seq, entry) in entries.iter().filter(|(seq, _)| *seq > prompt_seq) {
-        match entry {
-            SessionLogEntry::TurnEnd { through_seq, .. } if *through_seq >= prompt_seq => {
-                last_turn_end = Some(last_turn_end.map_or(*seq, |te: u64| te.max(*seq)));
-            }
-            SessionLogEntry::Cancel { .. } | SessionLogEntry::Error { .. }
-                if abnormal.is_none() && last_turn_end.is_none_or(|te| *seq > te) =>
-            {
-                abnormal = Some(*seq);
-            }
-            _ => {}
-        }
-    }
-    let end = abnormal.or(last_turn_end)?;
-    (end > first).then_some(end)
+    steered_terminal_metadata(entries, prompt_seq)
 }
 
 /// First durable terminator of this prompt, never a later turn's terminal row.
@@ -515,6 +507,8 @@ pub struct NatsSession {
     admission_timeout: Option<u64>,
     admission_token_budget: Option<u64>,
     steering_admission: bool,
+    // Set only on the private clone used by serve's observed admission API.
+    observer_admission: Option<Arc<tokio::sync::Mutex<crate::nats_session_log::DurableObserver>>>,
     #[cfg(feature = "fault-injection")]
     fixed_admission_faults: Option<Arc<fixed_admission_faults::FixedAdmissionFaults>>,
     config: NatsSessionConfig,
@@ -667,6 +661,29 @@ async fn resolved_session_id(
     }
 }
 
+/// Observers (`transcript` = `None`) probe the legacy stream's message count
+/// instead of decoding the transcript.
+async fn claim_metadata<F, Fut>(
+    store: &SessionMetadataStore,
+    transcript: Option<&NatsSessionLog>,
+    session_id: &str,
+    initializer: &SessionInitializer,
+    prepare: F,
+) -> Result<SessionMetadataClaim>
+where
+    F: FnOnce(SessionInitializer) -> Fut,
+    Fut: std::future::Future<Output = Result<SessionInitializer>>,
+{
+    match transcript {
+        Some(transcript) => {
+            ensure_session_metadata_claim(store, transcript, session_id, initializer, prepare).await
+        }
+        None => {
+            metadata::ensure_observed_metadata_claim(store, session_id, initializer, prepare).await
+        }
+    }
+}
+
 /// Explicit-ID callers can use an idle session as a tool caller, so its
 /// transcript must exist before tools append progress to it.
 async fn open_explicit_transcript(
@@ -792,6 +809,20 @@ impl NatsSession {
         F: FnOnce(SessionInitializer) -> Fut,
         Fut: std::future::Future<Output = Result<SessionInitializer>>,
     {
+        Self::new_with_claim_mode(config, connections, prepare, verify_claim, false).await
+    }
+
+    async fn new_with_claim_mode<F, Fut>(
+        config: NatsSessionConfig,
+        connections: NatsSessionConnections,
+        prepare: F,
+        verify_claim: impl FnOnce(&SessionMetadataClaim, &str) -> Result<()>,
+        observed: bool,
+    ) -> Result<(Self, SessionMetadataClaim)>
+    where
+        F: FnOnce(SessionInitializer) -> Fut,
+        Fut: std::future::Future<Output = Result<SessionInitializer>>,
+    {
         let NatsSessionConnections {
             replicas,
             client,
@@ -807,9 +838,9 @@ impl NatsSession {
             jetstream.clone(),
             config.initializer.session_key(&session_id),
         );
-        let claim = ensure_session_metadata_claim(
+        let claim = claim_metadata(
             &metadata_store,
-            &metadata_transcript,
+            (!observed).then_some(&metadata_transcript),
             &session_id,
             &config.initializer,
             prepare,
@@ -837,6 +868,7 @@ impl NatsSession {
                 admission_timeout: None,
                 admission_token_budget: None,
                 steering_admission: false,
+                observer_admission: None,
                 #[cfg(feature = "fault-injection")]
                 fixed_admission_faults: None,
                 invocation_id: None,
@@ -847,9 +879,40 @@ impl NatsSession {
 
     /// Convenience constructor that builds NATS connections from GlobalConfig.
     pub async fn from_global_config(
+        config: NatsSessionConfig,
+        global_config: &crate::config::GlobalConfig,
+        abort_signal: AbortSignal,
+    ) -> Result<Self> {
+        Box::pin(Self::from_global_config_mode(
+            config,
+            global_config,
+            abort_signal,
+            false,
+        ))
+        .await
+    }
+
+    /// Serve-only open: metadata existence probes never load transcript payloads.
+    pub async fn from_global_config_observed(
+        config: NatsSessionConfig,
+        global_config: &crate::config::GlobalConfig,
+        abort_signal: AbortSignal,
+    ) -> Result<Self> {
+        Box::pin(Self::from_global_config_mode(
+            config,
+            global_config,
+            abort_signal,
+            true,
+        ))
+        .await
+    }
+
+    // qual:allow(iosp) — Frontend mode selects claim policy before shared configuration construction; preserving one sequence avoids diverging CLI and serve defaults.
+    async fn from_global_config_mode(
         mut config: NatsSessionConfig,
         global_config: &crate::config::GlobalConfig,
         abort_signal: AbortSignal,
+        observed: bool,
     ) -> Result<Self> {
         let cluster = config.cluster.clone();
         let config_snapshot = global_config.read().clone();
@@ -865,15 +928,21 @@ impl NatsSession {
             std::time::Duration::from_secs(config_snapshot.nats_lease_acquisition_timeout_secs);
         let jetstream = async_nats::jetstream::new(client.clone());
 
-        let nats_session = Self::new_with_resolved_options(
+        let nats_session = Self::new_with_claim_mode(
             config,
-            attachment_replicas,
-            client,
-            jetstream,
-            abort_signal,
-            lease_acquisition_timeout,
+            NatsSessionConnections {
+                replicas: attachment_replicas,
+                client,
+                jetstream,
+                abort_signal,
+                lease_acquisition_timeout,
+            },
+            |initializer| std::future::ready(Ok(initializer)),
+            |_, _| Ok(()),
+            observed,
         )
-        .await?;
+        .await?
+        .0;
 
         // Front-end dot commands mutate the active Config session synchronously.
         // Give that in-memory session a metadata-capable sink so `.model`,
@@ -1068,9 +1137,10 @@ impl NatsSession {
         let authority = self.admission_authority.as_ref().context(
             "execution admission requires explicit frontend authority or inherited run context",
         )?;
-        let entries = self.load_durable_entries().await?;
+        let history = Box::pin(self.load_admission_read()).await?;
+        let view = history.view();
         anyhow::ensure!(
-            !fixed_admission::admission_closed(&entries, user_msg_id, user_msg_id),
+            !view.closed(user_msg_id, user_msg_id),
             "fixed admission closed without prompt; cannot replay through ordinary admission"
         );
         // Steering joins the active turn instead of reserving a new
@@ -1079,7 +1149,10 @@ impl NatsSession {
         // `with_steering_admission` (issue #2672). Everyone else still falls
         // through to `reserve_admission`, which refuses a busy session.
         if steering {
-            if let Some(invocation) = self.steering_join_invocation(user_msg_id, &entries).await? {
+            if let Some(invocation) = self
+                .steering_join_invocation_view(user_msg_id, view)
+                .await?
+            {
                 return Ok(invocation);
             }
         }
@@ -1093,7 +1166,7 @@ impl NatsSession {
         intent.prompt_content = content.cloned();
         let saved = self
             .metadata_store
-            .reserve_admission(&self.storage_key, &intent, &entries)
+            .reserve_admission_view(&self.storage_key, &intent, view)
             .await?;
         self.metadata_store
             .bind_prompt_admission(&self.storage_key, user_msg_id, saved.invocation_id.as_str())
@@ -1285,6 +1358,9 @@ impl NatsSession {
         &self,
         message_id: &str,
     ) -> Result<Option<AppendedPrompt>> {
+        if self.observer_admission.is_some() {
+            return self.existing_observer_prompt(message_id).await;
+        }
         let entries = self.load_durable_entries().await?;
         let user_msg_seq = entries.iter().find_map(|(seq, entry)| match entry {
             SessionLogEntry::Message {
@@ -1633,6 +1709,7 @@ impl NatsSession {
 
     /// Admit and durably append a composed prompt before acknowledging it to a
     /// caller. Publication failure remains recoverable through the returned ID.
+    // qual:api — Materialized admission remains public for CLI and external runtime callers.
     pub async fn admit_input(
         &self,
         input: &crate::config::Input,

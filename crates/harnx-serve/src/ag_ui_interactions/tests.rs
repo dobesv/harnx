@@ -163,7 +163,7 @@ fn pending_interaction_and_legacy_approval_keep_separate_event_shapes() {
 
 #[test]
 fn remote_follow_finishes_attachment_at_ready_interaction_not_at_request() {
-    use crate::ag_ui_remote_follow::{terminal_from_history, RemoteFollowTerminal};
+    use crate::ag_ui_remote_follow::reference::{terminal_from_history, RemoteFollowTerminal};
     let mut entries = entries();
     assert_eq!(terminal_from_history(&entries, 1), None);
     entries.push((5, ready()));

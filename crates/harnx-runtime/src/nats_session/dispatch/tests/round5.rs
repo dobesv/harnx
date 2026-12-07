@@ -40,7 +40,11 @@ async fn stale_frozen_candidate_cannot_win_the_head_after_recontent() -> Result<
     let entries = session.load_durable_entries().await?;
     let stale = session
         .metadata_store
-        .win_admission_head(session.storage_key(), &frozen, &entries)
+        .win_admission_head_view(
+            session.storage_key(),
+            &frozen,
+            crate::nats_session_metadata::AdmissionView::Materialized(&entries),
+        )
         .await;
     let error = stale.expect_err("a stale frozen candidate must not win the head after recontent");
     assert!(

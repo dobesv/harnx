@@ -3,6 +3,9 @@ use crate::session::{SessionLogEntry, ToolOutput};
 use crate::tool::ToolCall;
 use anyhow::{bail, Result};
 
+mod mutations;
+pub use mutations::apply_log_mutation;
+pub mod turn_metadata;
 mod turn_status;
 pub use turn_status::{
     current_turn_entries, current_turn_is_cancelled, last_terminator_is_cancel,
@@ -61,97 +64,11 @@ pub fn apply_log_mutations_with_name(
     raw_entries: &[(usize, SessionLogEntry)],
     name: &str,
 ) -> Vec<(usize, SessionLogEntry)> {
-    let mut effective_entries = Vec::new();
-
+    let mut effective = Vec::new();
     for (seq, entry) in raw_entries {
-        match entry {
-            SessionLogEntry::Rewind { after_seq } => {
-                // Rewind can only reference entries that come before it in the log
-                if !effective_entries
-                    .iter()
-                    .any(|(existing_seq, _)| existing_seq == after_seq)
-                {
-                    log::warn!(
-                        "Skipping rewind entry #{seq} in session {name}: after_seq {after_seq} not present in replay state"
-                    );
-                    continue;
-                }
-                effective_entries.retain(|(existing_seq, _)| *existing_seq <= *after_seq);
-            }
-            SessionLogEntry::EditEntries {
-                from,
-                to,
-                replacements,
-            } => {
-                if from > to {
-                    log::warn!(
-                        "Skipping edit_entries entry #{seq} in session {name}: invalid range [{from}, {to}]"
-                    );
-                    continue;
-                }
-                // Note: to >= seq check is SKIPPED intentionally for NATS sequences
-                // which start at 1 (not 0). The validation that from/to reference
-                // earlier entries is done by checking they exist in effective_entries.
-
-                let Some(start_idx) = effective_entries
-                    .iter()
-                    .position(|(existing_seq, _)| existing_seq == from)
-                else {
-                    log::warn!(
-                        "Skipping edit_entries entry #{seq} in session {name}: from seq {from} not present in replay state"
-                    );
-                    continue;
-                };
-                let Some(end_idx) = effective_entries
-                    .iter()
-                    .rposition(|(existing_seq, _)| existing_seq == to)
-                else {
-                    log::warn!(
-                        "Skipping edit_entries entry #{seq} in session {name}: to seq {to} not present in replay state"
-                    );
-                    continue;
-                };
-                if start_idx > end_idx {
-                    log::warn!(
-                        "Skipping edit_entries entry #{seq} in session {name}: range [{from}, {to}] not in replay order"
-                    );
-                    continue;
-                }
-
-                let parsed_replacements: Vec<_> = replacements
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(replacement_idx, replacement)| {
-                        match serde_yaml::from_str::<SessionLogEntry>(replacement) {
-                            Ok(parsed) => {
-                                // Replacements inherit EditEntries seq because originals are
-                                // logically removed from effective stream. Future rewind/edit
-                                // operations must target mutation seq, not replaced seqs.
-                                Some((*seq, parsed))
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    "Skipping replacement #{replacement_idx} in edit_entries entry #{seq} for session {name}: {err}"
-                                );
-                                None
-                            }
-                        }
-                    })
-                    .collect();
-
-                effective_entries.splice(start_idx..=end_idx, parsed_replacements);
-            }
-            // TurnEnd is durable control metadata, not a logical transcript
-            // row. Drop it from effective history so it cannot shift the
-            // user-visible logical sequence numbers.
-            SessionLogEntry::TurnEnd { .. }
-            | SessionLogEntry::AdmissionClosed { .. }
-            | SessionLogEntry::Unknown => {}
-            _ => effective_entries.push((*seq, entry.clone())),
-        }
+        apply_log_mutation(&mut effective, *seq, entry, name, |_, entry| entry.clone());
     }
-
-    effective_entries
+    effective
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

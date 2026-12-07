@@ -1,4 +1,4 @@
-mod replay;
+pub(crate) mod replay;
 pub(crate) use replay::interrupted_tool_outputs;
 #[cfg(test)]
 pub(crate) use replay::load_from_log_for_test;
@@ -165,6 +165,7 @@ pub fn to_agent(session: &Session) -> Agent {
     )
 }
 
+// qual:api -- retained public materialized compaction helper; incremental replay applies its own action.
 pub fn compress(session: &mut Session, prompt: String) {
     session.context_tokens = None;
     session.compressed_messages.append(&mut session.messages);

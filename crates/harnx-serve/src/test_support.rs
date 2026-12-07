@@ -106,6 +106,11 @@ impl TestConfigSandbox {
     }
 
     pub fn write_mock_openai_client(&self, api_base: &str) {
+        const DEFAULT_TEST_CONTEXT: usize = 32_000;
+        self.write_mock_openai_client_with_limit(api_base, DEFAULT_TEST_CONTEXT);
+    }
+
+    pub fn write_mock_openai_client_with_limit(&self, api_base: &str, input_limit: usize) {
         fs::write(
             self.root.join("config.yaml"),
             "save: false\nstream: true\nclient: mock\nmodel: mock:test\n",
@@ -114,7 +119,7 @@ impl TestConfigSandbox {
         fs::write(
             self.root.join("clients/mock.yaml"),
             format!(
-                "type: openai-compatible\nname: mock\napi_base: {api_base:?}\napi_key: test-key\nmodels:\n  - name: test\n    max_input_tokens: 32000\n    max_output_tokens: 1024\n"
+                "type: openai-compatible\nname: mock\napi_base: {api_base:?}\napi_key: test-key\nmodels:\n  - name: test\n    max_input_tokens: {input_limit}\n    max_output_tokens: 1024\n"
             ),
         )
         .expect("write mock client config");
@@ -250,6 +255,42 @@ pub async fn seed_nats_session(config: &Config, seed: NatsSessionSeed<'_>) -> bo
         .expect("append session message");
     }
     true
+}
+
+/// Select the `plain` sandbox agent and create empty NATS metadata for
+/// `session`. Returns the scoped config and its local JetStream context.
+/// The caller must already have checked `ensure_test_nats`.
+// qual:test_helper
+// qual:allow(complexity, error_handling) reason: "test setup failures should identify the failed step"
+pub async fn create_plain_nats_session(
+    sandbox: &TestConfigSandbox,
+    session: &str,
+) -> (Config, harnx_runtime::nats_event_sink::JetstreamContext) {
+    use harnx_runtime::{
+        config::LOCAL_CLUSTER_KEY,
+        nats_session_metadata::{SessionMetadata, SessionMetadataStore},
+        SessionInitializer,
+    };
+
+    sandbox.write_agent("plain", "Read history.");
+    let mut config = sandbox.config();
+    config
+        .use_agent_by_name("plain")
+        .expect("select plain sandbox agent");
+    let js = config
+        .nats_jetstream(LOCAL_CLUSTER_KEY)
+        .await
+        .expect("connect to local JetStream");
+    SessionMetadataStore::ensure(&js, 1)
+        .await
+        .expect("create session metadata store")
+        .create(&SessionMetadata::new(
+            session,
+            SessionInitializer::from_config(&config).expect("create session initializer"),
+        ))
+        .await
+        .expect("create session metadata");
+    (config, js)
 }
 
 pub fn unique_test_config_dir(scope: &str) -> PathBuf {

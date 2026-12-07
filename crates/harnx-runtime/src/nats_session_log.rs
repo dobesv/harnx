@@ -19,6 +19,11 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Bounded physical inspection reads (plan #1550 Task 4): one-page scans with
 /// record/byte caps, purged-range-safe progress, and continuation lookup.
+mod observer;
+pub use observer::{
+    DurableObserver, ObservedLog, ObserverCursor, ObserverCut, ObserverIdentity,
+    ObserverIdentityLost,
+};
 mod window;
 
 /// Which layout a session's log uses, read from its metadata record.
@@ -179,6 +184,25 @@ impl NatsSessionLog {
         message_id: &str,
     ) -> Result<FencedAppend> {
         match self
+            .try_append_fenced(entry, expected_tail, message_id)
+            .await?
+        {
+            Some(seq) => Ok(FencedAppend::Appended(seq)),
+            None => Ok(FencedAppend::Conflict {
+                entries: self.load_events_after_async(expected_tail).await?,
+            }),
+        }
+    }
+
+    /// Same tail CAS without materializing a conflict suffix. Observer callers
+    /// must validate their pinned bounded view before deciding whether to retry.
+    pub(crate) async fn try_append_fenced(
+        &self,
+        entry: &SessionLogEntry,
+        expected_tail: u64,
+        message_id: &str,
+    ) -> Result<Option<u64>> {
+        match self
             .append_event_with_expected_last_sequence_and_message_id_async(
                 entry,
                 expected_tail,
@@ -186,10 +210,8 @@ impl NatsSessionLog {
             )
             .await
         {
-            Ok(seq) => Ok(FencedAppend::Appended(seq)),
-            Err(error) if is_sequence_conflict(&error) => Ok(FencedAppend::Conflict {
-                entries: self.load_events_after_async(expected_tail).await?,
-            }),
+            Ok(seq) => Ok(Some(seq)),
+            Err(error) if is_sequence_conflict(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }

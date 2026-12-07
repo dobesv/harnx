@@ -17,8 +17,8 @@ use hyper::body::{Body, Frame};
 use serde_json::json;
 #[cfg(test)]
 use std::sync::Arc;
-use std::{convert::Infallible, time::Duration};
-use tokio_stream::wrappers::IntervalStream;
+use std::time::Duration;
+mod observer;
 
 const SESSION_METADATA_REQUEST_MAX_BYTES: usize = 256 * 1024;
 
@@ -269,23 +269,10 @@ impl Server {
     }
 
     async fn session_events(&self, target: AgentSessionRef<'_>) -> Result<AppResponse> {
-        let event_stream = attach_agent_session(&self.config, target).await?;
-        // Subscribe to read-invalidation for this session
-        let client = crate::serve_nats_client(&self.config, target.cluster).await?;
-        let storage_key =
-            harnx_core::session_identity::session_key(Some(target.agent), target.session);
-        let read_invalidation_sub = client
-            .subscribe(
-                harnx_runtime::nats_session_metadata::read_invalidation_subject(&storage_key),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to subscribe to read-invalidation: {e}"))?;
+        let (event_stream, read_invalidation_sub) = observer::attach(&self.config, target).await?;
 
-        let stream = stream::select(
-            session_updates_with_read(event_stream, read_invalidation_sub),
-            keep_alive(),
-        )
-        .map(|bytes| Ok::<_, Infallible>(Frame::data(bytes)));
+        let stream = observer::updates(event_stream, read_invalidation_sub)
+            .map(|result| result.map(Frame::data));
 
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -370,34 +357,9 @@ pub(crate) fn parse_session_metadata_route(
     }
 }
 
-pub(crate) async fn attach_agent_session(
-    config: &Config,
-    target: AgentSessionRef<'_>,
-) -> Result<harnx_runtime::nats_event_sink::SessionEventStream> {
-    ensure_frontend_nats_owner(target.cluster).await?;
-    let client = crate::serve_nats_client(config, target.cluster).await?;
-    let jetstream = crate::serve_nats_jetstream(config, target.cluster).await?;
-    let store =
-        harnx_runtime::nats_session_metadata::SessionMetadataStore::ensure(&jetstream, 1).await?;
-    let incarnation = store
-        .get_for_agent(target.session, target.agent)
-        .await?
-        .context("Not Found")?
-        .metadata
-        .created_at;
-    let event_stream = harnx_runtime::nats_event_sink::SessionEventStream::attach(
-        jetstream,
-        client,
-        &harnx_core::session_identity::session_key(Some(target.agent), target.session),
-    )
-    .await?;
-    let current = store
-        .get_for_agent(target.session, target.agent)
-        .await?
-        .context("Not Found")?;
-    anyhow::ensure!(current.metadata.created_at == incarnation, "Not Found");
-    Ok(event_stream)
-}
+// Only the Unix-gated NATS actor tests use these.
+#[cfg(all(test, unix))]
+pub(crate) use observer::{attach as attach_agent_session, updates as session_observer_updates};
 
 pub(crate) async fn canonical_agent_session_exists(
     config: &Config,
@@ -413,6 +375,7 @@ pub(crate) async fn canonical_agent_session_exists(
         .is_some())
 }
 
+// qual:api -- compatibility adapter for materialized SessionEventStream callers.
 pub fn session_updates_with_read(
     event_stream: harnx_runtime::nats_event_sink::SessionEventStream,
     read_invalidation_sub: async_nats::Subscriber,
@@ -442,36 +405,6 @@ pub fn session_updates_with_read(
                 }
             }
         },
-    )
-}
-
-#[allow(dead_code)]
-pub(crate) fn session_updates(
-    event_stream: harnx_runtime::nats_event_sink::SessionEventStream,
-) -> impl Stream<Item = Bytes> {
-    stream::unfold(
-        (event_stream, None),
-        |(mut stream, mut last_notified_seq)| async move {
-            loop {
-                let envelope = stream.next().await?;
-                if stream.should_render(&envelope) && last_notified_seq != Some(envelope.after_seq)
-                {
-                    last_notified_seq = Some(envelope.after_seq);
-                    let data = json!({ "after_seq": envelope.after_seq });
-                    let event = Bytes::from(format!("event: session-updated\ndata: {data}\n\n"));
-                    return Some((event, (stream, last_notified_seq)));
-                }
-            }
-        },
-    )
-}
-
-fn keep_alive() -> impl Stream<Item = Bytes> {
-    let mut ticker = tokio::time::interval(Duration::from_secs(15));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tokio_stream::StreamExt::map(
-        tokio_stream::StreamExt::skip(IntervalStream::new(ticker), 1),
-        |_| Bytes::from_static(b": keep-alive\n\n"),
     )
 }
 

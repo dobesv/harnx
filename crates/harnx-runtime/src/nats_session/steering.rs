@@ -4,12 +4,12 @@
 //! (with recovery of a join whose turn provably ended undelivered, review
 //! F1/M-A) and the fresh steering-join decision (which never joins a
 //! fixed-admission head, review F2).
-use super::dispatch::user_message_present;
 use super::prompt_append::LateSteeringRefusal;
 use super::{new_client_message_id, AppendedPrompt, NatsSession};
 use crate::nats_session_metadata::{AdmissionAuthority, InvocationAdmission, VoidJoinRelease};
 use anyhow::{Context, Result};
 use harnx_core::message::MessageContent;
+#[cfg(test)]
 use harnx_core::session::SessionLogEntry;
 
 impl NatsSession {
@@ -58,22 +58,23 @@ impl NatsSession {
         saved: &InvocationAdmission,
         content: Option<&MessageContent>,
     ) -> Result<Option<String>> {
-        let entries = self.load_durable_entries().await?;
+        let history = Box::pin(self.load_admission_read()).await?;
+        let view = history.view();
         // The delivered row returns first, matching dispatch's
         // `finish_joined_dispatch` (review round 2, C10): a delivered prompt
         // replays as-is, before any recovery decision.
-        if user_message_present(&entries, user_msg_id) {
+        if view.raw().iter().any(|row| matches!(row.kind, crate::nats_session_metadata::AdmissionKind::User(Some(id)) if id == user_msg_id)) {
             return Ok(None);
         }
         if !self
             .metadata_store
-            .admission_is_terminal(&self.storage_key, saved.invocation_id.as_str(), &entries)
+            .admission_is_terminal_view(&self.storage_key, saved.invocation_id.as_str(), view)
             .await?
         {
             return Ok(None);
         }
         anyhow::ensure!(
-            !super::fixed_admission::admission_closed(&entries, user_msg_id, user_msg_id),
+            !view.closed(user_msg_id, user_msg_id),
             "fixed admission closed without prompt; cannot replay through ordinary admission"
         );
         let authority = self.admission_authority.as_ref().context(
@@ -89,7 +90,7 @@ impl NatsSession {
         intent.prompt_content = content.cloned();
         let target = match self
             .metadata_store
-            .active_admission(&self.storage_key, &entries)
+            .active_admission_view(&self.storage_key, view)
             .await?
         {
             Some(active) if active.fixed_ticket.is_none() => {
@@ -98,7 +99,7 @@ impl NatsSession {
             _ => {
                 let reserved = self
                     .metadata_store
-                    .reserve_admission(&self.storage_key, &intent, &entries)
+                    .reserve_admission_view(&self.storage_key, &intent, view)
                     .await?;
                 reserved.invocation_id.as_str().to_owned()
             }
@@ -120,14 +121,14 @@ impl NatsSession {
     /// Inherited steering never joins a fixed-admission head; it gets the
     /// ordinary busy refusal, exactly like a non-steering caller (issue #2672,
     /// review F2). External steering keeps today's behavior.
-    pub(super) async fn steering_join_invocation(
+    pub(super) async fn steering_join_invocation_view(
         &self,
         user_msg_id: &str,
-        entries: &[(u64, SessionLogEntry)],
+        view: crate::nats_session_metadata::AdmissionView<'_>,
     ) -> Result<Option<String>> {
         let Some(active) = self
             .metadata_store
-            .active_admission(&self.storage_key, entries)
+            .active_admission_view(&self.storage_key, view)
             .await?
         else {
             return Ok(None);
