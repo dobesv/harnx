@@ -105,7 +105,7 @@ use self::session::Session;
 pub use self::session_meta::{
     find_matching_session, matching_sessions_newest_first, session_matches_context,
     session_recency_key, sort_sessions_for_picker, sort_sessions_for_picker_with_context,
-    PickerMatchMode, PickerQueryContext, SessionMeta,
+    PickerLabel, PickerMatchMode, PickerQueryContext, SessionMeta,
 };
 pub use harnx_core::attachments::{
     expand_passthrough_reference, read_attachment, AttachmentRefCache, CachedRef,

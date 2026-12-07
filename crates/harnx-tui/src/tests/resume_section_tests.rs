@@ -398,7 +398,16 @@ fn row_mapping_skips_headers_and_keeps_error_out_of_rows() {
     // rows and the second header); the error adds no row.
     let (labels, highlight) = crate::render::agent_picker_items(&agents, &resume, "", 2);
     assert_eq!(highlight, 4);
-    assert_eq!(labels[4], "  coder");
+    assert_eq!(labels[4], ["  coder"]);
+    // Resume items: marker, agent, id and title on the first line, the
+    // repo/branch indented under it.
+    assert_eq!(
+        labels[1],
+        [
+            "  ◆ coder  s2  coder work",
+            "      github.com/acme/harnx @ feat-x"
+        ]
+    );
 }
 
 #[test]
@@ -427,7 +436,13 @@ fn row_mapping_hides_resume_section_while_querying() {
     // Without candidates the rows are the plain agent list.
     let (labels, highlight) =
         crate::render::agent_picker_items(&agents, &ResumeSection::default(), "", 1);
-    assert_eq!(labels, agents);
+    assert_eq!(
+        labels,
+        agents
+            .iter()
+            .map(|agent| vec![agent.clone()])
+            .collect::<Vec<_>>()
+    );
     assert_eq!(highlight, 1);
 }
 
@@ -439,7 +454,8 @@ async fn resume_section_snapshot_shows_headers_markers_and_selects_first() {
     let _lock = ENV_LOCK.lock().await;
     let _env = TestEnvironment::set(tmp.path());
     let config = cluster_config(tmp.path());
-    let mut harness = TuiTestHarness::with_config_and_size(config, 90, 16).await;
+    // Tall enough for both sections: each suggestion takes two lines.
+    let mut harness = TuiTestHarness::with_config_and_size(config, 90, 20).await;
     let mut unread = matching("s-newest", "coder", 50);
     unread.unread = true;
     // `other` lands second, so the newest suggestion is the one that was
@@ -480,9 +496,10 @@ async fn resume_section_snapshot_shows_headers_markers_and_selects_first() {
     let rendered = normalize_screen(&harness.screen_contents());
     assert!(rendered.contains(RESUME_SECTION_HEADER), "{rendered}");
     assert!(rendered.contains(AGENT_SECTION_HEADER), "{rendered}");
-    // Matching and unread markers combine on one row.
-    assert!(rendered.contains("◆ ● s-newest"), "{rendered}");
-    assert!(rendered.contains("◆ s-other"), "{rendered}");
+    // Matching and unread markers combine on one row, ahead of the agent
+    // the suggestion resumes on and the session id.
+    assert!(rendered.contains("◆ ● coder  s-newest"), "{rendered}");
+    assert!(rendered.contains("◆ coder@other  s-other"), "{rendered}");
     assert!(!rendered.contains("s-unrelated"), "{rendered}");
     insta::assert_snapshot!("agent_picker_with_resume_section", rendered);
 }

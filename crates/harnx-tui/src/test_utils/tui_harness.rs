@@ -93,6 +93,29 @@ impl TuiTestHarness {
         contents
     }
 
+    /// Screen contents with a one-column gutter marking highlighted rows:
+    /// `▌` before each row holding a reversed-style cell, a space before
+    /// the others. Lets a text snapshot show which rows a selection covers.
+    // qual:test_helper
+    pub fn screen_contents_marking_highlight(&self) -> String {
+        let buffer = self.terminal.backend().buffer();
+        let width = buffer.area.width;
+        self.screen_contents()
+            .lines()
+            .enumerate()
+            .map(|(y, line)| {
+                let highlighted = (0..width).any(|x| {
+                    buffer[(x, y as u16)]
+                        .style()
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                });
+                format!("{}{line}", if highlighted { '▌' } else { ' ' })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Render the TUI to the test backend.
     pub fn render(&mut self) {
         let _ = self.terminal.draw(|frame| self.tui.draw(frame));

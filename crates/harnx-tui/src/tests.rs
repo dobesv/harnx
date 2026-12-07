@@ -111,6 +111,7 @@ mod operator_tool_execution;
 mod pending_attachment_tests;
 mod persistence_handle_adoption_tests;
 mod picker_info_ownership_tests;
+mod picker_long_data_tests;
 mod rebuild_failure_policy_tests;
 mod resume_section_tests;
 mod runtime_note_rendering_tests;

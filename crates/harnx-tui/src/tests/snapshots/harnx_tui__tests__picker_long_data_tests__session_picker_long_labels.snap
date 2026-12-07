@@ -1,0 +1,37 @@
+---
+source: crates/harnx-tui/src/tests/picker_long_data_tests.rs
+expression: rendered
+---
+ Welcome to harnx [VERSION]  •  Type .help for commands, Tab to complete.
+
+
+
+
+
+
+
+
+
+
+   ┌Select Session────────────────────────────────────────────────────────────────────────────────────────────────────┐
+   │✦ New session                                                                                                     │
+   │◆ ● axYSKw  Streamlining session resumption in the harnx TUI                                                      │
+   │    github.com/dobesv/harnx @ dobesv/tui-streamline-session-resumption                                            │
+▌  │Qm7tLp  Investigate intermittent NATS JetStream consumer redelivery storms after broker failover in the staging c…│
+▌  │    github.com/example-organization/platform-infrastructure-terraform-modules @ feature/jetstream-consumer-redeli…│
+   │k3Rm9Q                                                                                                            │
+   │    gitlab.example.com/platform/deploy-pipelines @ release/2026-12-hotfix-rollback-automation                     │
+   │Pz81aB  Draft release notes for the December maintenance window                                                   │
+   │                                                                                                                  │
+   │↑↓ navigate  Enter select  u/unread  Esc cancel                                                                   │
+   └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+ • Input
+▌

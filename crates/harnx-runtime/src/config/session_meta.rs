@@ -182,33 +182,65 @@ fn local_directory_matches(
         && context.working_directory == query.observation.working_directory
 }
 
+/// Text of a session's picker item, one field per line. Each line is
+/// truncated on its own when it doesn't fit, so a long title or repo never
+/// hides the id or agent on the heading line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerLabel {
+    /// `[● ][<prefix>  ]<id>[  <title>]`.
+    pub heading: String,
+    /// `<repo @ branch>[  +N repos]`, present when a context names a
+    /// repository or branch. Never includes a filesystem path.
+    pub context: Option<String>,
+}
+
+impl PickerLabel {
+    /// The heading, then the context line when there is one.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.heading.as_str()).chain(self.context.as_deref())
+    }
+}
+
 impl SessionMeta {
-    pub fn picker_label(&self) -> String {
-        let mut label = match &self.title {
-            Some(title) => format!("{}  {}", self.id, title),
-            None => self.id.clone(),
-        };
-        let Some(context) = self
+    pub fn picker_label(&self) -> PickerLabel {
+        self.picker_label_with_prefix(None)
+    }
+
+    /// [`Self::picker_label`] with `prefix` (such as the agent a resume
+    /// suggestion continues on) between the unread marker and the id.
+    pub fn picker_label_with_prefix(&self, prefix: Option<&str>) -> PickerLabel {
+        let mut heading = String::new();
+        if self.unread {
+            heading.push_str("● ");
+        }
+        if let Some(prefix) = prefix {
+            heading.push_str(prefix);
+            heading.push_str("  ");
+        }
+        heading.push_str(&self.id);
+        if let Some(title) = &self.title {
+            heading.push_str("  ");
+            heading.push_str(title);
+        }
+        PickerLabel {
+            heading,
+            context: self.picker_context_line(),
+        }
+    }
+
+    /// `<repo @ branch>[  +N repos]` from the first context that names a
+    /// repository or branch.
+    fn picker_context_line(&self) -> Option<String> {
+        let context = self
             .contexts
             .iter()
-            .find(|context| context.primary_repository().is_some() || context.branch().is_some())
-        else {
-            // Prepend unread marker before returning early
-            if self.unread {
-                return format!("● {}", label);
-            }
-            return label;
+            .find(|context| context.primary_repository().is_some() || context.branch().is_some())?;
+        let mut line = match (context.primary_repository(), context.branch()) {
+            (Some(repository), Some(branch)) => format!("{repository} @ {branch}"),
+            (Some(repository), None) => repository.to_string(),
+            (None, Some(branch)) => format!("branch {branch}"),
+            (None, None) => return None,
         };
-        let safe_context = match (context.primary_repository(), context.branch()) {
-            (Some(repository), Some(branch)) => Some(format!("{repository} @ {branch}")),
-            (Some(repository), None) => Some(repository.to_string()),
-            (None, Some(branch)) => Some(format!("branch {branch}")),
-            (None, None) => None,
-        };
-        if let Some(safe_context) = safe_context {
-            label.push_str("  ·  ");
-            label.push_str(&safe_context);
-        }
         let repository_count = self
             .contexts
             .iter()
@@ -216,13 +248,9 @@ impl SessionMeta {
             .collect::<BTreeSet<_>>()
             .len();
         if repository_count > 1 {
-            label.push_str(&format!("  +{} repos", repository_count - 1));
+            line.push_str(&format!("  +{} repos", repository_count - 1));
         }
-        // Prepend unread marker at the very beginning
-        if self.unread {
-            label = format!("● {}", label);
-        }
-        label
+        Some(line)
     }
 }
 
@@ -535,9 +563,52 @@ mod tests {
             ),
         ];
         let label = session.picker_label();
-        assert!(label.contains("github.com/acme/one @ main"));
-        assert!(label.contains("+1 repos"));
-        assert!(!label.contains("/secret"));
+        assert_eq!(
+            label,
+            PickerLabel {
+                heading: "session  Fix tests".to_string(),
+                context: Some("github.com/acme/one @ main  +1 repos".to_string()),
+            }
+        );
+        assert!(label.lines().all(|line| !line.contains("/secret")));
+    }
+
+    #[test]
+    fn picker_label_puts_id_and_title_on_heading_and_context_on_second_line() {
+        let mut session = session_meta("sess");
+        session.title = Some("A very long title".to_string());
+        session.unread = true;
+        session.contexts = vec![context(
+            Some("github.com/acme/one"),
+            Some("main"),
+            "/one",
+            0,
+        )];
+        assert_eq!(
+            session
+                .picker_label_with_prefix(Some("pantheon/atlas"))
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "● pantheon/atlas  sess  A very long title",
+                "github.com/acme/one @ main"
+            ]
+        );
+        session.title = None;
+        session.unread = false;
+        assert_eq!(
+            session.picker_label().lines().collect::<Vec<_>>(),
+            ["sess", "github.com/acme/one @ main"]
+        );
+        // A context naming no repository or branch adds no second line.
+        session.contexts = vec![context(None, None, "/one", 0)];
+        assert_eq!(
+            session.picker_label(),
+            PickerLabel {
+                heading: "sess".to_string(),
+                context: None,
+            }
+        );
     }
 
     #[test]
@@ -695,7 +766,7 @@ mod tests {
         session.title = Some("My Session".to_string());
         session.unread = unread;
 
-        let label = session.picker_label();
+        let label = session.picker_label().heading;
         assert!(label.starts_with(prefix), "{}: got: {label}", reason);
     }
 }

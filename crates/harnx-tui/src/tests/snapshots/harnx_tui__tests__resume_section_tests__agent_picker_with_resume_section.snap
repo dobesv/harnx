@@ -4,15 +4,19 @@ expression: rendered
 ---
 Welcome to harnx [VERSION]  •  Type .help for commands, Tab to complete.
 
-   ┌Select Agent─────────────────────────────────────────────────────────────────────┐
-   │🔍  █                                                                             │
-   │                                                                                 │
-   │Resume session:                                                                  │
-   │  ◆ ● s-newest  coder work  ·  github.com/acme/harnx @ feat-x  (coder)           │
-   │  ◆ s-review  reviewer work  ·  github.com/acme/harnx @ feat-x  (reviewer)       │
-   │  ◆ s-other  coder work  ·  github.com/acme/harnx @ feat-x  (coder@other)        │
-   │Or pick an agent                                                                 │
-   │  coder                                                                          │
-   │                                                                                 │
-   │type to filter  ↑↓ navigate  Enter select  Esc cancel                            │
-• I└─────────────────────────────────────────────────────────────────────────────────┘
+              ┌Select Agent───────────────────────────────────────────────┐
+              │🔍  █                                                       │
+              │                                                           │
+              │Resume session:                                            │
+              │  ◆ ● coder  s-newest  coder work                          │
+              │      github.com/acme/harnx @ feat-x                       │
+              │  ◆ reviewer  s-review  reviewer work                      │
+              │      github.com/acme/harnx @ feat-x                       │
+              │  ◆ coder@other  s-other  coder work                       │
+              │      github.com/acme/harnx @ feat-x                       │
+              │Or pick an agent                                           │
+              │  coder                                                    │
+              │  coder@other                                              │
+              │                                                           │
+              │type to filter  ↑↓ navigate  Enter select  Esc cancel      │
+• Input       └───────────────────────────────────────────────────────────┘

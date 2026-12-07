@@ -1331,7 +1331,7 @@ impl Tui {
         &self,
         frame: &mut Frame<'_>,
         screen_size: ratatui::layout::Rect,
-        items: &[String],
+        items: &[ListModalItem],
         selected: usize,
         opts: ListModalOpts<'_>,
     ) {
@@ -1342,7 +1342,7 @@ impl Tui {
             notice,
         } = opts;
         let notice = notice.map(|error| format!("⚠ {error}"));
-        let max_item_len = items.iter().map(|s| s.len()).max().unwrap_or(0);
+        let max_item_len = list_modal_items_width(items);
         // Search row looks like "🔍 <query>█"; ensure minimum comfortable width.
         let query_row_width: u16 = query.map(|q| (q.len() as u16 + 4).max(24)).unwrap_or(0);
         let notice_width = notice.as_ref().map_or(0, |n| n.len() as u16 + 4);
@@ -1353,15 +1353,18 @@ impl Tui {
             .max(query_row_width)
             .min(screen_size.width.saturating_sub(4));
 
-        let visible_count = items.len().min(LIST_MODAL_VISIBLE_ROWS);
+        let heights: Vec<usize> = items.iter().map(Vec::len).collect();
+        let max_lines = list_modal_max_lines(&heights);
+        let visible_count = heights.iter().sum::<usize>().min(max_lines);
         let header = list_modal_header_lines(query, notice);
         let search_rows = header.len() as u16;
         let list_rows = visible_count.max(usize::from(query.is_some() && items.is_empty())) as u16;
         let modal_height = (list_rows + LIST_MODAL_CHROME_ROWS + search_rows)
             .min(screen_size.height.saturating_sub(4));
-        // Rows that fit once a short terminal clamps the modal: the height
+        // Lines that fit once a short terminal clamps the modal: the height
         // minus borders, the fixed header lines, the spacer and the footer.
-        let capacity = list_modal_row_capacity(modal_height, search_rows);
+        let capacity = list_modal_row_capacity(modal_height, search_rows, max_lines);
+        let inner_width = usize::from(modal_width.saturating_sub(2));
 
         let modal_x = (screen_size.width.saturating_sub(modal_width)) / 2;
         let modal_y = (screen_size.height.saturating_sub(modal_height)) / 2;
@@ -1371,22 +1374,13 @@ impl Tui {
 
         let mut lines = header;
 
-        if items.is_empty() && query.is_some() {
-            lines.push(Line::from(Span::styled(
-                "No matches",
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            let start = list_modal_window_start(selected, items.len(), capacity);
-            for (i, item) in items.iter().enumerate().skip(start).take(capacity) {
-                let style = if i == selected {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                lines.push(Line::from(Span::styled(item.clone(), style)));
-            }
-        }
+        lines.extend(list_modal_window_lines(
+            items,
+            selected,
+            query.is_some(),
+            capacity,
+            inner_width,
+        ));
 
         // Empty line
         lines.push(Line::from(""));
@@ -2003,46 +1997,138 @@ pub(crate) fn cid_document_scroll_areas(
     }
 }
 
-/// Session-picker rows: an optional error line, "New session", then one
-/// row per session with the match marker where it applies.
+/// One list-modal item: its lines, top to bottom. Most items have one
+/// line; session items add an indented repo/branch line. The whole item is
+/// selected and highlighted as a unit.
+pub(crate) type ListModalItem = Vec<String>;
+
+/// Indent of a session item's repo/branch line under its heading.
+const PICKER_CONTEXT_INDENT: &str = "    ";
+
+/// Session-picker items: an optional error line, "New session", then one
+/// item per session with the match marker where it applies.
 pub(crate) fn session_picker_items(
     sessions: &[harnx_runtime::config::SessionMeta],
     error: Option<&str>,
     match_context: Option<&harnx_runtime::config::PickerQueryContext>,
-) -> Vec<String> {
+) -> Vec<ListModalItem> {
     // The error line goes first so an unreachable cluster stays visible.
-    let error_row = error.map(|err| format!("⚠ {err}"));
+    let error_row = error.map(|err| vec![format!("⚠ {err}")]);
     error_row
         .into_iter()
-        .chain(std::iter::once("✦ New session".to_string()))
+        .chain(std::iter::once(vec!["✦ New session".to_string()]))
         .chain(sessions.iter().map(|s| session_row_label(s, match_context)))
         .collect()
 }
 
-/// Rows a list modal shows at once.
+/// Items a list modal has room for at once: ten of its tallest items, so
+/// single-line lists show ten rows and session lists ten sessions' worth
+/// of lines.
 const LIST_MODAL_VISIBLE_ROWS: usize = 10;
-/// Rows kept above the selection while scrolling, when there are enough.
+/// Items kept above the selection while scrolling, when there are enough.
 const LIST_MODAL_ROWS_ABOVE_SELECTION: usize = 4;
 
 /// Lines of a list modal besides its header and item rows: two borders,
 /// the spacer above the footer and the footer.
 const LIST_MODAL_CHROME_ROWS: u16 = 4;
 
-/// Item rows a list modal of `modal_height` lines can show below
-/// `header_rows` fixed lines. At most [`LIST_MODAL_VISIBLE_ROWS`], at
-/// least one.
-fn list_modal_row_capacity(modal_height: u16, header_rows: u16) -> usize {
-    usize::from(modal_height.saturating_sub(LIST_MODAL_CHROME_ROWS + header_rows))
-        .clamp(1, LIST_MODAL_VISIBLE_ROWS)
+/// Most item lines a list modal shows at once, for items of `heights`
+/// lines: room for [`LIST_MODAL_VISIBLE_ROWS`] of the tallest.
+fn list_modal_max_lines(heights: &[usize]) -> usize {
+    LIST_MODAL_VISIBLE_ROWS * heights.iter().copied().max().unwrap_or(1).max(1)
 }
 
-/// First item index of a list modal's window of `capacity` rows around
-/// `selected`. The selection is always inside the window.
-fn list_modal_window_start(selected: usize, len: usize, capacity: usize) -> usize {
-    let above = LIST_MODAL_ROWS_ABOVE_SELECTION.min(capacity.saturating_sub(1));
-    let start = selected.saturating_sub(above);
-    let end = (start + capacity).min(len);
-    end.saturating_sub(capacity)
+/// Item lines a list modal of `modal_height` lines can show below
+/// `header_rows` fixed lines. At most `max_lines`, at least one.
+fn list_modal_row_capacity(modal_height: u16, header_rows: u16, max_lines: usize) -> usize {
+    usize::from(modal_height.saturating_sub(LIST_MODAL_CHROME_ROWS + header_rows))
+        .clamp(1, max_lines.max(1))
+}
+
+/// First item index of a list modal's window of `capacity` lines around
+/// `selected`, for items `heights` lines tall. The selected item is always
+/// inside the window, whole when it fits; up to
+/// [`LIST_MODAL_ROWS_ABOVE_SELECTION`] items stay above it, and near the
+/// end of the list the window fills up with earlier items.
+fn list_modal_window_start(heights: &[usize], selected: usize, capacity: usize) -> usize {
+    let Some(last) = heights.len().checked_sub(1) else {
+        return 0;
+    };
+    let selected = selected.min(last);
+    let lines = |range: std::ops::Range<usize>| heights[range].iter().sum::<usize>();
+    let mut start = selected.saturating_sub(LIST_MODAL_ROWS_ABOVE_SELECTION);
+    while start < selected && lines(start..selected + 1) > capacity {
+        start += 1;
+    }
+    while start > 0 && lines(start - 1..heights.len()) <= capacity {
+        start -= 1;
+    }
+    start
+}
+
+/// Display width of the widest line of any list-modal item.
+fn list_modal_items_width(items: &[ListModalItem]) -> usize {
+    items
+        .iter()
+        .flatten()
+        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The `capacity` item lines a list modal shows, scrolled so `selected`
+/// stays in view (see [`list_modal_window_start`]), or "No matches" when a
+/// filtered list is empty.
+fn list_modal_window_lines(
+    items: &[ListModalItem],
+    selected: usize,
+    filtered: bool,
+    capacity: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if items.is_empty() && filtered {
+        return vec![Line::from(Span::styled(
+            "No matches",
+            Style::default().fg(Color::DarkGray),
+        ))];
+    }
+    let heights: Vec<usize> = items.iter().map(Vec::len).collect();
+    let start = list_modal_window_start(&heights, selected, capacity);
+    items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .flat_map(|(i, item)| list_modal_item_lines(item, i == selected, width))
+        .take(capacity)
+        .collect()
+}
+
+/// Display lines of one list-modal item, each truncated on its own to
+/// `width`. A selected item is highlighted on every line, padded to its
+/// widest line so the highlight reads as one block.
+fn list_modal_item_lines(item: &[String], selected: bool, width: usize) -> Vec<Line<'static>> {
+    let style = if selected {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    let block_width = if selected {
+        item.iter()
+            .map(|line| UnicodeWidthStr::width(line.as_str()))
+            .max()
+            .unwrap_or(0)
+            .min(width)
+    } else {
+        0
+    };
+    item.iter()
+        .map(|line| {
+            let mut text = truncate_display_str(line, width);
+            let pad = block_width.saturating_sub(UnicodeWidthStr::width(text.as_str()));
+            text.extend(std::iter::repeat_n(' ', pad));
+            Line::from(Span::styled(text, style))
+        })
+        .collect()
 }
 
 /// Fixed lines above a list modal's scrolled rows: the search row (with
@@ -2067,15 +2153,16 @@ fn list_modal_header_lines(query: Option<&str>, notice: Option<String>) -> Vec<L
     lines
 }
 
-/// Agent-picker row text and the display index of the selected row. With
-/// resume suggestions, both sections are headed and their rows indented;
-/// without them the rows are the plain agent names.
+/// Agent-picker item text and the display index of the selected item.
+/// With resume suggestions, both sections are headed and their items
+/// indented; without them the items are the plain agent names. Resume
+/// suggestions take two lines when the session has repo/branch context.
 pub(crate) fn agent_picker_items(
     agents: &[String],
     resume: &crate::types::ResumeSection,
     query: &str,
     selected: usize,
-) -> (Vec<String>, usize) {
+) -> (Vec<ListModalItem>, usize) {
     use crate::types::AgentPickerRow;
     let rows = ModalState::agent_picker_rows(agents, resume, query);
     let sectioned = rows
@@ -2094,9 +2181,13 @@ pub(crate) fn agent_picker_items(
             selectable += 1;
         }
         items.push(match row {
-            AgentPickerRow::Header(header) => (*header).to_string(),
-            AgentPickerRow::Resume(candidate) => format!("{indent}{}", candidate.label()),
-            AgentPickerRow::Agent(name) => format!("{indent}{name}"),
+            AgentPickerRow::Header(header) => vec![(*header).to_string()],
+            AgentPickerRow::Resume(candidate) => candidate
+                .label()
+                .into_iter()
+                .map(|line| format!("{indent}{line}"))
+                .collect(),
+            AgentPickerRow::Agent(name) => vec![format!("{indent}{name}")],
         });
     }
     (items, highlight)
@@ -2106,20 +2197,37 @@ pub(crate) fn agent_picker_items(
 /// repo+branch. Distinct from the `●` unread marker in `picker_label`.
 pub(crate) const SESSION_MATCH_MARKER: &str = "◆";
 
-/// Picker row text for `session`: its label, prefixed with
+/// Session-picker item lines for `session`: its label, prefixed with
 /// [`SESSION_MATCH_MARKER`] when it matches `match_context`. The context is
 /// the one stored with the listing, so rendering never observes git state.
 pub(crate) fn session_row_label(
     session: &harnx_runtime::config::SessionMeta,
     match_context: Option<&harnx_runtime::config::PickerQueryContext>,
-) -> String {
-    let label = session.picker_label();
-    match match_context {
-        Some(context) if harnx_runtime::config::session_matches_context(session, context) => {
-            format!("{SESSION_MATCH_MARKER} {label}")
-        }
-        _ => label,
-    }
+) -> ListModalItem {
+    let matched = match_context
+        .is_some_and(|context| harnx_runtime::config::session_matches_context(session, context));
+    picker_item_lines(&session.picker_label(), matched)
+}
+
+/// Item lines of a session picker label: the heading, with the match
+/// marker first when `matched`, then the repo/branch line indented under it.
+pub(crate) fn picker_item_lines(
+    label: &harnx_runtime::config::PickerLabel,
+    matched: bool,
+) -> ListModalItem {
+    let heading = if matched {
+        format!("{SESSION_MATCH_MARKER} {}", label.heading)
+    } else {
+        label.heading.clone()
+    };
+    std::iter::once(heading)
+        .chain(
+            label
+                .context
+                .iter()
+                .map(|context| format!("{PICKER_CONTEXT_INDENT}{context}")),
+        )
+        .collect()
 }
 
 pub(crate) fn session_picker_highlight_index(selected: usize, has_error: bool) -> usize {
@@ -2160,19 +2268,79 @@ mod tests {
     fn list_modal_window_fits_clamped_height() {
         // 16-line terminal: modal clamped to 12 lines, search row and its
         // spacer above the rows, so six item rows fit.
-        let capacity = list_modal_row_capacity(12, 2);
+        let single = |len: usize| vec![1; len];
+        let capacity = list_modal_row_capacity(12, 2, LIST_MODAL_VISIBLE_ROWS);
         assert_eq!(capacity, 6);
         // Selecting the last of ten rows scrolls it into those six.
-        let start = list_modal_window_start(9, 10, capacity);
+        let start = list_modal_window_start(&single(10), 9, capacity);
         assert_eq!(start, 4);
         assert!((start..start + capacity).contains(&9));
         // Tall terminals keep the ten-row cap; tiny ones still show one.
-        assert_eq!(list_modal_row_capacity(40, 2), LIST_MODAL_VISIBLE_ROWS);
-        assert_eq!(list_modal_row_capacity(3, 2), 1);
+        assert_eq!(
+            list_modal_row_capacity(40, 2, LIST_MODAL_VISIBLE_ROWS),
+            LIST_MODAL_VISIBLE_ROWS
+        );
+        assert_eq!(list_modal_row_capacity(3, 2, LIST_MODAL_VISIBLE_ROWS), 1);
         // A one-row window always holds the selection.
-        assert_eq!(list_modal_window_start(7, 20, 1), 7);
+        assert_eq!(list_modal_window_start(&single(20), 7, 1), 7);
         // Short lists never scroll.
-        assert_eq!(list_modal_window_start(2, 3, 6), 0);
+        assert_eq!(list_modal_window_start(&single(3), 2, 6), 0);
+    }
+
+    #[test]
+    fn list_modal_window_counts_lines_of_multi_line_items() {
+        // "New session" then nine two-line sessions: 19 lines.
+        let heights: Vec<usize> = std::iter::once(1).chain([2; 9]).collect();
+        // Room for ten of the tallest items.
+        assert_eq!(list_modal_max_lines(&heights), 20);
+        assert_eq!(list_modal_max_lines(&[1, 1, 1]), LIST_MODAL_VISIBLE_ROWS);
+        // Everything fits in 19 lines: no scrolling.
+        assert_eq!(list_modal_window_start(&heights, 9, 19), 0);
+        // Seven lines: the selected item and the ones above it must fit,
+        // so only two sessions stay above the fifth.
+        assert_eq!(list_modal_window_start(&heights, 5, 7), 3);
+        // The last item fills the window from the bottom.
+        assert_eq!(list_modal_window_start(&heights, 9, 7), 7);
+        // A window shorter than the selected item starts at the item.
+        assert_eq!(list_modal_window_start(&heights, 4, 1), 4);
+        // A highlight past the end (nothing selected) shows the last items.
+        assert_eq!(list_modal_window_start(&heights, 10, 7), 7);
+        assert_eq!(list_modal_window_start(&[], 0, 7), 0);
+    }
+
+    #[test]
+    fn list_modal_item_lines_truncate_each_line_and_highlight_the_whole_item() {
+        let item = vec![
+            "◆ pantheon/atlas  axYSKw  A long title".to_string(),
+            "    github.com/acme/harnx @ feat".to_string(),
+        ];
+        let texts = |selected: bool, width: usize| -> Vec<(String, bool)> {
+            list_modal_item_lines(&item, selected, width)
+                .into_iter()
+                .map(|line| {
+                    let reversed = line
+                        .spans
+                        .iter()
+                        .all(|span| span.style.add_modifier.contains(Modifier::REVERSED));
+                    (line.to_string(), reversed)
+                })
+                .collect()
+        };
+        assert_eq!(
+            texts(false, 22),
+            [
+                ("◆ pantheon/atlas  axY…".to_string(), false),
+                ("    github.com/acme/h…".to_string(), false),
+            ]
+        );
+        // Selected: both lines reversed and padded to the widest line.
+        assert_eq!(
+            texts(true, 80),
+            [
+                ("◆ pantheon/atlas  axYSKw  A long title".to_string(), true),
+                ("    github.com/acme/harnx @ feat      ".to_string(), true),
+            ]
+        );
     }
 
     #[test]

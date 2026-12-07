@@ -8,7 +8,7 @@
 //! [`Config::agent_route`], the same routing `use_agent_by_name` activates,
 //! so a suggestion always resumes on the agent entry it was listed for.
 
-use crate::render::SESSION_MATCH_MARKER;
+use crate::render::{picker_item_lines, ListModalItem};
 use crate::types::{AgentPickerItem, ModalState, Tui, TuiEvent};
 use harnx_runtime::config::{
     matching_sessions_newest_first, session_recency_key, Config, PickerMatchMode,
@@ -75,13 +75,13 @@ impl ResumeCandidate {
             if *cluster == self.cluster && *agent == self.agent && *session_id == self.session.id)
     }
 
-    /// Row text: every candidate matches, so it always carries the match
-    /// marker, followed by the picker agent it resumes on.
-    pub(crate) fn label(&self) -> String {
-        format!(
-            "{SESSION_MATCH_MARKER} {}  ({})",
-            self.session.picker_label(),
-            self.display
+    /// Item lines: every candidate matches, so its heading always carries
+    /// the match marker, then the picker agent it resumes on, the id and
+    /// the title. The repo/branch line follows when the session has one.
+    pub(crate) fn label(&self) -> ListModalItem {
+        picker_item_lines(
+            &self.session.picker_label_with_prefix(Some(&self.display)),
+            true,
         )
     }
 }
