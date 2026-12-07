@@ -7,6 +7,7 @@
 //! state nor disarm newer jobs' cancellation slots.
 
 use super::*;
+use crate::lifecycle::PickerSessions;
 use crate::types::{ModalState, TranscriptItem, TuiEvent};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::{
@@ -25,6 +26,14 @@ fn picker_meta(id: &str) -> harnx_runtime::config::SessionMeta {
         modified: None,
         contexts: vec![],
         unread: false,
+    }
+}
+
+fn listed(sessions: Vec<harnx_runtime::config::SessionMeta>) -> PickerSessions {
+    PickerSessions {
+        sessions,
+        error: None,
+        match_context: None,
     }
 }
 
@@ -90,6 +99,7 @@ async fn open_session_picker_and_select(tui: &mut Tui, target_session: &str) {
         origin_agent: Some("test-agent".to_string()),
         origin_session,
         error: None,
+        match_context: None,
     });
     send_key(tui, KeyCode::Enter, KeyModifiers::NONE).await;
 }
@@ -117,13 +127,13 @@ async fn picker_supersession_and_reopen_reject_queued_stale_completion_and_keep_
             if idx.is_multiple_of(2) {
                 // Even calls (0, 2) finish immediately to race their queued event
                 // against subsequent supersession / close+reopen.
-                (vec![picker_meta(&format!("stale-{idx}"))], None)
+                listed(vec![picker_meta(&format!("stale-{idx}"))])
             } else {
                 gated_started_cb.notify_one();
                 tokio::select! {
-                    _ = harnx_core::abort::wait_abort_signal(&abort) => (vec![], Some("aborted".into())),
+                    _ = harnx_core::abort::wait_abort_signal(&abort) => PickerSessions::failed("aborted".into()),
                     _ = gate_rx.wait_for(|open| *open) => {
-                        (vec![picker_meta(&format!("fresh-{idx}"))], None)
+                        listed(vec![picker_meta(&format!("fresh-{idx}"))])
                     }
                 }
             }
@@ -193,12 +203,12 @@ async fn reopened_picker_rejects_queued_old_completion_and_accepts_current_resul
         let gated_started = gated_started_hook.clone();
         Box::pin(async move {
             if idx == 0 {
-                (vec![picker_meta("stale")], None)
+                listed(vec![picker_meta("stale")])
             } else {
                 gated_started.notify_one();
                 tokio::select! {
-                    _ = harnx_core::abort::wait_abort_signal(&abort) => (vec![], Some("aborted".into())),
-                    _ = gate_rx.wait_for(|open| *open) => (vec![picker_meta("fresh")], None),
+                    _ = harnx_core::abort::wait_abort_signal(&abort) => PickerSessions::failed("aborted".into()),
+                    _ = gate_rx.wait_for(|open| *open) => listed(vec![picker_meta("fresh")]),
                 }
             }
         })
@@ -263,7 +273,7 @@ async fn picker_ctrl_c_and_target_switch_reject_queued_picker_completion() {
 
     tui.picker_sessions_override = Some(Arc::new(move |_cfg, _abort| {
         let idx = call_count_cb.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { (vec![picker_meta(&format!("listed-{idx}"))], None) })
+        Box::pin(async move { listed(vec![picker_meta(&format!("listed-{idx}"))]) })
     }));
 
     // Case A: Queued completion arrives after Ctrl-C.

@@ -133,6 +133,22 @@ root agent/session closes all child monitors and clears those views.
 Each delegation has its own row and progress counters, so prompting an existing
 child session again does not overwrite the earlier invocation's summary.
 
+### Agent and session pickers
+
+When `harnx` starts without an active agent or you run `.agent`, the agent
+picker opens immediately with the agent list. While the filter query is empty,
+a **Resume session:** section fills in above **Or pick an agent** with up to
+five recent sessions matching the current directory (for local agents) or the
+current repository and branch. Selecting a resume row switches to its agent and
+session in one step; typing to filter hides the resume section and filters
+agents normally, and clearing the query shows it again.
+
+Both the resume section and the `.session` picker prefix matching sessions with
+`◆` (alongside `●` for unread sessions). Only sessions with recorded
+[tool execution context](nats/tool-context.md) from running a bash or
+filesystem tool can match; sessions without recorded context remain available
+in `.session`.
+
 ## Dot-Commands
 
 ### `.model` - change the current LLM

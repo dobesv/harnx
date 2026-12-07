@@ -169,6 +169,7 @@ async fn nats_cancelled_switch_and_unrelated_error_never_mutate_target_log() {
         origin_agent: Some(AGENT_NAME.to_string()),
         origin_session: Some("session-a".to_string()),
         error: None,
+        match_context: None,
     });
     send_key(&mut tui, KeyCode::Enter, KeyModifiers::NONE).await;
     fixture.proxy.wait_for_accepts(accepts_before + 1).await;

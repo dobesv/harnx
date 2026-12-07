@@ -1,0 +1,16 @@
+---
+source: crates/harnx-tui/src/tests/session_picker_match_tests.rs
+expression: rendered
+---
+Welcome to harnx [VERSION]  •  Type .help for commands, Tab to complete.
+
+         ┌Select Agent───────────────────────────────────────────────┐
+         │🔍  █                                                       │
+         │                                                           │
+         │coder                                                      │
+         │reviewer                                                   │
+         │athena@prod                                                │
+         │                                                           │
+         │type to filter  ↑↓ navigate  Enter select  Esc cancel      │
+         └───────────────────────────────────────────────────────────┘
+• Input

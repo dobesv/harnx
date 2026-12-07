@@ -258,6 +258,7 @@ async fn idle_picker_exit_quits_without_exit_confirmation() {
         agents: vec!["test-agent".to_string()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(ctrl('d'))
