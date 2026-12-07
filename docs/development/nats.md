@@ -130,27 +130,28 @@ location the session has left, and a closed location is a deleted transcript.
 That costs a cohort follower one record read each time it opens; a legacy
 follower reads no record.
 
-Under a cohort prefix the entry numbers restart at 1 when the log is purged
-and started again, and the consumer can't see that happen. A cohort follower
-remembers the incarnation it opened and ends with an error at an entry whose
-message id names another one: the log was started again, even if its numbers
-rise past the last one delivered, as they do for a follower that started on
-an empty log. It also ends with an error at an entry numbered no higher than
-the last one it delivered. That is either a log started again or a replay,
-and the follower can't tell which: async-nats recreates an ordered push
-consumer from the last stream sequence it delivered, or from the start of the
-filter when it has delivered nothing, whatever start it was configured with.
-The two errors have different texts, neither is typed, and the caller decides
-where to follow from next.
+A session created again gets a prefix of its own (see
+[storage](../nats/storage.md#jetstream-resources)), so every subject under
+the prefix a follower opened belongs to the incarnation it opened; it doesn't
+check each message's id. It ends with an error at an entry numbered no higher
+than the last one it delivered: the prefix was emptied behind the record's
+back and written again, or the consumer replayed it, and the follower can't
+tell which. async-nats recreates an ordered push consumer from the last stream
+sequence it delivered, or from the start of the filter when it has delivered
+nothing, whatever start it was configured with. The error is not typed, and
+the caller decides where to follow from next.
 
-The worker's session watcher (`nats_worker/session_watcher.rs`) opens a new
-follower from its cursor 250 ms after any end. A follower opened from an
-entry number alone can't tell a log created again from the old one once the
-new log reaches that number. After a re-creation the watcher's attempts fail
-until then, and it then resumes inside the new log and misses that log's
-earlier entries. A watcher that must survive a session being deleted and
-created again during its turn needs the incarnation carried with its cursor.
-Nothing deletes a cohort log yet.
+A follower that is already open does not end when its session is deleted and
+created again: its prefix goes quiet and it delivers nothing until its
+consumer ends for another reason. The worker's session watcher
+(`nats_worker/session_watcher.rs`) opens a new follower from its cursor 250 ms
+after any end. A follower opened from an entry number alone opens on whatever
+prefix the record names by then, so a follower opened after a re-creation
+lands on the new incarnation's prefix. The watcher's attempts fail until the
+new log reaches its cursor, and it then resumes inside the new log and misses
+that log's earlier entries. A watcher that must survive a session being
+deleted and created again during its turn needs the incarnation carried with
+its cursor. Nothing deletes a cohort log yet.
 
 An ordered push consumer still needs a deliver subject of its own: one built
 from `OrderedConfig::default()` has none, and the server refuses it for

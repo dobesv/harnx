@@ -57,8 +57,8 @@ impl CohortEntry {
 pub(super) enum Appended {
     Entry(u64),
     Conflict,
-    /// Before writing entry 1, a fresh read of the metadata named another
-    /// location. Nothing was written; append there instead.
+    /// A fresh read of the metadata named another location than the one
+    /// appended to. Nothing was written; append there instead.
     Moved(LogLocation),
 }
 
@@ -140,10 +140,13 @@ pub(super) async fn open_or_create_stream(
     loc: &CohortLocation,
     replicas: usize,
 ) -> Result<()> {
+    // Refused before the first attempt: a location that is no cohort's is
+    // not an outage to wait out.
+    let config = loc.stream_config(replicas)?;
     retry_until(
         Instant::now() + RECOVERY_TIMEOUT,
         || async {
-            js.get_or_create_stream(loc.stream_config(replicas))
+            js.get_or_create_stream(config.clone())
                 .await
                 .map_err(anyhow::Error::new)
         },

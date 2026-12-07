@@ -273,19 +273,23 @@ struct LiveSeq {
     log: NatsSessionLog,
     after_seq: Arc<AtomicU64>,
     /// Whether a lookup has succeeded, at construction or on a publish.
-    /// Until one has, the session's log may not exist yet, and a failure
-    /// backs off; after one has, a failure is taken as passing and the next
-    /// publish looks again.
+    /// Until one has, the session's log may not exist yet, and a failed
+    /// lookup backs off; after one has, a failed lookup is taken as passing
+    /// and the next publish looks again. A lookup that times out backs off
+    /// either way.
     found_once: bool,
-    /// Earliest lookup after a failed one, while none has succeeded.
-    /// Publishing is a single FIFO task, so a log that isn't there must not
-    /// cost one failed lookup per advisory; until this instant the publish
-    /// keeps its stamp.
+    /// Earliest lookup after one that failed while none had succeeded, or
+    /// after one that timed out. Publishing is a single FIFO task, so a log
+    /// that isn't there, or a stream that doesn't answer, must not cost a
+    /// lookup per advisory; until this instant the publish keeps its stamp.
     retry_not_before: Option<tokio::time::Instant>,
+    /// The back-off after a lookup that timed out:
+    /// [`LIVE_SEQ_TIMEOUT_BACKOFF`], except in tests that wait it out.
+    timeout_backoff: Duration,
 }
 
-/// How long a sink whose lookups have never succeeded waits after a failed
-/// one before it looks again.
+/// How long a sink whose lookups have never succeeded waits after one that
+/// failed with an error before it looks again.
 const LIVE_SEQ_UNFOUND_BACKOFF: Duration = Duration::from_secs(5);
 
 /// How long a publish waits for its tail lookup. A cohort session's lookup
@@ -294,6 +298,17 @@ const LIVE_SEQ_UNFOUND_BACKOFF: Duration = Duration::from_secs(5);
 /// this the advisory goes out with the stamp it has.
 const LIVE_SEQ_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a sink waits after a lookup that timed out before it looks
+/// again, whether or not a lookup has succeeded before. A stream that gives
+/// no answer, such as one without a leader, tends to stay that way for
+/// seconds, and without a back-off every advisory queued behind the next
+/// lookup would wait out [`LIVE_SEQ_LOOKUP_TIMEOUT`] too. It is separate
+/// from [`LIVE_SEQ_UNFOUND_BACKOFF`], which covers a log that may not exist
+/// yet: a stream that times out is there and usually answers again soon, so
+/// this back-off is shorter and keeps stale stamps no longer than one more
+/// timed-out lookup would.
+const LIVE_SEQ_TIMEOUT_BACKOFF: Duration = Duration::from_secs(2);
+
 impl LiveSeq {
     fn new(log: NatsSessionLog, after_seq: Arc<AtomicU64>) -> Self {
         Self {
@@ -301,6 +316,7 @@ impl LiveSeq {
             after_seq,
             found_once: false,
             retry_not_before: None,
+            timeout_backoff: LIVE_SEQ_TIMEOUT_BACKOFF,
         }
     }
 
@@ -324,7 +340,7 @@ impl LiveSeq {
         {
             return;
         }
-        let failure =
+        let (failure, backoff) =
             match tokio::time::timeout(LIVE_SEQ_LOOKUP_TIMEOUT, self.log.tail_number_async()).await
             {
                 Ok(Ok(number)) => {
@@ -333,12 +349,16 @@ impl LiveSeq {
                     self.after_seq.fetch_max(number, Ordering::Relaxed);
                     return;
                 }
-                Ok(Err(error)) => format!("{error:#}"),
-                Err(_) => format!("no answer within {LIVE_SEQ_LOOKUP_TIMEOUT:?}"),
+                Ok(Err(error)) => (
+                    format!("{error:#}"),
+                    (!self.found_once).then_some(LIVE_SEQ_UNFOUND_BACKOFF),
+                ),
+                Err(_) => (
+                    format!("no answer within {LIVE_SEQ_LOOKUP_TIMEOUT:?}"),
+                    Some(self.timeout_backoff),
+                ),
             };
-        if !self.found_once {
-            self.retry_not_before = Some(tokio::time::Instant::now() + LIVE_SEQ_UNFOUND_BACKOFF);
-        }
+        self.retry_not_before = backoff.map(|backoff| tokio::time::Instant::now() + backoff);
         log::debug!(
             "live after_seq refresh failed for session '{}': {failure}; \
              advisories keep their previous stamp",
@@ -948,81 +968,157 @@ mod tests {
             .expect("the subscription stays open")
     }
 
+    /// A broker that routes lookups of one legacy session's stream, holding
+    /// two entries, to the test, which answers them through the domain's own
+    /// API, or not at all.
+    struct HeldLookups {
+        _server: harnx_test_bins::NatsServerHandle,
+        client: async_nats::Client,
+        /// Looks the tail up through the mapping, on `client`.
+        js: jetstream::Context,
+        key: String,
+        /// Appends past the mapping.
+        log: NatsSessionLog,
+        lookups: async_nats::Subscriber,
+    }
+
+    impl HeldLookups {
+        async fn start() -> Option<Self> {
+            let key = new_id();
+            let stream = stream_name_for_session(&key);
+            let config = format!(
+                "jetstream: {{ domain: sink }}\nmappings: {{ \"$JS.API.STREAM.INFO.{stream}\": \"{LOOKUPS}\" }}"
+            );
+            let server = harnx_test_bins::spawn_configured_nats_server(&config)
+                .await
+                .unwrap()?;
+            let client = async_nats::connect(server.url()).await.unwrap();
+            let direct = jetstream::with_domain(client.clone(), "sink");
+            let mut js = jetstream::new(client.clone());
+            js.set_timeout(Duration::from_secs(60));
+            let log = legacy_log(&direct, &key, 2).await;
+            let lookups = subscribe_registered(&client, LOOKUPS).await;
+            Some(Self {
+                _server: server,
+                client,
+                js,
+                key,
+                log,
+                lookups,
+            })
+        }
+
+        async fn answer_next(&mut self) {
+            let request = next_lookup(&mut self.lookups).await;
+            let stream = stream_name_for_session(&self.key);
+            let reply = self
+                .client
+                .request(
+                    format!("$JS.sink.API.STREAM.INFO.{stream}"),
+                    request.payload,
+                )
+                .await
+                .unwrap();
+            self.client
+                .publish(request.reply.unwrap(), reply.payload)
+                .await
+                .unwrap();
+        }
+
+        /// Lookups sent before this call and not yet taken. The marker goes
+        /// out on `client`, the connection the lookups use, and the broker
+        /// delivers one connection's messages in the order it sent them.
+        async fn lookups_before_marker(&mut self) -> usize {
+            let marker = self.client.new_inbox();
+            self.client
+                .publish(LOOKUPS, marker.clone().into())
+                .await
+                .unwrap();
+            self.client.flush().await.unwrap();
+            let mut lookups = 0;
+            while next_lookup(&mut self.lookups).await.payload != marker.as_bytes() {
+                lookups += 1;
+            }
+            lookups
+        }
+    }
+
+    fn stamp(message: Option<async_nats::Message>) -> u64 {
+        AdvisoryEnvelope::from_bytes(&message.unwrap().payload)
+            .unwrap()
+            .after_seq
+    }
+
     /// A lookup that hangs does not hold the publisher up: the advisory goes
-    /// out with the stamp it has once the lookup's bound passes, and the
-    /// next publish looks again.
+    /// out with the stamp it has once the lookup's bound passes, and one
+    /// queued behind it goes out with that stamp too, without waiting on a
+    /// lookup of its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_slow_lookup_does_not_stall_the_publisher() {
-        let key = new_id();
-        let stream = stream_name_for_session(&key);
-        // Lookups of the session's stream go to the test, which answers
-        // them through the domain's own API, or not at all.
-        let config = format!(
-            "jetstream: {{ domain: sink }}\nmappings: {{ \"$JS.API.STREAM.INFO.{stream}\": \"{LOOKUPS}\" }}"
-        );
-        let Some(server) = harnx_test_bins::spawn_configured_nats_server(&config)
-            .await
-            .unwrap()
-        else {
+        let Some(mut held) = HeldLookups::start().await else {
             return;
         };
-        let client = async_nats::connect(server.url()).await.unwrap();
-        let direct = jetstream::with_domain(client.clone(), "sink");
-        let mut js = jetstream::new(client.clone());
-        js.set_timeout(Duration::from_secs(60));
-        let log = legacy_log(&direct, &key, 2).await;
-        let mut lookups = subscribe_registered(&client, LOOKUPS).await;
-        let mut advisories = subscribe_registered(&client, &events_subject(&key)).await;
-        let answer = |request: async_nats::Message| {
-            let (client, stream) = (client.clone(), stream.clone());
-            async move {
-                let reply = client
-                    .request(
-                        format!("$JS.sink.API.STREAM.INFO.{stream}"),
-                        request.payload,
-                    )
-                    .await
-                    .unwrap();
-                client
-                    .publish(request.reply.unwrap(), reply.payload)
-                    .await
-                    .unwrap();
-            }
-        };
-
+        let mut advisories = subscribe_registered(&held.client, &events_subject(&held.key)).await;
         let creating = tokio::spawn(NatsEventSink::with_live_seq_tracking(
-            client.clone(),
-            js.clone(),
-            key.clone(),
+            held.client.clone(),
+            held.js.clone(),
+            held.key.clone(),
         ));
-        answer(next_lookup(&mut lookups).await).await;
+        held.answer_next().await;
         let sink = creating.await.unwrap();
 
-        // Left unanswered.
+        // Only a lookup could stamp an advisory with the new entry.
+        append(&held.log, 1).await;
+        // Both are queued before the first one's lookup is even sent, so the
+        // second is published the moment that lookup's bound passes, at the
+        // start of the back-off, however slow the broker is.
         sink.emit_required(note("slow"));
-        let _unanswered = next_lookup(&mut lookups).await;
+        sink.emit_required(note("queued"));
+        // Left unanswered.
+        let _unanswered = next_lookup(&mut held.lookups).await;
         tokio::time::timeout(WAIT, sink.flush())
             .await
             .expect("the publisher moves on from a lookup that hangs")
             .unwrap();
-        let stamp = |message: Option<async_nats::Message>| {
-            AdvisoryEnvelope::from_bytes(&message.unwrap().payload)
-                .unwrap()
-                .after_seq
-        };
+        for name in ["slow", "queued"] {
+            let message = tokio::time::timeout(WAIT, advisories.next()).await.unwrap();
+            assert_eq!(stamp(message), 2, "{name}");
+        }
         assert_eq!(
-            stamp(tokio::time::timeout(WAIT, advisories.next()).await.unwrap()),
-            2
+            held.lookups_before_marker().await,
+            0,
+            "the queued advisory falls inside the timed-out lookup's back-off"
         );
+    }
 
-        append(&log, 1).await;
-        sink.emit_required(note("answered"));
-        answer(next_lookup(&mut lookups).await).await;
-        sink.flush().await.unwrap();
-        assert_eq!(
-            stamp(tokio::time::timeout(WAIT, advisories.next()).await.unwrap()),
-            3
-        );
+    /// The back-off after a lookup that timed out ends: the next publish
+    /// after it looks again and carries the tail it finds. A timeout before
+    /// any lookup has succeeded takes the same back-off, not the longer one
+    /// for a log that may not exist yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_that_timed_out_is_tried_again_after_its_back_off() {
+        for found_once in [false, true] {
+            let Some(mut held) = HeldLookups::start().await else {
+                return;
+            };
+            let log = NatsSessionLog::new(held.js.clone(), held.key.clone());
+            let mut live = LiveSeq::new(log, Arc::new(AtomicU64::new(2)));
+            live.found_once = found_once;
+            live.timeout_backoff = Duration::from_millis(100);
+
+            let mut envelope = AdvisoryEnvelope::new(2, note("slow"));
+            let (_unanswered, ()) =
+                tokio::join!(next_lookup(&mut held.lookups), live.restamp(&mut envelope));
+            assert_eq!(envelope.after_seq, 2, "found_once: {found_once}");
+
+            // The back-off began when the lookup gave up, before `restamp`
+            // returned.
+            tokio::time::sleep(live.timeout_backoff).await;
+            append(&held.log, 1).await;
+            let mut envelope = AdvisoryEnvelope::new(2, note("answered"));
+            tokio::join!(held.answer_next(), live.restamp(&mut envelope));
+            assert_eq!(envelope.after_seq, 3, "found_once: {found_once}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

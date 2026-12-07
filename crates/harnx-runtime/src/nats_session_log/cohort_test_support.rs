@@ -4,7 +4,8 @@ use super::fenced_tests::user;
 use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_session_metadata::{
-    metadata_key, SessionInitializer, SessionMetadata, SessionMetadataStore, SESSION_LOG_NAMESPACE,
+    metadata_key, recorded_session_log_location, SessionInitializer, SessionMetadata,
+    SessionMetadataStore, SESSION_LOG_NAMESPACE,
 };
 use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
 use crate::session_log_layout::{CohortLocation, SessionLogLayout};
@@ -125,7 +126,7 @@ pub(super) async fn move_to_another_day(
     )
     .unwrap();
     put_record(js, &with_location(metadata, &moved)).await;
-    js.get_or_create_stream(moved.stream_config(1))
+    js.get_or_create_stream(moved.stream_config(1).unwrap())
         .await
         .unwrap();
     for (number, entry) in (1..).zip(entries) {
@@ -177,17 +178,40 @@ pub(super) async fn tail_message_id(js: &Context, location: &CohortLocation) -> 
 }
 
 /// `old` after the session is deleted and created again on the same day:
-/// the same stream and prefix under a new incarnation.
+/// the same stream, a new incarnation and the prefix that ends in it.
 pub(crate) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
-    let mut new = old.clone();
-    new.incarnation = uuid::Uuid::new_v4().simple().to_string();
-    new
+    let (session, _) = old
+        .prefix
+        .rsplit_once('.')
+        .expect("a minted prefix ends in its incarnation");
+    let incarnation = uuid::Uuid::new_v4().simple().to_string();
+    CohortLocation {
+        prefix: format!("{session}.{incarnation}"),
+        incarnation,
+        ..old.clone()
+    }
+}
+
+/// The location the session's stored record names, read straight from the
+/// bucket so this process's location cache stays as the test left it.
+async fn recorded_location(js: &Context, storage_key: &str) -> CohortLocation {
+    let store = SessionMetadataStore::ensure(js, 1).await.unwrap();
+    let record = store
+        .kv_store()
+        .get(metadata_key(storage_key))
+        .await
+        .unwrap()
+        .expect("the session has a record");
+    recorded_session_log_location(&record, storage_key)
+        .unwrap()
+        .expect("the session is a cohort session")
 }
 
 /// Delete the session and create it again at `new`, as another process
-/// would: purge the prefix, then point the record at `new`.
+/// would: purge the prefix the record names now, then point the record at
+/// `new`.
 pub(crate) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: &CohortLocation) {
-    purge(js, new).await;
+    purge(js, &recorded_location(js, &metadata.storage_key()).await).await;
     put_record(js, &with_location(metadata, new)).await;
 }
 

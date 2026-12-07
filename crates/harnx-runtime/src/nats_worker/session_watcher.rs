@@ -110,7 +110,9 @@ pub(super) fn spawn_session_watcher(ctx: SessionWatcherCtx) -> tokio::task::Join
 const WATCH_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Follow the log from just after entry `*cursor` until the follower errors
-/// (broker hiccup, missed heartbeat, connection loss, a log started again).
+/// (broker hiccup, missed heartbeat, connection loss, an entry numbered no
+/// higher than the last one delivered). A cohort session deleted and created
+/// again does not end it: the follower stays on the old prefix.
 /// `*cursor` advances as every entry is seen, independent of the `Result`
 /// this returns — a stack local that only escaped via a successful return
 /// would be lost on every real exit here, since those are all `?`, and the

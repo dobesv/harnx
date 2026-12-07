@@ -52,6 +52,11 @@ fn a_caller_holds_an_operation_by_pointer() {
         ("load_entry", size(|log, _| log.load_entry_async(1))),
         ("tail_number", size(|log, _| log.tail_number_async())),
         ("ensure_log", size(|log, _| log.ensure_log_async())),
+        ("own_stream_exists", size(|log, _| log.own_stream_exists())),
+        (
+            "own_stream_holds_entries",
+            size(|log, _| log.own_stream_holds_entries()),
+        ),
         (
             "follow_after",
             size_with_client(|log, client| log.follow_after(client, 0)),

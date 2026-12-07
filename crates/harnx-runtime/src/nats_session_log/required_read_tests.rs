@@ -132,8 +132,7 @@ async fn latest_reports_a_log_started_again_as_long_as_the_old_one() {
 }
 
 /// The handle cached the old incarnation's location; the required read
-/// answers the new log. The old and new locations share a stream and
-/// prefix, so this pins only the outcome;
+/// answers the new log, under the new incarnation's prefix.
 /// `a_log_that_changed_is_read_again_where_the_record_points` checks that
 /// the read goes where the record points.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

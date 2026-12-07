@@ -1,5 +1,6 @@
 use super::cohort_test_support::*;
 use super::fenced_tests::{cancel_after_the_tail_conflicts, user};
+use super::follow_tests::{next_entry, NOTHING_WITHIN};
 use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_session_metadata::{metadata_key, SessionMetadataStore};
@@ -133,6 +134,26 @@ async fn stale_expected_tail_ahead_of_the_log_conflicts() {
     assert!(raw_tail(&js, &location).await.is_none());
 }
 
+/// A handle holding entry 1's position publishes without reading the tail.
+/// Its prefix was emptied behind a record that still names it, so the
+/// refused publish re-reads the record, finds the same location and answers
+/// a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_position_on_a_purged_prefix_conflicts() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let log = cohort_log(&js, AGENT, &new_id()).await;
+    assert_eq!(log.append_event_async(&user("1")).await.unwrap(), 1);
+    let location = location_of(&js, &log).await;
+    purge(&js, &location).await;
+    match log.append_fenced(&user("2"), 1, "m-2").await.unwrap() {
+        FencedAppend::Conflict { entries } => assert!(entries.is_empty(), "{entries:?}"),
+        FencedAppend::Appended(number) => panic!("append after a purged entry landed as {number}"),
+    }
+    assert!(raw_tail(&js, &location).await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expected_sequence_append_errors_with_a_sequence_conflict() {
     let Some((_server, js)) = broker().await else {
@@ -253,6 +274,36 @@ async fn open_existing_handle_writes_a_first_entry_into_an_existing_stream() {
 
     other.append_event_async(&user("other")).await.unwrap();
     assert_eq!(log.append_event_async(&user("x")).await.unwrap(), 1);
+}
+
+/// A session deleted without being created again: its prefix is purged and
+/// its record removed. A handle that only opens logs, appending after an
+/// entry the cached location no longer holds, re-reads the record, finds a
+/// legacy session with no stream and must not make one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fenced_append_to_a_deleted_session_finds_no_stream() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let writer = cohort_log(&js, AGENT, &new_id()).await;
+    assert_eq!(writer.append_event_async(&user("1")).await.unwrap(), 1);
+    let key = writer.storage_key().to_owned();
+    purge(&js, &location_of(&js, &writer).await).await;
+    let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+    store.kv_store().delete(metadata_key(&key)).await.unwrap();
+
+    let log = NatsSessionLog::new(js.clone(), &key);
+    let error = match log.append_fenced(&user("2"), 1, "m-2").await {
+        Ok(FencedAppend::Appended(number)) => {
+            panic!("append to a deleted session landed as {number}")
+        }
+        Ok(FencedAppend::Conflict { entries }) => {
+            panic!("append to a deleted session conflicted: {entries:?}")
+        }
+        Err(error) => error,
+    };
+    assert!(is_stream_not_found(&error), "{error:?}");
+    assert!(js.get_stream(stream_name_for_session(&key)).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -408,6 +459,84 @@ async fn stale_location_is_refreshed_before_reporting_an_empty_tail() {
         log.last_entry_async().await.unwrap(),
         Some((1, user("in b")))
     );
+}
+
+/// A session deleted and created again on the same day writes under a new
+/// prefix. Its old prefix is not purged here, as when a deletion stopped
+/// short of the purge, so its entries share the stream with the new log's,
+/// and a read, a tail number and a history page of the new log see none of
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_incarnations_of_a_session_do_not_see_each_other() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let first = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    for text in ["old 1", "old 2", "old 3"] {
+        first.append_event_async(&user(text)).await.unwrap();
+    }
+    let old = location_in(&metadata);
+    let new = another_incarnation(&old);
+    put_record(&js, &with_location(&metadata, &new)).await;
+    super::location::forget(&metadata.storage_key());
+
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    assert_eq!(log.append_event_async(&user("new 1")).await.unwrap(), 1);
+    assert_eq!(location_of(&js, &log).await, new);
+    assert_eq!(
+        log.load_events_async().await.unwrap(),
+        vec![(1, user("new 1"))]
+    );
+    assert_eq!(log.tail_number_async().await.unwrap(), 1);
+    let page = log.load_window_async(None, None).await.unwrap();
+    assert_eq!(page.entries, vec![(1, user("new 1"))]);
+    assert_eq!(log.load_entry_async(2).await.unwrap(), None);
+    let mut follower = log.follow_after(&js.client(), 0).await.unwrap();
+    assert_eq!(next_entry(&mut follower).await, (1, user("new 1")));
+    let next = tokio::time::timeout(NOTHING_WITHIN, follower.next()).await;
+    assert!(
+        next.is_err(),
+        "the follower delivered past the new log's entry: {:?}",
+        next.map(|answer| answer.map(|entry| entry.map(|followed| followed.number)))
+    );
+
+    let old_tail = raw_tail(&js, &old)
+        .await
+        .expect("the old prefix keeps its entries");
+    assert_eq!(old_tail.subject.as_str(), old.entry_subject(3));
+    assert_eq!(stream_messages(&js, &old).await, 4);
+}
+
+/// The stream's subject filter has a token for the incarnation, so a
+/// publish to a subject of the shape the prefix had before it carried one
+/// finds no stream and stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subject_of_the_old_shape_matches_no_cohort_stream() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let location = log_with_entries(&js, 1).await;
+    let before = stream_messages(&js, &location).await;
+
+    let session = location
+        .prefix
+        .strip_suffix(&format!(".{}", location.incarnation))
+        .expect("the prefix ends in the incarnation");
+    let error = js
+        .publish(format!("{session}.1"), Bytes::from_static(b"x"))
+        .await
+        .unwrap()
+        .await
+        .expect_err("no stream covers a subject of the old shape");
+    assert_eq!(
+        error.kind(),
+        async_nats::jetstream::context::PublishErrorKind::StreamNotFound,
+        "{error:?}"
+    );
+    assert_eq!(stream_messages(&js, &location).await, before);
 }
 
 /// On a replicated stream a writer that loses a race can be refused with

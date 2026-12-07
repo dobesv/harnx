@@ -1,6 +1,7 @@
 //! The NATS server behaviours the shared session-log streams depend on, pinned
-//! against a real broker. Each session's entries live under their own
-//! `slog.<date>.<label>.<storage key>.*` prefix of a shared stream, so an
+//! against a real broker. Each incarnation of a session keeps its entries
+//! under its own `slog.<date>.<label>.<storage key>.<incarnation>.*` prefix
+//! of a shared stream, so an
 //! append must be fenced on the newest message under that prefix rather than
 //! on one subject, and a reader must walk the prefix without seeing its
 //! neighbours. If the server ever stops doing what these tests expect, the
@@ -30,7 +31,7 @@ const STREAM: &str = "CONTRACT";
 /// typed builder for it.
 const EXPECTED_LAST_SUBJECT_SEQUENCE_SUBJECT: &str = "Nats-Expected-Last-Subject-Sequence-Subject";
 
-const K1_PREFIX: &str = "slog.d.a.k1.*";
+const K1_PREFIX: &str = "slog.d.a.k1.i1.*";
 
 /// A fresh broker, a JetStream context on it and the contract stream, or
 /// `None` when no nats-server is installed. Keep the handle: dropping it stops
@@ -62,7 +63,7 @@ async fn create_contract_stream(jetstream: &jetstream::Context, replicas: usize)
     jetstream
         .create_stream(Config {
             name: STREAM.to_string(),
-            subjects: vec!["slog.d.a.*.*".to_string()],
+            subjects: vec!["slog.d.a.*.*.*".to_string()],
             num_replicas: replicas,
             ..Default::default()
         })
@@ -127,47 +128,47 @@ async fn wildcard_expected_sequence_fences_one_prefix() -> Result<()> {
         return Ok(());
     };
 
-    let s1 = publish(&jetstream, "slog.d.a.k1.1", fenced(0, K1_PREFIX))
+    let s1 = publish(&jetstream, "slog.d.a.k1.i1.1", fenced(0, K1_PREFIX))
         .await
         .context("first entry of an empty prefix")?
         .sequence;
     publish(
         &jetstream,
-        "slog.d.a.k2.1",
-        PublishMessage::build().payload("other session".into()),
+        "slog.d.a.k1.i2.1",
+        PublishMessage::build().payload("other incarnation".into()),
     )
     .await
-    .context("another session's entry")?;
-    let s2 = publish(&jetstream, "slog.d.a.k1.2", fenced(s1, K1_PREFIX))
+    .context("another incarnation's entry")?;
+    let s2 = publish(&jetstream, "slog.d.a.k1.i1.2", fenced(s1, K1_PREFIX))
         .await
-        .context("another session's entry must not move this prefix's tail")?
+        .context("another incarnation's entry must not move this prefix's tail")?
         .sequence;
 
     assert_wrong_last_sequence(
-        publish(&jetstream, "slog.d.a.k1.3", fenced(s1, K1_PREFIX)).await,
+        publish(&jetstream, "slog.d.a.k1.i1.3", fenced(s1, K1_PREFIX)).await,
         "expectation one entry behind the tail",
     );
     assert_wrong_last_sequence(
-        publish(&jetstream, "slog.d.a.k1.1", fenced(0, K1_PREFIX)).await,
+        publish(&jetstream, "slog.d.a.k1.i1.1", fenced(0, K1_PREFIX)).await,
         "empty-prefix expectation on a non-empty prefix",
     );
 
     let purged = stream.purge().filter(K1_PREFIX).await?;
-    assert_eq!(purged.purged, 2, "the filtered purge removes only k1");
+    assert_eq!(purged.purged, 2, "the filtered purge removes only k1.i1");
 
     assert_wrong_last_sequence(
-        publish(&jetstream, "slog.d.a.k1.3", fenced(s2, K1_PREFIX)).await,
+        publish(&jetstream, "slog.d.a.k1.i1.3", fenced(s2, K1_PREFIX)).await,
         "expectation of the purged tail",
     );
-    publish(&jetstream, "slog.d.a.k1.1", fenced(0, K1_PREFIX))
+    publish(&jetstream, "slog.d.a.k1.i1.1", fenced(0, K1_PREFIX))
         .await
         .context("a purged prefix is empty again")?;
 
     let survivor = stream
-        .get_last_raw_message_by_subject("slog.d.a.k2.1")
+        .get_last_raw_message_by_subject("slog.d.a.k1.i2.1")
         .await
-        .context("the purge must leave the other session's entry")?;
-    assert_eq!(survivor.payload.as_ref(), b"other session");
+        .context("the purge must leave the other incarnation's entry")?;
+    assert_eq!(survivor.payload.as_ref(), b"other incarnation");
     Ok(())
 }
 
@@ -178,11 +179,11 @@ async fn last_and_next_by_subject_accept_a_wildcard() -> Result<()> {
     };
 
     for subject in [
-        "slog.d.a.k1.1",
-        "slog.d.a.k2.1",
-        "slog.d.a.k1.2",
-        "slog.d.a.k2.2",
-        "slog.d.a.k1.3",
+        "slog.d.a.k1.i1.1",
+        "slog.d.a.k2.i1.1",
+        "slog.d.a.k1.i1.2",
+        "slog.d.a.k2.i1.2",
+        "slog.d.a.k1.i1.3",
     ] {
         publish(
             &jetstream,
@@ -193,7 +194,7 @@ async fn last_and_next_by_subject_accept_a_wildcard() -> Result<()> {
     }
 
     let last = stream.get_last_raw_message_by_subject(K1_PREFIX).await?;
-    assert_eq!(last.subject.as_str(), "slog.d.a.k1.3");
+    assert_eq!(last.subject.as_str(), "slog.d.a.k1.i1.3");
 
     let mut walked = Vec::new();
     let mut cursor = 1;
@@ -214,13 +215,13 @@ async fn last_and_next_by_subject_accept_a_wildcard() -> Result<()> {
     };
     assert_eq!(
         walked,
-        ["slog.d.a.k1.1", "slog.d.a.k1.2", "slog.d.a.k1.3"],
+        ["slog.d.a.k1.i1.1", "slog.d.a.k1.i1.2", "slog.d.a.k1.i1.3"],
         "a wildcard walk visits only its own prefix, in order"
     );
     assert_eq!(end.kind(), LastRawMessageErrorKind::NoMessageFound);
 
     let empty = stream
-        .get_last_raw_message_by_subject("slog.d.a.k3.*")
+        .get_last_raw_message_by_subject("slog.d.a.k3.i1.*")
         .await
         .expect_err("a prefix with no entries has no last message");
     assert_eq!(empty.kind(), LastRawMessageErrorKind::NoMessageFound);
@@ -242,10 +243,10 @@ async fn a_retried_append_is_refused_and_its_entry_keeps_the_message_id() -> Res
 
     let message_id = "k1:i:m";
     let append = || fenced(0, K1_PREFIX).message_id(message_id);
-    let first = publish(&jetstream, "slog.d.a.k1.1", append()).await?;
+    let first = publish(&jetstream, "slog.d.a.k1.i1.1", append()).await?;
     assert!(!first.duplicate);
     assert_wrong_last_sequence(
-        publish(&jetstream, "slog.d.a.k1.1", append()).await,
+        publish(&jetstream, "slog.d.a.k1.i1.1", append()).await,
         "retried append with the same message id",
     );
 
@@ -273,9 +274,9 @@ async fn a_retried_append_on_a_replicated_stream_is_a_duplicate() -> Result<()> 
     };
 
     let append = || fenced(0, K1_PREFIX).message_id("k1:i:m");
-    let first = publish(&jetstream, "slog.d.a.k1.1", append()).await?;
+    let first = publish(&jetstream, "slog.d.a.k1.i1.1", append()).await?;
     assert!(!first.duplicate);
-    let retried = publish(&jetstream, "slog.d.a.k1.1", append())
+    let retried = publish(&jetstream, "slog.d.a.k1.i1.1", append())
         .await
         .context("a replicated stream answers the retry")?;
     assert!(retried.duplicate, "the retry was stored again: {retried:?}");
@@ -307,7 +308,7 @@ async fn racing_fenced_publishes_on_a_replicated_stream_have_one_winner() -> Res
         for connection in &connections {
             acks.push(
                 connection
-                    .send_publish("slog.d.a.k1.1".to_string(), fenced(0, K1_PREFIX))
+                    .send_publish("slog.d.a.k1.i1.1".to_string(), fenced(0, K1_PREFIX))
                     .await?
                     .into_future(),
             );
