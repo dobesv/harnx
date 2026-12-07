@@ -457,7 +457,7 @@ async fn assert_committed_decision_supervision(
         TaskState::Completed
     );
     assert_original(t, session, before).await?;
-    assert_eq!(t.h.llm.requests.lock().len(), 1);
+    assert_eq!(t.h.llm.runner_requests(), 1);
     assert_eq!(
         t.h.metadata
             .get_invocation_limits(session.storage_key(), &request.invocation_id)

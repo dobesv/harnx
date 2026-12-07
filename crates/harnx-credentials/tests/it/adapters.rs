@@ -183,12 +183,14 @@ async fn expected_revision_refuses_refresh_after_another_instance_rotates() -> R
 async fn rmcp_adapter_discards_tokens_when_refresh_lease_expires() -> Result<()> {
     let (_server, js) = nats().await?;
     let (store, original) = oauth_connection(&js, "access-before", "refresh-before").await?;
-    let leases =
-        RefreshLeaseStore::open_with_ttl(&js, 1, std::time::Duration::from_millis(100)).await?;
+    // Acquiring takes four broker round trips, all inside the TTL, so a TTL
+    // short enough to wait out cheaply can expire mid-acquisition under load.
+    let ttl = std::time::Duration::from_secs(1);
+    let leases = RefreshLeaseStore::open_with_ttl(&js, 1, ttl).await?;
     let adapter = RmcpCredentialStore::new(store.clone(), leases, original.record.connection_id);
     let guard = adapter.acquire_refresh_guard().await?.unwrap();
     let loaded = adapter.load().await?.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(50)).await;
     assert!(adapter.save(loaded).await.is_err());
     drop(guard);
     assert_eq!(store.get().await?.unwrap().revision, original.revision);

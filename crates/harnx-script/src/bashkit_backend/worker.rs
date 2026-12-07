@@ -61,9 +61,26 @@ impl Completed {
             return true;
         }
         // Completion time belongs to the worker, not its starved parent.
-        self.at >= deadline && stopped
+        if self.at < deadline {
+            return false;
+        }
+        // BashKit also bounds each Python host call by the VM's remaining
+        // time, which is anchored after this run's deadline, and fails the
+        // call with this error when it passes. The worker can then finish
+        // before this run's timer is polled, so the run ends without being
+        // stopped. A script can raise the same message, but only a run that
+        // also outlived its deadline counts.
+        stopped
+            || self
+                .result
+                .stderr
+                .lines()
+                .any(|line| line == PYTHON_HOST_CALL_DEADLINE)
     }
 }
+
+const PYTHON_HOST_CALL_DEADLINE: &str =
+    "RuntimeError: Python external function exceeded max_duration";
 
 type Worker = tokio::task::JoinHandle<Completed>;
 
@@ -322,5 +339,18 @@ mod tests {
         let after = deadline + Duration::from_millis(5);
         assert!(completed(130, "", after).deadline_hit(deadline, true));
         assert!(!completed(130, "", after - Duration::from_millis(10)).deadline_hit(deadline, true));
+    }
+
+    #[test]
+    fn a_host_call_the_vm_deadline_failed_after_the_run_deadline_is_a_timeout() {
+        let deadline = Instant::now();
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    host_wait()\nRuntimeError: Python external function exceeded max_duration\n";
+        let after = deadline + Duration::from_millis(5);
+        assert!(completed(1, stderr, after).deadline_hit(deadline, false));
+        // Raised by the script itself before the deadline, it's an error.
+        let early = deadline - Duration::from_millis(500);
+        assert!(!completed(1, stderr, early).deadline_hit(deadline, false));
+        // Any other error that finishes late without being stopped is not.
+        assert!(!completed(1, "RuntimeError: boom\n", after).deadline_hit(deadline, false));
     }
 }

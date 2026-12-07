@@ -855,8 +855,8 @@ fn log_admission_result<HandleError: Display>(
 #[cfg(test)]
 mod tests {
     use super::{
-        prepare_worker_daemon_runtime, reconnect_activation_stream, spawn_remote_session_cleanup,
-        WorkerDaemonRuntimeSetup,
+        mark_worker_ready_until_shutdown, prepare_worker_daemon_runtime,
+        reconnect_activation_stream, spawn_remote_session_cleanup, WorkerDaemonRuntimeSetup,
     };
     use crate::config::{Config, GlobalConfig, NatsServerConfig};
     use futures_util::stream::{self, BoxStream};
@@ -1073,11 +1073,14 @@ mod tests {
             )
             .await
             .expect("publish activation");
+            // A no-wait fetch can return before the consumer sees the message
+            // the stream just acknowledged, so wait for the delivery.
             let mut messages = self
                 .prepared
                 .consumer
-                .fetch()
+                .batch()
                 .max_messages(1)
+                .expires(Duration::from_secs(10))
                 .messages()
                 .await
                 .expect("fetch activation");
@@ -1216,6 +1219,24 @@ mod tests {
             .await
             .is_empty());
         fixture.prepared.runtime.shutdown_active_sessions().await;
+    }
+
+    /// The SIGTERM e2e test can't always observe this: the worker exits about
+    /// 2 ms after clearing readiness.
+    #[tokio::test]
+    async fn shutdown_clears_worker_readiness() {
+        let readiness = harnx_healthz::Readiness::default();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _ready = mark_worker_ready_until_shutdown(&Some(readiness.clone()), &shutdown);
+        assert!(readiness.is_ready());
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while readiness.is_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown left the worker ready");
     }
 
     #[tokio::test]
