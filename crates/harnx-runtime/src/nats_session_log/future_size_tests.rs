@@ -16,6 +16,13 @@ fn size<F: Future>(
     std::mem::size_of::<F>()
 }
 
+/// [`size`] for an operation that takes a client rather than an entry.
+fn size_with_client<F: Future>(
+    _start: impl FnOnce(&'static NatsSessionLog, &'static async_nats::Client) -> F,
+) -> usize {
+    std::mem::size_of::<F>()
+}
+
 #[test]
 fn a_caller_holds_an_operation_by_pointer() {
     let operations = [
@@ -43,6 +50,12 @@ fn a_caller_holds_an_operation_by_pointer() {
             size(|log, _| log.load_window_async(None, None)),
         ),
         ("load_entry", size(|log, _| log.load_entry_async(1))),
+        ("tail_number", size(|log, _| log.tail_number_async())),
+        ("ensure_log", size(|log, _| log.ensure_log_async())),
+        (
+            "follow_after",
+            size_with_client(|log, client| log.follow_after(client, 0)),
+        ),
         (
             "append_event",
             size(|log, entry| log.append_event_async(entry)),

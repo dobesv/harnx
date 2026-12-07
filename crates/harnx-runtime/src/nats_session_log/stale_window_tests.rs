@@ -4,47 +4,8 @@
 //! examined, and a transcript must not be answered with part of a log.
 
 use super::cohort_test_support::*;
-use super::fenced_tests::user;
 use super::window::cohort_window_through;
 use super::*;
-use crate::session_log_layout::CohortLocation;
-use async_nats::jetstream::Context;
-
-/// Store entries `first..=last` straight to the broker, acked together.
-async fn store_entries(js: &Context, location: &CohortLocation, first: u64, last: u64) {
-    let mut acks = Vec::new();
-    for number in first..=last {
-        let payload = serialize_entry(&user(&number.to_string())).unwrap();
-        acks.push(
-            js.publish(location.entry_subject(number), Bytes::from(payload))
-                .await
-                .unwrap(),
-        );
-    }
-    for ack in acks {
-        ack.await.unwrap();
-    }
-}
-
-async fn purge(js: &Context, location: &CohortLocation) {
-    js.get_stream(&location.stream)
-        .await
-        .unwrap()
-        .purge()
-        .filter(location.entries_filter())
-        .await
-        .unwrap();
-}
-
-/// A cohort log holding entries `1..=last`: the first appended, which
-/// creates the stream, the rest stored directly.
-async fn log_with_entries(js: &Context, last: u64) -> CohortLocation {
-    let log = cohort_log(js, AGENT, &new_id()).await;
-    log.append_event_async(&user("1")).await.unwrap();
-    let location = location_of(js, &log).await;
-    store_entries(js, &location, 2, last).await;
-    location
-}
 
 fn shape(window: &LogWindow) -> (Vec<u64>, Option<u64>, bool) {
     let numbers = window.entries.iter().map(|(number, _)| *number).collect();
@@ -120,10 +81,11 @@ async fn entries_short_of_a_stale_tail_are_no_answer() {
         return;
     };
     let location = log_with_entries(&js, 4).await;
+    let tail = cohort::tail(&js, &location).await.unwrap().unwrap();
 
-    let (js, location) = (&js, &location);
+    let (js, location, tail) = (&js, &location, &tail);
     let numbers = |first| async move {
-        let found = cohort::entries(js, location, first, 4).await.unwrap()?;
+        let found = cohort::entries(js, location, first, tail).await.unwrap()?;
         Some(found.iter().map(|entry| entry.number).collect::<Vec<_>>())
     };
     assert_eq!(numbers(2).await, Some(vec![2, 3, 4]));

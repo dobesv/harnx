@@ -681,7 +681,7 @@ async fn open_explicit_transcript(
     {
         metadata_transcript
             .with_replicas(replicas)
-            .last_entry_async()
+            .ensure_log_async()
             .await
             .context("failed to open session transcript after reserving metadata")?;
     }

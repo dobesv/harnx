@@ -112,6 +112,50 @@ inside `leader_reads::retry_transient` so a leader election isn't a failure.
 `SessionMetadataStore` reads every key that way. See
 [Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation).
 
+### Following a session's log
+
+Open a consumer on one session's log only through
+`NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by
+stream name. It is an ordered push consumer. For a legacy session it sits on
+the `SESSION_<hash>` stream, filtered to `sessions.<storage key>.log`, and an
+entry's number is its stream sequence. For a cohort session it sits on the
+shared cohort stream with the session's `<prefix>.*` filter, so it sees only
+that session's entries; it starts just past the stream sequence of entry
+`after`, looked up by subject, and numbers each message by the last token of
+its subject. The cohort stream's sequences stay inside `follow.rs`. A cohort
+follower opens where a fresh read of the session's record puts the log, not
+where this process cached it, since a follower waits on its location for as
+long as it runs and cache entries never expire. So it never attaches to a
+location the session has left, and a closed location is a deleted transcript.
+That costs a cohort follower one record read each time it opens; a legacy
+follower reads no record.
+
+Under a cohort prefix the entry numbers restart at 1 when the log is purged
+and started again, and the consumer can't see that happen. A cohort follower
+remembers the incarnation it opened and ends with an error at an entry whose
+message id names another one: the log was started again, even if its numbers
+rise past the last one delivered, as they do for a follower that started on
+an empty log. It also ends with an error at an entry numbered no higher than
+the last one it delivered. That is either a log started again or a replay,
+and the follower can't tell which: async-nats recreates an ordered push
+consumer from the last stream sequence it delivered, or from the start of the
+filter when it has delivered nothing, whatever start it was configured with.
+The two errors have different texts, neither is typed, and the caller decides
+where to follow from next.
+
+The worker's session watcher (`nats_worker/session_watcher.rs`) opens a new
+follower from its cursor 250 ms after any end. A follower opened from an
+entry number alone can't tell a log created again from the old one once the
+new log reaches that number. After a re-creation the watcher's attempts fail
+until then, and it then resumes inside the new log and misses that log's
+earlier entries. A watcher that must survive a session being deleted and
+created again during its turn needs the incarnation carried with its cursor.
+Nothing deletes a cohort log yet.
+
+An ordered push consumer still needs a deliver subject of its own: one built
+from `OrderedConfig::default()` has none, and the server refuses it for
+carrying an idle heartbeat.
+
 ### Changing a JetStream consumer's configuration
 
 `Stream::get_or_create_consumer` returns an existing consumer unchanged, so a

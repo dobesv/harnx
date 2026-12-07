@@ -46,9 +46,11 @@ have only the fence token still deserialize.
 
 ### Fenced appends
 
-Every turn append by a worker or a frontend sets `Nats-Expected-Last-Sequence`
-to the tail the writer last observed, plus a stable `Nats-Msg-Id` so a lost
-publish acknowledgement is recognised rather than written twice.
+Every turn append by a worker or a frontend is fenced on the tail the writer
+last observed: `Nats-Expected-Last-Sequence` on a `SESSION_*` stream, and a
+per-subject expectation on the session's prefix for a cohort session. It also
+carries a stable `Nats-Msg-Id` so a lost publish acknowledgement is recognised
+rather than written twice.
 (`append_event_async` and the worker's unfenced path remain for lease-less
 callers that own no turn and so have no tail to fence against.) `append_fenced`
 returns either the sequence it landed at or a `Conflict` carrying every entry
@@ -118,10 +120,10 @@ The `FinishCause` enum (`execution_control.rs`) encodes this distinction:
 
 ### What the worker does
 
-**Session watcher** (`nats_worker/session_watcher.rs`). Each activation runs an
-ordered push consumer on the session's own stream, starting just after the tail
+**Session watcher** (`nats_worker/session_watcher.rs`). Each activation follows
+the session's log (`NatsSessionLog::follow_after`), starting just after the tail
 observed at activation and independent of whatever the turn is awaiting.
-Sequences this worker wrote itself are skipped. A user `Message` only sets a
+Entries this worker wrote itself are skipped. A user `Message` only sets a
 pending-input flag, because the turn loop reloads the tail at each tool round
 and again at its drain check; queued input is folded in there without the
 watcher having to interrupt anything. A `Cancel` snapshots the calls in flight,

@@ -44,9 +44,10 @@ Harnx automatically manages the following JetStream resources:
   single-active-worker ownership via lease-key revision CAS on acquisitions,
   renewals, releases, and reclaims: durable log writes check the worker's
   local held state (`is_held()`) and publish with session-log tail CAS
-  (`append_fenced` / `Nats-Expected-Last-Sequence`), not an atomic broker-side
-  lease check, and a worker aborts once local renewal or revalidation detects
-  lease loss (see [Leases & Fencing](failover.md#leases--fencing)). If this bucket can't
+  (`append_fenced`: `Nats-Expected-Last-Sequence` on a `SESSION_*` stream, a
+  per-subject expectation on the session's prefix for a cohort session), not
+  an atomic broker-side lease check, and a worker aborts once local renewal or
+  revalidation detects lease loss (see [Leases & Fencing](failover.md#leases--fencing)). If this bucket can't
   survive a node loss, neither can a session mid-turn on that node.
 - **KV Bucket**: `harnx_sessions` — canonical session state. Each session uses
   `sessions/{storage_key}/meta` for immutable identity plus CAS-updated title,

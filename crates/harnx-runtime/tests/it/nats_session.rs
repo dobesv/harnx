@@ -896,6 +896,7 @@ async fn metadata_creation_failure_leaves_the_transcript_empty() -> Result<()> {
     Ok(())
 }
 
+mod cohort_open;
 mod metadata_claim;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

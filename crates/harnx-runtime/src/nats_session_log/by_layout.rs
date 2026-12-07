@@ -1,12 +1,12 @@
 //! Sending a read to the layout the session's metadata names, and checking a
 //! cached answer against the record again before a read reports nothing.
 
-use super::cohort;
+use super::cohort::{self, Latest};
 use super::location::{resolve, Freshness, LogLocation};
 use super::NatsSessionLog;
 use crate::nats_admin::stream_missing;
 use crate::session_log_layout::CohortLocation;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_nats::jetstream::stream::Stream;
 use harnx_core::session::SessionLogEntry;
 use std::future::Future;
@@ -28,6 +28,10 @@ impl IfDeleted {
         }
     }
 }
+
+/// How many times a required read of a cohort log may find it changed under
+/// the read before it gives up.
+const REQUIRED_READ_ATTEMPTS: u32 = 3;
 
 /// The session's own stream as a legacy read opens it.
 enum LegacyRead {
@@ -186,14 +190,15 @@ impl NatsSessionLog {
     ///
     /// A cohort log is read only where a fresh read of the metadata puts it,
     /// so a closed location or a removed record fails the read. So does a
-    /// missing legacy stream whose record still says legacy. An open cohort
-    /// location whose prefix holds no entries reads as an empty transcript,
-    /// though: a legacy session gets an empty stream when it is created, so
-    /// a missing one means lost entries, but a cohort session has no such
-    /// marker, and a session that never started looks the same as one whose
-    /// entries were lost. That is safe while nothing creates cohort sessions;
-    /// what marks a started cohort log has to be settled before anything
-    /// does.
+    /// missing legacy stream whose record still says legacy, a missing
+    /// cohort stream, and a log that keeps changing while it is read.
+    ///
+    /// A cohort log exists once its record names an open location; nothing
+    /// else marks it as started. So an open location whose stream exists
+    /// and whose prefix holds no entries is an empty transcript, and a
+    /// prefix whose entries were purged while the record still names it
+    /// reads as empty too: this read cannot tell it from a session that has
+    /// not written yet.
     pub async fn load_events_latest_required_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
         off_stack(|| self.required_read()).await
     }
@@ -234,19 +239,85 @@ impl NatsSessionLog {
     }
 
     /// A required read of the cohort location a fresh read of the metadata
-    /// named. An open location with no entries answers an empty transcript,
-    /// whether the session never started, its entries were lost, or its log
-    /// was purged during the read: nothing marks a started cohort log yet,
-    /// which is safe only while nothing creates cohort sessions.
+    /// named. An open location with no entries is an empty transcript when
+    /// the record, read again, still names it and its stream exists. A log
+    /// that stopped holding its entries during the read, or an empty one the
+    /// record no longer names, was deleted, and perhaps created again,
+    /// meanwhile, so the read starts over where the record now points, a few
+    /// times at most.
     async fn required_cohort_read(
         &self,
         fresh: &CohortLocation,
     ) -> Result<Vec<(u64, SessionLogEntry)>> {
-        if fresh.closed {
-            return Err(cohort::deleted(&self.session_id));
+        self.required_cohort_read_by(fresh, move |at| async move {
+            cohort::latest(&self.jetstream, &at).await
+        })
+        .await
+    }
+
+    /// [`Self::required_cohort_read`], reading each location it tries with
+    /// `read`, so a test can make the log change under the read on cue.
+    pub(super) async fn required_cohort_read_by<Read>(
+        &self,
+        fresh: &CohortLocation,
+        read: impl Fn(CohortLocation) -> Read,
+    ) -> Result<Vec<(u64, SessionLogEntry)>>
+    where
+        Read: Future<Output = Result<Latest>>,
+    {
+        let mut at = fresh.clone();
+        let mut changes = 0;
+        loop {
+            if at.closed {
+                return Err(cohort::deleted(&self.session_id));
+            }
+            // Where the record points once the log turned out changed, if
+            // the read already looked.
+            let recorded = match read(at.clone()).await? {
+                Latest::Entries(found) => return Ok(found),
+                // The location was read fresh before the read, but a
+                // deletion since then may have closed or removed the record
+                // and purged the prefix, in a stream other sessions keep.
+                Latest::Empty => match self.fresh_location().await? {
+                    LogLocation::Cohort(now) if now == at => {
+                        return self.empty_cohort_log(&at).await
+                    }
+                    now => Some(now),
+                },
+                Latest::Changed => None,
+            };
+            changes += 1;
+            if changes == REQUIRED_READ_ATTEMPTS {
+                bail!(
+                    "session log '{}' kept changing during a required read",
+                    at.prefix
+                );
+            }
+            let recorded = match recorded {
+                Some(recorded) => recorded,
+                None => self.fresh_location().await?,
+            };
+            match recorded {
+                LogLocation::Legacy => {
+                    let stream = self.jetstream.get_stream(&self.stream_name).await?;
+                    return self.legacy_latest_required(stream).await;
+                }
+                LogLocation::Cohort(now) => at = now,
+            }
         }
-        Ok(cohort::entries_after(&self.jetstream, fresh, 0)
-            .await?
-            .unwrap_or_default())
+    }
+
+    /// Where a fresh read of the record puts the log.
+    async fn fresh_location(&self) -> Result<LogLocation> {
+        resolve(&self.jetstream, &self.session_id, Freshness::Fresh).await
+    }
+
+    /// An open location with no entries is an empty transcript, unless its
+    /// stream is missing. A session's log gets its stream before anything
+    /// can be written to it (`ensure_log_async` or the first append), so a
+    /// missing stream is not taken for a session that hasn't written yet.
+    async fn empty_cohort_log(&self, at: &CohortLocation) -> Result<Vec<(u64, SessionLogEntry)>> {
+        cohort::stream_for_required_read(&self.jetstream, at, &self.session_id).await?;
+        Ok(Vec::new())
     }
 }

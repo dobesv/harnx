@@ -19,7 +19,6 @@ pub const SESSION_LOG_NAMESPACE: &str = "dev.harnx.session_log";
 /// The cohort location recorded for a session; `None` for a legacy session.
 /// A location `CohortLocation::mint` could not have produced for this
 /// record is an error, never a legacy answer.
-// qual:api
 pub fn session_log_location(metadata: &SessionMetadata) -> Result<Option<CohortLocation>> {
     let Some(location) = decode_location(metadata.extensions.get(SESSION_LOG_NAMESPACE))? else {
         return Ok(None);

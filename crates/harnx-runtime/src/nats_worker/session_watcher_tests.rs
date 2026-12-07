@@ -1,5 +1,5 @@
 use super::session_watcher::{spawn_session_watcher, InterruptNotice, SessionWatcherCtx};
-use crate::nats_session_log::NatsSessionLog;
+use crate::nats_session_log::{cohort_test_support, NatsSessionLog};
 use crate::nats_test_common::spawn_nats_server;
 use crate::nats_tool_provider::{InFlightRegistration, NatsInFlightCalls};
 use futures_util::StreamExt;
@@ -51,13 +51,21 @@ struct WatchedSession {
 
 impl WatchedSession {
     async fn spawn(server_url: &str) -> Self {
-        let client = async_nats::connect(server_url).await.unwrap();
-        let jetstream = async_nats::jetstream::new(client.clone());
+        let jetstream = async_nats::jetstream::new(async_nats::connect(server_url).await.unwrap());
         let session_id = "watcher-s1".to_string();
 
         let log = NatsSessionLog::new_with_replicas(jetstream.clone(), session_id.clone(), 1);
         log.append_event_async(&user("hi")).await.unwrap(); // seq 1
+        Self::watch(jetstream, session_id, 1).await
+    }
 
+    /// Start a watcher on `session_id`'s log after entry `start_after`.
+    async fn watch(
+        jetstream: async_nats::jetstream::Context,
+        session_id: String,
+        start_after: u64,
+    ) -> Self {
+        let client = jetstream.client();
         let control_subject = "watcher-s1.control-test".to_string();
         let control_sub = client.subscribe(control_subject.clone()).await.unwrap();
 
@@ -90,7 +98,7 @@ impl WatchedSession {
             jetstream,
             client: client.clone(),
             session_id: session_id.clone(),
-            start_after: 1,
+            start_after,
             abort_signal: abort_signal.clone(),
             in_flight: in_flight.clone(),
             own_appends: Arc::clone(&own_appends),
@@ -365,5 +373,52 @@ async fn new_message_ignores_own_appends_copies_timing_notices_and_runtime_notes
     watched
         .assert_quiet("own appends and copies, timing notices and runtime notes signal nothing")
         .await;
+    watched.watcher.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cohort_session_s_cancel_interrupts_only_that_session() {
+    let Some((_server, js)) = cohort_test_support::broker().await else {
+        return;
+    };
+    let (first, second) = cohort_test_support::two_sessions(&js).await;
+    let start_after = first.append_event_async(&user("hi")).await.unwrap();
+    let watched = WatchedSession::watch(js, first.storage_key().to_string(), start_after).await;
+
+    // The second session's Cancel lands in the shared stream before the
+    // first's next entry, so a watcher that saw it would act on it first.
+    second
+        .append_event_async(&SessionLogEntry::cancel_request(
+            "cancel-second".to_string(),
+            "frontend".to_string(),
+        ))
+        .await
+        .unwrap();
+    first.append_event_async(&user("steer")).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert!(
+        wait_until(deadline, || watched.pending_input.load(Ordering::Relaxed)).await,
+        "the first session's own message reaches its watcher"
+    );
+    assert!(
+        !watched.abort_signal.aborted() && watched.interrupted.lock().is_none(),
+        "another session's Cancel interrupts nothing"
+    );
+
+    let cancel_number = first
+        .append_event_async(&SessionLogEntry::cancel_request(
+            "cancel-first".to_string(),
+            "frontend".to_string(),
+        ))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert!(
+        wait_until(deadline, || watched.abort_signal.aborted()).await,
+        "the session's own Cancel interrupts it"
+    );
+    let notice = watched.interrupted.lock().clone().unwrap();
+    assert_eq!(notice.cancel_seq, cancel_number);
+    assert_eq!(notice.cancellation_id.as_deref(), Some("cancel-first"));
     watched.watcher.abort();
 }

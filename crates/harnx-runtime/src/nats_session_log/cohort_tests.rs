@@ -211,13 +211,7 @@ async fn recreated_session_restarts_at_one_and_is_not_deduplicated() {
     let deleted = location_of(&js, &log).await;
 
     // Delete the session the way the cascade does, then create it again.
-    js.get_stream(&deleted.stream)
-        .await
-        .unwrap()
-        .purge()
-        .filter(deleted.entries_filter())
-        .await
-        .unwrap();
+    purge(&js, &deleted).await;
     let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
     store
         .kv_store()
@@ -243,17 +237,22 @@ async fn recreated_session_restarts_at_one_and_is_not_deduplicated() {
     assert_eq!(deserialize_entry(&stored.payload).unwrap(), user("after"));
 }
 
+/// A cohort log exists once its record names an open location, so a handle
+/// that only opens logs writes its first entry; it needs only the shared
+/// stream, which here another session of the agent made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn open_existing_handle_does_not_create_a_first_entry() {
+async fn open_existing_handle_writes_a_first_entry_into_an_existing_stream() {
     let Some((_server, js)) = broker().await else {
         return;
     };
-    let id = new_id();
-    create_record(&js, &record(AGENT, &id, SessionLogLayout::Cohort)).await;
-    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
+    let (first, other) = two_sessions(&js).await;
+    let log = NatsSessionLog::new(js.clone(), first.storage_key());
     let error = log.append_event_async(&user("x")).await.unwrap_err();
     assert!(is_stream_not_found(&error), "{error:?}");
     assert!(raw_tail(&js, &location_of(&js, &log).await).await.is_none());
+
+    other.append_event_async(&user("other")).await.unwrap();
+    assert_eq!(log.append_event_async(&user("x")).await.unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

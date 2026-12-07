@@ -3,10 +3,11 @@ use async_nats::jetstream;
 use std::future::Future;
 
 use crate::nats_admin::stream_missing;
-use crate::nats_session_log::{stream_name_for_session, NatsSessionLog};
+use crate::nats_session_log::{prefix_holds_entries, stream_name_for_session, NatsSessionLog};
 use crate::nats_session_metadata::{
-    MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadataStore,
+    session_log_location, MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadataStore,
 };
+use crate::session_log_layout::SessionLogLayout;
 
 /// Result of trying to reserve a resolved session ID. A returned record is the
 /// canonical record to authorize, regardless of who attempted the reservation.
@@ -16,7 +17,9 @@ pub enum SessionMetadataClaim {
     Created(MetadataRecord),
     /// Canonical metadata already exists. No activity repair was performed.
     Existing(MetadataRecord),
-    /// A transcript stream exists, but a leader reread found no metadata.
+    /// A transcript exists, but a leader reread found no metadata: the
+    /// session's own stream, or entries under the cohort prefix the new
+    /// session would get.
     Orphaned,
     /// The metadata create collided, but a leader reread found no winner.
     Vanished,
@@ -27,9 +30,11 @@ pub enum SessionMetadataClaim {
 /// `store` selects the resolved cluster, and `initializer` supplies the resolved
 /// agent and initial properties (including any trusted user identity stamps).
 /// `session_id` is used as-is and must not be blank. The transcript is only
-/// checked for existence; even an empty stream without metadata blocks a claim.
-/// No transcript is created or appended to, and an existing record and its
-/// activity are left unchanged. Broker failures are returned as errors.
+/// checked for existence: the session's own stream, even an empty one, or,
+/// for a cohort session, entries under the prefix the new session would get.
+/// Either without metadata blocks a claim. No transcript is created or
+/// appended to, and an existing record and its activity are left unchanged.
+/// Broker failures are returned as errors.
 pub async fn create_or_read_session_metadata(
     store: &SessionMetadataStore,
     session_id: &str,
@@ -79,6 +84,8 @@ where
 {
     // Legacy opens reject only a nonempty transcript without metadata, and
     // repair activity before use. Keep both behaviors out of the claim path.
+    // A cohort claim does not use this probe: its own stream existing at
+    // all blocks it.
     let has_entries = async {
         let entries = transcript
             .load_events_async()
@@ -110,32 +117,49 @@ where
     Fut: Future<Output = Result<SessionInitializer>>,
 {
     let key = initializer.session_key(session_id);
-    let existing = if let Some(record) = store.get(&key).await? {
-        record
-    } else if probe_transcript.await? {
-        // A creator may have reserved metadata and opened the stream since
-        // the first read. Check the leader again before calling it an orphan.
-        let Some(record) = store.get(&key).await? else {
-            return Ok(SessionMetadataClaim::Orphaned);
-        };
-        record
-    } else {
-        // Failed preparation or a lost create acknowledgement may race a
-        // successful creator. All winners return through the same claim path.
-        let outcome = prepare_and_create(store, session_id, initializer, prepare).await;
-        if let Ok(Some(record)) = outcome {
-            return Ok(SessionMetadataClaim::Created(record));
-        }
-        let Some(winner) = store.get(&key).await? else {
-            return match outcome {
-                Err(error) => Err(error),
-                _ => Ok(SessionMetadataClaim::Vanished),
-            };
-        };
-        winner
+    if let Some(record) = store.get(&key).await? {
+        return existing(record, initializer);
+    }
+    let orphaned = match initializer.log_layout() {
+        // A legacy claim looks for a transcript with the caller's probe and
+        // nothing else.
+        SessionLogLayout::Legacy => probe_transcript.await?,
+        // A cohort session never has a stream of its own: every operation
+        // that looks at the session's own stream first would take it for a
+        // legacy one. So that stream existing, even empty, blocks the claim
+        // whatever the caller's probe asks.
+        SessionLogLayout::Cohort => transcript_exists(store.jetstream(), &key).await?,
     };
-    existing.metadata.validate_initializer(initializer)?;
-    Ok(SessionMetadataClaim::Existing(existing))
+    if orphaned {
+        return orphaned_unless_recorded(store, &key, initializer).await;
+    }
+    // Failed preparation or a lost create acknowledgement may race a
+    // successful creator. All winners return through the same claim path.
+    let failure = match prepare_and_create(store, session_id, initializer, prepare).await {
+        Ok(Creation::Created(record)) => return Ok(SessionMetadataClaim::Created(*record)),
+        Ok(Creation::OverEntries) => {
+            return orphaned_unless_recorded(store, &key, initializer).await;
+        }
+        Ok(Creation::Lost) => None,
+        Err(error) => Some(error),
+    };
+    let Some(winner) = store.get(&key).await? else {
+        return match failure {
+            Some(error) => Err(error),
+            None => Ok(SessionMetadataClaim::Vanished),
+        };
+    };
+    existing(winner, initializer)
+}
+
+/// What became of the record a claim tried to create.
+enum Creation {
+    Created(Box<MetadataRecord>),
+    /// Entries already sit under the cohort prefix the record names, so it
+    /// was not created.
+    OverEntries,
+    /// Another creator's record was there first.
+    Lost,
 }
 
 async fn prepare_and_create<F, Fut>(
@@ -143,15 +167,53 @@ async fn prepare_and_create<F, Fut>(
     session_id: &str,
     initializer: &SessionInitializer,
     prepare: F,
-) -> Result<Option<MetadataRecord>>
+) -> Result<Creation>
 where
     F: FnOnce(SessionInitializer) -> Fut,
     Fut: Future<Output = Result<SessionInitializer>>,
 {
     let prepared = prepare(initializer.clone()).await?;
+    // The probe before this was chosen for the layout the caller asked for,
+    // so preparation must not swap it for the other one.
+    anyhow::ensure!(
+        prepared.log_layout() == initializer.log_layout(),
+        "preparing session '{session_id}' changed its log layout"
+    );
     let metadata = SessionMetadata::new(session_id, prepared);
-    Ok(store
-        .create(&metadata)
-        .await?
-        .map(|revision| MetadataRecord { metadata, revision }))
+    // A cohort session created again on the same day gets the prefix it had
+    // before, so entries left there without a record would become this
+    // session's. The prefix is probed as this record carries it: no record
+    // names it yet, so the log layer could not resolve it. A legacy record
+    // carries no location and makes no request here.
+    if let Some(location) = session_log_location(&metadata)? {
+        if prefix_holds_entries(store.jetstream(), &location).await? {
+            return Ok(Creation::OverEntries);
+        }
+    }
+    Ok(match store.create(&metadata).await? {
+        Some(revision) => Creation::Created(Box::new(MetadataRecord { metadata, revision })),
+        None => Creation::Lost,
+    })
+}
+
+/// A transcript exists but the first read found no record. A creator may
+/// have reserved metadata and written its transcript since then, so check
+/// the leader again before calling it an orphan.
+async fn orphaned_unless_recorded(
+    store: &SessionMetadataStore,
+    key: &str,
+    initializer: &SessionInitializer,
+) -> Result<SessionMetadataClaim> {
+    match store.get(key).await? {
+        Some(record) => existing(record, initializer),
+        None => Ok(SessionMetadataClaim::Orphaned),
+    }
+}
+
+fn existing(
+    record: MetadataRecord,
+    initializer: &SessionInitializer,
+) -> Result<SessionMetadataClaim> {
+    record.metadata.validate_initializer(initializer)?;
+    Ok(SessionMetadataClaim::Existing(record))
 }

@@ -214,9 +214,10 @@ CI runs integration tests against an isolated `nats-server` per test via
 `spawn_nats_server` in `crates/harnx-runtime/tests/it/common/mod.rs`. The CI
 workflow installs `nats-server` on all platforms (`.github/workflows/ci-rust.yaml`);
 tests that skip when the binary is absent still pass, but real coverage requires
-the installed binary. Tests expect the `nats-server` version pinned in that
-workflow, currently 2.15.3; an older server fails the per-subject sequence
-checks the session log tests rely on. If the `nats-server` on your `PATH` is
+the installed binary. Tests expect `nats-server` 2.15.3, the version that
+workflow installs and `.tool-versions` pins for asdf; keep the two in step. An
+older server fails the per-subject sequence checks the session log tests rely
+on. If the `nats-server` on your `PATH` is
 an asdf shim, set `NATS_SERVER_BIN="$(asdf which nats-server)"` for the run:
 the shim exits 126 when it runs with a `HOME` that has no `.tool-versions`,
 and the broker tests that start it that way fail without saying why.

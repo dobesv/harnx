@@ -26,9 +26,7 @@ async fn a_refusal_by_a_re_created_session_follows_it() {
         FencedAppend::Appended(1)
     ));
 
-    let new = another_incarnation(&location_in(&metadata));
-    re_create_at(&js, &metadata, &new).await;
-    store_directly(&js, &new, 1, &new.message_id(&key, "first"), &user("1")).await;
+    let new = re_create_with(&js, &metadata, &user("1")).await;
 
     for (number, caller) in [(2, "second"), (3, "third")] {
         match log.append_fenced(&user(caller), number - 1, caller).await {

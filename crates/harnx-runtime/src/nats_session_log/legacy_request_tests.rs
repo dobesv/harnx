@@ -125,6 +125,21 @@ async fn assert_main_requests(observer: &mut Observer, log: &NatsSessionLog) {
         expected(&[INFO, GET]),
         "last_entry"
     );
+    // The stream's info, which opening it returns, holds the tail.
+    assert_eq!(
+        observer.requests_of(log, log.tail_number_async()).await,
+        expected(&[INFO]),
+        "tail_number"
+    );
+    // Open the stream, then the consumer the follower reads from.
+    let client = observer.calls.clone();
+    assert_eq!(
+        observer
+            .requests_of(log, log.follow_after(&client, 2))
+            .await,
+        expected(&[INFO, "CONSUMER.CREATE.S"]),
+        "follow_after"
+    );
     // Open, check for a retention gap, then as load_events_latest.
     assert_eq!(
         observer
@@ -212,5 +227,14 @@ async fn legacy_logs_make_the_requests_they_always_made() {
         // same two entries.
         let (_, creating) = legacy_log(&js, &mut observer, with_record).await;
         assert_main_requests(&mut observer, &creating).await;
+        // Only a handle with a replica count ensures a log; an existing
+        // stream is found with the one lookup and no record read.
+        assert_eq!(
+            observer
+                .requests_of(&creating, creating.ensure_log_async())
+                .await,
+            expected(&[INFO]),
+            "ensure_log"
+        );
     }
 }

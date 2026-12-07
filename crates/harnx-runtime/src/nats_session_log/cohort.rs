@@ -7,7 +7,8 @@
 //! session's tail.
 
 use super::location::LogLocation;
-use super::{deserialize_entry, READ_TIMEOUT};
+use super::{deserialize_entry, is_stream_not_found, READ_TIMEOUT};
+use crate::nats_admin::stream_missing;
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, Context as _, Result};
 use async_nats::header::NATS_MESSAGE_ID;
@@ -19,8 +20,10 @@ use async_nats::jetstream::{
 use bytes::Bytes;
 use harnx_core::session::SessionLogEntry;
 use harnx_nats_common::leader_reads;
+use harnx_nats_common::recovery::{retry_until, RECOVERY_TIMEOUT};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use tokio::time::Instant;
 
 /// The append mechanics: fencing, retries, and the first entry's checks.
 mod append;
@@ -30,8 +33,8 @@ mod read;
 
 pub(super) use append::append;
 #[cfg(test)]
-pub(super) use read::entries;
-pub(super) use read::{entries_after, entry, wait_for_entry, walk, Walked};
+pub(super) use read::{entries, latest_through};
+pub(super) use read::{entries_after, entry, latest, wait_for_entry, walk, Latest, Walked};
 
 pub(super) struct CohortEntry {
     pub number: u64,
@@ -124,10 +127,86 @@ pub(super) async fn tail(js: &Context, loc: &CohortLocation) -> Result<Option<Co
 }
 
 /// A handle on the cohort stream; opening it makes no request.
-async fn open_stream(js: &Context, loc: &CohortLocation) -> Result<Stream<()>> {
+pub(super) async fn open_stream(js: &Context, loc: &CohortLocation) -> Result<Stream<()>> {
     js.get_stream_no_info(&loc.stream)
         .await
         .with_context(|| format!("Invalid cohort stream name '{}'", loc.stream))
+}
+
+/// Open the cohort stream, creating it with `replicas` copies when missing.
+/// Retried the way the legacy path retries opening its stream.
+pub(super) async fn open_or_create_stream(
+    js: &Context,
+    loc: &CohortLocation,
+    replicas: usize,
+) -> Result<()> {
+    retry_until(
+        Instant::now() + RECOVERY_TIMEOUT,
+        || async {
+            js.get_or_create_stream(loc.stream_config(replicas))
+                .await
+                .map_err(anyhow::Error::new)
+        },
+        |error| !is_stream_not_found(error),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "Failed to create or open cohort stream '{}' with {replicas} replicas",
+            loc.stream
+        )
+    })?;
+    Ok(())
+}
+
+/// Look the cohort stream up for an append by a handle that only opens logs
+/// that exist. Retried as [`open_or_create_stream`] is, since an append
+/// waits out a recovering cluster. A missing stream is the lookup's own
+/// stream-not-found error, which callers read as "no transcript yet", as a
+/// legacy handle's is.
+pub(super) async fn require_stream(
+    js: &Context,
+    loc: &CohortLocation,
+    storage_key: &str,
+) -> Result<()> {
+    let found = retry_until(
+        Instant::now() + RECOVERY_TIMEOUT,
+        || async { js.get_stream(&loc.stream).await.map_err(anyhow::Error::new) },
+        |error| !is_stream_not_found(error),
+    )
+    .await;
+    match found {
+        Ok(_) => Ok(()),
+        Err(error) if is_stream_not_found(&error) => Err(error.context(no_log(loc, storage_key))),
+        Err(error) => Err(error.context(format!("Failed to open cohort stream '{}'", loc.stream))),
+    }
+}
+
+/// Look the cohort stream up once, for a required read: a legacy required
+/// read makes one lookup of its stream and does not retry it, and neither
+/// does this. A missing stream is the lookup's own stream-not-found error,
+/// with context saying the session log's stream is missing; any other
+/// failure is returned as it came.
+pub(super) async fn stream_for_required_read(
+    js: &Context,
+    loc: &CohortLocation,
+    storage_key: &str,
+) -> Result<()> {
+    match js.get_stream(&loc.stream).await {
+        Ok(_) => Ok(()),
+        Err(error) if stream_missing(&error.kind()) => Err(anyhow::Error::new(error)
+            .context(no_log(loc, storage_key))
+            .context("session log stream missing")),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a missing cohort stream means for the session whose log is in it.
+fn no_log(loc: &CohortLocation, storage_key: &str) -> String {
+    format!(
+        "Session '{storage_key}' has no log under '{}': its cohort stream '{}' does not exist",
+        loc.prefix, loc.stream
+    )
 }
 
 /// One leader read, bounded by `READ_TIMEOUT`. An empty prefix or a missing
@@ -206,20 +285,30 @@ pub(super) async fn last_entry(
     let Some(entry) = tail(js, loc).await? else {
         return Ok(None);
     };
-    if !of_another_incarnation(storage_key, loc, &entry) {
+    if !entry_of_another_incarnation(storage_key, loc, &entry) {
         held.hold(loc, entry.position());
     }
     decode(loc, entry).map(Some)
 }
 
 /// Whether `entry` was appended under another incarnation of the session
-/// than `loc`'s. An entry stored without a message id says nothing.
-fn of_another_incarnation(storage_key: &str, loc: &CohortLocation, entry: &CohortEntry) -> bool {
-    let ours = loc.message_id(storage_key, "");
-    entry
-        .message_id
-        .as_deref()
-        .is_some_and(|id| !id.starts_with(&ours))
+/// than `loc`'s.
+fn entry_of_another_incarnation(
+    storage_key: &str,
+    loc: &CohortLocation,
+    entry: &CohortEntry,
+) -> bool {
+    of_another_incarnation(
+        &loc.message_id(storage_key, ""),
+        entry.message_id.as_deref(),
+    )
+}
+
+/// Whether a message stored with `message_id` was appended under another
+/// incarnation than the one whose message ids begin with `ours`. A message
+/// stored without an id says nothing.
+pub(super) fn of_another_incarnation(ours: &str, message_id: Option<&str>) -> bool {
+    message_id.is_some_and(|id| !id.starts_with(ours))
 }
 
 /// What every read and append of a closed location answers.
