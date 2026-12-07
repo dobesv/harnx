@@ -142,6 +142,15 @@ async fn await_owner_unbusy(t: &TwoBackends, session: &NatsSession) -> Result<()
     .context("owner unbusy deadline")
 }
 
+/// Shut A down once its publisher has detached from the parked invocation:
+/// shutdown stops a turn A still follows, and the stop would cancel the
+/// parked invocation the test goes on to resume.
+async fn shutdown_parked_owner(t: &TwoBackends, session: &NatsSession) -> Result<()> {
+    await_owner_unbusy(t, session).await?;
+    t.a.backend.runner.shutdown().await;
+    Ok(())
+}
+
 async fn assert_readonly_inspection(
     t: &TwoBackends,
     session: &NatsSession,
@@ -174,7 +183,7 @@ async fn recovery_hitl_restart_parked_reinspects_without_claim_and_reply_on_new_
 ) -> Result<()> {
     let t = TwoBackends::start_script(Script::Tool).await?;
     let (session, before) = start_parked(&t).await?;
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     assert_readonly_inspection(&t, &session, before.revision).await?;
     let response = t.b.rpc("alice", "SendMessage", reply(&before, "y")).await?;
     assert_eq!(

@@ -172,6 +172,21 @@ deliveries. A message that reaches `max_deliver` is never delivered again, even
 after the limit is raised, and lowering the limit below a message's delivery
 count drops it without the max-deliveries advisory. See [Delivery limits](../nats/activation.md#delivery-limits).
 
+### Acks are fire-and-forget on their own connection
+
+`Message::ack` and `ack_with` only queue a publish, and they queue it on the
+connection the consumer's `jetstream::Context` came from. On a named cluster a
+worker's `jetstream` and `client` are separate connections, so before the
+process exits, flush `jetstream.client()`: flushing `client` let the SIGTERM
+handoff NAK go unsent, and the next worker waited out the 30-second ack wait
+(`flush_shutdown_disposition` in `daemon_runtime.rs`).
+
+To see a NAK in a test, subscribe to
+`$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED.<stream>.<consumer>` before the NAK.
+Consumer info's `num_redelivered` won't show it reliably: it counts redelivered
+messages not yet acknowledged, so it falls back when one is acked, and an
+earlier message's ack can hide a later redelivery.
+
 ### `kv::Store::status()` serves cached stream info
 
 `kv::Store::status()` clones the stream's cached info, so a `max_message_size`
