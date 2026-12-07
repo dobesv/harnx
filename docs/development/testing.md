@@ -179,6 +179,20 @@ When comparing against `main` to distinguish flake from regression, use
 multiple changes may have passed earlier commits while failing on later ones,
 so a parent on the branch is not a stable baseline.
 
+### A2A fault-injection suite
+
+The A2A multi-replica, recovery and supervision tests compile only with
+`harnx-a2a-server`'s `fault-injection` feature. No CI job and no
+`cargo xtask affected` selection enables it, so CI never builds or runs them.
+After changing A2A ownership, recovery, steering or HITL resumption, run the
+suite by hand, against nats-server 2.15.3:
+
+```sh
+cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi_replica/)'
+```
+
+A change elsewhere can also stop the suite from compiling, and nothing reports it.
+
 ### HTTP Test Clients and Proxy Environments
 
 Integration tests for harnx-serve that make loopback HTTP requests **must disable ambient proxy configuration** to avoid malformed `Accept` headers. HTTP proxies may aggregate repeated `Accept` fields (e.g. `Accept: text/html` followed by `Accept: text/event-stream`) into a single comma-separated value, which breaks content negotiation.
