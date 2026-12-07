@@ -109,7 +109,7 @@ impl SessionInitializer {
         Ok(self)
     }
 
-    pub(super) fn log_layout(&self) -> SessionLogLayout {
+    pub(crate) fn log_layout(&self) -> SessionLogLayout {
         self.log_layout
     }
 

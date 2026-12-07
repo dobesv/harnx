@@ -3,20 +3,15 @@
 //! is the newest message under the session's prefix.
 
 use super::{
-    cohort_entry, entry, of_another_incarnation, tail, Appended, CohortEntry, Position, Writer,
+    cohort_entry, entry, entry_of_another_incarnation, open_or_create_stream, require_stream, tail,
+    Appended, CohortEntry, Position, Writer,
 };
 use crate::nats_session_log::conflict::transient_cohort_publish;
+use crate::nats_session_log::is_sequence_conflict;
 use crate::nats_session_log::location::{resolve_fresh_for_append, LogLocation};
-use crate::nats_session_log::{is_sequence_conflict, is_stream_not_found};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{Context as _, Result};
-use async_nats::jetstream::{
-    self,
-    context::{GetStreamError, GetStreamErrorKind},
-    message::PublishMessage,
-    publish::PublishAck,
-    Context, ErrorCode,
-};
+use async_nats::jetstream::{message::PublishMessage, publish::PublishAck, Context};
 use bytes::Bytes;
 use harnx_nats_common::leader_reads;
 use harnx_nats_common::recovery::{retry_until, RecoveryDeadlineExceeded, RECOVERY_TIMEOUT};
@@ -111,7 +106,7 @@ async fn moved_since(
     loc: &CohortLocation,
     tail: Option<&CohortEntry>,
 ) -> Result<Option<LogLocation>> {
-    if !tail.is_some_and(|entry| of_another_incarnation(writer.storage_key, loc, entry)) {
+    if !tail.is_some_and(|entry| entry_of_another_incarnation(writer.storage_key, loc, entry)) {
         return Ok(None);
     }
     let current = resolve_fresh_for_append(writer.js, writer.storage_key).await?;
@@ -267,7 +262,15 @@ async fn tail_after_refusal(
 
 /// Entry 1 goes only to the location a fresh read of the metadata names: a
 /// session deleted and created again has a new one, and the cached answer
-/// must not be written to. Only a handle that may create the log writes it.
+/// must not be written to.
+///
+/// A cohort log exists once its record names an open location, but the
+/// stream it lives in is shared and may not exist yet. A handle with a
+/// replica count creates the stream. A handle that only opens logs writes
+/// entry 1 into a stream that is already there, which
+/// `NatsSessionLog::ensure_log_async` makes, and is refused when it is
+/// missing. That is checked here, before the publish: a publish to a
+/// subject no stream covers is retried for the whole recovery window.
 async fn prepare_first_entry(
     writer: &Writer<'_>,
     loc: &CohortLocation,
@@ -276,49 +279,11 @@ async fn prepare_first_entry(
     if current != LogLocation::Cohort(loc.clone()) {
         return Ok(Some(current));
     }
-    let Some(replicas) = writer.creating else {
-        return Err(no_transcript(loc, writer.storage_key));
-    };
-    // Retried the way the legacy path retries opening its stream.
-    retry_until(
-        Instant::now() + RECOVERY_TIMEOUT,
-        || async {
-            writer
-                .js
-                .get_or_create_stream(loc.stream_config(replicas))
-                .await
-                .map_err(anyhow::Error::new)
-        },
-        |error| !is_stream_not_found(error),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "Failed to create or open cohort stream '{}' with {replicas} replicas",
-            loc.stream
-        )
-    })?;
-    Ok(None)
-}
-
-/// The error a handle without a creation replica count gets for a log with
-/// no entries: the stream-not-found error a legacy handle gets for a missing
-/// stream, so callers that read it as "no transcript yet" still do.
-fn no_transcript(loc: &CohortLocation, storage_key: &str) -> anyhow::Error {
-    let context = format!(
-        "Session '{storage_key}' has no log under '{}' in stream '{}', and this handle has no creation replica count to start one",
-        loc.prefix, loc.stream
-    );
-    let not_found = serde_json::from_value::<jetstream::Error>(serde_json::json!({
-        "code": 404,
-        "err_code": ErrorCode::STREAM_NOT_FOUND.0,
-        "description": "stream not found",
-    }));
-    match not_found {
-        Ok(error) => anyhow::Error::new(GetStreamError::new(GetStreamErrorKind::JetStream(error))),
-        Err(error) => anyhow::Error::new(error),
+    match writer.creating {
+        Some(replicas) => open_or_create_stream(writer.js, loc, replicas).await?,
+        None => require_stream(writer.js, loc, writer.storage_key).await?,
     }
-    .context(context)
+    Ok(None)
 }
 
 /// Publish the entry after `after`, accepted only while `after` is the

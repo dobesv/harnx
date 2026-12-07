@@ -26,7 +26,7 @@ Workers automatically bump `last_attention_seq` when appending attention-produci
 - `TurnEnd { through_seq, .. }` where `through_seq > 0` — indicates a final message turn.
 - `HitlApprovalRequested { .. }` — indicates a pending tool confirmation.
 
-The bump uses the assigned stream sequence of the appended entry, enabling repair from the log if the bump is lost (e.g., CAS failure, crash before KV write). On worker resume and on server-side session load, `reconcile_attention_from_log` derives the maximum attention sequence from the transcript and repairs the KV entry.
+The bump uses the entry number the append returns (the stream sequence in a `SESSION_*` stream, the session's own entry number in a cohort log), the same numbers a read of the log gives, enabling repair from the log if the bump is lost (e.g., CAS failure, crash before KV write). On worker resume and on server-side session load, `reconcile_attention_from_log` derives the maximum attention sequence from the transcript and repairs the KV entry.
 
 ### Mark-Read / Mark-Unread
 

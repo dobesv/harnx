@@ -137,6 +137,56 @@ reads the entry it tried to write and returns it when the message id is its
 own, so a retry after a lost ack finds its entry even after others have
 followed it.
 
+A cohort log exists once its metadata record names an open location. Nothing
+else marks it as started: no per-session stream is made and no entry is
+written up front. A legacy log exists once its `SESSION_<hash>` stream does.
+Code that creates a session and needs other handles to append to its log
+straight away calls `ensure_log_async` on a handle with a replica count
+(`new_with_replicas` or `with_replicas`). Handles from `NatsSessionLog::new`
+have none and only open logs that exist; they cannot create either kind of
+stream, though they may write a cohort session's entry 1 once its cohort stream
+exists. `ensure_log_async` looks before it creates: the session's own stream
+first, then a fresh read of the record. So a cohort session never gets a
+`SESSION_<hash>` stream, and a closed location is refused. Once a deleted
+session's record is gone, though, the record reads as legacy and
+`ensure_log_async` creates the session's own stream, as for any legacy
+session. Don't bootstrap a log with a read instead: a read with a
+replica count creates a missing legacy stream, but never a cohort stream.
+
+Read the tail with `tail_number_async`, which answers the newest entry's
+number (0 for none) without reading the entry, and follow a log with
+`follow_after`. Outside `nats_session_log`, don't open a consumer on a
+session's log or read a stream's `last_sequence`: a cohort stream's sequence
+counts every session's entries. Neither call creates a log. `follow_after`
+reads a cohort session's record each time it opens, so it answers any closed
+location as a deleted transcript. `tail_number_async` reads the record again
+only when the cached location is closed or its prefix is empty, so it answers
+a close as deleted only once this process has seen it or the prefix has been
+purged. The event sink stamps advisories' `after_seq` from
+`tail_number_async` and from the numbers the worker's appends return, so it is
+an entry number in both layouts. A cohort follower starts after an entry that
+must still exist (or at the start of the prefix for 0). It ends with an error
+at an entry appended under another incarnation of the session, and at one
+numbered no higher than the last it delivered, which is a log started again or
+a replay by a recreated consumer; the caller decides where to follow from next
+(see [NATS](nats.md#following-a-sessions-log)).
+
+A required read (`load_events_latest_required_async`) of a cohort log fails
+when the record names a closed location or is gone, when the cohort stream is
+missing, and when the log changes under the read three times in a row (each
+time it reads the record again and starts over where it now points). An open
+location whose prefix holds no entries is an empty transcript when a second
+read of the record still names it and its stream exists; a location the record
+no longer names counts as a change. That is the price of having no started
+mark: a prefix emptied behind the record's back, by an operator purge or by a
+cohort stream lost and created again by another session, reads as a new, empty
+log. A legacy stream's sequence counter shows that its entries were removed; a
+cohort prefix has nothing like it. The creation claim
+(`nats_session/metadata.rs::create_or_read_metadata`) closes the opposite gap:
+it answers `Orphaned` when entries already sit under the prefix a new cohort
+session would get, so a session created again never adopts entries no record
+names.
+
 The worker appends the durable `HandoffCommitted` entry **before** emitting the advisory
 `SessionEvent::HandoffCommitted` (see `agent_loop.rs:979-1001`). This guarantees a live
 handoff's sequence is strictly greater than any attach boundary captured before the commit,

@@ -1,5 +1,6 @@
 //! Broker and metadata helpers shared by the cohort append and read tests.
 
+use super::fenced_tests::user;
 use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_session_metadata::{
@@ -13,25 +14,25 @@ use harnx_core::agent_config::AgentVariables;
 
 pub(super) const AGENT: &str = "agent/a";
 
-pub(super) async fn broker() -> Option<(NatsServerHandle, Context)> {
+pub(crate) async fn broker() -> Option<(NatsServerHandle, Context)> {
     let server = spawn_nats_server().await.unwrap()?;
     let js = jetstream::new(async_nats::connect(server.url()).await.unwrap());
     Some((server, js))
 }
 
 /// A session ID no other test uses: the location cache is process-wide.
-pub(super) fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-pub(super) fn record(agent: &str, id: &str, layout: SessionLogLayout) -> SessionMetadata {
+pub(crate) fn record(agent: &str, id: &str, layout: SessionLogLayout) -> SessionMetadata {
     let init = SessionInitializer::named(agent, AgentVariables::default())
         .with_log_layout(layout)
         .unwrap();
     SessionMetadata::new(id, init)
 }
 
-pub(super) async fn create_record(js: &Context, metadata: &SessionMetadata) {
+pub(crate) async fn create_record(js: &Context, metadata: &SessionMetadata) {
     let store = SessionMetadataStore::ensure(js, 1).await.unwrap();
     store.create(metadata).await.unwrap().unwrap();
 }
@@ -75,7 +76,7 @@ pub(super) fn location_in(metadata: &SessionMetadata) -> CohortLocation {
         .unwrap()
 }
 
-pub(super) async fn cohort_log(js: &Context, agent: &str, id: &str) -> NatsSessionLog {
+pub(crate) async fn cohort_log(js: &Context, agent: &str, id: &str) -> NatsSessionLog {
     create_record(js, &record(agent, id, SessionLogLayout::Cohort)).await;
     NatsSessionLog::for_agent(js.clone(), agent, id).with_replicas(1)
 }
@@ -92,7 +93,7 @@ pub(super) async fn location_of(js: &Context, log: &NatsSessionLog) -> CohortLoc
 
 /// Two cohort sessions of the same agent created at one instant, so they
 /// share a stream even when the test runs across midnight.
-pub(super) async fn two_sessions(js: &Context) -> (NatsSessionLog, NatsSessionLog) {
+pub(crate) async fn two_sessions(js: &Context) -> (NatsSessionLog, NatsSessionLog) {
     let created_at = chrono::Utc::now();
     let mut logs = Vec::with_capacity(2);
     for _ in 0..2 {
@@ -186,14 +187,61 @@ pub(super) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
 /// Delete the session and create it again at `new`, as another process
 /// would: purge the prefix, then point the record at `new`.
 pub(super) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: &CohortLocation) {
-    js.get_stream(&new.stream)
+    purge(js, new).await;
+    put_record(js, &with_location(metadata, new)).await;
+}
+
+/// Remove every entry under `location`'s prefix, as deleting the session
+/// does.
+pub(super) async fn purge(js: &Context, location: &CohortLocation) {
+    js.get_stream(&location.stream)
         .await
         .unwrap()
         .purge()
-        .filter(new.entries_filter())
+        .filter(location.entries_filter())
         .await
         .unwrap();
-    put_record(js, &with_location(metadata, new)).await;
+}
+
+/// Store entries `first..=last` straight to the broker, acked together.
+pub(super) async fn store_entries(js: &Context, location: &CohortLocation, first: u64, last: u64) {
+    let mut acks = Vec::new();
+    for number in first..=last {
+        let payload = serialize_entry(&user(&number.to_string())).unwrap();
+        acks.push(
+            js.publish(location.entry_subject(number), Bytes::from(payload))
+                .await
+                .unwrap(),
+        );
+    }
+    for ack in acks {
+        ack.await.unwrap();
+    }
+}
+
+/// A cohort log holding entries `1..=last`: the first appended, which
+/// creates the stream, the rest stored directly.
+pub(super) async fn log_with_entries(js: &Context, last: u64) -> CohortLocation {
+    let log = cohort_log(js, AGENT, &new_id()).await;
+    log.append_event_async(&user("1")).await.unwrap();
+    let location = location_of(js, &log).await;
+    store_entries(js, &location, 2, last).await;
+    location
+}
+
+/// [`re_create_at`] another incarnation of the session's recorded location,
+/// with `first` stored as its entry 1 as another process would; the new
+/// location.
+pub(super) async fn re_create_with(
+    js: &Context,
+    metadata: &SessionMetadata,
+    first: &SessionLogEntry,
+) -> CohortLocation {
+    let new = another_incarnation(&location_in(metadata));
+    re_create_at(js, metadata, &new).await;
+    let message_id = new.message_id(&metadata.storage_key(), "first");
+    store_directly(js, &new, 1, &message_id, first).await;
+    new
 }
 
 /// Subscribe `client` to `subject` and return once the server has the
@@ -201,7 +249,7 @@ pub(super) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: 
 /// server handles one connection's commands in order, so a message this
 /// connection publishes afterwards and gets back shows the subscription is
 /// in place before another connection publishes to it.
-pub(super) async fn subscribe_registered(
+pub(crate) async fn subscribe_registered(
     client: &async_nats::Client,
     subject: &str,
 ) -> async_nats::Subscriber {

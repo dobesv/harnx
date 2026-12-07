@@ -36,9 +36,22 @@ mod legacy_stream;
 /// Telling a refused append apart from a failed one.
 mod conflict;
 
+/// Finding where a session's log already is, without creating anything.
+mod existing;
+
+/// Making a session's log exist, for handles that only open logs.
+mod ensure;
+
+/// The number of a session's newest entry.
+mod tail_number;
+
+/// Following a session's entries as they are appended.
+mod follow;
+
 use by_layout::IfDeleted;
 use cohort::Appended;
 pub(crate) use conflict::{is_sequence_conflict, TailConflict};
+pub(crate) use follow::Followed;
 use location::{resolve, Freshness, LogLocation};
 
 pub use window::{LogWindow, SCAN_BYTE_LIMIT, SCAN_RECORD_LIMIT};
@@ -719,6 +732,22 @@ pub fn load_session_from_yaml(content: &str, name: &str) -> Result<harnx_core::s
     crate::config::session::replay_log_entries_for_external(&raw_entries, name, false)
 }
 
+/// Whether any entry sits under `location`'s prefix. A missing cohort stream
+/// holds none.
+///
+/// For checking a location no record names yet, such as the one a session
+/// about to be created would get, so it reads `location` as given rather
+/// than resolving where a session's log is.
+pub(crate) async fn prefix_holds_entries(
+    jetstream: &jetstream::Context,
+    location: &CohortLocation,
+) -> Result<bool> {
+    // Only a cohort claim reads here; keep its state out of a legacy
+    // claim's frames.
+    let tail = by_layout::off_stack(|| cohort::tail(jetstream, location)).await?;
+    Ok(tail.is_some())
+}
+
 pub fn subject_for_session(session_id: &str) -> String {
     format!("sessions.{session_id}.log")
 }
@@ -777,7 +806,7 @@ mod location_tests;
 
 #[cfg(test)]
 #[path = "nats_session_log/cohort_test_support.rs"]
-mod cohort_test_support;
+pub(crate) mod cohort_test_support;
 
 #[cfg(test)]
 #[path = "nats_session_log/cohort_tests.rs"]
@@ -818,3 +847,19 @@ mod stale_window_tests;
 #[cfg(test)]
 #[path = "nats_session_log/future_size_tests.rs"]
 mod future_size_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/tail_number_tests.rs"]
+mod tail_number_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/follow_tests.rs"]
+mod follow_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/ensure_tests.rs"]
+mod ensure_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/required_read_tests.rs"]
+mod required_read_tests;

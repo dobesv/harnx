@@ -80,7 +80,7 @@ impl Runner {
                 session.storage_key(),
                 self.store.metadata().replicas(),
             )
-            .load_events_latest_async()
+            .ensure_log_async()
             .await?;
         }
         let write = self

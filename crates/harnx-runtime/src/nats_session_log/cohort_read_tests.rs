@@ -121,8 +121,10 @@ async fn required_read_fails_closed() {
     let Some((_server, js)) = broker().await else {
         return;
     };
-    // An empty prefix with live metadata is an empty log.
+    // An empty prefix with live metadata, in a stream that exists, is an
+    // empty log.
     let empty = cohort_log(&js, AGENT, &new_id()).await;
+    empty.ensure_log_async().await.unwrap();
     assert!(empty
         .load_events_latest_required_async()
         .await
@@ -204,13 +206,7 @@ async fn stale_location_is_refreshed_before_reporting_empty() {
     let key = log.storage_key().to_owned();
 
     // Delete the log, then move the session to B and start it there.
-    js.get_stream(&a.stream)
-        .await
-        .unwrap()
-        .purge()
-        .filter(a.entries_filter())
-        .await
-        .unwrap();
+    purge(&js, &a).await;
     move_to_another_day(&js, &metadata, &[user("in b")]).await;
     assert_eq!(
         resolve(&js, &key, Freshness::Cached).await.unwrap(),

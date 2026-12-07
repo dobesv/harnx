@@ -41,9 +41,16 @@ impl NatsSessionLog {
     /// `None` when it is missing, or the error `ensure_stream` returns for a
     /// failed lookup, typed and worded the same.
     pub(super) async fn find_stream(&self) -> Result<Option<Stream>> {
+        Ok(self.look_up_stream().await?.ok())
+    }
+
+    /// [`Self::find_stream`], keeping the lookup's stream-not-found error
+    /// for a missing stream, so a caller that reports it as an error keeps
+    /// it typed.
+    pub(super) async fn look_up_stream(&self) -> Result<Result<Stream, Box<GetStreamError>>> {
         match self.jetstream.get_stream(&self.stream_name).await {
-            Ok(stream) => Ok(Some(stream)),
-            Err(error) if stream_missing(&error.kind()) => Ok(None),
+            Ok(stream) => Ok(Ok(stream)),
+            Err(error) if stream_missing(&error.kind()) => Ok(Err(Box::new(error))),
             Err(error) => Err(match self.creation_replicas {
                 None => anyhow::Error::new(error).context(self.open_failure()),
                 Some(replicas) => anyhow::Error::new(as_create_error(error))

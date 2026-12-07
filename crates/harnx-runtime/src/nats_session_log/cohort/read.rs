@@ -25,28 +25,70 @@ pub(in crate::nats_session_log) async fn entry(
     find_entry(&stream, loc, number).await
 }
 
-/// Entries numbered `first..=last` that exist, in order, for a log whose
-/// tail was entry `last` when it was read. `None` when the walk ended short
-/// of that tail: the log was purged or started again since, and part of it
-/// is no answer.
+/// Entries numbered `first` up to `tail`'s number that exist, in order, for
+/// a log whose tail was `tail` when it was read. `None` when the walk ended
+/// short of that tail, or reached its number at another message than the
+/// one the tail read found: the log was purged or started again since, and
+/// part of it, or another log, is no answer. A log started again that grew
+/// to the tail's number holds an entry with that number too; only the
+/// stream sequence, unique within the stream, tells the two apart.
 pub(in crate::nats_session_log) async fn entries(
     js: &Context,
     loc: &CohortLocation,
     first: u64,
-    last: u64,
+    tail: &CohortEntry,
 ) -> Result<Option<Vec<CohortEntry>>> {
     let mut found = Vec::new();
-    let walked = walk(js, loc, first, last, |entry| {
+    let walked = walk(js, loc, first, tail.number, |entry| {
         found.push(entry);
         Ok(ControlFlow::Continue(()))
     })
     .await?;
-    Ok((walked == Walked::Through).then_some(found))
+    let reached_the_tail = first.max(1) > tail.number
+        || found
+            .last()
+            .is_some_and(|last| last.position() == tail.position());
+    Ok((walked == Walked::Through && reached_the_tail).then_some(found))
+}
+
+/// What a read of a whole log found.
+#[derive(Debug)]
+pub(in crate::nats_session_log) enum Latest {
+    Entries(Vec<(u64, SessionLogEntry)>),
+    /// The prefix holds no entries.
+    Empty,
+    /// It held some when its tail was read, and by the end of the walk it
+    /// no longer held all of them, or held another log's in their place.
+    Changed,
+}
+
+/// Every entry up to the tail as it is now, decoded.
+pub(in crate::nats_session_log) async fn latest(
+    js: &Context,
+    loc: &CohortLocation,
+) -> Result<Latest> {
+    let Some(tail) = tail(js, loc).await? else {
+        return Ok(Latest::Empty);
+    };
+    latest_through(js, loc, &tail).await
+}
+
+/// Every entry up to `tail`, the tail when [`latest`] read it.
+pub(in crate::nats_session_log) async fn latest_through(
+    js: &Context,
+    loc: &CohortLocation,
+    tail: &CohortEntry,
+) -> Result<Latest> {
+    Ok(match decoded(js, loc, 1, tail).await? {
+        Some(found) => Latest::Entries(found),
+        None => Latest::Changed,
+    })
 }
 
 /// The entries after `after` up to the tail as it is now, decoded; `None`
 /// when the prefix holds no entries, or stopped holding the ones up to that
-/// tail while they were read. Past the tail this is the tail read alone.
+/// tail while they were read (see [`entries`]). Past the tail this is the
+/// tail read alone.
 pub(in crate::nats_session_log) async fn entries_after(
     js: &Context,
     loc: &CohortLocation,
@@ -58,7 +100,17 @@ pub(in crate::nats_session_log) async fn entries_after(
     let Some(first) = after.checked_add(1) else {
         return Ok(Some(Vec::new()));
     };
-    let Some(found) = entries(js, loc, first, tail.number).await? else {
+    decoded(js, loc, first, &tail).await
+}
+
+/// [`entries`], decoded.
+async fn decoded(
+    js: &Context,
+    loc: &CohortLocation,
+    first: u64,
+    tail: &CohortEntry,
+) -> Result<Option<Vec<(u64, SessionLogEntry)>>> {
+    let Some(found) = entries(js, loc, first, tail).await? else {
         return Ok(None);
     };
     found
