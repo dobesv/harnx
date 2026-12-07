@@ -20,11 +20,21 @@ pub(crate) struct ProjectedMessage {
 }
 
 pub(crate) fn project_message(message: &Message, ordinal: usize) -> ProjectedMessage {
+    project_message_with_ids(message, ordinal, None)
+}
+
+pub(crate) fn project_message_with_ids(
+    message: &Message,
+    ordinal: usize,
+    generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+) -> ProjectedMessage {
     let id = message
         .id
         .as_deref()
         .map(wire_message_id)
-        .unwrap_or_else(MessageId::random);
+        .unwrap_or_else(|| {
+            generated.map_or_else(MessageId::random, |ids| wire_message_id(&ids.message))
+        });
     let (text, thoughts) = match &message.content {
         MessageContent::ToolCalls(calls) => split_history_reasoning(&calls.text),
         MessageContent::Text(text) if message.role == MessageRole::Assistant => {
@@ -53,6 +63,7 @@ pub(crate) fn project_message(message: &Message, ordinal: usize) -> ProjectedMes
             text,
             &calls.tool_results,
             &history_stable_base(message, ordinal),
+            generated,
         ),
         // The generic AG-UI constructor discards assistant text. Keep Some("")
         // even when reasoning accounted for the entire stored message.
@@ -70,7 +81,13 @@ fn assistant_row(id: MessageId, text: &str, tool_calls: Option<Vec<ToolCall>>) -
     }
 }
 
-fn tool_rows(id: MessageId, text: &str, results: &[ToolResult], base: &str) -> Vec<AgUiMessage> {
+fn tool_rows(
+    id: MessageId,
+    text: &str,
+    results: &[ToolResult],
+    base: &str,
+    generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+) -> Vec<AgUiMessage> {
     let calls: Vec<_> = results
         .iter()
         .enumerate()
@@ -79,7 +96,14 @@ fn tool_rows(id: MessageId, text: &str, results: &[ToolResult], base: &str) -> V
     let completed = results
         .iter()
         .zip(&calls)
-        .filter_map(|(result, call)| completed_tool_message(result, call.id.clone()))
+        .enumerate()
+        .filter_map(|(index, (result, call))| {
+            completed_tool_message(
+                result,
+                call.id.clone(),
+                generated.map(|ids| wire_message_id(&ids.tool_results[index])),
+            )
+        })
         .collect::<Vec<_>>();
     let mut rows = vec![assistant_row(id, text, Some(calls))];
     rows.extend(completed);
@@ -115,7 +139,11 @@ fn history_stable_base(message: &Message, ordinal: usize) -> String {
     }
 }
 
-fn completed_tool_message(result: &ToolResult, tool_call_id: ToolCallId) -> Option<AgUiMessage> {
+fn completed_tool_message(
+    result: &ToolResult,
+    tool_call_id: ToolCallId,
+    id: Option<MessageId>,
+) -> Option<AgUiMessage> {
     if harnx_runtime::config::session::is_pending_tool_result(result) {
         return None;
     }
@@ -125,7 +153,7 @@ fn completed_tool_message(result: &ToolResult, tool_call_id: ToolCallId) -> Opti
         .or_else(|| result.output.as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| result.output.to_string());
     Some(AgUiMessage::Tool {
-        id: MessageId::random(),
+        id: id.unwrap_or_else(MessageId::random),
         content,
         tool_call_id,
         error: None,

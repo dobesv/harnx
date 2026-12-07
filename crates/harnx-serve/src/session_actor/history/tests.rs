@@ -7,8 +7,8 @@ fn loaded_with_projection_error(
     worker_active: bool,
 ) -> crate::LoadedNatsSession {
     let mut entries = crate::transcript_snapshot::tests::fixture(3);
-    // Invalid raw sequence fails D1 validation before projection, not control replay.
-    entries[0].0 = 0;
+    // Unknown transcript rows fail projection, not raw control discovery.
+    entries[0].1 = SessionLogEntry::Unknown;
     entries.push((4, control));
     plain_session(
         Session {
@@ -27,7 +27,6 @@ fn plain_session(
     worker_active: bool,
 ) -> crate::LoadedNatsSession {
     crate::LoadedNatsSession {
-        pending_prompt_seq: harnx_core::session_reconstruct::pending_prompt_seq(&entries),
         session,
         entries,
         base_session: Session {
@@ -53,26 +52,88 @@ fn actor(config: Config) -> SessionActor {
     .0
 }
 
-fn actor_after_load(loaded: crate::LoadedNatsSession) -> SessionActor {
+struct LoadedActor {
+    actor: SessionActor,
+    _server: harnx_test_bins::NatsServerHandle,
+}
+impl std::ops::Deref for LoadedActor {
+    type Target = SessionActor;
+    fn deref(&self) -> &SessionActor {
+        &self.actor
+    }
+}
+impl std::ops::DerefMut for LoadedActor {
+    fn deref_mut(&mut self) -> &mut SessionActor {
+        &mut self.actor
+    }
+}
+
+async fn actor_after_load(loaded: crate::LoadedNatsSession) -> LoadedActor {
+    use harnx_runtime::{
+        nats_session_log::{DurableObserver, NatsSessionLog},
+        nats_session_metadata::{SessionInitializer, SessionMetadata, SessionMetadataStore},
+        observer_replay::ReplayPlan,
+    };
+    harnx_core::require_nextest();
+    let server = harnx_test_bins::spawn_nats_server()
+        .await
+        .unwrap()
+        .expect("T4 requires real NATS");
+    let js = async_nats::jetstream::new(async_nats::connect(server.url()).await.unwrap());
+    let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+    let metadata = SessionMetadata::new(
+        "projection-failure",
+        SessionInitializer::named("plain", Default::default()),
+    );
+    store.create(&metadata).await.unwrap();
+    let log = NatsSessionLog::new_with_replicas(js, metadata.storage_key(), 1);
+    for (_, entry) in &loaded.entries {
+        log.append_event_async(entry).await.unwrap();
+    }
+    let mut reader = DurableObserver::new(log, store, metadata.created_at);
+    let mut replay = ReplayPlan::scan(reader.capture_cut().await.unwrap())
+        .await
+        .unwrap();
+    let layout_error = replay.resolve_layout().await.err();
+    let observer = Arc::new(
+        LocalObserver::from_replay(
+            Arc::new(replay),
+            loaded.base_session,
+            loaded.worker_active,
+            loaded.pending_prompt_admitted_at,
+            layout_error,
+        )
+        .await
+        .unwrap(),
+    );
     let sandbox = TestConfigSandbox::new();
     let mut actor = actor(sandbox.config());
-    actor.apply_history_snapshot(LoadedHistorySnapshot::from_loaded(loaded));
-    actor
+    actor.state = observer
+        .state(actor.lease_acquisition_timeout())
+        .await
+        .unwrap();
+    actor.worker_active = observer.worker_active;
+    actor.history_warnings = observer.warnings("projection-failure");
+    actor.observer = Some(observer);
+    LoadedActor {
+        actor,
+        _server: server,
+    }
 }
 
 fn assert_presentation_warning(actor: &SessionActor) {
-    assert!(actor.history_snapshot == HistorySnapshot::default());
-    assert_eq!(actor.history_warnings[0], "existing replay warning");
-    assert!(actor.history_warnings[1].starts_with("Failed to build session transcript:"));
+    let observer = actor.observer.as_ref().unwrap();
+    assert!(observer.source().is_err());
+    assert!(actor
+        .history_warnings
+        .iter()
+        .any(|warning| warning.starts_with("Failed to build session transcript:")));
 }
 
-fn assert_preserved_fields(actor: &SessionActor, entries: &[(u64, SessionLogEntry)]) {
-    assert_eq!(actor.log_entries.as_deref(), Some(entries));
-    assert_eq!(actor.tokens_usage.as_ref().unwrap().context_tokens, 123);
-    assert_eq!(
-        actor.session_base.as_ref().unwrap().agent_name.as_deref(),
-        Some("plain")
-    );
+async fn assert_preserved_fields(actor: &SessionActor, entries: &[(u64, SessionLogEntry)]) {
+    let observer = actor.observer.as_ref().unwrap();
+    assert_eq!(observer.materialize_entries().await.unwrap(), entries);
+    assert_eq!(observer.base.agent_name.as_deref(), Some("plain"));
 }
 
 #[tokio::test]
@@ -86,10 +147,10 @@ async fn projection_failure_preserves_pending_approval_and_worker_lease() {
         true,
     );
     let entries = loaded.entries.clone();
-    let actor = actor_after_load(loaded);
+    let actor = actor_after_load(loaded).await;
     assert!(matches!(actor.state, SessionState::AwaitingApproval { .. }));
     assert!(actor.worker_active);
-    assert_preserved_fields(&actor, &entries);
+    assert_preserved_fields(&actor, &entries).await;
     assert_presentation_warning(&actor);
 }
 
@@ -100,10 +161,10 @@ async fn projection_failure_preserves_durable_cancel() {
         false,
     );
     let entries = loaded.entries.clone();
-    let actor = actor_after_load(loaded);
+    let actor = actor_after_load(loaded).await;
     assert_eq!(actor.state, SessionState::Interrupted { cancel_seq: 4 });
     assert!(!actor.worker_active);
-    assert_preserved_fields(&actor, &entries);
+    assert_preserved_fields(&actor, &entries).await;
     assert_presentation_warning(&actor);
 }
 
@@ -129,10 +190,10 @@ async fn session_get_reports_how_the_last_turn_ended() {
             timestamp: None,
         },
     ));
-    let actor = actor_after_load(plain_session(Session::default(), entries, false));
+    let actor = actor_after_load(plain_session(Session::default(), entries, false)).await;
     // An idle state alone can't tell this turn from one that finished.
     assert_eq!(actor.state, SessionState::Idle);
-    let result = crate::ag_ui_rpc::session_get_result(&actor.session_info(), "nats");
+    let result = crate::ag_ui_rpc::session_get_result(&actor.session_info().await, "nats");
     assert_eq!(
         result["last_turn"],
         serde_json::json!({ "seq": 5, "outcome": "error", "message": "provider returned 500" })
@@ -178,7 +239,8 @@ async fn unclaimed_prompt_past_acquisition_timeout_reports_stalled() {
     let actor = actor_after_load(stalled_session(
         vec![(1, user_prompt_entry(None))],
         admitted_at,
-    ));
+    ))
+    .await;
     assert_eq!(
         actor.state,
         SessionState::Stalled {
@@ -186,7 +248,7 @@ async fn unclaimed_prompt_past_acquisition_timeout_reports_stalled() {
             reason: StallReason::Unclaimed
         }
     );
-    let result = crate::ag_ui_rpc::session_get_result(&actor.session_info(), "nats");
+    let result = crate::ag_ui_rpc::session_get_result(&actor.session_info().await, "nats");
     assert_eq!(
         result["state"],
         serde_json::json!({ "status": "stalled", "reason": "unclaimed", "prompt_seq": 1 })
@@ -202,7 +264,7 @@ async fn lease_over_a_pending_prompt_keeps_it_running() {
     let admitted_at = chrono::Utc::now() - chrono::Duration::hours(2);
     let mut loaded = stalled_session(vec![(1, user_prompt_entry(None))], admitted_at);
     loaded.worker_active = true;
-    let actor = actor_after_load(loaded);
+    let actor = actor_after_load(loaded).await;
     assert_eq!(actor.state, SessionState::Pending);
 }
 
@@ -215,7 +277,8 @@ async fn lost_worker_past_grace_reports_stalled() {
             (2, worker_entry(Some(written_at))),
         ],
         written_at,
-    ));
+    ))
+    .await;
     assert_eq!(
         actor.state,
         SessionState::Stalled {
@@ -231,7 +294,8 @@ async fn recent_worker_write_keeps_the_turn_running() {
     let actor = actor_after_load(stalled_session(
         vec![(1, user_prompt_entry(None)), (2, worker_entry(Some(now)))],
         now,
-    ));
+    ))
+    .await;
     assert_eq!(actor.state, SessionState::Pending);
 }
 
@@ -253,19 +317,21 @@ async fn approval_gate_is_not_a_stall() {
             ),
         ],
         admitted_at,
-    ));
+    ))
+    .await;
     assert!(matches!(actor.state, SessionState::AwaitingApproval { .. }));
 }
 
-#[test]
-fn failed_follow_keeps_derived_state_and_broadcasts_run_error() {
+#[tokio::test]
+async fn failed_follow_keeps_derived_state_and_broadcasts_run_error() {
     // The replica whose follow failed must report the stalled turn like any
     // other replica would, instead of caching idle (issue #2625).
     let admitted_at = chrono::Utc::now() - chrono::Duration::hours(2);
     let mut actor = actor_after_load(stalled_session(
         vec![(1, user_prompt_entry(None))],
         admitted_at,
-    ));
+    ))
+    .await;
     assert_eq!(
         actor.state,
         SessionState::Stalled {
@@ -283,10 +349,9 @@ fn failed_follow_keeps_derived_state_and_broadcasts_run_error() {
         sink: Arc::new(BroadcastEventSender::new(
             actor.broadcast_tx.clone(),
             MessageId::random(),
-            SessionEventContext::new(
-                Arc::new(ConfigLock::new(actor.actor_config.base_config.clone())),
-                HistorySnapshot::default(),
-            ),
+            SessionEventContext::new(Arc::new(ConfigLock::new(
+                actor.actor_config.base_config.clone(),
+            ))),
         )),
         thread_id: derive_thread_id(&actor.key.session),
         attachment_refs: Vec::new(),

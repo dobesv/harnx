@@ -110,3 +110,24 @@ fn a_later_edit_does_not_change_an_earlier_raw_compactions_archive() {
     let previous = before_compaction(&entries, 2, None).unwrap();
     assert_eq!(previous.entries, [message(1, "original")]);
 }
+
+#[test]
+fn archive_bounds_for_a_leading_compaction_start_at_the_marker() {
+    // A scan records bounds before the marker joins `raw`, so the first row
+    // being a compaction leaves an empty prefix.
+    let empty: [(u64, SessionLogEntry); 0] = [];
+    let bounds = archive_bounds(&empty, &empty, 1);
+    assert_eq!(
+        bounds,
+        ArchiveBounds {
+            compaction_seq: 1,
+            from_seq: 1,
+            earlier_compaction: None,
+        }
+    );
+    let entries = [compress(1)];
+    assert_eq!(
+        compaction_layout_from_bounds(&entries, bounds).unwrap(),
+        compaction_layout(&entries, &empty, 1).unwrap()
+    );
+}

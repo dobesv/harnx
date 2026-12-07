@@ -105,6 +105,40 @@ where
     .await
 }
 
+/// Same nonempty-orphan predicate as legacy open, without decoding history.
+/// A cohort claim ignores this probe and checks only for the session's own
+/// stream, as [`create_or_read_metadata`] does for every caller.
+pub(super) async fn ensure_observed_metadata_claim<F, Fut>(
+    store: &SessionMetadataStore,
+    session_id: &str,
+    initializer: &SessionInitializer,
+    prepare: F,
+) -> Result<SessionMetadataClaim>
+where
+    F: FnOnce(SessionInitializer) -> Fut,
+    Fut: Future<Output = Result<SessionInitializer>>,
+{
+    let key = initializer.session_key(session_id);
+    let probe = async {
+        let name = stream_name_for_session(&key);
+        match store.jetstream().get_stream(&name).await {
+            Ok(stream) => Ok(stream.cached_info().state.messages > 0),
+            Err(error) if stream_missing(&error.kind()) => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to inspect session stream '{name}'"))
+            }
+        }
+    };
+    Box::pin(create_or_read_metadata(
+        store,
+        session_id,
+        initializer,
+        probe,
+        prepare,
+    ))
+    .await
+}
+
 async fn create_or_read_metadata<F, Fut>(
     store: &SessionMetadataStore,
     session_id: &str,

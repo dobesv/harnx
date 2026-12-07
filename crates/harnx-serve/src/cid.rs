@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use harnx_core::cid_url::CidUrl;
 use http::{Method, StatusCode};
-use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, Response};
 use log::debug;
 
@@ -152,7 +151,7 @@ fn cid_blob_response(
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", CID_CONTENT_SECURITY_POLICY)
         .header(http::header::CACHE_CONTROL, cache_control)
-        .body(Full::new(body).boxed())?;
+        .body(crate::full_body(body))?;
     if let Some(etag) = etag {
         response.headers_mut().insert(
             http::header::ETAG,
@@ -210,6 +209,6 @@ fn cid_error_response(status: StatusCode, message: &str, protected: bool) -> Res
                 "no-store"
             },
         )
-        .body(Full::new(Bytes::copy_from_slice(message.as_bytes())).boxed())?;
+        .body(crate::full_body(Bytes::copy_from_slice(message.as_bytes())))?;
     Ok(response)
 }

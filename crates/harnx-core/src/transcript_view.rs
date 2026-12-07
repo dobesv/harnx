@@ -12,8 +12,13 @@
 
 use crate::compaction_summary::display_summary;
 use crate::session::SessionLogEntry;
-use crate::session_reconstruct::{active_context_window, apply_log_mutations_nats};
+use crate::session_reconstruct::apply_log_mutations_nats;
+mod layout;
 use anyhow::{bail, ensure, Result};
+pub use layout::{
+    archive_bounds, compaction_layout, compaction_layout_from_bounds, default_view_boundary,
+    raw_compaction_seq, validate_sequences, ArchiveBounds, CompactionLayout, ViewEntry,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 
@@ -98,12 +103,7 @@ pub fn before_compaction(
 }
 
 fn validate_log(entries: &[(u64, SessionLogEntry)]) -> Result<()> {
-    ensure!(
-        !entries.first().is_some_and(|(seq, _)| *seq == 0)
-            && entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
-        "session log sequences must be nonzero and strictly increasing"
-    );
-    Ok(())
+    validate_sequences(entries)
 }
 
 fn compaction_index(entries: &[(u64, SessionLogEntry)], seq: u64) -> Result<usize> {
@@ -119,7 +119,7 @@ fn compaction_index(entries: &[(u64, SessionLogEntry)], seq: u64) -> Result<usiz
 
 fn build_view(raw: &[(u64, SessionLogEntry)]) -> Result<TranscriptView> {
     let effective = apply_log_mutations_nats(raw)?;
-    let boundary = active_context_window(&effective).boundary_index();
+    let boundary = default_view_boundary(&effective);
     let compaction = boundary
         .and_then(|index| raw_compaction_seq(raw, effective[index].0))
         .map(|seq| build_marker(raw, seq))
@@ -139,40 +139,15 @@ fn build_marker(raw: &[(u64, SessionLogEntry)], compaction_seq: u64) -> Result<C
     // Resolve this prefix separately: later edits must not change the marker's
     // archive bounds or its link to the view that existed before compaction.
     let archived = apply_log_mutations_nats(&raw[..index])?;
-    let (from_seq, earlier_compaction) = archive_bounds(raw, &archived, compaction_seq);
+    let layout = compaction_layout(raw, &archived, compaction_seq)?;
     Ok(CompactionMarker {
         compaction_seq,
         summary: display_summary(prompt).to_owned(),
-        from_seq,
-        to_seq: compaction_seq - 1,
-        kept_count: kept_count::proven_count(compaction_seq, &raw[index + 1..]),
-        earlier_compaction,
+        from_seq: layout.from_seq,
+        to_seq: layout.to_seq,
+        kept_count: layout.kept_count,
+        earlier_compaction: layout.earlier_compaction,
     })
-}
-
-fn raw_compaction_seq(raw: &[(u64, SessionLogEntry)], seq: u64) -> Option<u64> {
-    // Multiple Compress replacements can share one mutation seq. That seq can't
-    // identify a unique archive, so don't expose it as a browse-back target.
-    let index = raw.binary_search_by_key(&seq, |(seq, _)| *seq).ok()?;
-    matches!(raw[index].1, SessionLogEntry::Compress { .. }).then_some(seq)
-}
-
-fn archive_bounds(
-    raw: &[(u64, SessionLogEntry)],
-    archived: &[(u64, SessionLogEntry)],
-    compaction_seq: u64,
-) -> (u64, Option<u64>) {
-    let window = active_context_window(archived);
-    let Some(index) = window.boundary_index() else {
-        return (raw[0].0, None);
-    };
-    if let Some(seq) = raw_compaction_seq(raw, archived[index].0) {
-        return (seq + 1, Some(seq));
-    }
-    // The edited boundary's seq can be newer than rows logically after it.
-    // Keep those rows in the archive range without inventing an ancestry link.
-    let from_seq = window.entries().iter().map(|(seq, _)| *seq).min();
-    (from_seq.unwrap_or(compaction_seq), None)
 }
 
 fn page_view(

@@ -1,4 +1,7 @@
 //! Exercise durable acknowledgement recovery without relying on a slow CI runner.
+#[path = "ack_recovery/observed_legacy.rs"]
+mod observed_legacy;
+
 use super::*;
 use futures_util::StreamExt;
 use harnx_runtime::nats_worker::{

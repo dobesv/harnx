@@ -187,7 +187,7 @@ archive has `from_seq > to_seq`. Optional `earlier_compaction` identifies the
 previous compaction. Optional `kept_count` is omitted when unknown; clients
 mustn't rely on it being present.
 
-Every live, attach, and lag-recovery snapshot is preceded immediately by:
+Every live, attach, and lag-recovery replacement starts with:
 
 ```json
 {
@@ -201,7 +201,23 @@ For a compacted session, replace `null` with the same `compaction` object as
 `session/get`; the following `MESSAGES_SNAPSHOT.messages` contains the same
 summary-first view. `null` clears stale compaction metadata after a session
 switch or rewind. `session/get` instead omits the field when uncompacted.
-Prompted attaches still omit the initial snapshot and metadata pair.
+Prompted attaches omit the **initial** snapshot and metadata pair. Live compaction
+and actual local broadcast lag can still replace history for a prompted
+subscriber. A durable poll, exhausted remote byte credits, or suspected advisory
+loss doesn't introduce a replacement. During a live replacement, outstanding
+text/step/tool/thinking lifecycles close after `session_compaction` and before
+`MESSAGES_SNAPSHOT`; the negotiated reasoning companion follows the snapshot.
+
+Snapshots keep the same SSE event and JSON schema. Server writes one event in
+bounded transport chunks; chunk boundaries aren't partial snapshots. Source
+loss or serialization failure after response commitment fails the body, rather
+than returning a valid-looking truncated snapshot. Disconnecting a subscriber
+stops its reads and output, not worker execution.
+
+Attach/follow uses payload-light history descriptors and refetches settled
+groups instead of retaining a second full transcript. Wake-up `/events` doesn't
+reconstruct history. See [observer resource model and measurements](../../../docs/development/observer-memory.md)
+for bounds, extra reads, and the standalone history endpoints outside this claim.
 
 `session_compacting_completed` retains `outcome` and optional `compaction_id`,
 and adds optional `summary`, `from_seq`, `to_seq`, and `compaction_seq` from

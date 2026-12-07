@@ -44,10 +44,15 @@ fn parse_frames(bytes: bytes::Bytes) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn wire_events(events: &mut broadcast::Receiver<Event>) -> Vec<serde_json::Value> {
+async fn wire_events(
+    events: &mut crate::local_events::LocalEventReceiver,
+) -> Vec<serde_json::Value> {
     let mut guard = crate::ag_ui_lifecycle::LiveStreamGuard::default();
-    let source = std::iter::once(boundary("RUN_STARTED"))
-        .chain(std::iter::from_fn(|| events.try_recv().ok()));
+    let mut source = vec![boundary("RUN_STARTED")];
+    while let Ok(event) = events.try_recv_async().await {
+        source.push(event);
+    }
+    let source = source.into_iter();
     let mut wire: Vec<_> = source
         .filter_map(|event| guard.frame_event(event))
         .flat_map(parse_frames)
@@ -107,13 +112,9 @@ async fn mid_turn_compaction_snapshot_precedes_resumed_stream_and_excludes_futur
         log_entry_count: 19,
         ..Default::default()
     });
-    let (sender, relay, mut events) = relay(config, key);
-    relay
-        .run(Box::pin(async move {
-            emit_round(sender.as_ref());
-        }))
-        .await;
-    let wire = wire_events(&mut events);
+    let (sender, mut events) = relay(config, key);
+    emit_round(sender.as_ref());
+    let wire = wire_events(&mut events).await;
     assert_order(&wire);
     let snapshot = &wire
         .iter()

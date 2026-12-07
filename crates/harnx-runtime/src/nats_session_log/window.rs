@@ -13,7 +13,7 @@ use harnx_core::session::SessionLogEntry;
 use std::ops::ControlFlow;
 use tokio::time::timeout;
 
-/// A single page reads at most this many records.
+/// A single page examines at most this many physical sequences, including holes.
 pub const SCAN_RECORD_LIMIT: usize = 1_000;
 
 /// A single page reads at most this many raw payload bytes. A single entry
@@ -49,6 +49,11 @@ struct ScannedEntry {
 }
 
 impl LogWindow {
+    /// Raw bytes decoded by this page; at most the byte budget plus one record.
+    pub fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
+    }
+
     /// Record a scanned entry. `capped` flips on when the byte cap is crossed
     /// while the requested range continues past this sequence.
     fn push(&mut self, scanned: ScannedEntry, range_end: u64) {
@@ -181,14 +186,14 @@ impl NatsSessionLog {
 
     /// Walk the inclusive range under the scan caps. Purged sequences are
     /// confirmed gaps, not errors, and still advance scan progress.
-    async fn scan_window(
+    pub(super) async fn scan_window(
         &self,
         stream: &jetstream::stream::Stream,
         range: ScanRange,
     ) -> Result<LogWindow> {
         let mut window = LogWindow::default();
-        for seq in range.start..=range.end {
-            if window.entries.len() >= SCAN_RECORD_LIMIT {
+        for (examined, seq) in (range.start..=range.end).enumerate() {
+            if examined >= SCAN_RECORD_LIMIT {
                 window.capped = true;
                 break;
             }
@@ -241,13 +246,30 @@ pub(super) async fn cohort_window_through(
     index_min: Option<u64>,
     index_max: Option<u64>,
 ) -> Result<Option<LogWindow>> {
-    let start = index_min.unwrap_or(1).max(1);
-    let end = index_max.unwrap_or(u64::MAX).min(tail);
+    let range = ScanRange {
+        start: index_min.unwrap_or(1),
+        end: index_max.unwrap_or(u64::MAX).min(tail),
+    };
+    cohort_window_admitting(js, loc, range, |_| Ok(())).await
+}
+
+/// [`cohort_window_through`] over `range` (entry numbers, `end` at most the
+/// tail), refusing the page when `admit` rejects any entry it would take.
+/// Observers use it to fail on an entry written under another incarnation
+/// instead of returning it.
+pub(super) async fn cohort_window_admitting(
+    js: &jetstream::Context,
+    loc: &CohortLocation,
+    range: ScanRange,
+    admit: impl Fn(&CohortEntry) -> Result<()>,
+) -> Result<Option<LogWindow>> {
+    let (start, end) = (range.start.max(1), range.end);
     if end < start {
         return Ok(Some(LogWindow::default()));
     }
     let mut window = LogWindow::default();
     let walked = cohort::walk(js, loc, start, end, |entry| {
+        admit(&entry)?;
         window.take_cohort_entry(loc, entry, end)
     })
     .await?;
@@ -262,13 +284,13 @@ pub(super) async fn cohort_window_through(
 }
 
 /// Inclusive durable-sequence range a scan should walk.
-struct ScanRange {
-    start: u64,
-    end: u64,
+pub(super) struct ScanRange {
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 /// Outcome of looking up one durable sequence during a scan.
-enum ScanFetch {
+pub(super) enum ScanFetch {
     Entry {
         sequence: u64,
         payload: Bytes,
@@ -277,16 +299,16 @@ enum ScanFetch {
     Missing,
 }
 
-async fn fetch_scan_entry(
+pub(super) async fn fetch_scan_entry(
     stream: &jetstream::stream::Stream,
     seq: u64,
     session_id: &str,
 ) -> Result<ScanFetch> {
     match timeout(READ_TIMEOUT, stream.get_raw_message(seq)).await {
-        Ok(Ok(raw)) => Ok(ScanFetch::Entry {
-            sequence: raw.sequence,
-            payload: raw.payload,
-        }),
+        Ok(Ok(raw)) => {
+            anyhow::ensure!(raw.sequence == seq, "Unexpected observer stream sequence: requested {seq}, got {}", raw.sequence);
+            Ok(ScanFetch::Entry { sequence: raw.sequence, payload: raw.payload })
+        },
         Ok(Err(error)) if error.kind() == LastRawMessageErrorKind::NoMessageFound => {
             Ok(ScanFetch::Missing)
         }
@@ -302,7 +324,11 @@ async fn fetch_scan_entry(
     }
 }
 
-fn window_entry(payload: &[u8], sequence: u64, session_id: &str) -> Result<SessionLogEntry> {
+pub(super) fn window_entry(
+    payload: &[u8],
+    sequence: u64,
+    session_id: &str,
+) -> Result<SessionLogEntry> {
     deserialize_entry(payload).with_context(|| {
         format!(
             "Failed to deserialize session log entry for session '{session_id}' \

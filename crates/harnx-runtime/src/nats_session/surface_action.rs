@@ -118,9 +118,9 @@ impl NatsSession {
         &self,
         submission: &SurfaceActionSubmission,
     ) -> Result<Option<SurfaceActionOutcome>> {
-        let entries = self.load_durable_entries().await?;
+        let read = self.read_surface_action(submission).await?;
         let accepted = match surfaces::existing_surface_action(
-            &entries,
+            &read.entries,
             &submission.surface_id,
             submission.publish_seq,
         ) {
@@ -220,10 +220,14 @@ impl NatsSession {
         if turn_text.trim().is_empty() {
             return Ok(());
         }
-        let entries = self.load_durable_entries().await?;
-        let already_delivered = entries
-            .iter()
-            .any(|(_, entry)| self_turn_row(entry, turn_text));
+        let already_delivered = if self.observer_admission.is_some() {
+            self.observed_turn_text_delivered(turn_text).await?
+        } else {
+            self.load_durable_entries()
+                .await?
+                .iter()
+                .any(|(_, entry)| self_turn_row(entry, turn_text))
+        };
         if already_delivered {
             return Ok(());
         }
@@ -252,8 +256,9 @@ impl NatsSession {
     ) -> Result<SurfaceActionOutcome> {
         let mut tool_summary: Option<String> = None;
         for _ in 0..surfaces::append_conflict_rounds() {
-            let entries = self.load_durable_entries().await?;
-            let declaration = match surfaces::validate_surface_submission(&entries, submission) {
+            let read = self.read_surface_action(submission).await?;
+            let declaration = match surfaces::validate_surface_submission(&read.entries, submission)
+            {
                 Ok(declaration) => declaration,
                 Err(outcome) => return Ok(outcome),
             };
@@ -281,7 +286,10 @@ impl NatsSession {
                 self.storage_key.clone(),
                 self.attachment_replicas,
             );
-            let expected_tail = entries.last().map_or(0, |(seq, _)| *seq);
+            if let Some(cut) = &read.cut {
+                cut.validate().await?;
+            }
+            let expected_tail = read.tail;
             match log
                 .append_fenced(&entry, expected_tail, &uuid::Uuid::new_v4().to_string())
                 .await?
@@ -383,7 +391,7 @@ fn idle_record_entry(
 /// A genuine user row carrying exactly this turn text — the signature that a
 /// `turn`-visibility action already delivered. Runtime-authored rows (hook
 /// context, timing) are context, not user prompts.
-fn self_turn_row(entry: &SessionLogEntry, turn_text: &str) -> bool {
+pub(super) fn self_turn_row(entry: &SessionLogEntry, turn_text: &str) -> bool {
     let SessionLogEntry::Message {
         id, role, content, ..
     } = entry
@@ -414,6 +422,15 @@ fn surface_action_recovery_timeout() -> std::time::Duration {
         .map(std::time::Duration::from_millis)
         .unwrap_or(CONTROL_RECOVERY_TIMEOUT)
 }
+
+#[cfg(test)]
+mod cohort_submit_tests;
+
+#[cfg(test)]
+mod observed_submit_tests;
+
+#[cfg(test)]
+mod observed_tests;
 
 #[cfg(test)]
 mod tests {

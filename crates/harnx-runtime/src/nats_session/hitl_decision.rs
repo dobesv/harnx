@@ -75,6 +75,9 @@ impl NatsSession {
         approved: bool,
         note: Option<String>,
     ) -> Result<HitlDecisionOutcome> {
+        if self.observer_admission.is_some() {
+            return self.decide_observed_hitl(reference, approved, note).await;
+        }
         let entries = self.load_durable_entries().await?;
         let Some((prompt_seq, prompt_id)) = self.hitl_invocation_root(reference, &entries).await?
         else {
@@ -172,6 +175,11 @@ impl NatsSession {
         approved: bool,
         note: Option<String>,
     ) -> Result<bool> {
+        if self.observer_admission.is_some() {
+            return self
+                .decide_observed_hitl_legacy(tool_call_id, approved, note)
+                .await;
+        }
         let intent = HitlApprovalIntent {
             tool_call_id,
             approved,

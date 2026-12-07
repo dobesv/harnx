@@ -39,7 +39,7 @@ pub(crate) async fn create_record(js: &Context, metadata: &SessionMetadata) {
 
 /// Overwrite a session's record, as a delete and re-create or a deletion
 /// cascade would leave it.
-pub(super) async fn put_record(js: &Context, metadata: &SessionMetadata) {
+pub(crate) async fn put_record(js: &Context, metadata: &SessionMetadata) {
     let store = SessionMetadataStore::ensure(js, 1).await.unwrap();
     store
         .kv_store()
@@ -54,7 +54,7 @@ pub(super) async fn put_record(js: &Context, metadata: &SessionMetadata) {
 /// `metadata` carrying `location`. A location minted for another day comes
 /// with a record created that day, as a session created again would have,
 /// so the location still belongs to the session.
-pub(super) fn with_location(
+pub(crate) fn with_location(
     metadata: &SessionMetadata,
     location: &CohortLocation,
 ) -> SessionMetadata {
@@ -70,7 +70,7 @@ pub(super) fn with_location(
     changed
 }
 
-pub(super) fn location_in(metadata: &SessionMetadata) -> CohortLocation {
+pub(crate) fn location_in(metadata: &SessionMetadata) -> CohortLocation {
     crate::nats_session_metadata::session_log_location(metadata)
         .unwrap()
         .unwrap()
@@ -81,7 +81,7 @@ pub(crate) async fn cohort_log(js: &Context, agent: &str, id: &str) -> NatsSessi
     NatsSessionLog::for_agent(js.clone(), agent, id).with_replicas(1)
 }
 
-pub(super) async fn location_of(js: &Context, log: &NatsSessionLog) -> CohortLocation {
+pub(crate) async fn location_of(js: &Context, log: &NatsSessionLog) -> CohortLocation {
     match resolve(js, log.storage_key(), Freshness::Fresh)
         .await
         .unwrap()
@@ -178,7 +178,7 @@ pub(super) async fn tail_message_id(js: &Context, location: &CohortLocation) -> 
 
 /// `old` after the session is deleted and created again on the same day:
 /// the same stream and prefix under a new incarnation.
-pub(super) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
+pub(crate) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
     let mut new = old.clone();
     new.incarnation = uuid::Uuid::new_v4().simple().to_string();
     new
@@ -186,14 +186,14 @@ pub(super) fn another_incarnation(old: &CohortLocation) -> CohortLocation {
 
 /// Delete the session and create it again at `new`, as another process
 /// would: purge the prefix, then point the record at `new`.
-pub(super) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: &CohortLocation) {
+pub(crate) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: &CohortLocation) {
     purge(js, new).await;
     put_record(js, &with_location(metadata, new)).await;
 }
 
 /// Remove every entry under `location`'s prefix, as deleting the session
 /// does.
-pub(super) async fn purge(js: &Context, location: &CohortLocation) {
+pub(crate) async fn purge(js: &Context, location: &CohortLocation) {
     js.get_stream(&location.stream)
         .await
         .unwrap()

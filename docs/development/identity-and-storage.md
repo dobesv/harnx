@@ -112,6 +112,24 @@ reserved via `create_or_read_session_metadata` — live in
   `user_id` equality: prompt scope requires the stored owner to be among the
   caller's `CallerView::users` (aliases included), admin scope reaches any
   existing session, and groups/roles grant scope — never ownership.
+- **Guard-to-actor incarnation binding**: When `guard_session_request` authorizes
+  an existing record, it attaches `AuthorizedIncarnation(record.metadata.created_at)`
+  to the request (deferred creates carry `None`). Guarded `session/get`
+  (`crates/harnx-serve/src/ag_ui_rpc.rs::handle_get`) and AG-UI SSE `POST` runs
+  (`crates/harnx-serve/src/ag_ui/actor_calls.rs::attach_for_run`) verify
+  `AuthorizedIncarnation::admits(authorized, attached)` against
+  `LocalObserver::incarnation()`, returning HTTP `503` (`INCARNATION_CHANGED`)
+  if the attached incarnation differs or is unconfirmed (including a same-owner
+  delete/recreate, which clears on retry). When `attach_for_run` carries `resume`
+  decisions, it attaches first via `subscribe_current`, routes decisions to that
+  same `SessionHandle` rather than re-looking up the key, resubscribes on that
+  handle (returning `503` if `handle.tx.is_closed()` so a retired actor's
+  `observer_error` doesn't become `500`), and only then drops the first
+  `UnsubscribeOnDrop` guard so subscriber count never hits zero and releases
+  external follow mid-handoff. Pinned by
+  `crates/harnx-serve/tests/it/access_sessions/incarnation.rs`,
+  `crates/harnx-serve/src/nats_session_claim_tests/guard_incarnation.rs`, and
+  `crates/harnx-serve/src/ag_ui_tests/resume_handoff.rs`.
 
 A `SESSION_` JetStream stream must never exist before canonical metadata does
 (`sessions/<storage_key>/meta` in `harnx_sessions`). The stream name is
@@ -157,9 +175,11 @@ cannot claim a partially deleted ID, and re-running `harnx delete session` or
 retention GC can finish the job. A deletion that saw no canonical record at
 start skips the final purge, so it never removes a record a later creator
 wrote. The reorder protects the canonical key only while the owner record
-remains; it does not fence later incarnations of a reused ID — media, plans,
-live actors and streams from the previous session are not
-incarnation-checked.
+remains; it does not fence later incarnations of a reused ID in storage —
+media, plans, raw transcript streams, in-flight workers, deferred creates,
+key-only RPCs, and live NATS advisories before an open stream's next durable cut
+check are not incarnation-fenced (actors, observers, and guarded `session/get`
+/ AG-UI SSE runs are, as noted above).
 
 ### Canonical `cid:` URL scheme
 

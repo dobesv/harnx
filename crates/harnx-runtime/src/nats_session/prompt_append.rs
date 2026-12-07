@@ -38,6 +38,11 @@ impl NatsSession {
         message_id: &str,
         steered: bool,
     ) -> Result<u64> {
+        if self.observer_admission.is_some() {
+            return self
+                .append_observer_prompt(log, entry, message_id, steered)
+                .await;
+        }
         let mut entries = log.load_events_latest_async().await?;
         let mut tail = entries.last().map_or(0, |(seq, _)| *seq);
         for _ in 0..16 {

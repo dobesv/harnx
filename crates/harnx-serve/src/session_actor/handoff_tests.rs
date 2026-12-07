@@ -361,7 +361,7 @@ fn provider_handoff_result(requested: Option<&str>) -> harnx_runtime::LoopResult
 }
 
 fn assert_provider_dispatch(
-    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    events: &mut crate::local_events::LocalEventReceiver,
     registry: &SessionMap,
     requested: Option<&str>,
     conflicting_owner: bool,
@@ -492,7 +492,7 @@ async fn assert_requested_collision(
 fn assert_reserved_handoff_committed(
     actor: &SessionActor,
     registry: &SessionMap,
-    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    events: &mut crate::local_events::LocalEventReceiver,
     id: &str,
 ) {
     let mut committed = None;
