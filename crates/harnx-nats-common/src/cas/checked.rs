@@ -53,26 +53,10 @@ where
                     kv::UpdateErrorKind::TimedOut | kv::UpdateErrorKind::Other
                 ) =>
             {
-                // A follower may not have applied the write whose ack was lost,
-                // and would report the old revision as current.
-                let entry = timeout_at(
-                    deadline,
-                    crate::recovery::read(|| crate::leader_reads::entry(store, &key)),
-                )
-                .await
-                .map_err(|error| {
-                    update_error(kv::UpdateError::with_source(
-                        kv::UpdateErrorKind::TimedOut,
-                        error,
-                    ))
-                })?
-                .map_err(|error| {
-                    update_error(kv::UpdateError::with_source(
-                        kv::UpdateErrorKind::Other,
-                        format!("{error:#}"),
-                    ))
-                })?;
-                let Some(entry) = entry else {
+                let Some(entry) = read_back(store, &key, deadline)
+                    .await
+                    .map_err(update_error)?
+                else {
                     return Err(update_error(error));
                 };
                 if confirms_update(&entry, &value, revision) {
@@ -84,11 +68,39 @@ where
                     // invites recomputing and applying the logical mutation.
                     return Err(update_error(error));
                 }
+                if Instant::now() + RESEND_DELAY >= deadline {
+                    // No time left for another publish and its read-back.
+                    // Report what `timeout_at` would: a bare timeout. Chaining
+                    // `error` would expose typed causes (e.g. a size rejection)
+                    // that callers classify as durable, changing how an
+                    // exhausted resend loop is handled.
+                    return Err(update_error(kv::UpdateError::with_source(
+                        kv::UpdateErrorKind::TimedOut,
+                        format!("resend deadline reached; last attempt: {error}"),
+                    )));
+                }
                 tokio::time::sleep(RESEND_DELAY).await;
             }
             Err(error) => return Err(update_error(error)),
         }
     }
+}
+
+/// Leader read of `key` after an ambiguous write: a follower may not have
+/// applied the write whose ack was lost, and would report the old revision
+/// as current.
+async fn read_back(
+    store: &kv::Store,
+    key: &str,
+    deadline: Instant,
+) -> Result<Option<kv::Entry>, kv::UpdateError> {
+    timeout_at(
+        deadline,
+        crate::recovery::read(|| crate::leader_reads::entry(store, key)),
+    )
+    .await
+    .map_err(|error| kv::UpdateError::with_source(kv::UpdateErrorKind::TimedOut, error))?
+    .map_err(|error| kv::UpdateError::with_source(kv::UpdateErrorKind::Other, format!("{error:#}")))
 }
 
 fn confirms_update(entry: &kv::Entry, value: &Bytes, previous_revision: u64) -> bool {
