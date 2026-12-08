@@ -15,7 +15,7 @@ async fn append_texts(log: &NatsSessionLog, texts: &[&str]) {
 }
 
 /// The follower's next entry, decoded, with its number.
-async fn next_entry(follower: &mut Follower) -> (u64, SessionLogEntry) {
+pub(super) async fn next_entry(follower: &mut Follower) -> (u64, SessionLogEntry) {
     let followed = tokio::time::timeout(NEXT_WITHIN, follower.next())
         .await
         .expect("the follower delivers within the timeout")
@@ -76,14 +76,20 @@ async fn a_cohort_follower_sees_only_its_own_session() {
     assert_eq!(next_entry(&mut follower).await, (3, user("a3")));
 }
 
+/// The other session's entries put each of the first's entry numbers at a
+/// different stream sequence, so a follower that took the cursor for a
+/// stream sequence would start in the wrong place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cohort_follower_resumes_after_an_entry_number() {
     let Some((_server, js)) = broker().await else {
         return;
     };
-    let log = cohort_log(&js, AGENT, &new_id()).await;
-    append_texts(&log, &["e1", "e2", "e3", "e4"]).await;
-    let mut follower = log.follow_after(&js.client(), 2).await.unwrap();
+    let (first, second) = two_sessions(&js).await;
+    append_texts(&second, &["b1", "b2"]).await;
+    append_texts(&first, &["e1", "e2"]).await;
+    append_texts(&second, &["b3"]).await;
+    append_texts(&first, &["e3", "e4"]).await;
+    let mut follower = first.follow_after(&js.client(), 2).await.unwrap();
     assert_eq!(next_entry(&mut follower).await, (3, user("e3")));
     assert_eq!(next_entry(&mut follower).await, (4, user("e4")));
 }
@@ -160,21 +166,39 @@ async fn a_cohort_follower_ends_at_an_entry_not_above_the_last() {
     assert_ends_with(&mut follower, "is not above the last one delivered").await;
 }
 
-/// A new session's follower starts on an empty log, so the first entry of a
-/// log started again is numbered above the last one delivered; its message
-/// id still names another incarnation.
+/// How long a test waits to be sure the follower delivers nothing more.
+pub(super) const NOTHING_WITHIN: Duration = Duration::from_millis(500);
+
+/// A session created again gets a prefix of its own, so a follower opened
+/// before the re-creation keeps following the old prefix and never reaches
+/// the new incarnation's entries, even one numbered above the last it
+/// delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cohort_follower_ends_at_an_entry_of_another_incarnation() {
+async fn a_cohort_follower_does_not_see_a_session_created_again() {
     let Some((_server, js)) = broker().await else {
         return;
     };
-    let log = cohort_log(&js, AGENT, &new_id()).await;
+    let id = new_id();
+    let metadata = record(AGENT, &id, SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
     log.ensure_log_async().await.unwrap();
-    let (mut follower, old) = follow_then_purge(&js, &log, 0).await;
-    let new = another_incarnation(&old);
-    let message_id = new.message_id(log.storage_key(), "restart");
-    store_directly(&js, &new, 1, &message_id, &user("again")).await;
-    assert_ends_with(&mut follower, "another incarnation").await;
+    let mut follower = log.follow_after(&js.client(), 0).await.unwrap();
+
+    let old = location_in(&metadata);
+    re_create_with(&js, &metadata, &user("created again")).await;
+    let message_id = old.message_id(log.storage_key(), "old");
+    store_directly(&js, &old, 1, &message_id, &user("old")).await;
+
+    // The new incarnation's entry is earlier in the stream, so a follower
+    // that took it would have delivered it first.
+    assert_eq!(next_entry(&mut follower).await, (1, user("old")));
+    let next = tokio::time::timeout(NOTHING_WITHIN, follower.next()).await;
+    assert!(
+        next.is_err(),
+        "the follower delivered past the old prefix: {:?}",
+        next.map(|answer| answer.map(|entry| entry.map(|followed| followed.number)))
+    );
 }
 
 /// A follower opens the log where the record puts it now, not where this

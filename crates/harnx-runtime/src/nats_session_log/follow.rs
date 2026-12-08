@@ -17,7 +17,6 @@ use super::location::{resolve, Freshness, LogLocation};
 use super::NatsSessionLog;
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, Result};
-use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::consumer::{
     push::{Ordered, OrderedConfig},
     DeliverPolicy,
@@ -47,13 +46,11 @@ pub(crate) struct Follower {
 enum Numbering {
     /// A legacy log's entry number is its stream sequence.
     StreamSequence,
-    /// A cohort entry's number is the last token of its subject, under
-    /// `location`'s prefix. `incarnation` is how the message ids of entries
-    /// appended under that location begin.
-    Subject {
-        location: CohortLocation,
-        incarnation: String,
-    },
+    /// A cohort entry's number is the last token of its subject, under the
+    /// location's prefix. A session created again gets a prefix of its own,
+    /// so every subject under this one belongs to the location's
+    /// incarnation.
+    Subject(CohortLocation),
 }
 
 impl NatsSessionLog {
@@ -67,20 +64,22 @@ impl NatsSessionLog {
     /// starts after entry `after`, which must still be there, or at the
     /// start of the prefix for 0.
     ///
-    /// A cohort follower ends with an error at an entry appended under
-    /// another incarnation of the session than the one it opened: the log
-    /// was started again. It also ends with an error at an entry numbered no
-    /// higher than the last one it delivered. That is a log started again
-    /// or a replay, and the follower cannot tell which: async-nats recreates
-    /// an ordered consumer from the last stream sequence it delivered, or
-    /// from the start of the filter when it has delivered nothing, whatever
-    /// start it was configured with.
+    /// A cohort follower stays on the prefix it opened, so it never sees a
+    /// session created again, which gets a prefix of its own. It ends with
+    /// an error at an entry numbered no higher than the last one it
+    /// delivered: the prefix was emptied behind the record's back and
+    /// written again, or the consumer replayed it, and the follower cannot
+    /// tell which. async-nats recreates an ordered consumer from the last
+    /// stream sequence it delivered, or from the start of the filter when it
+    /// has delivered nothing, whatever start it was configured with.
     ///
-    /// A follower opened again from an entry number alone cannot tell a log
-    /// created again from the old one once the new log reaches that number:
-    /// it resumes inside the new log and misses its earlier entries. A
-    /// watcher that must survive a re-creation needs the incarnation carried
-    /// with its cursor; nothing deletes a cohort log yet.
+    /// A follower opened again from an entry number follows whatever
+    /// location the record names by then. After the session is created
+    /// again that is the new incarnation's prefix: opening fails while the
+    /// new log is shorter than that number, and once it is not, the
+    /// follower resumes inside the new log and misses its earlier entries.
+    /// A watcher that must survive a re-creation needs the incarnation
+    /// carried with its cursor; nothing deletes a cohort log yet.
     pub(crate) async fn follow_after(
         &self,
         client: &async_nats::Client,
@@ -146,13 +145,9 @@ impl NatsSessionLog {
         let stream = cohort::open_stream(&self.jetstream, &location).await?;
         let messages =
             follow_on(&stream, client, location.entries_filter(), deliver_policy).await?;
-        let incarnation = location.message_id(&self.session_id, "");
         Ok(Follower {
             messages,
-            numbering: Numbering::Subject {
-                location,
-                incarnation,
-            },
+            numbering: Numbering::Subject(location),
             last: after,
             ended: false,
         })
@@ -185,9 +180,11 @@ async fn follow_on<I>(
 impl Follower {
     /// The next entry, waiting for one to be appended. An error from the
     /// consumer is passed on; the caller decides whether to follow again.
-    /// A message the follower can't take, such as the first entry of a log
-    /// started again or an entry replayed, is the last answer: what follows
-    /// it belongs to another log or repeats this one.
+    /// A message the follower can't take, such as an entry numbered no
+    /// higher than the last one delivered, is the last answer: the prefix
+    /// was emptied behind the record's back and written again, or the
+    /// consumer replayed it, and either way what follows repeats numbers
+    /// already delivered.
     pub(crate) async fn next(&mut self) -> Option<Result<Followed>> {
         if self.ended {
             return None;
@@ -209,20 +206,16 @@ impl Follower {
 }
 
 impl Numbering {
-    /// The number of `message`. A cohort entry must belong to the
-    /// incarnation the follower opened and be numbered above `last`, the
-    /// entry delivered before it; a legacy stream's sequences only ever
-    /// rise.
+    /// The number of `message`. A cohort entry must be numbered above
+    /// `last`, the entry delivered before it; a legacy stream's sequences
+    /// only ever rise.
     fn number(&self, message: &async_nats::jetstream::Message, last: u64) -> Result<u64> {
         match self {
             Self::StreamSequence => Ok(message
                 .info()
                 .map_err(|error| anyhow!("{error}"))?
                 .stream_sequence),
-            Self::Subject {
-                location,
-                incarnation,
-            } => {
+            Self::Subject(location) => {
                 let subject = message.subject.as_str();
                 let number = location.entry_number(subject).ok_or_else(|| {
                     anyhow!(
@@ -230,17 +223,6 @@ impl Numbering {
                         location.prefix
                     )
                 })?;
-                let message_id = message
-                    .headers
-                    .as_ref()
-                    .and_then(|headers| headers.get(NATS_MESSAGE_ID))
-                    .map(|id| id.as_str());
-                if cohort::of_another_incarnation(incarnation, message_id) {
-                    return Err(anyhow!(
-                        "Session log '{}' was started again: entry {number} was appended under another incarnation of the session",
-                        location.prefix
-                    ));
-                }
                 if number <= last {
                     return Err(anyhow!(
                         "Session log '{}': entry {number} is not above the last one delivered, {last}; the log was started again or the consumer replayed it",

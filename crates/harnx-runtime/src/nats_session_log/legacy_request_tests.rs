@@ -5,6 +5,7 @@
 use super::cohort_test_support::*;
 use super::fenced_tests::user;
 use super::*;
+use crate::nats_admin::stream_missing;
 use crate::session_log_layout::SessionLogLayout;
 use futures_util::StreamExt;
 use std::future::Future;
@@ -237,4 +238,95 @@ async fn legacy_logs_make_the_requests_they_always_made() {
             "ensure_log"
         );
     }
+}
+
+/// A claim asks whether the session's own stream exists with one lookup,
+/// whatever the answer, and asking never creates the stream, even through a
+/// handle that could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_for_the_own_stream_is_one_lookup_that_creates_nothing() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let mut observer = Observer::start(server.url(), js.client()).await;
+    let (existing, _) = legacy_log(&js, &mut observer, false).await;
+    assert_eq!(
+        observer
+            .requests_of(&existing, async {
+                assert!(existing.own_stream_exists().await?);
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO]),
+        "an existing stream"
+    );
+    let missing = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+    assert_eq!(
+        observer
+            .requests_of(&missing, async {
+                assert!(!missing.own_stream_exists().await?);
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO]),
+        "a missing stream"
+    );
+    let error = js
+        .get_stream(stream_name_for_session(missing.storage_key()))
+        .await
+        .expect_err("asking created the stream");
+    assert!(stream_missing(&error.kind()), "{error:?}");
+}
+
+/// A claim that tolerates an empty stream of its own asks whether the stream
+/// holds a message, with the same single lookup and the same promise that
+/// asking creates nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_whether_the_own_stream_holds_entries_is_one_lookup_that_creates_nothing() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let mut observer = Observer::start(server.url(), js.client()).await;
+    let empty = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+    // Measured only so the observer has read the setup's requests before the
+    // lookup under test.
+    observer.requests_of(&empty, empty.ensure_log_async()).await;
+    assert_eq!(
+        observer
+            .requests_of(&empty, async {
+                assert!(empty.own_stream_exists().await?);
+                assert!(!empty.own_stream_holds_entries().await?);
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO, INFO]),
+        "an empty stream"
+    );
+    let (written, _) = legacy_log(&js, &mut observer, true).await;
+    assert_eq!(
+        observer
+            .requests_of(&written, async {
+                assert!(written.own_stream_holds_entries().await?);
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO]),
+        "a stream with an entry"
+    );
+    let missing = NatsSessionLog::new_with_replicas(js.clone(), new_id(), 1);
+    assert_eq!(
+        observer
+            .requests_of(&missing, async {
+                assert!(!missing.own_stream_holds_entries().await?);
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO]),
+        "a missing stream"
+    );
+    let error = js
+        .get_stream(stream_name_for_session(missing.storage_key()))
+        .await
+        .expect_err("asking created the stream");
+    assert!(stream_missing(&error.kind()), "{error:?}");
 }

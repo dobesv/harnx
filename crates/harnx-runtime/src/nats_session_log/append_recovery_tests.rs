@@ -1,6 +1,6 @@
 //! A cohort append that can't tell from the tail alone what happened: its
 //! own entry behind a newer one, a refusal that arrives before the winner is
-//! visible, and a tail written under a newer incarnation of the session.
+//! visible, and a session created again under a newer incarnation.
 
 use super::cohort_test_support::*;
 use super::fenced_tests::user;
@@ -59,9 +59,10 @@ async fn the_largest_expected_entry_is_a_conflict() {
     ));
 }
 
-/// The session was deleted and created again on the same day: same stream
-/// and prefix, new incarnation, and another process has written entry 1.
-/// An append through the old cached location must use the new incarnation.
+/// The session was deleted and created again on the same day: same stream,
+/// new incarnation and prefix, the old prefix purged, and another process
+/// has written entry 1. An append through the old cached location must use
+/// the new incarnation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_after_a_same_day_re_creation_uses_the_new_incarnation() {
     let Some((_server, js)) = broker().await else {
@@ -78,7 +79,9 @@ async fn an_append_after_a_same_day_re_creation_uses_the_new_incarnation() {
             resolve(&js, &key, Freshness::Fresh).await.unwrap(),
             location::LogLocation::Cohort(old.clone())
         );
-        js.get_or_create_stream(old.stream_config(1)).await.unwrap();
+        js.get_or_create_stream(old.stream_config(1).unwrap())
+            .await
+            .unwrap();
 
         let new = another_incarnation(&old);
         re_create_at(&js, &metadata, &new).await;

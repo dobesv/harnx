@@ -91,21 +91,27 @@ Harnx automatically manages the following JetStream resources:
   at creation.
   Earlier stream names are not migrated; start fresh sessions after upgrading.
 - **Cohort streams (present, not yet used)**: `SESSIONS_<yyyymmdd>_<label>`
-  (Subjects: `slog.<yyyymmdd>.<label>.*.*`) holds the logs of one agent's
+  (Subjects: `slog.<yyyymmdd>.<label>.*.*.*`) holds the logs of one agent's
   sessions created on one UTC day. `<label>` is the agent name lowercased with
-  `/` replaced by `__`, or `inline` for a session with no agent. Each entry is
-  its own subject, `slog.<yyyymmdd>.<label>.<storage key>.<n>`, and its number
-  `n` is that last token, counting from 1 within the session. A session uses
-  this layout only when its metadata record carries the `dev.harnx.session_log`
-  extension naming the stream and prefix; a record without it is a
-  `SESSION_<sha256(id)>` session. Generic extension APIs cannot replace or
-  delete this namespace, and redacted HTTP session metadata omits it. Earlier
-  releases let clients write any namespace, so a stored location is used only
-  when it names the stream and prefix its own session would be given (that
-  session's storage key, agent label and creation date); any other is an
+  `/` replaced by `__`, or `inline` for a session with no agent. A session's
+  prefix is `slog.<yyyymmdd>.<label>.<storage key>.<incarnation>`, where
+  `<incarnation>` is a 32-character lowercase hex token minted with the
+  session's log location; a session deleted and created again gets a new
+  incarnation and so a new prefix. Each entry is its own subject,
+  `<prefix>.<n>`, and its number `n` is that last token, counting from 1
+  within the session. A session uses this layout only when its metadata record
+  carries the `dev.harnx.session_log` extension naming the stream and prefix;
+  a record without it is a `SESSION_<sha256(id)>` session. Generic extension
+  APIs cannot replace or delete this namespace, and redacted HTTP session
+  metadata omits it. Earlier releases let clients write any namespace, so a
+  stored location is used only when it names the stream and prefix its own
+  session would be given (that session's storage key, agent label and
+  creation date, with the prefix ending in the location's own incarnation,
+  which must be 32 lowercase hex characters as minted); any other is an
   error, never a fall back to the legacy stream. No released configuration
-  creates cohort sessions yet. The layout needs nats-server 2.15 or newer: appends are fenced
-  with `Nats-Expected-Last-Subject-Sequence-Subject` set to the wildcard
+  creates cohort sessions yet. The layout needs nats-server 2.15 or newer:
+  appends are fenced with
+  `Nats-Expected-Last-Subject-Sequence-Subject` set to the wildcard
   `<prefix>.*`, which nats-server 2.11 doesn't enforce reliably.
 - **A2A event stream**: `HARNX_A2A_TASK_EVENTS` (`a2a.tasks.>`) uses finite 128 MiB Limits/DiscardNew storage, configured replicas, checkpoint cleanup and coordinated session GC. No event TTL or silent eviction. See [A2A replica operations](../a2a-operations.md) for supported versions, budgets, permissions and rollout.
 - **Object Store**: `harnx_attachments` stores binary attachment payloads under

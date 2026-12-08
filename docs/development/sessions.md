@@ -121,18 +121,25 @@ session is legacy, and the release that starts creating cohort sessions must
 refuse to while a legacy stream exists for the storage key.
 
 The record is read again where a stale answer would do harm: before writing
-entry 1, before reporting a log as empty or its stream as missing, before
-refusing an append to a location marked closed, and before answering a page
-whose walk ended short of the tail it had just read. A read past the tail of a
-non-empty cohort log does not re-check, which keeps idle polls at one broker
-request. That is only correct
-if a session's location is replaced after its old prefix has been purged, so
-code that deletes or moves a cohort session must purge first.
+entry 1, before reporting a log as empty or its stream as missing, before a
+fenced append that finds its prefix empty where it expected entries reports a
+conflict, before refusing an append to a location marked closed, and before
+answering a page whose walk ended short of the tail it had just read. A read
+past the tail of a non-empty cohort log does not re-check, which keeps idle
+polls at one broker request. That is only correct if a session's location is
+replaced after its old prefix has been purged, so code that deletes or moves a
+cohort session must purge first.
 
-A cohort entry's message id starts with `<storage key>:<incarnation>:`. A
-session deleted and created again on the same day keeps its stream and prefix
-but gets a new incarnation, so an append that finds another incarnation's
-entry at the tail reads the record again before writing. A refused append
+A cohort entry's message id starts with `<storage key>:<incarnation>:`. Each
+incarnation of a session has a prefix of its own, ending in its incarnation, so
+a session deleted and created again on the same day never reads an earlier
+incarnation's entries as its own. Entries left under an earlier prefix belong
+to no record: they are orphans, and nothing removes them yet. A process whose
+cached location names an earlier incarnation keeps reading and appending there
+until that prefix is purged, and then finds it empty. A fenced append that
+finds its prefix empty where it expected entries, or another incarnation's
+entry at the tail, reads the record again before reporting a conflict, and
+retries at the location the record names if it has changed. A refused append
 reads the entry it tried to write and returns it when the message id is its
 own, so a retry after a lost ack finds its entry even after others have
 followed it.
@@ -165,11 +172,10 @@ a close as deleted only once this process has seen it or the prefix has been
 purged. The event sink stamps advisories' `after_seq` from
 `tail_number_async` and from the numbers the worker's appends return, so it is
 an entry number in both layouts. A cohort follower starts after an entry that
-must still exist (or at the start of the prefix for 0). It ends with an error
-at an entry appended under another incarnation of the session, and at one
-numbered no higher than the last it delivered, which is a log started again or
-a replay by a recreated consumer; the caller decides where to follow from next
-(see [NATS](nats.md#following-a-sessions-log)).
+must still exist (or at the start of the prefix for 0) and stays on that
+prefix. It ends with an error at an entry numbered no higher than the last it
+delivered; the caller decides where to follow from next (see
+[NATS](nats.md#following-a-sessions-log)).
 
 A required read (`load_events_latest_required_async`) of a cohort log fails
 when the record names a closed location or is gone, when the cohort stream is
@@ -181,11 +187,14 @@ no longer names counts as a change. That is the price of having no started
 mark: a prefix emptied behind the record's back, by an operator purge or by a
 cohort stream lost and created again by another session, reads as a new, empty
 log. A legacy stream's sequence counter shows that its entries were removed; a
-cohort prefix has nothing like it. The creation claim
-(`nats_session/metadata.rs::create_or_read_metadata`) closes the opposite gap:
-it answers `Orphaned` when entries already sit under the prefix a new cohort
-session would get, so a session created again never adopts entries no record
-names.
+cohort prefix has nothing like it. The opposite gap, a new session adopting
+entries no record names, can't open: a new prefix holds nothing until the
+session appends to it. So the creation claim
+(`nats_session/metadata.rs::create_or_read_metadata`) doesn't look under the
+prefix. It answers `Orphaned` for a cohort session only while the storage
+key's own `SESSION_<hash>` stream exists, even empty, without a record; it
+asks `NatsSessionLog::own_stream_exists`, which makes one lookup and never
+creates the stream.
 
 The worker appends the durable `HandoffCommitted` entry **before** emitting the advisory
 `SessionEvent::HandoffCommitted` (see `agent_loop.rs:979-1001`). This guarantees a live

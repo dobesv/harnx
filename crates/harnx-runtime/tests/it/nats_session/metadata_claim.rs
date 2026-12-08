@@ -1,7 +1,12 @@
 use super::{require_nextest, storage_key};
 use crate::common::{spawn_configured_nats_server, NatsServerHandle};
 use anyhow::{Context, Result};
-use async_nats::jetstream::{self, context::GetStreamErrorKind, stream, ErrorCode};
+use async_nats::jetstream::{
+    self,
+    context::GetStreamErrorKind,
+    stream::{self, LastRawMessageErrorKind},
+    ErrorCode,
+};
 use futures_util::{StreamExt, TryStreamExt};
 use harnx_core::{
     message::{MessageContent, MessageRole},
@@ -16,7 +21,7 @@ use harnx_runtime::{
         MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadataStore,
         SESSION_METADATA_BUCKET,
     },
-    session_log_layout::SessionLogLayout,
+    session_log_layout::{CohortLocation, SessionLogLayout},
     NatsSession, NatsSessionConfig, SessionActivationRoute,
 };
 use std::time::Duration;
@@ -385,11 +390,15 @@ fn cohort_initializer(agent: &str) -> Result<SessionInitializer> {
 
 /// Create a cohort session the way production does, write one entry, then
 /// remove its record: the entries are left under a prefix no record names.
-/// Returns the session's storage key.
+/// Returns the session's storage key and the location the entry is under.
 // qual:test_helper
-async fn orphan_cohort_entries(store: &SessionMetadataStore, agent: &str) -> Result<String> {
+async fn orphan_cohort_entries(
+    store: &SessionMetadataStore,
+    agent: &str,
+) -> Result<(String, CohortLocation)> {
     let metadata = SessionMetadata::new(SESSION_ID, cohort_initializer(agent)?);
     let key = metadata.storage_key();
+    let location = session_log_location(&metadata)?.context("a cohort record has a location")?;
     store
         .create(&metadata)
         .await?
@@ -406,25 +415,61 @@ async fn orphan_cohort_entries(store: &SessionMetadataStore, agent: &str) -> Res
     assert_eq!(log.append_event_async(&entry).await?, 1);
     store.kv_store().purge(metadata_key(&key)).await?;
     assert!(store.get(&key).await?.is_none());
-    Ok(key)
+    Ok((key, location))
+}
+
+/// The newest message stored under `location`'s prefix, read from the
+/// stream itself; `None` when the prefix or its stream holds nothing.
+// qual:test_helper
+async fn stored_under(
+    js: &jetstream::Context,
+    location: &CohortLocation,
+) -> Result<Option<jetstream::message::StreamMessage>> {
+    let stream = match js.get_stream(&location.stream).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(error.kind(), GetStreamErrorKind::JetStream(e)
+                if e.kind() == ErrorCode::STREAM_NOT_FOUND) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match stream
+        .get_last_raw_message_by_subject(&location.entries_filter())
+        .await
+    {
+        Ok(message) => Ok(Some(message)),
+        Err(error) if error.kind() == LastRawMessageErrorKind::NoMessageFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[tokio::test]
-async fn cohort_entries_without_a_record_are_an_orphan() -> Result<()> {
+async fn a_cohort_session_created_again_starts_empty() -> Result<()> {
     let Some(fixture) = ClaimFixture::start(None).await? else {
         return Ok(());
     };
-    let agent = "orphan-agent";
-    let key = orphan_cohort_entries(&fixture.store, agent).await?;
+    let agent = "re-created-agent";
+    let (key, first) = orphan_cohort_entries(&fixture.store, agent).await?;
 
     let outcome =
         create_or_read_session_metadata(&fixture.store, SESSION_ID, &cohort_initializer(agent)?)
             .await?;
-    assert!(
-        matches!(outcome, SessionMetadataClaim::Orphaned),
-        "{outcome:?}"
-    );
-    assert!(fixture.store.get(&key).await?.is_none());
+    let SessionMetadataClaim::Created(record) = outcome else {
+        panic!("entries no record names must not block a new incarnation: {outcome:?}");
+    };
+    assert_eq!(record.metadata.storage_key(), key);
+    let second = session_log_location(&record.metadata)?
+        .context("a cohort claim records the new session's location")?;
+    assert_ne!(second.prefix, first.prefix);
+    // This process's location cache still names the first incarnation, so a
+    // handle here would read it; the stream shows what each prefix holds.
+    assert!(stored_under(&fixture.js, &second).await?.is_none());
+    let kept = stored_under(&fixture.js, &first)
+        .await?
+        .context("the first incarnation's entry is left where it was")?;
+    assert_eq!(kept.subject.as_str(), first.entry_subject(1));
     Ok(())
 }
 
@@ -434,7 +479,7 @@ async fn a_legacy_claim_ignores_orphaned_cohort_entries() -> Result<()> {
         return Ok(());
     };
     let agent = "legacy-agent";
-    let key = orphan_cohort_entries(&fixture.store, agent).await?;
+    let (key, _) = orphan_cohort_entries(&fixture.store, agent).await?;
 
     let legacy = SessionInitializer::named(agent, Default::default());
     let outcome = create_or_read_session_metadata(&fixture.store, SESSION_ID, &legacy).await?;
@@ -447,24 +492,25 @@ async fn a_legacy_claim_ignores_orphaned_cohort_entries() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_cohort_claim_with_an_empty_prefix_is_created() -> Result<()> {
+async fn a_cohort_claim_creates_only_the_record() -> Result<()> {
     let Some(fixture) = ClaimFixture::start(None).await? else {
         return Ok(());
     };
     let initializer = cohort_initializer("fresh-agent")?;
     let outcome = create_or_read_session_metadata(&fixture.store, SESSION_ID, &initializer).await?;
     let SessionMetadataClaim::Created(record) = outcome else {
-        panic!("an empty prefix must not block the claim: {outcome:?}");
+        panic!("a cohort claim of a new session creates its record: {outcome:?}");
     };
-    let location = session_log_location(&record.metadata)?
-        .context("a cohort claim records the location it probed")?;
+    let location =
+        session_log_location(&record.metadata)?.context("a cohort claim records its location")?;
     let persisted = fixture
         .store
         .get(&record.metadata.storage_key())
         .await?
         .context("the claim created a record")?;
     assert_eq!(persisted.metadata, record.metadata);
-    // The probe reads; the log's stream is made when the log is opened.
+    // The claim writes only the record; the log's stream is made when the
+    // log is opened.
     assert!(fixture.js.get_stream(&location.stream).await.is_err());
     Ok(())
 }

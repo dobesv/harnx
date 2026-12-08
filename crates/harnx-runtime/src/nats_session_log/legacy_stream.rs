@@ -1,5 +1,6 @@
 //! Opening a legacy session's own `SESSION_<hash>` stream.
 
+use super::by_layout::off_stack;
 use super::{NatsSessionLog, DUPLICATE_WINDOW};
 use crate::nats_admin::stream_missing;
 use anyhow::{Context as _, Result};
@@ -55,6 +56,40 @@ impl NatsSessionLog {
                 None => anyhow::Error::new(error).context(self.open_failure()),
                 Some(replicas) => anyhow::Error::new(as_create_error(error))
                     .context(self.create_failure(replicas)),
+            }),
+        }
+    }
+
+    /// Whether the session's own `SESSION_<hash>` stream exists, from one
+    /// lookup. A creation claim asks before any record exists, so this
+    /// never reads the record, and never creates the stream whatever this
+    /// handle's replica count: a cohort session must never get one.
+    pub(crate) async fn own_stream_exists(&self) -> Result<bool> {
+        off_stack(|| async { Ok(self.own_stream_messages().await?.is_some()) }).await
+    }
+
+    /// Whether the session's own `SESSION_<hash>` stream holds a message,
+    /// from the same single lookup as [`Self::own_stream_exists`] and with
+    /// the same promises: no record read, no stream created, no history
+    /// decoded. A claim that tolerates an empty stream of its own asks this.
+    pub(crate) async fn own_stream_holds_entries(&self) -> Result<bool> {
+        off_stack(|| async {
+            Ok(self
+                .own_stream_messages()
+                .await?
+                .is_some_and(|held| held > 0))
+        })
+        .await
+    }
+
+    /// How many messages the session's own stream held when the lookup
+    /// answered, or `None` when there is no such stream.
+    async fn own_stream_messages(&self) -> Result<Option<u64>> {
+        match self.jetstream.get_stream(&self.stream_name).await {
+            Ok(stream) => Ok(Some(stream.cached_info().state.messages)),
+            Err(error) if stream_missing(&error.kind()) => Ok(None),
+            Err(error) => Err(error).with_context(|| {
+                format!("failed to inspect session stream '{}'", self.stream_name)
             }),
         }
     }

@@ -34,8 +34,8 @@ pub enum ObservedLog {
     Legacy {
         stream_created_at: time::OffsetDateTime,
     },
-    /// The session's prefix in a shared cohort stream. Entries appended under
-    /// another incarnation carry other message ids.
+    /// The session's prefix in a shared cohort stream. The prefix ends in
+    /// the incarnation, so a session created again is another prefix.
     Cohort {
         stream: String,
         prefix: String,

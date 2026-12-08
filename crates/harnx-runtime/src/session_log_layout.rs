@@ -1,5 +1,11 @@
 //! Naming for cohort session-log streams: one shared JetStream stream per agent
 //! per UTC creation day, with one subject per log entry.
+//!
+//! Entry `n` of a session's log is `slog.<yyyymmdd>.<label>.<storage key>.<incarnation>.<n>`.
+//! The incarnation is minted with the location, so a session deleted and
+//! created again on the same day writes under a prefix its earlier
+//! incarnation never used: whatever the old prefix still holds, a read, a
+//! tail or a consumer of the new one cannot see it.
 
 use anyhow::{bail, Result};
 use async_nats::jetstream::stream::{Config, RetentionPolicy, StorageType};
@@ -12,6 +18,12 @@ pub const AGENT_NAME_MAX_BYTES: usize = 100;
 
 const SUBJECT_ROOT: &str = "slog";
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+/// The length of `Uuid::simple`, which `mint` uses for the incarnation.
+const INCARNATION_LEN: usize = 32;
+/// The length of a cohort's date, `%Y%m%d`.
+const DATE_LEN: usize = 8;
+/// The tokens of a prefix that follow its cohort: storage key, incarnation.
+const SESSION_TOKENS: usize = 2;
 
 /// Which storage layout a session's log uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,12 +89,24 @@ impl std::fmt::Display for ForeignLocation {
 
 impl std::error::Error for ForeignLocation {}
 
-/// The stream and prefix `mint` gives a session.
+/// The stream `mint` gives a session, and the part of the prefix every
+/// incarnation of the session shares. The storage key must be one subject
+/// token: `stream_subjects` finds the cohort by counting tokens back from
+/// the end of the prefix, so a key with a dot would give a filter that
+/// misses every other session of the cohort, and a wildcard is no subject
+/// an entry can be published to.
 fn minted_names(
     agent: Option<&str>,
     storage_key: &str,
     created_at: DateTime<Utc>,
 ) -> Result<(String, String)> {
+    if storage_key.is_empty()
+        || !storage_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("storage key {storage_key:?} is not one subject token of [A-Za-z0-9_-]");
+    }
     let label = agent_label(agent)?;
     let date = created_at.format("%Y%m%d");
     Ok((
@@ -93,27 +117,47 @@ fn minted_names(
 
 impl CohortLocation {
     pub fn mint(agent: Option<&str>, storage_key: &str, created_at: DateTime<Utc>) -> Result<Self> {
-        let (stream, prefix) = minted_names(agent, storage_key, created_at)?;
+        let (stream, session) = minted_names(agent, storage_key, created_at)?;
+        let incarnation = uuid::Uuid::new_v4().simple().to_string();
         Ok(Self {
             stream,
-            prefix,
-            incarnation: uuid::Uuid::new_v4().simple().to_string(),
+            prefix: format!("{session}.{incarnation}"),
+            incarnation,
             closed: false,
         })
     }
 
-    /// Refuse this location unless `mint` gives the session these names:
-    /// the prefix ends in `storage_key`, and the stream and prefix carry the
-    /// label of the session's agent and the UTC date it was created. The
-    /// incarnation and `closed` may differ.
+    /// Refuse this location unless `mint` could have given the session
+    /// these names: the stream and prefix carry the label of the session's
+    /// agent and the UTC date it was created, and the prefix is the
+    /// session's own followed by this location's incarnation, which has the
+    /// shape `mint` gives it: 32 lowercase hex digits. Any other incarnation
+    /// could make the prefix's filter match every incarnation's subjects
+    /// (`*`) or none (`a.b`), and a prefix without its own incarnation could
+    /// hold another incarnation's entries. `closed` may differ.
     pub fn check_minted_for(
         &self,
         agent: Option<&str>,
         storage_key: &str,
         created_at: DateTime<Utc>,
     ) -> std::result::Result<(), ForeignLocation> {
+        let own_prefix = |session: &str| {
+            self.prefix
+                .strip_prefix(session)
+                .and_then(|rest| rest.strip_prefix('.'))
+                == Some(self.incarnation.as_str())
+        };
+        let minted_incarnation = self.incarnation.len() == INCARNATION_LEN
+            && self
+                .incarnation
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         match minted_names(agent, storage_key, created_at) {
-            Ok((stream, prefix)) if stream == self.stream && prefix == self.prefix => Ok(()),
+            Ok((stream, session))
+                if minted_incarnation && stream == self.stream && own_prefix(&session) =>
+            {
+                Ok(())
+            }
             _ => Err(ForeignLocation {
                 storage_key: storage_key.to_owned(),
                 stream: self.stream.clone(),
@@ -122,10 +166,48 @@ impl CohortLocation {
         }
     }
 
-    /// The subject filter that covers every session in the stream.
-    pub fn stream_subjects(&self) -> String {
-        let cohort = self.prefix.rsplit_once('.').map_or("", |(c, _)| c);
-        format!("{cohort}.*.*")
+    /// The subject filter that covers every incarnation of every session in
+    /// the stream: storage key, incarnation and entry number.
+    pub fn stream_subjects(&self) -> Result<String> {
+        Ok(format!("{}.*.*.*", self.cohort()?))
+    }
+
+    /// The cohort the stream is named for, `slog.<yyyymmdd>.<label>`, which
+    /// must be the prefix without its storage key and incarnation. The
+    /// stream's subject filter is built from this, never from the prefix
+    /// alone: a prefix a token short would name a cohort one level up, and a
+    /// stream created with that filter would take every agent's entries of
+    /// the day. `check_minted_for` refuses such a location when a record is
+    /// read; this refuses it wherever else one comes from.
+    fn cohort(&self) -> Result<String> {
+        let named = self
+            .stream
+            .strip_prefix(COHORT_STREAM_PREFIX)
+            .and_then(|name| name.split_once('_'))
+            .filter(|(date, label)| {
+                date.len() == DATE_LEN
+                    && date.bytes().all(|b| b.is_ascii_digit())
+                    && !label.is_empty()
+                    && label.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    })
+            })
+            .map(|(date, label)| format!("{SUBJECT_ROOT}.{date}.{label}"));
+        match named {
+            Some(cohort) if self.cohort_of_prefix() == Some(cohort.as_str()) => Ok(cohort),
+            _ => bail!(
+                "session log prefix '{}' is not in the cohort that stream '{}' is named for",
+                self.prefix,
+                self.stream
+            ),
+        }
+    }
+
+    /// The prefix without its storage key and incarnation.
+    fn cohort_of_prefix(&self) -> Option<&str> {
+        self.prefix
+            .rsplitn(SESSION_TOKENS + 1, '.')
+            .nth(SESSION_TOKENS)
     }
 
     pub fn entries_filter(&self) -> String {
@@ -149,19 +231,21 @@ impl CohortLocation {
         format!("{storage_key}:{}:{caller_id}", self.incarnation)
     }
 
-    pub fn stream_config(&self, replicas: usize) -> Config {
-        let cohort = self.prefix.rsplit_once('.').map_or("", |(c, _)| c);
-        Config {
+    /// The configuration the cohort stream is created with; an error for a
+    /// location whose prefix is outside the stream's cohort.
+    pub fn stream_config(&self, replicas: usize) -> Result<Config> {
+        let cohort = self.cohort()?;
+        Ok(Config {
             name: self.stream.clone(),
             description: Some(format!("Session logs for cohort {cohort}")),
-            subjects: vec![self.stream_subjects()],
+            subjects: vec![self.stream_subjects()?],
             retention: RetentionPolicy::Limits,
             storage: StorageType::File,
             duplicate_window: DUPLICATE_WINDOW,
             num_replicas: replicas,
             max_age: Duration::ZERO,
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -201,16 +285,14 @@ mod tests {
         let at = "2026-12-03T23:59:59Z".parse().unwrap();
         let loc = CohortLocation::mint(Some("pantheon/atlas"), "abc123", at).unwrap();
         assert_eq!(loc.stream, "SESSIONS_20261203_pantheon__atlas");
-        assert_eq!(loc.prefix, "slog.20261203.pantheon__atlas.abc123");
-        assert_eq!(loc.stream_subjects(), "slog.20261203.pantheon__atlas.*.*");
+        let prefix = format!("slog.20261203.pantheon__atlas.abc123.{}", loc.incarnation);
+        assert_eq!(loc.prefix, prefix);
         assert_eq!(
-            loc.entries_filter(),
-            "slog.20261203.pantheon__atlas.abc123.*"
+            loc.stream_subjects().unwrap(),
+            "slog.20261203.pantheon__atlas.*.*.*"
         );
-        assert_eq!(
-            loc.entry_subject(7),
-            "slog.20261203.pantheon__atlas.abc123.7"
-        );
+        assert_eq!(loc.entries_filter(), format!("{prefix}.*"));
+        assert_eq!(loc.entry_subject(7), format!("{prefix}.7"));
         assert!(!loc.incarnation.is_empty() && !loc.closed);
         assert_ne!(
             loc.incarnation,
@@ -224,15 +306,19 @@ mod tests {
     fn entry_number_accepts_only_this_prefix() {
         let loc =
             CohortLocation::mint(Some("a"), "k1", "2026-12-03T00:00:00Z".parse().unwrap()).unwrap();
-        assert_eq!(loc.entry_number("slog.20261203.a.k1.42"), Some(42));
+        let inc = &loc.incarnation;
+        assert_eq!(
+            loc.entry_number(&format!("slog.20261203.a.k1.{inc}.42")),
+            Some(42)
+        );
         for other in [
-            "slog.20261203.a.k2.42",
-            "slog.20261203.a.k1.x",
-            "slog.20261203.a.k1.0",
-            "slog.20261203.a.k1.42.1",
-            "slog.20261203.a.k1",
+            format!("slog.20261203.a.k2.{inc}.42"),
+            format!("slog.20261203.a.k1.{inc}.x"),
+            format!("slog.20261203.a.k1.{inc}.0"),
+            format!("slog.20261203.a.k1.{inc}.42.1"),
+            format!("slog.20261203.a.k1.{inc}"),
         ] {
-            assert_eq!(loc.entry_number(other), None, "{other}");
+            assert_eq!(loc.entry_number(&other), None, "{other}");
         }
     }
 
@@ -255,9 +341,9 @@ mod tests {
             "2026-12-03T10:00:00Z".parse().unwrap(),
         )
         .unwrap();
-        let cfg = loc.stream_config(3);
+        let cfg = loc.stream_config(3).unwrap();
         assert_eq!(cfg.name, loc.stream);
-        assert_eq!(cfg.subjects, vec![loc.stream_subjects()]);
+        assert_eq!(cfg.subjects, vec![loc.stream_subjects().unwrap()]);
         assert_eq!(cfg.retention, RetentionPolicy::Limits);
         assert_eq!(cfg.storage, StorageType::File);
         assert_eq!(cfg.duplicate_window, Duration::from_secs(120));
@@ -275,8 +361,14 @@ mod tests {
         assert!(check(&minted).is_ok());
         let mut closed = minted.clone();
         closed.closed = true;
-        closed.incarnation = "another".into();
-        assert!(check(&closed).is_ok(), "incarnation and closed may differ");
+        assert!(check(&closed).is_ok(), "closed may differ");
+        let mut another = minted.clone();
+        another.incarnation = "0123456789abcdef0123456789abcdef".into();
+        another.prefix = "slog.20261203.pantheon__atlas.k1.0123456789abcdef0123456789abcdef".into();
+        assert!(
+            check(&another).is_ok(),
+            "any incarnation goes with the prefix that ends in it"
+        );
 
         let other_session = CohortLocation::mint(Some("pantheon/atlas"), "k2", at).unwrap();
         let error = check(&other_session).unwrap_err();
@@ -293,7 +385,7 @@ mod tests {
             "the stream must match the prefix"
         );
         let mut other_day = minted.clone();
-        other_day.prefix = "slog.20261202.pantheon__atlas.k1".into();
+        other_day.prefix = format!("slog.20261202.pantheon__atlas.k1.{}", minted.incarnation);
         assert!(check(&other_day).is_err(), "the date must match the stream");
 
         let next_day = "2026-12-04T10:00:00Z".parse().unwrap();
@@ -303,8 +395,190 @@ mod tests {
         assert!(minted.check_minted_for(Some("other"), "k1", at).is_err());
         assert!(minted.check_minted_for(Some("bad.name"), "k1", at).is_err());
         let mut wildcard = minted.clone();
-        wildcard.prefix = "slog.20261203.pantheon__atlas.*".into();
+        wildcard.prefix = format!("slog.20261203.pantheon__atlas.*.{}", minted.incarnation);
         assert!(check(&wildcard).is_err());
+    }
+
+    #[test]
+    fn mint_puts_the_incarnation_at_the_end_of_the_prefix() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let loc = CohortLocation::mint(Some("pantheon/atlas"), "abc123", at).unwrap();
+        assert_eq!(
+            loc.prefix,
+            format!("slog.20261203.pantheon__atlas.abc123.{}", loc.incarnation)
+        );
+        assert_eq!(loc.incarnation.len(), 32);
+        let again = CohortLocation::mint(Some("pantheon/atlas"), "abc123", at).unwrap();
+        assert_ne!(loc.prefix, again.prefix);
+        assert_eq!(loc.stream, again.stream);
+    }
+
+    #[test]
+    fn stream_subjects_cover_every_incarnation_of_every_session() {
+        let loc = CohortLocation::mint(
+            Some("pantheon/atlas"),
+            "abc123",
+            "2026-12-03T10:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            loc.stream_subjects().unwrap(),
+            "slog.20261203.pantheon__atlas.*.*.*"
+        );
+    }
+
+    /// No stream is configured from a location whose prefix is outside the
+    /// cohort its stream is named for, whatever built the location: a
+    /// filter taken from such a prefix could cover other agents' sessions.
+    #[test]
+    fn a_stream_is_configured_only_for_the_cohort_it_is_named_for() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let minted = CohortLocation::mint(Some("pantheon/atlas"), "abc123", at).unwrap();
+        let inc = &minted.incarnation;
+        for prefix in [
+            // A token short: its filter would be every agent's of the day.
+            format!("slog.20261203.abc123.{inc}"),
+            format!("slog.abc123.{inc}"),
+            format!("abc123.{inc}"),
+            inc.clone(),
+            String::new(),
+            // A token long, another agent, another day, a wildcard label.
+            format!("slog.20261203.pantheon__atlas.extra.abc123.{inc}"),
+            format!("slog.20261203.other.abc123.{inc}"),
+            format!("slog.20261202.pantheon__atlas.abc123.{inc}"),
+            format!("slog.20261203.*.abc123.{inc}"),
+            format!("other.20261203.pantheon__atlas.abc123.{inc}"),
+        ] {
+            let mut loc = minted.clone();
+            loc.prefix = prefix.clone();
+            assert!(loc.stream_config(1).is_err(), "{prefix:?}");
+            assert!(loc.stream_subjects().is_err(), "{prefix:?}");
+        }
+        for (stream, prefix) in [
+            (
+                "SESSIONS_20261203_*",
+                format!("slog.20261203.*.abc123.{inc}"),
+            ),
+            (
+                "SESSIONS_20261203_a.b",
+                format!("slog.20261203.a.b.abc123.{inc}"),
+            ),
+            ("SESSIONS_20261203_", format!("slog.20261203..abc123.{inc}")),
+            ("SESSIONS_2026_x", format!("slog.2026.x.abc123.{inc}")),
+            ("OTHER_20261203_x", format!("slog.20261203.x.abc123.{inc}")),
+        ] {
+            let mut loc = minted.clone();
+            loc.stream = stream.into();
+            loc.prefix = prefix;
+            assert!(loc.stream_config(1).is_err(), "{stream:?}");
+        }
+    }
+
+    #[test]
+    fn a_location_whose_prefix_names_another_incarnation_is_foreign() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let minted = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        let other = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        let check = |loc: &CohortLocation| loc.check_minted_for(Some("pantheon/atlas"), "k1", at);
+
+        let mut new_incarnation_old_prefix = minted.clone();
+        new_incarnation_old_prefix.incarnation = other.incarnation.clone();
+        let error = check(&new_incarnation_old_prefix).unwrap_err();
+        assert!(
+            error.to_string().contains("does not belong to it"),
+            "{error}"
+        );
+
+        let mut old_incarnation_new_prefix = minted.clone();
+        old_incarnation_new_prefix.prefix = other.prefix.clone();
+        assert!(check(&old_incarnation_new_prefix).is_err());
+    }
+
+    #[test]
+    fn a_location_of_the_old_shape_is_foreign() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let mut old_shape = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        old_shape.prefix = "slog.20261203.pantheon__atlas.k1".into();
+        assert!(old_shape
+            .check_minted_for(Some("pantheon/atlas"), "k1", at)
+            .is_err());
+    }
+
+    #[test]
+    fn a_location_with_an_incarnation_that_is_not_one_token_is_foreign() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let minted = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        for incarnation in ["a.b", "*", ">", "", "ABC"] {
+            let mut loc = minted.clone();
+            loc.incarnation = incarnation.into();
+            loc.prefix = format!("slog.20261203.pantheon__atlas.k1.{incarnation}");
+            assert!(
+                loc.check_minted_for(Some("pantheon/atlas"), "k1", at)
+                    .is_err(),
+                "{incarnation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_location_with_an_incarnation_mint_could_not_produce_is_foreign() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let minted = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        let hex = "0123456789abcdef0123456789abcdef";
+        for incarnation in [
+            hex[..31].to_string(),
+            format!("{hex}0"),
+            format!("{}A", &hex[..31]),
+            format!("{}g", &hex[..31]),
+        ] {
+            let mut loc = minted.clone();
+            loc.incarnation = incarnation.clone();
+            loc.prefix = format!("slog.20261203.pantheon__atlas.k1.{incarnation}");
+            assert!(
+                loc.check_minted_for(Some("pantheon/atlas"), "k1", at)
+                    .is_err(),
+                "{incarnation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_storage_key_that_is_not_one_subject_token_is_refused() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let minted = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        for key in ["a.b", "*", ">", ""] {
+            assert!(
+                CohortLocation::mint(Some("pantheon/atlas"), key, at).is_err(),
+                "mint {key:?}"
+            );
+            let mut loc = minted.clone();
+            loc.prefix = format!("slog.20261203.pantheon__atlas.{key}.{}", minted.incarnation);
+            assert!(
+                loc.check_minted_for(Some("pantheon/atlas"), key, at)
+                    .is_err(),
+                "check {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prefix_with_an_extra_token_before_its_incarnation_is_foreign() {
+        let at = "2026-12-03T10:00:00Z".parse().unwrap();
+        let mut loc = CohortLocation::mint(Some("pantheon/atlas"), "k1", at).unwrap();
+        loc.prefix = format!("slog.20261203.pantheon__atlas.k1.extra.{}", loc.incarnation);
+        assert!(loc
+            .check_minted_for(Some("pantheon/atlas"), "k1", at)
+            .is_err());
+    }
+
+    #[test]
+    fn entry_number_reads_only_this_incarnation_s_subjects() {
+        let at = "2026-12-03T00:00:00Z".parse().unwrap();
+        let loc = CohortLocation::mint(Some("a"), "k1", at).unwrap();
+        let other = CohortLocation::mint(Some("a"), "k1", at).unwrap();
+        assert_eq!(loc.entry_number(&loc.entry_subject(3)), Some(3));
+        assert_eq!(loc.entry_number(&other.entry_subject(3)), None);
+        assert_eq!(loc.entry_number("slog.20261203.a.k1.3"), None);
     }
 
     #[test]

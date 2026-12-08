@@ -1,6 +1,7 @@
-//! A session deleted and created again on the same day keeps its stream and
-//! prefix. A handle that cached the old location must notice the new
-//! incarnation at every tail it reads while appending, not only the first.
+//! A session deleted and created again on the same day keeps its stream but
+//! gets a new prefix, and its old one is purged. A handle that cached the old
+//! location must notice the new incarnation at every tail it reads while
+//! appending, not only the first.
 
 use super::cohort_test_support::*;
 use super::fenced_tests::user;
