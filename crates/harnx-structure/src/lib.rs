@@ -138,7 +138,13 @@ pub fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, St
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
     let parser_source = data_syntax::parser_source(format, source);
-    let mut progress = |_: &tree_sitter::ParseState| start.elapsed() > Duration::from_secs(2);
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if start.elapsed() > Duration::from_secs(2) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
     let tree = parser
         .parse_with_options(
             &mut |offset, _| &parser_source[offset..],
