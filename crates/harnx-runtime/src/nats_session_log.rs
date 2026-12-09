@@ -754,22 +754,6 @@ pub fn load_session_from_yaml(content: &str, name: &str) -> Result<harnx_core::s
     crate::config::session::replay_log_entries_for_external(&raw_entries, name, false)
 }
 
-/// Whether any entry sits under `location`'s prefix. A missing cohort stream
-/// holds none.
-///
-/// For checking a location no record names yet, such as the one a session
-/// about to be created would get, so it reads `location` as given rather
-/// than resolving where a session's log is.
-pub(crate) async fn prefix_holds_entries(
-    jetstream: &jetstream::Context,
-    location: &CohortLocation,
-) -> Result<bool> {
-    // Only a cohort claim reads here; keep its state out of a legacy
-    // claim's frames.
-    let tail = by_layout::off_stack(|| cohort::tail(jetstream, location)).await?;
-    Ok(tail.is_some())
-}
-
 pub fn subject_for_session(session_id: &str) -> String {
     format!("sessions.{session_id}.log")
 }

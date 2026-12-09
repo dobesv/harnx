@@ -1,17 +1,16 @@
 diff --git a/dist/runtime/AgUiThreadController.js b/dist/runtime/AgUiThreadController.js
-index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395b5a234a2 100644
 --- a/dist/runtime/AgUiThreadController.js
 +++ b/dist/runtime/AgUiThreadController.js
-@@ -1157,7 +1157,7 @@ var AgUiThreadController = class {
+@@ -1193,7 +1193,7 @@
  		const joinStrategy = this.joinStrategy;
  		const hasRunUserBoundary = parent?.message.role === "user" && !resume;
  		let pendingError = null;
 -		const assistantParentId = parent ? parentId : this.session.headId;
 +		let assistantParentId = parent ? parentId : this.session.headId;
  		let assistantMessageId;
+ 		let assistantWireMessageId;
  		let snapshotAssistantId;
- 		const importedRunAssistants = /* @__PURE__ */ new Set();
-@@ -1244,11 +1244,13 @@ var AgUiThreadController = class {
+@@ -1291,11 +1291,13 @@
  				content: this.preserveToolResults(previous.content, snapshot.content, replay.originalContent)
  			} : snapshot;
  		};
@@ -25,7 +24,7 @@ index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395
  			if (!replayEnded && assistantMessageId === void 0) {
  				if (!update.status || update.status.type === "running") return;
  				replayEnded = true;
-@@ -1554,6 +1556,11 @@ var AgUiThreadController = class {
+@@ -1626,6 +1628,11 @@
  						}
  					}
  					assistantMessageId = nextAssistantMessageId;
@@ -34,10 +33,10 @@ index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395
 +						assistantParentId = this.session.headId;
 +						assistantCollided = false;
 +					}
+ 					const activeMessage = assistantMessageId === void 0 ? void 0 : this.session.tryGetMessage(assistantMessageId)?.message;
+ 					assistantWireMessageId = activeMessage && agUiWireMessageId(activeMessage) !== activeMessage.id ? agUiWireMessageId(activeMessage) : void 0;
  					const imported = assistantMessageId ? this.session.tryGetMessage(assistantMessageId)?.message : void 0;
- 					const source = event.messages.find((message) => message?.role === "assistant" && message.id === imported?.id);
- 					latestSnapshot = imported?.role === "assistant" && source ? imported : void 0;
-@@ -2179,6 +2186,10 @@ var AgUiThreadController = class {
+@@ -2242,6 +2249,10 @@
  				break;
  			case "MESSAGES_SNAPSHOT": {
  				aggregator.handle(event);
@@ -48,7 +47,7 @@ index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395
  				const previousHeadId = this.session.headId;
  				const activeAssistant = activeAssistantId === void 0 ? void 0 : this.session.tryGetMessage(activeAssistantId)?.message;
  				const hasActiveText = activeAssistant?.role === "assistant" && activeAssistant.content.some((part) => part.type === "text");
-@@ -2330,7 +2341,7 @@ var AgUiThreadController = class {
+@@ -2393,7 +2404,7 @@
  		if (this.maybeCompleteAfterToolResults(messageId)) return;
  		this.persistSettledAssistant(messageId);
  	}
@@ -57,7 +56,7 @@ index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395
  		try {
  			const activeAssistantItem = activeAssistantId ? this.session.tryGetMessage(activeAssistantId) : void 0;
  			const activeMessage = activeAssistantItem?.message;
-@@ -2348,8 +2359,8 @@ var AgUiThreadController = class {
+@@ -2422,8 +2433,8 @@
  			} catch (error) {
  				this.logger.error?.("[agui] failed to import message from snapshot", error);
  			}
@@ -69,10 +68,9 @@ index e3d8e716a5d7861c6e21bb020a6604f4e170ba83..32316cb9547edc8f24c478aa1bd48395
  				const convertedMessage = converted[index];
  				const existing = this.session.tryGetMessage(convertedMessage.id)?.message;
 diff --git a/dist/runtime/adapter/run-aggregator.d.ts b/dist/runtime/adapter/run-aggregator.d.ts
-index 6ee3599eab7411249ffe2112e7c920bda622445b..165d04f77091699081291d2cc91ba3d347e4157d 100644
 --- a/dist/runtime/adapter/run-aggregator.d.ts
 +++ b/dist/runtime/adapter/run-aggregator.d.ts
-@@ -55,6 +55,7 @@ export declare class RunAggregator {
+@@ -57,6 +57,7 @@
      private firstTokenTime;
      private totalChunks;
      constructor(options: RunAggregatorOptions);
@@ -81,12 +79,11 @@ index 6ee3599eab7411249ffe2112e7c920bda622445b..165d04f77091699081291d2cc91ba3d3
      isRetained(messageId: string): boolean;
      /**
 diff --git a/dist/runtime/adapter/run-aggregator.js b/dist/runtime/adapter/run-aggregator.js
-index 0302e3da001f322663754804f2c8d41ef781284d..a54708392dce36f09927a9eb4ca6b2613e09bf78 100644
 --- a/dist/runtime/adapter/run-aggregator.js
 +++ b/dist/runtime/adapter/run-aggregator.js
-@@ -136,6 +136,19 @@ var RunAggregator = class {
- 		this.onRetainedMessage = options.onRetainedMessage;
+@@ -139,6 +139,19 @@
  		this.canRetainMessage = options.canRetainMessage;
+ 		this.resolveMessageId = options.resolveMessageId ?? ((id) => id);
  	}
 +	checkpointSnapshot() {
 +		for (const buffer of this.buffers()) if (buffer.openTextFrames.size > 0 || buffer.activeTextMessageIdByScope.size > 0 || buffer.activeReasoningKeyByScope.size > 0 || buffer.hiddenActiveReasoningId !== void 0 || Array.from(buffer.toolCalls.values()).some((call) => call.result === void 0)) return false;
@@ -105,19 +102,18 @@ index 0302e3da001f322663754804f2c8d41ef781284d..a54708392dce36f09927a9eb4ca6b261
  		return this.buffers().some((buffer) => buffer.toolCalls.has(toolCallId));
  	}
 diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadController.ts
-index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f0812a33f 100644
 --- a/src/runtime/AgUiThreadController.ts
 +++ b/src/runtime/AgUiThreadController.ts
-@@ -1997,7 +1997,7 @@ export class AgUiThreadController {
+@@ -2039,7 +2039,7 @@
      const hasRunUserBoundary = parent?.message.role === "user" && !resume;
  
      let pendingError: Error | null = null;
 -    const assistantParentId = parent ? parentId : this.session.headId;
 +    let assistantParentId = parent ? parentId : this.session.headId;
      let assistantMessageId: string | undefined;
+     let assistantWireMessageId: string | undefined;
      let snapshotAssistantId: string | undefined;
-     const importedRunAssistants = new Set<string>();
-@@ -2175,6 +2175,7 @@ export class AgUiThreadController {
+@@ -2236,6 +2236,7 @@
          : snapshot;
      };
  
@@ -125,7 +121,7 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
      const applyUpdate = (update: ChatModelRunResult) => {
        if (
          !assistantCollided &&
-@@ -2191,6 +2192,10 @@ export class AgUiThreadController {
+@@ -2252,6 +2253,10 @@
        const hasStreamContent =
          Array.isArray(update.content) &&
          update.content.some((part) => part.type !== "data");
@@ -136,7 +132,7 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
        if (!replayEnded && assistantMessageId === undefined) {
          if (!update.status || update.status.type === "running") return;
          // No matching producer identity arrived: retain native regeneration.
-@@ -2809,6 +2814,11 @@ export class AgUiThreadController {
+@@ -2916,6 +2921,11 @@
              }
            }
            assistantMessageId = nextAssistantMessageId;
@@ -145,10 +141,10 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
 +            assistantParentId = this.session.headId;
 +            assistantCollided = false;
 +          }
-           const imported = assistantMessageId
-             ? this.session.tryGetMessage(assistantMessageId)?.message
-             : undefined;
-@@ -3927,6 +3937,19 @@ export class AgUiThreadController {
+           const activeMessage =
+             assistantMessageId === undefined
+               ? undefined
+@@ -4012,6 +4022,19 @@
        }
        case "MESSAGES_SNAPSHOT": {
          aggregator.handle(event);
@@ -168,7 +164,7 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
          const previousHeadId = this.session.headId;
          const activeAssistant =
            activeAssistantId === undefined
-@@ -4237,6 +4260,10 @@ export class AgUiThreadController {
+@@ -4325,6 +4348,10 @@
      hasRunUserBoundary: boolean,
      heldMessages: ReadonlyMap<string, unknown>,
      reconcileSnapshot?: SnapshotMessageReconciler,
@@ -179,7 +175,7 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
    ) {
      try {
        const activeAssistantItem = activeAssistantId
-@@ -4279,15 +4306,20 @@ export class AgUiThreadController {
+@@ -4389,15 +4416,20 @@
            );
          }
        }
@@ -210,13 +206,14 @@ index bad785cbe8b29c00f9407dbc3a4f0307756122a6..8c9f5f3e75122613d16d275c7649588f
          const convertedMessage = converted[index]!;
          const existing = this.session.tryGetMessage(
 diff --git a/src/runtime/adapter/run-aggregator.ts b/src/runtime/adapter/run-aggregator.ts
-index a173309520bd40cf93ecc2aab5f0b15f1f7a5649..ec84035be833a92119b22562ab23be7a10304217 100644
 --- a/src/runtime/adapter/run-aggregator.ts
 +++ b/src/runtime/adapter/run-aggregator.ts
-@@ -329,6 +329,34 @@ export class RunAggregator {
+@@ -337,6 +337,34 @@
+     this.onRetainedMessage = options.onRetainedMessage;
      this.canRetainMessage = options.canRetainMessage;
-   }
- 
+     this.resolveMessageId = options.resolveMessageId ?? ((id) => id);
++  }
++
 +  // A closed round is already represented by the snapshot's rows, so starting
 +  // the next message must not publish its buffered parts again. Anything still
 +  // open (text, reasoning, an unanswered tool call) stays live.
@@ -243,8 +240,6 @@ index a173309520bd40cf93ecc2aab5f0b15f1f7a5649..ec84035be833a92119b22562ab23be7a
 +    this.serverMessageIdReported = false;
 +    this.lastTextMessageId = undefined;
 +    return true;
-+  }
-+
-   hasToolCall(toolCallId: string): boolean {
-     return this.buffers().some((buffer) => buffer.toolCalls.has(toolCallId));
    }
+ 
+   hasToolCall(toolCallId: string): boolean {

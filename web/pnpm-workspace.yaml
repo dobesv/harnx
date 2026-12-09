@@ -10,4 +10,4 @@ overrides:
   '@assistant-ui/store': 0.3.25
   assistant-stream: 0.3.59
 patchedDependencies:
-  '@assistant-ui/react-ag-ui@0.1.11': patches/@assistant-ui__react-ag-ui@0.1.11.patch
+  '@assistant-ui/react-ag-ui@0.1.13': patches/@assistant-ui__react-ag-ui@0.1.13.patch

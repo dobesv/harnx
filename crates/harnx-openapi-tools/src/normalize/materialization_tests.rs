@@ -44,7 +44,7 @@ fn budgeted_normalize(
 ) -> SpecResult<(Vec<NormalizedOperation>, MaterializationCost)> {
     let schemes = SecuritySchemes::collect(document).unwrap();
     let mut namer = Namer::new("budget").unwrap();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = NormalizeDiagnostics::default();
     normalize_document_with_budget(
         document,
         &mut namer,
@@ -536,7 +536,7 @@ fn jira_catalog_fits_default_reference_materialization_budget() {
         SpecDocument::parse(include_bytes!("../../tests/fixtures/jira-swagger-v3.json")).unwrap();
     let schemes = SecuritySchemes::collect(&document).unwrap();
     let mut namer = Namer::new("jira").unwrap();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = NormalizeDiagnostics::default();
     let (operations, used) = normalize_document_with_budget(
         &document,
         &mut namer,
@@ -550,7 +550,7 @@ fn jira_catalog_fits_default_reference_materialization_budget() {
     .unwrap();
 
     assert_eq!(operations.len(), 630);
-    assert_eq!(diagnostics.len(), 3);
+    assert_eq!(diagnostics.schema.len(), 3);
     assert!(used.values < crate::compact::materialization::DEFAULT_MATERIALIZATION_VALUE_BUDGET);
     assert!(used.bytes < crate::compact::materialization::DEFAULT_MATERIALIZATION_BYTE_BUDGET);
     println!(

@@ -81,15 +81,16 @@ fn decode_location(value: Option<&Value>) -> Result<Option<CohortLocation>> {
 
 /// Stamp a freshly minted cohort location on a new record. Creation stays
 /// infallible because `SessionInitializer::with_log_layout` has already
-/// rejected agent names that cannot form a stream name.
-// qual:allow(complexity, error_handling) reason: "The only failure is an agent name with_log_layout already rejected, and serializing a struct of strings cannot fail; propagating would make SessionMetadata::new fallible for every caller."
+/// rejected agent names that cannot form a stream name, and a record's
+/// storage key is a hex digest, always one subject token.
+// qual:allow(complexity, error_handling) reason: "The only failures are an agent name with_log_layout already rejected and a storage key that is not one subject token, which a hex digest always is; serializing a struct of strings cannot fail; propagating would make SessionMetadata::new fallible for every caller."
 pub(super) fn record_cohort_location(metadata: &mut SessionMetadata) {
     let location = CohortLocation::mint(
         metadata.agent.name(),
         &metadata.storage_key(),
         metadata.created_at,
     )
-    .expect("with_log_layout validated the agent name");
+    .expect("with_log_layout validated the agent name, and the storage key is a hex digest");
     metadata.extensions.insert(
         SESSION_LOG_NAMESPACE.to_string(),
         serde_json::to_value(&location).expect("cohort location is JSON-serializable"),
@@ -123,7 +124,9 @@ mod tests {
             loc.stream,
             format!("SESSIONS_{}_pantheon__atlas", m.created_at.format("%Y%m%d"))
         );
-        assert!(loc.prefix.ends_with(&format!(".{}", m.storage_key())));
+        assert!(loc
+            .prefix
+            .ends_with(&format!(".{}.{}", m.storage_key(), loc.incarnation)));
     }
 
     #[test]

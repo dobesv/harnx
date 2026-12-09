@@ -28,10 +28,11 @@ pub(in crate::nats_session_log) async fn entry(
 /// Entries numbered `first` up to `tail`'s number that exist, in order, for
 /// a log whose tail was `tail` when it was read. `None` when the walk ended
 /// short of that tail, or reached its number at another message than the
-/// one the tail read found: the log was purged or started again since, and
-/// part of it, or another log, is no answer. A log started again that grew
-/// to the tail's number holds an entry with that number too; only the
-/// stream sequence, unique within the stream, tells the two apart.
+/// one the tail read found: the prefix was emptied since, or emptied behind
+/// the record's back and written again, and part of the log, or the entries
+/// written in its place, is no answer. A prefix written again up to the
+/// tail's number holds an entry with that number too; only the stream
+/// sequence, unique within the stream, tells the two apart.
 pub(in crate::nats_session_log) async fn entries(
     js: &Context,
     loc: &CohortLocation,
@@ -58,7 +59,8 @@ pub(in crate::nats_session_log) enum Latest {
     /// The prefix holds no entries.
     Empty,
     /// It held some when its tail was read, and by the end of the walk it
-    /// no longer held all of them, or held another log's in their place.
+    /// no longer held all of them: the prefix was emptied behind the
+    /// record's back, and may have been written again since.
     Changed,
 }
 
@@ -205,7 +207,8 @@ enum WalkStep {
     Skip,
     /// After `last`: the log goes on past the range.
     Past,
-    /// Not after the entry taken last: another log under the same prefix.
+    /// Not after the entry taken last: the prefix was emptied behind the
+    /// record's back and written again.
     Restarted,
 }
 
@@ -216,7 +219,7 @@ pub(in crate::nats_session_log) enum Walked {
     /// a later entry, so any number it didn't take is a lost entry.
     Through,
     /// It stopped before the range's end: `visit` broke, the prefix ran out,
-    /// or the log was started again under it.
+    /// or it met an entry not after the one it took last.
     Short,
 }
 
@@ -233,9 +236,11 @@ impl WantedRange {
         self.first > self.last
     }
 
-    /// Numbers only rise within one log. One that doesn't belongs to a log
-    /// started again under the same prefix while the walk ran, so the walk
-    /// ends with the entries it already has.
+    /// Numbers only rise while a prefix keeps its entries, and a session
+    /// created again gets a prefix of its own. A number that doesn't rise
+    /// means the prefix was emptied behind the record's back and written
+    /// again while the walk ran, so the walk ends with the entries it
+    /// already has.
     fn admit(&mut self, number: u64) -> WalkStep {
         if self.taken.is_some_and(|taken| number <= taken) {
             return WalkStep::Restarted;
@@ -276,11 +281,11 @@ impl<'a> PrefixWalk<'a> {
             // gap reads as the entries after it rather than as nothing.
             // Entries are never removed one at a time (deleting a session
             // purges its whole prefix), so entry `first` is missing only
-            // from a log purged or started again since the caller read its
-            // tail, or from a damaged single-replica stream. The filter is
-            // this session's prefix, so the scan reads only its own entries,
-            // and the ones before `first` that it skips don't count against
-            // a window's caps.
+            // from a prefix emptied since the caller read its tail, perhaps
+            // behind the record's back and written again, or from a damaged
+            // single-replica stream. The filter is this session's prefix, so
+            // the scan reads only its own entries, and the ones before
+            // `first` that it skips don't count against a window's caps.
             from: 1,
             found,
         })

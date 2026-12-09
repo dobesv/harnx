@@ -66,8 +66,10 @@ impl ObserverCut {
     }
 }
 
-/// An entry stored under another incarnation belongs to a log started
-/// again under the same prefix, never to this observer's session.
+/// An entry that carries another incarnation's message id is never this
+/// observer's session's. Each incarnation has its own prefix, so no append
+/// through a location stores one; this guards against anything else that
+/// writes under the pinned prefix.
 pub(super) fn check_incarnation(
     storage_key: &str,
     location: &CohortLocation,

@@ -10,6 +10,7 @@ mod dispatch_params;
 mod dispatch_recorder;
 mod dispatch_stop;
 mod dispatch_wire;
+mod display_templates;
 mod hosting;
 mod jira_catalog;
 mod media_contract;

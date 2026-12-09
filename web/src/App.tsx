@@ -11,6 +11,7 @@ import { ToolCallCard } from './ToolCallCard';
 import { ReasoningPartAdapter } from './components/ReasoningPartAdapter';
 import { MessageTextPart } from './components/MessageTextPart';
 import { useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
+import { agUiMessageId } from './agUiMessageId';
 import { ChatProvider, attachmentToMessageParts } from './ChatProvider';
 import type { PendingInteraction } from './harnxCustomEvents';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
@@ -68,7 +69,7 @@ export const MessageContent = () => (
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const MyMessage = () => {
-  const messageId = useAuiState((s) => s.message.id);
+  const messageId = useAuiState((s) => agUiMessageId(s.message));
   const compactionContext = useCompactionMetadata();
   const compactionMetadata = compactionContext?.metadata ?? null;
   if (compactionMetadata && compactionMetadata.message_id === messageId) {
@@ -79,7 +80,7 @@ export const MyMessage = () => {
 
 const ChatMessage = () => {
   const role = useAuiState((s) => s.message.role);
-  const messageId = useAuiState((s) => s.message.id);
+  const messageId = useAuiState((s) => agUiMessageId(s.message));
 
   // An assistant message with no parts still gets .aui-message padding, so it
   // shows up as a blank gap in the transcript. The promptless subscribe that

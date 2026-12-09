@@ -236,9 +236,9 @@ async fn cohort_window(
 /// The page for a log whose tail was entry `tail` when it was read. A walk
 /// that ends without a cap has examined every number up to the range's end,
 /// and a number it didn't take is a lost entry. One that stopped short ran
-/// over a log purged or started again since the tail was read: it answers
-/// `None`, so the caller reads the record again instead of moving a cursor
-/// past entries nobody examined.
+/// over a prefix emptied since the tail was read, or emptied behind the
+/// record's back and written again: it answers `None`, so the caller reads
+/// the record again instead of moving a cursor past entries nobody examined.
 pub(super) async fn cohort_window_through(
     js: &jetstream::Context,
     loc: &CohortLocation,

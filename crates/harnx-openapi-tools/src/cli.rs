@@ -30,7 +30,7 @@ mod diagnostics;
 mod flags;
 mod help;
 
-use diagnostics::emit_catalog_diagnostics;
+use diagnostics::{emit_catalog_diagnostics, CatalogDiagnostics};
 use flags::split_value_flag;
 
 /// Environment variable consulted when `--bearer-token` is not passed.
@@ -312,8 +312,7 @@ impl ServerCli {
         .map_err(|error| anyhow::anyhow!("harnx-openapi-tools: {error}"))?;
         let spec_patches = std::mem::take(&mut self.spec_patches);
         let patched = !spec_patches.is_empty();
-        let schema_diagnostics = std::mem::take(&mut catalog.schema_diagnostics);
-        let credential_diagnostics = std::mem::take(&mut catalog.credential_diagnostics);
+        let diagnostics = CatalogDiagnostics::take(&mut catalog);
         let config = self.into_dispatch_config()?;
         let dispatcher = Dispatcher::new(catalog, config).map_err(|error| {
             // Identity-header configuration errors keep their own diagnostic —
@@ -330,7 +329,7 @@ impl ServerCli {
             };
             anyhow::anyhow!("harnx-openapi-tools: {error}")
         })?;
-        emit_catalog_diagnostics(&schema_diagnostics, &credential_diagnostics, patched);
+        emit_catalog_diagnostics(&diagnostics, patched);
         Ok(dispatcher)
     }
 }

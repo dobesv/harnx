@@ -84,7 +84,7 @@ async fn locate(
     message_id: &str,
 ) -> Result<Located> {
     let tail = tail(writer.js, loc).await?;
-    if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
+    if let Some(moved) = moved_since(writer, loc, tail.as_ref(), number).await? {
         return Ok(Located::Elsewhere(Appended::Moved(moved)));
     }
     Ok(match tail {
@@ -96,17 +96,24 @@ async fn locate(
     })
 }
 
-/// Where to append instead when `tail` was written under another
-/// incarnation of the session. A session deleted and created again on the
-/// same day keeps its stream and prefix, and a cached location would stamp
-/// the old incarnation on the new log's entries, which a retry through the
-/// new one would not recognise. `None`: append here.
+/// Where to append instead when the tail under `loc` says the session may
+/// have been deleted and created again since `loc` was read. Each
+/// incarnation has its own prefix and a deletion purges the old one, so a
+/// cached location then finds its prefix empty where the caller expected
+/// entry `after`. A tail written under another incarnation is checked too:
+/// only something other than an append through that incarnation's location
+/// could have stored it there. `None`: append here.
 async fn moved_since(
     writer: &Writer<'_>,
     loc: &CohortLocation,
     tail: Option<&CohortEntry>,
+    after: u64,
 ) -> Result<Option<LogLocation>> {
-    if !tail.is_some_and(|entry| entry_of_another_incarnation(writer.storage_key, loc, entry)) {
+    let suspect = match tail {
+        None => after > 0,
+        Some(entry) => entry_of_another_incarnation(writer.storage_key, loc, entry),
+    };
+    if !suspect {
         return Ok(None);
     }
     let current = resolve_fresh_for_append(writer.js, writer.storage_key).await?;
@@ -154,10 +161,11 @@ async fn append_unfenced(
     let mut lost = 0;
     loop {
         // Each round's tail: the session can be created again while the
-        // loop waits out a lost race. `moved_since` reads the record only
-        // for another incarnation's tail, and an unchanged record carries on.
+        // loop waits out a lost race. An empty prefix goes on to entry 1,
+        // which reads the record first, so `moved_since` reads it only for
+        // another incarnation's tail, and an unchanged record carries on.
         let tail = tail(writer.js, loc).await?;
-        if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
+        if let Some(moved) = moved_since(writer, loc, tail.as_ref(), 0).await? {
             return Ok(Appended::Moved(moved));
         }
         let after = tail.map_or(Position::EMPTY, |entry| entry.position());
@@ -222,7 +230,7 @@ async fn publish_after(
             let tail = tail_after_refusal(writer.js, loc, after).await?;
             // A held position skips the tail read, so the refusal can be
             // this append's first sight of a session created again.
-            if let Some(moved) = moved_since(writer, loc, tail.as_ref()).await? {
+            if let Some(moved) = moved_since(writer, loc, tail.as_ref(), after.number).await? {
                 return Ok(Appended::Moved(moved));
             }
             own_entry_or_conflict(writer, loc, tail, after.number, message_id).await

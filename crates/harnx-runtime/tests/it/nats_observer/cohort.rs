@@ -395,9 +395,10 @@ async fn nats_observer_cohort_pages_are_capped_and_resume_exactly() -> Result<()
     Ok(())
 }
 
-/// A record naming another incarnation (the log started again under the same
-/// prefix) or a closed location (the transcript deleted) invalidates every
-/// cut and read of the pinned one; the cursor cannot cross into it.
+/// A record naming another incarnation (the session created again, under the
+/// prefix that incarnation gets) or a closed location (the transcript
+/// deleted) invalidates every cut and read of the pinned one; the cursor
+/// cannot cross into it.
 #[tokio::test]
 async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -> Result<()> {
     let fixture = Cohort::new().await?;
@@ -405,8 +406,16 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
     let mut reader = fixture.reader();
     let old = reader.capture_cut().await?;
 
+    // A session created again keeps its stream and gets a new incarnation,
+    // which is the last token of its prefix.
     let mut restarted = fixture.location.clone();
-    restarted.incarnation = uuid::Uuid::new_v4().to_string();
+    restarted.incarnation = uuid::Uuid::new_v4().simple().to_string();
+    let (session, _) = fixture
+        .location
+        .prefix
+        .rsplit_once('.')
+        .context("a minted prefix ends in its incarnation")?;
+    restarted.prefix = format!("{session}.{}", restarted.incarnation);
     fixture.put_location(&restarted).await?;
     for error in [
         reader.capture_cut().await.err(),
@@ -418,7 +427,7 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
         let error = error.context("read crossed into another incarnation")?;
         assert!(identity_lost(&error), "{error:#}");
     }
-    // Starting the log again purges the old entries first.
+    // Deleting the session purges the old incarnation's entries.
     fixture
         .js
         .get_stream(&fixture.location.stream)
@@ -445,9 +454,11 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
     Ok(())
 }
 
-/// An entry under the pinned prefix written by another incarnation (a log
-/// started again while the record still names this one) is refused whole:
-/// the page exposes none of its rows and the cursor does not move.
+/// An entry under the pinned prefix that carries another incarnation's
+/// message id is refused whole: the page exposes none of its rows and the
+/// cursor does not move. No append through a session's location stores one,
+/// since each incarnation has its own prefix; the check guards against
+/// anything else that writes there.
 #[tokio::test]
 async fn nats_observer_cohort_rejects_entries_of_another_incarnation() -> Result<()> {
     let fixture = Cohort::new().await?;
@@ -460,9 +471,9 @@ async fn nats_observer_cohort_rejects_entries_of_another_incarnation() -> Result
     };
     assert!(identity_lost(&error), "{error:#}");
 
-    // A cut captured before the log was purged and started again under the
-    // same prefix refuses the new log's rows when a read walks into them,
-    // even though their numbers fall inside the cut.
+    // A cut captured before the prefix was purged and written again by
+    // something else refuses those rows when a read walks into them, even
+    // though their numbers fall inside the cut.
     let fixture = Cohort::new().await?;
     fixture.append("ours").await?;
     fixture.append("ours too").await?;
