@@ -18,3 +18,19 @@ args:
   - /etc/harnx/github-credentials-key.json
   - --auth-methods
   - token
+# Appends a harnx attribution footer to comments, replies and review bodies that
+# agents post through this server, so they don't read as written by the token's
+# owner. Only applies while this server is enabled and calls go through harnx.
+# The script is read when tool servers load, even while this server is
+# disabled: copy middleware/github-mcp-attribution.py along with this file (to
+# tool_servers/middleware/), or delete this entry. To opt out, delete this
+# entry. See docs/middleware/github-attribution.md.
+middleware:
+  - name: github-mcp-attribution
+    # Tools register as `<--name>_<tool>` (here `github_`), whatever this
+    # file is called. Keep the prefix in step with `--name` above.
+    match: '^github_(add_issue_comment|update_issue_comment|add_reply_to_pull_request_comment|add_comment_to_pending_review|pull_request_review_write)$'
+    script: middleware/github-mcp-attribution.py
+    # Includes time in next, which posts to GitHub.
+    timeout: 10m
+    on_error: deny

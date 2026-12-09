@@ -26,8 +26,11 @@ host operations. Scripts are trusted configuration, not model-authored code.
 | `fetch URL` | `fetch(url)` | GET a URL on this entry's `fetch:` allowlist; return `{status, body}`. |
 | `interact [--id KEY] SURFACE_JSON` | `interact(surface, id=None)` | Ask the user to answer an A2UI form. Suspends until answered, then returns `{action, data, note?}`. Bash also accepts the surface JSON on stdin. |
 
-`tool_input` returns `tool`, `arguments`, `tool_call_id`, `session_id`, `agent`,
-and `middleware`. Optional context such as session or agent can be null.
+`tool_input` returns `tool`, `arguments`, `tool_call_id`, `session_id`, `model`,
+`agent`, and `middleware`. `model` is the configured current model ID (for
+example `openai:gpt-4o`) when the middleware chain is built. It can differ
+from the model that answered a request if a fallback model was used.
+`session_id` and `model` are always present and are null when unknown.
 It contains no user answers.
 
 Every `next` is a **fresh downstream execution**. Repeating it can repeat side

@@ -62,6 +62,9 @@ fields are errors. `bash` and `python` are source text, not file paths.
 `script` paths are relative to the declaring configuration file's directory;
 package declarations resolve from the package root instead. Files must be
 readable in the worker's configuration deployment, not just on the frontend.
+Tool-server `script` paths are read when tool servers load even when that
+server has `enabled: false`, so a missing file stops tool-server configuration
+from loading.
 
 Order is **outermost first**: global entries, enabled tool-server/package entries
 in deterministic load order, then agent entries. Declaration order holds within
@@ -72,10 +75,14 @@ they wrap, so use a narrow matcher if they should affect only that server's tool
 
 A full entry with the same name at a later level — or in a later tool-server
 file — replaces the earlier entry without moving its position. A later
-`{name: label-bash, enabled: false}` removes it. Disabling an unknown earlier
-name is an error, as are duplicate names within one file. The same name across
-tool-server files follows the replacement rule, so packages shipping the same
-middleware (for example `proxy-auth` on `bash`) resolve to a single chain entry.
+`{name: label-bash, enabled: false}` removes it. A disable entry fails with
+`cannot disable an unknown earlier entry` only when no earlier entry has that
+name. In a tool-server file, earlier entries are global entries and entries from
+enabled tool-server files loaded before it. Entries in later tool-server files and
+agent front matter aren't visible yet. Disabled tool servers contribute no entries.
+Duplicate names within one file are an error. The same name across tool-server files
+follows the replacement rule, so packages shipping the same middleware (for example
+`proxy-auth` on `bash`) resolve to a single chain entry.
 
 ### Bash env is a name/value list
 

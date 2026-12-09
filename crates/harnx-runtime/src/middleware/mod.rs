@@ -47,6 +47,7 @@ struct Chain {
     entries: Vec<Arc<Entry>>,
     version: String,
     session_id: Option<String>,
+    model: Option<String>,
     session_storage_key: String,
     agent: String,
 }
@@ -124,7 +125,7 @@ impl Invocation {
             name: entry.definition.name.clone(),
             input: json!({"tool": prepared.call.name, "arguments": prepared.arguments,
                 "tool_call_id": prepared.call.id, "session_id": self.chain.session_id,
-                "agent": self.chain.agent, "middleware": entry.definition.name}),
+                "model": self.chain.model, "agent": self.chain.agent, "middleware": entry.definition.name}),
             prepared,
             next,
             tools: entry.tools.clone(),

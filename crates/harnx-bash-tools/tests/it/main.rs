@@ -2,6 +2,7 @@
 //! binary per file links the whole dependency graph again for each, which
 //! dominated build time; nextest still runs every test in its own process.
 
+mod gh_comment_templates;
 mod mcp_http_client;
 mod pr_waiter;
 mod review_records;

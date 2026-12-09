@@ -695,6 +695,77 @@ fn delivery_callers_have_clio_delegation_tools() {
     }
 }
 
+/// Atlas posts PR feedback through the attribution-adding tools, and no prompt
+/// tells agents to write the footer themselves.
+#[test]
+fn atlas_posts_github_comments_through_attribution_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let agent_path = Config::agent_file("pantheon/atlas");
+    let agent = load_with_qualified_name(&agent_path, "pantheon/atlas").expect("load Atlas");
+    let tools = agent.use_tools().expect("Atlas tools");
+    for tool in [
+        "bash_exec",
+        "bash_gh_issue_comment",
+        "bash_gh_pr_comment",
+        "bash_gh_pr_reply",
+    ] {
+        assert!(
+            tools.iter().any(|granted| granted == tool),
+            "Atlas must be granted {tool}"
+        );
+    }
+
+    let prompt = render_agent_prompt("pantheon/atlas", &[]).expect("render Atlas prompt");
+    for phrase in [
+        "`bash_gh_pr_reply`",
+        "`bash_gh_pr_comment`",
+        "`bash_gh_issue_comment`",
+        "numeric REST ID",
+        "Use the dedicated GitHub tools for posts",
+        "Read-only `gh` via `bash_exec` is fine",
+        "`gh api repos/<owner>/<repo>/pulls/<n>/comments`",
+        "`gh pr view --comments`",
+        "`exit_code`",
+        "`could not resolve review comment ... to its thread`",
+        "the tool failed before the POST",
+        "Other nonzero values",
+        "GitHub can accept a comment before an error",
+        "Check the thread before posting again",
+        "report the failure",
+        "Never write an attribution footer",
+    ] {
+        assert!(
+            prompt.contains(phrase),
+            "Atlas prompt must contain {phrase:?}"
+        );
+    }
+
+    assert!(
+        !prompt.contains("retry or report the failure"),
+        "Atlas must not be told to retry a failed post blindly"
+    );
+
+    // From shared/natural-writing.md, checked where Atlas actually sees it.
+    for phrase in [
+        "no AI attribution footers",
+        "get an attribution footer added automatically",
+    ] {
+        assert!(
+            prompt.contains(phrase),
+            "rendered Atlas prompt must contain the natural-writing phrase {phrase:?}"
+        );
+    }
+
+    let coder = render_agent_prompt("coding/coder", &[]).expect("render Coder prompt");
+    assert!(coder.contains("No AI-generated footers in commit messages or PR descriptions."));
+    assert!(coder.contains("don't write one yourself"));
+}
+
 #[test]
 fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
     harnx_core::require_nextest();

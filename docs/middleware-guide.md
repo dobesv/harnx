@@ -13,6 +13,7 @@ Tool middleware wraps calls with trusted in-process Bash or Python. Use configur
 | Publish user-audience surfaces and handle actions | [Non-modal user surfaces](middleware/surfaces.md) |
 | Allow specific HTTP hosts and handle fetch responses | [Controlled middleware fetch](middleware/fetch.md) |
 | Understand which model, script, helper, and operator calls are wrapped | [Middleware call boundaries](middleware/call-boundaries.md) |
+| Mark GitHub comments agents post, and opt out | [GitHub comment attribution footer](middleware/github-attribution.md) |
 | Deploy compatible readers and writers and recover unfinished dispatches | [Middleware deployment and crash recovery](middleware/deployment.md) |
 
 ## Section index

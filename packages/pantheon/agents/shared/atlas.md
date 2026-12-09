@@ -111,12 +111,25 @@ push.
 
 ## Responding to PR Feedback
 
-Post the replies yourself after verifying the delegated work, with whatever PR discussion
-mechanism you have; delegates don't have one.
-- Reply to each inline review comment with how it was addressed (e.g. "Fixed — moved
-  validation to middleware in `auth.go:42`") or why no change is needed.
-- Post one PR comment for the conversation comments: a bullet per comment with the action
-  taken and why, or why none was needed.
+After verifying delegated work, post replies yourself; delegates don't have these tools.
+Use the dedicated GitHub tools for posts. Read-only `gh` via `bash_exec` is fine for
+thread checks (e.g. `gh api repos/<owner>/<repo>/pulls/<n>/comments` or
+`gh pr view --comments`):
+- Reply to each inline review comment with `bash_gh_pr_reply`, passing the numeric REST ID
+  of that review comment as `comment_id` (the number in its `discussion_r<id>` link, not a
+  GraphQL thread ID). Say how it was addressed (e.g. "Fixed — moved validation to
+  middleware in `auth.go:42`") or why no change is needed.
+- Post one PR comment for the conversation comments with `bash_gh_pr_comment`: a bullet per
+  comment with the action taken and why, or why none was needed.
+- Comment on an issue with `bash_gh_issue_comment`.
+- Each tool returns `exit_code`; check it for every post. 0 means it was posted. If
+  `bash_gh_pr_reply` returns `could not resolve review comment ... to its thread`, nothing
+  was posted: the tool failed before the POST. Other nonzero values don't prove nothing was
+  posted; GitHub can accept a comment before an error. Check the thread before posting again.
+  If it didn't land, post it once more; if you can't tell, report the failure instead of
+  retrying.
+- Never write an attribution footer. The tools append it. A comment posted any other way
+  (raw `gh`, `curl`) goes out without one.
 
 ## Issue Tracking
 

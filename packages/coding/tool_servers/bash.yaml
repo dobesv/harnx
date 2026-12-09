@@ -7,6 +7,8 @@ description: Shell execution — lets agents run commands and scripts
 # These batches provide system commands and temp space, development toolchains,
 # and the current repository. See docs/bash-mcp-server.md and
 # docs/migration-allowlist.md.
+# Keep packages/pantheon and packages/coding copies identical
+# (tested in crates/harnx-runtime/src/config/tool_servers_split.rs).
 
 middleware:
   - name: proxy-auth
@@ -15,6 +17,16 @@ middleware:
     tools: [proxy_auth_environment]
     # Includes time in next; bash exec can run for up to 24h.
     timeout: 25h
+    on_error: deny
+  # Appends the attribution footer to comments posted through the pantheon
+  # bash_gh_* comment tools. Matches nothing in packages without those tools.
+  # Opt out per agent with `- name: github-attribution` + `enabled: false` in
+  # its front matter `middleware:`.
+  - name: github-attribution
+    match: '^(?:pantheon__)?bash_gh_(issue_comment|pr_comment|pr_reply)$'
+    script: middleware/github-attribution.py
+    # Includes time in next, which posts to GitHub.
+    timeout: 10m
     on_error: deny
 
 args:
