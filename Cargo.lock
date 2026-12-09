@@ -1016,9 +1016,9 @@ dependencies = [
 
 [[package]]
 name = "bashkit"
-version = "0.21.1"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08e2baeab9e923cd734416fd36d41da5009188c515057f3aa3d8181e12ee50e8"
+checksum = "c72c13922958addece203e6c520b25a471163b391a97d2793dea8177064291f2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1064,9 +1064,9 @@ dependencies = [
 
 [[package]]
 name = "bashkit-monty"
-version = "0.21.1"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6226654a3536d18d94a24751325179a568ab6aad02cd3caa2d014a09535ffa3"
+checksum = "a206d0ca7e30180026d2c7bb29eba43eee88c2a88a2cf622c6393c27891f4403"
 dependencies = [
  "ahash",
  "bashkit-monty-types",
@@ -1106,9 +1106,9 @@ dependencies = [
 
 [[package]]
 name = "bashkit-monty-types"
-version = "0.21.1"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11724f856199cdc891ec4c2b5ea3359ea05f488e6b0d18769d0273bdf2113964"
+checksum = "8039a40e2f48104d1b9337717e54d16c1baf7e5ef0db494693b3b13afa138ac5"
 dependencies = [
  "chrono",
  "jiff 0.2.46",

@@ -297,10 +297,6 @@ hook, each returns the tool's direct-call result, a dict with a `content` list.
   any exception it raises. The rest of a schema (`minimum`, `pattern`, a
   union's branches and the like) is not checked here: the tool gets the value,
   and what it refuses is a tool error, not a `TypeError`.
-- **No `from __future__` imports.** The `tools` setup runs before the
-  script, and the interpreter wants `from __future__` imports first, so a script
-  that can call tools fails if it starts with one. The error says to remove
-  that line. A script with no tools has no setup and is not affected.
 - **`call_tool` is gone.** A script that still calls it fails with `NameError`.
   `call_tool("x", {"a": 1})` becomes `tools.x(a=1)`.
 
