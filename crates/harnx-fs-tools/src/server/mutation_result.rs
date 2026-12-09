@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 /// The description of the `diff` parameter on every write tool.
-pub(crate) const DIFF_DESCRIPTION: &str = "How much to report of the change: none (take no snapshot), summary (one line with the size of the change and the git diff command that shows it), files (that line and the changed file) or full (the diff). Default: full for a direct call, summary on stderr inside a bash script.";
+pub(crate) const DIFF_DESCRIPTION: &str = "How much to report of the change: none (take no snapshot), summary (one line with the size of the change and the git diff command that shows it), files (that line and the changed file) or full (the diff). Default: summary (on stderr inside a bash script). Request full to see the diff body.";
 
 /// The schema of the `diff` parameter: one of the four names, or null.
 pub(crate) fn diff_schema() -> Schema {
@@ -45,16 +45,6 @@ pub(crate) fn mutation_result(mutation: Mutation, script: bool) -> CallToolResul
     script_result(fields, message)
 }
 
-/// The level a call reports at: its `diff` argument, else the whole diff for
-/// a direct call and a summary for a script.
-pub(crate) fn diff_level(requested: Option<DiffLevel>, script: bool) -> DiffLevel {
-    requested.unwrap_or(if script {
-        DiffLevel::Summary
-    } else {
-        DiffLevel::Full
-    })
-}
-
 /// The level and result shape of one write call.
 #[derive(Clone, Copy)]
 pub(crate) struct Report {
@@ -66,7 +56,7 @@ impl Report {
     pub(crate) fn new(requested: Option<DiffLevel>, style: ResultStyle) -> Self {
         let script = style == ResultStyle::Script;
         Self {
-            level: diff_level(requested, script),
+            level: requested.unwrap_or(DiffLevel::Summary),
             script,
         }
     }

@@ -443,6 +443,15 @@ impl Config {
         }
     }
 
+    /// The threshold a session compacts at when it sets none itself: the
+    /// active agent's `compress_threshold`, else the global setting.
+    pub fn default_compress_threshold(&self) -> usize {
+        self.agent
+            .as_ref()
+            .and_then(|agent| agent.compress_threshold())
+            .unwrap_or(self.compress_threshold)
+    }
+
     pub fn set_compress_threshold(&mut self, value: Option<usize>) {
         if let Some(session) = self.session.as_mut() {
             session.set_compress_threshold(value);
@@ -815,6 +824,7 @@ mod bash_tools_command_tests {
     /// active session, and declarations the selectors can resolve against.
     fn config_with_agent_session_and_tools(agent_bash_tools: Option<Vec<String>>) -> Config {
         let declaration = |name: &str, description: &str| ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: description.to_string(),
             parameters: Default::default(),

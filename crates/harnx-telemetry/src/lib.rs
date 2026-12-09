@@ -22,6 +22,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::Result;
+use harnx_core::trace_capture::TraceContentCapture;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_http::{Bytes, HttpClient, HttpError};
@@ -30,7 +31,7 @@ use opentelemetry_otlp::{
 };
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::trace::{BatchConfig, BatchConfigBuilder, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::filter::{filter_fn, FilterFn};
@@ -68,6 +69,18 @@ const FORWARDED_OTEL_ENV: [&str; 9] = [
     "OTEL_TRACES_SAMPLER",
     "OTEL_TRACES_SAMPLER_ARG",
 ];
+
+/// Env var the SDK reads for the batch span processor's max export batch size.
+const OTEL_BSP_MAX_EXPORT_BATCH_SIZE: &str = "OTEL_BSP_MAX_EXPORT_BATCH_SIZE";
+/// Largest batch the SDK uses by default (`OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT`).
+const MAX_EXPORT_BATCH_SIZE_CEILING: usize = 512;
+/// Target for the content bytes in one export request, half the 4 MiB default
+/// gRPC message limit so metadata and encoding overhead have room.
+const EXPORT_CONTENT_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+/// Content attributes a single span can carry at the cap: input messages,
+/// output messages, tool definitions and system instructions (tool spans carry
+/// two, so this is the worst case).
+const CONTENT_ATTRIBUTES_PER_SPAN: usize = 4;
 
 /// Internal representation of supported OTLP trace export protocols.
 ///
@@ -284,6 +297,28 @@ fn forward_otel_env_inner(command: &mut tokio::process::Command, include_credent
         };
         command.env(name, value);
     }
+
+    forward_capture_env(command, include_credentials);
+}
+
+/// Trace content capture switches, which make spans carry prompts, replies and
+/// tool data. Only trusted children receive them; for any other child each one
+/// is removed explicitly, because `HARNX_OTEL_CAPTURE_*` isn't covered by
+/// [`strip_inherited_otel_env`] and would otherwise be inherited.
+fn forward_capture_env(command: &mut tokio::process::Command, trusted: bool) {
+    for name in harnx_core::trace_capture::env::ALL {
+        match env::var_os(name).filter(|_| trusted) {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+}
+
+/// Whether the environment asks for OTLP trace export, the same test
+/// [`init_telemetry`] applies. A process that stops a child which exports
+/// can use it to decide whether to give the child time to flush.
+pub fn export_configured() -> bool {
+    env::var_os(OTLP_ENDPOINT).is_some() || env::var_os(OTLP_TRACES_ENDPOINT).is_some()
 }
 
 /// Copies selected parent OpenTelemetry configuration into a trusted child command.
@@ -476,7 +511,7 @@ pub fn init_telemetry(service_name: &str) -> Result<TelemetryGuard> {
 }
 
 fn init_telemetry_inner(service_name: &str, options: &TelemetryOptions) -> Result<TelemetryGuard> {
-    if env::var_os(OTLP_ENDPOINT).is_none() && env::var_os(OTLP_TRACES_ENDPOINT).is_none() {
+    if !export_configured() {
         return Ok(TelemetryGuard { provider: None });
     }
 
@@ -548,6 +583,32 @@ fn resolve_trace_exporter() -> Result<Option<SpanExporter>> {
     Ok(Some(exporter))
 }
 
+/// Max export batch size that keeps a request of cap-sized content spans well
+/// under the 4 MiB gRPC limit: `clamp(2 MiB / (4 × max_bytes), 1, 512)`.
+fn content_safe_batch_size(max_bytes: usize) -> usize {
+    let per_span_worst_case = CONTENT_ATTRIBUTES_PER_SPAN.saturating_mul(max_bytes.max(1));
+    (EXPORT_CONTENT_BYTE_BUDGET / per_span_worst_case).clamp(1, MAX_EXPORT_BATCH_SIZE_CEILING)
+}
+
+/// Batch settings: SDK defaults and `OTEL_BSP_*` overrides, except that when
+/// content capture is on and `user_batch_size` (the raw
+/// `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` value) is unset, unparseable or zero, the
+/// batch size is [`content_safe_batch_size`]. Parsing follows the SDK
+/// (`usize::from_str`), so anything the SDK ignores is ignored here too; zero
+/// parses but is not a usable batch size, so it gets the safe size as well. Any
+/// other parseable user value wins; it is then the operator's job to keep
+/// requests under the collector's limit.
+fn batch_config(capture: &TraceContentCapture, user_batch_size: Option<&str>) -> BatchConfig {
+    let mut builder = BatchConfigBuilder::default();
+    let user_set = user_batch_size
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|size| size > 0);
+    if capture.any_enabled() && !user_set {
+        builder = builder.with_max_export_batch_size(content_safe_batch_size(capture.max_bytes));
+    }
+    builder.build()
+}
+
 /// The batched tracer provider behind every successful init.
 ///
 /// The batch span processor runs exporters on a Tokio async runtime. Both
@@ -555,7 +616,14 @@ fn resolve_trace_exporter() -> Result<Option<SpanExporter>> {
 /// runtime. Default schedule_delay of 5s means exports happen every 5s or on
 /// shutdown; the builder relies on the SDK defaults.
 fn trace_provider(exporter: SpanExporter, service_name: &str) -> SdkTracerProvider {
-    let batch = BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
+    let capture = TraceContentCapture::current();
+    let batch_config = batch_config(
+        &capture,
+        env::var(OTEL_BSP_MAX_EXPORT_BATCH_SIZE).ok().as_deref(),
+    );
+    let batch = BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio)
+        .with_batch_config(batch_config)
+        .build();
     let provider_builder = SdkTracerProvider::builder().with_span_processor(batch);
     if env::var_os(OTEL_SERVICE_NAME).is_none() {
         provider_builder
@@ -718,6 +786,179 @@ mod tests {
             .get_envs()
             .any(|(name, value)| { name.to_str() == Some(unset_name) && value.is_some() }));
     }
+
+    // qual:allow(unsafe) reason: "nextest runs each test in its own process, so env changes can't race"
+    fn set_test_env(name: &str, value: &str) {
+        // SAFETY: nextest runs each test in a separate process.
+        unsafe { env::set_var(name, value) };
+    }
+
+    // qual:allow(unsafe) reason: "nextest runs each test in its own process, so env changes can't race"
+    fn remove_test_env(name: &str) {
+        // SAFETY: nextest runs each test in a separate process.
+        unsafe { env::remove_var(name) };
+    }
+
+    fn set_capture_env() {
+        for name in harnx_core::trace_capture::env::ALL {
+            set_test_env(name, &format!("capture-{name}"));
+        }
+    }
+
+    #[test]
+    fn trusted_child_gets_every_capture_var() {
+        harnx_core::require_nextest();
+        set_capture_env();
+        let mut command = tokio::process::Command::new("unused");
+
+        forward_otel_env(&mut command);
+
+        for name in harnx_core::trace_capture::env::ALL {
+            let expected = format!("capture-{name}");
+            assert_command_env(&command, name, Some(&expected));
+        }
+    }
+
+    #[test]
+    fn untrusted_child_explicitly_loses_every_capture_var() {
+        harnx_core::require_nextest();
+        set_capture_env();
+        let mut command = tokio::process::Command::new("unused");
+
+        forward_otel_env_without_credentials(&mut command);
+
+        for name in harnx_core::trace_capture::env::ALL {
+            assert_command_env(&command, name, None);
+        }
+    }
+
+    #[test]
+    fn capture_vars_cover_standard_and_harnx_switches() {
+        let all = harnx_core::trace_capture::env::ALL;
+        assert!(all.contains(&"OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT"));
+        assert!(all.contains(&"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"));
+        assert!(all
+            .iter()
+            .any(|name| name.starts_with("HARNX_OTEL_CAPTURE_")));
+    }
+
+    #[test]
+    fn unset_capture_var_is_removed_not_forwarded_to_trusted_child() {
+        harnx_core::require_nextest();
+        let name = harnx_core::trace_capture::env::CAPTURE_LLM_INPUT;
+        remove_test_env(name);
+        let mut command = tokio::process::Command::new("unused");
+
+        forward_otel_env(&mut command);
+
+        assert_command_env(&command, name, None);
+    }
+
+    fn batch_size_of(config: &BatchConfig) -> usize {
+        let debug = format!("{config:?}");
+        let (_, rest) = debug
+            .split_once("max_export_batch_size: ")
+            .expect("BatchConfig debug output lists max_export_batch_size");
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse().ok())
+            .expect("batch size digits")
+    }
+
+    fn capture_with_cap(max_bytes: usize) -> TraceContentCapture {
+        TraceContentCapture {
+            max_bytes,
+            ..TraceContentCapture::all_enabled()
+        }
+    }
+
+    #[test]
+    fn content_safe_batch_size_follows_formula_and_clamps() {
+        // 2 MiB / (4 × 65536) = 8
+        assert_eq!(content_safe_batch_size(65_536), 8);
+        // 2 MiB / (4 × 1024) = 512
+        assert_eq!(content_safe_batch_size(1_024), 512);
+        // 2 MiB / (4 × 262144) = 2
+        assert_eq!(content_safe_batch_size(262_144), 2);
+        // Above the largest allowed cap the quotient hits the floor of 1.
+        assert_eq!(content_safe_batch_size(4 * 1024 * 1024), 1);
+        // Below the smallest allowed cap the quotient is clamped to the SDK default.
+        assert_eq!(content_safe_batch_size(16), 512);
+        assert_eq!(content_safe_batch_size(0), 512);
+    }
+
+    #[test]
+    fn capture_enabled_without_user_value_uses_content_safe_batch_size() {
+        harnx_core::require_nextest();
+        remove_test_env("OTEL_BSP_MAX_QUEUE_SIZE");
+        let capture = capture_with_cap(65_536);
+
+        assert_eq!(batch_size_of(&batch_config(&capture, None)), 8);
+        assert_eq!(
+            batch_size_of(&batch_config(&capture, Some("not a number"))),
+            8
+        );
+        assert_eq!(batch_size_of(&batch_config(&capture, Some(""))), 8);
+        assert_eq!(batch_size_of(&batch_config(&capture, Some(" 300"))), 8);
+        assert_eq!(
+            batch_size_of(&batch_config(&capture_with_cap(262_144), None)),
+            2
+        );
+    }
+
+    #[test]
+    fn single_enabled_kind_triggers_content_safe_batch_size() {
+        let capture = TraceContentCapture {
+            llm_output: true,
+            ..TraceContentCapture::default()
+        };
+
+        assert_eq!(batch_size_of(&batch_config(&capture, None)), 8);
+    }
+
+    #[test]
+    fn positive_user_batch_size_wins_and_zero_does_not() {
+        harnx_core::require_nextest();
+        remove_test_env("OTEL_BSP_MAX_QUEUE_SIZE");
+        let capture = capture_with_cap(65_536);
+        // The SDK reads the env var itself, so a positive user value survives
+        // untouched; zero parses but can't be used, so it gets the safe size.
+        for (user, expected) in [("300", 300), ("0", 8)] {
+            set_test_env(OTEL_BSP_MAX_EXPORT_BATCH_SIZE, user);
+            let user_value = env::var(OTEL_BSP_MAX_EXPORT_BATCH_SIZE).ok();
+            let config = batch_config(&capture, user_value.as_deref());
+            assert_eq!(batch_size_of(&config), expected, "{user}");
+        }
+    }
+
+    #[test]
+    fn capture_disabled_keeps_sdk_default_batch_size() {
+        harnx_core::require_nextest();
+        remove_test_env(OTEL_BSP_MAX_EXPORT_BATCH_SIZE);
+        remove_test_env("OTEL_BSP_MAX_QUEUE_SIZE");
+
+        let config = batch_config(&TraceContentCapture::disabled(), None);
+
+        assert_eq!(batch_size_of(&config), 512);
+    }
+
+    #[test]
+    fn content_safe_batch_size_keeps_other_bsp_defaults_and_queue_clamp() {
+        harnx_core::require_nextest();
+        remove_test_env(OTEL_BSP_MAX_EXPORT_BATCH_SIZE);
+        set_test_env("OTEL_BSP_MAX_QUEUE_SIZE", "4");
+        set_test_env("OTEL_BSP_SCHEDULE_DELAY", "1234");
+        let capture = capture_with_cap(1_024);
+
+        let config = batch_config(&capture, None);
+
+        // 512 from the formula, clamped to the queue size by the SDK.
+        assert_eq!(batch_size_of(&config), 4);
+        let debug = format!("{config:?}");
+        assert!(debug.contains("max_queue_size: 4"), "{debug}");
+        assert!(debug.contains("1.234s"), "{debug}");
+    }
+
     #[test]
     fn cleartext_remote_endpoint_drops_credential_headers() {
         assert!(!should_send_headers("http://collector.example:4318", true));

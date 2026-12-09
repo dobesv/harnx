@@ -86,6 +86,7 @@ async fn seed_test_log_entries(
     })
     .await?;
     log.append_event_async(&SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq: 2,
         fence_token: 0,
         timestamp: None,

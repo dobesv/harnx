@@ -162,6 +162,7 @@ fn fold_skips_delivered_notes_and_other_visibilities() {
         (
             seq,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: seq,
                 fence_token: 1,
                 timestamp: None,

@@ -2,13 +2,17 @@ use super::{
     ParentLink, SessionAgentSource, SessionMetadataPatch, SessionOverrides, SessionProperties,
     ToolContext,
 };
+use crate::session_log_layout::{agent_label, SessionLogLayout};
 use anyhow::Result;
 use harnx_core::agent_config::AgentVariables;
 use harnx_core::cid_url::SessionRef;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInitializer {
-    pub agent: SessionAgentSource,
+    /// Private for the same reason as `log_layout`: a cohort layout is
+    /// checked against the agent's name, so the agent is fixed at
+    /// construction.
+    pub(super) agent: SessionAgentSource,
     pub variables: AgentVariables,
     pub overrides: SessionOverrides,
     pub tool_context: ToolContext,
@@ -28,6 +32,10 @@ pub struct SessionInitializer {
     /// to the initial canonical record before it is first persisted. The
     /// initializer is not serialized, so this never reaches the wire schema.
     pub metadata_patch: Option<SessionMetadataPatch>,
+    /// Where the new session's log lives. Private so every choice goes
+    /// through `with_log_layout`, which checks the agent name can form a
+    /// stream name.
+    log_layout: SessionLogLayout,
 }
 
 // qual:allow(dry, boilerplate) reason: "Set-and-return builders are the established pattern for SessionInitializer; adding a builder-derive dependency for three trivial setters costs more than the pattern."
@@ -45,9 +53,11 @@ impl SessionInitializer {
         .expect("session_id is valid")
     }
 
-    pub fn named(name: impl Into<String>, variables: AgentVariables) -> Self {
+    /// An initializer for `agent` with the legacy log layout and nothing
+    /// else set, such as one rebuilt from an existing session's record.
+    pub fn for_agent(agent: SessionAgentSource, variables: AgentVariables) -> Self {
         Self {
-            agent: SessionAgentSource::Named { name: name.into() },
+            agent,
             variables,
             overrides: SessionOverrides::default(),
             tool_context: ToolContext::default(),
@@ -55,7 +65,12 @@ impl SessionInitializer {
             parent: None,
             creation_invocation: None,
             metadata_patch: None,
+            log_layout: SessionLogLayout::Legacy,
         }
+    }
+
+    pub fn named(name: impl Into<String>, variables: AgentVariables) -> Self {
+        Self::for_agent(SessionAgentSource::Named { name: name.into() }, variables)
     }
 
     pub fn inline(
@@ -63,17 +78,12 @@ impl SessionInitializer {
         variables: AgentVariables,
         overrides: SessionOverrides,
     ) -> Self {
+        let agent = SessionAgentSource::Inline {
+            instructions: instructions.into(),
+        };
         Self {
-            agent: SessionAgentSource::Inline {
-                instructions: instructions.into(),
-            },
-            variables,
             overrides,
-            tool_context: ToolContext::default(),
-            properties: SessionProperties::default(),
-            parent: None,
-            creation_invocation: None,
-            metadata_patch: None,
+            ..Self::for_agent(agent, variables)
         }
     }
 
@@ -86,6 +96,21 @@ impl SessionInitializer {
     pub fn with_metadata_patch(mut self, patch: SessionMetadataPatch) -> Self {
         self.metadata_patch = Some(patch);
         self
+    }
+
+    // qual:api — only tests choose the cohort layout until it is enabled
+    /// Choose the log layout for the session this creates. Fails for a
+    /// cohort layout when the agent name can't form a stream name.
+    pub fn with_log_layout(mut self, layout: SessionLogLayout) -> Result<Self> {
+        if layout == SessionLogLayout::Cohort {
+            agent_label(self.agent_name())?;
+        }
+        self.log_layout = layout;
+        Ok(self)
+    }
+
+    pub(crate) fn log_layout(&self) -> SessionLogLayout {
+        self.log_layout
     }
 
     /// Stamp the trusted creation identity on the first canonical record.
@@ -106,6 +131,14 @@ impl SessionInitializer {
     pub fn with_properties(mut self, properties: SessionProperties) -> Self {
         self.properties = properties;
         self
+    }
+
+    /// Supply trusted child state before the first KV create. Public metadata
+    /// and child patches cannot write this internal property.
+    pub fn with_experiment_state(mut self, state: super::ExperimentState) -> Result<Self> {
+        state.validate()?;
+        super::experiment::put_experiment_state(&mut self.properties, &state)?;
+        Ok(self)
     }
 
     /// Set an explicit identity for creation. Existing metadata is never changed by an initializer.

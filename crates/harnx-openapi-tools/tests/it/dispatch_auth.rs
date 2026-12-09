@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-const CLIENT_ID: &str = "svc-dispatch-client";
-const CLIENT_SECRET: &str = "sec-client-9a1f +/ä";
+pub(crate) const CLIENT_ID: &str = "svc-dispatch-client";
+pub(crate) const CLIENT_SECRET: &str = "sec-client-9a1f +/ä";
 const TOKEN_CURRENT: &str = "tok-current-8b2e+/=";
 const TOKEN_RETIRED: &str = "tok-retired-7c3d+/=";
 const CUSTOM_HEADER_NAME: &str = "X-Custom-Auth";
@@ -33,7 +33,11 @@ fn custom_auth_header() -> String {
 }
 
 fn test_catalog() -> Catalog {
-    let doc = SpecDocument::from_value(json!({
+    auth_catalog(false)
+}
+
+fn auth_catalog(with_query: bool) -> Catalog {
+    let mut root = json!({
         "openapi": "3.0.3",
         "info": {"title": "Dispatch Auth Test API", "version": "1.0.0"},
         "paths": {
@@ -101,19 +105,27 @@ fn test_catalog() -> Catalog {
                 }
             }
         }
-    }))
-    .unwrap();
+    });
+    if with_query {
+        root["openapi"] = json!("3.2.1");
+        root["paths"]["/items/{id}"]["query"] = json!({"operationId": "queryItem"});
+    }
+    let doc = SpecDocument::from_value(root).unwrap();
     Catalog::build(&doc, "authapi").unwrap()
 }
 
-fn write_secret_file(secret: &str) -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn write_secret_file(secret: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("client-secret");
     std::fs::write(&path, format!("{secret}\r\n")).unwrap();
     (dir, path)
 }
 
-fn oauth_config(token: &MockRecorder, api: &MockRecorder, secret_file: PathBuf) -> DispatchConfig {
+pub(crate) fn oauth_config(
+    token: &MockRecorder,
+    api: &MockRecorder,
+    secret_file: PathBuf,
+) -> DispatchConfig {
     let mut config = DispatchConfig {
         base_url: Some(api.url("/api")),
         oauth_token_url: Some(token.url("/token")),
@@ -126,7 +138,7 @@ fn oauth_config(token: &MockRecorder, api: &MockRecorder, secret_file: PathBuf) 
     config
 }
 
-fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
+pub(crate) fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
     let mut body = json!({
         "access_token": token,
         "token_type": "Bearer",
@@ -138,7 +150,7 @@ fn token_json(token: &str, expires_in: Option<u64>) -> PlannedResponse {
     PlannedResponse::json("200 OK", vec![], body.to_string())
 }
 
-fn sequential_token_responder(
+pub(crate) fn sequential_token_responder(
     prefix: &'static str,
     expires_in: Option<u64>,
 ) -> crate::dispatch_recorder::DefaultResponder {
@@ -149,18 +161,18 @@ fn sequential_token_responder(
     })
 }
 
-fn ok_json_echo(_req: &RecordedRequest) -> PlannedResponse {
+pub(crate) fn ok_json_echo(_req: &RecordedRequest) -> PlannedResponse {
     PlannedResponse::json("200 OK", vec![("X-Request-Id", "req-ok")], r#"{"ok":true}"#)
 }
 
-async fn invoke_ok(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
+pub(crate) async fn invoke_ok(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
     dispatcher
         .invoke(tool, args, CancellationToken::new())
         .await
         .unwrap_or_else(|err| panic!("{tool} unexpectedly failed: {err}"))
 }
 
-async fn invoke_recoverable(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
+pub(crate) async fn invoke_recoverable(dispatcher: &Dispatcher, tool: &str, args: Value) -> Value {
     let err = dispatcher
         .invoke(tool, args, CancellationToken::new())
         .await
@@ -412,18 +424,19 @@ async fn oauth_conflicts_and_incomplete_config_fail_before_network_io() {
 }
 
 #[tokio::test]
-async fn safe_reads_get_head_options_replay_at_most_once_after_401() {
+async fn safe_reads_get_head_options_query_replay_at_most_once_after_401() {
     harnx_core::require_nextest();
     for (tool, expected_method) in [
         ("getItem", "GET"),
         ("headItem", "HEAD"),
         ("optionsItem", "OPTIONS"),
+        ("queryItem", "QUERY"),
     ] {
         let token_srv = MockRecorder::spawn_http(sequential_token_responder("safe-", None)).await;
         let api_srv = MockRecorder::spawn_http(Arc::new(ok_json_echo)).await;
         let (_dir, secret_path) = write_secret_file(CLIENT_SECRET);
         let dispatcher = Dispatcher::new(
-            test_catalog(),
+            auth_catalog(expected_method == "QUERY"),
             oauth_config(&token_srv, &api_srv, secret_path),
         )
         .unwrap();

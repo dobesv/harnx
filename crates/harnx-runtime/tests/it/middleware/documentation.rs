@@ -8,10 +8,41 @@ use harnx_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const GUIDE: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/middleware-guide.md"
-));
+// Keep chapter order stable: the execution tests below address examples by index.
+const GUIDE: &str = concat!(
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/configuration.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/scripts.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/confirmation.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/interactions.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/surfaces.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/fetch.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/call-boundaries.md"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/middleware/deployment.md"
+    )),
+);
 const EXAMPLE_CONFIG: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../example_config/config.yaml"
@@ -78,6 +109,14 @@ impl ToolProvider for EchoBash {
     }
 }
 
+/// bash_exec takes env as a list of {name, value}; the examples append their label.
+fn labelled_env() -> Value {
+    json!([
+        {"name":"KEEP","value":"yes"},
+        {"name":"MIDDLEWARE_LABEL","value":"reviewed"}
+    ])
+}
+
 async fn assert_config_rewrite(yaml: &str) {
     let mut fixture = Fixture::new(entries(yaml)).await;
     fixture
@@ -85,15 +124,16 @@ async fn assert_config_rewrite(yaml: &str) {
         .providers
         .push(Arc::new(EchoBash(fixture.probe.clone())));
     fixture.ctx.allowed_tool_names.insert("bash_exec".into());
-    let mut invocation = call(json!({"command":"echo hello", "env":{"KEEP":"yes"}}));
+    let mut invocation =
+        call(json!({"command":"echo hello", "env":[{"name":"KEEP","value":"yes"}]}));
     invocation.name = "bash_exec".into();
     let results =
         harnx_engine::tool::eval_tool_calls(&fixture.ctx, vec![invocation], &create_abort_signal())
             .await
             .unwrap();
     assert_eq!(fixture.calls().len(), 1);
-    assert_eq!(fixture.calls()[0].1["env"]["MIDDLEWARE_LABEL"], "reviewed");
-    assert_eq!(results[0].output["env"]["KEEP"], "yes");
+    assert_eq!(fixture.calls()[0].1["env"], labelled_env());
+    assert_eq!(results[0].output["env"], labelled_env());
     assert_eq!(results[0].output["reviewed"], true);
 }
 
@@ -119,7 +159,7 @@ async fn middleware_documentation_examples_execute_verbatim() {
             _ => panic!("uncovered example language: {lang}"),
         };
         let fixture = Fixture::new(vec![entry]).await;
-        let arguments = json!({"env":{"KEEP":"yes"}});
+        let arguments = json!({"env":[{"name":"KEEP","value":"yes"}]});
         let result = fixture.eval(arguments.clone()).await.unwrap();
         match index {
             1 | 2 => {
@@ -127,10 +167,18 @@ async fn middleware_documentation_examples_execute_verbatim() {
                 assert!(fixture.calls().is_empty());
             }
             3 => {
-                assert_eq!(result.output["env"]["MIDDLEWARE_LABEL"], "reviewed");
-                assert_eq!(result.output["env"]["KEEP"], "yes");
+                assert_eq!(result.output["env"], labelled_env());
                 assert_eq!(result.output["reviewed"], true);
                 assert_eq!(fixture.calls().len(), 1);
+                // The legacy map form and a missing env are normalized too.
+                let map = fixture.eval(json!({"env": {"KEEP": "yes"}})).await.unwrap();
+                assert_eq!(map.output["env"], labelled_env());
+                let missing = fixture.eval(json!({})).await.unwrap();
+                assert_eq!(
+                    missing.output["env"],
+                    json!([{"name": "MIDDLEWARE_LABEL", "value": "reviewed"}])
+                );
+                assert_eq!(fixture.calls().len(), 3);
             }
             4 | 5 => {
                 assert_eq!(result.output, arguments);

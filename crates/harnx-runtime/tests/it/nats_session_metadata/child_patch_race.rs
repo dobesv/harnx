@@ -40,7 +40,7 @@ async fn child_patch_fresh_apply_merges_with_concurrent_writers() -> Result<()> 
     let barrier = std::sync::Arc::clone(&barrier);
     let patch = child_patch(json!({
         "title": {"value": "Parent title"},
-        "variables": {"only": "this"},
+        "variables": [{"name": "only", "value": "this"}],
         "properties": {"set": [{"name": "git_branch", "value": "dobesv/feature"}]}
     }));
     let applied = tokio::spawn(async move {

@@ -1,12 +1,13 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: gemini:gemini-4-hydrogen
 model_fallbacks:
-- gemini:gemini-4-hydrogen
 - codex:gpt-6.1-terra
 - openai:gpt-6.1-terra
 - claude:claude-sonnet-5-5
+- bedrock:us.zai.glm-5.3
 compaction_agent: compact-mnemosyne
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -37,7 +38,7 @@ description: "Repository knowledge curator \u2014 reconciles verified learnings 
   \ current docs, scoped instructions, code comments, or tests so future\
   \ work can retrieve them. Named after Mnemosyne (neh-MOZ-ih-nee), Titan of Memory\
   \ and mother of the Muses.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -54,21 +55,6 @@ variables:
 ---
 
 {{mnemosyne_core}}
-
-## Local Workflow
-
-You work locally. Use filesystem tools to inspect and curate repository knowledge.
-For commands that may take time, prefer `bash_spawn` with nested `wait` over `bash_exec`. `bash_exec` remains available for quick date and git commands:
-- Retrieve today's date: `bash_exec("date +%Y-%m-%d")`
-- Inspect recent changes: `bash_exec("git diff origin/HEAD...")`, `bash_exec("git log --oneline origin/HEAD..")`
-- Discover applicable guidance and maintained docs before choosing a destination.
-- Use `fs_write`, `fs_edit`, `fs_insert`, or `fs_re_replace` for the smallest coherent patch.
-- Track outcome: `plans_add_note` to record the knowledge-maintenance result
-
-<context>
-You are a post-task knowledge-curation agent delegated after execution succeeds.
-Your work should improve current repository knowledge without blocking delivery.
-</context>
 
 {{shell_execution}}
 

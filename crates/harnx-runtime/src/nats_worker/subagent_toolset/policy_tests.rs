@@ -87,33 +87,9 @@ async fn generated_prompt_schema_preserves_strict_and_non_strict_null_semantics(
 }
 
 async fn assert_schema(spec: ToolSpec) {
-    let declaration =
-        |parameters: harnx_core::tool::JsonSchema| harnx_core::tool::ToolDeclaration {
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            parameters,
-            mcp_tool_name: None,
-            mcp_server_name: None,
-            call_template: None,
-            result_template: None,
-            idempotent_hint: None,
-            read_only_hint: None,
-            kind: None,
-        };
     let canonical =
         harnx_core::tool::JsonSchema::from_tool_schema(spec.input_schema.clone()).unwrap();
-    let data =
-        |parameters: harnx_core::tool::JsonSchema| harnx_client::client::ChatCompletionsData {
-            messages: vec![harnx_core::message::Message::new(
-                harnx_core::message::MessageRole::User,
-                harnx_core::message::MessageContent::Text("work".into()),
-            )],
-            temperature: None,
-            top_p: None,
-            functions: Some(vec![declaration(parameters)]),
-            stream: false,
-            attachments_dir: None,
-        };
+    let data = |parameters| request_data(&spec, parameters);
     let model = harnx_core::model::Model::new("openai", "gpt-4o");
     let non_strict =
         harnx_client::openai::openai_build_chat_completions_body(data(canonical.clone()), &model);
@@ -121,24 +97,11 @@ async fn assert_schema(spec: ToolSpec) {
         non_strict["tools"][0]["function"]["parameters"],
         spec.input_schema
     );
-    // The metadata object advertises a free-form string-to-string variables
-    // map — the map contract the tool accepts — which strict mode cannot
-    // express. The Responses provider intentionally sends these tools without
-    // strict mode (keeping the map in the schema) instead of dropping it.
-    let body = responses_request_body(data(canonical.clone())).await;
-    let tool = &body["tools"][0];
-    assert_eq!(tool["strict"], false);
-    assert_eq!(tool["parameters"], spec.input_schema);
-
-    // Everything outside that map still strict-converts, so the null
-    // semantics of optional scalar arguments stay protected.
-    let mut without_map = spec.input_schema.clone();
-    without_map["properties"]
-        .as_object_mut()
-        .expect("tool schema properties")
-        .remove("metadata");
-    let strict_body =
-        responses_request_body(data(harnx_core::tool::JsonSchema::new(without_map))).await;
+    // Every object in the schema, including metadata.variables (a list of
+    // {name, value} entries), is closed, so the Responses provider sends the
+    // whole tool strict and the null semantics of optional scalar arguments
+    // stay protected.
+    let strict_body = responses_request_body(data(canonical.clone())).await;
     let strict = &strict_body["tools"][0];
     assert_eq!(strict["strict"], true);
     assert_eq!(strict["description"], spec.description);
@@ -173,7 +136,75 @@ async fn assert_schema(spec: ToolSpec) {
     assert!(parse_prompt_args(json!({"message": null})).is_err());
 }
 
-async fn responses_request_body(data: harnx_client::client::ChatCompletionsData) -> Value {
+/// `session_new`, `session_prompt` and `session_send` declare only closed
+/// objects (metadata.variables is a list of {name, value} entries, not an
+/// open map), so the Responses provider sends each of them strict with its
+/// metadata intact.
+#[tokio::test]
+async fn write_tool_schemas_are_sent_strict_with_metadata() {
+    let tools = super::tool_specs("helper");
+    for spec in tools.iter().take(3) {
+        let parameters =
+            harnx_core::tool::JsonSchema::from_tool_schema(spec.input_schema.clone()).unwrap();
+        let body = responses_request_body(request_data(spec, parameters)).await;
+        let tool = &body["tools"][0];
+        assert_eq!(tool["strict"], true, "{} must be sent strict", spec.name);
+        let metadata = &tool["parameters"]["properties"]["metadata"];
+        let variables = &metadata["properties"]["variables"];
+        assert_eq!(
+            variables["type"],
+            json!(["array", "null"]),
+            "{}: {variables}",
+            spec.name
+        );
+        assert_eq!(variables["items"]["type"], "object", "{}", spec.name);
+        assert_eq!(
+            variables["items"]["required"],
+            json!(["name", "value"]),
+            "{}",
+            spec.name
+        );
+        assert_eq!(
+            variables["items"]["additionalProperties"], false,
+            "{}",
+            spec.name
+        );
+    }
+}
+
+/// A one-tool request for `spec`, declared with `parameters`.
+pub(super) fn request_data(
+    spec: &ToolSpec,
+    parameters: harnx_core::tool::JsonSchema,
+) -> harnx_client::client::ChatCompletionsData {
+    harnx_client::client::ChatCompletionsData {
+        messages: vec![harnx_core::message::Message::new(
+            harnx_core::message::MessageRole::User,
+            harnx_core::message::MessageContent::Text("work".into()),
+        )],
+        temperature: None,
+        top_p: None,
+        functions: Some(vec![harnx_core::tool::ToolDeclaration {
+            prompt: None,
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            parameters,
+            mcp_tool_name: None,
+            mcp_server_name: None,
+            call_template: None,
+            result_template: None,
+            idempotent_hint: None,
+            read_only_hint: None,
+            kind: None,
+        }]),
+        stream: false,
+        attachments_dir: None,
+    }
+}
+
+pub(super) async fn responses_request_body(
+    data: harnx_client::client::ChatCompletionsData,
+) -> Value {
     use harnx_client::Client;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,7 +3,7 @@ use super::*;
 use harnx_core::{message::MessageContentPart, tool::ToolResult};
 
 pub(super) fn messages(calls: MessageContentToolCalls, model: &Model) -> Vec<Value> {
-    let with_rounds = valid_rounds(&calls) && requires_reasoning_replay(model);
+    let with_rounds = calls.has_consistent_rounds() && requires_reasoning_replay(model);
     let mut messages = if with_rounds {
         round_messages(&calls, model)
     } else if calls.sequence {
@@ -50,16 +50,6 @@ fn round_messages(calls: &MessageContentToolCalls, model: &Model) -> Vec<Value> 
         offset = end;
     }
     messages
-}
-
-fn valid_rounds(calls: &MessageContentToolCalls) -> bool {
-    !calls.rounds.is_empty()
-        && calls.rounds.iter().all(|round| round.tool_count > 0)
-        && calls
-            .rounds
-            .iter()
-            .try_fold(0usize, |total, round| total.checked_add(round.tool_count))
-            == Some(calls.tool_results.len())
 }
 
 fn append_images(messages: &mut Vec<Value>, results: &[ToolResult]) {

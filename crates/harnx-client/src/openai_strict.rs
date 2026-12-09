@@ -322,6 +322,32 @@ mod tests {
         );
     }
 
+    /// Name/value lists are how model-facing tools take variables and headers
+    /// (the script `bash` tool's `env`), because a free-form map can't be strict.
+    #[test]
+    fn name_value_lists_stay_strict() {
+        let entry = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
+            "required": ["name", "value"],
+            "additionalProperties": false
+        });
+        let converted = strict(json!({
+            "type": "object",
+            "properties": {
+                "script": {"type": "string"},
+                "env": {"type": ["array", "null"], "items": entry}
+            },
+            "required": ["script"]
+        }))
+        .unwrap();
+        assert_eq!(
+            converted["properties"]["env"],
+            json!({"type": ["array", "null"], "items": entry})
+        );
+        assert_eq!(converted["required"], json!(["script", "env"]));
+    }
+
     #[test]
     fn nested_objects_and_any_of_variants_are_converted() {
         let converted = strict(json!({

@@ -31,6 +31,7 @@ use crate::{
 pub struct SpecFetchPolicy {
     destinations: Vec<PermittedDestination>,
     ca: Option<std::path::PathBuf>,
+    identity: Option<(std::path::PathBuf, std::path::PathBuf)>,
     allow_plain_http: bool,
 }
 
@@ -42,6 +43,7 @@ struct PermittedDestination {
     port: Option<u16>,
 }
 
+// qual:allow(dry, boilerplate) reason: "Keep the small explicit policy builder API; client identity must set certificate and key together."
 impl SpecFetchPolicy {
     pub fn new() -> Self {
         Self::default()
@@ -66,11 +68,22 @@ impl SpecFetchPolicy {
         self
     }
 
-    /// Trust an additional CA PEM file for spec fetches. The fetch client
-    /// never receives a client certificate, so the API/token client
-    /// identity is never presented to a spec host.
+    /// Trust an additional CA PEM file for spec fetches.
     pub fn with_ca(mut self, ca: impl Into<std::path::PathBuf>) -> Self {
         self.ca = Some(ca.into());
+        self
+    }
+
+    /// Present this PEM client certificate and private key to the configured
+    /// spec URL. Identity is opt-in and independent of API/token credentials.
+    /// Files are read only when fetching a remote specification; redirects
+    /// are never followed.
+    pub fn with_identity(
+        mut self,
+        cert: impl Into<std::path::PathBuf>,
+        key: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.identity = Some((cert.into(), key.into()));
         self
     }
 
@@ -83,6 +96,12 @@ impl SpecFetchPolicy {
 
     pub(super) fn ca(&self) -> Option<&std::path::Path> {
         self.ca.as_deref()
+    }
+
+    pub(super) fn identity(&self) -> Option<(&std::path::Path, &std::path::Path)> {
+        self.identity
+            .as_ref()
+            .map(|(cert, key)| (cert.as_path(), key.as_path()))
     }
 }
 

@@ -7,13 +7,13 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ServerHandler;
 use serde::de::DeserializeOwned;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::{client::FetchedPage, format};
 
 use super::image::try_image_result;
 use super::model::PlayerResponse;
-use super::params::DEFAULT_MAX_LENGTH;
+use super::schema::tool_schema;
 use super::script_result::{script_page, ResultStyle};
 use super::{FetchParams, FetchServer, YoutubeTranscriptParams, TOOL_DESCRIPTIONS};
 
@@ -238,20 +238,35 @@ impl FetchServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.dispatch(request).await
+    }
+
+    /// Bad arguments, such as a header named twice, are recoverable tool
+    /// errors like a failed fetch, not JSON-RPC errors.
+    async fn dispatch(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
         let arguments = request.arguments;
         match request.name.as_ref() {
-            "fetch_html" => domain_result(self.fetch_html_impl(parse_arguments(arguments)?).await),
-            "fetch_markdown" => {
-                domain_result(self.fetch_markdown_impl(parse_arguments(arguments)?).await)
-            }
-            "fetch_txt" => domain_result(self.fetch_txt_impl(parse_arguments(arguments)?).await),
-            "fetch_json" => domain_result(self.fetch_json_impl(parse_arguments(arguments)?).await),
-            "fetch_readable" => {
-                domain_result(self.fetch_readable_impl(parse_arguments(arguments)?).await)
-            }
+            "fetch_html" => domain_result(
+                async { self.fetch_html_impl(parse_arguments(arguments)?).await }.await,
+            ),
+            "fetch_markdown" => domain_result(
+                async { self.fetch_markdown_impl(parse_arguments(arguments)?).await }.await,
+            ),
+            "fetch_txt" => domain_result(
+                async { self.fetch_txt_impl(parse_arguments(arguments)?).await }.await,
+            ),
+            "fetch_json" => domain_result(
+                async { self.fetch_json_impl(parse_arguments(arguments)?).await }.await,
+            ),
+            "fetch_readable" => domain_result(
+                async { self.fetch_readable_impl(parse_arguments(arguments)?).await }.await,
+            ),
             "fetch_youtube_transcript" => domain_result(
-                self.fetch_youtube_transcript_impl(parse_arguments(arguments)?)
-                    .await,
+                async {
+                    self.fetch_youtube_transcript_impl(parse_arguments(arguments)?)
+                        .await
+                }
+                .await,
             ),
             name => Err(ErrorData::invalid_params(
                 format!("unknown tool: {name}"),
@@ -269,56 +284,11 @@ fn parse_arguments<T: DeserializeOwned>(
     })
 }
 
-pub(crate) fn tool_schema(name: &str) -> Map<String, Value> {
-    let mut properties = Map::new();
-    properties.insert(
-        "url".to_owned(),
-        json!({"type":"string","description":"HTTP or HTTPS URL to fetch."}),
-    );
-    properties.insert(
-        "headers".to_owned(),
-        json!({"type":"object","additionalProperties":{"type":"string"},"description":"Request headers as string values."}),
-    );
-    properties.insert(
-        "proxy".to_owned(),
-        json!({"type":"string","description":"Proxy URL. Rejected unless server started with --allow-private-ip."}),
-    );
-    properties.insert(
-        "max_length".to_owned(),
-        json!({"type":"integer","minimum":0,"default":DEFAULT_MAX_LENGTH,"description":"Compatibility character limit applied before smart truncation. Zero means unlimited."}),
-    );
-    properties.insert(
-        "start_index".to_owned(),
-        json!({"type":"integer","minimum":0,"default":0,"description":"Compatibility character offset applied before smart truncation."}),
-    );
-    properties.insert(
-        "head_lines".to_owned(),
-        json!({"type":"integer","minimum":0,"description":"Lines to preserve from the start."}),
-    );
-    properties.insert(
-        "tail_lines".to_owned(),
-        json!({"type":"integer","minimum":0,"description":"Lines to preserve from the end."}),
-    );
-    properties.insert(
-        "max_output_bytes".to_owned(),
-        json!({"type":"integer","minimum":1,"description":"Maximum output size after transformation."}),
-    );
-    if name == "fetch_youtube_transcript" {
-        properties.insert(
-            "lang".to_owned(),
-            json!({"type":"string","default":"en","description":"YouTube caption language code."}),
-        );
-    }
-    let mut schema = Map::new();
-    schema.insert("type".to_owned(), Value::String("object".to_owned()));
-    schema.insert("properties".to_owned(), Value::Object(properties));
-    schema.insert("required".to_owned(), json!(["url"]));
-    schema
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::params::DEFAULT_MAX_LENGTH;
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn all_schemas_require_url_and_expose_truncation() {
@@ -331,6 +301,52 @@ mod tests {
                 DEFAULT_MAX_LENGTH
             );
             assert!(schema["properties"].get("max_output_bytes").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_arguments_are_recoverable_tool_errors() {
+        for name in TOOL_DESCRIPTIONS.iter().map(|(name, _)| *name) {
+            let arguments = json!({
+                "url": "https://example.com",
+                "headers": [
+                    {"name": "Accept", "value": "a"},
+                    {"name": "accept", "value": "b"},
+                ],
+            });
+            let result = FetchServer::new(false)
+                .dispatch(
+                    CallToolRequestParams::new(name)
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(result.is_error, Some(true), "{name}");
+            let text = &result.content[0].as_text().unwrap().text;
+            assert!(
+                text.contains("duplicate header name `accept`"),
+                "{name}: {text}"
+            );
+        }
+        let unknown = FetchServer::new(false)
+            .dispatch(CallToolRequestParams::new("missing"))
+            .await;
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn headers_schema_is_a_closed_name_value_list() {
+        for (name, _) in TOOL_DESCRIPTIONS {
+            let schema = Value::Object(tool_schema(name));
+            let headers = &schema["properties"]["headers"];
+            assert_eq!(headers["type"], "array");
+            assert!(headers["description"].is_string());
+            let items = &headers["items"];
+            assert_eq!(items["type"], "object");
+            assert_eq!(items["required"], json!(["name", "value"]));
+            assert_eq!(items["additionalProperties"], false);
+            assert_eq!(items["properties"]["name"]["type"], "string");
+            assert_eq!(items["properties"]["value"]["type"], "string");
         }
     }
 }

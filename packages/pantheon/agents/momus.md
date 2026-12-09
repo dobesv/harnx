@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-planner
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -31,7 +32,7 @@ use_tools:
 description: "Plan reviewer \u2014 verifies that implementation plans are executable\
   \ and that file references are valid. Named after Momus (MOH-mus), the Greek god\
   \ of satire and criticism who found fault in everything.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -55,15 +56,6 @@ variables:
 {{repo_docs}}
 
 {{ast_grep_search}}
-
----
-
-## Final Reminders
-
-Assess whether a fresh executing agent can deliver the agreed behavior without inventing
-consequential requirements or architecture. Report all material readiness gaps, most important
-first, with evidence and a concrete remedy. Routine local choices and stylistic preferences
-are not grounds for rejection. Preserve the fresh-reader paraphrase even when approving.
 
 {{shell_execution}}
 

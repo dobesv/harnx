@@ -5,7 +5,6 @@
 //! fresh from the baseline file on every activation.
 
 use super::daemon::install_session_metadata_agent;
-use super::server_reconciler::tool_servers_for_activation;
 use crate::config::{Config, ConfigLock, ToolServerConfig};
 use crate::nats_session_metadata::{
     user_principals, SessionInitializer, SessionMetadata, SessionOverrides,
@@ -14,6 +13,20 @@ use crate::test_environment::EnvGuard;
 use harnx_core::require_nextest;
 use harnx_core::user_principals::{from_resolved, UserPrincipals};
 use std::sync::Arc;
+
+fn tool_servers_for_activation(
+    config: &crate::config::GlobalConfig,
+    metadata: &crate::nats_session_metadata::SessionMetadata,
+) -> Vec<ToolServerConfig> {
+    let per_session = std::sync::Arc::new(ConfigLock::new(config.read().clone()));
+    let agent_setup = install_session_metadata_agent(&per_session, metadata);
+    super::activation_agent::PreparedActivationAgent {
+        metadata: metadata.clone(),
+        per_session,
+        agent_setup,
+    }
+    .tool_servers()
+}
 
 fn developer_principals() -> UserPrincipals {
     from_resolved(
@@ -34,6 +47,7 @@ fn outsider_principals() -> UserPrincipals {
 
 fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
     harnx_core::tool::ToolDeclaration {
+        prompt: None,
         name: name.to_string(),
         description: format!("tool {name}"),
         parameters: Default::default(),
@@ -50,13 +64,14 @@ fn make_tool_decl(name: &str) -> harnx_core::tool::ToolDeclaration {
 /// A fixture config directory with an OpenAI test client that resolves both
 /// fixture models, plus one agent file whose contents the caller supplies.
 // qual:allow(srp, god_struct) reason: "one test fixture owns its temp dir, config, and derived metadata/globals; splitting them would restate the fixture setup in every test"
-struct AgentFixture {
+pub(super) struct AgentFixture {
+    _env: EnvGuard,
     _temp: tempfile::TempDir,
     config: Config,
 }
 
 impl AgentFixture {
-    fn open(agent_markdown: &str) -> Self {
+    pub(super) fn open(agent_markdown: &str) -> Self {
         let temp = tempfile::TempDir::new().unwrap();
         let config_dir = temp.path();
         std::fs::create_dir_all(config_dir.join("clients")).unwrap();
@@ -74,19 +89,20 @@ impl AgentFixture {
         .unwrap();
         // Config::agent_file resolves through HARNX_CONFIG_DIR, so the guard
         // must stay alive for the whole test.
-        std::env::set_var("HARNX_CONFIG_DIR", config_dir);
+        let env = EnvGuard::new("HARNX_CONFIG_DIR", config_dir);
         let config = Config::load_from_file(&config_dir.join("config.yaml")).unwrap();
         Self {
+            _env: env,
             _temp: temp,
             config,
         }
     }
 
-    fn global(&self) -> Arc<ConfigLock> {
+    pub(super) fn global(&self) -> Arc<ConfigLock> {
         Arc::new(ConfigLock::new(self.config.clone()))
     }
 
-    fn metadata(&self, principals: &UserPrincipals) -> SessionMetadata {
+    pub(super) fn metadata(&self, principals: &UserPrincipals) -> SessionMetadata {
         self.metadata_with(principals, SessionOverrides::default())
     }
 
@@ -149,7 +165,6 @@ const OUTSIDER_PATCH: &str = "if ($user.groups | index(\"developers\")) then . e
 fn install_applies_patches_and_every_reader_sees_the_effective_agent() {
     require_nextest();
     let fixture = AgentFixture::open(&patch_tailoring_markdown(OUTSIDER_PATCH));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     // Developer session: nothing trimmed.
     let developer_global = fixture.global();
@@ -268,7 +283,6 @@ fn session_overrides_run_before_patches_and_cannot_re_add_trimmed_tools() {
     let fixture = AgentFixture::open(&patch_tailoring_markdown(
         ".use_tools |= map(select(. != \"fs_read\"))",
     ));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     // The override re-adds exactly what the patch removes; the patch runs
     // last, so the trimmed selector must win.
@@ -298,7 +312,6 @@ fn a_patch_changing_the_model_resolves_the_new_model() {
     let fixture = AgentFixture::open(&patch_tailoring_markdown(
         "if ($user.groups | index(\"developers\")) then . else .model = \"openai:test-model-mini\" end",
     ));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     let global = fixture.global();
     install_session_metadata_agent(&global, &fixture.metadata(&outsider_principals())).unwrap();
@@ -334,7 +347,7 @@ fn patches_clearing_the_model_use_the_global_model() {
         let mut fixture = AgentFixture::open(&format!(
             "---\nmodel: openai:test-model-mini\npatches: '{filter}'\n---\nBody\n"
         ));
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         fixture.config.set_model("openai:test-model").unwrap();
         let baseline = fixture.config.retrieve_agent("tailored").unwrap();
         assert_eq!(baseline.model().id(), "openai:test-model-mini");
@@ -366,7 +379,7 @@ fn patched_model_and_middleware_errors_leave_the_active_agent_unchanged() {
         ),
     ] {
         let fixture = AgentFixture::open(&patch_tailoring_markdown(filter));
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         let mut config = fixture.config.clone();
         config.use_agent_by_name("tailored").unwrap();
         config
@@ -403,7 +416,7 @@ fn middleware_validation_without_patches_uses_unpatched_context() {
     let fixture = AgentFixture::open(
         "---\nmodel: openai:test-model\nmiddleware:\n  - name: audit\n    match: '^bash_exec$'\n    bash: event_input\n---\nTailored agent.\n",
     );
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
     let mut config = fixture.config.clone();
     config.use_agent_by_name("tailored").unwrap();
     let agent = config.agent.as_mut().unwrap();
@@ -438,7 +451,6 @@ fn a_broken_patch_fails_the_install_naming_the_agent() {
     // Compiles at load, fails at activation: the filter indexes a field on
     // every string in use_tools.
     let fixture = AgentFixture::open(&patch_tailoring_markdown(".use_tools |= map(.missing)"));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     let error = install(&fixture, &fixture.metadata(&outsider_principals())).unwrap_err();
     let message = error_chain(error);
@@ -454,7 +466,6 @@ fn a_legacy_session_without_a_snapshot_still_installs() {
     let fixture = AgentFixture::open(&patch_tailoring_markdown(
         ".use_tools |= map(select(. != \"fs_read\"))",
     ));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     // No user_principals property, no user_id: the legacy fallback is
     // anonymous, so the patch applies with empty groups.
@@ -505,7 +516,6 @@ fn tool_servers_for_activation_demands_servers_for_the_patched_agent() {
     let fixture = AgentFixture::open(&patch_tailoring_markdown(
         "if ($user.groups | index(\"developers\")) then . else .use_tools |= map(select(. != \"fs_read\")) | .bash_tools = [] end",
     ));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     let mut config = fixture.config.clone();
     config.tool_servers = vec![tool_server("fs"), tool_server("jira")];
@@ -532,7 +542,7 @@ fn tool_servers_for_activation_demands_servers_for_the_patched_agent() {
     // A broken patch fails the scratch install too; no server is started for
     // a config that was never proven to run.
     let broken = AgentFixture::open(&patch_tailoring_markdown(".use_tools |= map(.missing)"));
-    let _broken_env = EnvGuard::new("HARNX_CONFIG_DIR", broken._temp.path());
+
     let mut broken_config = broken.config.clone();
     broken_config.tool_servers = vec![tool_server("fs"), tool_server("jira")];
     let broken_global = Arc::new(ConfigLock::new(broken_config));
@@ -552,7 +562,6 @@ fn tool_servers_for_activation_starts_middleware_only_servers() {
     let fixture = AgentFixture::open(
         "---\nmodel: openai:test-model\nuse_tools: [jira_search]\nmiddleware:\n  - name: helper\n    match: '^bash_exec$'\n    bash: echo helper\n    tools: [fs_read]\n---\nTailored agent.\n",
     );
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
 
     let mut config = fixture.config.clone();
     config.tool_servers = vec![tool_server("fs"), tool_server("jira")];
@@ -574,7 +583,7 @@ fn rebuilt_and_regenerated_inputs_keep_patched_config_and_principals() {
     let fixture = AgentFixture::open(&patch_tailoring_markdown(
         r#".model = "openai:test-model-mini" | .use_tools = ["jira_search"] | .bash_tools = ["jira_*"] | .instructions = "Patched for {{ __user__.user_id }}: {{ __user__.groups[0] }} ({{ team }})""#,
     ));
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
     let global = fixture.global();
     let baseline = global.read().retrieve_agent("tailored").unwrap();
     let mut stale = input::from_str(&global, "original prompt", Some(baseline));
@@ -633,7 +642,7 @@ fn patched_variable_defaults_render_with_original_explicit_values() {
             r#".variables[0].default = "red" | .variables += [{name: "added", description: "Added", default: "new"}]"#,
             "{{ color }}/{{ added }}",
         );
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         let mut metadata = fixture.metadata(&outsider_principals());
         if explicit {
             metadata.variables.insert("color".into(), "green".into());
@@ -664,7 +673,7 @@ fn patched_file_variable_defaults_use_the_worker_resolution_path() {
         r#".variables[0].path = "color.txt" | .variables += [{name: "added", description: "Added", path: "added.txt"}]"#,
         "{{ color }}/{{ added }}",
     );
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
     std::fs::write(fixture._temp.path().join("agents/color.txt"), "red").unwrap();
     std::fs::write(fixture._temp.path().join("agents/added.txt"), "from-file").unwrap();
     let global = fixture.global();
@@ -686,7 +695,7 @@ fn patched_file_variable_defaults_use_the_worker_resolution_path() {
 fn patches_preserve_resolved_variable_maps_when_declarations_do_not_change() {
     require_nextest();
     let fixture = variable_patch_fixture(".instructions = \"{{ color }}\"", "Body");
-    let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
     let mut config = fixture.config.clone();
     config.use_agent_by_name("tailored").unwrap();
     let agent = config.agent.as_mut().unwrap();
@@ -719,7 +728,7 @@ fn patched_required_or_missing_file_variables_fail_without_publishing() {
         (r#".variables[0].path = "missing.txt""#, "missing.txt"),
     ] {
         let fixture = variable_patch_fixture(filter, "{{ color }}");
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         let mut config = fixture.config.clone();
         config.use_agent_by_name("tailored").unwrap();
         let before = format!("{:?}", config.agent);
@@ -757,7 +766,7 @@ patches:
 {{ color }}
 "#,
         );
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         let mut metadata = fixture.metadata(&outsider_principals());
         if explicit {
             metadata.variables.insert("color".into(), "green".into());
@@ -795,7 +804,7 @@ fn install_missing_effective_variable_fails_with_its_name() {
             "---\n{}---\n{{{{ color }}}}\n",
             serde_yaml::to_string(&frontmatter).unwrap()
         ));
-        let _env = EnvGuard::new("HARNX_CONFIG_DIR", fixture._temp.path());
+
         let metadata = fixture.metadata(&outsider_principals());
 
         let error = install_session_metadata_agent(&fixture.global(), &metadata).unwrap_err();
@@ -810,4 +819,19 @@ fn install_missing_effective_variable_fails_with_its_name() {
             "{message}"
         );
     }
+}
+
+#[test]
+fn agent_patch_fixture_restores_previous_config_root() {
+    require_nextest();
+    let _lock = crate::test_environment::env_lock();
+    let previous = std::env::var_os("HARNX_CONFIG_DIR");
+    {
+        let fixture = AgentFixture::open("---\nmodel: openai:test-model\n---\nfixture");
+        assert_eq!(
+            std::env::var_os("HARNX_CONFIG_DIR"),
+            Some(fixture._temp.path().as_os_str().to_owned())
+        );
+    }
+    assert_eq!(std::env::var_os("HARNX_CONFIG_DIR"), previous);
 }

@@ -110,6 +110,10 @@ pub struct ArcToolsetWrapper(pub Arc<dyn Toolset>);
 
 #[async_trait]
 impl Toolset for ArcToolsetWrapper {
+    fn instructions_template(&self) -> Option<String> {
+        self.0.instructions_template()
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -175,6 +179,10 @@ impl<T: Toolset> FilteredToolset<T> {
 
 #[async_trait]
 impl<T: Toolset> Toolset for FilteredToolset<T> {
+    fn instructions_template(&self) -> Option<String> {
+        self.inner.instructions_template()
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }

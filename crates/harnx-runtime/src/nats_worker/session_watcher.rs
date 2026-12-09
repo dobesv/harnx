@@ -1,6 +1,6 @@
-//! Follows a session's own JetStream stream for the duration of a turn.
+//! Follows a session's log for the duration of a turn.
 //!
-//! The worker's own stream is the only interrupt authority: a client-issued
+//! The session's log is the only interrupt authority: a client-issued
 //! `Cancel` control command (`nats_worker::control`) is merely a latency hint
 //! that is re-verified against the log before it acts. This watcher is what
 //! actually reacts to the durable entry, concurrently with whatever the turn
@@ -14,12 +14,13 @@
 //! executable one also tells the session's calls that opted in to stop on a
 //! new message (waits), so the model sees it without waiting out the limit.
 //!
-//! The stream cursor survives reconnects: it advances as each message is
-//! seen, not only when the consumer runs dry (which an ordered push
-//! consumer essentially never does on its own), so a broker hiccup resumes
-//! just past the last message actually delivered instead of replaying the
-//! whole turn's history. An entry that fails to deserialize is skipped and
-//! logged, not treated as a reason to reconnect.
+//! The cursor is an entry number, as the log numbers entries in either
+//! layout, and it survives reconnects: it advances as each entry is seen,
+//! not only when the follower runs dry (which an ordered push consumer
+//! essentially never does on its own), so a broker hiccup resumes just past
+//! the last entry actually delivered instead of replaying the whole turn's
+//! history. An entry that fails to deserialize is skipped and logged, not
+//! treated as a reason to reconnect.
 //!
 //! The Cancel path awaits only the in-flight snapshot before firing the
 //! abort signal; the actual publish fan-out runs on its own detached task so
@@ -31,9 +32,8 @@
 //! triggers execution at the post-turn safe boundary. This mirrors the Cancel
 //! detection but without firing the abort signal.
 
+use crate::nats_session_log::{Followed, NatsSessionLog};
 use crate::nats_tool_provider::{publish_tool_cancel, NatsInFlightCalls};
-use async_nats::jetstream::consumer::{push::OrderedConfig, DeliverPolicy};
-use futures_util::StreamExt;
 use harnx_core::session::SessionLogEntry;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,7 +46,8 @@ pub(super) struct SessionWatcherCtx {
     pub client: async_nats::Client,
     /// Storage key, not necessarily the bare frontend-facing session id.
     pub session_id: String,
-    /// Tail sequence observed at activation; watching starts just after it.
+    /// Number of the log's newest entry at activation; watching starts just
+    /// after it.
     pub start_after: u64,
     pub abort_signal: crate::utils::AbortSignal,
     /// Held for the whole session execution: a strong handle keeps the
@@ -54,7 +55,8 @@ pub(super) struct SessionWatcherCtx {
     /// during the turn land where this watcher's snapshot can find them.
     pub in_flight: NatsInFlightCalls,
     /// The `after_seq_observer` high-water mark shared with the log backend:
-    /// sequences <= this were written by this worker, not a foreign writer.
+    /// entries numbered <= this were written by this worker, not a foreign
+    /// writer.
     pub own_appends: Arc<AtomicU64>,
     pub pending_input: Arc<AtomicBool>,
     pub interrupted: Arc<Mutex<Option<InterruptNotice>>>,
@@ -63,8 +65,9 @@ pub(super) struct SessionWatcherCtx {
     pub pending_compaction: Arc<Mutex<Option<String>>>,
 }
 
-/// Recorded when a foreign `Cancel` interrupts the turn: which log sequence
-/// ended it, and the cancellation id threaded through to the tool cancels.
+/// Recorded when a foreign `Cancel` interrupts the turn: the number of the
+/// entry that ended it, and the cancellation id threaded through to the tool
+/// cancels.
 #[derive(Debug, Clone)]
 pub(super) struct InterruptNotice {
     pub cancel_seq: u64,
@@ -106,57 +109,35 @@ pub(super) fn spawn_session_watcher(ctx: SessionWatcherCtx) -> tokio::task::Join
 /// one ended.
 const WATCH_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Follow the stream from just after `*cursor` until the consumer errors
-/// (broker hiccup, missed heartbeat, connection loss). `*cursor` advances as
-/// every message is seen, independent of the `Result` this returns — a
-/// stack local that only escaped via a successful return would be lost on
-/// every real exit here, since those are all `?`, and the caller would then
-/// reconnect from the start of this call and replay everything already
-/// processed (re-snapshotting and re-cancelling a possibly different
-/// in-flight set for a `Cancel` seen twice).
+/// Follow the log from just after entry `*cursor` until the follower errors
+/// (broker hiccup, missed heartbeat, connection loss, an entry numbered no
+/// higher than the last one delivered). A cohort session deleted and created
+/// again does not end it: the follower stays on the old prefix.
+/// `*cursor` advances as every entry is seen, independent of the `Result`
+/// this returns — a stack local that only escaped via a successful return
+/// would be lost on every real exit here, since those are all `?`, and the
+/// caller would then reconnect from the start of this call and replay
+/// everything already processed (re-snapshotting and re-cancelling a
+/// possibly different in-flight set for a `Cancel` seen twice).
 async fn watch_from(ctx: &SessionWatcherCtx, cursor: &mut u64) -> anyhow::Result<()> {
-    let stream = ctx
-        .jetstream
-        .get_stream(crate::nats_session_log::stream_name_for_session(
-            &ctx.session_id,
-        ))
-        .await?;
-    let consumer = stream
-        .create_consumer(OrderedConfig {
-            // A push consumer is delivered to a subject, not pulled; an
-            // ordered consumer still needs one of its own; `Default::default`
-            // leaves this empty, which the server treats as "no push
-            // subject" and then rejects for carrying an idle heartbeat
-            // (`consumer idle heartbeat requires a push based consumer`).
-            deliver_subject: ctx.client.new_inbox(),
-            filter_subject: crate::nats_session_log::subject_for_session(&ctx.session_id),
-            deliver_policy: DeliverPolicy::ByStartSequence {
-                start_sequence: *cursor + 1,
-            },
-            ..Default::default()
-        })
-        .await?;
-    let mut messages = consumer.messages().await?;
-    while let Some(message) = messages.next().await {
-        let message = message?;
-        let seq = message
-            .info()
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-            .stream_sequence;
-        *cursor = seq;
-        // A frontend's Cancel always lands at a higher sequence than this
-        // worker's last append at the moment it is observed here: the
+    let log = NatsSessionLog::new(ctx.jetstream.clone(), &ctx.session_id);
+    let mut follower = log.follow_after(&ctx.client, *cursor).await?;
+    while let Some(followed) = follower.next().await {
+        let Followed { number, payload } = followed?;
+        *cursor = number;
+        // A frontend's Cancel always lands at a higher entry number than
+        // this worker's last append at the moment it is observed here: the
         // worker's own next append would have conflicted first.
-        if seq <= ctx.own_appends.load(Ordering::Relaxed) {
+        if number <= ctx.own_appends.load(Ordering::Relaxed) {
             continue; // our own append, not a foreign interrupt
         }
-        match crate::nats_session_log::deserialize_entry(&message.payload) {
-            Ok(entry) => handle_watcher_entry(ctx, seq, entry).await,
+        match crate::nats_session_log::deserialize_entry(&payload) {
+            Ok(entry) => handle_watcher_entry(ctx, number, entry).await,
             Err(error) => {
                 // Cursor already moved past this row. Restarting would replay
                 // earlier Cancel entries, so skip only the undecodable entry.
                 log::warn!(
-                    "session watcher skipping undecodable entry: session_id={} seq={seq} error={error:#}",
+                    "session watcher skipping undecodable entry: session_id={} entry={number} error={error:#}",
                     ctx.session_id
                 );
             }

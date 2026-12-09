@@ -208,6 +208,7 @@ mod tests {
 
     fn registration(package: Option<&str>) -> Registration {
         Registration {
+            instructions_template: None,
             user_id: None,
             ownerless_only: false,
             connection_id: None,

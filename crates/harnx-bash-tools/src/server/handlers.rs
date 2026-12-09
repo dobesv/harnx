@@ -7,6 +7,7 @@ pub(crate) struct ExecPipelineParams<'a> {
     pub(crate) extra_env: Option<&'a HashMap<String, String>>,
     pub(crate) timeout_secs: Option<u64>,
     pub(crate) truncate_opts: TruncateOpts,
+    pub(crate) overflow: harnx_structure::overflow::OverflowMode,
     pub(crate) include_log_hints: bool,
     /// Notes a script-style result carries for line caps it cannot apply.
     pub(crate) line_cap_notes: Vec<String>,

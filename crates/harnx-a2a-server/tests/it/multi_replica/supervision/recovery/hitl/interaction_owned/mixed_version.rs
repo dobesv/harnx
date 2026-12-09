@@ -106,9 +106,21 @@ async fn run_mixed_version_test(kind: MixedFixtureKind, foreground: bool) -> Res
     })
     .await
     .with_context(|| format!("runtime completion: {}", t.h.logs.text()))??;
-    let response =
-        t.b.rpc("alice", "GetTask", json!({"id": setup.task_id}))
-            .await?;
+    // Settlement follows the runtime's completion: B's sweep or the foreground
+    // GetTask repair projects it, so poll GetTask until the task leaves working.
+    let response = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let response =
+                t.b.rpc("alice", "GetTask", json!({"id": setup.task_id}))
+                    .await?;
+            if response["result"]["status"]["state"] != "TASK_STATE_WORKING" {
+                return Ok::<_, anyhow::Error>(response);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the resumed task never settled")??;
     assert_eq!(
         response["result"]["status"]["state"],
         "TASK_STATE_COMPLETED"

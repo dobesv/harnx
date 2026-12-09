@@ -1,4 +1,4 @@
-//! harnx-openapi-tools: Swagger 2.0 / OpenAPI 3.0 normalization and compact
+//! harnx-openapi-tools: Swagger 2.0 / OpenAPI 3.0–3.2 normalization and compact
 //! tool catalogs.
 //!
 //! Normalization is pure: no authentication, no toolset hosting, and the
@@ -10,8 +10,8 @@
 //! compact discovery list ([`Catalog::tool_specs`]) or the dispatch table
 //! ([`Catalog::operations`]).
 //!
-//! Supported: Swagger 2.0 and OpenAPI 3.0.x documents (JSON or YAML) with
-//! local references, including recursive definitions. OpenAPI 3.1, external
+//! Supported: Swagger 2.0 and OpenAPI 3.0.x–3.2.x documents (JSON or YAML) with
+//! local references, including recursive definitions. External
 //! references, cookie parameters and exotic serialization styles are rejected
 //! with actionable, located diagnostics — an operation is never silently
 //! missing.

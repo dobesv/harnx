@@ -8,17 +8,15 @@
 //! report until a gate file appears; `HARNX_TEST_BROKER_NOTICE_MS` shrinks
 //! the notice cadence so these tests need no multi-second sleeps.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use harnx::test_utils::interrupt::{
     assert_process_reaped, spawn_harnx_subcommand_with_envs, spawn_oneshot_with_envs,
     wait_for_exit, write_minimal_config, ConfigPaths, GatedNats,
 };
 use harnx::test_utils::mock_openai_server::{MockOpenAiScript, MockOpenAiServer, MockOpenAiTurn};
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::Child;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
 
 #[cfg(test)]
 mod subcommand_admission;
@@ -27,99 +25,77 @@ const NOTICE_SEAM_MS: &str = "200";
 const EXIT_BUDGET: Duration = Duration::from_secs(10);
 const TURN_BUDGET: Duration = Duration::from_secs(60);
 
-/// Streams a child pipe line-by-line on a reader thread so the test can
-/// assert on output while the child is still running.
-struct OutputPump {
-    receiver: Receiver<String>,
-    handle: std::thread::JoinHandle<()>,
-}
+#[cfg(test)]
+mod child;
+#[cfg(test)]
+mod harness_tests;
+#[cfg(test)]
+mod output;
+use child::ChildOwner;
+use output::OutputPump;
 
-impl OutputPump {
-    fn start<R: Read + Send + 'static>(pipe: R) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel::<String>();
-        let handle = std::thread::spawn(move || {
-            for line in BufReader::new(pipe).lines() {
-                match line {
-                    Ok(line) => {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self { receiver, handle }
-    }
-
-    fn wait_for_line(&self, needle: &str, budget: Duration) -> Result<String> {
-        let deadline = Instant::now() + budget;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.receiver.recv_timeout(remaining) {
-                Ok(line) if line.contains(needle) => return Ok(line),
-                Ok(_) => continue,
-                Err(RecvTimeoutError::Timeout) => {
-                    bail!("no output line matching {needle:?} within {budget:?}")
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    bail!("output closed before a line matching {needle:?} appeared")
-                }
-            }
-        }
-    }
-
-    fn drain(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        while let Ok(line) = self.receiver.try_recv() {
-            lines.push(line);
-        }
-        lines
-    }
-
-    fn finish(self) {
-        let _ = self.handle.join();
-    }
-}
-
-struct ChildPipes {
-    child: Child,
+struct ChildPipes<'a> {
+    // Fields drop in order: stop/reap the CLI while both readers still drain.
+    child: ChildOwner<'a>,
     stdout: OutputPump,
     stderr: OutputPump,
 }
 
-fn spawn_one_shot_piped(
+impl ChildPipes<'_> {
+    fn wait_and_collect(&mut self, budget: Duration) -> Result<(ExitStatus, String, String)> {
+        // Keep ChildOwner armed until the caller has asserted production
+        // broker cleanup; dropping it here would hide a leaked broker.
+        let status = wait_for_exit(&mut self.child, budget)?;
+        let stdout = self.stdout.finish()?.join("\n");
+        let stderr = self.stderr.finish()?.join("\n");
+        Ok((status, stdout, stderr))
+    }
+}
+
+fn spawn_one_shot_piped<'a>(
+    gate: &'a GatedNats,
     paths: &ConfigPaths,
-    harnx_bin: &Path,
     prompt: &str,
     args: &[&str],
     envs: &[(String, String)],
-) -> Result<ChildPipes> {
+) -> Result<ChildPipes<'a>> {
     let env_refs: Vec<(&str, &str)> = envs
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let child = spawn_oneshot_with_envs(paths, harnx_bin, prompt, args, &env_refs)?;
-    pipes_for(child)
+    let child = spawn_oneshot_with_envs(
+        paths,
+        Path::new(env!("CARGO_BIN_EXE_harnx")),
+        prompt,
+        args,
+        &env_refs,
+    )?;
+    pipes_for(child, Some(gate))
 }
 
-fn spawn_subcommand_piped(
+fn spawn_subcommand_piped<'a>(
+    gate: &'a GatedNats,
     paths: &ConfigPaths,
-    harnx_bin: &Path,
     args: &[&str],
     envs: &[(String, String)],
-) -> Result<ChildPipes> {
+) -> Result<ChildPipes<'a>> {
     let env_refs: Vec<(&str, &str)> = envs
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let child = spawn_harnx_subcommand_with_envs(paths, harnx_bin, args, &env_refs)?;
-    pipes_for(child)
+    let child = spawn_harnx_subcommand_with_envs(
+        paths,
+        Path::new(env!("CARGO_BIN_EXE_harnx")),
+        args,
+        &env_refs,
+    )?;
+    pipes_for(child, Some(gate))
 }
 
-fn pipes_for(mut child: Child) -> Result<ChildPipes> {
-    let stdout = OutputPump::start(child.stdout.take().context("stdout piped")?);
-    let stderr = OutputPump::start(child.stderr.take().context("stderr piped")?);
+fn pipes_for(child: Child, gate: Option<&GatedNats>) -> Result<ChildPipes<'_>> {
+    let mut child = ChildOwner::new(child, gate);
+    let stdout = OutputPump::start(child.stdout.take().context("stdout piped")?)?;
+    let stderr = OutputPump::start(child.stderr.take().context("stderr piped")?)?;
     Ok(ChildPipes {
         child,
         stdout,
@@ -161,11 +137,10 @@ fn nats_slow_final_only_cmd_reports_on_stderr_cancels_and_hands_off() -> Result<
     let mock = mock_single_turn("NATS final smoke");
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), &format!("http://127.0.0.1:{}/v1", mock.port()))?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let mut first = spawn_one_shot_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         "hello slow broker",
         &["--final-only"],
         &gate.child_env(NOTICE_SEAM_MS),
@@ -193,7 +168,7 @@ fn nats_slow_final_only_cmd_reports_on_stderr_cancels_and_hands_off() -> Result<
         "repeat notice must keep explaining how to stop waiting: {second_notice}"
     );
     assert!(
-        first.stdout.drain().is_empty(),
+        first.stdout.drain()?.is_empty(),
         "final-only stdout must stay clean while waiting"
     );
     let broker_pid = gate.started(0)?;
@@ -203,10 +178,7 @@ fn nats_slow_final_only_cmd_reports_on_stderr_cancels_and_hands_off() -> Result<
     );
 
     sigint(&first.child);
-    let status = wait_for_exit(&mut first.child, EXIT_BUDGET)?;
-    let stderr = first.stderr.drain().join("\n");
-    first.stdout.finish();
-    first.stderr.finish();
+    let (status, _, stderr) = first.wait_and_collect(EXIT_BUDGET)?;
     assert_eq!(
         status.code(),
         Some(1),
@@ -222,17 +194,13 @@ fn nats_slow_final_only_cmd_reports_on_stderr_cancels_and_hands_off() -> Result<
 
     gate.allow()?;
     let mut second = spawn_one_shot_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         "retry after slow start",
         &["--final-only"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
-    let status = wait_for_exit(&mut second.child, TURN_BUDGET)?;
-    let stdout = second.stdout.drain().join("\n");
-    let stderr = second.stderr.drain().join("\n");
-    second.stdout.finish();
-    second.stderr.finish();
+    let (status, stdout, stderr) = second.wait_and_collect(TURN_BUDGET)?;
     assert!(status.success(), "second run failed: {stderr}");
     assert_eq!(
         stdout, "NATS final smoke",
@@ -257,11 +225,10 @@ fn nats_bare_session_cmd_waits_patiently_and_ctrl_c_cancels() -> Result<()> {
     let mock = mock_single_turn("bare session smoke");
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), &format!("http://127.0.0.1:{}/v1", mock.port()))?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let mut first = spawn_one_shot_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         "bare session slow broker",
         &["--final-only", "--session"],
         &gate.child_env(NOTICE_SEAM_MS),
@@ -276,10 +243,7 @@ fn nats_bare_session_cmd_waits_patiently_and_ctrl_c_cancels() -> Result<()> {
     );
 
     sigint(&first.child);
-    let status = wait_for_exit(&mut first.child, EXIT_BUDGET)?;
-    let stderr = first.stderr.drain().join("\n");
-    first.stdout.finish();
-    first.stderr.finish();
+    let (status, _, stderr) = first.wait_and_collect(EXIT_BUDGET)?;
     assert_eq!(
         status.code(),
         Some(1),
@@ -303,11 +267,10 @@ fn nats_slow_list_sessions_cmd_waits_cancels_then_lists() -> Result<()> {
     };
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let mut first = spawn_subcommand_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         &["list", "sessions"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
@@ -328,10 +291,7 @@ fn nats_slow_list_sessions_cmd_waits_cancels_then_lists() -> Result<()> {
         .wait_for_line("Waiting for nats-server", Duration::from_secs(5))?;
 
     sigint(&first.child);
-    let status = wait_for_exit(&mut first.child, EXIT_BUDGET)?;
-    let stderr = first.stderr.drain().join("\n");
-    first.stdout.finish();
-    first.stderr.finish();
+    let (status, _, stderr) = first.wait_and_collect(EXIT_BUDGET)?;
     assert_eq!(
         status.code(),
         Some(1),
@@ -345,16 +305,12 @@ fn nats_slow_list_sessions_cmd_waits_cancels_then_lists() -> Result<()> {
 
     gate.allow()?;
     let mut second = spawn_subcommand_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         &["list", "sessions"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
-    let status = wait_for_exit(&mut second.child, TURN_BUDGET)?;
-    let stdout = second.stdout.drain().join("\n");
-    let stderr = second.stderr.drain().join("\n");
-    second.stdout.finish();
-    second.stderr.finish();
+    let (status, stdout, stderr) = second.wait_and_collect(TURN_BUDGET)?;
     assert!(status.success(), "listing rerun failed: {stderr}");
     assert!(
         stdout.trim().is_empty(),
@@ -374,11 +330,10 @@ fn nats_tool_routing_waits_patiently_cancels_then_completes() -> Result<()> {
     };
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let mut first = spawn_subcommand_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         &["list", "tools", "--json"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
@@ -392,10 +347,7 @@ fn nats_tool_routing_waits_patiently_cancels_then_completes() -> Result<()> {
     );
 
     sigint(&first.child);
-    let status = wait_for_exit(&mut first.child, EXIT_BUDGET)?;
-    let stderr = first.stderr.drain().join("\n");
-    first.stdout.finish();
-    first.stderr.finish();
+    let (status, _, stderr) = first.wait_and_collect(EXIT_BUDGET)?;
     assert_eq!(
         status.code(),
         Some(1),
@@ -409,16 +361,12 @@ fn nats_tool_routing_waits_patiently_cancels_then_completes() -> Result<()> {
 
     gate.allow()?;
     let mut second = spawn_subcommand_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         &["list", "tools", "--json"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
-    let status = wait_for_exit(&mut second.child, TURN_BUDGET)?;
-    let stdout = second.stdout.drain().join("\n");
-    let stderr = second.stderr.drain().join("\n");
-    second.stdout.finish();
-    second.stderr.finish();
+    let (status, stdout, stderr) = second.wait_and_collect(TURN_BUDGET)?;
     assert!(status.success(), "tool routing rerun failed: {stderr}");
     // Machine-readable stdout stays parseable on the routed path.
     let _tools: serde_json::Value = serde_json::from_str(&stdout)
@@ -438,11 +386,10 @@ fn nats_slow_startup_stays_outside_operation_budget() -> Result<()> {
     };
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let mut child = spawn_subcommand_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         &["--timeout-secs", "2", "list", "tools", "--json"],
         &gate.child_env(NOTICE_SEAM_MS),
     )?;
@@ -459,11 +406,7 @@ fn nats_slow_startup_stays_outside_operation_budget() -> Result<()> {
     );
 
     gate.allow()?;
-    let status = wait_for_exit(&mut child.child, TURN_BUDGET)?;
-    let stdout = child.stdout.drain().join("\n");
-    let stderr = child.stderr.drain().join("\n");
-    child.stdout.finish();
-    child.stderr.finish();
+    let (status, stdout, stderr) = child.wait_and_collect(TURN_BUDGET)?;
     assert!(
         status.success(),
         "operation after slow startup failed: {stderr}"
@@ -499,7 +442,6 @@ fn nats_list_sessions_post_readiness_budget_fires() -> Result<()> {
     gate.allow()?;
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let stall_envs = gate_env_with(
         &gate,
@@ -508,11 +450,8 @@ fn nats_list_sessions_post_readiness_budget_fires() -> Result<()> {
             ("HARNX_TEST_SESSION_LIST_STALL_MS", "1500"),
         ],
     );
-    let mut child = spawn_subcommand_piped(&paths, &harnx_bin, &["list", "sessions"], &stall_envs)?;
-    let status = wait_for_exit(&mut child.child, EXIT_BUDGET)?;
-    let stderr = child.stderr.drain().join("\n");
-    child.stdout.finish();
-    child.stderr.finish();
+    let mut child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &stall_envs)?;
+    let (status, _, stderr) = child.wait_and_collect(EXIT_BUDGET)?;
     assert!(!status.success(), "stalled listing must fail: {stderr}");
     assert!(
         stderr.contains("Timed out listing sessions"),
@@ -525,12 +464,8 @@ fn nats_list_sessions_post_readiness_budget_fires() -> Result<()> {
 
     // Control: same ready broker, no seams — the plain listing completes.
     let envs = gate.child_env(NOTICE_SEAM_MS);
-    let mut control = spawn_subcommand_piped(&paths, &harnx_bin, &["list", "sessions"], &envs)?;
-    let status = wait_for_exit(&mut control.child, EXIT_BUDGET)?;
-    let stdout = control.stdout.drain().join("\n");
-    let stderr = control.stderr.drain().join("\n");
-    control.stdout.finish();
-    control.stderr.finish();
+    let mut control = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
+    let (status, stdout, stderr) = control.wait_and_collect(EXIT_BUDGET)?;
     assert!(status.success(), "control listing failed: {stderr}");
     assert!(
         stdout.trim().is_empty(),
@@ -552,7 +487,6 @@ fn nats_reservation_post_readiness_budget_fires() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     // No model is reached: the run fails at the reservation before any call.
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let stall_envs = gate_env_with(
         &gate,
@@ -562,16 +496,13 @@ fn nats_reservation_post_readiness_budget_fires() -> Result<()> {
         ],
     );
     let mut child = spawn_one_shot_piped(
+        &gate,
         &paths,
-        &harnx_bin,
         "hello slow reservation",
         &["--final-only"],
         &stall_envs,
     )?;
-    let status = wait_for_exit(&mut child.child, EXIT_BUDGET)?;
-    let stderr = child.stderr.drain().join("\n");
-    child.stdout.finish();
-    child.stderr.finish();
+    let (status, _, stderr) = child.wait_and_collect(EXIT_BUDGET)?;
     assert!(!status.success(), "stalled reservation must fail: {stderr}");
     assert!(
         stderr.contains("Timed out reserving a new NATS session ID"),
@@ -594,7 +525,6 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
     gate.allow()?;
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
 
     let stall_envs = gate_env_with(
         &gate,
@@ -603,16 +533,9 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
             ("HARNX_TEST_WORKER_ACTIVATION_STALL_MS", "1500"),
         ],
     );
-    let mut child = spawn_subcommand_piped(
-        &paths,
-        &harnx_bin,
-        &["list", "tools", "--json"],
-        &stall_envs,
-    )?;
-    let status = wait_for_exit(&mut child.child, EXIT_BUDGET)?;
-    let stderr = child.stderr.drain().join("\n");
-    child.stdout.finish();
-    child.stderr.finish();
+    let mut child =
+        spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &stall_envs)?;
+    let (status, _, stderr) = child.wait_and_collect(EXIT_BUDGET)?;
     assert!(!status.success(), "stalled activation must fail: {stderr}");
     assert!(
         stderr.contains("Tool worker startup timed out"),
@@ -623,13 +546,8 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
 
     // Control: same ready broker, no seams — the routed tool listing completes.
     let envs = gate.child_env(NOTICE_SEAM_MS);
-    let mut control =
-        spawn_subcommand_piped(&paths, &harnx_bin, &["list", "tools", "--json"], &envs)?;
-    let status = wait_for_exit(&mut control.child, TURN_BUDGET)?;
-    let stdout = control.stdout.drain().join("\n");
-    let stderr = control.stderr.drain().join("\n");
-    control.stdout.finish();
-    control.stderr.finish();
+    let mut control = spawn_subcommand_piped(&gate, &paths, &["list", "tools", "--json"], &envs)?;
+    let (status, stdout, stderr) = control.wait_and_collect(TURN_BUDGET)?;
     assert!(status.success(), "control tool listing failed: {stderr}");
     let _tools: serde_json::Value = serde_json::from_str(&stdout)
         .with_context(|| format!("control tool listing stdout must be JSON, got: {stdout:?}"))?;
@@ -642,55 +560,26 @@ fn nats_worker_activation_post_readiness_budget_fires() -> Result<()> {
 /// and every child it started is reaped (no leaked brokers hold the lock).
 #[test]
 fn nats_bootstrap_broker_failure_exhausts_attempts_and_cleans_up() -> Result<()> {
-    // Capability probe, same policy as GatedNats.
-    let real = match std::env::var_os("NATS_SERVER_BIN") {
-        Some(value) if Path::new(&value).is_file() => PathBuf::from(value),
-        _ => match which::which("nats-server") {
-            Ok(found) => found,
-            Err(_) => {
-                eprintln!("skipping: nats-server binary not found");
-                return Ok(());
-            }
-        },
+    let Some(gate) = GatedNats::new()? else {
+        return Ok(());
     };
-    let fixture = tempfile::tempdir()?;
-    let root = fixture.path();
-    std::fs::create_dir(root.join("real"))?;
-    std::os::unix::fs::symlink(real.canonicalize()?, root.join("real/nats-server"))?;
     // Like GatedNats's wrapper but failing immediately: record the PID, then
     // die before binding a port.
     let wrapper = r#"#!/bin/sh
 set -eu
 root=${0%/*}
 if [ "$1" = --version ]; then exec "$root/real/nats-server" "$@"; fi
+printf '%s %s\n' "$PPID" "$$" >> "$root/parents"
 printf '%s\n' "$$" >> "$root/starts"
 exit 23
 "#;
-    std::fs::write(root.join("nats-server"), wrapper)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        root.join("nats-server"),
-        std::fs::Permissions::from_mode(0o700),
-    )?;
+    std::fs::write(gate.wrapper(), wrapper)?;
 
     let tmp = tempfile::tempdir()?;
     let paths = write_minimal_config(tmp.path(), "http://127.0.0.1:1/v1")?;
-    let harnx_bin = PathBuf::from(env!("CARGO_BIN_EXE_harnx"));
-    let envs = vec![
-        (
-            "NATS_SERVER_BIN".to_string(),
-            root.join("nats-server").to_string_lossy().into_owned(),
-        ),
-        (
-            "HARNX_TEST_BROKER_NOTICE_MS".to_string(),
-            NOTICE_SEAM_MS.to_string(),
-        ),
-    ];
-    let mut child = spawn_subcommand_piped(&paths, &harnx_bin, &["list", "sessions"], &envs)?;
-    let status = wait_for_exit(&mut child.child, Duration::from_secs(30))?;
-    let stderr = child.stderr.drain().join("\n");
-    child.stdout.finish();
-    child.stderr.finish();
+    let envs = gate.child_env(NOTICE_SEAM_MS);
+    let mut child = spawn_subcommand_piped(&gate, &paths, &["list", "sessions"], &envs)?;
+    let (status, _, stderr) = child.wait_and_collect(Duration::from_secs(30))?;
     assert!(
         !status.success(),
         "a broker that dies on every attempt must fail the frontend: {stderr}"
@@ -701,12 +590,7 @@ exit 23
     );
     // Cleanup: every broker child the frontend started was reaped before the
     // process exited, so a retry is not blocked by a zombie holding the lock.
-    let starts = root.join("starts");
-    let pids: Vec<u32> = std::fs::read_to_string(&starts)
-        .context("wrapper never started")?
-        .lines()
-        .map(|pid| pid.parse::<u32>().context("wrapper PID"))
-        .collect::<Result<_>>()?;
+    let pids = gate.attempts();
     assert_eq!(pids.len(), 5, "exactly the manager's 5 launch attempts");
     for pid in &pids {
         assert_process_reaped(*pid);

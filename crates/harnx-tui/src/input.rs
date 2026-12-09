@@ -267,7 +267,7 @@ impl Tui {
         }
 
         match (key.code, key.modifiers) {
-            (KeyCode::Char('a'), KeyModifiers::CONTROL) => self.pick_attachment_files().await,
+            (KeyCode::Char('o'), KeyModifiers::CONTROL) => self.pick_attachment_files().await,
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.handle_ctrl_d().await,
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => self.handle_ctrl_c().await,
             (KeyCode::Up, KeyModifiers::NONE) => {

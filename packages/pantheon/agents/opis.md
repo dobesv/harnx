@@ -1,12 +1,13 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: codex:gpt-6.2-sol
 model_fallbacks:
-- gemini:gemini-4-hydrogen
-- codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
+- gemini:gemini-4-neon
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reliability
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -27,8 +28,11 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Performance & scalability specialist — reviews diffs for throughput, latency, and resource-usage regressions including N+1 queries, unbounded result sets, missing indexes, superlinear algorithms, render inefficiencies, memory growth, and redundant work. Named after Opis (OH-pis), guardian of accountability and consequences.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -65,3 +69,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

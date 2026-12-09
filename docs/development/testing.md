@@ -1,0 +1,292 @@
+# Writing and debugging tests
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Add integration tests, broker fixtures, and capability probes.
+
+### Integration test layout
+
+Each crate's integration tests build as one binary, `tests/it/main.rs`, with
+every test file a module of it. Add a new file under `tests/it/` and declare
+it there; shared helpers such as `common` are declared once in `main.rs` and
+reached with `use crate::common;`. A new top-level `tests/foo.rs` still works,
+but Cargo builds it as a separate binary that links the whole dependency graph
+again, and linking 128 of those was most of a Windows CI build.
+
+Test names carry the module, e.g. `tmux_e2e::retry_all_fail_shows_warnings_in_tui`,
+so select tests with `test(/^tmux_e2e::/)` rather than `binary(tmux_e2e)`;
+every integration binary is now named `it`. insta snapshots for these tests
+live in `tests/it/snapshots/` with an `it__` prefix. A test that reruns its own
+binary with `--exact <name>` needs that full name, and should check the run
+reports `1 passed`: a name that matches nothing runs no test and still exits
+0, which left `llama_server_mock`'s parent-death test passing without its
+helper for as long as the helper's name lacked the module.
+
+When interpolating host `Path` or `TempDir` values into BashKit scripts in
+tests, quote them with `shell_words::quote` (see `bash_script_mode.rs` and
+`nats_worker/image_attachments/native/script_mode.rs`): Windows temp paths
+contain backslashes that BashKit otherwise parses as escapes, and temp
+directories can contain spaces.
+
+If an integration module depends on `#[cfg(unix)]` helpers or Unix-only commands
+(such as `kill -s TERM` or `client_credentials::telemetry` in
+`crates/harnx-mcp-remote/tests/it/main.rs`), gate its `mod` declaration with
+`#[cfg(unix)]` too. `.github/workflows/ci-rust.yaml` builds `cargo nextest archive
+--workspace` on Windows, so an ungated module that imports a Unix-only helper
+breaks Windows CI compilation even when the tests would not run there. (For
+inline `#[cfg(test)]` modules, keep `#[cfg(test)]` and `#[cfg(unix)]` as
+separate attributes rather than `#[cfg(all(test, unix))]`; see [Code quality
+gate](quality.md).)
+
+Subprocess tests that run on Windows (`.config/ci-platform.filter`) and isolate
+the child with `Command::env_clear()` must restore inherited `SystemRoot` under
+`#[cfg(windows)]` when the child opens sockets: `env_clear()` passes an
+explicit environment block to `CreateProcessW`, and Winsock requires
+`%SystemRoot%` to load providers (`WSAEPROVIDERFAILEDINIT`). Keep ambient app,
+proxy, and telemetry variables cleared, and preserve `SystemRoot` via
+`std::env::var_os("SystemRoot")` or case-insensitive key matching on
+`std::env::vars_os()`. Precedents:
+`crates/harnx-mcp-remote/tests/it/native_observability_nats.rs` (`SystemRoot`)
+and `crates/harnx-serve/tests/it/access_agents.rs` (`FIXTURE_ENV_KEYS`).
+
+### Bridged tool servers in tests
+
+Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
+
+```yaml
+command: harnx-mcp-bridge
+args:
+  - --name
+  - bash
+  - --
+  - harnx-bash-tools
+  - --mcp-stdio
+  - --no-sandbox
+  - --allow-read
+  - <working_dir>
+```
+
+Use `--no-sandbox` when the test scope is bash behavior, not sandbox isolation. Hosts that block unprivileged user namespaces (some containers) fail `harnx-sandbox-exec` with exit 127 before the command runs. Precedent: `proxy_auth_hook_injects_env_vars_into_bash_exec` in `crates/harnx/tests/it/tmux_e2e.rs`; `write_with_wait_tool` in `crates/harnx/src/test_utils/interrupt.rs` bridges the time server the same way.
+
+Such a test says nothing about what `harnx-sandbox-exec` does to a result, and the shipped bash servers run every command through it. The tool sees the wrapper's exit code, not the command's status: the wrapper reported a command killed by a signal as exit 1 while every `--no-sandbox` test saw the signal. A change to how the bash tools read a command's status needs a check of the wrapper too (`exit_code` in `crates/harnx-sandbox-common/src/bin/sandbox_exec.rs` has unit tests that need no namespaces).
+
+### Test skips must probe capability, not timeout
+
+A test that skips on timeout hides real failures. Guard skips with an explicit capability probe (checking `tmux -V`, verifying a sibling binary exists, or testing user namespace availability). A wait-for-X timeout is a test failure, not a skip condition.
+
+A probe must not skip on its own mistakes either. `harnx-sandbox-run`'s integration tests skipped from the day they were written, because their probe passed flags the binary never accepted. When the probe's own invocation is rejected, such as by a usage error, fail the test; skip only when the capability is missing.
+
+### Paused Tokio time and loopback HTTP
+
+A paused Tokio runtime can jump to a request deadline while the OS is still
+delivering a loopback response. In the MCP client-credentials tests, this
+showed up as a 30-second token timeout a fraction of a second into the run.
+For exact cache-expiry tests, `hold_paused_clock` in
+`crates/harnx-mcp-remote/src/client_credentials/tests.rs` keeps time fixed
+across socket I/O and lets the test advance it explicitly. For a deliberate
+timeout, wait until the request reaches the intended stage before pausing
+time, then resume it before the recovery request.
+
+### Broker-backed tests and wall-clock margins
+
+Group membership is by test name, not by what the test does: the `broker-e2e` override in
+`.config/nextest.toml` filters names (a broad `test(/nats/)` plus explicit filters such as
+`^tests::upload_attachments_` and `^access_prompt_attachments::`), in both the default and
+`ci` profiles. A test that spawns a `nats-server` but matches no filter runs in the
+default group and can destabilize the rest of the run — give it a matching name or add
+the filter to both profiles. Verify with `cargo nextest show-config test-groups`.
+
+When a test hands `nats-server` a config file, note 2.11 rejects the
+block-style `mappings` list shown in its docs (`"src": ["dst"]` fails with
+"Expected an entry for the mapping destination"); use a plain string
+destination (`mappings: { "src": "dst" }`). Subject mappings are also the
+deterministic way to simulate a post-connect write outage: reroute exactly one
+subject so no stream listens on it (see
+`claim_row_i_kv_write_failure_after_connect_is_503` in
+`crates/harnx-serve/src/nats_session_claim_tests.rs`). The same `mappings`
+trick simulates lagging followers and leaderless streams; see "NATS/GC tests:
+CI coverage and isolation" for those setups.
+
+Tests that spawn a `nats-server` run in the `broker-e2e` / `heavy-e2e` groups
+(`.config/nextest.toml`; local runs use `-local` copies with higher caps). On
+a contended GitHub runner that whole block has been measured running 6 to 40
+times its idle cost, comparing runs whose diffs did not touch it:
+`cancellation::hierarchy::direct_child_cancellation_stops_only_its_worker_subtree`
+went 0.53s to 21.2s, and the ubuntu job 184s to 483s. Tests whose duration is a
+fixed sleep stayed flat, so the cause is starvation of real work rather than
+clock skew. The trigger is not understood.
+
+Size deadlines in these tests against the degraded cost, not the idle one. A
+per-call timeout with a few hundred milliseconds of slack, or a turn backstop
+set near the idle duration, reports a slow runner as a broken turn; those two
+shapes caused 23 of 31 CI failures in one sample of 100 runs. The `ci` profile's
+`slow-timeout = { period = "60s", terminate-after = 4 }` is what catches a real
+hang, so an in-test backstop only has to beat 240s and say something more useful
+than a SIGKILL would.
+
+When one of these tests fails, check a passing run's timings for the same block
+before blaming the test. If the whole block is slow, the margin is the bug.
+
+rmcp's Streamable HTTP session idle timer (`SessionConfig::keep_alive`)
+restarts only when the session receives a message, not while it is still
+handling a request. A test that shortens it to watch a session expire has to
+keep the session busy until the moment it wants the timer to run, as
+`keep_session_active` in `crates/harnx-mcp-server/tests/it/transports.rs`
+does. Otherwise a slow `list_tools` loses its session mid-request, and the
+rmcp client waits forever for the reply.
+
+`harnx-mcp-remote`'s shared and native connectors use
+`ClientLifecycleMode::Auto` (`negotiation_ladder()` in
+`crates/harnx-mcp-remote/src/native/upstream_connector.rs`), which probes
+`server/discover` before falling back to `initialize`. `rmcp` test servers
+answer `discover` by default and negotiate protocol `2026-07-28` without
+issuing `mcp-session-id` headers. Mocks that need real session IDs (to test
+session expiry or reconnect) or `initialize` failure injection must return an
+error from `ServerHandler::discover` so the client falls back to `initialize`
+(see `crates/harnx-mcp-remote/tests/it/shared_nats/upstream.rs` and
+`crates/harnx-mcp-remote/tests/it/client_credentials/fixture.rs`).
+
+### Asserting log warnings
+
+When testing `log::warn!` output (such as sanitized failure logs), drive the
+library type directly (`BridgeToolset`, native `Toolset`, etc.) and install a
+process-wide `log::Log` once rather than spawning the CLI binary and grepping
+stderr. `main.rs` prints returned errors to stderr, which can satisfy warning
+assertions even when the `warn!` call was deleted or logged unfiltered text.
+
+Guard logger installation with `harnx_core::require_nextest()` so `cargo test`
+cannot share `Once` state across tests. Assert the expected records explicitly,
+and scan *all* captured warnings (not only a filtered subset) for forbidden
+sentinels such as tool names or message payloads. Precedents:
+`crates/harnx-mcp-bridge/tests/it/warnings.rs`,
+`crates/harnx-mcp-remote/tests/it/warnings.rs`, and
+`crates/harnx-runtime/tests/it/nats_worker/interaction_owned_guard/fixture.rs`.
+
+### Telling a flake from a regression
+
+A failure that repeats on every attempt is not a flake. The `ci` profile retries
+three times, so one broken test prints `TRY 1 FAIL` through `TRY 4 FAIL` and
+reads in the log exactly like a timing flake. Three things separate them: did
+every attempt fail, did the other two platform jobs pass (CI runs ubuntu, macos
+and windows), and does the same test pass on `main`. Four failed attempts on one
+platform while the others are green is a platform regression, and the retries
+only make it slower to find. `gh run list --branch <branch> --workflow CI` also
+shows whether an earlier head on the same branch was green, which brackets the
+change that broke it.
+
+When comparing against `main` to distinguish flake from regression, use
+`origin/main`, not an intermediate branch commit. A branch that accumulated
+multiple changes may have passed earlier commits while failing on later ones,
+so a parent on the branch is not a stable baseline.
+
+### A2A fault-injection suite
+
+The A2A multi-replica, recovery and supervision tests compile only with
+`harnx-a2a-server`'s `fault-injection` feature. No CI job and no
+`cargo xtask affected` selection enables it, so CI never builds or runs them.
+After changing A2A ownership, recovery, steering or HITL resumption, run the
+suite by hand, against nats-server 2.15.3:
+
+```sh
+cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi_replica/)'
+```
+
+A change elsewhere can also stop the suite from compiling, and nothing reports it.
+The same goes for `harnx-runtime`'s own tests behind its `fault-injection`
+feature, such as `nats_middleware_handoff`: after changing a type they build,
+run `cargo clippy -p harnx-runtime --all-targets --features fault-injection`.
+
+### HTTP Test Clients and Proxy Environments
+
+Integration tests for harnx-serve that make loopback HTTP requests **must disable ambient proxy configuration** to avoid malformed `Accept` headers. HTTP proxies may aggregate repeated `Accept` fields (e.g. `Accept: text/html` followed by `Accept: text/event-stream`) into a single comma-separated value, which breaks content negotiation.
+
+In the test fixture client, use `.no_proxy()`:
+
+```rust
+let client = Client::builder()
+    .no_proxy()
+    .timeout(Duration::from_secs(60))
+    .build()?;
+```
+
+Tests inherit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars from the test runner's environment. Sandboxing that strips these variables exposes the real header-handling behavior. The `Accept` multi-field parsing fix (`HeaderMap::get_all`) ensures repeated fields behave identically to comma-joined values.
+
+### NATS/GC tests: CI coverage and isolation
+
+CI runs integration tests against an isolated `nats-server` per test via
+`spawn_nats_server` in `crates/harnx-runtime/tests/it/common/mod.rs`. The CI
+workflow installs `nats-server` on all platforms (`.github/workflows/ci-rust.yaml`);
+tests that skip when the binary is absent still pass, but real coverage requires
+the installed binary. Tests expect `nats-server` 2.15.3, the version that
+workflow installs and `.tool-versions` pins for asdf; keep the two in step. An
+older server fails the per-subject sequence checks the session log tests rely
+on. If the `nats-server` on your `PATH` is
+an asdf shim, set `NATS_SERVER_BIN="$(asdf which nats-server)"` for the run:
+the shim exits 126 when it runs with a `HOME` that has no `.tool-versions`,
+and the broker tests that start it that way fail without saying why.
+
+A test about replica counts above 1 needs a cluster, because a single 2.15
+server refuses them (JetStream error 10074) and answers some requests
+differently from a replicated stream (see "Expected-sequence refusals depend on
+the replica count" in [NATS](nats.md)). `harnx_test_bins::spawn_nats_cluster`
+starts three routed servers that can already place a stream on every one, and
+retries with new route ports when another process takes one. It costs about
+three brokers' startup, so keep such tests few and inside the broker groups.
+
+In-module `#[cfg(test)]` tests that gate on `HARNX_NATS_TEST_URL` (unset in CI)
+**do not run in CI** — they skip when that env var is missing. The test
+sandbox drops it, so they skip locally too: running them takes
+`HARNX_TEST_SANDBOX=off` as well as the URL. Those tests also
+share one physical server and the global `SESSION_METADATA_BUCKET` when run
+locally, so they contaminate each other's state. New NATS/GC tests that must run
+in CI belong in `crates/harnx-runtime/tests/it/`, use `spawn_nats_server` for
+per-test isolation, and assert on specific session IDs rather than global
+bucket stats. Precedent: `tests/it/worker_remote_session_cleanup.rs`.
+
+A TUI test that spawns the local broker or worker isolates them with
+`TestEnvironment` (`crates/harnx-tui/src/test_utils/environment.rs`) under
+`ENV_LOCK`. Under nextest on Linux and macOS the test sandbox already gives
+each test its own harnx data directory, and with it its own broker, but
+Windows and `HARNX_TEST_SANDBOX=off` runs have no sandbox. There a test
+without `TestEnvironment` shares the user's broker directory with every other
+test process in the run, including the persisted broker port, and a port
+still held by a broker another process just stopped fails every spawn attempt.
+
+A test can start a broker without meaning to. Test configs keep `Default`
+routing and get no broker handoff, so any `__local__` lookup starts or joins
+the local broker in the test's harnx data directory. Under the sandbox that is
+a private one, and the test pays for starting it. In an unsandboxed run it is
+your real one: the test joins your broker, or starts it and waits for
+nats-server to recover its whole JetStream store (3s for a 4 GB store), then
+stops it on exit for the next test process to start again. That is why under `cfg(test)` `Tui::init` skips its unread lookup,
+`Tui::resolve_initial_modal` is skipped, `spawn_resume_load` requires
+`resume_load_override`, and tool rounds skip discovery without `HARNX_NATS_URL`. To check a test, run it with
+`HARNX_TEST_SANDBOX=off` and `HARNX_DATA_DIR` set to an empty directory, and
+see whether `nats/v1` appears there.
+
+A single broker can stand in for a replica that lags the stream leader, which no
+real cluster produces on demand. A `mappings` block in the server config diverts
+`$JS.API.DIRECT.GET.<stream>` (and `.>`) to an empty stream, which answers a
+genuine 404 the way a lagging follower does, and `$JS.API.CONSUMER.CREATE.<stream>`
+(and `.>`) to a subject nothing serves. `STREAM.MSG.GET` and `STREAM.INFO`, which
+only the leader answers while the stream has one, still reach the real stream.
+`crates/harnx-toolset-server/tests/it/stale_replica.rs` does this for the
+invocation journal, with a probe that fails the test if the diversion stops
+applying. `crates/harnx-runtime/tests/it/nats_session_metadata_stale_replica.rs`
+does the same for the session metadata bucket, starting its broker with
+`common::spawn_configured_nats_server`. A leaderless stream, where every
+replica answers `STREAM.INFO`, is simulated the same way: `journal_listing.rs`
+maps that request to a responder that answers as such a replica does.
+
+To assert what JetStream work an operation costs, subscribe to the API subject on
+the test broker: requests to `$JS.API.STREAM.CREATE.<stream>` (opening a KV
+bucket) and `$JS.API.STREAM.INFO.<stream>` (a key listing, with its
+`subjects_filter` in the payload) reach an ordinary subscriber in the same
+account. Make a round trip on the subscriber's connection, such as
+`query_account`, after subscribing and again before counting: `flush` only
+writes the client's buffer, so without it the subscription may not be
+registered when the operation starts, and a request may still be on its way.
+A test that subscribed and flushed missed its one listing about once in twenty
+stress runs. `journal_layout.rs` checks each journal lookup lists only its own
+round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
+the journal once.

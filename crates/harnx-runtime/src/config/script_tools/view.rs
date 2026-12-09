@@ -167,13 +167,14 @@ impl Config {
 // qual:allow(dry, boilerplate) reason: "declaration snapshots the shared definition; ToolDeclaration owns its fields, so the copies are the point of the snapshot"
 pub(crate) fn script_tool_declaration(definition: &ScriptToolDefinition) -> ToolDeclaration {
     ToolDeclaration {
+        prompt: None,
         name: definition.name.clone(),
         description: definition.description.clone(),
         parameters: definition.parameters.clone(),
         mcp_tool_name: None,
         mcp_server_name: None,
-        call_template: None,
-        result_template: None,
+        call_template: definition.call_template.clone(),
+        result_template: definition.result_template.clone(),
         idempotent_hint: Some(false),
         read_only_hint: Some(false),
         kind: None,

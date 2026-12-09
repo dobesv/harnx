@@ -144,7 +144,6 @@ enum PatchesValue {
     Many(Vec<String>),
 }
 
-// qual:api — referenced only through serde's `deserialize_with` string attribute, which rustqual cannot see as a call site
 pub fn deserialize_patches<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -162,6 +161,9 @@ where
         Some(PatchesValue::Many(filters)) => filters,
     })
 }
+
+mod experiment;
+pub use experiment::{AgentExperiment, ExperimentArm, ExperimentState, ExperimentTelemetry};
 
 // --- AgentConfig --------------------------------------------------------------
 
@@ -215,6 +217,8 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     pub middleware: MiddlewareConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compress_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -240,6 +244,8 @@ pub struct AgentConfig {
         deserialize_with = "deserialize_patches"
     )]
     patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<AgentExperiment>,
     #[serde(default)]
     pub role: AgentRole,
     #[serde(default)]
@@ -259,6 +265,8 @@ pub struct AgentConfig {
     /// state, not part of the agent file.
     #[serde(skip, default)]
     user_principals: Option<UserPrincipals>,
+    #[serde(skip, default)]
+    experiment_telemetry: Option<ExperimentTelemetry>,
 }
 
 /// The jaq global names (with their `$` prefix) available to `patches`
@@ -276,6 +284,7 @@ struct PatchRuntimeState {
     tools: Tools,
     resolved_model: Model,
     user_principals: Option<UserPrincipals>,
+    experiment_telemetry: Option<ExperimentTelemetry>,
     middleware_origin: Option<crate::middleware::MiddlewareOrigin>,
     hook_origin: Option<crate::middleware::MiddlewareOrigin>,
 }
@@ -318,6 +327,7 @@ impl AgentConfig {
             instructions: frontmatter.instructions,
             hooks: frontmatter.hooks.map(Box::new),
             middleware: frontmatter.middleware,
+            compress_threshold: frontmatter.compress_threshold,
             compaction_agent: frontmatter.compaction_agent,
             compaction_keep_recent_turns: frontmatter.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: frontmatter.compaction_keep_recent_tokens,
@@ -326,6 +336,7 @@ impl AgentConfig {
             loop_detection: frontmatter.loop_detection,
             run_limits: frontmatter.run_limits,
             patches: frontmatter.patches,
+            experiment: frontmatter.experiment,
             role: frontmatter.role,
             prompt,
             ..Default::default()
@@ -512,6 +523,22 @@ impl AgentConfig {
         &self.patches
     }
 
+    /// Configured trial, without making an enrollment decision.
+    pub fn experiment(&self) -> Option<&AgentExperiment> {
+        self.experiment.as_ref()
+    }
+
+    /// Assigned cohort and treatment context for turn/request instrumentation.
+    pub fn experiment_telemetry(&self) -> Option<&ExperimentTelemetry> {
+        self.experiment_telemetry.as_ref()
+    }
+
+    /// Stamp worker-prepared context; never serialized into agent definitions.
+    // qual:allow(dry, boilerplate) reason: "Runtime context stays private and serde-skipped; accessor follows AgentConfig's principal snapshot interface."
+    pub fn set_experiment_telemetry(&mut self, telemetry: Option<ExperimentTelemetry>) {
+        self.experiment_telemetry = telemetry;
+    }
+
     /// The caller principals this activation was tailored for, stamped by the
     /// worker when it installs the session's effective agent. `None` outside a
     /// session (CLI, tests, frontends).
@@ -547,16 +574,35 @@ impl AgentConfig {
     /// behaves as if the patched values had been in the agent file
     /// (invariant I3). A changed `model` id is left unresolved for the
     /// caller, which owns the client catalog.
-    // qual:allow(iosp) — one fail-closed pipeline: serialize, filter, validate, restore; each step's error names the agent, and splitting it would spread that context across helpers
     pub fn apply_user_patches(&mut self, user: &UserPrincipals) -> Result<()> {
-        if self.patches.is_empty() {
+        self.apply_patch_filters(user, &self.patches.clone(), "patches", false)
+    }
+
+    /// Apply the declared variant without changing caller tailoring or enrollment.
+    /// Model resolution and semantic validation follow final caller composition.
+    pub fn apply_experiment_patches(&mut self, user: &UserPrincipals) -> Result<()> {
+        let Some(experiment) = &self.experiment else {
+            return Ok(());
+        };
+        self.apply_patch_filters(user, &experiment.patches.clone(), "experiment", true)
+    }
+
+    // qual:allow(iosp) — serialize/filter/validate/restore must publish atomically on success
+    fn apply_patch_filters(
+        &mut self,
+        user: &UserPrincipals,
+        filters: &[String],
+        stage: &str,
+        protect_caller_patches: bool,
+    ) -> Result<()> {
+        if filters.is_empty() {
             return Ok(());
         }
         let agent_name = self.name.clone();
         let mut output = serde_json::to_value(&*self)
-            .with_context(|| format!("serialize agent '{agent_name}' for `patches`"))?;
+            .with_context(|| format!("serialize agent '{agent_name}' for `{stage}`"))?;
         let globals = Self::patch_globals(user);
-        for (index, filter) in self.patches.iter().enumerate() {
+        for (index, filter) in filters.iter().enumerate() {
             output = crate::jaq::eval_filters_single_with_globals(
                 std::slice::from_ref(filter),
                 output,
@@ -564,25 +610,35 @@ impl AgentConfig {
             )
             .with_context(|| {
                 format!(
-                    "agent '{agent_name}': `patches` filter {} failed",
+                    "agent '{agent_name}': `{stage}` filter {} failed",
                     index + 1
                 )
             })?;
             anyhow::ensure!(
                 output.is_object(),
-                "agent '{agent_name}': `patches` filter {} {filter:?} must output a JSON object, got {}",
+                "agent '{agent_name}': `{stage}` filter {} {filter:?} must output a JSON object, got {}",
                 index + 1,
                 json_kind(&output)
             );
         }
         let patched = serde_json::from_value::<AgentConfig>(output).with_context(|| {
-            format!("agent '{agent_name}': `patches` produced an invalid agent config")
+            format!("agent '{agent_name}': `{stage}` produced an invalid agent config")
         })?;
         anyhow::ensure!(
             patched.name == agent_name,
-            "agent '{agent_name}': `patches` must not change the agent `name` (saw '{}')",
+            "agent '{agent_name}': `{stage}` must not change the agent `name` (saw '{}')",
             patched.name
         );
+        anyhow::ensure!(
+            patched.experiment == self.experiment,
+            "agent '{agent_name}': `{stage}` must not change the experiment declaration"
+        );
+        if protect_caller_patches {
+            anyhow::ensure!(
+                patched.patches == self.patches,
+                "agent '{agent_name}': `{stage}` must not change caller `patches`"
+            );
+        }
         let runtime = self.take_runtime_state();
         *self = patched;
         self.restore_runtime_state(runtime);
@@ -602,6 +658,7 @@ impl AgentConfig {
             tools: std::mem::take(&mut self.tools),
             resolved_model: std::mem::take(&mut self.model),
             user_principals: self.user_principals.take(),
+            experiment_telemetry: self.experiment_telemetry.take(),
             middleware_origin: self.middleware.origin.take(),
             hook_origin,
         }
@@ -618,6 +675,7 @@ impl AgentConfig {
             tools,
             resolved_model,
             user_principals,
+            experiment_telemetry,
             middleware_origin,
             hook_origin,
         } = runtime;
@@ -628,6 +686,7 @@ impl AgentConfig {
             self.model = resolved_model;
         }
         self.user_principals = user_principals;
+        self.experiment_telemetry = experiment_telemetry;
         self.middleware.origin = middleware_origin;
         if let Some(hooks) = &mut self.hooks {
             hooks.origin = hook_origin;
@@ -636,6 +695,14 @@ impl AgentConfig {
 
     pub fn compaction_agent(&self) -> Option<&str> {
         self.compaction_agent.as_deref()
+    }
+
+    /// Context size, in tokens, at which this agent's sessions compact. A
+    /// session override wins over it and it wins over the global default; the
+    /// model's input limit still caps it (`effective_compress_threshold`).
+    // qual:allow(dry, boilerplate) reason: "accessor mirrors the surrounding AgentConfig getter style; the field stays private so serialized front-matter cannot diverge from parsing"
+    pub fn compress_threshold(&self) -> Option<usize> {
+        self.compress_threshold
     }
 
     pub fn title_agent(&self) -> Option<&str> {
@@ -744,7 +811,9 @@ impl AgentConfig {
     /// `tools` field (built, filtered by `use_tools`, in
     /// `Config::tool_declarations_for_use_tools`). Appending an unfiltered
     /// text list duplicated those definitions and leaked tools from other
-    /// packages into the prompt.
+    /// packages into the prompt. `system_text_with_tools` appends shared server
+    /// instructions from the selected declarations, without enumerating the
+    /// full unfiltered catalog.
     pub fn instructions_template(&self) -> &str {
         self.instructions.as_deref().unwrap_or(&self.prompt)
     }
@@ -754,7 +823,13 @@ impl AgentConfig {
     }
 
     pub fn system_text_with_tools(&self, tools: &[ToolDeclaration]) -> anyhow::Result<String> {
-        render_template(self.instructions_template(), self, Some(tools))
+        let prompt = render_template(self.instructions_template(), self, Some(tools))?;
+        let instructions = crate::tool_prompt::instructions(tools)?;
+        Ok([prompt, instructions]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"))
     }
 
     /// Build the messages for a one-shot LLM call using this agent's prompt and
@@ -860,6 +935,8 @@ pub struct AgentFrontMatter {
     #[serde(default, skip_serializing_if = "MiddlewareConfig::is_empty")]
     middleware: MiddlewareConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compress_threshold: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -880,6 +957,8 @@ pub struct AgentFrontMatter {
         deserialize_with = "deserialize_patches"
     )]
     patches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    experiment: Option<AgentExperiment>,
     #[serde(default)]
     role: AgentRole,
 }
@@ -902,6 +981,7 @@ impl AgentFrontMatter {
             instructions: config.instructions.clone(),
             hooks: config.hooks.as_deref().cloned(),
             middleware: config.middleware.clone(),
+            compress_threshold: config.compress_threshold,
             compaction_agent: config.compaction_agent.clone(),
             compaction_keep_recent_turns: config.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: config.compaction_keep_recent_tokens,
@@ -910,6 +990,7 @@ impl AgentFrontMatter {
             loop_detection: config.loop_detection,
             run_limits: config.run_limits,
             patches: config.patches.clone(),
+            experiment: config.experiment.clone(),
             role: config.role,
         }
     }
@@ -942,7 +1023,8 @@ impl AgentFrontMatter {
     }
 
     fn compaction_is_empty(&self) -> bool {
-        self.compaction_agent.is_none()
+        self.compress_threshold.is_none()
+            && self.compaction_agent.is_none()
             && self.compaction_keep_recent_turns.is_none()
             && self.compaction_keep_recent_tokens.is_none()
             && self.compaction_tool_output_max_chars.is_none()
@@ -963,6 +1045,7 @@ impl AgentFrontMatter {
     fn is_empty(&self) -> bool {
         self.model_is_empty()
             && self.content_is_empty()
+            && self.experiment.is_none()
             && self.compaction_is_empty()
             && self.title_is_empty()
             && self.loop_detection_is_empty()
@@ -1053,12 +1136,14 @@ model: openai:gpt-4o\n\
 compaction_keep_recent_turns: 5\n\
 compaction_keep_recent_tokens: 12000\n\
 compaction_tool_output_max_chars: 500\n\
+compress_threshold: 800000\n\
 ---\n\
 You are a compaction agent.\n";
         let agent = AgentConfig::from_markdown("compactor", md).unwrap();
         assert_eq!(agent.compaction_keep_recent_turns(), Some(5));
         assert_eq!(agent.compaction_keep_recent_tokens(), Some(12000));
         assert_eq!(agent.compaction_tool_output_max_chars(), Some(500));
+        assert_eq!(agent.compress_threshold(), Some(800_000));
 
         // Absent → None.
         let bare =
@@ -1066,6 +1151,7 @@ You are a compaction agent.\n";
         assert_eq!(bare.compaction_keep_recent_turns(), None);
         assert_eq!(bare.compaction_keep_recent_tokens(), None);
         assert_eq!(bare.compaction_tool_output_max_chars(), None);
+        assert_eq!(bare.compress_threshold(), None);
 
         // Serialize back to front-matter and reparse, exercising the
         // from_config / skip_serializing_if / is_empty path for the knobs.
@@ -1074,6 +1160,7 @@ You are a compaction agent.\n";
         assert_eq!(reparsed.compaction_keep_recent_turns(), Some(5));
         assert_eq!(reparsed.compaction_keep_recent_tokens(), Some(12000));
         assert_eq!(reparsed.compaction_tool_output_max_chars(), Some(500));
+        assert_eq!(reparsed.compress_threshold(), Some(800_000));
     }
 
     #[test]
@@ -1210,6 +1297,7 @@ You are a compaction agent.\n";
         );
         let tools = vec![
             ToolDeclaration {
+                prompt: None,
                 name: "fs_read".to_string(),
                 description: "Read files".to_string(),
                 parameters: Default::default(),
@@ -1222,6 +1310,7 @@ You are a compaction agent.\n";
                 kind: None,
             },
             ToolDeclaration {
+                prompt: None,
                 name: "bash_exec".to_string(),
                 description: "Run shell commands".to_string(),
                 parameters: Default::default(),
@@ -1327,6 +1416,7 @@ You are a compaction agent.\n";
             Some(&crate::config_data::LoopDetectionOverride {
                 tool_calls: Some(false),
                 output: None,
+                repeated_results: None,
             })
         );
         assert_eq!(
@@ -1356,6 +1446,7 @@ You are a compaction agent.\n";
             Some(&crate::config_data::LoopDetectionOverride {
                 tool_calls: Some(false),
                 output: None,
+                repeated_results: None,
             })
         );
     }
@@ -1580,6 +1671,7 @@ You are a compaction agent.\n";
         agent.set_shared_variables(shared);
         agent.set_session_variables(session);
         let tools = Tools::init_from_mcp(Some(vec![ToolDeclaration {
+            prompt: None,
             name: "agent_owned".to_string(),
             description: "Owned by this agent".to_string(),
             parameters: Default::default(),
@@ -1918,3 +2010,7 @@ pub struct AgentVariable {
     #[serde(skip_serializing, skip_deserializing, default)]
     pub value: String,
 }
+
+#[cfg(test)]
+#[path = "agent_config/experiment_tests.rs"]
+mod experiment_tests;

@@ -17,7 +17,7 @@ There is no readline-based REPL.
   - `.set key <tab>` to complete config values.
 - **Multi-line input** via paste (bracketed-paste terminals) or `Shift+Enter` / `Ctrl+J` to insert a newline.
 - **History:** `↑` / `↓` to navigate prior submissions.
-- **Attachments:** `Ctrl+A` opens a file picker (`fzf --multi` by default) to attach files to the next message. Install `fzf` or set `HARNX_ATTACHMENT_PICKER` to another picker command that prints one selected file path per line. Paths are relative to the TUI's working directory; spaces are preserved. Picker cancellation leaves your draft intact.
+- **Attachments:** `Ctrl+O` opens a file picker (`fzf --multi` by default) to attach files to the next message. Install `fzf` or set `HARNX_ATTACHMENT_PICKER` to another picker command that prints one selected file path per line. Paths are relative to the TUI's working directory; spaces are preserved. Picker cancellation leaves your draft intact.
   - Pending attachments appear above the input. Press `↑` from the first input line to select the last attachment, then use `↑` / `↓` to navigate. `↑` past the first attachment enters the transcript; `↓` past the last attachment or `Esc` returns to your draft.
   - Press `Enter` to preview the selected file (text, or metadata for binary files). Press `d` or `Delete` while selected or previewing to remove it, then `y` to confirm. `Enter`, `n`, or `Esc` cancels removal.
   - Sending the message includes the pending files. Pending attachments stay local to this client until sent. `.attach <path>`, `.detach`, and `.detach <name>` remain available.
@@ -133,6 +133,22 @@ root agent/session closes all child monitors and clears those views.
 Each delegation has its own row and progress counters, so prompting an existing
 child session again does not overwrite the earlier invocation's summary.
 
+### Agent and session pickers
+
+When `harnx` starts without an active agent or you run `.agent`, the agent
+picker opens immediately with the agent list. While the filter query is empty,
+a **Resume session:** section fills in above **Or pick an agent** with up to
+five recent sessions matching the current directory (for local agents) or the
+current repository and branch. Selecting a resume row switches to its agent and
+session in one step; typing to filter hides the resume section and filters
+agents normally, and clearing the query shows it again.
+
+Both the resume section and the `.session` picker prefix matching sessions with
+`◆` (alongside `●` for unread sessions). Only sessions with recorded
+[tool execution context](nats/tool-context.md) from running a bash or
+filesystem tool can match; sessions without recorded context remain available
+in `.session`.
+
 ## Dot-Commands
 
 ### `.model` - change the current LLM
@@ -242,7 +258,7 @@ If the response is interrupted or unsatisfactory, you can regenerate it with `.r
 
 `.set title <text>` sets a title for the current session. The text may contain
 spaces. Setting a title manually freezes automatic title regeneration for the
-rest of the session. See the [Configuration Guide](configuration-guide.md#session-titles)
+rest of the session. See the [Configuration Guide](configuration/behavior.md#session-titles)
 for automatic title generation (`title_agent`, `title_update_threshold`).
 
 ### `.edit` - modify config/session/agent/rag-docs

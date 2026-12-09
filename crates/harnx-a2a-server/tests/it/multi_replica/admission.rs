@@ -279,7 +279,7 @@ async fn competing_followups_share_one_identity_or_steer_or_preserve_busy_for_di
             // only after the first release; release it too before the
             // blocking retry waits for terminal completion, or the task
             // can never complete on this schedule.
-            llm_requested_count(&t.h, before + 2).await?;
+            crate::support::llm_requested_count(&t.h, before + 2).await?;
             t.h.llm.release.notify_one();
         }
         winner["configuration"]["returnImmediately"] = json!(false);

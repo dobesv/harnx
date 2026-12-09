@@ -1,0 +1,51 @@
+name: review_save_snapshot
+description: >-
+  Capture the immutable review snapshot with bash_review_snapshot and save its complete JSON as the
+  plan's review-snapshot note, without the JSON passing through you. Returns base, head, input_id and
+  the file list with file IDs. Reads the checkout only.
+parameters:
+  type: object
+  properties:
+    plan:
+      type: string
+      description: Canonical cid:plan:... URL of the review plan
+    worktree:
+      type: string
+      description: Absolute Git worktree root
+    base:
+      type: string
+      description: Base revision, resolved to its merge base with head. Defaults to origin/HEAD
+    head:
+      type: string
+      description: Head revision; the PR head SHA for a PR review. Defaults to HEAD
+    include_worktree:
+      type: boolean
+      description: Include staged, unstaged and untracked contents (default true); false for a committed PR review
+  required: [plan, worktree]
+  additionalProperties: false
+tools: [bash_review_snapshot, plans_get_note, plans_add_note, plans_update_note]
+output: text
+timeout: 300s
+bash: |
+  set -e
+  args=$(tool_input)
+  plan=$(printf '%s' "$args" | jq -r .plan)
+  # The cap only has to exceed the snapshot; the jq check below catches a cut one.
+  snapshot=$(printf '%s' "$args" | jq 'del(.plan) + {max_output_bytes: 268435456}' | bash_review_snapshot --json -)
+  summary=$(printf '%s' "$snapshot" | jq -c '{input_id, worktree, base, head, include_worktree,
+    files: [.files[] | {file_id, path, old: .versions.old.kind, new: .versions.new.kind}],
+    excluded}') || { echo "bash_review_snapshot did not return complete JSON" >&2; exit 1; }
+  saved_id=""
+  if found=$(plans_get_note --plan "$plan" --note-id review-snapshot 2>/dev/null); then
+    saved_id=$(printf '%s' "$found" | jq -r '.body | fromjson? | .input_id // empty')
+  fi
+  # Rewriting an unchanged snapshot would make every findings note look older than it, and
+  # review_save_validation rejects those. Compare input_id, not the body: the body's excluded
+  # list grows as the other review tools write their request files.
+  if [ "$saved_id" != "$(printf '%s' "$summary" | jq -r .input_id)" ]; then
+    if ! plans_add_note --plan "$plan" --id review-snapshot --body "$snapshot" \
+        --summary "review snapshot JSON from review_save_snapshot" >/dev/null 2>&1; then
+      plans_update_note --plan "$plan" --note-id review-snapshot --replace-body "$snapshot" >/dev/null
+    fi
+  fi
+  printf '%s\n' "$summary"

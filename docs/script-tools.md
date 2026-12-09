@@ -40,10 +40,15 @@ Both definition methods can be used together.
 | `bash` | string | Inline BashKit script source. Mutually exclusive with `python`. |
 | `python` | string | Inline Monty Python script source. Mutually exclusive with `bash`. |
 | `timeout` | duration | Optional per-run execution timeout (e.g. `300s`, `5m`, `1m 30s`). Defaults to `300s` (5 minutes). |
-| `output` | string | Optional output format: `text` (default) or `json`. |
+| `output` | string | Optional output format: `text` (default), `json` or `mcp`. See [Output modes](#output-modes-and-error-handling). |
+| `output_schema` | object | Optional JSON Schema of the result's fields, listed by `help <tool>` in a `bash` script. Requires `output: json` or `output: mcp`. See [Describing the result for scripts](#describing-the-result-for-scripts). |
+| `script_output` | object | Optional mapping that makes the tool's `bash` command print a field on stdout and use another as its exit status. Requires `output: json` or `output: mcp`. |
+| `call_template` | string | Optional [MiniJinja](https://docs.rs/minijinja) template for the one-line display of a call, rendered with `args` (the call arguments). See [Call and result templates](#call-and-result-templates). |
+| `result_template` | string | Optional MiniJinja template for the display of a result, rendered with `result` (the tool result). See [Call and result templates](#call-and-result-templates). |
 
 Configuration loading is strict (`deny_unknown_fields`): unknown fields, declaring
-both `bash` and `python`, or omitting both will fail configuration loading.
+both `bash` and `python`, omitting both, or a `call_template` or `result_template`
+that doesn't compile will fail configuration loading.
 Definitions are read at startup: adding or changing them takes effect after a
 config reload or restart.
 
@@ -164,7 +169,12 @@ same CLI flags, output and exit codes as in the `bash` tool's script mode:
 
 - Parameters map to `--kebab-case` flags (e.g. `--number 2813`). Nullable
   scalars use the same flags, and scalar arrays (including nullable scalar
-  arrays) repeat the flag for each value. Passing `null` requires `--json`.
+  arrays) repeat the flag for each value. A list of `{name, value}` string
+  objects repeats the flag as `NAME=value`, split at the first `=`
+  (`fetch_fetch_markdown --headers Accept=text/html --headers X-Token=abc`,
+  `bash_exec --env FOO=bar`); a `NAME=value` flag with an empty name (`=value`)
+  or no `=` is a usage error (exit 2).
+  Passing `null` requires `--json`.
   Objects, nested arrays, and values with multiple non-null types take JSON via
   `--json '<json>'` or `--json -` on stdin.
 - A tool that declares a shell form prints like the command it resembles, the
@@ -204,7 +214,8 @@ same CLI flags, output and exit codes as in the `bash` tool's script mode:
   option: `none` takes no snapshot and prints nothing (and leaves nothing to
   roll back to), `summary` prints one line, `files` adds git's `--stat` lines
   for up to 50 files, and `full` prints the diff. A script defaults to
-  `summary`, where a direct call defaults to `full`. The report goes to stderr
+  `summary`. Direct file-tool calls also default to `summary`; direct bash-tool
+  calls default to `full`. The report goes to stderr
   after the tool's notes, so it never enters a pipe. A summary line is git's
   shortstat and the command that shows the change, with the first 12 digits of
   the snapshot ids. The first id is the snapshot before the change and the
@@ -253,7 +264,7 @@ section describes the call syntax, which is the same in every Python context.
 
 Python in a script calls tools as functions on the `tools` object: in the `bash`
 tool, in a script tool's `python:` body, and in [middleware and hook
-scripts](middleware-guide.md#calling-tools-from-python). A script with no tools
+scripts](middleware/call-boundaries.md#calling-tools-from-python). A script with no tools
 has no `tools`.
 
 ```python
@@ -297,8 +308,11 @@ hook, each returns the tool's direct-call result, a dict with a `content` list.
 
 For a structured result, a call returns what the tool's Bash command prints
 with `-o json` as a Python value. For example,
-`tools.harnx_agent_session_history_read()` returns a list of rows, or the
-value selected by `jaq` when supplied. `tools.harnx_read_session_meta()` and
+`tools.harnx_agent_session_history_read()` returns a dict holding one bounded
+page of the session's log: the matching entries under `events` (the `jaq`
+output instead, when one is given), with `truncated`, `next_index` and
+`omitted_ranges` saying what the page left out and where to continue.
+`tools.harnx_read_session_meta()` and
 `tools.harnx_write_session_meta(...)` return dicts. Run `help <tool>` to see
 the declared fields under `FIELDS (-o json)`.
 
@@ -325,6 +339,84 @@ frame from code run with `exec` or `eval` shares the name `<string>` with the
 script, so its line number may be reported wrongly. A heredoc or a script file is
 exact.
 
+## Session history navigation
+
+`harnx_agent_session_history_read` reads only the agent's active session, including
+entries from before compaction. Ordinary reads retain their existing filters,
+`jaq`, head/tail previews, `omitted_ranges` and canonical-YAML byte continuation.
+
+For discovery, add `view: "outline"` to an archived result's existing
+`index_min` and `call_id` arguments. The bounded `events` rows contain durable
+entry indexes, session-bound `id`s, roles, short literal labels, tool/call IDs,
+content-pointer suggestions and explicit compaction/turn-end boundaries. Bodies
+are omitted. Large metadata lists or tight budgets can omit row details; the ID
+still reads the entry. `next_index` resumes chronological discovery via
+`index_min`. Filters scan at most one physical window (1,000 records or 8 MiB),
+and an empty filtered page can still have a `next_index`. Pin `index_max` to a
+known archived boundary to exclude later appends.
+
+Use the returned history ID as `select` to retrieve that entry. Keep the same
+`call_id`: its projection happens before discovery and source addressing. IDs
+bind the session, durable entry index, projected bytes and navigation version.
+Appending entries leaves earlier IDs usable; replacing or purging an entry,
+switching sessions, or changing its call projection cannot silently select a
+different entry. Compaction/edit/rewind records remain visible as durable events;
+this tool does not reconstruct an alternative transcript or edit the log.
+
+To inspect embedded content, supply `content_pointer`, an exact JSON Pointer
+inside the selected entry after projection. For example:
+
+```json
+{"view":"outline","index_min":120,"call_id":"call-abc","max_output_bytes":8192}
+```
+
+After finding the result entry's ID:
+
+```json
+{"select":"<history id>","call_id":"call-abc","content_pointer":"/results/0/output/content/0/text","view":"outline","language":"json","max_output_bytes":8192}
+```
+
+Then retrieve a block with a structural ID or data path:
+
+```json
+{"select":"<history id>","call_id":"call-abc","content_pointer":"/results/0/output/content/0/text","section":"/target","language":"json","max_output_bytes":8192}
+```
+
+A string field is original, unescaped UTF-8 text. Navigation canonicalizes map
+keys to make unordered log records deterministic. Other JSON values have the
+explicit `serialized_json` encoding: their sorted-key JSON serialization is
+navigable, not their original YAML log formatting. A selected whole entry uses
+`entry_yaml` over that same canonical projection, distinct from legacy YAML
+continuation bytes. Message text is commonly `/content`; a
+projected tool result is `/results/0/output`. Text blocks within envelopes require
+their own pointer. No envelope is automatically stripped or interpreted as the
+document it might contain. JSON Pointer escapes (`~0`, `~1`) apply to field names.
+
+Embedded outlines reuse file/attachment syntax navigation for Markdown, Rust,
+TypeScript/TSX, Python, JSON and YAML, with the same 4 MiB parser limit. Text
+detection is conservative; use `language` when needed. Partial syntax is labeled
+and cannot be selected. Ambiguous section names require a qualified name or ID.
+Unsupported text can still be read by omitting `view: "outline"` and `section`.
+The `outline` object holds whole structural rows; follow its outer `continuation`
+or `expansion` arguments for more rows or greater depth. `offset` is a one-based
+outline-row cursor, and `max_depth` defaults to three.
+
+Content responses include provenance, `encoding`, `total_bytes`, `byte_offset`
+and complete continuation arguments. With `select`, byte offsets are relative to
+the selected entry, explicit field, or section, as applicable. They are distinct
+from legacy `entry_index` + `byte_offset`, which addresses canonical entry YAML
+(after `call_id` projection). Follow the returned arguments, rather than mixing
+these byte spaces. Selected text is unnumbered and retains its exact formatting.
+
+Navigation fits the entire serialized model/script envelope, including escaped
+text, metadata and recovery arguments, to `max_output_bytes` (1,024–307,200).
+If no complete row or source character fits, it reports an error asking for a
+larger budget. Navigation cannot combine `jaq` or head/tail controls; ordinary
+history reads continue to support them. Scripts receive the page directly as a
+dictionary, with chronological `events` at its root; model calls receive its JSON
+text. Outline reads preserve the compaction repetition guard: recover a relevant
+block rather than bulk reading every archived result again.
+
 ## Output modes and error handling
 
 A script's stdout determines its tool result. The `output` field configures how
@@ -347,7 +439,74 @@ stdout is parsed:
   the 1 MiB cap cause the tool call to fail with a recoverable error. A
   truncated stream fails even when the retained stdout begins with a complete
   JSON value: the cap cut the stream, so that value is not the output.
-- On success, the parsed JSON is returned as structured content.
+- On success, the parsed value is the result, whatever keys it has: an object
+  with a `content` or `structuredContent` key is still plain data. A model
+  gets the value as it is. In a `bash` script the tool's command prints it as
+  JSON (a string prints as text), applies the tool's `script_output`
+  mapping, and Python gets it as a value: a dict, a list or a number.
+
+### `output: mcp`
+
+- The script's stdout is one MCP tool result: an object with a `content`
+  array and, optionally, a `structuredContent` object. Anything else fails the
+  call with a recoverable error, and so does any output `json` rejects.
+- A model gets the result without `structuredContent`, so it reads only the
+  `content` blocks. In a `bash` script the tool's command and Python read
+  `structuredContent`, the same way they read a native tool's structured
+  result; without one they get the text of `content`.
+- Use it to give the model a short summary while scripts get the fields:
+
+  ```bash
+  tool_input | jq '{
+    content: [{type: "text", text: "\(.items | length) items"}],
+    structuredContent: {items: .items}
+  }'
+  ```
+
+## Describing the result for scripts
+
+A script tool with `output: json` or `output: mcp` can declare its result the
+way native tools do, so that a `bash` script calling it doesn't have to guess.
+
+- `output_schema` is a JSON Schema of what a script reads: the printed value
+  for `output: json`, `structuredContent` for `output: mcp`. `help <tool>`
+  lists its top-level properties under `FIELDS (-o json)`. Results are not
+  checked against it.
+- `script_output` gives the tool a shell form. Its keys name fields of that
+  same value: `stdout` is the field the command prints (a string as it is, an
+  array one item per line, with `row` formatting object items such as
+  `"{path}:{line}"`), `stderr_text`, `stderr` and `stderr_after` are printed
+  on stderr, `exit_code` is the command's exit status, and `summary` is one
+  line for `help`. Without a mapping the command prints the value as JSON.
+  `-o json` always prints the whole value.
+
+```yaml
+name: split_words
+description: Split text into words.
+parameters:
+  type: object
+  properties:
+    text: {type: string}
+  required: [text]
+output: json
+output_schema:
+  type: object
+  properties:
+    words:
+      type: array
+      items: {type: string}
+      description: The words, in order.
+    count:
+      type: integer
+script_output:
+  stdout: words
+  summary: one word per line
+bash: |
+  tool_input | jq '(.text | split(" ")) as $words | {words: $words, count: ($words | length)}'
+```
+
+In a `bash` script, `split_words --text "a b"` prints `a` and `b` on separate
+lines, and `split_words --text "a b" -o json | jq .count` prints `2`.
 
 ### Failures and error results
 
@@ -364,6 +523,76 @@ The error payload includes:
   diagnostics: a `trace` of retained inner calls (one row per call with its
   status, bytes and duration), `trace_dropped` when the trace retention cap
   discarded rows, and `failed_call` naming the first failed inner call.
+
+## Call and result templates
+
+By default a script tool call shows up in the CLI, the TUI and `harnx-serve`
+clients as the bare tool name or a dump of its arguments. `call_template` and
+`result_template` replace that with a line you write, the same way MCP tools do
+through `_meta`. `harnx-serve` sends the rendered call as the `tool_summary`
+event and uses the rendered result as the tool result's display text.
+
+```yaml
+script_tools:
+  - name: jira_issue_search
+    description: Search Jira issues with JQL.
+    parameters:
+      type: object
+      properties:
+        jql: {type: string}
+      required: [jql]
+    output: json
+    call_template: 'Searched Jira: {{ args.jql }}'
+    result_template: >-
+      {{ result.error if result.is_error else result.issues | length ~ ' issues' }}
+    bash: |
+      # Print {"issues": [...]} for the query in .jql.
+      tool_input | jq '{issues: []}'
+```
+
+For `{"jql": "project = X"}` the call renders as `Searched Jira: project = X`.
+A result of `{"issues": [{"key": "X-1"}, {"key": "X-2"}]}` renders as `2 issues`,
+and a failed run renders its `error` message.
+
+- The call template sees `args`, the call arguments. The result template sees
+  `result`, the tool result as the model gets it. A `raw()` function that
+  returns the unrendered fallback text is also available.
+- The tool name is not in the template context, so write the wording yourself:
+  `Searched Jira: ...`, not just `{{ args.jql }}`.
+- A template that doesn't compile fails configuration loading with the tool
+  name and the key, for example
+  `script tool 'jira_issue_search': call_template: syntax error: ...`. `harnx
+  validate` reports it too. Undefined variables are not a compile error:
+  a missing key renders as an empty string, and a lookup through a missing
+  value stays empty instead of failing.
+- A template that fails while rendering is logged and the display falls back to
+  the raw arguments or result.
+
+### What `result` contains
+
+The shape depends on `output`:
+
+| Case | `result` |
+| :--- | :--- |
+| `output: text` | `{status: "ok", exit_code, limit_hit, content: [{type: "text", text}]}`, plus `stderr` when stderr is non-empty and `stdout_truncated: true` when the output cap cut stdout. The script's stdout is `result.content[0].text`. |
+| `output: json` | The parsed JSON value the script printed, as it is: an object, array, string or number. |
+| `output: mcp` | The object the script printed, without `structuredContent`: `{content: [...]}`. |
+| Failure (any mode) | `{is_error: true, error: "<message>", partial_result: {...}}`. The message names the failure and carries bounded stderr; `partial_result` holds `status`, `exit_code`, `stdout`, `stderr`, `limit_hit` and the inner-call trace. |
+
+A failed run has none of the success fields, so a success template that reads
+`result.content[0].text` or `result.issues` renders an empty string for it. Add
+a `| default(...)` for the fields you read, or branch on `result.is_error`:
+
+```yaml
+result_template: '{{ result.error | default(result.content[0].text) | default("") }}'
+```
+
+```yaml
+# output: text
+result_template: >-
+  {{ result.error if result.is_error else
+     (result.content[0].text | default("") | truncate(80)) }}
+```
 
 ## Schema validation
 

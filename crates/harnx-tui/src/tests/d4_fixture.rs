@@ -533,6 +533,7 @@ async fn switch_via_picker_and_cancel(
         origin_agent: Some("archive".to_string()),
         origin_session: Some(origin_session.to_string()),
         error: None,
+        match_context: None,
     });
     press(tui, KeyCode::Enter).await;
     load_started.notified().await;

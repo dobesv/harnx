@@ -197,6 +197,7 @@ async fn stale_lifecycle_reducer_cannot_end_new_turn() -> Result<()> {
         tokio::spawn(async move {
             release.wait().await;
             sink.append(&SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 0,
                 timestamp: None,

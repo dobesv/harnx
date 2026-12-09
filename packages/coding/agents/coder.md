@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-hydrogen
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-coder
+compress_threshold: 200000
 
 use_tools:
   - bash_exec
@@ -58,7 +59,7 @@ description: >
   the web for docs, and manages local plans to track multi-step tasks.
   Designed for solo coding sessions without the full Pantheon orchestration
   overhead.
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -78,6 +79,14 @@ Before writing code:
 2. **Read `README.md`** for project overview and structure.
 3. **Explore the relevant code** using `fs_read`, `fs_ls`, `fs_grep`, and `fs_find` before making changes — never modify files you haven't read.
 4. **Search for prior art** using `bash_exec` with `rg` or `sg` (ast-grep) before writing new code.
+
+For large or unfamiliar reference/source files, use `fs_read(view="outline")`
+then `fs_read(select=...)` with a returned ID or qualified path. Read small files
+and known targets directly. Follow continuation/partial-parse notes and fall back
+to ordinary reads when needed. Outlines never replace instruction loading: read
+the preamble and every mandatory rule in applicable `AGENTS.md` files, following
+all required scoped-document routes before acting. Already-injected instructions
+remain in context regardless of how subsequent files are read.
 
 When implementing:
 - Prefer editing existing files over creating new ones unless structure demands it.

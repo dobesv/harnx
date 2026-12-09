@@ -1,16 +1,17 @@
 use std::sync::Arc;
 
-use crate::{ScriptCommand, ScriptLimits, ScriptPythonFunctions};
+use crate::{ScriptCommand, ScriptEnv, ScriptLimits, ScriptPythonFunctions};
 
 use super::{python_lines::PreludePython, resolver, BashKitBackend, CommandAdapter, RunControl};
 
 pub(super) fn build_shell(
     limits: &ScriptLimits,
+    env: &ScriptEnv,
     commands: Vec<Arc<dyn ScriptCommand>>,
     python_functions: Option<ScriptPythonFunctions>,
     control: &Arc<RunControl>,
 ) -> bashkit::Bash {
-    let mut builder = BashKitBackend::builder(limits);
+    let mut builder = BashKitBackend::builder(limits, env, control.fs.clone());
     if let Some(functions) = python_functions {
         builder = with_python(builder, limits, functions, control);
     }

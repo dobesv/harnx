@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Swagger 2.0 / OpenAPI 3.0 normalization and compact tool catalogs for the harnx OpenAPI tool server"
+description = "Swagger 2.0 / OpenAPI 3.0–3.2 normalization and compact tool catalogs for the harnx OpenAPI tool server"
 
 [dependencies]
 async-trait.workspace = true
@@ -19,11 +19,9 @@ serde_yaml.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-jaq-core.workspace = true
-jaq-std.workspace = true
-jaq-json.workspace = true
 harnx-core.workspace = true
 harnx-http-auth.workspace = true
+harnx-jaq-patch.workspace = true
 harnx-toolset.workspace = true
 harnx-toolset-server = { path = "../harnx-toolset-server" }
 reqwest.workspace = true

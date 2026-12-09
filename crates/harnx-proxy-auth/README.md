@@ -2,6 +2,8 @@
 
 `harnx-proxy-auth` is a TLS-intercepting authentication proxy designed to inject credentials and run hooks on outgoing HTTP requests. It allows agents to securely access protected APIs without exposing long-lived credentials to the agent's environment.
 
+> **Note**: Hook matching is host-based in the shipped configs—if a hook matches the target host and credentials are available, `harnx-proxy-auth` injects an `Authorization` header even when the caller did not send one. To make an unauthenticated request (such as checking whether a GitHub repository is public), bypass the proxy (`curl -q --proxy '' --noproxy '*'`) with a clean environment and no netrc.
+
 ## Modes of Operation
 
 `harnx-proxy-auth` operates as a long-lived tool service (over NATS by default, or MCP via `--mcp-stdio` / `--mcp-http`). It exposes the `proxy_auth` toolset containing the `environment` tool (invoked as `proxy_auth_environment` by in-process middleware or queried directly by `harnx-sandbox-run`). In-process tool middleware and sandbox-run query `environment` to obtain proxy defaults and merged environment variables, retaining the proxy process for the command's lifetime.
@@ -32,7 +34,7 @@ cargo install --path crates/harnx-proxy-auth
 | `--tool-server` | Optional compatibility flag; tool server mode is now the default. |
 | `--mcp-stdio` | Use MCP stdio transport for the tool service (conflicts with `--mcp-http`). |
 | `--mcp-http` | Use MCP Streamable HTTP transport for the tool service. |
-| `--list-tools [--format text\|json]` | Print the tools this server publishes and exit without connecting to NATS. See [Listing a Server's Tools](../../docs/configuration-guide.md#listing-a-servers-tools---list-tools). |
+| `--list-tools [--format text\|json]` | Print the tools this server publishes and exit without connecting to NATS. See [Listing a Server's Tools](../../docs/configuration/tool-servers.md#listing-a-servers-tools---list-tools). |
 | `--host <HOST>` | MCP HTTP bind host (default: `0.0.0.0`; requires `--mcp-http`). |
 | `--port <PORT>` | MCP HTTP port (default: `3009`; requires `--mcp-http`). |
 | `--enable-tool <GLOB>` | Enable only matching tools in tool-server mode (repeatable). |
@@ -78,7 +80,7 @@ Returns server-owned proxy environment defaults and provisioned filesystem locat
 }
 ```
 
-Middleware merges caller environment keys on top of `env` (`env.update(caller_env)`), ensuring caller overrides take precedence.
+The shipped middleware turns `env` into `{name, value}` entries (the form `bash_exec` takes), then adds the caller's entries after any provider entry the caller didn't name, so caller overrides take precedence.
 
 ## Shipped Configuration Example
 
@@ -115,17 +117,35 @@ In `packages/coding` and `packages/pantheon`:
 
 3. `middleware/proxy-auth.py` calls the helper and merges caller env:
    ```python
+   # Files are provisioned by the long-lived proxy on the bash host, not in this VFS.
    additions = tools.proxy_auth_environment()
    if additions.get("is_error") or additions.get("isError"):
        raise RuntimeError("proxy auth environment lookup failed")
 
+
+   def env_entries(env):
+       # bash_exec takes env as a list of {name, value}; older callers send a map.
+       if isinstance(env, dict):
+           return [{"name": name, "value": value} for name, value in env.items()]
+       if isinstance(env, list):
+           return env
+       return []
+
+
+   provider_env = additions.get("env")
+   if not isinstance(provider_env, dict):
+       raise RuntimeError("malformed proxy auth environment result")
+
    args = tool_input()["arguments"]
-   caller_env = args.get("env")
-   if not isinstance(caller_env, dict):
-       caller_env = {}
-   env = additions["env"]
-   # Existing caller keys win, including explicit proxy/CA overrides.
-   env.update(caller_env)
+   caller_env = env_entries(args.get("env"))
+   caller_names = [entry.get("name") for entry in caller_env if isinstance(entry, dict)]
+   # Existing caller entries win, including explicit proxy/CA overrides.
+   env = [
+       entry
+       for entry in env_entries(provider_env)
+       if entry["name"] not in caller_names
+   ]
+   env.extend(caller_env)
    args["env"] = env
    respond(call_next(args))
    ```

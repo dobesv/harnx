@@ -22,6 +22,7 @@ members = [
     "crates/harnx-tool-allow",
     "crates/harnx-sandbox-run",
     "crates/harnx-fs-tools",
+    "crates/harnx-structure",
     "crates/harnx-metrics",
     "crates/harnx-healthz",
     "crates/harnx-grep-tools",
@@ -30,6 +31,7 @@ members = [
     "crates/harnx-openapi-tools",
     "crates/harnx-mcp-remote",
     "crates/harnx-http-auth",
+    "crates/harnx-jaq-patch",
     "crates/harnx-plans-tools",
     "crates/harnx-git-history",
     "crates/harnx-nats-common",
@@ -54,12 +56,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.35.1"
+version = "0.36.2"
 edition = "2021"
 authors = ["sigoden <sigoden@gmail.com>"]
 description = "All-in-one LLM CLI Tool"
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/dobesv/harnx"
 repository = "https://github.com/dobesv/harnx"
 categories = ["command-line-utilities"]
 keywords = ["chatgpt", "llm", "cli", "ai", "tui"]
@@ -104,13 +105,12 @@ ratatui = { version = "0.30.1", features = ["crossterm_0_29", "unstable-rendered
 regex = "1"
 serde = { version = "1.0.152", features = ["derive"] }
 serde_json = { version = "1.0.93", features = ["preserve_order"] }
-jsonschema = { version = "0.63.0", default-features = false }
+jsonschema = { version = "0.64.0", default-features = false }
 serde_yaml = "0.9.17"
 serde_ignored = "0.1"
 strsim = "0.11"
 tokio = { version = "1.48", features = ["rt", "time", "macros", "signal", "rt-multi-thread", "io-util", "process"] }
 tonic = { version = "0.14", default-features = false }
-tokio-graceful = "0.2.2"
 tokio-stream = { version = "0.1.15", default-features = false, features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
@@ -139,6 +139,13 @@ wiremock = "0.6"
 registry-testkit = "0.1"
 shell-words = "1.1.0"
 sha2 = "0.11.0"
+tree-sitter = "0.25.10"
+tree-sitter-md = { version = "0.5.3", default-features = false }
+tree-sitter-rust = "0.24.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-yaml = "0.7.2"
 unicode-width = "0.2.0"
 async-recursion = "1.1.1"
 http = "1.1.0"
@@ -148,7 +155,6 @@ opentelemetry = "0.33"
 opentelemetry-http = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false }
 opentelemetry-proto = { version = "0.33", default-features = false }
-opentelemetry-semantic-conventions = "0.33"
 opentelemetry_sdk = "0.33"
 prost = "0.14"
 multer = "3"
@@ -160,7 +166,6 @@ hyper = { version = "1.0", features = ["full"] }
 hyper-rustls = { version = "0.27", features = ["aws-lc-rs", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "client-legacy"] }
 hyperlocal = { version = "0.9.1", default-features = false, features = ["client"] }
-moka = { version = "0.12", features = ["sync"] }
 rcgen = "0.14"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
@@ -201,7 +206,7 @@ duct = "1.0.0"
 ring = "0.17.14"
 oauth2 = { version = "5", default-features = false }
 rmcp = { version = "3.0", features = ["auth", "client", "server", "transport-child-process", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
-process-wrap = { version = "10", features = ["tokio1"] }
+process-wrap = { version = "11", features = ["tokio1"] }
 libc = "0.2"
 async-nats = { version = "0.53", default-features = false, features = ["server_2_10", "server_2_11", "ring", "jetstream", "kv", "object-store", "websockets"] }
 glob = "0.3"
@@ -221,6 +226,7 @@ reqwest = { version = "0.13.0", features = ["json", "multipart", "socks", "rustl
 harnx-core = { path = "crates/harnx-core" }
 harnx-credentials = { path = "crates/harnx-credentials" }
 harnx-http-auth = { path = "crates/harnx-http-auth" }
+harnx-jaq-patch = { path = "crates/harnx-jaq-patch" }
 harnx-nats-common = { path = "crates/harnx-nats-common" }
 harnx-telemetry = { path = "crates/harnx-telemetry" }
 harnx-toolset = { path = "crates/harnx-toolset" }

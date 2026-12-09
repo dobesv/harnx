@@ -6,7 +6,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::{BashKitBackend, RunControl};
-use crate::{CancellationToken, ScriptBackend, ScriptLimits, ScriptRun, ScriptStatus};
+use crate::{CancellationToken, InMemoryFs, ScriptBackend, ScriptLimits, ScriptRun, ScriptStatus};
 
 // A parent holds its permit while awaiting host calls, so descendants must use
 // a different pool. Fair pools at increasing depths make the wait graph acyclic.
@@ -35,6 +35,9 @@ impl Drop for CancelOnDrop {
 struct Completed {
     result: ScriptRun,
     at: Instant,
+    /// The run's root filesystem, kept after the shell is dropped so its
+    /// leftover files can be listed once the outcome is known.
+    fs: Option<Arc<InMemoryFs>>,
 }
 
 impl Completed {
@@ -58,9 +61,26 @@ impl Completed {
             return true;
         }
         // Completion time belongs to the worker, not its starved parent.
-        self.at >= deadline && stopped
+        if self.at < deadline {
+            return false;
+        }
+        // BashKit also bounds each Python host call by the VM's remaining
+        // time, which is anchored after this run's deadline, and fails the
+        // call with this error when it passes. The worker can then finish
+        // before this run's timer is polled, so the run ends without being
+        // stopped. A script can raise the same message, but only a run that
+        // also outlived its deadline counts.
+        stopped
+            || self
+                .result
+                .stderr
+                .lines()
+                .any(|line| line == PYTHON_HOST_CALL_DEADLINE)
     }
 }
+
+const PYTHON_HOST_CALL_DEADLINE: &str =
+    "RuntimeError: Python external function exceeded max_duration";
 
 type Worker = tokio::task::JoinHandle<Completed>;
 
@@ -74,13 +94,14 @@ impl ScriptBackend for BashKitBackend {
         let depth = NESTING_DEPTH.try_with(|depth| *depth).unwrap_or(0);
         let permit = match admit(&cancel, deadline, timeout, depth).await {
             Ok(permit) => permit,
-            Err(result) => return finish(result, &limits),
+            Err(result) => return finish(*result, &limits),
         };
         let control = Arc::new(RunControl {
             stop: cancel.child_token(),
             fatal: Mutex::new(None),
             flag: OnceLock::new(),
             host_stopped: std::sync::atomic::AtomicBool::new(false),
+            fs: Arc::new(InMemoryFs::new()),
             child_depth: depth + 1,
         });
         let mut worker = spawn(request, control.clone(), permit);
@@ -97,9 +118,10 @@ impl ScriptBackend for BashKitBackend {
         let completed = result.unwrap_or_else(|error| Completed {
             result: worker_error(error),
             at: Instant::now(),
+            fs: None,
         });
         let deadline_hit = completed.deadline_hit(deadline, stopped_by_deadline);
-        let mut result = completed.result;
+        let Completed { mut result, fs, .. } = completed;
         if control
             .host_stopped
             .load(std::sync::atomic::Ordering::Acquire)
@@ -108,6 +130,14 @@ impl ScriptBackend for BashKitBackend {
             result.exit_code = super::INTERRUPTED_EXIT_CODE;
         } else if !cancel.is_cancelled() && deadline_hit {
             normalize_timeout(&mut result, timeout);
+        }
+        // Only after the final classification: a stopped, cancelled or timed
+        // out run reports no files, so stop and deadline paths do no extra work.
+        if let Some(fs) = fs {
+            let ended_on_its_own = matches!(result.status, ScriptStatus::Ok | ScriptStatus::Error);
+            if ended_on_its_own && !cancel.is_cancelled() {
+                result.vfs_files = super::vfs_files::regular_files(&fs, &cancel).await;
+            }
         }
         finish(result, &limits)
     }
@@ -118,23 +148,23 @@ async fn admit(
     deadline: Instant,
     timeout: Duration,
     depth: usize,
-) -> Result<OwnedSemaphorePermit, ScriptRun> {
+) -> Result<OwnedSemaphorePermit, Box<ScriptRun>> {
     let Some(pool) = ADMISSION.get(depth) else {
-        return Err(worker_failure(
+        return Err(Box::new(worker_failure(
             false,
             format!(
                 "script nesting depth limit exceeded (maximum {} runs)\n",
                 crate::MAX_SCRIPT_NESTING
             ),
-        ));
+        )));
     };
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(worker_failure(true, "cancelled\n".to_owned())),
+        () = cancel.cancelled() => Err(Box::new(worker_failure(true, "cancelled\n".to_owned()))),
         () = tokio::time::sleep_until(deadline) => {
             let mut result = worker_failure(true, "cancelled\n".to_owned());
             normalize_timeout(&mut result, timeout);
-            Err(result)
+            Err(Box::new(result))
         }
         permit = pool.clone().acquire_owned() => Ok(permit.expect("script admission never closes")),
     }
@@ -151,16 +181,19 @@ fn spawn(
         commands,
         python_functions,
         fs_mounts,
+        env,
         cancel: _,
     } = request;
     let script = script.to_owned();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let fs = control.fs.clone();
         let result = runtime.block_on(NESTING_DEPTH.scope(
             control.child_depth,
             BashKitBackend.execute(
                 crate::ScriptRequest {
+                    env,
                     script: &script,
                     limits,
                     commands,
@@ -174,6 +207,7 @@ fn spawn(
         Completed {
             result,
             at: Instant::now(),
+            fs: Some(fs),
         }
     })
 }
@@ -195,6 +229,7 @@ async fn stop_worker(
         Ok(Completed {
             result: worker_failure(true, "cancelled\n".to_owned()),
             at: Instant::now(),
+            fs: None,
         })
     } else {
         // A native VM operation may ignore cancellation. Detaching would allow
@@ -253,6 +288,7 @@ fn worker_failure(cancelled: bool, message: String) -> ScriptRun {
         } else {
             ScriptStatus::Error
         },
+        vfs_files: Vec::new(),
     }
 }
 
@@ -271,8 +307,10 @@ mod tests {
                 limit_hit: None,
                 error: None,
                 status: ScriptStatus::Error,
+                vfs_files: Vec::new(),
             },
             at,
+            fs: None,
         }
     }
 
@@ -301,5 +339,18 @@ mod tests {
         let after = deadline + Duration::from_millis(5);
         assert!(completed(130, "", after).deadline_hit(deadline, true));
         assert!(!completed(130, "", after - Duration::from_millis(10)).deadline_hit(deadline, true));
+    }
+
+    #[test]
+    fn a_host_call_the_vm_deadline_failed_after_the_run_deadline_is_a_timeout() {
+        let deadline = Instant::now();
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    host_wait()\nRuntimeError: Python external function exceeded max_duration\n";
+        let after = deadline + Duration::from_millis(5);
+        assert!(completed(1, stderr, after).deadline_hit(deadline, false));
+        // Raised by the script itself before the deadline, it's an error.
+        let early = deadline - Duration::from_millis(500);
+        assert!(!completed(1, stderr, early).deadline_hit(deadline, false));
+        // Any other error that finishes late without being stopped is not.
+        assert!(!completed(1, "RuntimeError: boom\n", after).deadline_hit(deadline, false));
     }
 }

@@ -173,6 +173,7 @@ pub(crate) fn parse_data_url(data_url: &str) -> Result<(String, Vec<u8>)> {
     Ok((mime_type.to_string(), bytes))
 }
 
+#[derive(Debug)]
 pub(crate) struct ExternalizedAttachment {
     pub(crate) cid: String,
     pub(crate) mime_type: String,

@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -40,10 +41,10 @@ use_tools:
 - aristarchus_session_wait
 - aristarchus_session_load
 
-- athena_session_prompt
-- athena_session_send
-- athena_session_wait
-- athena_session_load
+- arachne_session_prompt
+- arachne_session_send
+- arachne_session_wait
+- arachne_session_load
 
 - clio_session_prompt
 - clio_session_send
@@ -61,10 +62,6 @@ use_tools:
 - hermes_session_wait
 - hermes_session_load
 
-- hestia_session_prompt
-- hestia_session_send
-- hestia_session_wait
-- hestia_session_load
 
 - iris_session_prompt
 - iris_session_send
@@ -131,7 +128,7 @@ use_tools:
 description: "Task executor \u2014 handles tasks from users. For complex work,\
   \ creates local plans and executes them directly or delegates to Pantheon specialists.\
   \ Writes code directly in the project directory. Named after Sisyphus (SIS-ih-fus).\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -146,38 +143,20 @@ variables:
   description: Guide for structural code search with ast-grep
   path: shared/ast-grep-search.md
 - name: quality_review
-  description: Quality gate — Aristarchus review process
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
   path: shared/quality-review.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
-- name: sisyphus_clio_delegation
-  description: Clio delegation protocol
-  path: shared/sisyphus-clio-delegation.md
 - name: sisyphus_core
   description: Core identity and instructions for Sisyphus
   path: shared/sisyphus.md
-- name: sisyphus_default_repos
-  description: Default repository list
-  path: shared/sisyphus-default-repos.md
-- name: sisyphus_jira_ask
-  description: Issue tracker ask protocol
-  path: shared/sisyphus-jira-ask.md
-- name: sisyphus_plan_notes
-  description: Plan notes protocol
-  path: shared/sisyphus-plan-notes.md
-- name: sisyphus_resuming_prs
-  description: PR resumption protocol
-  path: shared/sisyphus-resuming-prs.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
 - name: learnings_search
   description: Required protocol for researching repository context and verified history
   path: shared/learnings-search.md
-- name: github_gh_lookup
-  description: Brief guide for fetching GitHub issue and pull request information with gh
-  path: shared/github-gh-lookup.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -192,8 +171,6 @@ variables:
 
 {{issue_tracker_lookup}}
 
-{{github_gh_lookup}}
-
 {{repo_docs}}
 
 {{learnings_search}}
@@ -202,17 +179,7 @@ variables:
 
 {{ast_grep_rewrite}}
 
-{{sisyphus_jira_ask}}
-
-{{sisyphus_resuming_prs}}
-
-{{sisyphus_clio_delegation}}
-
 {{quality_review}}
-
-{{sisyphus_default_repos}}
-
-{{sisyphus_plan_notes}}
 
 {{natural_writing}}
 

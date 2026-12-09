@@ -4,6 +4,9 @@
 //! Dry-run handling also stays on the harnx side because it requires
 //! `Input + Config` to compute the echo text.
 
+use crate::chat_content::{self, Reply};
+pub use crate::chat_content::{with_trace_input, TraceInput};
+use crate::request_span::{outcome, ReportedUsage, RequestSpan};
 use anyhow::{Context, Result};
 use harnx_client::{
     ChatCompletionsData, ChatCompletionsOutput, Client, ClientCallContext, CompletionTokenUsage,
@@ -18,40 +21,6 @@ use harnx_core::tool::{JsonSchema, ToolCall};
 use harnx_render::pretty_error_string;
 use std::collections::HashMap;
 use tracing::Instrument;
-
-fn llm_request_span(client: &dyn Client) -> tracing::Span {
-    tracing::info_span!(
-        "llm_request",
-        otel.kind = "client",
-        gen_ai.system = client.name(),
-        gen_ai.request.model = client.model().name(),
-        gen_ai.usage.input_tokens = tracing::field::Empty,
-        gen_ai.usage.output_tokens = tracing::field::Empty,
-        gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
-        gen_ai.usage.cache_write.input_tokens = tracing::field::Empty,
-        harnx.gen_ai.usage.cached_tokens = tracing::field::Empty,
-        harnx.gen_ai.cost.usd = tracing::field::Empty,
-        otel.status_code = tracing::field::Empty,
-        otel.status_description = tracing::field::Empty,
-    )
-}
-
-fn record_token_count(span: &tracing::Span, field: &'static str, value: Option<u64>) {
-    if let Some(value) = value {
-        span.record(field, i64::try_from(value).unwrap_or(i64::MAX));
-    }
-}
-
-fn record_cost(span: &tracing::Span, cost: Option<f64>) {
-    if let Some(cost) = cost {
-        span.record("harnx.gen_ai.cost.usd", cost);
-    }
-}
-
-fn record_llm_error(span: &tracing::Span, error: &anyhow::Error) {
-    span.record("otel.status_code", "ERROR");
-    span.record("otel.status_description", error.to_string());
-}
 
 /// The parameter schema of every tool offered in one request, kept so the
 /// calls that come back can be checked against what was declared.
@@ -92,10 +61,10 @@ pub async fn chat_completions_streaming_with_data(
     ctx: &ClientCallContext<'_>,
 ) -> Result<()> {
     let abort_signal = handler.abort();
-    let span = llm_request_span(client);
+    let mut request = RequestSpan::start(client, true);
+    request.watch(handler.shared_progress());
+    chat_content::record_input(request.span(), &data);
     let schemas = DeclaredSchemas::of(&data);
-    // `SseHandler` exposes usage only through `take(self)`, which the caller
-    // invokes after this borrowed handler returns and the span has closed.
     let result = async {
         tokio::select! {
             ret = async {
@@ -119,13 +88,27 @@ pub async fn chat_completions_streaming_with_data(
             }
         }
     }
-    .instrument(span.clone())
+    .instrument(request.span().clone())
     .await;
 
     schemas.clean(handler.tool_calls_mut());
-    if let Err(error) = &result {
-        record_llm_error(&span, error);
+    let ended = match &result {
+        _ if handler.aborted() => outcome::CANCELLED,
+        Ok(()) => outcome::OK,
+        Err(_) => outcome::ERROR,
+    };
+    if ended == outcome::OK {
+        let (text, thought) = handler.buffered_reply();
+        let reply = Reply {
+            text,
+            thought,
+            tool_calls: handler.tool_calls(),
+        };
+        chat_content::record_output(request.span(), &reply);
     }
+    // A cancelled request isn't an error, whatever the transport said.
+    let error = result.as_ref().err().filter(|_| ended == outcome::ERROR);
+    request.finish(ended, ReportedUsage::from_streaming(handler.usage()), error);
 
     result
 }
@@ -257,7 +240,8 @@ pub async fn chat_completions_with_data(
     data: ChatCompletionsData,
     ctx: &ClientCallContext<'_>,
 ) -> Result<ChatCompletionsOutput> {
-    let span = llm_request_span(client);
+    let request = RequestSpan::start(client, false);
+    chat_content::record_input(request.span(), &data);
     let schemas = DeclaredSchemas::of(&data);
     let mut result = async {
         let reqwest_client = client.build_client(ctx)?;
@@ -272,40 +256,29 @@ pub async fn chat_completions_with_data(
                 )
             })
     }
-    .instrument(span.clone())
+    .instrument(request.span().clone())
     .await;
 
-    if let Ok(output) = &mut result {
-        schemas.clean(&mut output.tool_calls);
-    }
-    match &result {
+    match &mut result {
         Ok(output) => {
-            record_token_count(&span, "gen_ai.usage.input_tokens", output.input_tokens);
-            record_token_count(&span, "gen_ai.usage.output_tokens", output.output_tokens);
-            record_token_count(
-                &span,
-                "gen_ai.usage.cache_read.input_tokens",
-                output.cached_tokens,
-            );
-            record_token_count(
-                &span,
-                "gen_ai.usage.cache_write.input_tokens",
-                output.cache_write_tokens,
-            );
-            record_token_count(
-                &span,
-                "harnx.gen_ai.usage.cached_tokens",
-                output.cached_tokens,
-            );
-            let mut usage = CompletionTokenUsage::new(
-                output.input_tokens,
-                output.output_tokens,
-                output.cached_tokens,
-            );
-            usage.cache_write_tokens = output.cache_write_tokens.unwrap_or_default();
-            record_cost(&span, client.model().cost_usd(&usage));
+            schemas.clean(&mut output.tool_calls);
+            let reply = Reply {
+                text: &output.text,
+                thought: output.thought.as_deref(),
+                tool_calls: &output.tool_calls,
+            };
+            chat_content::record_output(request.span(), &reply);
+            let usage = ReportedUsage {
+                input: output.input_tokens,
+                output: output.output_tokens,
+                cache_read: output.cached_tokens,
+                cache_write: output.cache_write_tokens,
+            };
+            request.finish(outcome::OK, usage, None);
         }
-        Err(error) => record_llm_error(&span, error),
+        Err(error) => {
+            request.finish(outcome::ERROR, ReportedUsage::default(), Some(error));
+        }
     }
 
     result
@@ -591,6 +564,7 @@ mod tests {
     fn plan_tool_data(stream: bool) -> ChatCompletionsData {
         ChatCompletionsData {
             functions: Some(vec![harnx_core::tool::ToolDeclaration {
+                prompt: None,
                 name: "add_plan".into(),
                 description: String::new(),
                 parameters: harnx_core::tool::JsonSchema::new(serde_json::json!({

@@ -22,6 +22,9 @@
 //! - Supports future HA/lease wraps around the same `session_log_backend` seam
 
 mod activation;
+mod activation_agent;
+#[cfg(test)]
+mod activation_agent_tests;
 mod activation_delivery;
 mod activation_failure;
 mod activation_transport;
@@ -44,12 +47,16 @@ mod session_turn;
 mod session_watcher;
 mod subagent_progress;
 mod subagent_toolset;
+#[cfg(test)]
+pub(crate) use subagent_toolset::offline_registration as subagent_registration_for_test;
+pub(crate) use subagent_toolset::subagent_tool_prompt;
 mod tool_registry;
 pub mod tool_reservation;
 mod tool_result_budget;
 pub(crate) mod tool_supervisor;
 pub(crate) use daemon_background::tool_servers_for_view;
 pub(crate) use subagent_toolset::offline_registration as subagent_registration;
+pub(crate) use subagent_toolset::session_read;
 mod web_session_url;
 mod wind_up;
 
@@ -67,6 +74,10 @@ pub fn subagent_async_tool_specs(agent: &str) -> Vec<harnx_toolset::ToolSpec> {
 mod agent_patch_tests;
 #[cfg(test)]
 mod compaction_tests;
+#[cfg(test)]
+mod experiment_patch_tests;
+#[cfg(test)]
+mod fenced_append_tests;
 #[cfg(test)]
 mod session_start_hook_tests;
 #[cfg(test)]
@@ -102,9 +113,9 @@ pub use daemon::{
     publish_targeted_session_activate, resolve_worker_scope, run_worker_daemon,
     run_worker_daemon_with_shutdown, targeted_consumer_name, targeted_notify_subject,
     targeted_worker_ready_subject, validate_worker_id, worker_ready_subject, ActivationFaults,
-    BusyWaiterProbe, DaemonRunOptions, LocalWorkerTarget, NatsConnectionSource, SessionActivate,
-    SessionActivationRoute, WorkerActivationMode, WorkerDaemonConfig,
-    WorkerShutdownDeadlineExceeded, WORKER_SHUTDOWN_TIMEOUT,
+    ActivationPause, BusyWaiterProbe, ControlListenerDropGate, DaemonRunOptions, LocalWorkerTarget,
+    NatsConnectionSource, SessionActivate, SessionActivationRoute, WorkerActivationMode,
+    WorkerDaemonConfig, WorkerShutdownDeadlineExceeded, WORKER_SHUTDOWN_TIMEOUT,
 };
 #[doc(hidden)]
 pub use daemon_background::{

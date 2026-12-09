@@ -40,6 +40,15 @@ async fn example() {
   `ScriptRun.error`, independent of stream caps. BashKit 0.21.1 reports late
   syntax errors as ordinary stderr with exit 2; if its own stderr cap has
   discarded that diagnostic, the backend can't recover it.
+- `ScriptRun.vfs_files` returns the sorted regular-file paths left in the root
+  `InMemoryFs` (excluding mounts and `/dev`) when a run ends on its own (`Ok` or
+  `Error`), and is empty after timeout, cancellation, host stop, or an incomplete
+  walk (`src/bashkit_backend/vfs_files.rs` caps the metadata-only `read_dir` walk
+  at 1,000 directories and 250 ms, yielding per directory). Walk `InMemoryFs` via
+  `read_dir` and join VFS paths with `bashkit::vfs_join` rather than
+  `Path::join` (VFS paths stay POSIX on Windows); avoid `InMemoryFs::snapshot` /
+  `vfs_snapshot` for listing, as in BashKit 0.21.1 it takes a write lock,
+  materializes lazy files, and clones all file contents.
 - The `bash` tool's result carries the status, exit code and an inner call trace;
   `harnx info script-usage` aggregates them across stored sessions (see the
   [command-line guide](../../docs/command-line-guide.md)).
@@ -117,7 +126,10 @@ Only frames of the main script are rewritten; with `python3 -c` an `exec` snippe
 shares the name `<string>` and is rewritten too. BashKit parses the prelude and
 the script as one module, so a script cannot start with a `from __future__`
 import while a prelude is set; its failure carries a one-line hint saying so.
-`prelude: None` registers the builtins exactly as above.
+`prelude: None` registers the builtins exactly as above. BashKit 0.21.1 strips a
+leading `#!` line only when no prelude is prepended, so callers passing shebang
+Python without a prelude must rewrite `#!` to `#` to keep line 1 counted in
+tracebacks.
 
 A prelude is how a host gives Python an object built on one host function.
 `harnx-runtime` registers the hidden function `_harnx_call` and a prelude from
@@ -356,7 +368,8 @@ returning an inner result to a script. It uses the round's NATS connection and
 parent agent/session identity. Uploads finish before the command returns, so the
 next command can read the exact bytes through `/attachments` without waiting for
 round-end session synchronization. Inner media doesn't create nested transcript
-rows or automatically return an image from the outer `bash` call.
+rows. An image reaches the model only when the script prints its marker line,
+as described under "Showing images to the model" below.
 
 Text output contains `[attachment: cid:media:… (mime, size)] path=/attachments/<full-cid>`.
 In `-o json` output, each inline media block becomes a text block with `text`,
@@ -369,8 +382,9 @@ wc -c < "$path"
 
 The runtime also replaces inline media in `structuredContent`, recoverable partial
 results and JSON text mirrors of structured results. Output format selection
-can't bypass externalization. Existing non-inline links aren't downloaded, and
-ordinary non-media values keep their shape. Scripts can still print base64
+can't bypass externalization. Existing non-inline links aren't downloaded while
+the script runs (the one exception is an image link selected for the model,
+below), and ordinary non-media values keep their shape. Scripts can still print base64
 explicitly with `base64 -w0 "$path"`; externalization removes automatic inline
 payloads, not deliberately generated script output.
 
@@ -379,6 +393,88 @@ errors. Storage failures (including missing NATS or a missing session identity) 
 the script, even under `set +e`; they never fall back to returning inline bytes.
 Media upload remains inside the inner-call concurrency cap. Cancellation drops
 pending upload futures, but it can't undo an upload already accepted by NATS.
+
+#### Showing images to the model
+
+Stdout is how a script shows an image to the model, as it would be in a
+terminal. An inner call's image prints as a marker line: an inline image that
+the run stored becomes `[attachment: cid:media:… (image/png, 48.0KB)] path=/attachments/<cid>`,
+and a `cid:media:` image link the tool returned becomes
+`[attachment: cid:media:… image/png]`. When a complete line of the script's
+captured stdout equals one of these markers, and the script ends with status
+`ok` and exit code 0, the `bash` result gets a `resource_link` block for that
+image after the text report in `content[0]`. The engine hydrates it like the
+image from a direct `fs_read` call. The session log stores only the
+`cid:media:` reference.
+
+```bash
+fs_read --path docs/screenshot.png            # shown to the model
+python3 -c 'print(tools.fs_read(path="a.png"))'  # shown: the printed line is the marker
+```
+
+To read an image without showing it, keep its marker off stdout:
+
+```bash
+fs_read --path a.png > /dev/null                  # not shown
+x=$(fs_read --path b.png)                         # not shown
+fs_read --path c.png -o json | jq -r '.content[0].path'  # not shown
+```
+
+Rules (`crates/harnx-runtime/src/bash_provider/images.rs`):
+
+- Only images (`image/*`) that an inner call in this run returned to the
+  script are eligible. Audio, PDFs and other resources, user-audience media,
+  markers from earlier runs and files that exist only in the script's
+  filesystem are never shown.
+- The match is exact and per line. A marker inside other text, a bare CID or
+  path, a JSON string, and stderr don't count. Any command that prints the
+  exact line counts, including `cat` of a saved log, `tee` or
+  `jq -r '.content[0].text'`. A run records at most 256 eligible markers.
+- Images are shown in the order their markers first appear, each once.
+- A stored inline image is shown as stored. A `cid:media:` link is read only
+  when its marker matched in a successful run: at most 5 MiB + 1 byte is
+  read, the stored MIME type (not the link's) must be `image/*`, the real
+  size counts (not the link's `size`), and the bytes are stored again under
+  this session, so the shown CID can differ from the printed one. A missing,
+  non-image, oversized or unreadable link is dropped, and so is any link when
+  the run has no attachment fetcher or store. All of a run's link lookups
+  share one 30-second deadline, counted from when lookups start: a link still
+  being read or stored when it passes is dropped, later links are dropped
+  without a lookup, stored images are still shown, and the text result
+  returns.
+- Limits per run: 8 images, 5 MiB each, 20 MiB in total, and 16 link
+  lookups. Every link that is looked up uses one of the 16 lookups, even when
+  it turns out missing or not an image; stored images use none, and with no
+  attachment fetcher or store links are dropped without using any. A link
+  whose CID was already shown in this run, as a stored image or as a link, is
+  skipped without a lookup. Otherwise the link is looked up, and if its copy
+  would get the CID of an image already shown (the store names a blob by the
+  digest of its type and base64 bytes), it is skipped as a repeat without
+  being stored. Invalid images and repeats don't count toward the 8 images
+  or 20 MiB, so a later valid image can still take the slot. A link is
+  checked against the limits with its real size before its copy is stored,
+  so a dropped link writes nothing. The report gets one line per kind of
+  drop with its count, for example
+  `[2 image(s) not shown to the model: over the limit of 8 images, 5 MiB each, 20 MiB in total]`
+  or
+  `[3 image(s) not shown to the model: attachment-link lookups ran past their 30-second limit]`.
+- Stdout capture is limited (1 MiB by default), so a marker past the cap is
+  lost; when stdout was cut, an unfinished last line is ignored.
+- A script that fails (non-zero exit, timeout, execution limit) shows nothing
+  and reads no links. If markers matched, the report says how many, for
+  example `[3 image marker(s) on stdout not shown to the model because the script failed]`.
+  A parent abort during a link read ends the call as aborted.
+- Only a model round's `bash` shows images. An operator command
+  (`harnx call bash`, `.call bash`) reads no links and adds no link blocks,
+  since nothing passes its output to a model.
+- The link blocks count against the `bash` result's `max_output_bytes`: the
+  report is built as before with the cap reduced by the links' serialized
+  size, then the links are appended. Selection reads captured stdout, not the
+  trimmed report, so an image can be shown even when `head_lines`,
+  `tail_lines` or an outline cut its marker out of the visible report.
+- A model without vision support is handled as for a direct `fs_read` image:
+  the engine's image guard moves the request to the next fallback model, or
+  the turn fails with `does not support images`.
 
 ## Schema-derived arguments and help
 
@@ -392,14 +488,21 @@ kebab-case; returned JSON keeps the schema's original property names. For exampl
 | string, number, integer | `--key value` or `--key=value` |
 | boolean | `--key` / `--no-key` (no value) |
 | array of scalars | repeat `--key value`; boolean items use `true` / `false` |
-| nullable scalar or scalar array (`type: [T, "null"]`, `nullable: true`, `anyOf` of one type and null) | same as the non-null type; `null` only through `--json` |
+| array (or nullable array) of objects whose only properties are `name` and `value`, both required strings | repeat `--key NAME=value`, split at the first `=`. A value without `=`, or an empty name, is a usage error; repeated names are passed to the tool. Help shows `[--key <name=value>]...` |
+| nullable scalar, scalar array or `{name, value}` array (`type: [T, "null"]`, `nullable: true`, `anyOf` of one type and null) | same as the non-null type; `null` only through `--json` |
 | object, complex array, reference, union of two or more non-null types, untyped | `--key '<json>'` |
 
 `--json '<object>'` supplies a base object using original property names.
 `--json -` (also `--json=-`) reads that object from stdin. Stdin is otherwise
 ignored. Flags override the base regardless of ordering. Repeated array flags
-replace a base array, then append in argument order. Last scalar flag and last
+(including `NAME=value` flags) replace a base array, then append in argument order. Last scalar flag and last
 `--json` win. Overrides replace whole values, not nested keys.
+
+The `NAME=value` rule looks only at the item's declared properties and
+`required` list. It ignores `additionalProperties`, so an open item schema with
+just `name` and `value` gets the shorthand too; use `--json` to send extra
+fields. An item with any third property, a non-string field or an optional
+`value` keeps the `--key '<json>'` form.
 
 Numbers use JSON numeric syntax, including decimal points and exponents. Integers
 must fit signed or unsigned 64-bit storage and have no decimal point or exponent
@@ -483,7 +586,7 @@ under `FIELDS (-o json)` with their types and the first line of each
 description, so a script author knows what `jq` can select. A tool crate keeps
 the schema honest with a test that builds a real script-style result and checks
 its keys against the schema. A third-party MCP tool needs no mapping for this:
-`harnx-mcp-bridge` and `harnx-mcp-remote`'s native mode store a summary of its
+`harnx-mcp-bridge` and `harnx-mcp-remote` (shared and native modes) store a summary of its
 `outputSchema` (the top-level fields only: type and first description line) in
 the same key unless the server already set one. A field's type is its own
 `type`, else the type a local `$ref` (such as `#/$defs/Id`) points at, else the
@@ -512,8 +615,9 @@ tests run the quoting patterns and generated commands against BashKit.
 `Vec<Arc<dyn ScriptCommand>>` passed to `ScriptBackend::run`. `ToolSpec` holds
 `name`, `description` and `schema: serde_json::Value`. Names are identical to direct
 tool names. Duplicate names and discovery-reserved `tools` / `help` are registration
-errors. Tool names may replace interpreter builtins; schemas don't grant access to
-tools not admitted by the executor.
+errors. Tool names may replace interpreter builtins (including `python` and
+`python3`, which shadows Monty for `python3` heredocs too); schemas don't grant
+access to tools not admitted by the executor.
 
 Implement async `InnerExecutor::call(name, args, cancel) -> CallOutcome` in the
 embedder. Share one executor across all commands in a script so background jobs

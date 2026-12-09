@@ -63,6 +63,9 @@ pub(crate) struct ScriptToolProviderConfig {
 
 pub(super) struct ScriptToolInvocation<'a> {
     pub tool_round: Option<u64>,
+    /// The caller reads `structuredContent` (a `bash` script's command or
+    /// Python call).
+    pub structured_result: bool,
     pub abort: &'a AbortSignal,
     pub progress: Arc<dyn ToolProgress>,
 }
@@ -81,13 +84,6 @@ fn script_body(definition: &ScriptToolDefinition) -> ScriptBody {
         ScriptToolSource::Bash { bash } => ScriptBody::Bash(bash.clone()),
         ScriptToolSource::Python { python } => ScriptBody::Python(python.clone()),
     }
-}
-
-/// Wrap a Monty Python body in a `python3` heredoc. Fresh delimiter per run so
-/// a body cannot close the heredoc early.
-fn python_script(body: &str) -> String {
-    let delimiter = format!("HARNX_PYTHON_{}", uuid::Uuid::new_v4().simple());
-    format!("python3 <<'{delimiter}'\n{body}\n{delimiter}\n")
 }
 
 impl ScriptToolProvider {
@@ -249,7 +245,7 @@ impl ScriptToolProvider {
                 ))
             }
             ScriptBody::Python(body) => {
-                let script = python_script(&body);
+                let script = super::python::python_script(&body);
                 Ok(self
                     .run_python_body(
                         &script,
@@ -306,15 +302,15 @@ impl ScriptToolProvider {
         python_functions: Option<harnx_script::ScriptPythonFunctions>,
         abort: &AbortSignal,
     ) -> harnx_script::ScriptRun {
-        let limits = ScriptLimits {
-            timeout_secs,
-            ..ScriptLimits::default()
-        };
         let token = CancellationToken::new();
         let run_fut = self.backend.run(harnx_script::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions,
-            limits,
+            limits: ScriptLimits {
+                timeout_secs,
+                ..ScriptLimits::default()
+            },
             commands,
             fs_mounts: vec![crate::bash_provider::attachments::mount(
                 self.attachment_fetcher.clone(),
@@ -369,6 +365,7 @@ impl ScriptToolProvider {
         super::outcome::ScriptToolOutcome {
             name: definition.name.clone(),
             output: definition.output,
+            structured_result: invocation.structured_result,
             timeout_secs,
             result,
             aborted: invocation.abort.aborted(),

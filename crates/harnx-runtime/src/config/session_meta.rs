@@ -21,7 +21,9 @@ pub enum PickerMatchMode {
     Remote,
 }
 
-#[derive(Debug, Clone)]
+/// The caller's current execution context, observed once per listing and
+/// compared against each session's recorded contexts.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PickerQueryContext {
     pub observation: ExecutionContextObservation,
     pub mode: PickerMatchMode,
@@ -41,7 +43,8 @@ impl PickerQueryContext {
     }
 }
 
-pub(crate) fn session_recency_key(session: &SessionMeta) -> u128 {
+/// Recency sort key: ascending order puts the newest session first.
+pub fn session_recency_key(session: &SessionMeta) -> u128 {
     if let Some(modified_ms) = session
         .modified
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
@@ -109,13 +112,43 @@ pub fn sort_sessions_for_picker_with_context(
     sessions
 }
 
-fn session_match_tier(session: &SessionMeta, query: &PickerQueryContext) -> u8 {
+/// Sessions that match `query` (see [`session_matches_context`]), newest
+/// first. Each kept session's contexts are reordered like the interactive
+/// picker does, so the label shows the matching context.
+pub fn matching_sessions_newest_first(
+    sessions: Vec<SessionMeta>,
+    query: &PickerQueryContext,
+) -> Vec<SessionMeta> {
+    let matching = sessions
+        .into_iter()
+        .filter(|session| session_matches_context(session, query))
+        .collect();
+    sort_sessions_for_picker(sort_sessions_for_picker_with_context(matching, query))
+}
+
+/// Tier a session's best recorded context reaches against `query`, lower is
+/// better: 0 = same working directory (Local mode only) or same primary repo
+/// and branch, 1 = same repo only, 2 = same branch only, 3 = nothing (or no
+/// recorded context). The interactive picker sorts on this tier.
+pub(crate) fn session_match_tier(session: &SessionMeta, query: &PickerQueryContext) -> u8 {
     session
         .contexts
         .iter()
         .map(|context| context_match_tier(context, query))
         .min()
         .unwrap_or(3)
+}
+
+/// Tier that counts as "this session belongs to where I am". Repo-only and
+/// branch-only tiers are too noisy (every repo has a `main`) to suggest or
+/// highlight a session.
+const MATCHING_TIER: u8 = 0;
+
+/// Whether `session` matches the current folder or repo+branch: the top tier
+/// of [`session_match_tier`]. Pickers use this to highlight sessions and to
+/// suggest them for resumption, so it must stay in step with the sort.
+pub fn session_matches_context(session: &SessionMeta, query: &PickerQueryContext) -> bool {
+    session_match_tier(session, query) == MATCHING_TIER
 }
 
 fn context_match_tier(context: &ExecutionContextObservation, query: &PickerQueryContext) -> u8 {
@@ -378,6 +411,115 @@ mod tests {
         );
     }
 
+    fn session_with(context: ExecutionContextObservation) -> SessionMeta {
+        let mut session = session_meta("session");
+        session.contexts.push(context);
+        session
+    }
+
+    fn query_context(
+        repo: Option<&str>,
+        branch: Option<&str>,
+        cwd: &str,
+        mode: PickerMatchMode,
+    ) -> PickerQueryContext {
+        PickerQueryContext {
+            observation: context(repo, branch, cwd, 0),
+            mode,
+        }
+    }
+
+    #[test]
+    fn matches_context_for_same_folder_in_local_mode() {
+        let query = query_context(None, None, "/work/harnx", PickerMatchMode::Local);
+        let session = session_with(context(None, None, "/work/harnx", 5));
+        assert!(session_matches_context(&session, &query));
+    }
+
+    #[test]
+    fn matches_context_for_same_repo_and_branch_in_other_folder() {
+        for mode in [PickerMatchMode::Local, PickerMatchMode::Remote] {
+            let query = query_context(Some("github.com/acme/repo"), Some("feat-x"), "/here", mode);
+            let session = session_with(context(
+                Some("github.com/acme/repo"),
+                Some("feat-x"),
+                "/elsewhere",
+                5,
+            ));
+            assert!(session_matches_context(&session, &query), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn does_not_match_context_for_repo_only() {
+        let query = query_context(
+            Some("github.com/acme/repo"),
+            Some("feat-x"),
+            "/here",
+            PickerMatchMode::Local,
+        );
+        let session = session_with(context(
+            Some("github.com/acme/repo"),
+            Some("main"),
+            "/elsewhere",
+            5,
+        ));
+        assert_eq!(session_match_tier(&session, &query), 1);
+        assert!(!session_matches_context(&session, &query));
+    }
+
+    #[test]
+    fn does_not_match_context_for_branch_only() {
+        let query = query_context(
+            Some("github.com/acme/repo"),
+            Some("main"),
+            "/here",
+            PickerMatchMode::Local,
+        );
+        let session = session_with(context(
+            Some("github.com/elsewhere/other"),
+            Some("main"),
+            "/elsewhere",
+            5,
+        ));
+        assert_eq!(session_match_tier(&session, &query), 2);
+        assert!(!session_matches_context(&session, &query));
+    }
+
+    #[test]
+    fn remote_mode_does_not_match_same_folder_with_other_repo_and_branch() {
+        let query = query_context(
+            Some("github.com/acme/repo"),
+            Some("feat-x"),
+            "/work/harnx",
+            PickerMatchMode::Remote,
+        );
+        let session = session_with(context(
+            Some("github.com/elsewhere/other"),
+            Some("other"),
+            "/work/harnx",
+            5,
+        ));
+        assert!(!session_matches_context(&session, &query));
+        // The same folder does match locally, so the mode is what excludes it.
+        let local = PickerQueryContext {
+            mode: PickerMatchMode::Local,
+            ..query
+        };
+        assert!(session_matches_context(&session, &local));
+    }
+
+    #[test]
+    fn does_not_match_context_without_recorded_contexts() {
+        let query = query_context(
+            Some("github.com/acme/repo"),
+            Some("main"),
+            "/here",
+            PickerMatchMode::Local,
+        );
+        assert!(!session_matches_context(&session_meta("bare"), &query));
+    }
+
     #[test]
     fn picker_label_never_includes_paths_and_marks_multiple_repositories() {
         let mut session = session_meta("session");
@@ -502,6 +644,35 @@ mod tests {
             sorted[0].id, "unread-matching",
             "unread with matching context should come before unread without context"
         );
+    }
+
+    #[test]
+    fn matching_sessions_newest_first_keeps_only_matches_by_recency() {
+        let query = query_context(
+            Some("github.com/acme/repo"),
+            Some("feat"),
+            "/work/repo",
+            PickerMatchMode::Local,
+        );
+        let here = context(Some("github.com/acme/repo"), Some("feat"), "/work/repo", 10);
+        let elsewhere = context(Some("github.com/acme/repo"), Some("main"), "/other", 5);
+        let mut old_match = session_with(here.clone());
+        old_match.id = "old".into();
+        old_match.modified = Some(UNIX_EPOCH + Duration::from_secs(1));
+        let mut new_match = session_with(elsewhere.clone());
+        new_match.contexts.push(here.clone());
+        new_match.id = "new".into();
+        new_match.modified = Some(UNIX_EPOCH + Duration::from_secs(3));
+        let mut repo_only = session_with(elsewhere);
+        repo_only.id = "repo-only".into();
+        repo_only.modified = Some(UNIX_EPOCH + Duration::from_secs(9));
+
+        let kept = matching_sessions_newest_first(vec![old_match, repo_only, new_match], &query);
+
+        let ids: Vec<&str> = kept.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["new", "old"]);
+        // The matching context is moved first so the row label shows it.
+        assert_eq!(kept[0].contexts[0].working_directory, "/work/repo");
     }
 
     #[test]

@@ -165,7 +165,7 @@ const HISTORY_REASONING: &str = "history_reasoning";
 /// companion CUSTOM event immediately after each MESSAGES_SNAPSHOT.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SnapshotFeatures {
-    history_reasoning: bool,
+    pub(crate) history_reasoning: bool,
 }
 
 impl SnapshotFeatures {

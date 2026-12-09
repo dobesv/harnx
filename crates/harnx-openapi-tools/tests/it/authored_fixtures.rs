@@ -626,15 +626,6 @@ fn build_from_json(value: Value, server: &str) -> harnx_openapi_tools::SpecResul
 #[test]
 fn unsupported_constructs_fail_with_located_diagnostics() {
     harnx_core::require_nextest();
-    // OpenAPI 3.1 is rejected with guidance.
-    let error = build_from_json(
-        json!({"openapi": "3.1.0", "paths": {"/a": {"get": {"operationId": "a"}}}}),
-        "srv",
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("3.1"), "{error}");
-    assert!(error.to_string().contains("3.0"), "{error}");
-
     // External schema references are rejected at the operation that uses them.
     let error = build_from_json(
         json!({"openapi": "3.0.1", "paths": {"/upload": {"post": {

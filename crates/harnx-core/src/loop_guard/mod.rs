@@ -7,9 +7,10 @@
 //! caller, so a live turn and a replay of a stored session reach the same
 //! verdicts.
 
-mod digest;
+pub(crate) mod digest;
 pub mod output_repeat;
 pub mod replay;
+pub mod result_repeat;
 pub mod tool_repeat;
 
 pub use output_repeat::{
@@ -17,8 +18,12 @@ pub use output_repeat::{
     RepeatedTail, RepetitiveOutput, OUTPUT_REPEAT_MAX_UNIT, OUTPUT_REPEAT_MIN_COPIES,
     OUTPUT_REPEAT_MIN_COVER,
 };
+pub use result_repeat::{
+    pointer_note, read_arguments, EarlierResult, ResultRepeatGuard, ResultVerdict, HISTORY_TOOL,
+    POINTER_MARK, POINTER_ROUNDS_BEFORE_STOP, RESULT_REPEAT_MAX_TRACKED, RESULT_REPEAT_MIN_BYTES,
+};
 pub use tool_repeat::{
-    append_note, strip_note, Refusal, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict,
+    append_note, strip_note, GuardModes, Refusal, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict,
     TOOL_REPEAT_LIMIT, TOOL_REPEAT_WINDOW,
 };
 
@@ -35,6 +40,8 @@ pub enum RepetitionSource {
     ToolCalls,
     Answer,
     Thinking,
+    /// Tool results the model already had from before a compaction.
+    RepeatedResults,
 }
 
 /// Machine-readable details of a repetition stop.
@@ -73,6 +80,9 @@ impl RepetitionTerminal {
             RepetitionSource::Thinking => {
                 "the model's reasoning kept repeating the same text".to_string()
             }
+            RepetitionSource::RepeatedResults => "the model kept asking for tool results it \
+                 already had from before the conversation was summarized"
+                .to_string(),
             RepetitionSource::ToolCalls => format!(
                 "the model kept repeating the same `{}` call with identical arguments and results",
                 self.tool.as_deref().unwrap_or("tool")

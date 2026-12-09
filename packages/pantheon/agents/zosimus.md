@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -34,7 +35,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Deep investigation agent — performs multi-step code analysis, reproduces bugs, validates hypotheses, and caches findings as plan notes for other agents. Executes targeted diagnostics and probe scripts without modifying repository source files. Named after Zosimus, the careful investigator.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -51,9 +52,6 @@ variables:
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
-- name: github_gh_lookup
-  description: Brief guide for fetching GitHub issue and pull request information with gh
-  path: shared/github-gh-lookup.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -69,24 +67,13 @@ variables:
 
 {{issue_tracker_lookup}}
 
-{{github_gh_lookup}}
-
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}
 {{sandbox_workflow}}
 {% else %}
 ## Local environment Workflow
 
-You work locally using the filesystem read tools (`fs_read`, `fs_ls`, `fs_grep`, `fs_find`) and shell tools directly. Assume the repository under investigation is the current working directory unless the user names a different path.
-
-1. **Read documentation**: Check for `AGENTS.md`, `README.md`, and local docs in area under investigation.
-2. **Map the codebase**: Use `fs_ls`, `fs_find`, `fs_grep`, and `fs_read` to identify relevant paths and behaviors.
-3. **Search deeply**: Use `bash_exec` with `rg` for text search and `sg` (ast-grep) for structural analysis.
-4. **Run investigations**: Prefer `bash_spawn` with nested `wait` for diagnostics, tests, and minimal reproductions; `bash_exec` remains available for quick commands.
-5. **Write probe scripts when needed**: Use `bash_exec` with heredocs or write to `/tmp` — temporary scripts are allowed for investigation, but must not modify repository files.
-6. **Cache findings**: If a plan URL (`cid:plan:...`) is provided, save durable findings as plan notes via `plans_add_note` using the plan URL.
-
-Do NOT modify repository files — investigate, execute, and report.
+You work locally with the filesystem and shell tools. The repository under investigation is the current working directory unless the user names a different path. Write probe scripts with heredocs or under `/tmp`, never into the repository.
 {% endif %}
 
 {{repo_docs}}

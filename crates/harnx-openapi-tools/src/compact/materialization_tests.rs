@@ -2,6 +2,20 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn modern_reference_siblings_are_bounded_before_retention() {
+    harnx_core::require_nextest();
+    let root = json!({"openapi": "3.2.1", "components": {"schemas": {"Text": {"type": "string"}}}});
+    let schema = json!({"$ref": "#/components/schemas/Text", "const": "x".repeat(4096)});
+    let mut compactor = SchemaCompactor::with_budget(&root, "POST /bounded", 1000, 1024);
+    let error = compactor.compact(&schema).unwrap_err().to_string();
+    assert!(
+        error.contains("POST /bounded") && error.contains("budget exceeded"),
+        "{error}"
+    );
+    assert!(compactor.finish().is_err());
+}
+
+#[test]
 fn sibling_reference_expansion_stops_at_cumulative_budget() {
     harnx_core::require_nextest();
     let mut schemas = serde_json::Map::new();

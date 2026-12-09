@@ -17,7 +17,19 @@ const ATTACHMENT_READ_DESCRIPTION: &str = "Read an attachment or plan by its cid
 Returns image content as image blocks, text and rendered plans as truncated
 text, and errors for non-displayable binary content.
 
-Two paging modes are available - line-based (default) or byte-based:
+For supported text use view=outline to discover sections, symbols or JSON/YAML
+paths, then select an outline ID or qualified path to read original source.
+MIME metadata identifies Markdown, Rust, TypeScript/TSX, Python, JSON or YAML;
+use language for plain text (CID storage has no filenames). Rendered plans
+are Markdown. max_depth limits outline nesting; offset/limit page outline rows
+or lines relative to selected source. max_output_bytes caps structural output
+at 120 KiB. Structural input is bounded to 4 MiB UTF-8 without NUL bytes.
+Selection byte_offset is relative to selected source: repeat select and language
+to continue. Without select, byte_offset keeps its absolute attachment meaning.
+Structural reads reject grep/head_lines/tail_lines/byte_limit; select also rejects
+view=outline/max_depth. IDs become stale when resolved content changes.
+
+Two ordinary content paging modes are available - line-based (default) or byte-based:
 
 **Line-based paging** (default):
 - head_lines: return only the first N lines
@@ -223,8 +235,17 @@ fn attachment_read_schema() -> serde_json::Value {
                 "type": "string",
                 "description": "The cid: URL to read"
             },
+            "view": { "type": "string", "enum": ["content", "outline"],
+                "description": "Content (default) or structural outline of supported text" },
+            "select": { "type": "string",
+                "description": "Outline ID, section/symbol path, or JSON Pointer. YAML paths start /0 for the first document. Returns original source; cannot combine view=outline or max_depth." },
+            "language": { "type": "string", "enum": ["markdown", "rust", "typescript", "tsx", "python", "json", "yaml"],
+                "description": "Parser hint for structural reads or automatic overflow when MIME metadata is insufficient; repeat on selection/continuation" },
+            "max_depth": { "type": "integer", "minimum": 1,
+                "description": "Maximum nesting depth of outline entries" },
+            "on_overflow": harnx_structure::overflow::schema(),
             "offset": { "type": "integer", "minimum": 1,
-                "description": "Start reading at this line number (1-indexed)" },
+                "description": "Start reading at this line number, or outline row (1-indexed); relative to selection with select" },
             "limit": { "type": "integer",
                 "description": "Maximum number of lines to return from offset" },
             "head_lines": {
@@ -246,7 +267,7 @@ fn attachment_read_schema() -> serde_json::Value {
             "byte_offset": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Zero-based byte offset to start reading. Cannot combine with line selectors. Must be at a valid UTF-8 character boundary."
+                "description": "Zero-based absolute attachment byte offset for ordinary reads, relative to selected source with select. Cannot combine with line selectors. Must be a UTF-8 boundary."
             },
             "byte_limit": {
                 "type": "integer",

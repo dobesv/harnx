@@ -45,7 +45,7 @@ async fn start_oauth_proxy(
     upstream: &ClientCredentialsUpstream,
     secret: &std::path::Path,
 ) -> Result<(RunningProxy, CapturedStderr)> {
-    let args = oauth_args(upstream, secret, &[]);
+    let args = oauth_args(upstream, secret, &["--mcp-stdio"]);
     let (proxy, _methods, stderr) = spawn_proxy_client_env(&args, HOSTILE_LOGGING).await?;
     Ok((proxy, stderr))
 }
@@ -94,14 +94,21 @@ fn assert_no_credentials(label: &str, text: &str, upstream: &ClientCredentialsUp
     );
 }
 
-/// Plain proxy mode is untouched: it still logs the upstream URL, and tool
-/// calls succeed with the same stdio lifecycle.
+const QUERY_SECRET: &str = "query-token-5d0e";
+
+/// Plain proxy mode keeps its stdio lifecycle and startup line. The line
+/// names only the upstream origin: a key in the query string or userinfo
+/// never reaches stderr.
 #[tokio::test(flavor = "multi_thread")]
-async fn plain_proxy_defaults_are_unchanged() -> Result<()> {
+async fn plain_proxy_keeps_stdio_and_logs_only_the_origin() -> Result<()> {
     harnx_core::require_nextest();
     let server = spawn_http_test_server(None, false).await?;
-    let url = format!("http://127.0.0.1:{}/mcp", server.port);
-    let args: Vec<String> = ["--url", &url].iter().map(|a| a.to_string()).collect();
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let url = format!("{origin}/mcp?access_token={QUERY_SECRET}");
+    let args: Vec<String> = ["--mcp-stdio", "--url", &url]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
     let (proxy, _methods, stderr) = spawn_proxy_client_env(&args, &[]).await?;
     let peer = proxy.peer().clone();
 
@@ -111,8 +118,14 @@ async fn plain_proxy_defaults_are_unchanged() -> Result<()> {
 
     let logged = cancel_and_drain(proxy, &stderr).await?;
     assert!(
-        logged.contains("starting, proxying to") && logged.contains(&url),
-        "plain mode must keep its unchanged startup log with the URL: {logged}"
+        logged.lines().any(|line| line
+            .trim_end()
+            .ends_with(&format!("starting, proxying to {origin}"))),
+        "plain mode must keep its startup log with the upstream origin: {logged}"
+    );
+    assert!(
+        !logged.contains(QUERY_SECRET),
+        "the URL's query must not be logged: {logged}"
     );
 
     server.shutdown().await;
@@ -174,7 +187,14 @@ async fn plain_proxy_control(
     current: &str,
     retired: &str,
 ) -> Result<()> {
-    let args = ["--url", &upstream.mcp_url, "--bearer-token", current].map(str::to_owned);
+    let args = [
+        "--mcp-stdio",
+        "--url",
+        &upstream.mcp_url,
+        "--bearer-token",
+        current,
+    ]
+    .map(str::to_owned);
     let (proxy, _methods, stderr) = spawn_proxy_client_env(&args, HOSTILE_LOGGING).await?;
     let [current_error, retired_error] = credential_echo_failures(&proxy).await?;
     let drained = cancel_and_drain(proxy, &stderr).await?;
@@ -294,12 +314,12 @@ async fn oauth_mode_rejects_malformed_header_without_leaking_it() -> Result<()> 
         &[&format!("--header=Authorization Bearer {HEADER_SENTINEL}")],
     );
     let (message, stderr) = spawn_proxy_client_rejected(&args, &[]).await?;
+    assert!(
+        stderr.contains("invalid --header entry in client-credentials mode"),
+        "stderr must carry the static rejection: {stderr}"
+    );
     for surface in [("error", &message), ("stderr", &stderr)] {
         let (label, text) = surface;
-        assert!(
-            text.contains("invalid --header entry in client-credentials mode"),
-            "{label} must carry the static rejection: {text}"
-        );
         assert!(
             !text.contains(HEADER_SENTINEL),
             "{label} leaked the raw header argument: {text}"

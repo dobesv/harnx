@@ -5,8 +5,9 @@ model_fallbacks:
 - codex:gpt-6.1-terra
 - openai:gpt-6.1-terra
 - claude:claude-sonnet-5-5
-- bedrock:us.zai.glm-5.3
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reviewer
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -28,8 +29,11 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "UI/UX and accessibility specialist — evaluates design system compliance, responsive design, WCAG accessibility, ARIA usage, keyboard navigation, and user experience patterns. Named after Erato (EH-ruh-toh), the Muse of love poetry — ensuring the UI is lovable and accessible to all.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -55,8 +59,7 @@ variables:
 
 {{erato_core}}
 
-## Fetching public images
-Use `fetch_fetch_markdown` to inspect screenshots or images at public URLs (PNG, JPEG, GIF, and WebP up to 5 MiB) directly without a sandbox.
+Use `fetch_fetch_markdown` to inspect screenshots at public URLs.
 
 {{repo_docs}}
 
@@ -69,3 +72,5 @@ Use `fetch_fetch_markdown` to inspect screenshots or images at public URLs (PNG,
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

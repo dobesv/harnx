@@ -1,9 +1,9 @@
 name: pantheon
-version: v0.4.23
+version: v0.5.2
 description: >
   The Pantheon compound-engineering agent suite — Sisyphus orchestrator plus
-  a full roster of specialist agents (Hephaestus, Iris, Apollo, Athena, Hermes,
-  Hestia, Plato, Clio, Mnemosyne, Argus, Aristarchus, Pytheas, Zosimus,
+  a full roster of specialist agents (Hephaestus, Arachne, Iris, Apollo, Hermes,
+  Plato, Clio, Mnemosyne, Argus, Aristarchus, Pytheas, Zosimus,
   Librarian, Oracle, Peitho, and many more). Includes the Daedalus/Atlas
   plan-execution pipeline and the full Aristarchus multi-agent code review
   pipeline with 12 Muses and 3 Judges, selected by the files under review.

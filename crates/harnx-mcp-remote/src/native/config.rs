@@ -2,8 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use reqwest::header::HeaderName;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
+
+use crate::message_patches::MessagePatches;
 
 /// Which connect methods the page offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub struct NativeConfig {
     pub tls_key: Option<PathBuf>,
     pub tls_ca: Option<PathBuf>,
     pub strict_session: bool,
+    pub metrics_addr: Option<String>,
+    pub healthz_addr: Option<String>,
     pub auth_methods: AuthMethods,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret_file: Option<PathBuf>,
@@ -58,6 +62,9 @@ pub struct NativeConfig {
     pub trusted_user_header: Option<HeaderName>,
     pub single_user: bool,
     pub credentials_key_file: PathBuf,
+    /// Compiled `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
+    /// pipelines, compiled here so a bad expression fails startup.
+    pub message_patches: Arc<MessagePatches>,
 }
 
 /// Startup text shared by the two places that reject the mixed
@@ -67,9 +74,9 @@ pub struct NativeConfig {
 /// message is static on purpose: the rejection must never echo the URLs.
 /// Public only so the separate binary crate can reuse the same text.
 pub const OAUTH_TOKEN_URL_NATIVE_REJECTION: &str =
-    "native mode does not accept --oauth-token-url: client-credentials proxy \
-     authentication belongs to the stdio proxy mode; native credentials are \
-     per user, never process-wide";
+    "native mode does not accept --oauth-token-url: process-wide client \
+     credentials belong to shared NATS mode (the default) or --mcp-stdio; \
+     native credentials are per user, never process-wide";
 
 /// The startup gates native mode owns: the key file is required, and the
 /// process-wide client-credentials flag is refused because native
@@ -93,14 +100,11 @@ impl NativeConfig {
             .name
             .clone()
             .context("--name is required in native mode (it names the <server>_connect tools)")?;
-        if let Some(bearer) = cli.bearer_token.as_ref() {
-            let _ = bearer;
-            bail!("native mode does not accept --bearer-token: credentials are per user, never process-wide");
-        }
-        let token_header: HeaderName = cli
-            .token_header
-            .parse()
-            .with_context(|| format!("invalid --token-header '{}'", cli.token_header))?;
+        anyhow::ensure!(
+            cli.bearer_token.is_none(),
+            "native mode does not accept --bearer-token: credentials are per user, never process-wide"
+        );
+        let token_header = parse_native_header(&cli.token_header, "--token-header")?;
         validate_static_headers(cli, &token_header)?;
         let auth_methods = AuthMethods::parse(&cli.auth_methods)?;
         let token_scheme = parse_token_scheme(&cli.token_scheme)?;
@@ -116,13 +120,11 @@ impl NativeConfig {
             .map(parse_public_base_url)
             .transpose()?;
         let trusted_user_header = match &cli.trusted_user_header {
-            Some(raw) => Some(
-                raw.parse()
-                    .with_context(|| format!("invalid --trusted-user-header '{raw}'"))?,
-            ),
+            Some(raw) => Some(parse_native_header(raw, "--trusted-user-header")?),
             None => None,
         };
         validate_upstream_url(cli)?;
+        let message_patches = Arc::new(MessagePatches::from_flags(cli)?);
         Ok(Self {
             server_name,
             url: cli.url.clone(),
@@ -131,6 +133,8 @@ impl NativeConfig {
             tls_key: cli.tls_key.clone(),
             tls_ca: cli.tls_ca.clone(),
             strict_session: cli.strict_session,
+            metrics_addr: cli.metrics_addr.clone(),
+            healthz_addr: cli.healthz_addr.clone(),
             auth_methods,
             oauth_client_id: cli.oauth_client_id.clone(),
             oauth_client_secret_file: cli.oauth_client_secret_file.clone(),
@@ -143,6 +147,7 @@ impl NativeConfig {
             trusted_user_header,
             single_user: cli.single_user,
             credentials_key_file,
+            message_patches,
         })
     }
 
@@ -268,4 +273,9 @@ fn validate_upstream_url(cli: &crate::cli::Cli) -> Result<()> {
             );
     }
     Ok(())
+}
+
+fn parse_native_header(raw: &str, flag: &str) -> Result<HeaderName> {
+    raw.parse()
+        .with_context(|| format!("invalid {flag} '{raw}'"))
 }

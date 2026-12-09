@@ -23,6 +23,7 @@ fn durable_pending_state_does_not_require_a_lease() {
         (
             3,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 1,
                 fence_token: 1,
                 timestamp: None,
@@ -37,6 +38,7 @@ fn durable_pending_state_does_not_require_a_lease() {
     log.push((
         4,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 2,
             fence_token: 1,
             timestamp: None,
@@ -142,4 +144,20 @@ fn check_admitted_turn_result_distinguishes_timeout_from_cancellation() {
     };
     let result = super::check_admitted_turn_result(Ok(success_result));
     assert!(result.is_ok());
+}
+
+#[test]
+fn check_admitted_turn_result_propagates_non_cancelled_provider_failure() {
+    let result = super::check_admitted_turn_result(Ok(harnx_runtime::NatsTurnResult {
+        response: None,
+        session_id: "test".into(),
+        was_cancelled: false,
+        error: Some("provider failure".into()),
+        user_msg_seq: 1,
+        user_msg_id: "msg-1".into(),
+    }));
+    match result {
+        Err(error) => assert_eq!(error.to_string(), "provider failure"),
+        Ok(_) => panic!("non-cancelled provider error must fail actor turn"),
+    }
 }

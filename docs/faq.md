@@ -46,7 +46,7 @@ Two related gotchas:
 
 ## Why do sub-agents fail with "missing credentials" only in the web UI (`harnx-serve`)?
 
-If credentials work in the TUI but fail in the web UI, the `harnx-serve` process likely lacks the necessary environment variables or cannot resolve your `.env` file. See the [Sub-Agent Credentials Troubleshooting Guide](harnx-serve-subagent-credentials.md) for a detailed fix.
+If credentials work in the TUI but fail in the web UI, the `harnx-serve` process likely lacks the necessary environment variables or cannot resolve your `.env` file. See the [environment and credential file settings](environment-variables.md) for a detailed fix.
 
 ## Why compress sessions?
 
@@ -55,9 +55,13 @@ The Chat API is stateless, so the full conversation history is sent with every r
 1. **Increased latency and cost.** Larger payloads take longer to process and consume more tokens.
 2. **May exceed LLM capacity.** Models have a maximum context window. Long conversations can hit that limit.
 
-Harnx addresses this with automatic session compression. By default, Harnx compresses history at 150,000 tokens, or at 90% of the model's input-token limit when that is lower. The `compress_threshold` setting changes the configured threshold, but it is still capped at 90% of a known model limit.
+Harnx addresses this with automatic session compression. By default, Harnx compresses history at 150,000 tokens, or at 90% of the model's input-token limit when that is lower. The `compress_threshold` setting changes the configured threshold, but it is still capped at 90% of a known model limit. An agent can set its own `compress_threshold` in its front matter, and a session override (`.set compress_threshold`) wins over both.
 
-Compression normally runs at the end of a turn. During a tool-heavy turn, Harnx also checks the estimated next request size after every completed tool round. This estimate includes the system prompt, tool definitions, 1,500 tokens per image, and a 10% margin. If it exceeds the threshold, Harnx compresses before sending the next request and continues the same turn. If this best-effort compression fails, Harnx reports the failure and sends the next request with the original history, unless the turn was interrupted or its deadline expired. Submitting a new prompt doesn't trigger this preflight check. Set `compress_threshold` to `0` to disable threshold-based compression.
+The summary is the only place what the agent read survives a compression, so the summarizer is given the text of each tool result the model saw, up to 32,000 characters each, rather than the one-line summary a tool writes for the person watching. With only that line, a summary can say a file was read but not what it says, and the agent reads it again after every compression.
+
+Compression normally runs at the end of a turn. During a tool-heavy turn, Harnx also checks the next request size after every completed tool round. It uses the latest response's input and output token counts, including cached input, and estimates only newly added tool results and messages. The default remains 150,000 tokens, so compaction happens earlier than with the former word-based estimate. The context usage shown in session status uses this count too, including after a reload.
+
+When no usable provider count is available, or the selected model changes, Harnx estimates the request from its UTF-8 byte length, including the system prompt, tool definitions, thinking, 1,500 tokens per image, and a 10% margin. If the request size exceeds the threshold, Harnx compresses before sending the next request and continues the same turn. If this best-effort compression fails, Harnx reports the failure and sends the next request with the original history, unless the turn was interrupted or its deadline expired. Submitting a new prompt doesn't trigger this preflight check. Set `compress_threshold` to `0` to disable threshold-based compression.
 
 If a provider rejects a request because it exceeds the context window, Harnx forces compression and retries that request once, even when threshold-based compression is disabled. This also applies to a turn's first request, but only after that request has failed. Newly submitted input stays verbatim and isn't appended again. If the retry fails, the error says compaction was tried. If there's no older content to compress without losing the new prompt, recovery stops with an error instead of summarizing that prompt away.
 

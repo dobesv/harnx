@@ -1,4 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Utc};
 use harnx_core::access_rules::{AccessRules, CallerView};
 use harnx_core::cid_url::CidUrl;
 use harnx_runtime::config::Config;
@@ -46,7 +47,8 @@ impl Server {
         let session = percent_decode(session);
         ensure!(is_safe_path_segment(&session), "Not Found");
         let key = harnx_core::session_identity::session_key(Some(target.agent()), &session);
-        let owner = self.read_session_owner(target.cluster(), &key).await?;
+        let record = self.read_session_record(target.cluster(), &key).await?;
+        let owner = record.as_ref().map(record_owner).transpose()?;
         let candidate = req.method() == Method::POST
             && !deeper_route
             && crate::session_claim::claimable_session_id(&session);
@@ -68,17 +70,12 @@ impl Server {
             }
         }
         ensure!(accessible, "Not Found");
+        if let Some(record) = record {
+            req.extensions_mut()
+                .insert(AuthorizedIncarnation(record.metadata.created_at));
+            self.session_guard_gate.wait().await;
+        }
         Ok(())
-    }
-
-    /// Outer `None` means missing metadata; inner `None` means a legacy owner.
-    /// CIDs can use their SessionRef::owner() directly as the storage key.
-    pub(crate) async fn read_session_owner(
-        &self,
-        cluster: &str,
-        owner_key: &str,
-    ) -> Result<Option<Option<String>>> {
-        read_session_owner(&self.config, cluster, owner_key).await
     }
 
     /// The canonical record itself, for the claim rows, which decode the
@@ -93,25 +90,40 @@ impl Server {
     }
 }
 
-/// Read a session's owner id from its metadata record in `cluster`.
+/// The session incarnation the access guard authorized this request against:
+/// the `created_at` of the metadata record whose owner it checked.
 ///
-/// Outer `None` means missing metadata; inner `None` means a legacy owner.
-pub(crate) async fn read_session_owner(
-    config: &Config,
-    cluster: &str,
-    owner_key: &str,
-) -> Result<Option<Option<String>>> {
-    let Some(store) = open_session_metadata_readonly(config, cluster).await? else {
-        return Ok(None);
-    };
-    let Some(record) = store.get(owner_key).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        session_properties(&record.metadata)?
-            .text("user_id")
-            .map(str::to_string),
-    ))
+/// The guard runs before the route reads the body or reaches the session
+/// actor, so the session can be deleted and recreated for another owner in
+/// between. Routes compare this with the incarnation the actor attached to
+/// and refuse a mismatch with 503; the client's retry is guarded again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedIncarnation(pub(crate) DateTime<Utc>);
+
+impl AuthorizedIncarnation {
+    pub(crate) fn of<B>(req: &Request<B>) -> Option<DateTime<Utc>> {
+        req.extensions()
+            .get::<Self>()
+            .map(|authorized| authorized.0)
+    }
+
+    /// Whether a request authorized against `authorized` may use an actor
+    /// attached to `attached`. Unguarded requests (no access rules, or a
+    /// session the request itself creates) carry no incarnation and are
+    /// unaffected; a guarded request needs a confirmed match.
+    pub(crate) fn admits(
+        authorized: Option<DateTime<Utc>>,
+        attached: Option<DateTime<Utc>>,
+    ) -> bool {
+        authorized.is_none() || authorized == attached
+    }
+}
+
+/// A metadata record's owner id; `None` means a legacy owner.
+fn record_owner(record: &MetadataRecord) -> Result<Option<String>> {
+    Ok(session_properties(&record.metadata)?
+        .text("user_id")
+        .map(str::to_string))
 }
 
 /// Read a session's whole metadata record in `cluster`: the claim rows use

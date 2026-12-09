@@ -20,7 +20,7 @@ use bytes::Bytes;
 
 use crate::ag_ui_events::frame_event;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct LiveStreamGuard {
     started_text_messages: HashSet<MessageId>,
     seen_tool_call_ids: Vec<ToolCallId>,
@@ -92,7 +92,7 @@ impl LiveStreamGuard {
         Bytes::from(frames)
     }
 
-    fn reset_after_snapshot(&mut self) -> Bytes {
+    pub(crate) fn reset_after_snapshot(&mut self) -> Bytes {
         let frames = self.finalize_open_lifecycles();
         self.seen_tool_call_ids.clear();
         frames

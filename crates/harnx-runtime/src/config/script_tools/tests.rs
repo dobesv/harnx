@@ -169,6 +169,43 @@ fn script_tools_reject_invalid_shapes_with_source_and_name() {
 }
 
 #[test]
+fn script_tools_declaration_carries_templates_from_yaml_file() {
+    let _lock = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let _env = EnvGuard::new("HARNX_CONFIG_DIR", root);
+    let mut tool = definition("templated");
+    tool["call_template"] = json!("Searched Jira: {{ args.jql }}");
+    tool["result_template"] = json!("{{ result.issues | length }} issues");
+    let plain = definition("plain");
+    let file = write(root, "config.yaml", &json!({"script_tools": [tool, plain]}));
+    let config = Config::load_from_file(&file).unwrap();
+    let declarations = accepted_declarations(&config);
+    let templated = declarations.iter().find(|d| d.name == "templated").unwrap();
+    assert_eq!(
+        templated.call_template.as_deref(),
+        Some("Searched Jira: {{ args.jql }}")
+    );
+    assert_eq!(
+        templated.result_template.as_deref(),
+        Some("{{ result.issues | length }} issues")
+    );
+    let plain = declarations.iter().find(|d| d.name == "plain").unwrap();
+    assert_eq!(plain.call_template, None);
+    assert_eq!(plain.result_template, None);
+}
+
+#[test]
+fn script_tools_reject_invalid_templates_with_name_and_key() {
+    let _lock = env_lock();
+    for key in ["call_template", "result_template"] {
+        let mut tool = definition("bad_template");
+        tool[key] = json!("{{ args.query");
+        assert_invalid_definition(&tool, &format!("script tool 'bad_template': {key}: "));
+    }
+}
+
+#[test]
 fn script_tools_reject_invalid_names_with_source() {
     let _lock = env_lock();
     for name in [

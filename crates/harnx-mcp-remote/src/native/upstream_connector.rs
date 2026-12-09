@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::authenticated_http::AuthenticatedHttp;
+use crate::message_patches::MessagePatches;
 use crate::native::client_handler::PoolClientHandler;
 use crate::native::NativeConfig;
 use crate::UpstreamAuth;
@@ -33,6 +34,16 @@ pub struct UpstreamConnection {
     pub peer: Peer<RoleClient>,
     pub negotiated: Option<ProtocolVersion>,
     shutdown: CancellationToken,
+}
+
+impl UpstreamConnection {
+    /// End the session from the client side, as if its transport had
+    /// failed: `peer.is_transport_closed()` turns true once rmcp's service
+    /// loop exits.
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl Drop for UpstreamConnection {
@@ -91,32 +102,58 @@ impl UpstreamConnector for HttpUpstreamConnector {
             http: self.http.clone(),
             auth,
         };
-        let transport = StreamableHttpClientTransport::with_client(http, config);
-        let service: RunningService<RoleClient, PoolClientHandler> =
-            rmcp::service::serve_client_with_lifecycle(handler, transport, negotiation_ladder())
-                .await
-                .context("connect to remote MCP server")?;
-        let negotiated = service
-            .peer()
-            .peer_info()
-            .map(|info| info.protocol_version.clone());
-        let peer = service.peer().clone();
-        let shutdown = CancellationToken::new();
-        let service_shutdown = shutdown.clone();
-        // Keep the RunningService alive until eviction; dropping it early
-        // can tear down the transport tasks. The connection's Drop cancels
-        // the token on every exit path, whether or not the connection ever
-        // becomes a pool entry; cancelling twice is a no-op.
-        tokio::spawn(async move {
-            service_shutdown.cancelled().await;
-            let _ = service.cancel().await;
-        });
-        Ok(UpstreamConnection {
-            peer,
-            negotiated,
-            shutdown,
-        })
+        connect_upstream(handler, http, config).await
     }
+}
+
+/// Open one upstream MCP session over the authenticated HTTP adapter with the
+/// negotiation ladder, for any client handler. Native pool entries use
+/// [`PoolClientHandler`]; shared NATS mode uses a principal-free handler.
+pub(crate) async fn connect_upstream<H>(
+    handler: H,
+    http: AuthenticatedHttp,
+    config: StreamableHttpClientTransportConfig,
+) -> Result<UpstreamConnection>
+where
+    H: rmcp::handler::client::ClientHandler,
+{
+    let transport = StreamableHttpClientTransport::with_client(http, config);
+    connect_over(handler, transport).await
+}
+
+/// Open one upstream MCP session over any client transport with the
+/// negotiation ladder. Production always passes the authenticated HTTP
+/// transport; unit tests pass an in-memory pipe to a fake upstream.
+pub(crate) async fn connect_over<H, T, E, A>(handler: H, transport: T) -> Result<UpstreamConnection>
+where
+    H: rmcp::handler::client::ClientHandler,
+    T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let service: RunningService<RoleClient, H> =
+        rmcp::service::serve_client_with_lifecycle(handler, transport, negotiation_ladder())
+            .await
+            .context("connect to remote MCP server")?;
+    let negotiated = service
+        .peer()
+        .peer_info()
+        .map(|info| info.protocol_version.clone());
+    let peer = service.peer().clone();
+    let shutdown = CancellationToken::new();
+    let service_shutdown = shutdown.clone();
+    // Keep the RunningService alive until eviction; dropping it early
+    // can tear down the transport tasks. The connection's Drop cancels
+    // the token on every exit path, whether or not the connection ever
+    // becomes a pool entry; cancelling twice is a no-op.
+    tokio::spawn(async move {
+        service_shutdown.cancelled().await;
+        let _ = service.cancel().await;
+    });
+    Ok(UpstreamConnection {
+        peer,
+        negotiated,
+        shutdown,
+    })
 }
 
 /// Same negotiation ladder as the stdio bridge (R10 parity): MRTR (SEP-2322)
@@ -138,11 +175,16 @@ pub(crate) fn negotiation_ladder() -> rmcp::service::ClientLifecycleMode {
     }
 }
 
-/// List every upstream tool, following pagination.
+/// List every upstream tool, following pagination. `--tools-list-patch`
+/// rewrites each page as received, and the patched page's `nextCursor`
+/// decides whether another page is fetched. A patch failure fails the
+/// listing the way an upstream `tools/list` error does.
 pub async fn list_all_tools(
     peer: &rmcp::service::Peer<rmcp::service::RoleClient>,
+    patches: &MessagePatches,
 ) -> anyhow::Result<Vec<rmcp::model::Tool>> {
     let mut tools = Vec::new();
+    let mut cursors = CursorsSeen::default();
     let mut cursor = None;
     loop {
         let params = cursor.map(|cursor| {
@@ -154,10 +196,31 @@ pub async fn list_all_tools(
             .list_tools(params)
             .await
             .context("list upstream tools")?;
+        let result = patches.tools_list(result).context("list upstream tools")?;
         tools.extend(result.tools);
-        cursor = result.next_cursor.clone();
-        if cursor.is_none() {
-            return Ok(tools);
+        cursor = result.next_cursor;
+        match &cursor {
+            None => return Ok(tools),
+            Some(next) => cursors.first_visit(next).context("list upstream tools")?,
         }
+    }
+}
+
+/// The cursors one listing has followed. A patched (or upstream) `nextCursor`
+/// that comes round again would page forever, so it fails the listing.
+#[derive(Default)]
+struct CursorsSeen {
+    followed: std::collections::HashSet<String>,
+}
+
+impl CursorsSeen {
+    /// The error never includes the cursor, which is upstream data.
+    fn first_visit(&mut self, cursor: &str) -> anyhow::Result<()> {
+        let first = self.followed.insert(cursor.to_owned());
+        first.then_some(()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "tools/list nextCursor repeats a cursor already followed in this listing"
+            )
+        })
     }
 }

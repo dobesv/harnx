@@ -20,7 +20,7 @@ pub enum ResultStyle {
 }
 
 /// One user-audience summary block plus the fields in structuredContent.
-fn script_result(fields: Value, summary: String) -> CallToolResult {
+pub(crate) fn script_result(fields: Value, summary: String) -> CallToolResult {
     let mut result = CallToolResult::success(vec![
         ContentBlock::text(summary).with_audience(vec![Role::User])
     ]);

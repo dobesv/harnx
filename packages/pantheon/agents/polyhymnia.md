@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reviewer
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -35,8 +36,11 @@ description: "Privacy and compliance specialist \u2014 evaluates PII handling, d
   \ protection patterns, consent flows, data retention, logging practices, and regulatory\
   \ compliance. Named after Polyhymnia (pol-ee-HIM-nee-uh), the Muse of sacred poetry\
   \ \u2014 guardian of sacred personal data.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -78,3 +82,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

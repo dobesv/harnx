@@ -217,6 +217,19 @@ pub struct ToolCallRound {
 }
 
 impl MessageContentToolCalls {
+    /// Whether `rounds` splits `tool_results` exactly: every round has calls
+    /// and the counts add up. Replays fall back to one combined round
+    /// otherwise.
+    pub fn has_consistent_rounds(&self) -> bool {
+        !self.rounds.is_empty()
+            && self.rounds.iter().all(|round| round.tool_count > 0)
+            && self
+                .rounds
+                .iter()
+                .try_fold(0usize, |total, round| total.checked_add(round.tool_count))
+                == Some(self.tool_results.len())
+    }
+
     pub fn new(tool_results: Vec<ToolResult>, text: String, thought: Option<String>) -> Self {
         Self {
             tool_results,

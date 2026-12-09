@@ -68,6 +68,25 @@ impl PoolClient {
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
         self.auth.redact(text)
     }
+
+    /// A client for one connection outside the pool, for unit tests that
+    /// drive [`super::toolset`] calls against a fake upstream.
+    #[cfg(test)]
+    pub(crate) fn for_connection(
+        connection: &super::upstream_connector::UpstreamConnection,
+        auth: Arc<dyn UpstreamAuth>,
+    ) -> Self {
+        Self {
+            peer: connection.peer.clone(),
+            negotiated: connection.negotiated.clone(),
+            auth,
+        }
+    }
+
+    /// The credential's auth, for crate-internal result redaction.
+    pub(crate) fn auth(&self) -> &dyn UpstreamAuth {
+        self.auth.as_ref()
+    }
 }
 
 struct PoolEntry {

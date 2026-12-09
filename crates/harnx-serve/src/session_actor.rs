@@ -1,12 +1,17 @@
 #![allow(dead_code)]
 
+use crate::local_events::{LocalEvent, LocalEventSender};
+use crate::local_observer::LocalObserver;
+
 #[path = "session_actor_test_executor.rs"]
 mod test_executor;
 #[path = "session_actor_test_log.rs"]
 mod test_log;
 
 mod cancellation;
+mod commands;
 mod compaction;
+mod control;
 mod handoff;
 mod history;
 mod hitl_exact;
@@ -22,7 +27,7 @@ pub(crate) use handoff::lookup_identity_for_tests;
 pub use registry::SessionRegistry;
 pub use test_log::load_test_session_messages;
 
-use crate::ag_ui::{derive_thread_id, message_attachment_snapshot_events, AgUiSink};
+use crate::ag_ui::{derive_thread_id, AgUiSink};
 use crate::transcript_snapshot::HistorySnapshot;
 use ag_ui_core::{
     event::{BaseEvent, Event, RunErrorEvent, RunFinishedEvent, RunStartedEvent},
@@ -50,7 +55,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{broadcast, mpsc, Mutex},
+    sync::{mpsc, Mutex},
     time::{sleep_until, Instant, Sleep},
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -88,13 +93,13 @@ struct HitlApprovalFinished {
 
 struct ActorTurnParams {
     handoff: handoff::HandoffPreparation,
-    admitted: Option<harnx_runtime::nats_session::AppendedPrompt>,
+    admitted: Option<crate::session_actor_types::PromptReceipt>,
     prompt_config: GlobalConfig,
     call_fn: Option<AgentCallFn>,
     abort_signal: AbortSignal,
     inject_rx: Option<mpsc::Receiver<String>>,
     working_dir: Option<std::path::PathBuf>,
-    event_tx: broadcast::Sender<Event>,
+    event_tx: LocalEventSender,
     text: String,
     attachment_refs: Vec<String>,
     sink: Arc<BroadcastEventSender>,
@@ -107,11 +112,13 @@ struct SessionActor {
     actor_id: u64,
     registry: SessionMap,
     rx: mpsc::Receiver<SessionCommand>,
-    broadcast_tx: broadcast::Sender<Event>,
+    broadcast_tx: LocalEventSender,
     subscribers: usize,
     state: SessionState,
     pending: VecDeque<PendingPrompt>,
     active_run: Option<ActiveRun>,
+    /// Read-only reconnect follower, releasable when its last subscriber leaves.
+    following_external: bool,
     run_done_tx: mpsc::Sender<RunFinished>,
     run_done_rx: mpsc::Receiver<RunFinished>,
     hitl_approval_done_tx: mpsc::Sender<HitlApprovalFinished>,
@@ -125,16 +132,9 @@ struct SessionActor {
     run_done_task: Option<AbortOnDropHandle<()>>,
     reap_ttl: Duration,
     reap_deadline: Option<Instant>,
-    history_snapshot: HistorySnapshot,
+    observer: Option<Arc<LocalObserver>>,
+    identity_lost: bool,
     history_warnings: Vec<String>,
-    /// Cached durable log entries for control-state hydration on promptless subscribe.
-    /// Set by `refresh_history_snapshot` when loading from NATS.
-    log_entries: Option<Vec<(u64, harnx_core::session::SessionLogEntry)>>,
-    /// Cached session tokens usage for augmenting hydrated usage events with context fields.
-    /// Captured during `refresh_history_snapshot` from the reconstructed session.
-    tokens_usage: Option<crate::ag_ui::UsageContextSnapshot>,
-    /// Canonical metadata state for replaying attached history without another metadata lookup.
-    session_base: Option<harnx_core::session::Session>,
     /// Lease sample from the last durable read: a worker is running a turn this
     /// server never started.
     worker_active: bool,
@@ -144,20 +144,9 @@ struct SessionActor {
 
 #[derive(Default)]
 struct LoadedHistorySnapshot {
-    snapshot: HistorySnapshot,
+    observer: Option<Arc<LocalObserver>>,
     warnings: Vec<String>,
-    entries: Option<Vec<(u64, harnx_core::session::SessionLogEntry)>>,
-    tokens_usage: Option<crate::ag_ui::UsageContextSnapshot>,
-    session_base: Option<harnx_core::session::Session>,
-    /// A worker held this session's lease across the durable read.
-    worker_active: bool,
-    /// When the read's unanswered prompt was admitted, for stall detection.
-    /// `None` when the read had no pending prompt, held a lease, or could not
-    /// establish the prompt's age.
-    pending_prompt_admitted_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// The read's resolved `pending_prompt_seq`, so state derivation does not
-    /// replay the log's mutations again.
-    pending_prompt_seq: Option<u64>,
+    state: Option<SessionState>,
 }
 
 /// The session state the durable log implies for a session with no run of this
@@ -260,7 +249,7 @@ fn make_session_actor(
     actor_config: SessionActorConfig,
 ) -> (SessionActor, SessionHandle) {
     let (tx, rx) = mpsc::channel(COMMAND_BUFFER);
-    let (broadcast_tx, _) = broadcast::channel(BROADCAST_BUFFER);
+    let broadcast_tx = LocalEventSender::channel(BROADCAST_BUFFER);
     let (run_done_tx, run_done_rx) = mpsc::channel(COMMAND_BUFFER);
     let (hitl_approval_done_tx, hitl_approval_done_rx) = mpsc::channel(COMMAND_BUFFER);
     let actor_id = NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed);
@@ -279,6 +268,7 @@ fn make_session_actor(
         state: SessionState::Idle,
         pending: VecDeque::new(),
         active_run: None,
+        following_external: false,
         run_done_tx,
         run_done_rx,
         hitl_approval_done_tx,
@@ -286,11 +276,9 @@ fn make_session_actor(
         run_done_task: None,
         reap_ttl,
         reap_deadline: None,
-        history_snapshot: HistorySnapshot::default(),
+        observer: None,
+        identity_lost: false,
         history_warnings: Vec::new(),
-        log_entries: None,
-        tokens_usage: None,
-        session_base: None,
         worker_active: false,
         web_address,
         actor_config,
@@ -303,12 +291,12 @@ fn check_admitted_turn_result(
     result: anyhow::Result<harnx_runtime::NatsTurnResult>,
 ) -> anyhow::Result<harnx_runtime::LoopResult> {
     let turn = result?;
-    if turn.was_cancelled {
-        if let Some(message) = turn
-            .error
-            .filter(|error| harnx_runtime::parse_timeout_terminal(error).is_some())
-        {
+    if let Some(message) = turn.error {
+        if harnx_runtime::parse_timeout_terminal(&message).is_some() {
             anyhow::bail!("run deadline expired: {message}");
+        }
+        if !turn.was_cancelled {
+            anyhow::bail!(message);
         }
     }
     Ok(harnx_runtime::LoopResult::Completed)
@@ -332,16 +320,14 @@ async fn run_actor_turn(params: ActorTurnParams) -> anyhow::Result<harnx_runtime
         .await;
     }
 
-    let (event_sink, relay) = snapshot::TurnEventRelay::new(&params);
+    let event_sink = snapshot::turn_event_sink(&params);
     // Nested NATS follow futures exceed the debug-build actor stack when inline.
-    relay
-        .run(Box::pin(run_nats_actor_turn(params, event_sink)))
-        .await
+    Box::pin(run_nats_actor_turn(params, event_sink)).await
 }
 
 async fn run_nats_actor_turn(
     params: ActorTurnParams,
-    sink: Arc<dyn harnx_core::event::AgentEventSink>,
+    sink: Arc<dyn harnx_runtime::nats_session::ObservedEventSink>,
 ) -> anyhow::Result<harnx_runtime::LoopResult> {
     let abort_signal = params.abort_signal.clone();
     let session = match open_actor_nats_session(
@@ -357,7 +343,7 @@ async fn run_nats_actor_turn(
     };
     if let Some(admitted) = params.admitted {
         let result = session
-            .follow_admitted_prompt(admitted, sink, None, None, Default::default())
+            .follow_observed_prompt(*admitted, sink, None, Default::default())
             .await;
         return check_admitted_turn_result(result);
     }
@@ -373,11 +359,16 @@ async fn run_nats_actor_turn(
             .context("invalid session ID for attachment lookup")?,
         )
     };
-    session
+    let receipt = session
+        .clone()
         .with_external_admission()
-        .run_turn_input(&input, attachments_dir.as_deref(), sink, None)
-        .await
-        .map(|_| harnx_runtime::LoopResult::Completed)
+        .admit_observed_input(&input, attachments_dir.as_deref())
+        .await?;
+    check_admitted_turn_result(
+        session
+            .follow_observed_prompt(receipt, sink, None, Default::default())
+            .await,
+    )
 }
 
 async fn run_actor_turn_supervised(
@@ -436,7 +427,7 @@ async fn open_actor_nats_session(
         harnx_runtime::SessionInitializer::named_from_config(key.agent(), &config)
     };
     let cluster = key.cluster().to_string();
-    NatsSession::from_global_config(
+    open_frontend_session(
         NatsSessionConfig {
             cluster: cluster.clone(),
             initializer,
@@ -446,6 +437,8 @@ async fn open_actor_nats_session(
         prompt_config,
         abort_signal,
     )
+    .await?
+    .with_observer_reads_pinned(None)
     .await
     .map_err(|error| crate::sanitize_nats_session_error(&cluster, error))
 }
@@ -495,15 +488,16 @@ impl SessionActor {
     }
 
     async fn route_hitl_approval_decision(
-        actor_config: SessionActorConfig,
-        key: SessionKey,
+        context: control::ControlContext,
         tool_call_id: String,
         approved: bool,
         note: Option<String>,
     ) -> anyhow::Result<bool> {
+        let actor_config = &context.config;
+        let key = &context.key;
         let prompt_config = prompt_config_for_agent_session_from_global(
             &actor_config.base_config,
-            &key,
+            key,
             actor_config.call_fn.is_some(),
         )
         .await;
@@ -521,20 +515,14 @@ impl SessionActor {
         {
             return Ok(false);
         }
-        let session = open_actor_nats_session(
-            &prompt_config,
-            &actor_config.local_worker,
-            key,
-            create_abort_signal(),
-        )
-        .await?;
+        let session = context.open().await?;
         session
             .decide_hitl_approval(&tool_call_id, approved, note)
             .await
     }
 
-    fn event_context(&self, prompt_config: GlobalConfig) -> SessionEventContext {
-        SessionEventContext::new(prompt_config, self.history_snapshot.clone())
+    fn event_context(prompt_config: GlobalConfig) -> SessionEventContext {
+        SessionEventContext::new(prompt_config)
     }
 
     async fn start(self) {
@@ -548,7 +536,7 @@ impl SessionActor {
 
         loop {
             tokio::select! {
-                maybe_cmd = self.rx.recv() => {
+                maybe_cmd = self.rx.recv(), if !self.identity_lost => {
                     let Some(cmd) = maybe_cmd else {
                         if let Some(active_run) = &self.active_run {
                             active_run.abort_signal.set_ctrlc();
@@ -569,7 +557,7 @@ impl SessionActor {
                     self.refresh_history_snapshot().await;
                     let _ = done.reply.send(done.result);
                 }
-                _ = &mut reap_sleep, if self.reap_deadline.is_some() => {
+                _ = &mut reap_sleep, if self.reap_deadline.is_some() && !self.identity_lost => {
                     if self.reap_now() {
                         break;
                     }
@@ -579,6 +567,11 @@ impl SessionActor {
                         self.cancel_reap(&mut reap_sleep);
                     }
                 }
+            }
+            // Keep an already executing turn alive, but never accept another
+            // command or bind a new generation through this actor.
+            if self.identity_lost && self.active_run.is_none() {
+                break;
             }
         }
     }
@@ -590,9 +583,11 @@ impl SessionActor {
     ) {
         self.subscribers += 1;
         self.cancel_reap(reap_sleep);
+        // Subscribe before discovery. Mapped advisories retain their sequence
+        // stamp so each writer can fence them against its delivered cut.
+        let events = self.broadcast_tx.subscribe();
         self.refresh_history_snapshot().await;
-        self.republish_pending_activation().await;
-        let _ = reply.send(self.subscription());
+        self.reply_to_subscription(reply, events, reap_sleep).await;
     }
 
     async fn handle_command(
@@ -606,10 +601,7 @@ impl SessionActor {
                 text,
                 options,
                 reply,
-            } => {
-                let result = self.handle_prompt(text, options, reap_sleep).await;
-                let _ = reply.send(result);
-            }
+            } => self.answer_prompt(text, options, reply, reap_sleep).await,
             SessionCommand::Cancel { reply } => self.answer_interrupt(reply).await,
             SessionCommand::Compact { reply } => self.answer_compact(reply).await,
             SessionCommand::HitlApprovalDecision {
@@ -633,16 +625,9 @@ impl SessionActor {
             SessionCommand::SurfaceAction { submission, reply } => {
                 self.answer_surface_action(submission, reply)
             }
-            SessionCommand::Get { reply } => {
-                self.refresh_history_snapshot().await;
-                let _ = reply.send(self.session_info());
-            }
-            SessionCommand::Unsubscribe => {
-                self.subscribers = self.subscribers.saturating_sub(1);
-                if self.subscribers == 0 && !self.is_running() {
-                    self.arm_reap(reap_sleep);
-                }
-            }
+            SessionCommand::Observe { reply } => self.answer_observe(reply).await,
+            SessionCommand::Get { reply } => self.answer_get(reply).await,
+            SessionCommand::Unsubscribe => self.handle_unsubscribe(reap_sleep).await,
             #[cfg(test)]
             SessionCommand::EmitTestEvent { event } => {
                 let _ = self.broadcast_tx.send(event);
@@ -652,74 +637,29 @@ impl SessionActor {
         }
     }
 
-    async fn handle_prompt(
-        &mut self,
-        text: String,
-        mut options: SessionPromptOptions,
-        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
-    ) -> PromptResult {
-        if self.actor_config.call_fn.is_none() {
-            match self.admit_prompt(&text, &options).await {
-                Ok(admitted) => {
-                    options.admitted = Some(admitted);
-                    if !options.attachment_refs.is_empty() {
-                        self.broadcast_attachment_metadata().await;
-                    }
-                }
-                Err(error) => {
-                    return PromptResult::Rejected {
-                        reason: format!("{error:#}"),
-                    }
-                }
-            }
-        }
-        let message_id = options
-            .admitted
-            .as_ref()
-            .map(|admitted| crate::ag_ui_sync::wire_message_id(admitted.user_msg_id()).to_string());
-        let Some(active_run) = &self.active_run else {
-            let run_id = self.start_run(text, options, reap_sleep).await;
-            return PromptResult::Accepted {
-                run_id: run_id.to_string(),
-                message_id,
-            };
-        };
-
-        // Test executors support same-turn injection. Real turns queue the
-        // complete prompt for a fresh turn after completion.
-        let run_id = active_run.run_id.clone();
-        let injected = active_run
-            .inject_tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(text.clone()).is_ok());
-        if !injected {
-            self.pending.push_back(PendingPrompt { text, options });
-        }
-        PromptResult::Enqueued {
-            run_id: run_id.to_string(),
-            message_id,
-        }
-    }
-
-    async fn broadcast_attachment_metadata(&mut self) {
-        self.refresh_history_snapshot().await;
-        if let Some(entries) = self.log_entries.as_deref() {
-            for event in
-                message_attachment_snapshot_events(&self.history_snapshot.messages, entries)
-            {
-                let _ = self.broadcast_tx.send(event);
-            }
-        }
-    }
-
     async fn handle_run_done(
         &mut self,
         done: RunFinished,
         reap_sleep: &mut std::pin::Pin<&mut Sleep>,
     ) {
+        if !self
+            .active_run
+            .as_ref()
+            .is_some_and(|run| run.run_id == done.run_id)
+        {
+            return;
+        }
         self.run_done_task = None;
         self.active_run = None;
+        self.following_external = false;
         self.refresh_history_snapshot().await;
+        if self.identity_lost {
+            match &done.result {
+                Err(error) => self.fail_run(&done, error),
+                Ok(_) => self.finish_completed_run(&done),
+            }
+            return;
+        }
         self.broadcast_pending_interaction();
         match &done.result {
             Ok(harnx_runtime::LoopResult::Completed)
@@ -843,8 +783,66 @@ impl SessionActor {
         Arc::new(BroadcastEventSender::new(
             self.broadcast_tx.clone(),
             MessageId::random(),
-            self.event_context(event_prompt_config),
+            Self::event_context(event_prompt_config),
         ))
+    }
+
+    // qual:allow(iosp) — A single actor-owned retry turn validates refreshed state before retiring or recovering external work.
+    async fn follow_external_work(
+        &mut self,
+        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+    ) -> anyhow::Result<()> {
+        if self.key.cluster() != harnx_runtime::config::LOCAL_CLUSTER_KEY
+            || self.actor_config.call_fn.is_some()
+            || self.active_run.is_some()
+            || matches!(
+                self.state,
+                SessionState::AwaitingApproval { .. } | SessionState::Interrupting
+            )
+        {
+            return Ok(());
+        }
+        let Some(previous) = &self.observer else {
+            return Ok(());
+        };
+        let Some(prompt_seq) = previous.pending_prompt_seq else {
+            // A lease alone can belong to compaction or a settling worker. It
+            // cannot supply the identity of an unresolved turn.
+            return Ok(());
+        };
+        let Some(session) = self.control_session().await? else {
+            return Ok(());
+        };
+        let Some(receipt) = session
+            .observe_existing_prompt_pinned(previous.replay.cut(), prompt_seq)
+            .await?
+        else {
+            self.refresh_history_snapshot().await;
+            return Ok(());
+        };
+        // Hydrate exactly the subscriber cut, not an earlier actor discovery.
+        let read = LocalObserver::load(
+            &self.actor_config.base_config,
+            &self.key,
+            Some(receipt.initial_cut().upper_sequence()),
+        )
+        .await?;
+        receipt.initial_cut().validate().await?;
+        crate::ag_ui_local::same_incarnation(Some(previous), &read)?;
+        self.worker_active = read.worker_active;
+        self.history_warnings = read.warnings(self.key.session());
+        self.observer = Some(Arc::new(read));
+        self.start_run(
+            String::new(),
+            SessionPromptOptions {
+                admitted: Some(Box::new(receipt)),
+                ..Default::default()
+            },
+            reap_sleep,
+        )
+        .await;
+        self.following_external = true;
+        Ok(())
     }
 
     async fn start_run(
@@ -921,30 +919,42 @@ impl SessionActor {
         run_id
     }
 
-    fn session_info(&self) -> SessionInfo {
+    async fn session_info(&self) -> SessionInfo {
+        let mut warnings = self.history_warnings.clone();
+        let snapshot = match &self.observer {
+            Some(observer) => match observer.materialize().await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    warnings.push(format!("Failed to build session transcript: {error:#}"));
+                    HistorySnapshot::default()
+                }
+            },
+            None => self.injected_history_snapshot().await,
+        };
+        let last_turn = match &self.observer {
+            Some(observer) => match observer.last_turn().await {
+                Ok(last_turn) => last_turn,
+                Err(error) => {
+                    warnings.push(format!("Failed to read last turn: {error:#}"));
+                    None
+                }
+            },
+            None => None,
+        };
         SessionInfo {
             state: self.state.clone(),
-            // A turn this server never prompted — a sub-agent session, or one
-            // another frontend started — has no local run to report, and the
-            // lease sampled by the last durable read is what says it is
-            // running anyway.
             worker_active: self.worker_active,
-            history_snapshot: self.history_snapshot.messages.clone(),
-            history_reasoning: self.history_snapshot.reasoning.clone(),
-            compaction: self.history_snapshot.compaction.clone(),
-            history_warnings: self.history_warnings.clone(),
+            history_snapshot: snapshot.messages,
+            history_reasoning: snapshot.reasoning,
+            compaction: snapshot.compaction,
+            history_warnings: warnings,
             capabilities: SessionCapabilities {
-                // A prompt is always admissible: the session log orders it
-                // against any `Cancel` already in flight, so there is no state
-                // in which the client has to hold one back.
                 can_prompt: true,
                 can_cancel: true,
                 supports_snapshot: true,
             },
-            last_turn: self
-                .log_entries
-                .as_deref()
-                .and_then(crate::last_turn::last_turn),
+            last_turn,
+            incarnation: self.attached_incarnation(),
         }
     }
 
@@ -1021,24 +1031,17 @@ impl SessionActor {
 
 struct BroadcastEventSender {
     sink: AgUiSink,
+    tx: LocalEventSender,
 }
 
 #[derive(Clone)]
 struct SessionEventContext {
     prompt_config: GlobalConfig,
-    history_snapshot: HistorySnapshot,
 }
 
 impl SessionEventContext {
-    fn new(prompt_config: GlobalConfig, history_snapshot: HistorySnapshot) -> Self {
-        Self {
-            prompt_config,
-            history_snapshot,
-        }
-    }
-
-    fn history_snapshot(&self) -> HistorySnapshot {
-        self.history_snapshot.clone()
+    fn new(prompt_config: GlobalConfig) -> Self {
+        Self { prompt_config }
     }
 
     fn usage_context(&self) -> Option<crate::ag_ui::UsageContextSnapshot> {
@@ -1050,20 +1053,15 @@ impl SessionEventContext {
 
 impl BroadcastEventSender {
     fn new(
-        tx: broadcast::Sender<Event>,
+        tx: LocalEventSender,
         message_id: MessageId,
         session_event_context: SessionEventContext,
     ) -> Self {
-        let history_context = session_event_context.clone();
-        let history_snapshot = Arc::new(move || history_context.history_snapshot());
         let session_context = Arc::new(move || session_event_context.usage_context());
+        let tx = tx.scoped();
         Self {
-            sink: AgUiSink::new_broadcast_with_snapshot_and_context(
-                tx,
-                message_id,
-                history_snapshot,
-                session_context,
-            ),
+            sink: AgUiSink::new_local_with_context(tx.clone(), message_id, session_context),
+            tx,
         }
     }
 }
@@ -1081,7 +1079,7 @@ fn build_loop_ctx(
     abort_signal: AbortSignal,
     inject_rx: mpsc::Receiver<String>,
     working_dir: Option<std::path::PathBuf>,
-    event_tx: broadcast::Sender<Event>,
+    event_tx: LocalEventSender,
 ) -> AgentLoopContext {
     let shared_injected_text = Arc::new(Mutex::new(inject_rx));
     let on_tool_round: OnToolRoundFn = Arc::new(move |merged_input, _results: &[ToolResult]| {
@@ -1193,6 +1191,17 @@ pub(crate) fn load_base_config_for_tests() -> Config {
     let root = std::env::var_os("HARNX_CONFIG_DIR").expect("HARNX_CONFIG_DIR set");
     let config_file = std::path::PathBuf::from(&root).join("config.yaml");
     Config::load_from_file(&config_file).expect("load config")
+}
+
+async fn open_frontend_session(
+    config: NatsSessionConfig,
+    global: &GlobalConfig,
+    abort: AbortSignal,
+) -> anyhow::Result<NatsSession> {
+    Box::pin(NatsSession::from_global_config_observed(
+        config, global, abort,
+    ))
+    .await
 }
 
 #[cfg(test)]
@@ -1775,7 +1784,7 @@ mod tests {
                             None,
                             vec![ToolCall::new(
                                 "harnx_agent_session_history_read".to_string(),
-                                json!({"entry_type": "message", "limit": 5}),
+                                json!({"types": ["message"], "limit": 5}),
                                 Some("history-1".to_string()),
                                 None,
                             )],
@@ -1793,7 +1802,7 @@ mod tests {
                                 "harnx_agent_session_history_read"
                             );
                             assert!(
-                                outputs[0].contains("[]"),
+                                outputs[0].contains(r#"\"events\":[]"#),
                                 "new NATS session history should initially be empty: {}",
                                 outputs[0]
                             );
@@ -2122,7 +2131,7 @@ mod tests {
     }
 
     async fn wait_for_handoff_finish(
-        source_sub: &mut broadcast::Receiver<Event>,
+        source_sub: &mut crate::local_events::LocalEventReceiver,
         source_run_id: &str,
     ) -> String {
         let mut handoff_session_id = None;
@@ -2254,6 +2263,8 @@ mod tests {
 
     #[path = "worker_startup_tests.rs"]
     mod worker_startup_tests;
+
+    mod identity_lost_tests;
 
     mod pending_tests;
 

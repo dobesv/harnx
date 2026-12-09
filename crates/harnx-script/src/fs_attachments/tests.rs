@@ -75,6 +75,7 @@ impl AttachmentFetcher for SizingFetcher {
 async fn script(script: &str, fs: AttachmentFs) -> ScriptRun {
     BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits::default(),
@@ -531,6 +532,7 @@ async fn backend_cancellation_drops_pending_attachment_download() {
     let task = tokio::spawn(async move {
         BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script: &command,
                 python_functions: None,
                 limits: ScriptLimits::default(),

@@ -1,12 +1,13 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: claude:claude-opus-5-5
 model_fallbacks:
-- gemini:gemini-4-hydrogen
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
-- claude:claude-sonnet-5-5
+- gemini:gemini-4-neon
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reliability
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -30,8 +31,11 @@ description: "Reliability specialist \u2014 reviews error handling, retry logic,
   \ breakers, timeouts, health checks, graceful degradation, and async handler safety.\
   \ Named after Nemesis (NEM-uh-sis), goddess of retribution who ensures hubris does\
   \ not go unpunished.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -68,3 +72,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

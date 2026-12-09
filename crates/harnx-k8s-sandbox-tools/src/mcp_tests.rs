@@ -18,13 +18,15 @@ struct CounterArgs {}
 struct CounterServer {
     calls: Arc<AtomicUsize>,
     started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
     tool_router: ToolRouter<Self>,
 }
 
 impl CounterServer {
-    fn new(started: Arc<tokio::sync::Notify>) -> Self {
+    fn new(started: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) -> Self {
         Self {
             started,
+            release,
             calls: Arc::new(AtomicUsize::new(0)),
             tool_router: Self::tool_router(),
         }
@@ -76,7 +78,8 @@ impl CounterServer {
         &self,
         Parameters(CounterArgs {}): Parameters<CounterArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.started.notify_one();
+        self.release.notified().await;
         let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(CallToolResult::success(vec![ContentBlock::text(
             count.to_string(),
@@ -97,6 +100,7 @@ fn response_text(value: &Value) -> &str {
 
 struct TestMcp {
     started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
     caller: StreamableHttpMcpCaller,
     endpoint: String,
     shutdown: CancellationToken,
@@ -112,9 +116,16 @@ impl TestMcp {
         let shutdown = CancellationToken::new();
         let started = Arc::new(tokio::sync::Notify::new());
         let server_started = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = release.clone();
         let service: StreamableHttpService<CounterServer, LocalSessionManager> =
             StreamableHttpService::new(
-                move || Ok(CounterServer::new(server_started.clone())),
+                move || {
+                    Ok(CounterServer::new(
+                        server_started.clone(),
+                        server_release.clone(),
+                    ))
+                },
                 Default::default(),
                 StreamableHttpServerConfig::default()
                     .with_json_response(true)
@@ -132,6 +143,7 @@ impl TestMcp {
         });
         Ok(Self {
             started,
+            release,
             caller: StreamableHttpMcpCaller::with_config(config)?,
             endpoint,
             shutdown,
@@ -324,7 +336,12 @@ async fn spawn_counter_server(
     let started = Arc::new(tokio::sync::Notify::new());
     let service: StreamableHttpService<CounterServer, LocalSessionManager> =
         StreamableHttpService::new(
-            move || Ok(CounterServer::new(started.clone())),
+            move || {
+                Ok(CounterServer::new(
+                    started.clone(),
+                    Arc::new(tokio::sync::Notify::new()),
+                ))
+            },
             Default::default(),
             StreamableHttpServerConfig::default()
                 .with_json_response(true)

@@ -6,7 +6,6 @@ authors.workspace = true
 description.workspace = true
 default-run = "harnx"
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 categories.workspace = true
 keywords.workspace = true
@@ -24,11 +23,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tokio = { workspace = true }
-tokio-graceful = { workspace = true }
 tokio-stream = { workspace = true }
 crossterm = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
 iana-time-zone = { workspace = true }
 parking_lot = { workspace = true }
 fancy-regex = { workspace = true }
@@ -70,7 +67,6 @@ duct = { workspace = true }
 rmcp = { workspace = true }
 process-wrap = { workspace = true }
 libc = { workspace = true }
-glob = { workspace = true }
 globset = { workspace = true }
 humantime = { workspace = true }
 harnx-blob-store = { path = "../harnx-blob-store" }

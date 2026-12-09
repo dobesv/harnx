@@ -9,14 +9,23 @@ pub struct UsageContextSnapshot {
 }
 
 impl UsageContextSnapshot {
-    pub(crate) fn from_session(session: &harnx_core::session::Session) -> Self {
-        let (context_tokens, context_percent) = session.tokens_usage();
-        let max_context_tokens = session.model().max_input_tokens();
+    pub(crate) fn from_tokens(context_tokens: usize, max_context_tokens: Option<usize>) -> Self {
         Self {
             context_tokens,
             max_context_tokens,
-            context_percent: max_context_tokens.map(|_| context_percent),
+            context_percent: max_context_tokens.map(|max| {
+                if max == 0 {
+                    0.0
+                } else {
+                    let percent = context_tokens as f32 / max as f32 * 100.0;
+                    (percent * 100.0).round() / 100.0
+                }
+            }),
         }
+    }
+
+    pub(crate) fn from_session(session: &harnx_core::session::Session) -> Self {
+        Self::from_tokens(session.tokens(), session.model().max_input_tokens())
     }
 }
 

@@ -42,7 +42,7 @@ fn mixed_result(is_error: bool) -> Value {
     })
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     dir: tempfile::TempDir,
     script: PathBuf,
     spawn_log: PathBuf,
@@ -52,7 +52,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(overrides: Value) -> Result<Self> {
+    pub(crate) fn new(overrides: Value) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let script = dir.path().join("script.yaml");
         // `legacy: true` pins the mock to the pre-2026-07-28 revisions so the
@@ -75,7 +75,24 @@ impl Fixture {
         })
     }
 
-    fn command(&self, flags: &[&str], gated: bool) -> Command {
+    /// The mock server's argv, for an in-process `BridgeToolset`.
+    pub(crate) fn child_argv(&self) -> Vec<String> {
+        let mut argv = vec![sibling_binary("harnx-mock-mcp")
+            .to_string_lossy()
+            .into_owned()];
+        for (flag, path) in [
+            ("--script", &self.script),
+            ("--spawn-log", &self.spawn_log),
+            ("--request-log", &self.request_log),
+            ("--lifetime-lock", &self.lifetime_lock),
+        ] {
+            argv.push(flag.into());
+            argv.push(path.to_string_lossy().into_owned());
+        }
+        argv
+    }
+
+    pub(crate) fn command(&self, flags: &[&str], gated: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-mcp-bridge"));
         command
             .args(flags)
@@ -109,7 +126,11 @@ impl Fixture {
         command
     }
 
-    async fn rejected_before_spawn(&self, flags: &[&str], diagnostic: &str) -> Result<()> {
+    pub(crate) async fn rejected_before_spawn(
+        &self,
+        flags: &[&str],
+        diagnostic: &str,
+    ) -> Result<()> {
         let output = tokio::time::timeout(DEADLINE, self.command(flags, false).output()).await??;
         assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "unexpected stdout: {output:?}");
@@ -128,7 +149,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn run(&self, flags: &[&str]) -> Result<Output> {
+    pub(crate) async fn run(&self, flags: &[&str]) -> Result<Output> {
         let mut child = self.command(flags, true).spawn()?;
         let bridge_pid = child.id().context("bridge PID")?;
         let pid = tokio::time::timeout(DEADLINE, async {
@@ -172,7 +193,7 @@ impl Fixture {
         Ok(output)
     }
 
-    fn requests(&self) -> Result<Vec<Value>> {
+    pub(crate) fn requests(&self) -> Result<Vec<Value>> {
         std::fs::read_to_string(&self.request_log)?
             .lines()
             .map(|line| serde_json::from_str(line).map_err(Into::into))

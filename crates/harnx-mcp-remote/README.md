@@ -1,19 +1,77 @@
 # harnx-mcp-remote
 
-`harnx-mcp-remote` is a high-performance stdio-to-HTTP proxy for the Model Context Protocol (MCP). It bridges the gap between MCP hosts that communicate via standard I/O (such as Claude Desktop or various LLM harnesses) and remote MCP servers hosted over HTTP.
+`harnx-mcp-remote` connects harnx to a remote MCP server hosted over HTTP. By default it registers the remote server's tools directly on NATS as a harnx tool server, with no `harnx-mcp-bridge` in front of it. With `--mcp-stdio` it runs as a stdio-to-HTTP proxy instead, for MCP hosts that talk over standard I/O (such as Claude Desktop or various LLM harnesses).
 
 ## Overview
 
-This binary acts as a stdio-to-HTTP proxy, allowing you to treat a remote HTTP-based MCP server as if it were running locally via stdio. It handles transport negotiation and authentication for forwarded MCP capabilities such as tools, prompts, and resources.
+`harnx-mcp-remote` runs in one of three modes. Flags pick the mode, in this order:
+
+| Flags | Mode | Use it for |
+| :--- | :--- | :--- |
+| `--credentials-key-file` | [Native NATS mode](#native-nats-mode-per-user-credentials) | Per-user credentials: each user connects their own account |
+| `--mcp-stdio` | [Stdio proxy](#stdio-proxy---mcp-stdio) | Stdio MCP hosts such as Claude Desktop |
+| neither (the default) | [Shared NATS mode](#shared-nats-mode-default) | One process-wide upstream credential (or none) shared by every caller |
+
+`--credentials-key-file` with `--mcp-stdio` is a usage error, because native mode has no stdio form.
 
 Key capabilities include:
 - **Unified Transport Support**: Automatically handles both modern streamable HTTP (MCP 2025-03) and legacy SSE (MCP 2024-11) transports.
-- **Flexible Authentication**: Support for Bearer tokens, custom HTTP headers, and mutual TLS (mTLS).
+- **Flexible Authentication**: Support for Bearer tokens, custom HTTP headers, mutual TLS (mTLS) and OAuth client credentials.
 - **Environment-First Configuration**: Most settings can be provided via CLI flags or environment variables for easy deployment (`--header` remains CLI-only).
 
-## Connection Lifecycle
+> **Upgrading from an earlier release:** the stdio proxy used to be the default. Add `--mcp-stdio` to any stdio command line, such as a Claude Desktop entry. A harnx `tool_servers/*.yaml` file that wrapped `harnx-mcp-remote` in `harnx-mcp-bridge` should drop the bridge and run `harnx-mcp-remote` directly, as shown below.
 
-The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients (such as `harnx-mcp-bridge`) never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Native mode below bounds its connects instead: a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a per-user pool slot indefinitely.)
+## Shared NATS mode (default)
+
+Without `--credentials-key-file` or `--mcp-stdio`, the binary connects to the remote server, lists its tools once, and registers them as one harnx tool server. harnx runs it like any other native tool server, straight from `tool_servers/*.yaml`:
+
+```yaml
+command: harnx-mcp-remote
+enabled: true
+description: "Example remote MCP server"
+args:
+  - --url
+  - https://mcp.example.com/mcp
+  - --name
+  - example
+  - --bearer-token
+  - secret-session-token
+```
+
+Every caller shares the one upstream credential. For a different identity per user, use native mode. The auth flags below all work in shared mode and are validated before the process contacts NATS or the upstream. Replace the `args:` of the config above:
+
+| Auth mode | `args:` after `--url <URL> --name <NAME>` |
+| :--- | :--- |
+| None | nothing more |
+| Bearer token | `--bearer-token <TOKEN>` (or `MCP_REMOTE_BEARER_TOKEN`) |
+| Custom headers | `--header "X-Api-Key: ..."`, repeatable; an `Authorization` header works too |
+| mTLS | `--tls-cert <PEM> --tls-key <PEM>` and optionally `--tls-ca <PEM>` |
+| OAuth client credentials | `--oauth-token-url <URL> --oauth-client-id <ID> --oauth-client-secret-file <PATH>` and optionally `--oauth-scope <SCOPE>` |
+
+The server name comes from `--name` or `HARNX_MCP_REMOTE_NAME`, and agents see the tools as `<name>_<tool>`. The harnx worker sets `HARNX_SERVER_SCOPE`, `HARNX_NATS_URL` and the registration identity (`HARNX_SERVER_PACKAGE`, `HARNX_SERVER_CONFIG`) for the processes it launches. To run it by hand, set `HARNX_SERVER_SCOPE` and `HARNX_NATS_URL` yourself, plus `HARNX_NATS_TOKEN` if the NATS server needs a token and `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CA`, `HARNX_NATS_TLS_CERT` and `HARNX_NATS_TLS_KEY` if it uses TLS. Without `HARNX_SERVER_SCOPE` the process exits with a message that points at `--mcp-stdio`; without `--name` it exits asking for a name.
+
+What shared mode keeps from `harnx-mcp-bridge`:
+
+- **`--enable-tool <glob>`** (repeatable) publishes only upstream tools whose raw names match a glob. Calls to other tools are rejected, not just hidden. The flag is shared-mode only: with `--mcp-stdio` or `--credentials-key-file` it is a usage error, so it is never silently ignored.
+- **Result-size limits.** A result over the default size limit is replaced by a bounded reply, and the original is kept as an attachment the caller can read, the same as for the bridge. Without a trusted calling session the call fails with a bounded error and nothing is kept.
+- **Instructions.** The upstream's `instructions_template` (from its server info) is published with the registration, with or without `--enable-tool`.
+- **Output schemas.** Each upstream tool's `outputSchema` is stored as a summary, so `help <tool>` in a `bash` script lists the result fields.
+
+Behavior to plan for:
+
+- **The tool catalog is fixed at startup.** The upstream's `tools/list_changed` notifications are not followed. Restart the server to pick up new or changed tools.
+- **Startup is bounded and the worker has a deadline.** The process connects and lists tools within about 10 seconds, including any OAuth token exchange, and exits non-zero without registering if that fails. The harnx worker abandons a launch that hasn't registered within 15 seconds ([#1391](https://github.com/dobesv/harnx/issues/1391)), and does not respawn it. A slow token endpoint or upstream handshake can therefore leave the tool server unavailable, not just late to appear. Check the worker log if a configured server is missing.
+- **Lost upstream sessions.** If the upstream drops its MCP session, the call that hit the loss fails and is not replayed, because it may already have run. The next call reconnects (refreshing the OAuth token if needed) and succeeds.
+- **Credential secrecy.** Every NATS caller sees the same results, so shared mode keeps the process-wide credentials out of them. The [client-credentials boundaries](#client-credentials-mode-boundaries) hold as they do for the stdio proxy. In bearer and `--header` modes the configured values are also removed from upstream error text, from every string in a tool result, and from the object keys of its `structuredContent` and `_meta`. An upstream input request has its message, summary and form text redacted; if a credential appears in its link (even percent- or form-encoded; a link still encoded after three decoding rounds is withheld too), in the form's structure (component ids, binding paths) or in data the form sends back (its data model or an action's context), it is withheld instead. Its `key` and `request_state` are forwarded unchanged because the upstream reads them back, so every NATS caller and the journal see them as written; an upstream should keep them opaque. The upstream client never follows redirects, so the bearer token and `--header` values only reach the configured `--url`.
+- **Readiness.** `--healthz-addr` reports ready once the NATS subscriptions are up, which is after the startup connect and tool listing. `--metrics-addr` works as in the other modes.
+
+## Stdio proxy (`--mcp-stdio`)
+
+`--mcp-stdio` makes the binary a stdio-to-HTTP proxy: you can treat a remote HTTP-based MCP server as if it were running locally via stdio. It handles transport negotiation and authentication for forwarded MCP capabilities such as tools, prompts, and resources. It needs no NATS and no `--name`.
+
+### Connection Lifecycle
+
+The upstream connection opens lazily, on the first request that needs it. Legacy clients connect at the `initialize` handshake as before; MCP 2026-07-28 discover-flow clients never send `initialize`, so their first `tools/list`, `tools/call`, `prompts/list`, or `resources/list` connects on demand. Concurrent first requests share one connection attempt, a failed attempt is retried on the next request, and shutdown cancels a connect that is still in progress. In this stdio proxy mode there is no deadline on the upstream handshake: if the upstream accepts the connection but never answers, requests block until shutdown. (Shared and native modes bound their connects instead: shared mode a 10-second startup budget, native mode a 30-second handshake budget and an 80-second credential-refresh budget, so a stalled upstream can't hold a startup or a per-user pool slot indefinitely.)
 
 ## Installation
 
@@ -31,18 +89,20 @@ cargo build -p harnx-mcp-remote --release
 
 ## Usage Examples
 
+These command lines run the stdio proxy, so each carries `--mcp-stdio`. For shared NATS mode, drop `--mcp-stdio` and add `--name <NAME>` (with the NATS environment described [above](#shared-nats-mode-default)); every auth flag works the same way in both modes.
+
 ### Basic Proxying
 Point the proxy to a remote URL. The proxy will automatically negotiate the best available transport.
 
 ```sh
-harnx-mcp-remote --url https://mcp.example.com/api
+harnx-mcp-remote --mcp-stdio --url https://mcp.example.com/api
 ```
 
 ### Authentication with Bearer Tokens
 Secure your connection using a standard `Authorization: Bearer <token>` header.
 
 ```sh
-harnx-mcp-remote --url https://mcp.example.com/api --bearer-token "secret-session-token"
+harnx-mcp-remote --mcp-stdio --url https://mcp.example.com/api --bearer-token "secret-session-token"
 ```
 
 ### Custom Headers
@@ -50,6 +110,7 @@ Provide additional headers required by your infrastructure. This flag can be rep
 
 ```sh
 harnx-mcp-remote \
+  --mcp-stdio \
   --url https://mcp.example.com/api \
   --header "X-Project-ID: internal-77" \
   --header "X-Client-Version: 1.2.0"
@@ -60,48 +121,54 @@ For environments requiring client certificate authentication:
 
 ```sh
 harnx-mcp-remote \
+  --mcp-stdio \
   --url https://mcp.example.com/api \
   --tls-cert /path/to/cert.pem \
   --tls-key /path/to/key.pem \
   --tls-ca /path/to/ca.pem
 ```
 
-### OAuth client credentials (proxy mode)
+### OAuth client credentials (shared and stdio modes)
 For upstreams that authenticate machine clients with an OAuth 2.0
 `client_credentials` grant, pass `--oauth-token-url` (or
 `MCP_REMOTE_OAUTH_TOKEN_URL`) with `--oauth-client-id` and
 `--oauth-client-secret-file`. This mode is opt-in: without `--oauth-token-url`
-(and without `--credentials-key-file`), plain stdio proxy behavior is unchanged.
+the other modes behave as described above. It works in shared NATS mode (the
+default) and in the stdio proxy, not in native mode.
 
 ```sh
 harnx-mcp-remote \
+  --mcp-stdio \
   --url https://mcp.example.com/api \
   --oauth-token-url https://sso.example.com/oauth2/token \
   --oauth-client-id svc-account \
   --oauth-client-secret-file /etc/harnx/upstream-client-secret
 ```
 
-The proxy exchanges `grant_type=client_credentials` (plus any `--oauth-scope`
+The server exchanges `grant_type=client_credentials` (plus any `--oauth-scope`
 values, space-joined) for an access token and sends it as `Authorization: Bearer`
 on upstream MCP requests. Client authentication is form-body only (RFC 6749
 §4.4); token endpoints that require HTTP Basic client authentication are not
 supported. Dynamic client registration (DCR), HTTP connect pages,
 and per-user encrypted `harnx-credentials` NATS storage apply only to native
-mode (`--credentials-key-file`): in client-credentials proxy mode, tokens are
+mode (`--credentials-key-file`): in client-credentials mode, tokens are
 cached in memory only (returned `refresh_token` fields are ignored), and the
 client secret is read from `--oauth-client-secret-file` (trailing CR/LF
 stripped; no environment variable is supported).
 
-Validation and token acquisition are lazy: `--healthz-addr` can report ready as
-soon as the stdio proxy starts listening, before OAuth flags, URLs, the secret
-file, or the token endpoint are checked. Configuration/URL validation and
-secret-file loading run on the first upstream MCP connect (before contacting
-either endpoint), and the first token exchange runs on the first authenticated
-upstream request. Each token exchange has a 30-second total deadline covering
+In shared NATS mode, configuration/URL validation and secret-file loading run
+at startup, before the process contacts NATS or either endpoint, and the first
+token exchange is part of the bounded startup connect (see [Behavior to plan
+for](#shared-nats-mode-default)). In the stdio proxy, validation and token
+acquisition are lazy: `--healthz-addr` can report ready as soon as the proxy
+starts listening, before OAuth flags, URLs, the secret file, or the token
+endpoint are checked. Configuration/URL validation and secret-file loading run
+on the first upstream MCP connect (before contacting either endpoint), and the
+first token exchange runs on the first authenticated upstream request. Each token exchange has a 30-second total deadline covering
 response headers and body (1 MiB cap); upstream MCP streams keep no request
 timeout.
 
-If the token response includes `expires_in`, the proxy reuses the cached token
+If the token response includes `expires_in`, the server reuses the cached token
 and refreshes lazily inside the 60-second pre-expiry window on the same upstream
 session (`expires_in: 0` refreshes on the next independent request). If
 `expires_in` is omitted, the cached token stays valid until the upstream returns
@@ -140,7 +207,17 @@ responses (including `403`) never replay, and statusless malformed
   token (including a token retired mid-flight by rotation), so in this mode
   failed tool results (`is_error: true`), JSON-RPC errors, and
   connect/recovery failures replace untrusted upstream text with static
-  diagnostics while preserving JSON-RPC error codes and the `is_error` flag.
+  diagnostics while preserving JSON-RPC error codes and (unless rewritten by
+  `--tool-result-patch`) the `is_error` flag. `--tool-result-patch` runs after
+  this substitution, so it sees the static diagnostic instead of raw upstream
+  error text and cannot un-suppress OAuth failure output, though it may change
+  `isError` in the returned `CallToolResult`.
+  Startup failures in shared NATS mode print the same kind of static message,
+  with no URL.
+  An upstream `input_required` prompt (MRTR) is withheld too: its message and
+  schema are upstream-written text, so the call fails with a static error
+  instead, and shared NATS mode doesn't advertise its tools as able to ask
+  for input.
   Token-endpoint failures emit only static text, the HTTP status when known,
   and at most one allowlisted standard OAuth error code (`invalid_request`,
   `invalid_client`, etc.) — never provider prose, `error_description`, bodies,
@@ -152,21 +229,54 @@ responses (including `403`) never replay, and statusless malformed
   `RUST_LOG` — while keeping app-owned OTLP telemetry (and other modes'
   telemetry) active. The configured URLs are never logged.
 
+## Message Patches
+
+Three repeatable, CLI-only flags (no environment-variable equivalents) rewrite MCP
+messages with [jaq](https://github.com/01mf02/jaq) expressions. They work in
+every mode: shared NATS, native NATS and the stdio proxy. Patches run in the order given, and each
+sees only its own message in MCP wire JSON (camelCase):
+
+| Flag | Input | Output type | When it runs |
+| :--- | :--- | :--- | :--- |
+| `--tools-list-patch <JAQ>` | One `tools/list` result page (`{tools, nextCursor?, _meta?}`) | `ListToolsResult` | Per page as received from upstream, before reserved-name filtering, `--enable-tool` filtering or forwarding. Shared and native pagination follow the patched `nextCursor` |
+| `--tool-call-patch <JAQ>` | Typed `CallToolRequestParams` handed to `rmcp` (`{name, arguments?, _meta?, inputResponses?, requestState?}`) | `CallToolRequestParams` | Just before sending upstream. In proxy mode, `rmcp` moves inbound `_meta` into `RequestContext.meta`, so it isn't visible here |
+| `--tool-result-patch <JAQ>` | Completed `CallToolResult` (`{content, structuredContent?, isError?, _meta?}`) | `CallToolResult` | After credential protections run (shared and native modes redact before and after; client-credentials mode, shared or stdio, replaces upstream `isError: true` text with its static diagnostic first), before limits and metrics. MRTR challenges and protocol errors aren't patched |
+
+Pendo recipe (hide `subId` from listed schemas and inject a fixed value on calls):
+
+```bash
+harnx-mcp-remote --mcp-stdio --url https://mcp.pendo.io/mcp \
+  --tools-list-patch '.tools |= map(if .inputSchema.properties.subId then del(.inputSchema.properties.subId) | .inputSchema.required |= ((. // []) - ["subId"]) else . end)' \
+  --tool-call-patch '.arguments = ((.arguments // {}) + {subId: "<SUB_ID>"})'
+```
+
+Operational rules and caveats:
+
+- **Typed boundary and credential order**: Patches wrap harnx's typed `rmcp` calls (`serialize -> jaq -> deserialize`), not raw JSON-RPC frames (`rmcp` may add SDK-owned metadata when sending). Raw upstream failure text suppression and credential redaction still hold with patches enabled because they run on the original upstream result before `--tool-result-patch` (and shared and native modes redact again afterwards). A result patch may rewrite `isError` on that post-protection result.
+- **Blocking and renaming**: Dropping a tool in `--tools-list-patch` does not add admission enforcement; block calls with an erroring `--tool-call-patch` (`if .name == "x" then error("blocked") else . end`). Renaming a tool in `--tools-list-patch` requires a matching `--tool-call-patch` that maps `.name` back.
+- **Shared catalog**: Shared mode lists once at startup, so a `--tools-list-patch` change takes effect on restart.
+- **Native recovery**: In native mode, changing `--tools-list-patch` takes effect at the next upstream listing (`list_changed` or user reconnect); startup recovery republishes each user's stored, already-patched catalog.
+- **`jaq` null-path assignment**: Unlike `jq`, `jaq` fails when assigning through a missing/`null` field (`.arguments.subId = "x"` fails when `arguments` is absent). Initialize missing objects with `// {}`, as in `.arguments = ((.arguments // {}) + {subId: "x"})` or `.annotations = ((.annotations // {}) | .title = "first")`.
+- **Failures, limits, and trust**: Expressions are trusted operator code (host-effect builtins like `env`/`now`/`debug`/`stderr`/`halt`, `$variables`, and `import`/`include` are disabled, and expressions/values are bounded to `32` stages per flag, `4,096` bytes per expression, `8 MiB` per document, and depth `128`, with no CPU/time bound). An invalid expression exits non-zero before any upstream connection. A failing call patch returns an error result and upstream is never called. A failing result patch runs after the upstream call, so it returns an error result in place of the upstream result and none of its content. A failing list patch fails the listing (in shared mode, startup); shared and native modes also fail a listing whose patched `nextCursor` repeats a cursor it already followed. Call and result patch failures, and proxy-mode list patch failures, are logged as warnings with the sanitized error and the configured server name (`remote MCP proxy` in proxy mode), never the requested tool name. Errors name only the flag, 1-based stage index, and failure kind—never expressions or message values.
+- **Patches aren't a secret channel**: Patch expressions, including any literal values in them, can show up outside the adapter: in the process argv (visible to `ps` and in tool-server config), in worker diagnostics that print a server's command line, and in `rmcp` trace logs of the patched messages. Don't put credentials or other secrets in patches; use the adapter's credential support for those.
+
 ## Transport Notes
 
 `harnx-mcp-remote` utilizes `rmcp`'s `StreamableHttpClientTransport`, which unifies support for both SSE and streamable HTTP.
 
-- **Stateless Fallback**: By default, the proxy allows stateless HTTP sessions, matching the behavior of legacy SSE (2024-11) servers.
+- **Stateless Fallback**: By default, the server allows stateless HTTP sessions, matching the behavior of legacy SSE (2024-11) servers.
 - **Strict Sessions**: Use the `--strict-session` flag to disable stateless fallback. This requires the remote server to support stateful MCP sessions (2025-03 spec).
+- **Startup log**: In shared mode and in the `--mcp-stdio` proxy without OAuth flags, the startup line names only the `--url` origin, so a key in the URL's path, query string or userinfo is not logged there. Client-credentials mode logs no URL; native mode logs the configured URL.
 
 ## Native NATS Mode (per-user credentials)
 
-Supplying `--credentials-key-file` switches the binary from stdio proxying
-to a native harnx tool server with **per-user credentials**: each user
-connects their own account through `<server>_connect`, and their upstream
-tools appear only in their sessions. Plain stdio proxy mode is unchanged and
-remains the default when neither `--credentials-key-file` nor
-`--oauth-token-url` is set. Dynamic client registration (DCR), HTTP connect
+Supplying `--credentials-key-file` switches the binary from the shared
+credential modes to a native harnx tool server with **per-user credentials**:
+each user connects their own account through `<server>_connect`, and their
+upstream tools appear only in their sessions. Without `--credentials-key-file`,
+shared NATS mode is the default, or the stdio proxy with `--mcp-stdio`.
+Native mode has no stdio form, so the two flags together are a usage error, as
+is `--enable-tool`. Dynamic client registration (DCR), HTTP connect
 pages, and per-user encrypted `harnx-credentials` storage exist only in native
 mode. Native mode registers each upstream tool's `outputSchema`
 as a summary of its top-level properties in `harnx:output_schema`, so
@@ -191,10 +301,10 @@ Native-mode flags:
 | Flag | Environment Variable | Description |
 | :--- | :--- | :--- |
 | `--credentials-key-file <PATH>` | `HARNX_CREDENTIALS_KEY_FILE` | Enables native mode; encrypted credential key file |
-| `--name <SERVER>` | `HARNX_MCP_REMOTE_NAME` | Required in native mode; server name used for `<server>_connect` tool names |
+| `--name <SERVER>` | `HARNX_MCP_REMOTE_NAME` | Required in native and shared NATS modes; server name used for the registration (and, in native mode, the `<server>_connect` tool names) |
 | `--auth-methods <LIST>` | `HARNX_MCP_REMOTE_AUTH_METHODS` | Connect methods offered: `oauth`, `token` (default `oauth,token`) |
-| `--oauth-client-id <ID>` | — | OAuth client ID (optional in native mode, where DCR is attempted when absent; required in client-credentials proxy mode, CLI-only) |
-| `--oauth-client-secret-file <PATH>` | — | OAuth client secret file (optional for a pre-registered confidential client in native mode; required in client-credentials proxy mode, CLI-only) |
+| `--oauth-client-id <ID>` | — | OAuth client ID (optional in native mode, where DCR is attempted when absent; required in client-credentials mode, CLI-only) |
+| `--oauth-client-secret-file <PATH>` | — | OAuth client secret file (optional for a pre-registered confidential client in native mode; required in client-credentials mode, CLI-only) |
 | `--oauth-scope <SCOPE>` | — | OAuth scope to request; repeatable (CLI-only) |
 | `--credential-ttl <DURATION>` | `HARNX_CREDENTIAL_TTL` | Default and maximum absolute credential lifetime (default `365d`) |
 | `--token-header <NAME>` | — | Header carrying a pasted token upstream (default `Authorization`) |
@@ -203,6 +313,9 @@ Native-mode flags:
 | `--http-bind <ADDR>` | `HARNX_MCP_REMOTE_HTTP_BIND` | Bind address for the connect pages (default `127.0.0.1:0`) |
 | `--trusted-user-header <NAME>` | — | Request header that must carry the connecting user's identity (hosted deployments) |
 | `--single-user` | — | Serve only sessions without a harnx user identity (local use) |
+| `--tools-list-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each `tools/list` result page |
+| `--tool-call-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each outgoing `tools/call` params object |
+| `--tool-result-patch <JAQ>` | — | Repeatable CLI-only `jaq` patch for each completed `tools/call` result |
 
 In native mode `--bearer-token` and auth values in `--header` are rejected at
 startup, so no process-wide credential can act as a fallback for another
@@ -225,7 +338,7 @@ generation, local and hosted setup, and provider recipes.
 
 ## Environment Variables
 
-Proxy command-line flags (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, and `--oauth-scope`) have corresponding environment variables:
+Command-line flags for the shared and stdio modes (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, `--oauth-scope`, `--mcp-stdio`, `--enable-tool`, `--tools-list-patch`, `--tool-call-patch`, and `--tool-result-patch`) have corresponding environment variables:
 
 | Flag | Environment Variable | Description |
 | :--- | :--- | :--- |
@@ -237,4 +350,7 @@ Proxy command-line flags (except `--header`, `--oauth-client-id`, `--oauth-clien
 | `--tls-key <PATH>` | `MCP_REMOTE_TLS_KEY` | Path to the client's PEM private key. |
 | `--tls-ca <PATH>` | `MCP_REMOTE_TLS_CA` | Path to a custom CA certificate bundle (PEM). |
 | `--strict-session` | `MCP_REMOTE_STRICT_SESSION` | Require stateful sessions; disable stateless fallback. |
-| `--oauth-token-url <URL>` | `MCP_REMOTE_OAUTH_TOKEN_URL` | OAuth 2.0 token endpoint; selects client-credentials proxy mode (see above). |
+| `--oauth-token-url <URL>` | `MCP_REMOTE_OAUTH_TOKEN_URL` | OAuth 2.0 token endpoint; selects client-credentials mode (see above). |
+| `--name <NAME>` | `HARNX_MCP_REMOTE_NAME` | Tool server name; required in shared NATS mode. |
+| `--mcp-stdio` | (None) | Run the stdio proxy instead of registering on NATS. |
+| `--enable-tool <GLOB>` | (None) | Repeatable. Publish only matching upstream tools. Shared NATS mode only. |

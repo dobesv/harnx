@@ -2,9 +2,13 @@
 use super::mutation_result::{diff_schema, DIFF_DESCRIPTION};
 use super::*;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ReadFileParams {
     pub path: String,
+    #[serde(default)]
+    pub on_overflow: Option<harnx_structure::overflow::OverflowMode>,
+    #[serde(default)]
+    pub language: Option<String>,
     #[serde(default)]
     pub offset: Option<usize>,
     #[serde(default)]
@@ -23,6 +27,23 @@ pub struct ReadFileParams {
     /// called from a bash script.
     #[serde(default)]
     pub line_numbers: Option<bool>,
+    #[serde(default)]
+    pub view: Option<ReadView>,
+    #[serde(default)]
+    pub select: Option<String>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub byte_offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[schemars(crate = "rmcp::schemars")]
+#[schemars(inline)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadView {
+    Content,
+    Outline,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -89,6 +110,8 @@ impl JsonSchema for ReadFileParams {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let path = generator.subschema_for::<String>();
+        let on_overflow = rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]});
+        let language = generator.subschema_for::<Option<String>>();
         let offset = generator.subschema_for::<Option<usize>>();
         let limit = generator.subschema_for::<Option<usize>>();
         let tail = generator.subschema_for::<Option<usize>>();
@@ -97,9 +120,15 @@ impl JsonSchema for ReadFileParams {
         let tail_lines = generator.subschema_for::<Option<usize>>();
         let max_output_bytes = generator.subschema_for::<Option<usize>>();
         let line_numbers = generator.subschema_for::<Option<bool>>();
+        let view = generator.subschema_for::<Option<ReadView>>();
+        let select = generator.subschema_for::<Option<String>>();
+        let max_depth = generator.subschema_for::<Option<usize>>();
+        let byte_offset = generator.subschema_for::<Option<usize>>();
         object_schema_with_desc(
             vec![
                 ("path", "Absolute path to the file to read. Prefer this tool over shell commands like sed, cat, head, tail for reading files. If the path is an image file (PNG/JPEG/GIF/WebP), it is returned as viewable image content.", path),
+                ("on_overflow", "Model-facing overflow policy: auto (default), head_tail or outline. Explicit selections disable auto; outline conflicts with them. Scripts keep source text.", on_overflow),
+                ("language", "Parser hint for outlines/overflow: markdown, rust, typescript, tsx, python, json or yaml. Also supports files with unknown extensions.", language),
                 ("offset", "Start reading at this line number (1-indexed). Use to read a specific line range instead of `sed -n 'N,Mp'`.", offset),
                 ("limit", "Maximum number of lines to return from offset. Combine with offset to read a range.", limit),
                 ("tail", "Return only the last N lines of the file. Can be combined with offset to tail from a starting line (skip to offset, then take the last N lines after it).", tail),
@@ -108,6 +137,10 @@ impl JsonSchema for ReadFileParams {
                 ("tail_lines", "Return only the last N lines. Prefer this over piping through tail.", tail_lines),
                 ("max_output_bytes", "Truncate output to at most this many bytes.", max_output_bytes),
                 ("line_numbers", "Prefix each line with its number. Defaults to true, and to false when called from a bash script.", line_numbers),
+                ("view", "content (default) or outline for Markdown, Rust, TypeScript/TSX, Python, JSON, YAML. Outline offset/limit page entries.", view),
+                ("select", "Read a section/definition by outline ID, qualified path or unique name. JSON/YAML use exact JSON Pointers: /key/0; YAML starts with /document_index. Empty string selects root. Escape ~ as ~0 and / as ~1; IDs disambiguate duplicate keys.", select),
+                ("max_depth", "Outline hierarchy depth, starting at 1. Omitted means all depths.", max_depth),
+                ("byte_offset", "Continue selected source at this UTF-8 byte offset, as reported by a truncated selection.", byte_offset),
             ],
             &["path"],
         )

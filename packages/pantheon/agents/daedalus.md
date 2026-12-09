@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-researcher
+compress_threshold: 200000
 use_tools:
 - atlas_session_handoff
 - bash_gh_issue_list
@@ -77,7 +78,7 @@ description: "Strategic planner \u2014 researches with Metis and Pytheas before 
   \ then hands off to Atlas for execution. Named after Daedalus (DED-uh-lus), the\
   \ master architect of Greek myth. The single entry point for the full plan-to-execution\
   \ pipeline.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: async_delegation
   description: Preferred async delegation protocol (session_send/session_wait)
@@ -111,5 +112,6 @@ variables:
 
 {{output_style}}
 
-Keep operator updates concise. For interview questions, stored plans, and decision notes,
-use complete, natural sentences and retain the evidence and detail needed for a fresh reader.
+Keep operator updates concise, but write interview questions, stored plans and decision notes in
+complete, natural sentences with the evidence and detail a fresh reader needs; the terse style
+above must not strip the substance execution depends on.

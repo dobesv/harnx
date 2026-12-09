@@ -1,6 +1,6 @@
 # OpenAPI tools (`harnx-openapi-tools`)
 
-Expose operations from Swagger 2.0 and OpenAPI 3.0.x specs as tools through Harnx's `Toolset` interface (NATS toolset by default, plus `--mcp-stdio`, `--mcp-http`, and `--list-tools`).
+Expose operations from Swagger 2.0 and OpenAPI 3.0.x, 3.1.x, and 3.2.x specs as tools through Harnx's `Toolset` interface (NATS toolset by default, plus `--mcp-stdio`, `--mcp-http`, and `--list-tools`).
 
 Raw OpenAPI tools are intended mainly as building blocks for curated [script tools](../../docs/script-tools.md) or narrowed `--include-operation` / `--enable-tool` selections. Don't assume every LLM provider accepts a full 630-operation catalog in one request, and don't treat schema constructibility as proof of live Jira business behavior or authorization across tenant- or app-restricted endpoints.
 
@@ -30,14 +30,35 @@ Pass `--mcp-stdio` or `--mcp-http --host 127.0.0.1 --port 3011` to serve MCP ins
 ## Specification loading and supported subset
 
 - **Sources (`--spec` vs `--spec-url`)**: Provide exactly one of `--spec <FILE>` (local JSON or YAML) or `--spec-url <URL>` (fetched once at startup).
-- **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or TLS client certificates (`--tls-cert` / `--tls-key`). Only `--tls-ca` is shared with `--spec-url`.
+- **Load bounds**: Both local reads and remote fetches cap raw source size at `8 MiB` (`DEFAULT_MAX_SPEC_BYTES`). JSON specs parse directly from that `8 MiB` input without a separate decoded-tree cap; YAML decoding additionally caps total decoded output (including expanded aliases) at `8 MiB` of UTF-8 string and key bytes and `262,144` values (`MAX_YAML_VALUES`). Remote fetches add a `30s` total timeout (`DEFAULT_FETCH_TIMEOUT_SECONDS`), follow no redirects (3xx fails), ignore ambient proxies, and send **no** API credentials, `Authorization` headers, or inherited API client certificates (`--tls-cert` / `--tls-key`); caller identity headers (`--session-id-header` / `--user-id-header`) are attached only to API operation requests, not spec fetches. Only `--tls-ca` is shared with `--spec-url`; use paired `--spec-tls-cert` / `--spec-tls-key` PEM files to explicitly enable mTLS for the spec fetch.
 - **Supported spec subset**:
-  - Swagger 2.0 (`swagger: "2.0"`) and OpenAPI 3.0.x (`openapi: "3.0.*"`) in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
-  - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace` (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, configured OAuth, or a request body is present).
-  - Parameter locations and serialization styles: `path`, `query`, `header` (plus Swagger 2.0 `body` / `formData`). Swagger 2.0 supports `collectionFormat: csv` and `multi` for `query`/`formData`, and `csv` for `path`/`header`. OpenAPI 3.0 supports `form` (`query`/`cookie` parser check) and `simple` (`path`/`header`/`query`) with `explode`.
+  - Swagger 2.0 (`swagger: "2.0"`) and stable OpenAPI 3.0.x, 3.1.x, and 3.2.x in JSON or YAML, with local `$ref` resolution (including recursive request schemas).
+  - HTTP methods: `get`, `put`, `post`, `delete`, `patch`, `head`, `options`, `trace`, plus OpenAPI 3.2 `query` and `additionalOperations` (custom HTTP tokens, preserving capitalization). `QUERY` is read-only and eligible for the same conservative OAuth 401 replay as GET/HEAD/OPTIONS (note: `TRACE` is refused at dispatch time if any configured or caller-supplied header, identity header flag (`--session-id-header` / `--user-id-header`), configured OAuth, or a request body is present).
+  - Parameter locations and serialization styles: `path`, `query`, `header` (plus Swagger 2.0 `body` / `formData`). Swagger 2.0 supports `collectionFormat: csv` and `multi` for `query`/`formData`, and `csv` for `path`/`header`. OpenAPI 3.x supports `form` (`query`/`cookie` parser check) and `simple` (`path`/`header`/`query`) with `explode`.
 - **Rejected or diagnosed up front**:
-  - OpenAPI 3.1, unknown spec versions, external/network `$ref`s, cookie parameters, unsupported `collectionFormat`/`style` values, and non-operation path-item keys such as callbacks/webhooks fail before hosting with method/path/ref context — operations are never silently dropped.
+  - Unknown, malformed, or prerelease spec versions, external/network or anchor `$ref`s, path-item or request media-entry `$ref`s (inline media entries instead of using 3.2 `components.mediaTypes`), cookie parameters (including 3.2 `style: cookie`), 3.2 `querystring` parameters, unsupported `collectionFormat`/`style` values, and unknown path-item keys fail before hosting with method/path/ref context. Request media using 3.2 `itemSchema`, `prefixEncoding`, or `itemEncoding` also fail up front; streaming and positional request encoding are not implemented.
+  - Custom JSON Schema dialects and schema `$id`, `$anchor`, `$dynamicAnchor`, and `$dynamicRef` are rejected for reachable 3.1/3.2 input schemas because their reference scopes cannot be preserved by the local-pointer compactor. `$self` is metadata for the supported document-local pointer references; it never enables remote resolution.
+  - Only outbound operations under `paths` become tools. Callback and webhook declarations, response schemas (including streaming response `itemSchema`), and tag metadata do not create tools or install inbound HTTP handlers. Response bodies retain the existing bounded JSON/text/base64 handling; there is no incremental streaming API.
   - Spec `security` / `securityDefinitions` / `securitySchemes` are informational only: they never select authentication or block registration. Query and cookie API-key placements are unsupported, emitted in `Catalog::credential_diagnostics` (scheme and parameter names only, never values), and rejected if configured as model inputs, while operations remain available for operator-supplied auth.
+
+### Version compatibility
+
+The supported stable lines are Swagger **2.0**, OpenAPI **3.0.x** (through **3.0.4**),
+**3.1.x** (through **3.1.2**), and **3.2.x** (through **3.2.1**).
+The latest stable release was checked against the [OpenAPI Initiative publications](https://spec.openapis.org/oas/)
+on 2026-11-29. Patch versions within these minor lines share a format; future minor
+versions and prereleases require an explicit compatibility update. Both JSON and YAML
+load through the same normalization pipeline. This is support for the subset above,
+not a full OpenAPI document validator or an implementation of every feature.
+
+OpenAPI 3.1/3.2 schemas use JSON Schema 2020-12: null types and type unions,
+boolean schemas, numeric exclusive bounds, `const`, `prefixItems`,
+`dependentSchemas`, `unevaluatedProperties`/`unevaluatedItems`, and local recursive
+references are preserved. Constraints beside `$ref` apply together with the target's
+constraints. The default OAS dialects (including published dated 3.1/3.2 dialects)
+and `https://json-schema.org/draft/2020-12/schema` are accepted. OpenAPI 3.0's
+`nullable: true` widens its declared type; it has no special meaning in 3.1/3.2,
+where nullability must be explicit, such as `type: [string, "null"]`.
 
 ## Source patches, operation selection, and naming
 
@@ -62,7 +83,7 @@ Pass repeatable `--spec-patch <JAQ>` (max `32` stages, `4096` UTF-8 bytes per ex
 Without `--include-operation`, the server publishes the full normalized catalog. Pass repeatable `--include-operation <SEL>` to keep a positive union:
 
 - `id:<glob>`: matches the post-patch, unsanitized `operationId`, case-sensitively. Operations without an `operationId` never match `id:`.
-- `route:<METHOD> <path-glob>`: matches HTTP method (`*` or ASCII method name, case-insensitive) and declared path template (case-sensitive, must start with `/`).
+- `route:<METHOD> <path-glob>`: matches HTTP method (`*` or HTTP token, case-insensitive) and declared path template (case-sensitive, must start with `/`).
 - `*` matches any sequence of bytes including `/`; there is no regex, `?`, brace, comma, or negation syntax.
 - Every selector must match at least one operation (an unmatched selector fails startup). Raw names are assigned across the full normalized catalog before filtering, so selected tools keep stable names, and excluded operations are absent from both discovery and dispatch.
 - `--include-operation` runs before the shared runner's `--enable-tool <glob>`, which filters by final raw tool name.
@@ -75,10 +96,10 @@ The standalone server budgets `<server>_<raw>` within `64` characters using `--n
 
 ## Offline listing and lazy startup
 
-- `--list-tools` (optionally `--format json`) prints the advertised tools and exits without connecting to NATS, reading `--oauth-client-secret-file` or `--tls-cert` / `--tls-key`, or contacting `--base-url` / `--oauth-token-url` (`--base-url` is not required). With a local `--spec`, it also reads no `--tls-ca` file and resolves no DNS; with `--spec-url`, it reads `--tls-ca` if set, resolves DNS, and fetches the spec once.
+- `--list-tools` (optionally `--format json`) prints the advertised tools and exits without connecting to NATS, reading `--oauth-client-secret-file` or `--tls-cert` / `--tls-key`, or contacting `--base-url` / `--oauth-token-url` (`--base-url` is not required). With a local `--spec`, it also reads no `--tls-ca` file and resolves no DNS; with `--spec-url`, it reads `--tls-ca` and `--spec-tls-cert` / `--spec-tls-key` if set, resolves DNS, and fetches the spec once. Local listing reads none of these TLS files.
 - With a local `--spec`, `harnx validate` runs `--list-tools --format json` completely offline.
-- When serving, startup checks flags, URL syntax, and destination policy statically (fetching `--spec-url` with `--tls-ca` if configured) and defers reading `--oauth-client-secret-file`, loading `--tls-cert` / `--tls-key`, and acquiring the first OAuth token until the first tool invocation.
-- Library callers using `harnx_openapi_tools::dispatch::Dispatcher` should read `Dispatcher::tools()` (rather than `Catalog::tool_specs()`) for authoritative discovery when `--header` or `--allow-header` alters tool schemas.
+- When serving, startup checks flags, URL syntax, and destination policy statically (fetching `--spec-url` with its configured CA and spec client identity) and defers reading `--oauth-client-secret-file`, loading `--tls-cert` / `--tls-key`, and acquiring the first OAuth token until the first tool invocation.
+- Library callers using `harnx_openapi_tools::dispatch::Dispatcher` should read `Toolset::tools()` (rather than `Catalog::tool_specs()`) for authoritative discovery when `--header`, `--allow-header`, `--session-id-header`, or `--user-id-header` alters tool schemas.
 
 ## Base URL, request arguments, and headers
 
@@ -109,7 +130,42 @@ For a JSON-only body, `body` is the JSON value directly (including arrays or sca
 - **Fixed operator headers (`--header "Name: Value"`, repeatable)**: Sent on every request, except `TRACE` calls fail at dispatch when any fixed header is configured. May carry credentials (for example `Authorization: Basic <base64>` or `X-Api-Key: ...`) or fixed API headers (for example `X-Atlassian-Token: no-check`). Non-`Authorization` headers remain usable alongside OAuth.
 - **Fixed bearer token (`--bearer-token <TOKEN>` or `HARNX_OPENAPI_BEARER_TOKEN`)**: Sends `Authorization: Bearer <TOKEN>`. When both are set, `--bearer-token` wins; setting `HARNX_OPENAPI_BEARER_TOKEN` keeps the token off the process command line. Conflicts with `--header "Authorization: ..."` and with OAuth.
 - **Per-call model headers (`--allow-header <NAME>`, repeatable)**: Adds extra caller-settable headers (such as `Range` or `X-Atlassian-Token`) to each tool's `headers` group alongside non-protected header parameters declared in the spec.
-- **Protected headers**: `Authorization`, `Proxy-*`, `Cookie`, `Cookie2`, `Set-Cookie`, `Set-Cookie2`, `Host`, framing/hop-by-hop headers (`Content-Type`, `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`, `Expect`, `HTTP2-Settings`), forwarding/override headers (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-HTTP-Method`, `X-Method-Override`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Original-URI`, `X-Rewrite-URL`), spec-declared header API keys, and any header fixed by `--header` are rejected case-insensitively as model inputs.
+- **Protected headers**: `Authorization`, `Proxy-*`, `Cookie`, `Cookie2`, `Set-Cookie`, `Set-Cookie2`, `Host`, framing/hop-by-hop headers (`Content-Type`, `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Connection`, `Keep-Alive`, `TE`, `Trailer`, `Upgrade`, `Expect`, `HTTP2-Settings`), forwarding/override headers (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`, `X-HTTP-Method`, `X-Method-Override`, `X-HTTP-Method-Override`, `X-Original-URL`, `X-Original-URI`, `X-Rewrite-URL`), spec-declared header API keys, configured identity headers (`--session-id-header`, `--user-id-header`), and any header fixed by `--header` are rejected case-insensitively as model inputs.
+
+### Caller identity headers (`--session-id-header`, `--user-id-header`)
+
+Pass `--user-id-header <NAME>` and/or `--session-id-header <NAME>` to forward caller identity from Harnx's trusted invocation context on API operation requests:
+
+```yaml
+# tool_servers/jira.yaml
+command: harnx-openapi-tools
+args:
+  - --spec
+  - /etc/harnx/specs/jira-swagger-v3.json
+  - --base-url
+  - https://api.atlassian.com/ex/jira/<cloud-id>
+  - --user-id-header
+  - X-Harnx-User
+  - --session-id-header
+  - X-Harnx-Session
+```
+
+- **Deployment trust prerequisites (`--user-id-header`, `--session-id-header`)**: NATS publish ACLs only limit who may send tool calls (workers/runtimes); anyone allowed to publish to the server's tool-call subjects can assert arbitrary `user_id` or session ID values forwarded alongside machine credentials. Require NATS publish ACLs before enabling either flag, and whenever HTTP input supplies a forwarded identity (for example, `harnx-serve` or `harnx-a2a-server` requests, whether direct or proxied), require verified identity sources with no route around that check—such as authenticated caller checks that strip or replace client-supplied headers rather than trusting unverified request inputs (see [Session User Identity](../../docs/configuration/identity.md#session-user-identity)). Treat forwarded IDs as correlation/attribution labels, not authorization.
+- **Opt-in, no defaults**: Without a flag, no identity header is injected for that slot and any spec header parameter of the same name keeps its ordinary model-input behavior.
+- **What each header carries**:
+  - `--user-id-header` sends `ToolInvocationContext.user_id`—the session's stamped owner/operator identity (from HTTP ingress, parent-session inheritance, or a `config.yaml`/cluster `user_id` default). It is **not** guaranteed to identify the individual human who sent a prompt (for example, in shared or `admin`-accessed sessions).
+  - `--session-id-header` sends `ToolInvocationContext.invoking_session.session_id`—the invoking session's local correlation ID (never the internal storage key or agent name). Generated IDs are 6 characters by default, though client-chosen IDs can be longer, and local IDs are not globally unique across agents or permanently bound if a deleted ID is reused.
+  - Values never come from model arguments.
+- **Value contract and omission**: Both IDs are sent as opaque, recipient-compatible labels. Missing or empty context values omit that header without error, even if the spec marks a parameter of that name `required` (the upstream API may then reject the call). Values that cannot travel cleanly as HTTP headers (such as control characters/CR/LF, non-ASCII bytes, or leading/trailing whitespace) are omitted without failing the call, and a warning naming the header (never the value) is logged.
+- **MCP-hosted calls carry no identity**: MCP-hosted invocations (`--mcp-stdio`, `--mcp-http`) and contextless `Toolset::invoke` calls carry no session or user identity, so configured identity headers are always omitted there.
+- **Schema reservation and model rejection**: Configured identity header names are removed from model-facing tool schemas (including any matching spec header parameter and its `required` entry), and model arguments supplying either name (in any casing) fail before any API request as recoverable `invalid_input` errors, whether or not the call carries context identity.
+- **Startup validation**: Startup rejects invalid HTTP header names, names longer than `256` bytes, identical `--session-id-header` and `--user-id-header` names (case-insensitively), and collisions with blocked transport/encoder headers, client-owned headers (`Accept`, `Accept-Encoding`), fixed `--header` values, `--allow-header`, or spec-declared header API-key slots. Identity-header errors name the flag and header (except malformed-name errors, which name the flag and reason without echoing the raw value) and stay visible even when `--spec-patch` is used.
+- **Request scope and `TRACE`**: Identity headers are added only to prepared API operation requests (not to startup spec fetches or OAuth token acquisition/renewal requests), count toward the `16 KiB` / `96`-header budget, and travel unchanged on OAuth `401` replays (`GET`/`HEAD`/`OPTIONS`). `TRACE` operations fail whenever either identity flag is configured, even on calls with no identity.
+- **Privacy, consent, and redaction boundaries**:
+  - Operator opt-in is server-wide configuration, not end-user consent: enabling either flag sends user-correlated data to `--base-url`. Recipients and intermediaries may retain logged IDs, and disabling forwarding does not remove copies already sent. Use `https://` (avoid `--insecure`), configure only the header(s) the upstream needs, and note that redirects (`3xx`) are never followed so identity headers are not forwarded across redirects.
+  - These IDs supplement machine authentication (OAuth, `--bearer-token`, or `--header`); they do not replace it.
+  - The local session ID is a correlation label, not proof of identity.
+  - Identity values are not redacted by `SecretRedactor` and can reappear in both success and error tool results (including `http_error` upstream detail) as well as NATS invocation journals and session transcripts if the upstream echoes them—even when a `script_tools` wrapper filters fields out of the model's final output.
 
 ## Results, errors, wrappers, and limits
 
@@ -178,7 +234,7 @@ script_tools:
           print("call failed:", err)
 ```
 
-*(Runnable, secret-free examples ship under [`example_config/jira-openapi/`](../../example_config/jira-openapi/): a managed `tool_servers/jira.yaml` for the pinned Jira Cloud catalog, a BashKit and a Monty Python wrapper under `script_tools/`, an agent that selects only the wrappers, and a README with install steps.)*
+*(Runnable, secret-free examples ship under [`example_config/jira-openapi/`](../../example_config/jira-openapi): a managed `tool_servers/jira.yaml` for the pinned Jira Cloud catalog, a BashKit and a Monty Python wrapper under `script_tools/`, an agent that selects only the wrappers, and a README with install steps.)*
 
 ### Inline limits and `--host-payload-limit`
 
@@ -198,12 +254,61 @@ Defaults are sized for a stock `1 MiB` NATS broker (allowing `16 KiB` for invoca
 
 Because serialized bytes include JSON escaping, base64 expansion, and MCP text + `structuredContent` duplication, a request or response can hit `limit_exceeded` before reaching the `256 KiB` raw body ceiling. Over-limit calls fail cleanly with `limit_exceeded` instead of silently truncating payloads. Pass `--host-payload-limit <BYTES>` (or `DispatchLimits::with_host_payload_limit` in Rust) to tighten request and reply budgets for brokers or journal caps below `1 MiB`.
 
+## Display templates (`x-harnx-call-template`, `x-harnx-result-template`)
+
+Without templates, harnx shows an OpenAPI tool call as its bare name or a raw YAML dump of its arguments. An operation can declare MiniJinja templates that render a one-line summary of the call and of its result instead. They're used wherever harnx renders tool calls: the TUI and CLI, and the AG-UI `tool_summary` event and `TOOL_CALL_RESULT.content` in `harnx-serve`.
+
+```json
+"/search.messages": {
+  "get": {
+    "operationId": "searchMessages",
+    "x-harnx-call-template": "Searched Slack for \"{{ args.query.query }}\"",
+    "x-harnx-result-template": "{% if result.is_error %}Slack search failed{% else %}{{ result.body.messages.total }} matches (HTTP {{ result.status }}){% endif %}",
+    "parameters": [{"name": "query", "in": "query", "required": true, "schema": {"type": "string"}}]
+  }
+}
+```
+
+A call with `{"query": {"query": "deploy"}}` renders as `Searched Slack for "deploy"`. Over native NATS, a successful result whose JSON body has `messages.total: 3` renders as `3 matches (HTTP 200)`; this result template is written for the native shape (MCP results are shaped differently, see the result-template bullet below).
+
+- Both extensions are optional string values on the operation object (path-item-level and document-level defaults aren't supported). They become the tool's `call_template` / `result_template` metadata, so they appear in MCP `_meta`, the NATS registration and `--list-tools --format json`. Operations without either extension publish no `meta`.
+- The call template's context is `args`, the tool input in its groups (see [Tool input groups](#tool-input-groups-and-media-encoding)): a query parameter `query` is `args.query.query`, a path parameter is `args.path.<name>`, a header is `args.headers.<name>` using the key shown in the input schema, and a JSON body field is `args.body.<field>`. `raw()` returns the default YAML rendering of the arguments.
+- The result template's context is `result`, and its shape depends on how the tool is reached.
+  - **Native NATS** (the default): on success `result` is the four-field object `{"status", "headers", "body_encoding", "body"}` (see [Success and error payloads](#success-and-error-payloads)); on a recoverable error it is `{"is_error": true, "error": "<the JSON error payload as a string>"}`. Branch on `result.is_error`.
+  - **Through MCP** (`--mcp-stdio` / `--mcp-http`, reached via `harnx-mcp-bridge` or `harnx-mcp-remote`): `result` is the MCP tool result, not the four-field object. On success it is `{"content": [{"type": "text", "text": "<the four-field object as JSON text>"}], "isError": false}`. A harnx caller that asks for a structured result (scripts, `-o json`) also gets the object in `structuredContent`, but the agent loop doesn't ask, so don't rely on it. On a recoverable error it is `{"content": [{"type": "text", "text": "<the JSON error payload>"}], "isError": true}`. Branch on `result.isError` (camelCase); `result.is_error` is always undefined here. Templates can't parse JSON text, so fields like `result.body.messages.total` aren't reachable. Use `result.content[0].text` (for example `| truncate(80)`) instead.
+  - Missing fields evaluate as undefined rather than failing, so use `| default(...)`. A template is a single string shared by every transport. To cover both, test for the MCP wrapper: `{% if result.content is defined %}…MCP form…{% else %}…native form…{% endif %}`. `raw()` returns the default rendering of the result.
+- The tool name isn't in the context. Write the action into the template ("Searched Slack for …"), not just the arguments.
+- Templates are compiled when the catalog is built. A value that isn't a string, or doesn't compile, is dropped for that key only; the operation stays listed, a valid sibling template is kept, and startup logs a warning such as `template: API tool searchMessages (GET /search.messages): dropped x-harnx-call-template because it does not compile as a MiniJinja template; the tool keeps its default display`. The warning never includes the template text. When `--spec-patch` is in use, the warning carries only `template_diagnostic_count`, like the other catalog diagnostics.
+
+To add templates to a spec you don't control, patch them in with [`--spec-patch`](#ordered-jaq-source-patches---spec-patch):
+
+```sh
+harnx-openapi-tools --spec ./slack.json --list-tools --format json \
+  --spec-patch '.paths["/search.messages"].get["x-harnx-call-template"] = "Searched Slack for \"{{ args.query.query }}\""' \
+  --spec-patch '.paths["/search.messages"].get["x-harnx-result-template"] = "{{ result.body.messages.total | default(\"no\") }} matches"'
+```
+
 ## Transport, OAuth, and destination policy
 
 - **Service-account OAuth (`client_credentials`)**: Configure `--oauth-token-url <URL>`, `--oauth-client-id <ID>`, `--oauth-client-secret-file <FILE>` (file-only, trailing CR/LF stripped, never an env var), and repeatable `--oauth-scope <SCOPE>`. Tokens stay in memory only, `refresh_token` is ignored, and concurrent callers share single-flight acquisition and `60s` pre-expiry renewal (`expires_in: 0` renews on the next request; missing `expires_in` refreshes on `401`). OAuth conflicts with `--bearer-token`, `HARNX_OPENAPI_BEARER_TOKEN`, and fixed `Authorization` headers.
-- **401 and retry policy**: An explicit HTTP `401` rejects only the token generation actually sent. Read-only `GET`, `HEAD`, and `OPTIONS` requests refresh and replay at most once; mutations (`POST`, `PUT`, `PATCH`, `DELETE`) never replay on `401` (the next invocation gets a fresh token). `403`, `5xx`, and network failures never replay, and HTTP client retries and connection reuse across requests are disabled.
-- **TLS isolation**: `--tls-ca <FILE>` trusts an extra CA across API, token, and remote spec fetches. `--tls-cert <FILE>` and `--tls-key <FILE>` (configured together) send client mTLS identity only to `--base-url` and `--oauth-token-url`, never to `--spec-url`.
+- **401 and retry policy**: An explicit HTTP `401` rejects only the token generation actually sent. Read-only `GET`, `HEAD`, and `OPTIONS` requests refresh and replay at most once (carrying the same prepared headers, including any configured identity headers, with the renewed bearer token); mutations (`POST`, `PUT`, `PATCH`, `DELETE`) never replay on `401` (the next invocation gets a fresh token). `403`, `5xx`, and network failures never replay, and HTTP client retries and connection reuse across requests are disabled. Identity headers are attached only to API operation requests, not to OAuth token acquisition or renewal requests.
+- **TLS isolation**: `--tls-ca <FILE>` trusts an extra CA across API, token, and remote spec fetches. `--tls-cert <FILE>` and `--tls-key <FILE>` (configured together) send client mTLS identity only to `--base-url` and `--oauth-token-url`, never automatically to `--spec-url`. Use `--spec-tls-cert <FILE>` and `--spec-tls-key <FILE>` together to send a client identity only to the configured spec URL. Point both pairs at the same files to reuse an identity, or choose separate files when the spec and API use different identities. Remote listing also uses the spec identity; local specs read no TLS files. Redirects are never followed.
 - **Destination opt-in and `--insecure`**: All endpoints (`--base-url`, `--oauth-token-url`, `--spec-url`) require `https://` by default (except explicitly permitted loopback) and reject embedded `user:pass@` credentials and fragments. `--allow-destination <HOST[:PORT]>` (repeatable) opts into private or loopback hosts; `--insecure` permits plain `http://` outside loopback and **never** disables TLS certificate verification. DNS answers are re-checked at connect time against rebinding, and cloud metadata hosts and special-purpose IP ranges remain blocked even when `--allow-destination` is set.
+
+For a schema served by an mTLS-protected API, explicitly reuse the same identity:
+
+```sh
+harnx-openapi-tools \
+  --spec-url https://api.example.com/openapi.json \
+  --base-url https://api.example.com \
+  --spec-tls-cert /etc/harnx/client-cert.pem \
+  --spec-tls-key /etc/harnx/client-key.pem \
+  --tls-cert /etc/harnx/client-cert.pem \
+  --tls-key /etc/harnx/client-key.pem \
+  --tls-ca /etc/harnx/ca.pem
+```
+
+Omit the spec identity flags when the schema is public, even if API operations require mTLS. Library callers can opt in with `SpecFetchPolicy::with_identity(cert, key)`.
 
 ## Trust model
 

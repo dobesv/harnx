@@ -15,7 +15,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum SpecError {
     /// The document uses a feature this crate deliberately does not support
-    /// (OpenAPI 3.1, external references, callbacks, unsupported parameter
+    /// (custom schema dialects, external references, unsupported parameter
     /// serialization, cookie parameters, ...).
     #[error("unsupported specification at {context}: {message}")]
     Unsupported { context: String, message: String },

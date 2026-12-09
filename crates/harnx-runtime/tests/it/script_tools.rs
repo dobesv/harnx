@@ -173,6 +173,7 @@ fn python_tool(name: &str, body: &str, tools: Value) -> Value {
 }
 
 mod python;
+mod results;
 
 /// Config with seeded base-tool declarations, an agent, optional middleware
 /// entries and one or more script tool definitions.

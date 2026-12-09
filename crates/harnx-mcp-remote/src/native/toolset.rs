@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 mod completion;
 mod connect;
+pub(crate) mod json_redaction;
 mod management;
-mod transport;
+pub(crate) mod transport;
 mod upstream;
 
 fn recoverable(error: impl std::fmt::Display) -> ToolInvokeError {

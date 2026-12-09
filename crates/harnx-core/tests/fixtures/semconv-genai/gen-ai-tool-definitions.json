@@ -1,0 +1,107 @@
+{
+    "$defs": {
+        "FunctionToolDefinition": {
+            "additionalProperties": true,
+            "description": "Represents a tool definition in the form of a function.",
+            "properties": {
+                "type": {
+                    "const": "function",
+                    "description": "The type of the tool.",
+                    "title": "Type",
+                    "type": "string"
+                },
+                "name": {
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "description": "The name of the tool.",
+                    "title": "Name"
+                },
+                "description": {
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "description": "The description of the tool.",
+                    "title": "Description"
+                },
+                "parameters": {
+                    "anyOf": [
+                        {
+                            "$ref": "http://json-schema.org/draft-07/schema#"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "description": "JSON Schema document describing the parameters accepted by the tool. The value MUST conform to JSON Schema draft-07.",
+                    "title": "Parameters"
+                }
+            },
+            "required": [
+                "type"
+            ],
+            "title": "FunctionToolDefinition",
+            "type": "object"
+        },
+        "GenericToolDefinition": {
+            "additionalProperties": true,
+            "description": "Fallback for consumers when a tool definition has a `type` not defined by\nthis version of semantic conventions (such as a provider-specific built-in\ntool or a tool type added in a newer version).",
+            "properties": {
+                "type": {
+                    "description": "The type of the tool. When recording a provider-specific tool definition, it is RECOMMENDED to prefix the value with `gen_ai.provider.name` (for example `anthropic.web_search_20250305`) to avoid name collisions with current or future tool types defined by semantic conventions.",
+                    "not": {
+                        "enum": [
+                            "function"
+                        ]
+                    },
+                    "title": "Type",
+                    "type": "string"
+                },
+                "name": {
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ],
+                    "default": null,
+                    "description": "The name of the tool.",
+                    "title": "Name"
+                }
+            },
+            "required": [
+                "type"
+            ],
+            "title": "GenericToolDefinition",
+            "type": "object"
+        }
+    },
+    "description": "Represents the list of tool definitions available to the GenAI agent or model.",
+    "items": {
+        "anyOf": [
+            {
+                "$ref": "#/$defs/FunctionToolDefinition"
+            },
+            {
+                "$ref": "#/$defs/GenericToolDefinition"
+            }
+        ]
+    },
+    "title": "ToolDefinitions",
+    "type": "array"
+}

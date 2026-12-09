@@ -8,7 +8,8 @@ use anyhow::Result;
 use harnx_core::agent_config::AgentConfig;
 use harnx_core::model::Model;
 use harnx_core::session::COMPRESS_THRESHOLD_MODEL_LIMIT_PERCENT;
-use harnx_core::text::{estimate_token_length, strip_think_tag};
+use harnx_core::text::{estimate_context_token_length, strip_think_tag};
+use harnx_engine::chat_completions::{with_trace_input, TraceInput};
 
 /// Covers message framing and small provider/retry additions, not exact tokenization.
 const REQUEST_OVERHEAD: usize = 1024;
@@ -35,19 +36,21 @@ fn request_messages(
     Ok(messages)
 }
 
+/// The request and what its chat span may record of it.
 fn prepare_request(
     input: &mut Input,
     config: &GlobalConfig,
     model: &Model,
     transcript: &Transcript,
-) -> Result<ChatCompletionsData> {
+) -> Result<(ChatCompletionsData, TraceInput)> {
     let stream = crate::config::input::stream(input, config);
     let functions = config.read().select_tools(input.agent());
     input.resolved_tools = functions.clone();
+    let functions = functions.map(|tools| harnx_core::tool_prompt::model_tools(&tools));
     input.set_text(String::new());
     let base = request_messages(input, config, model)?;
     let definitions = functions.as_ref().map_or(0, |tools| {
-        estimate_token_length(&serde_json::to_string(tools).unwrap_or_default())
+        estimate_context_token_length(&serde_json::to_string(tools).unwrap_or_default())
     });
     let overhead = REQUEST_OVERHEAD.saturating_add(definitions);
     let limit = input_budget(model);
@@ -76,17 +79,37 @@ fn prepare_request(
         }
         text = reduced;
     };
+    let traced = transcript.traced_for_capture(budget, &text);
+    let trace = trace_input(input, config, model, traced, &text)?;
     // Compaction owns size reduction. In the irreducible configuration case,
     // send the minimum request instead of failing the ordinary input-size guard.
     // All content is flattened text; don't re-expand archived image attachments.
-    Ok(ChatCompletionsData {
+    let data = ChatCompletionsData {
         messages,
         temperature: input.agent().temperature(),
         top_p: input.agent().top_p(),
         functions,
         stream,
         attachments_dir: None,
-    })
+    };
+    Ok((data, trace))
+}
+
+/// The request's messages rebuilt around `traced` instead of the sent `text`.
+fn trace_input(
+    input: &mut Input,
+    config: &GlobalConfig,
+    model: &Model,
+    traced: Option<String>,
+    text: &str,
+) -> Result<TraceInput> {
+    let Some(traced) = traced else {
+        return Ok(TraceInput::Withheld);
+    };
+    input.set_text(traced.clone());
+    let messages = request_messages(input, config, model);
+    input.set_text(text.to_owned());
+    Ok(TraceInput::Messages(messages?))
 }
 
 pub(crate) async fn fetch_summary(
@@ -98,19 +121,22 @@ pub(crate) async fn fetch_summary(
     let mut input = Input::new(String::new(), (String::new(), vec![]), agent);
     input.with_session = false;
     input.with_agent = true;
-    let (text, _, _, _) = crate::client::retry::call_with_retry_and_fallback_custom(
+    let call = crate::client::retry::call_with_retry_and_fallback_custom(
         &mut input,
         config,
         crate::utils::create_abort_signal(),
         move |input, client, config, abort| {
             let transcript = transcript.clone();
             Box::pin(async move {
-                let data = prepare_request(input, config, client.model(), &transcript)?;
-                CompletionCall::new(input, client, config)
-                    .send(data, abort)
-                    .await
+                let (data, trace) = prepare_request(input, config, client.model(), &transcript)?;
+                let send = CompletionCall::new(input, client, config).send(data, abort);
+                with_trace_input(trace, send).await
             })
         },
+    );
+    let (text, _, _, _) = harnx_engine::llm_call::with_purpose(
+        harnx_engine::llm_call::LlmCallPurpose::COMPACTION,
+        call,
     )
     .await?;
     Ok(strip_think_tag(&text).into_owned())

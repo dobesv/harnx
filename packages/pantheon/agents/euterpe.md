@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -27,8 +28,11 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Coding conventions specialist — validates adherence to project patterns, naming conventions, file organization, import ordering, type safety, and documentation standards. Named after Euterpe (yoo-TUR-pee), the Muse of music and harmony.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -65,3 +69,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

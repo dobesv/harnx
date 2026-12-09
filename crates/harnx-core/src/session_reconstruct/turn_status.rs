@@ -106,30 +106,7 @@ fn is_queued_user_message(entry: &SessionLogEntry) -> bool {
 /// has a turn in flight. A user message whose id already appeared earlier in
 /// `entries` is such a copy; messages without an id always count.
 pub fn latest_prompt_seq(entries: &[(u64, SessionLogEntry)]) -> Option<u64> {
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut latest = None;
-    for (seq, entry) in entries {
-        let SessionLogEntry::Message {
-            id, role, content, ..
-        } = entry
-        else {
-            continue;
-        };
-        // Skip timing notices — use shared classifier to ensure only valid notices skipped
-        if crate::timing_identity::is_timing_notice(&content.to_text()) {
-            continue;
-        }
-        // Runtime notes and hook-added context are context, not prompts:
-        // they never hold pending work.
-        if crate::runtime_note::is_runtime_context_id(id.as_deref()) {
-            continue;
-        }
-        let is_copy = id.as_deref().is_some_and(|id| !seen_ids.insert(id));
-        if role.is_user() && !is_copy {
-            latest = Some(*seq);
-        }
-    }
-    latest
+    super::turn_metadata::latest_prompt(entries)
 }
 
 /// Whether a durable terminal entry covers the prompt at `prompt_seq`.
@@ -143,11 +120,7 @@ pub fn prompt_terminal_entry(
     entries: &[(u64, SessionLogEntry)],
     prompt_seq: u64,
 ) -> Option<&(u64, SessionLogEntry)> {
-    entries.iter().find(|(seq, entry)| match entry {
-        SessionLogEntry::TurnEnd { through_seq, .. } => *through_seq >= prompt_seq,
-        SessionLogEntry::Error { .. } | SessionLogEntry::Cancel { .. } => *seq > prompt_seq,
-        _ => false,
-    })
+    super::turn_metadata::covering_terminal(entries, prompt_seq)
 }
 
 /// Newest unanswered prompt, excluding retracted input and compaction copies.
@@ -239,6 +212,7 @@ mod tests {
     }
     fn turn_end(through_seq: u64) -> SessionLogEntry {
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq,
             fence_token: 0,
             timestamp: None,

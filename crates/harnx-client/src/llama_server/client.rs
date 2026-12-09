@@ -298,6 +298,10 @@ impl crate::Client for crate::LlamaServerClient {
         &self.config.name
     }
 
+    fn provider_name(&self) -> Option<&'static str> {
+        Some(crate::semconv_provider_name(Self::NAME))
+    }
+
     fn model(&self) -> &Model {
         &self.model
     }
@@ -471,6 +475,7 @@ mod tests {
             temperature: None,
             top_p: None,
             functions: Some(vec![ToolDeclaration {
+                prompt: None,
                 name: "get_weather".to_string(),
                 description: "Get weather".to_string(),
                 parameters: JsonSchema::default(),

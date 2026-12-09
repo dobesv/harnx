@@ -230,13 +230,13 @@ async fn create_backing_session(
     .await
     .context("failed to create tool reservation backing session")?;
     // Direct subagent calls append progress to their caller's transcript.
-    // No prompt has created that stream for an idle reservation session.
+    // No prompt has created that log for an idle reservation session.
     crate::nats_session_log::NatsSessionLog::new_with_replicas(
         session.jetstream().clone(),
         session.storage_key(),
         replicas,
     )
-    .last_entry_async()
+    .ensure_log_async()
     .await
     .context("failed to create tool reservation backing transcript")?;
     Ok((session, client, subject))

@@ -211,7 +211,7 @@ fn middleware_shipped_documentation_matches_executed_agents() {
         shipped
     );
     assert_eq!(
-        documented_middleware("docs/agent-guide.md"),
+        documented_middleware("docs/agents/hooks-and-middleware.md"),
         vec![shipped[1].clone()]
     );
 }

@@ -1,4 +1,7 @@
 //! Exercise durable acknowledgement recovery without relying on a slow CI runner.
+#[path = "ack_recovery/observed_legacy.rs"]
+mod observed_legacy;
+
 use super::*;
 use futures_util::StreamExt;
 use harnx_runtime::nats_worker::{
@@ -544,6 +547,7 @@ async fn setup_terminal_fixture() -> Result<(Fixture, ApprovalRef, async_nats::S
     fixture
         .backend
         .append_event(&SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: root,
             fence_token: 1,
             timestamp: None,

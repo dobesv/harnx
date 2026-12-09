@@ -55,7 +55,11 @@ impl TuiTestHarness {
         Self::with_config_and_size(config, 80, 24).await
     }
 
-    async fn with_config_and_size(config: GlobalConfig, width: u16, height: u16) -> Self {
+    pub(crate) async fn with_config_and_size(
+        config: GlobalConfig,
+        width: u16,
+        height: u16,
+    ) -> Self {
         let tui = Tui::init(&config).await.unwrap();
 
         let backend = TestBackend::new(width, height);

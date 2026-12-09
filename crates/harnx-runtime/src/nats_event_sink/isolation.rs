@@ -21,6 +21,7 @@ use std::sync::{
 pub struct LiveEventState {
     attached: Arc<RwLock<Attachment>>,
     cancel_seq: Arc<AtomicU64>,
+    terminal_seq: Arc<AtomicU64>,
 }
 
 /// Per-attachment state, distinct from the cancel fence: a `fork` always
@@ -46,6 +47,7 @@ impl LiveEventState {
         Self {
             attached: Default::default(),
             cancel_seq: Arc::clone(&self.cancel_seq),
+            terminal_seq: Default::default(),
         }
     }
 
@@ -68,15 +70,34 @@ impl LiveEventState {
     pub fn accept_interrupt(&self, cancel_seq: u64) {
         self.cancel_seq.fetch_max(cancel_seq, Ordering::Relaxed);
     }
+    /// Fence the watched turn at its first physical terminal row. A later
+    /// queued prompt may produce output stamped exactly at this boundary.
+    pub fn accept_terminal(&self, terminal_seq: u64) {
+        if terminal_seq > 0 {
+            let _ = self.terminal_seq.compare_exchange(
+                0,
+                terminal_seq,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
 
     /// Whether an advisory should be rendered: its `after_seq` must clear
     /// both the client's last-applied durable sequence and the latest
     /// accepted interrupt. A retired attachment renders nothing at all.
     pub fn should_render(&self, envelope: &AdvisoryEnvelope, last_durable_seq: u64) -> bool {
+        self.should_render_after(envelope.after_seq, last_durable_seq)
+    }
+
+    /// Recheck a mapped envelope when an output owner starts delivering it.
+    /// Discovery progress is not a delivery fence.
+    pub fn should_render_after(&self, after_seq: u64, delivered_seq: u64) -> bool {
         if self.attached.read().retired {
             return false;
         }
-        let fence = last_durable_seq.max(self.cancel_seq.load(Ordering::Relaxed));
-        envelope.after_seq >= fence
+        let terminal = self.terminal_seq.load(Ordering::Relaxed);
+        after_seq >= delivered_seq.max(self.cancel_seq.load(Ordering::Relaxed))
+            && (terminal == 0 || after_seq < terminal)
     }
 }

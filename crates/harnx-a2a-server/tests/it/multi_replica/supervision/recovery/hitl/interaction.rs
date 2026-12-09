@@ -77,7 +77,7 @@ pub(super) async fn assert_completed(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_interaction_restart_parked_reply_on_new_replica() -> Result<()> {
     let (t, session, before) = start_ready(Script::ConfirmTool).await?;
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     assert_readonly_inspection(&t, &session, before.revision)
         .await
         .with_context(|| t.h.logs.text())?;
@@ -126,7 +126,7 @@ async fn recovery_interaction_response_committed_before_follower_attach() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_interaction_external_response_is_picked_up_without_http() -> Result<()> {
     let (t, session, before) = start_ready(Script::ConfirmTool).await?;
-    t.a.backend.runner.shutdown().await;
+    shutdown_parked_owner(&t, &session).await?;
     let request = pending(&t, &session).await?;
     let outcome = session
         .decide_interaction(

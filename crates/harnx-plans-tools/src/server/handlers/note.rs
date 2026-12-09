@@ -76,16 +76,16 @@ pub(crate) async fn add(
         match create_document(context.store, &url, &serialized).await {
             Ok(_) => {
                 let path = format!("{url}.md");
-                let diff = diff_text(DiffText {
+                let summary = change_summary(DocumentChange {
                     before: "",
                     after: &serialized,
                     path: &path,
                 });
                 context.touch(&plan).await;
-                return result_with_diff_and_resources(
-                    DiffResult {
+                return result_with_change_and_resources(
+                    ChangeResult {
                         message: format!("added note {url} to plan {plan}"),
-                        diff,
+                        summary,
                     },
                     item_resources(&plan, &url, "note", &note_label(&document, &url)),
                 );
@@ -157,16 +157,16 @@ pub(crate) async fn update(
     .map_err(map_internal)?;
     let note = parse_note(&stored.content).map_err(map_internal)?;
     let path = format!("{url}.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: &before_body,
         after: &note.body,
         path: &path,
     });
     context.touch(&plan).await;
-    result_with_diff_and_resources(
-        DiffResult {
-            message: format!("updated note {url}"),
-            diff,
+    result_with_change_and_resources(
+        ChangeResult {
+            message: format!("updated note {url} (revision {})", stored.revision),
+            summary,
         },
         item_resources(&plan, &url, "note", &note_label(&note, &url)),
     )
@@ -201,15 +201,15 @@ pub(crate) async fn delete(
         .map_err(map_internal)?
         .ok_or_else(|| ErrorData::invalid_params(format!("note not found: {url}"), None))?;
     let path = format!("{url}.md");
-    let diff = diff_text(DiffText {
+    let summary = change_summary(DocumentChange {
         before: &content,
         after: "",
         path: &path,
     });
     context.touch(&plan).await;
-    result_with_diff(DiffResult {
+    result_with_change(ChangeResult {
         message: format!("deleted note {url}"),
-        diff,
+        summary,
     })
 }
 

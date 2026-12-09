@@ -1,0 +1,232 @@
+# NATS implementation pitfalls
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Classify broker errors, read leaders, and update consumers or routing.
+
+### Error classification through typed causes, not strings
+
+When classifying broker/JetStream errors (such as size limits), use typed downcasts
+against async-nats 0.51 error causes rather than string matching. String matching on
+error messages creates false positives: permission-denied or connection errors may
+contain words like "size" or "exceeded" without actually being size limits.
+
+Pattern (`is_size_error` in `crates/harnx-toolset-server/src/reply_limits.rs`):
+```rust
+error.chain().any(|cause| {
+    cause
+        .downcast_ref::<jetstream::Error>()
+        .is_some_and(|e| e.kind() == jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+        || cause
+            .downcast_ref::<jetstream::context::PublishError>()
+            .is_some_and(|e| {
+                e.kind() == jetstream::context::PublishErrorKind::MaxPayloadExceeded
+            })
+        || cause
+            .downcast_ref::<async_nats::PublishError>()
+            .is_some_and(|e| {
+                e.kind() == async_nats::client::PublishErrorKind::MaxPayloadExceeded
+            })
+})
+```
+
+Test coverage at `reply_limits.rs:tests::size_words_are_not_a_size_error` explicitly verifies
+negative cases. Same pattern applies to any error-classification logic that needs to
+distinguish genuine protocol conditions from incidental message content.
+
+The downcast only works while the typed cause survives the layers that wrap it. An
+append failure surfaced through a fresh `anyhow::bail!` or `map_err` without chaining the
+original error leaves `is_size_error` nothing to downcast, so a permanent size rejection
+silently re-enters the ten-delivery retry budget. Session-log appends must chain their
+source error: `config/session_persistence/append_status.rs` keeps the first append cause
+across a batch, and `require_authoritative_appends` adds operation context with
+`.with_context`, never `bail!`. Regression coverage:
+`tests/it/nats_worker/activation_size_failure.rs`.
+
+async-nats 0.51's own wrappers sometimes destroy the typed cause before it reaches you.
+`ObjectStore::put` stringifies its chunk and metadata publish errors (`PutError` carries
+the message as its source, no inner `jetstream::Error` to downcast), so for a publish
+failure the surviving fallback signal is the client's `connection_state() != Connected`.
+`PutErrorKind::PurgeOldChunks` is the exception: it keeps a typed `PurgeError` source, and
+it only fires after the new version's metadata has been acknowledged — treat it as a
+committed version with a failed old-chunk cleanup, not as a publish failure (see
+`committed_after_failed_cleanup` in `crates/harnx-blob-store/src/media.rs`).
+Bucket-ensure round trips after connect surface the
+inner error wrapped in an outer typed kind instead (`context::RequestError` with
+`TimedOut`/`NoResponders`, or `GetStreamError`/`CreateStreamError`/`LastRawMessageError`
+kinds such as JetStream `CLUSTER_NOT_AVAILABLE`/`STREAM_OFFLINE`). Classify on those
+outer kinds, never on the message text: `is_nats_unavailable` in
+`crates/harnx-serve/src/nats_access.rs` is the reference implementation, and
+`nats_access_tests.rs` builds its fixtures from real error values (deserialized API
+payloads wrapped in async-nats's own constructors, live no-responders chains) rather than
+hand-built strings. Post-connect KV writes surface the same way: `kv::Store::create`
+and `update` wrap a stalled or dying broker in typed `CreateError`/`UpdateError`/
+`PublishError` kinds (plus the direct-get `NO_RESPONDERS` fallback, whose conversion drops
+its source), so callers of `is_nats_unavailable` answer 503 for them while store answers
+(`AlreadyExists`, `InvalidKey`, `WrongLastRevision`, `MaxPayloadExceeded`) stay non-outage.
+A missing kind made a post-connect reservation outage answer HTTP 400 instead of the
+retriable 503 (#2855). Besides `guard_error_status` and the claim path's `claim_read_error`,
+the 503 mappers include `crates/harnx-serve/src/attachments/upload_store.rs` and the
+`ag_ui_rpc.rs` attachment preflight (through `SourceCheck`'s `read_failure` in
+`session_access.rs`). CID authorization deliberately does not map outages to 503: an
+unavailable source reads as absent and gets the blob route's own 404
+(`cid.rs::can_access_cid`).
+
+### Expected-sequence refusals depend on the replica count
+
+A publish that loses an expected-sequence check is not answered the same way on
+every stream, and a single-server test shows only one of the answers:
+
+- A stream-wide `Nats-Expected-Last-Sequence` is refused with JetStream error
+  10071, which async-nats 0.53 types as `PublishErrorKind::WrongLastSequence`.
+- A per-subject expectation with a wildcard filter
+  (`Nats-Expected-Last-Subject-Sequence` plus
+  `Nats-Expected-Last-Subject-Sequence-Subject: <prefix>.*`) is refused with
+  10071 too, but a replicated stream answers some of the losers of a race with
+  10164 ("wrong last sequence", no number). async-nats leaves that one as
+  `PublishErrorKind::Other` with the code on its `jetstream::Error` source.
+  `is_sequence_conflict` in
+  `crates/harnx-runtime/src/nats_session_log/conflict.rs` accepts both; classify
+  through it rather than matching the kind alone.
+- A retried publish (same `Nats-Msg-Id`, same expectation) whose first copy was
+  stored is refused with 10071 on a single-replica stream, which checks the
+  expectation first, and acknowledged with `duplicate: true` and the original
+  sequence on a three-replica stream, which dedupes first. A writer that must
+  survive a lost ack therefore has to recognise its own entry by message id
+  after a refusal, as the cohort append does.
+- nats-server 2.11 accepts stale wildcard per-subject expectations often enough
+  to be useless as a fence (14 to 16 of 20 runs in one measurement); 2.15
+  enforces it.
+
+`crates/harnx-runtime/tests/it/nats_cohort_contract.rs` pins each of these
+against a real server, the replicated ones on a three-node cluster. Add to it
+before relying on another publish answer.
+
+### Reading KV state that was just written
+
+async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`
+and `entry` are direct gets, which a follower answers from whatever it has
+applied. A key written moments earlier, by this process or by the one that
+handed it the work, has to be read through `harnx_nats_common::leader_reads`,
+inside `leader_reads::retry_transient` so a leader election isn't a failure.
+`SessionMetadataStore` reads every key that way. See
+[Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation).
+
+### Following a session's log
+
+Open a consumer on one session's log only through
+`NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by
+stream name. It is an ordered push consumer. For a legacy session it sits on
+the `SESSION_<hash>` stream, filtered to `sessions.<storage key>.log`, and an
+entry's number is its stream sequence. For a cohort session it sits on the
+shared cohort stream with the session's `<prefix>.*` filter, so it sees only
+that session's entries; it starts just past the stream sequence of entry
+`after`, looked up by subject, and numbers each message by the last token of
+its subject. The cohort stream's sequences stay inside `follow.rs`. A cohort
+follower opens where a fresh read of the session's record puts the log, not
+where this process cached it, since a follower waits on its location for as
+long as it runs and cache entries never expire. So it never attaches to a
+location the session has left, and a closed location is a deleted transcript.
+That costs a cohort follower one record read each time it opens; a legacy
+follower reads no record.
+
+A session created again gets a prefix of its own (see
+[storage](../nats/storage.md#jetstream-resources)), so every subject under
+the prefix a follower opened belongs to the incarnation it opened; it doesn't
+check each message's id. It ends with an error at an entry numbered no higher
+than the last one it delivered: the prefix was emptied behind the record's
+back and written again, or the consumer replayed it, and the follower can't
+tell which. async-nats recreates an ordered push consumer from the last stream
+sequence it delivered, or from the start of the filter when it has delivered
+nothing, whatever start it was configured with. The error is not typed, and
+the caller decides where to follow from next.
+
+A follower that is already open does not end when its session is deleted and
+created again: its prefix goes quiet and it delivers nothing until its
+consumer ends for another reason. The worker's session watcher
+(`nats_worker/session_watcher.rs`) opens a new follower from its cursor 250 ms
+after any end. A follower opened from an entry number alone opens on whatever
+prefix the record names by then, so a follower opened after a re-creation
+lands on the new incarnation's prefix. The watcher's attempts fail until the
+new log reaches its cursor, and it then resumes inside the new log and misses
+that log's earlier entries. A watcher that must survive a session being
+deleted and created again during its turn needs the incarnation carried with
+its cursor. Nothing deletes a cohort log yet.
+
+An ordered push consumer still needs a deliver subject of its own: one built
+from `OrderedConfig::default()` has none, and the server refuses it for
+carrying an idle heartbeat.
+
+### Changing a JetStream consumer's configuration
+
+`Stream::get_or_create_consumer` returns an existing consumer unchanged, so a
+configuration change made there never reaches a cluster that already has the
+consumer. Use `create_consumer`, which updates it, and pass every field: an
+update replaces the whole configuration, and async-nats leaves zero values
+out, so an omitted field falls back to the server default. `backoff` has three
+effects the activation consumers depend on (`activation_transport.rs`): NATS
+replaces `ack_wait` with the backoff entry for the delivery count, a progress
+ack restarts the timer against the current delivery's entry, and a NAK asking
+for `delay` on delivery k waits `delay - ack_wait + backoff[k-1]` — with this
+consumer's `backoff[0] == ack_wait`, that is exactly `delay` on the steady
+deliveries. A message that reaches `max_deliver` is never delivered again, even
+after the limit is raised, and lowering the limit below a message's delivery
+count drops it without the max-deliveries advisory. See [Delivery limits](../nats/activation.md#delivery-limits).
+
+### Acks are fire-and-forget on their own connection
+
+`Message::ack` and `ack_with` only queue a publish, and they queue it on the
+connection the consumer's `jetstream::Context` came from. On a named cluster a
+worker's `jetstream` and `client` are separate connections, so before the
+process exits, flush `jetstream.client()`: flushing `client` let the SIGTERM
+handoff NAK go unsent, and the next worker waited out the 30-second ack wait
+(`flush_shutdown_disposition` in `daemon_runtime.rs`).
+
+To see a NAK in a test, subscribe to
+`$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED.<stream>.<consumer>` before the NAK.
+Consumer info's `num_redelivered` won't show it reliably: it counts redelivered
+messages not yet acknowledged, so it falls back when one is acked, and an
+earlier message's ack can hide a later redelivery.
+
+### `kv::Store::status()` serves cached stream info
+
+`kv::Store::status()` clones the stream's cached info, so a `max_message_size`
+or other limit changed after the handle was opened stays invisible to it.
+When a size-rejection retry must plan against the limit that actually rejected
+the write, read the config fresh with `jetstream.get_stream(...).info()`.
+`InvocationJournal::complete_bounded` hit this: its typed-size retry re-planned
+an image offload against a stale ~1 MiB budget, and the real 8192-byte row cap
+turned the single retry into a fatal completion
+(`crates/harnx-toolset-server/src/invocation_journal/completion.rs`).
+Reading a config just to modify and update it in one step is fine with
+`status()`, which is why several test helpers still use it.
+
+### NATS routing role is per-binary, not derived from env
+
+`Config.nats_routing` (`NatsRouting::{Default,Cluster(name),FrontendLocal}`) controls
+whether a process resolves the reserved `__local__` cluster locally or rejects it.
+The role MUST be set per-binary at bootstrap, never inside shared `Config::init`/
+`init_headless`:
+
+- **Front-ends** (`harnx` CLI, `harnx-serve`): call `apply_frontend_nats_routing()`
+  after `Config::init`, which reads `HARNX_NATS_SERVER` and sets the role to
+  `Cluster(name)` when present, or `FrontendLocal` when unset. Under `FrontendLocal`,
+  `resolve_nats_server(__local__)` resolves to the auto-managed, file-lock-elected
+  local broker and ignores operator `HARNX_NATS_URL`/`HARNX_NATS_TOKEN`.
+- **Workers/tool servers**: `init_headless` without the call, keeping
+  `NatsRouting::Default` so their injected `HARNX_NATS_URL/TOKEN` handoff reaches
+  `resolve_nats_server(__local__)`.
+
+Deriving the role from `HARNX_NATS_SERVER` inside shared init would break
+workers: a worker must read its parent's injected `HARNX_NATS_URL/TOKEN`
+endpoint for `__local__`, but it can inherit an operator's `HARNX_NATS_SERVER`
+from the container environment. Because the worker never calls
+`apply_frontend_nats_routing()`, it stays `Default` regardless of that env var.
+The seam is `resolve_nats_server()` at `nats_split.rs:234`:
+`NatsRouting::Default` → reads env handoff; `NatsRouting::Cluster` → bails;
+`NatsRouting::FrontendLocal` → resolves auto-managed local broker.
+
+Workers must not use their own `HARNX_NATS_SERVER` as the Web UI's display
+default when recording `web_session_url`: the UI may use a different default.
+Qualify non-`__local__` agent names with their cluster. Never call
+`apply_frontend_nats_routing()` in a worker process.

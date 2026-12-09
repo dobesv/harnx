@@ -14,10 +14,10 @@
 //!
 //! [`SpecSource::Remote`] fetches once at startup: bounded response bytes
 //! and total time, no redirects (a 3xx is an error) and no ambient proxies,
-//! and no credentials of any kind — no `Authorization` header, no OAuth
-//! token or secret, and no API client certificate. The fetch client may
-//! share the operator-configured CA with the API/token clients, nothing
-//! else. Scheme, host, destination and DNS policy live in
+//! no `Authorization` header or OAuth token/secret, and a client certificate
+//! only when explicitly configured for spec fetching. The fetch client may
+//! share the operator-configured CA with the API/token clients; their client
+//! identity is never inherited. Scheme, host, destination and DNS policy live in
 //! [`policy`](self::policy); fetch diagnostics are redacted to at most the
 //! URL's scheme, host and port.
 
@@ -200,7 +200,7 @@ async fn fetch_remote(
     SpecDocument::parse_with_yaml_byte_limit(&bytes, limits.max_bytes)
 }
 
-/// The shared TLS builder reads its CA file synchronously and documents
+/// The shared TLS builder reads its TLS files synchronously and documents
 /// that it runs on a blocking thread; keep that contract so no synchronous
 /// file read happens on the async path.
 async fn fetch_client(
@@ -208,29 +208,28 @@ async fn fetch_client(
     destination: &FetchDestination,
     limits: &LoadLimits,
 ) -> SpecResult<reqwest::Client> {
-    let ca = policy.ca().map(PathBuf::from);
+    let policy = policy.clone();
     let allowed_classes = destination.allowed_classes.clone();
     let fetch_timeout = limits.fetch_timeout;
-    tokio::task::spawn_blocking(move || build_fetch_client(ca, allowed_classes, fetch_timeout))
+    tokio::task::spawn_blocking(move || build_fetch_client(&policy, allowed_classes, fetch_timeout))
         .await
         .map_err(|_| SpecError::load("spec fetch setup did not complete"))?
 }
 
 fn build_fetch_client(
-    ca: Option<PathBuf>,
+    policy: &SpecFetchPolicy,
     allowed_classes: HashSet<AddressClass>,
     fetch_timeout: Duration,
 ) -> SpecResult<reqwest::Client> {
-    // No client identity and no credentials: the spec fetch client shares
-    // at most the configured CA with the API/token clients — never their
-    // certificate, tokens or secrets. Redirects are disabled and proxies
-    // ignored by the shared builder.
+    // Only the explicitly configured spec identity is used. Redirects are
+    // disabled and proxies ignored by the shared builder.
+    let (cert, key) = policy.identity().unzip();
     let builder = credentialed_client_builder(&TlsPaths {
-        cert: None,
-        key: None,
-        ca: ca.as_deref(),
+        cert,
+        key,
+        ca: policy.ca(),
     })
-    .map_err(|_| SpecError::load("spec fetch TLS CA could not be loaded"))?;
+    .map_err(|_| SpecError::load("spec fetch TLS identity or CA could not be loaded"))?;
     let client = guarded_client(builder, allowed_classes)
         .timeout(fetch_timeout)
         .build()

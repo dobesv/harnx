@@ -126,7 +126,7 @@ pub struct SecuritySchemes {
 }
 
 impl SecuritySchemes {
-    /// Collect the security schemes of a Swagger 2.0 or OpenAPI 3.0 document.
+    /// Collect the security schemes of a Swagger 2.0 or OpenAPI 3.0–3.2 document.
     ///
     /// A scheme declared as a Reference Object resolves through its local
     /// target before classification; dangling, non-local or cyclic references

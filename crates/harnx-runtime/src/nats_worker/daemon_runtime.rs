@@ -12,7 +12,7 @@ use super::control::{control_subject, SessionControlHandler};
 use super::daemon::{SessionActivate, SessionActivationRoute, WorkerActivationMode};
 use super::daemon_background::BackgroundServices;
 use super::execution_control::{FinishCause, WorkerExecution};
-use super::server_reconciler::{tool_servers_for_activation, Claimed, ServerReconciler};
+use super::server_reconciler::{Claimed, ServerReconciler};
 use crate::config::{ConfigLock, GlobalConfig};
 use crate::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
 use crate::nats_metrics;
@@ -69,12 +69,30 @@ pub(super) struct ControlListenerCtx<'a> {
     pub(super) surface_actions: crate::surfaces::SurfaceActionQueue,
     /// Operator tool subject for direct surface-action tool targets.
     pub(super) operator_subject: String,
+    pub(super) destruction_gate: Option<Arc<super::daemon_config::ControlListenerDropGate>>,
+}
+
+struct ControlListenerDestruction(Option<Arc<super::daemon_config::ControlListenerDropGate>>);
+
+impl Drop for ControlListenerDestruction {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.0 {
+            gate.block_destruction();
+        }
+    }
 }
 
 struct PreparedControl {
     task: JoinHandle<()>,
     hitl_decision_rx: tokio::sync::mpsc::UnboundedReceiver<super::control::AppliedHitlDecision>,
     surface_actions: crate::surfaces::SurfaceActionQueue,
+}
+
+impl PreparedControl {
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 /// Borrowed parameters for [`WorkerRuntime::prepare_activation_control`].
@@ -93,6 +111,7 @@ struct ClaimedActivation {
 }
 
 struct PreparedActivation {
+    agent: super::activation_agent::PreparedActivationAgent,
     activation: SessionActivate,
     lease: Arc<NatsSessionLease>,
     abort_signal: crate::utils::AbortSignal,
@@ -367,10 +386,18 @@ impl WorkerRuntime {
                 .await;
             self.notify_session_released(&session_id).await;
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.client.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                log::warn!("failed to flush worker NATS client during shutdown: {error}");
+        // Activation acks and NAKs go out on the JetStream connection, which a
+        // named cluster keeps apart from `self.client`; flush both.
+        let jetstream_client = self.jetstream.client();
+        let flushed = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(self.client.flush(), jetstream_client.flush())
+        })
+        .await;
+        match flushed {
+            Ok((client, jetstream)) => {
+                for error in [client.err(), jetstream.err()].into_iter().flatten() {
+                    log::warn!("failed to flush worker NATS client during shutdown: {error}");
+                }
             }
             Err(error) => {
                 log::warn!("timed out flushing worker NATS client during shutdown: {error}");
@@ -392,28 +419,14 @@ impl WorkerRuntime {
     /// an accurate registration to release. A registration that instead
     /// landed later, from an abandoned background task, would pin its server
     /// as a "user" that no future `session_ended` call can ever remove.
-    pub(super) async fn start_session_tool_servers(&self, activation: &SessionActivate) {
+    pub(super) async fn start_session_tool_servers(
+        &self,
+        activation: &SessionActivate,
+        servers: Vec<crate::config::ToolServerConfig>,
+    ) {
         let Some(reconciler) = self.server_reconciler.clone() else {
             return;
         };
-        let metadata = match self.session_metadata.get(&activation.session_id).await {
-            Ok(Some(record)) => record.metadata,
-            Ok(None) => {
-                log::warn!(
-                    "refusing tool-server startup for session without metadata: session_id={}",
-                    activation.session_id
-                );
-                return;
-            }
-            Err(error) => {
-                log::warn!(
-                    "failed to load session metadata for tool-server startup: session_id={} error={error:#}",
-                    activation.session_id
-                );
-                return;
-            }
-        };
-        let servers = tool_servers_for_activation(&self.config, &metadata);
         if servers.is_empty() {
             return;
         }
@@ -550,7 +563,12 @@ impl WorkerRuntime {
             // shutdown settle timeout has to abort and join this waiter.
             std::future::pending::<()>().await;
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.client.flush()).await {
+        // The NAK went out on the activation consumer's JetStream connection.
+        // A named cluster gives `self.client` a connection of its own, so
+        // flushing that one would let the process exit with the NAK still
+        // buffered, and the activation would wait out its ack wait.
+        let jetstream_client = self.jetstream.client();
+        match tokio::time::timeout(Duration::from_secs(2), jetstream_client.flush()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 log::warn!("failed to flush shutdown activation NAK: {error}");
@@ -750,6 +768,10 @@ impl WorkerRuntime {
             abort_signal,
             surface_actions: surface_actions.clone(),
             operator_subject,
+            destruction_gate: self
+                .activation_faults
+                .as_ref()
+                .and_then(|faults| faults.control_listener_drop.clone()),
         })
         .await
         {
@@ -798,36 +820,29 @@ impl WorkerRuntime {
         {
             Ok(control) => control,
             Err(error) => {
-                let error = if self.shutdown.is_cancelled() {
-                    let _ = Self::shutdown_nak(&mut delivery).await;
-                    error
-                } else {
-                    let error = self
-                        .classify_pre_turn_failure(
-                            &activation,
-                            delivery.failure_key(),
-                            &lease,
-                            error,
-                        )
-                        .await;
-                    if super::daemon_session_exec::is_durable_activation_error(&error) {
-                        let _ = self
-                            .terminate_activation(&mut delivery, "durably failed")
-                            .await;
-                    } else {
-                        let _ =
-                            Self::delayed_nak(&mut delivery, ActivationNakReason::PreparationError)
-                                .await;
-                    }
-                    error
-                };
-                let _ = lease.release().await;
-                return Err(error);
+                return Err(self
+                    .reject_preparation(&activation, &mut delivery, &lease, error)
+                    .await);
             }
         };
-        self.prepare_session_services(&activation, &abort_signal, &shutdown)
+        let (agent, control) = self
+            .prepare_controlled_agent(&activation, &lease, control, &mut delivery)
+            .await?;
+        self.wait_activation_pause(
+            self.activation_faults
+                .as_deref()
+                .and_then(|faults| faults.after_agent_prepare.as_deref()),
+        )
+        .await;
+        let servers = if self.server_reconciler.is_some() {
+            agent.tool_servers()
+        } else {
+            Vec::new()
+        };
+        self.prepare_session_services(&activation, servers, &abort_signal, &shutdown)
             .await;
         Ok(PreparedActivation {
+            agent,
             execution,
             delivery,
             activation,
@@ -840,9 +855,94 @@ impl WorkerRuntime {
         })
     }
 
+    async fn prepare_controlled_agent(
+        &self,
+        activation: &SessionActivate,
+        lease: &NatsSessionLease,
+        control: PreparedControl,
+        delivery: &mut ActivationDelivery,
+    ) -> Result<(
+        super::activation_agent::PreparedActivationAgent,
+        PreparedControl,
+    )> {
+        self.wait_activation_pause(
+            self.activation_faults
+                .as_deref()
+                .and_then(|faults| faults.after_control.as_deref()),
+        )
+        .await;
+        let agent = match super::activation_agent::prepare_activation_agent(
+            &self.config,
+            &self.session_metadata,
+            &activation.session_id,
+            lease,
+        )
+        .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                // A dropped JoinHandle detaches the subscribed listener. Stop
+                // and join it before settling delivery or releasing ownership.
+                control.stop().await;
+                return Err(self
+                    .reject_preparation(activation, delivery, lease, error)
+                    .await);
+            }
+        };
+        Ok((agent, control))
+    }
+
+    async fn wait_activation_pause(&self, pause: Option<&super::daemon_config::ActivationPause>) {
+        let Some(pause) = pause else {
+            return;
+        };
+        if !pause.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        pause.reached.notify_one();
+        let shutdown = &self.shutdown;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {},
+            _ = pause.resume.notified() => {},
+        }
+    }
+
+    // qual:allow(iosp) — classify, release ownership, then dispose delivery as one failure path
+    async fn reject_preparation(
+        &self,
+        activation: &SessionActivate,
+        delivery: &mut ActivationDelivery,
+        lease: &NatsSessionLease,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let error = if self.shutdown.is_cancelled() {
+            error
+        } else {
+            self.classify_pre_turn_failure(activation, delivery.failure_key(), lease, error)
+                .await
+        };
+        let _ = lease.release().await;
+        self.wait_activation_pause(
+            self.activation_faults
+                .as_deref()
+                .and_then(|faults| faults.after_preparation_cleanup.as_deref()),
+        )
+        .await;
+        if self.shutdown.is_cancelled() {
+            let _ = Self::shutdown_nak(delivery).await;
+        } else if super::daemon_session_exec::is_durable_activation_error(&error) {
+            let _ = self.terminate_activation(delivery, "durably failed").await;
+        } else {
+            let _ = Self::delayed_nak(delivery, ActivationNakReason::PreparationError).await;
+        }
+        error
+    }
+
     async fn prepare_session_services(
         self: &Arc<Self>,
         activation: &SessionActivate,
+        servers: Vec<crate::config::ToolServerConfig>,
         abort: &crate::utils::AbortSignal,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
@@ -851,7 +951,9 @@ impl WorkerRuntime {
         let stopped = abort.clone();
         let lifecycle = shutdown.clone();
         let mut startup = tokio::spawn(async move {
-            worker.start_session_tool_servers(&activation).await;
+            worker
+                .start_session_tool_servers(&activation, servers)
+                .await;
             if stopped.aborted() || lifecycle.is_cancelled() {
                 worker
                     .end_session_tool_servers(&activation.session_id)
@@ -927,6 +1029,7 @@ impl WorkerRuntime {
     }
     async fn run_session_task(self: &Arc<Self>, prepared: PreparedActivation) {
         let PreparedActivation {
+            agent,
             activation,
             lease,
             abort_signal,
@@ -937,9 +1040,7 @@ impl WorkerRuntime {
             span,
             lease_acquired_at,
         } = prepared;
-        let worker = Arc::clone(self);
-        let session_id = activation.session_id.clone();
-        let task_session_id = session_id.clone();
+        let task_session_id = activation.session_id.clone();
         harnx_metrics::record_activation_phase("lease_to_turn_start", lease_acquired_at.elapsed());
         tracing::info!(event = "activation_turn_started", session_id = %activation.session_id,
             activation_id = %activation.epoch, agent = activation.agent_name.as_deref().unwrap_or("unknown"), cluster = %self.cluster,
@@ -950,7 +1051,7 @@ impl WorkerRuntime {
         async move {
             let result = if shutdown.is_cancelled() {
                 Self::settle_shutdown_before_start(
-                    &worker,
+                    self,
                     &activation,
                     &lease,
                     control.task,
@@ -958,22 +1059,22 @@ impl WorkerRuntime {
                 )
                 .await
             } else {
-                worker
-                    .execute_session(super::daemon_session_exec::SessionExecutionInputs {
-                        activation,
-                        activation_failure_key: delivery.failure_key().to_string(),
-                        lease: Arc::clone(&lease),
-                        abort_signal,
-                        control_task: control.task,
-                        hitl_decision_rx: control.hitl_decision_rx,
-                        surface_actions: control.surface_actions,
-                        execution,
-                        shutdown,
-                    })
-                    .await
+                self.execute_session(super::daemon_session_exec::SessionExecutionInputs {
+                    agent,
+                    activation,
+                    activation_failure_key: delivery.failure_key().to_string(),
+                    lease: Arc::clone(&lease),
+                    abort_signal,
+                    control_task: control.task,
+                    hitl_decision_rx: control.hitl_decision_rx,
+                    surface_actions: control.surface_actions,
+                    execution,
+                    shutdown,
+                })
+                .await
             };
-            worker.end_session_tool_servers(&task_session_id).await;
-            worker.settle_session_delivery(&mut delivery, &result).await;
+            self.end_session_tool_servers(&task_session_id).await;
+            self.settle_session_delivery(&mut delivery, &result).await;
             if result.is_err() {
                 let _ = lease.release().await;
             }
@@ -1318,8 +1419,9 @@ impl WorkerRuntime {
 
     /// Subscribe to control before spawning its listener task.
     ///
-    /// Returning only after `subscribe` completes is the ordering barrier used by
-    /// activation handling before it acknowledges the non-durable work message.
+    /// The lease is already held here, so observing it does not prove this
+    /// subscription exists. Cancellation must use the durable interrupt API;
+    /// Core NATS control messages are not retained until this listener starts.
     async fn spawn_control_listener(ctx: ControlListenerCtx<'_>) -> Result<PreparedControl> {
         let ctrl_subject = control_subject(ctx.session_id);
         let subscriber = ctx
@@ -1327,16 +1429,21 @@ impl WorkerRuntime {
             .subscribe(ctrl_subject)
             .await
             .context("subscribe to session control subject")?;
-        // Flush the SUB protocol command so broker-side interest exists before
-        // activation is acknowledged and clients can observe that readiness.
+        // Flush the SUB before starting the listener. This is not a public
+        // activation-readiness signal; the activation is acknowledged at finish.
         ctx.client
             .flush()
             .await
             .context("flush session control subscription")?;
         let (hitl_decision_tx, hitl_decision_rx) = tokio::sync::mpsc::unbounded_channel();
         let handler = SessionControlHandler::new(&ctx, hitl_decision_tx);
+        let destruction_guard = ControlListenerDestruction(ctx.destruction_gate);
         Ok(PreparedControl {
-            task: tokio::spawn(handler.listen(subscriber)),
+            task: tokio::spawn(async move {
+                // Captured before spawning, so even abort-before-first-poll drops it.
+                let _destruction_guard = destruction_guard;
+                handler.listen(subscriber).await;
+            }),
             hitl_decision_rx,
             surface_actions: ctx.surface_actions,
         })
@@ -1350,6 +1457,41 @@ mod tests {
     use std::time::Duration;
 
     use super::{agent_activation_span, busy_nak_delay, record_publish_to_delivery};
+
+    #[tokio::test]
+    async fn experiment_preparation_failure_awaits_control_task_destruction() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct ListenerDrop(Arc<AtomicBool>);
+        impl Drop for ListenerDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = ListenerDrop(dropped.clone());
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.await.unwrap();
+        let (_, hitl_decision_rx) = tokio::sync::mpsc::unbounded_channel();
+        super::PreparedControl {
+            task,
+            hitl_decision_rx,
+            surface_actions: crate::surfaces::SurfaceActionQueue::new(),
+        }
+        .stop()
+        .await;
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "listener must finish destruction before failure cleanup returns"
+        );
+    }
 
     #[test]
     fn broker_clock_ahead_records_zero_publish_to_delivery() {

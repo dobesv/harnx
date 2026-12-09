@@ -112,7 +112,9 @@ mod pending_attachment_tests;
 mod persistence_handle_adoption_tests;
 mod picker_info_ownership_tests;
 mod rebuild_failure_policy_tests;
+mod resume_section_tests;
 mod runtime_note_rendering_tests;
+mod session_picker_match_tests;
 mod shared_session_event_tests;
 mod subagent_session_tests;
 mod thought_rendering_tests;
@@ -165,6 +167,7 @@ pub(super) fn picker_sessions_loaded_event(
         target: tui.current_picker_target(),
         sessions,
         fetch_error: None,
+        match_context: None,
     }
 }
 
@@ -1255,6 +1258,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
         guard.model = model.clone();
         guard.tools = harnx_runtime::tool::Tools::init_from_mcp(Some(vec![
             harnx_runtime::tool::ToolDeclaration {
+                prompt: None,
                 name: "alpha_tool".to_string(),
                 description: "Alpha tool".to_string(),
                 parameters: Default::default(),
@@ -1267,6 +1271,7 @@ async fn info_agent_overlay_renders_in_tui_snapshot() {
                 kind: None,
             },
             harnx_runtime::tool::ToolDeclaration {
+                prompt: None,
                 name: "beta_tool".to_string(),
                 description: "Beta tool".to_string(),
                 parameters: Default::default(),
@@ -2434,7 +2439,7 @@ async fn test_screen_overflow_and_word_wrap() {
             .build(),
     );
 
-    let _guard = TestStateGuard::new(Some(mock_client.clone())).await;
+    let _guard = TestStateGuard::new(Some(mock_client)).await;
 
     let mut harness = TuiTestHarness::with_size(40, 10).await;
     harness.tui().clear_transcript();
@@ -2454,23 +2459,14 @@ async fn test_screen_overflow_and_word_wrap() {
         .await
         .unwrap();
 
+    let timeout = Duration::from_secs(5);
     harness
-        .sync()
-        .wait_until_mock_exhausted(mock_client.as_ref(), Duration::from_secs(5))
+        .wait_until_screen_contains("awkwardly.", timeout)
         .await
         .unwrap();
-
-    loop {
-        match harness.tui().event_rx.try_recv() {
-            Ok(event) => harness.tui().handle_tui_event(event).await.unwrap(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-            Err(e) => panic!("Unexpected error receiving event: {e}"),
-        }
-    }
-    harness.render();
-
+    // The text can render before the turn ends and the input spinner clears.
     harness
-        .wait_until_screen_contains("awkwardly.", Duration::from_secs(2))
+        .wait_until_screen_contains("• Input", timeout)
         .await
         .unwrap();
 
@@ -7394,6 +7390,7 @@ async fn tool_confirmation_show_resolves_declared_call_template() {
         .nats_tool_declarations
         .write()
         .push(harnx_core::tool::ToolDeclaration {
+            prompt: None,
             name: "templated_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -8283,6 +8280,7 @@ async fn agent_picker_typing_filters_list() {
         agents: vec!["apollo".into(), "argus".into(), "hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     // Type "a" — should filter to ["apollo", "argus"].
@@ -8355,6 +8353,7 @@ async fn agent_picker_backspace_removes_char_and_resets_selection() {
         agents: vec!["apollo".into(), "argus".into()],
         selected: 1,
         query: "ar".into(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
@@ -8386,6 +8385,7 @@ async fn agent_picker_down_bounded_by_filtered_count() {
         agents: vec!["apollo".into(), "argus".into(), "hermes".into()],
         selected: 0,
         query: "a".into(),
+        resume: Default::default(),
     });
 
     // Down once → index 1 (last in filtered list).
@@ -8423,6 +8423,7 @@ async fn agent_picker_enter_on_empty_filter_does_nothing() {
         agents: vec!["apollo".into()],
         selected: 0,
         query: "zzz".into(), // no matches
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -8474,6 +8475,7 @@ async fn agent_picker_enter_with_no_sessions_starts_new_session_nats() {
         agents: vec![agent_name],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -8522,6 +8524,7 @@ async fn agent_picker_enter_shows_session_picker() {
         agents: vec!["hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -8574,6 +8577,7 @@ async fn session_picker_esc_without_prior_session_goes_back_to_agent_picker() {
         origin_agent: None, // came from AgentPicker during startup
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -8624,6 +8628,7 @@ async fn session_picker_esc_with_agent_origin_but_no_session_exits() {
         origin_agent: Some("hermes".to_string()), // direct startup with -a hermes
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -8652,6 +8657,7 @@ async fn agent_picker_esc_exits_when_no_agent_active() {
         agents: vec!["apollo".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -8682,6 +8688,7 @@ async fn picker_ctrl_d_exits_from_agent_picker() {
         agents: vec!["hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
@@ -8709,6 +8716,7 @@ async fn picker_ctrl_c_exits_from_agent_picker() {
         agents: vec!["hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
@@ -8737,6 +8745,7 @@ async fn picker_ctrl_d_exits_from_session_picker() {
         origin_agent: Some("hermes".to_string()),
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
@@ -8765,6 +8774,7 @@ async fn picker_ctrl_c_exits_from_session_picker() {
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
@@ -8800,6 +8810,7 @@ async fn agent_picker_esc_dismisses_when_agent_already_active() {
         agents: vec!["apollo".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -8877,7 +8888,9 @@ async fn session_picker_enter_loads_selected_session_nats() {
             .expect("append picker transcript fixture");
     }
     let mut tui = Tui::init(&config).await.unwrap();
-    let (sessions, error) = Tui::picker_sessions(&config).await;
+    let crate::lifecycle::PickerSessions {
+        sessions, error, ..
+    } = Tui::picker_sessions(&config).await;
     assert!(error.is_none(), "picker enumeration failed: {error:?}");
     assert_eq!(
         sessions
@@ -8894,6 +8907,7 @@ async fn session_picker_enter_loads_selected_session_nats() {
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -9020,6 +9034,7 @@ async fn session_picker_esc_restores_origin() {
         origin_agent: Some("apollo".to_string()),
         origin_session: Some("old-session".to_string()),
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -9059,6 +9074,7 @@ async fn session_picker_carries_error_on_remote_fetch_failure() {
         origin_agent: Some("apollo".to_string()),
         origin_session: None,
         error: Some(error_msg.clone()),
+        match_context: None,
     };
 
     // Verify the error field is correctly set
@@ -9082,6 +9098,7 @@ async fn session_picker_no_error_on_successful_fetch() {
         origin_agent: Some("apollo".to_string()),
         origin_session: None,
         error: None,
+        match_context: None,
     };
 
     match picker {
@@ -10847,6 +10864,7 @@ async fn missing_picker_origin_keeps_selected_agent_and_picker() {
         origin_agent: Some("nonexistent-origin-05d194".into()),
         origin_session: Some("review-12345".into()),
         error: None,
+        match_context: None,
     });
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
         .await
@@ -10944,6 +10962,7 @@ async fn agent_picker_u_key_filters_query() {
         agents: vec!["apollo".into(), "argus".into(), "hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     // Press 'u' — should filter by appending to query
@@ -10985,6 +11004,7 @@ async fn session_picker_u_key_does_not_filter_query() {
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     // Press 'u' — should NOT add to any query (SessionPicker has no query)
@@ -11155,7 +11175,9 @@ async fn session_picker_toggle_unread_preserves_origin_and_tracks_selection_nats
     }
 
     let mut tui = Tui::init(&config).await.unwrap();
-    let (sessions, error) = Tui::picker_sessions(&config).await;
+    let crate::lifecycle::PickerSessions {
+        sessions, error, ..
+    } = Tui::picker_sessions(&config).await;
     assert!(error.is_none(), "picker enumeration failed: {error:?}");
     assert_eq!(sessions.len(), 2, "expected two sessions for agent");
 
@@ -11173,6 +11195,7 @@ async fn session_picker_toggle_unread_preserves_origin_and_tracks_selection_nats
         origin_agent: origin_agent.clone(),
         origin_session: origin_session.clone(),
         error: None,
+        match_context: None,
     });
 
     // Press 'u' to toggle session-a to unread

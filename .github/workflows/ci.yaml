@@ -68,12 +68,9 @@ jobs:
               - '!.github/workflows/release-prepare.yaml'
               - '!.github/workflows/publish-packages.yaml'
 
-  # Each OS builds once and splits its tests between several jobs
-  # (ci-rust.yaml). The partition counts keep each OS near the same wall time:
-  # the full suite's tests add up to about 50 minutes on Linux and Windows,
-  # whose runners have 4 CPUs, and 77 on macOS, whose runners have 3. GitHub's
-  # free plan runs at most 5 macOS jobs at once across the account, so more
-  # macOS partitions mostly queue behind each other.
+  # Each OS builds once and runs its test archive in ci-rust.yaml. Linux
+  # exercises all affected tests; macOS and Windows focus on OS-sensitive
+  # suites on pull requests. Main still runs the full suite on every OS.
   linux:
     name: Linux
     needs: changes
@@ -89,8 +86,14 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     uses: ./.github/workflows/ci-rust.yaml
     with:
+      # Keep native ARM builds; reduce runner pressure through the smaller
+      # PR test selection and partition counts below.
       os: macos-latest
-      partitions: '[1, 2, 3]'
+      # One PR test runner reduces provisioning requests and account-wide
+      # contention; full suites get two. Keep All (macos-latest) below:
+      # branch rules require that check name.
+      partitions: ${{ github.event_name == 'pull_request' && '[1]' || '[1, 2]' }}
+      platform-tests: true
 
   windows:
     name: Windows
@@ -100,6 +103,7 @@ jobs:
     with:
       os: windows-latest
       partitions: '[1, 2]'
+      platform-tests: true
 
   # Lints are platform-agnostic, so one runner is enough. Each OS's build
   # still compiles with `--deny warnings`, which catches rustc warnings in

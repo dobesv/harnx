@@ -9,6 +9,7 @@ mod bashkit_backend;
 pub mod cli_map;
 pub mod commands;
 pub mod description;
+mod env;
 pub mod fs_attachments;
 pub mod help;
 mod host;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 pub use bashkit::{ExcType, ExtFunctionResult, MontyException, MontyObject, ObjectRef};
 pub use bashkit::{FileSystem, FsLimits, InMemoryFs, ReadOnlyFs};
 pub use bashkit_backend::BashKitBackend;
+pub use env::ScriptEnv;
 pub use host::{ScriptControl, ScriptHostContext, ScriptPythonFunctions, ScriptPythonHandler};
 pub use python_tools::{
     bind_python_call, python_value, tools_prelude, PythonCallError, PYTHON_CALL_FUNCTION,
@@ -97,6 +99,13 @@ pub struct ScriptRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub status: ScriptStatus,
+    /// Sorted regular files the script left in its in-memory filesystem,
+    /// which are discarded with the run. Excludes mounts and BashKit's seed
+    /// entries. Filled only for runs that ended on their own (any exit code);
+    /// empty after cancellation, timeout or a host stop, and when listing
+    /// them failed or exceeded its work budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vfs_files: Vec<String>,
 }
 
 /// A trusted caller-supplied virtual filesystem, mounted at an absolute path.
@@ -152,6 +161,9 @@ pub struct ScriptRequest<'a> {
     /// Explicit Python capabilities. `None` preserves Python without host calls.
     pub python_functions: Option<ScriptPythonFunctions>,
     pub fs_mounts: Vec<FsMount>,
+    /// Variables exported before the script runs, readable from Bash and
+    /// from Python's `os.getenv`.
+    pub env: ScriptEnv,
     pub cancel: CancellationToken,
 }
 

@@ -72,8 +72,25 @@ impl BashServer {
         &self,
         params: ReadExecLogParams,
     ) -> Result<CallToolResult, ErrorData> {
+        if super::structural_log::requested(&params) {
+            return self.structural_log(params, false).await;
+        }
         let path = self.open_log(&params).await?;
-        let content = self.read_sanitized_log_content(&path).await?;
+        let raw_content = Self::read_log_content(&path).await?;
+        if let Some(result) = super::structural_log::overflow_read(&raw_content, &params).await? {
+            return Ok(result);
+        }
+        let content = sanitize_output_text(&raw_content);
+        drop(raw_content);
+        Self::ordinary_log_result(path, content, params)
+    }
+
+    // qual:allow(iosp) — Keep log selection and its recoverable empty/range results in one formatting path.
+    fn ordinary_log_result(
+        path: PathBuf,
+        content: String,
+        params: ReadExecLogParams,
+    ) -> Result<CallToolResult, ErrorData> {
         let LoadedLog {
             path,
             lines: numbered_lines,
@@ -129,6 +146,7 @@ impl BashServer {
     pub(crate) fn validate_read_exec_log_params(
         params: &ReadExecLogParams,
     ) -> Result<(), ErrorData> {
+        super::structural_log::validate(params)?;
         if params.stream != "stdout" && params.stream != "stderr" {
             return Err(ErrorData::invalid_params(
                 format!(
@@ -154,14 +172,11 @@ impl BashServer {
         Ok(())
     }
 
-    pub(crate) async fn read_sanitized_log_content(
-        &self,
-        path: &Path,
-    ) -> Result<String, ErrorData> {
+    async fn read_log_content(path: &Path) -> Result<String, ErrorData> {
         let raw_content = tokio::fs::read_to_string(path)
             .await
             .map_err(|err| internal_error(format!("failed to read '{}': {err}", path.display())))?;
-        Ok(sanitize_output_text(&raw_content))
+        Ok(raw_content)
     }
 
     pub(crate) fn build_grep_regex(pattern: Option<&str>) -> Result<Option<Regex>, ErrorData> {

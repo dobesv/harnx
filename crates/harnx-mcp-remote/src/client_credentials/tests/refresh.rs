@@ -123,6 +123,7 @@ async fn adapter_replays_once_with_provider_replacement_after_401() {
 
 #[tokio::test(start_paused = true)]
 async fn delayed_401_reuses_replacement_only_until_actual_expiry() {
+    let _clock = hold_paused_clock();
     let (fixture, _arrived) = token_server(vec![
         Step::Token {
             token: "original".into(),
@@ -327,7 +328,7 @@ async fn proactive_cache_hit_does_not_publish_an_attempt_for_mandatory_rejection
         },
     ])
     .await;
-    let provider = make_provider(&fixture.endpoint, &[]);
+    let provider = make_provider(&fixture.endpoint, &[], test_client());
     provider.ensure_fresh().await.unwrap();
     arrived.recv().await.unwrap();
     provider.ensure_fresh().await.unwrap();

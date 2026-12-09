@@ -34,6 +34,7 @@ impl InnerExecutor for FakeExecutor {
             "mapped_domain_error" => CallOutcome::Ok(
                 json!({"content":[{"type":"text","text":"domain failure"}],"isError":true}),
             ),
+            "fetch" => CallOutcome::Ok(json!({"content":[{"type":"text","text":"ok"}]})),
             "approval" => CallOutcome::ApprovalRequired,
             "broken" => CallOutcome::ToolError {
                 message: "tool failed".into(),
@@ -102,11 +103,22 @@ fn specs() -> Vec<ToolSpec> {
         specs.push(tool);
     }
     specs.push(ToolSpec {
-        output: None,
-        output_schema: None,
-        name: "fs_read".into(),
         description: "Read a file. Return contents.".into(),
         schema: json!({"properties":{"path":{"type":"string"}},"required":["path"]}),
+        ..spec("fs_read")
+    });
+    specs.push(ToolSpec {
+        description: "Fetch a URL.".into(),
+        schema: json!({"type":"object","required":["url"],"properties":{
+            "url":{"type":"string"},
+            "headers":{"type":["array","null"],"items":{
+                "type":"object",
+                "properties":{"name":{"type":"string"},"value":{"type":"string"}},
+                "required":["name","value"],
+                "additionalProperties":false
+            }}
+        }}),
+        ..spec("fetch")
     });
     specs
 }
@@ -115,6 +127,7 @@ async fn run(script: &str, executor: Arc<FakeExecutor>) -> ScriptRun {
     let commands = tool_commands(specs(), executor).unwrap();
     BashKitBackend
         .run(crate::ScriptRequest {
+            env: Default::default(),
             script,
             python_functions: None,
             limits: ScriptLimits {
@@ -327,4 +340,44 @@ async fn mapped_tool_with_a_plain_content_result_renders_its_text() {
     let result = run("mapped_plain", Arc::new(FakeExecutor::default())).await;
     assert_eq!(result.stdout, "plain text\n");
     assert_eq!(result.exit_code, 0);
+}
+
+#[tokio::test]
+async fn name_value_flags_reach_the_tool_as_a_list_of_objects() {
+    let executor = Arc::new(FakeExecutor::default());
+    let result = run(
+        "fetch --url https://x --headers Accept=text/html --headers 'X-Token=a=b'",
+        executor.clone(),
+    )
+    .await;
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    assert_eq!(
+        executor.calls.lock().unwrap().as_slice(),
+        &[(
+            "fetch".to_string(),
+            json!({"url":"https://x","headers":[
+                {"name":"Accept","value":"text/html"},
+                {"name":"X-Token","value":"a=b"}
+            ]})
+        )]
+    );
+
+    let result = run(
+        r#"fetch --json '{"url":"https://x","headers":[{"name":"A","value":"1"}]}'"#,
+        executor.clone(),
+    )
+    .await;
+    assert_eq!(result.exit_code, 0, "{result:?}");
+    assert_eq!(
+        executor.calls.lock().unwrap()[1].1,
+        json!({"url":"https://x","headers":[{"name":"A","value":"1"}]})
+    );
+
+    let missing = run("fetch --url https://x --headers Accept", executor.clone()).await;
+    assert_eq!(missing.exit_code, 2, "{missing:?}");
+    assert!(
+        missing.stderr.contains("--headers: expected NAME=value"),
+        "{missing:?}"
+    );
+    assert_eq!(executor.calls.lock().unwrap().len(), 2);
 }

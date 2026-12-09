@@ -7,6 +7,7 @@ model_fallbacks:
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
 compaction_agent: compact-reviewer
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -30,8 +31,11 @@ description: "Skeptical investigator \u2014 pressure-tests code review findings 
   \ challenging assumptions, searching for mitigating factors, and catching false\
   \ positives. Named after Rhadamanthus (rad-uh-MAN-thus), the strictest judge of\
   \ the Underworld.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -63,3 +67,5 @@ variables:
 {{review_read_only}}
 
 {{output_style}}
+
+{{review_records}}

@@ -185,17 +185,15 @@ async fn reserve_child_id(
         ToolInvokeError::Fatal("child allocation requires inherited context".into())
     })?;
     let parent = params.parent_session_id.as_deref();
-    let config = toolset
-        .session_config_with_creation(None, parent, params.tool_call_id.as_deref(), creation)
-        .await?;
-    crate::utils::session_name::reserve_invocation_session_id(
-        &toolset.session_metadata,
-        &config.initializer,
-        &params.context.call_id,
-        context.started_at_ms,
-    )
-    .await
-    .map_err(|error| ToolInvokeError::Recoverable(format!("reserve child admission: {error:#}")))
+    toolset
+        .reserve_child_session_id(
+            parent,
+            params.tool_call_id.as_deref(),
+            creation,
+            &params.context.call_id,
+            context.started_at_ms,
+        )
+        .await
 }
 
 async fn checkpointed_session(

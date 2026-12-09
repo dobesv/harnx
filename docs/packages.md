@@ -95,8 +95,20 @@ This deletes the package directory. Session transcripts referencing the package'
     tool_servers/          # .yaml files — tool server configs (native & bridged MCP)
     clients/               # .yaml files — client configs
     script_tools/          # .yaml files — custom script tool definitions (one per file)
+    bash_tools/            # .yaml files — shell command templates loaded by harnx-bash-tools
+    scripts/               # Bundled scripts/assets referenced via $HARNX_PACKAGE_DIR
   my-agents.patch.yaml     # Optional local overrides (sibling to the dir)
 ```
+
+`harnx-pkg` copies all files in the package into its install directory; Harnx
+and individual tool servers decide which subdirectories they load (for example,
+`harnx-bash-tools` loads `bash_tools/*.yaml` from `HARNX_PACKAGE_DIR`). Tool
+servers receive `HARNX_PACKAGE_DIR` pointing to the installed package directory,
+so bundled scripts in directories like `scripts/` can be referenced via
+`$HARNX_PACKAGE_DIR` regardless of install location. See
+[Bash Toolset Server](bash-mcp-server.md#shell-command-templates) and the
+[`harnx-bash-tools` README](../crates/harnx-bash-tools/README.md#shell-command-templates)
+for command template and sandbox grant details.
 
 If package directories resolve to the same canonical path (for example, through
 symlink aliases), Harnx loads tool servers, clients, and script tools from that
@@ -140,7 +152,7 @@ The names of agents, servers, and clients are derived from their **filename stem
 - **Agents**: `agents/coder.md` becomes `coder`.
 - **Tool Servers**: `tool_servers/fs.yaml` becomes `fs`.
 - **Clients**: `clients/openai.yaml` becomes `openai`.
-- **Script Tools**: `script_tools/*.yaml` define custom in-process script tools. Unlike agents, tool servers, and clients, package script tools use their declared `name:` field directly and are not prefixed with the package name. See the [Script Tools Guide](script-tools.md).
+- **Script Tools**: `script_tools/*.yaml` define custom in-process script tools. Unlike agents, tool servers, and clients, package script tools use their declared `name:` field directly and are not prefixed with the package name. The tools a script calls, though, resolve in the calling agent's package scope: a script tool that calls a bare `bash_review_snapshot` works for agents in its own package, but an agent outside it gets "no such command". See the [Script Tools Guide](script-tools.md).
 
 For agents, tool servers, and clients, the name is prefixed with the package name: `<package>/<stem>`. For example, `my-pkg/openai`. Any `name:` field inside those configuration files is ignored.
 

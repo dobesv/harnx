@@ -29,10 +29,12 @@ pub use interaction::{
 };
 mod middleware;
 use middleware::{materialize_dispatch_result, run_middleware};
+mod trace_content;
 pub use middleware::{
     MaterializedToolResult, PreparedToolCall, ToolCallNext, ToolMiddlewareContext,
     ToolMiddlewareFn, ToolMiddlewareFuture, ToolMiddlewareOrigin, ToolMiddlewareOutcome,
 };
+use trace_content::{LeafArguments, LeafDispatch, ToolContentTrace};
 
 /// Callback invoked with a `&ToolCall` and the parsed arguments JSON.
 /// Used for both "tool is about to dispatch" and "tool returned a
@@ -443,12 +445,34 @@ async fn prepare_tool_call(
     Ok(ToolAdmission::Approved(Box::new(approved)))
 }
 
+/// Dispatch `call` as one leaf. `issued_arguments` are what its trace span
+/// records: the arguments the model (or, for inner calls, the script) issued,
+/// which differ from `call.json_data` when middleware rewrote them.
 async fn dispatch_authorized_call(
+    call: &ApprovedToolCall,
+    issued_arguments: &Value,
+    ctx: &ToolEvalContext,
+    abort_signal: &AbortSignal,
+    authorization: Option<&dyn harnx_core::tool::ReplayAuthorization>,
+) -> LeafDispatch {
+    match admit_dispatch(call, ctx, abort_signal, authorization).await {
+        Ok(()) => {
+            let arguments = LeafArguments {
+                dispatched: call.json_data.clone(),
+                issued: issued_arguments,
+            };
+            dispatch_tool_call(call.call.clone(), arguments, ctx, abort_signal).await
+        }
+        Err(error) => LeafDispatch::untraced(Err(error)),
+    }
+}
+
+async fn admit_dispatch(
     call: &ApprovedToolCall,
     ctx: &ToolEvalContext,
     abort_signal: &AbortSignal,
     authorization: Option<&dyn harnx_core::tool::ReplayAuthorization>,
-) -> Result<ToolProviderOutput, ToolError> {
+) -> Result<(), ToolError> {
     if abort_signal.aborted() {
         return Err(ToolError::Fatal(anyhow!(
             "interrupted during tool execution"
@@ -460,8 +484,7 @@ async fn dispatch_authorized_call(
     let admitted_call = call.effective_call();
     work_boundary(ctx, &admitted_call, abort_signal, WorkBoundary::Start)
         .await
-        .map_err(ToolError::Fatal)?;
-    dispatch_tool_call(call.call.clone(), call.json_data.clone(), ctx, abort_signal).await
+        .map_err(ToolError::Fatal)
 }
 
 async fn materialize_failed_tool_call(
@@ -497,7 +520,7 @@ async fn materialize_successful_tool_call(
     evaluation: &ToolEvaluation<'_>,
     approved: &ApprovedToolCall,
     provider_output: ToolProviderOutput,
-) -> Result<(ToolResult, bool)> {
+) -> Result<(ToolResult, bool, bool)> {
     let ToolEvaluation {
         ctx,
         abort_signal: abort,
@@ -514,8 +537,8 @@ async fn materialize_successful_tool_call(
     } else {
         crate::a2ui::prepare_tool_result_surfaces(&mut value)
     };
-    let images = if lossless_media {
-        vec![]
+    let (images, image_error_wrapped) = if lossless_media {
+        (vec![], false)
     } else {
         crate::media::prepare_tool_result_images(&mut value)
     };
@@ -535,6 +558,7 @@ async fn materialize_successful_tool_call(
             execution_context,
         ),
         was_null,
+        image_error_wrapped,
     ))
 }
 
@@ -594,7 +618,7 @@ pub async fn replay_tool_call(
         work_boundary(ctx, call, abort, WorkBoundary::Accept).await?;
         let (mut value, observation) = output.into_parts();
         let surfaces = crate::a2ui::prepare_tool_result_surfaces(&mut value);
-        let images = crate::media::prepare_tool_result_images(&mut value);
+        let (images, _) = crate::media::prepare_tool_result_images(&mut value);
         if !images.is_empty() {
             crate::media::redact_image_data(&mut value);
         }
@@ -679,35 +703,62 @@ fn detect_switch_agent(output: &Value) -> Option<SwitchAgentData> {
     })
 }
 
+/// Dispatch to `provider` inside an `execute_tool {tool}` span. With tool
+/// content capture on, the span records the issued arguments and stays open
+/// through the returned [`LeafDispatch::trace`] until the caller records the
+/// materialized result.
 async fn call_tool_with_tracing(
     provider: &dyn ToolProvider,
     tool_name: &str,
-    json_data: Value,
+    arguments: LeafArguments<'_>,
     origin: ToolCallOrigin<'_>,
     abort_signal: &AbortSignal,
     progress: Arc<dyn harnx_core::tool::ToolProgress>,
-) -> Result<ToolProviderOutput, ToolError> {
+) -> LeafDispatch {
+    // Exported as `execute_tool {tool}`; the Rust span name stays `tool_call`.
+    let exported_name =
+        crate::semconv::span_name(crate::semconv::operation::EXECUTE_TOOL, tool_name);
     let span = tracing::info_span!(
         "tool_call",
+        otel.name = exported_name.as_str(),
         otel.kind = "client",
+        gen_ai.operation.name = crate::semconv::operation::EXECUTE_TOOL,
+        gen_ai.tool.name = tool_name,
+        gen_ai.tool.call.id = origin.tool_call_id.filter(|id| !id.is_empty()),
         harnx.tool.name = tool_name,
         harnx.tool.arguments_bytes = tracing::field::Empty,
+        harnx.tool.arguments_modified = tracing::field::Empty,
+        gen_ai.tool.call.arguments = tracing::field::Empty,
+        harnx.gen_ai.tool.call.arguments.bytes = tracing::field::Empty,
+        harnx.gen_ai.tool.call.arguments.truncated = tracing::field::Empty,
+        harnx.gen_ai.tool.call.arguments.omitted = tracing::field::Empty,
+        gen_ai.tool.call.result = tracing::field::Empty,
+        harnx.gen_ai.tool.call.result.bytes = tracing::field::Empty,
+        harnx.gen_ai.tool.call.result.truncated = tracing::field::Empty,
+        harnx.gen_ai.tool.call.result.omitted = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
     if !span.is_disabled() {
-        let arguments_bytes = serde_json::to_vec(&json_data)
+        let arguments_bytes = serde_json::to_vec(&arguments.dispatched)
             .map(|arguments| i64::try_from(arguments.len()).unwrap_or(i64::MAX))
             .unwrap_or_default();
         span.record("harnx.tool.arguments_bytes", arguments_bytes);
     }
-    let result = provider
-        .call_tool_with_progress(tool_name, json_data, origin, abort_signal, progress)
+    let trace = ToolContentTrace::start(&span, tool_name, &arguments);
+    let output = provider
+        .call_tool_with_progress(
+            tool_name,
+            arguments.dispatched,
+            origin,
+            abort_signal,
+            progress,
+        )
         .instrument(span.clone())
         .await;
-    if result.is_err() {
+    if output.is_err() {
         span.record("otel.status_code", "ERROR");
     }
-    result
+    LeafDispatch { output, trace }
 }
 
 fn handoff_agent(tool_name: &str, ctx: &ToolEvalContext) -> String {
@@ -830,13 +881,15 @@ fn handoff_tool_output(
 
 async fn dispatch_tool_call(
     mut call: ToolCall,
-    json_data: Value,
+    arguments: LeafArguments<'_>,
     ctx: &ToolEvalContext,
     abort_signal: &AbortSignal,
-) -> Result<ToolProviderOutput, ToolError> {
+) -> LeafDispatch {
     ensure_tool_call_ids(std::slice::from_mut(&mut call));
     if call.name.ends_with("_session_handoff") {
-        return dispatch_session_handoff(call, json_data, ctx).await;
+        return LeafDispatch::untraced(
+            dispatch_session_handoff(call, arguments.dispatched, ctx).await,
+        );
     }
 
     let tool_call_id = call
@@ -858,7 +911,7 @@ async fn dispatch_tool_call(
         let result = call_tool_with_tracing(
             provider.as_ref(),
             &tool_name,
-            json_data.clone(),
+            arguments,
             ctx.origin(&tool_call_id),
             abort_signal,
             progress.clone(),
@@ -869,10 +922,10 @@ async fn dispatch_tool_call(
         return result;
     }
 
-    Err(ToolError::Recoverable(anyhow!(
+    LeafDispatch::untraced(Err(ToolError::Recoverable(anyhow!(
         "No tool provider configured for '{}'",
         call.name
-    )))
+    ))))
 }
 
 fn normalize_outer_result(
@@ -896,12 +949,14 @@ fn normalize_outer_result(
 #[cfg(test)]
 mod tests {
     mod a2ui;
+    mod content_capture;
     mod inner_call;
     mod inner_context;
     mod interaction;
     mod malformed_image;
     mod middleware;
     mod operator_url;
+    mod span;
 
     use super::*;
     use anyhow::anyhow;
@@ -1289,6 +1344,22 @@ mod tests {
         assert!(!serde_json::to_string(&results[0])
             .unwrap()
             .contains(private_path));
+    }
+
+    /// Dispatch one call outside an evaluation; the span handle is dropped.
+    async fn dispatch_plain(
+        call: ToolCall,
+        arguments: Value,
+        ctx: &ToolEvalContext,
+        abort_signal: &AbortSignal,
+    ) -> Result<ToolProviderOutput, ToolError> {
+        let leaf = LeafArguments {
+            dispatched: arguments.clone(),
+            issued: &arguments,
+        };
+        dispatch_tool_call(call, leaf, ctx, abort_signal)
+            .await
+            .output
     }
 
     fn test_context(providers: Vec<Arc<dyn ToolProvider>>) -> ToolEvalContext {
@@ -1729,13 +1800,13 @@ mod tests {
     async fn dispatched_handoff_agent(ctx: &ToolEvalContext, tool_name: &str) -> String {
         let call = ToolCall::new(tool_name.to_string(), json!({ "prompt": "go" }), None, None);
         let abort_signal = create_abort_signal();
-        let result =
-            match dispatch_tool_call(call, json!({ "prompt": "go" }), ctx, &abort_signal).await {
-                Ok(result) => result,
-                Err(ToolError::Recoverable(err) | ToolError::Fatal(err)) => {
-                    panic!("handoff dispatch should succeed: {err:#}")
-                }
-            };
+        let result = match dispatch_plain(call, json!({ "prompt": "go" }), ctx, &abort_signal).await
+        {
+            Ok(result) => result,
+            Err(ToolError::Recoverable(err) | ToolError::Fatal(err)) => {
+                panic!("handoff dispatch should succeed: {err:#}")
+            }
+        };
         result["agent"]
             .as_str()
             .expect("handoff result should carry an agent")
@@ -1745,7 +1816,7 @@ mod tests {
     async fn dispatched_handoff(ctx: &ToolEvalContext, tool_name: &str, arguments: Value) -> Value {
         let call = ToolCall::new(tool_name.to_string(), arguments.clone(), None, None);
         let abort_signal = create_abort_signal();
-        match dispatch_tool_call(call, arguments, ctx, &abort_signal).await {
+        match dispatch_plain(call, arguments, ctx, &abort_signal).await {
             Ok(result) => result.value,
             Err(ToolError::Recoverable(err) | ToolError::Fatal(err)) => {
                 panic!("handoff dispatch should succeed: {err:#}")
@@ -2074,7 +2145,7 @@ mod tests {
             None,
         );
         let abort_signal = create_abort_signal();
-        let result = match dispatch_tool_call(
+        let result = match dispatch_plain(
             call,
             json!({ "prompt": "do the thing" }),
             &ctx,
@@ -2138,7 +2209,7 @@ mod tests {
         let ctx = handoff_context(Some("pantheon"), "atlas_session_handoff", HashMap::new());
         let call = ToolCall::new("atlas_session_handoff".to_string(), json!({}), None, None);
         let abort_signal = create_abort_signal();
-        match dispatch_tool_call(call, json!({}), &ctx, &abort_signal).await {
+        match dispatch_plain(call, json!({}), &ctx, &abort_signal).await {
             Ok(_) => panic!("missing prompt must error"),
             Err(ToolError::Recoverable(e)) => {
                 assert!(e.to_string().contains("prompt"), "unexpected error: {e:#}");
@@ -2159,7 +2230,7 @@ mod tests {
             None,
         );
         let abort_signal = create_abort_signal();
-        match dispatch_tool_call(call, json!({ "prompt": "go" }), &ctx, &abort_signal).await {
+        match dispatch_plain(call, json!({ "prompt": "go" }), &ctx, &abort_signal).await {
             Ok(_) => panic!("unallowed handoff tool must error"),
             Err(ToolError::Recoverable(e)) => {
                 assert!(

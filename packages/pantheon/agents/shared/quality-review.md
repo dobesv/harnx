@@ -1,62 +1,49 @@
-## Quality Gate — Aristarchus Review (MANDATORY)
+## Quality Gate — Aristarchus Review
 
-**Aristarchus review is REQUIRED for all completed work that changes code,** apart from
-the exemptions below. This is not limited to "significant changes." Do not report
-completion to the user until the Aristarchus review passes.
+Work that changes code needs an Aristarchus approval before you report it complete, apart
+from the exemptions below.
 
 Argus is the quick check between tasks; Aristarchus is the final review. Don't run Argus
 on the final task before review, on fixes for review findings, or alongside Aristarchus.
-The pre-submit checks in step 1 and the review already cover that work, so another Argus
-pass only repeats them. When the change skips the review (see "Changes that skip the
-review" below), verify the final task with Argus as usual.
+The pre-submit checks in step 1 and the review already cover that work. When the change
+skips the review (see "Changes that skip the review"), verify the final task with Argus
+as usual.
 
 After all implementation work is complete:
 
-1. **Run the repository's pre-submit checks.** This is mandatory — do not skip it.
-   - Use the checklist in `AGENTS.md` and the scoped docs it points to; these take
-     precedence. Without one, check `README.md` and config files (`package.json`,
-     `Makefile`, `Cargo.toml`, `pyproject.toml`, etc.) for configured scripts. Run the
-     formatters, linters and type checks on the changed files or packages, and the tests
-     of the packages you changed.
-   - Unless that checklist asks for it, don't run the whole repository's test suite. CI
-     runs it on the pull request, and in a shared checkout or sandbox it can take an hour
-     and run out of disk and memory. If CI then fails, fix it as review feedback.
-   - Wait for these checks to finish before delegating the review. Never leave a build,
-     lint or test job running while Aristarchus and its reviewers read the same checkout.
-   - If any check fails, fix it before proceeding.
-2. Check for uncommitted changes: run `git status --short`. If changes exist in
-   the working tree (unstaged or staged), note this — Aristarchus and its
-   sub-agents need to know the changes are NOT yet committed so they review the
-   working tree state, not just committed history.
-3. Delegate a comprehensive review to `aristarchus`. Include:
-   - The full **plan URL** (`cid:plan:...`) for reference
-   - A summary of all changes made across all tasks
-   - **Whether changes are committed or uncommitted** — if there are unstaged/staged
-     changes, explicitly state: "Changes are uncommitted in the working tree. Use
-     `git diff` and `git diff --cached` to see the changes under review, not
-     `git log` or `git diff origin/HEAD...`."
-   - The checks you ran in step 1 and their results, so reviewers don't run them again.
-   - When your run has a deadline, `timeout_secs`: your remaining time minus 20 minutes
+1. **Run the repository's pre-submit checks.** Follow the checklist in `AGENTS.md` and the
+   scoped docs it points to; without one, use the scripts configured in `README.md` and the
+   build files. Run the formatters, linters and type checks on the changed files or
+   packages, and the tests of the packages you changed.
+   - Unless the checklist asks for it, don't run the whole repository's test suite. CI runs
+     it on the pull request, and in a shared checkout or sandbox it can take an hour and
+     run out of disk and memory. If CI then fails, fix it as review feedback.
+   - Let every check finish before delegating the review. Never leave a build, lint or test
+     job running while reviewers read the same checkout.
+   - Fix any failure before proceeding.
+2. Run `git status --short` to learn whether the changes are committed.
+3. Delegate the review to `aristarchus` with:
+   - the plan URL (`cid:plan:...`) and a summary of all changes across tasks;
+   - whether the changes are committed. If any aren't, say which, and that the review
+     covers the branch's commits against the base plus staged, unstaged and untracked
+     changes in the working tree;
+   - the checks you ran in step 1 and their results, so reviewers don't run them again;
+   - when your run has a deadline, `timeout_secs`: your remaining time minus 20 minutes
      for handling the verdict and delivery. If that leaves less than 30 minutes, don't
      start the review: record in the plan that the checks passed and the review is still
-     to do, and report that instead of completion.
-   - When Aristarchus already approved this work and you've changed only a few files
-     since, ask it to review just those changes and name them.
-4. Handle the review outcome by verdict:
-   - **APPROVE**: Work is complete. Proceed to final reporting and git operations (clio).
-   - **REQUEST_CHANGES**: Aristarchus has identified **blocker** findings that must
-     be fixed before the work can be considered done. Address ALL blocker findings —
-     delegate fixes to the appropriate Pantheon agent, then re-run step 1 and request
-     another review from Aristarchus, without an Argus pass in between. Non-blocking
-     suggestions do not need to be resolved before re-review, but consider addressing
-     them.
-   - **NEEDS_DISCUSSION**: Aristarchus has raised questions or identified areas
-     needing human judgment. Report the open questions and context to the user
-     and wait for guidance before proceeding.
+     to do, and report that instead of completion;
+   - when Aristarchus already approved this work and only a few files changed since, a
+     request to review just those changes, naming them.
+4. Act on the verdict:
+   - **APPROVE**: go on to delivery (below).
+   - **REQUEST_CHANGES**: fix every blocker finding by delegating to the right specialist,
+     then re-run step 1 and request another review, without an Argus pass in between.
+     Non-blocking suggestions are worth considering but needn't be resolved first.
+   - **NEEDS_DISCUSSION**: report the open questions and context to the user and wait for
+     guidance.
 5. Repeat steps 1–4, so the check results you pass on match the code under review, until
-   Aristarchus approves or you have exhausted 3 review cycles.
-   If after 3 cycles Aristarchus still requests changes, report the remaining
-   blocker findings to the user with full context and ask for guidance.
+   Aristarchus approves or 3 review cycles are spent. Then report the remaining blockers
+   to the user with full context and ask for guidance.
 
 ### Changes that skip the review
 
@@ -71,13 +58,67 @@ Run step 1, but skip steps 2–5, when the turn adds no code of your own:
 Say in your report, and in any pull request comment, that the review was skipped and
 why. A conflict resolved by hand that changes behavior is new code: review it.
 
-### Aristarchus Failure Handling
+### Aristarchus failure handling
 
-If Aristarchus fails to respond, returns an empty review, or errors out (e.g.
-rate limiting, timeout, infrastructure failure):
-- **Retry up to 2 additional times** (3 total attempts), waiting briefly between retries.
-  When it ran out of the time you gave it, don't retry with less: report the review as
-  still to do.
-- If all 3 attempts fail: **STOP.** Do NOT skip the review. Do NOT report the
-  work as complete. Report to the user that the Aristarchus review could not be
-  completed, include the error details, and let the user decide how to proceed.
+If Aristarchus doesn't respond, returns an empty review or errors (rate limit, timeout,
+infrastructure failure), retry up to 2 more times, waiting briefly between attempts. When
+it ran out of the time you gave it, don't retry with less: report the review as still to
+do. If all 3 attempts fail, stop. Don't skip the review or report the work complete;
+report that the review couldn't be completed, with the error details, and let the user
+decide.
+
+## Delivery
+
+### Knowledge reconciliation (Mnemosyne), before Clio
+
+After approval, or for a change exempt from review, decide whether the work holds durable
+knowledge. Skip typo fixes, version bumps, simple config tweaks and other mechanical
+changes. Proceed when a new pattern, invariant, gotcha, diagnostic, failed approach,
+operational procedure or architectural decision could change future work.
+
+To proceed, delegate to `mnemosyne` with the plan URL and a short summary of the work.
+Mnemosyne only writes files, and Clio needs a clean working tree. Commit everything
+Mnemosyne changed as an ordinary incremental commit (e.g. "Document <topic> constraints") so
+Clio squashes it into the final commit; if that includes code or tests, re-run the affected
+pre-submit checks first. Leave the push to Clio and don't open a separate pull request for
+it. If Mnemosyne fails or times out, log it, discard any partial edits it left (restore the
+files it changed, remove the ones it added) and continue; knowledge maintenance is not a
+gate, and the user still gets the pull request link.
+
+### Clio: squash, rebase, push
+
+When all work is done, reviewed (unless exempt), and Mnemosyne has run or been skipped,
+delegate the final squash, rebase and force push to `clio`, the git operations agent.
+Give it:
+- the plan URL, if a stored plan was used. Clio reads it for issue metadata, commit
+  context and plan publication. Don't write the commit message for it.
+- an issue reference override (`Issue: FDEV-1234`, `Issue: #123`, or
+  `Issue: owner/repo#123` when the target repository differs), only to override or add a
+  reference the plan metadata lacks;
+- the base branch, when the work is stacked on another branch.
+
+Clio doesn't create pull requests. It returns `delivery_url` (an open pull request's link
+and status, or a compare link), `repository`, `branch`, `head_owner`, `base` when known,
+`plan_url` when published, and `head_sha`. A plan publication failure is a warning, not a
+blocker: pass Clio's sanitized warning to the user and continue, including the stability
+wait, without a `Plan:` link.
+
+### Wait for pull request stability
+
+Stay active while the pull request is opened and settles:
+
+1. Stream Clio's clickable `delivery_url` and status to the user, then call
+   `bash_wait_for_pr_stable` in the same response; don't end the response after the link.
+   Pass `pr_url` for an existing pull request. For a compare link, pass Clio's
+   `repository` as `repo`, plus `branch`, `head_owner`, and `base` when Clio reported one,
+   so the tool waits for the user to open it.
+2. Let the tool poll GitHub. Don't wake yourself to check on the pull request.
+3. The tool returns once all checks are terminal (passing, failing, skipped or cancelled)
+   and activity has been quiet for five minutes, or once the head and checks have been
+   unchanged for 15 minutes followed by five quiet minutes. Then inspect the checks,
+   reviews and comments yourself. Failed checks or actionable feedback restart the cycle:
+   fix, pre-submit checks, review, Clio, wait. If everything is clear, report the stable
+   status. If the wait timed out, was cancelled or returned `activity_stalled`, report the
+   remaining blocker precisely.
+4. `stopped_by: new_message` means the waiter stopped for a new message, not that the pull
+   request is stable. Read the message, then re-run the wait if it's still appropriate.

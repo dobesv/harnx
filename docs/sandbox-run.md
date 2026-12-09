@@ -286,7 +286,7 @@ These match the `harnx-bash-tools` environment variables, so the same shell prof
 
 Paths support `~` expansion and project-root pseudo-variables. CLI flags and env vars both accumulate — they are not mutually exclusive.
 
-> **MCP servers that need a static API key.** When an MCP server is launched through a sandbox-wrapped shim (e.g. `npx exa-mcp-server`), its environment is scrubbed like any other sandboxed process — so a key set in `~/.local/share/harnx/.env`, or in the server's `env:` block, will not reach it. Unlike the GitHub/Atlassian token flows below (where the real secret is kept out of the sandbox and injected into outbound requests by a proxy hook), a server that authenticates by sending the key itself just needs the value forwarded: add `HARNX_BASH_ENV_PASSTHROUGH=EXA_API_KEY` (or `--env EXA_API_KEY`). See the [MCP server config guide](configuration-guide.md#tool-servers-tool_servers).
+> **MCP servers that need a static API key.** When an MCP server is launched through a sandbox-wrapped shim (e.g. `npx exa-mcp-server`), its environment is scrubbed like any other sandboxed process — so a key set in `~/.local/share/harnx/.env`, or in the server's `env:` block, will not reach it. Unlike the GitHub/Atlassian token flows below (where the real secret is kept out of the sandbox and injected into outbound requests by a proxy hook), a server that authenticates by sending the key itself just needs the value forwarded: add `HARNX_BASH_ENV_PASSTHROUGH=EXA_API_KEY` (or `--env EXA_API_KEY`). See the [MCP server config guide](configuration/tool-servers.md#tool-servers-tool_servers).
 
 > **Note:** The `<COMMAND>` must come after `--` or at the very end of the arguments.
 
@@ -294,7 +294,7 @@ Paths support `~` expansion and project-root pseudo-variables. CLI flags and env
 
 By default, `harnx-sandbox-run` grants access to a curated set of system paths and common developer tools (like `cargo`, `npm`, and `git`).
 
-For the full list of default paths, see the [Bash toolset server documentation](bash-mcp-server.md#default-environment-allowlist).
+For the full list of default paths, see the [Bash toolset server documentation](bash-mcp-server.md#batch-contents).
 
 ### Current directory
 

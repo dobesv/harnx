@@ -11,7 +11,7 @@ multi-agent orchestration overhead.
 | `coder` | claude-sonnet-5-5 | Main coding assistant |
 | `compact-coder` | gpt-6-luna | Context compaction for long sessions |
 
-See [compaction prompt design](../../docs/agent-guide.md#compaction-prompt-design)
+See [compaction prompt design](../../docs/agents/prompts.md#compaction-prompt-design)
 for retention priorities, research sources, and evaluation guidance.
 
 ## Quick start
@@ -19,7 +19,7 @@ for retention priorities, research sources, and evaluation guidance.
 Install from GHCR (replace `v0.1.0` with the current release):
 
 ```sh
-harnx-pkg add ghcr.io/dobesv/harnx-packages/coding v0.4.23
+harnx-pkg add ghcr.io/dobesv/harnx-packages/coding v0.5.2
 ```
 
 Use a harnx build containing the model and client updates accompanying this package refresh.
@@ -48,7 +48,7 @@ OpenAI API model:
 | Agent | Ordered model chain |
 |-------|---------------------|
 | `coder` | Sonnet 5.5 → Codex Sol 6.2 → OpenAI Sol 6.2 → Gemini 4 Hydrogen → Bedrock GLM 5.3 |
-| `compact-coder` | Codex Luna → OpenAI Luna → Gemini 3.5 Flash-Lite → Haiku 5.5 → Bedrock Luna |
+| `compact-coder` | Codex Luna → OpenAI Luna → Bedrock Luna → Gemini 3.5 Flash-Lite → Haiku 5.5 |
 
 Sol 6.2 preserves coding quality when Sonnet is unavailable; Luna and Flash-Lite
 keep compaction inexpensive. Haiku 5.5 supplies a lower-cost Claude compaction

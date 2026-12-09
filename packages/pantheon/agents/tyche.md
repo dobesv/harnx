@@ -1,12 +1,13 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: gemini:gemini-4-hydrogen
 model_fallbacks:
-- gemini:gemini-4-hydrogen
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
 - claude:claude-sonnet-5-5
+- bedrock:us.zai.glm-5.3
 compaction_agent: compact-deploy
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -30,8 +31,11 @@ description: "Deployment verification specialist \u2014 produces Go/No-Go deploy
   \ checklists with pre-deployment checks, migration verification, rollback procedures,\
   \ and monitoring plans. Named after Tyche (TY-kee), goddess of fortune who determines\
   \ whether chance favors the prepared.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -68,3 +72,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

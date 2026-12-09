@@ -127,6 +127,7 @@ fn tool_args(value: Value) -> Map<String, Value> {
 
 mod allowlist;
 mod concurrency;
+mod data_read;
 mod directory_search;
 mod edit_ops;
 #[cfg(unix)]
@@ -138,6 +139,9 @@ mod regex_replace;
 mod rollback;
 #[cfg(unix)]
 mod script_mutation;
+mod structural_read;
 mod write_attachment;
 mod write_bytes;
 mod write_ops;
+
+mod overflow;

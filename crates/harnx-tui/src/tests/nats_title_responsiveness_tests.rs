@@ -549,6 +549,7 @@ async fn assert_picker_paths_retire_rename(
         agents: vec![format!("{AGENT_NAME}@{TEST_CLUSTER}")],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
     dispatch_key_unblocked(
         harness.tui(),
@@ -582,6 +583,7 @@ async fn assert_picker_paths_retire_rename(
         origin_agent: Some(format!("athena@{TEST_CLUSTER}")),
         origin_session: Some(shared_id.to_string()),
         error: None,
+        match_context: None,
     });
     dispatch_key_unblocked(
         harness.tui(),

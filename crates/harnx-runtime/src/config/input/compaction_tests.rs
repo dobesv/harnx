@@ -379,6 +379,16 @@ fn session_with_large_middle() -> (GlobalConfig, Arc<CaptureLog>) {
     session_with_middle_output(json!({"text": "word ".repeat(10000)}))
 }
 
+/// The archived round is not sent again as a tool round. Its call id may
+/// appear once, in the summary's list of earlier results, as the argument
+/// that reads the result back.
+fn assert_archived_round_is_only_listed(body: &Value) {
+    let text = body.to_string();
+    let listed = text.matches(r#"call_id\":\"dropped-call"#).count();
+    assert!(listed <= 1, "{text}");
+    assert_eq!(text.matches("dropped-call").count(), listed, "{text}");
+}
+
 fn session_with_middle_output(output: Value) -> (GlobalConfig, Arc<CaptureLog>) {
     let suffix = tool_suffix();
     let mut dropped = suffix[1..3].to_vec();
@@ -572,7 +582,7 @@ fn compaction_claude_serialized_request_preserves_prompt_and_tool_round() {
     assert_text_contains(&messages[1]["content"], "remove hex");
     assert_claude_tool_round(&messages[2..4]);
     assert_text_contains(&messages[4]["content"], "hex removed and verified");
-    assert!(!body.to_string().contains("dropped-call"));
+    assert_archived_round_is_only_listed(&body);
 }
 
 #[test]
@@ -595,7 +605,7 @@ fn compaction_openai_serialized_request_preserves_prompt_and_tool_round() {
     assert_eq!(messages[2]["content"], "remove hex");
     assert_openai_tool_round(&messages[3..5]);
     assert_eq!(messages[5]["content"], "hex removed and verified");
-    assert!(!body.to_string().contains("dropped-call"));
+    assert_archived_round_is_only_listed(&body);
 }
 
 #[test]
@@ -610,7 +620,7 @@ fn compaction_gemini_serialized_request_preserves_prompt_and_tool_round() {
     assert_eq!(messages[1]["parts"][0]["text"], "remove hex");
     assert_gemini_tool_round(&messages[2..4]);
     assert_eq!(messages[4]["parts"][0]["text"], "hex removed and verified");
-    assert!(!body.to_string().contains("dropped-call"));
+    assert_archived_round_is_only_listed(&body);
 }
 
 #[tokio::test]

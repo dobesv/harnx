@@ -14,6 +14,26 @@ use super::*;
 async fn steered_drain(
     t: &TwoBackends,
 ) -> Result<(Value, harnx_a2a_server::store::FirstMessageReservation)> {
+    let (task, saved, _) = steered_drain_with_owner(t, false).await?;
+    Ok((task, saved))
+}
+
+/// [`steered_drain`], optionally with A parked inside its publication of the
+/// root round's output, so only B's background sweep can settle the task.
+/// A parked publisher can't run the ownership checks that would fail the turn
+/// and interrupt the drain, which a dead owner can't do either. Pausing A's
+/// next publication only after the drain starts doesn't park it: A has
+/// nothing to publish while the continuation is held, and notices the
+/// removed lease first. The guard releases A when dropped, including on a
+/// failed assertion.
+async fn steered_drain_with_owner(
+    t: &TwoBackends,
+    park_owner: bool,
+) -> Result<(
+    Value,
+    harnx_a2a_server::store::FirstMessageReservation,
+    Option<harnx_a2a_server::fault_injection::Pause>,
+)> {
     let first = t.a.rpc("alice", "SendMessage", first_message()).await?;
     let task = result_task(&first)?.clone();
     requested(t, 1).await?;
@@ -27,12 +47,18 @@ async fn steered_drain(
         task["id"],
         "steering must join the running task"
     );
+    let mut parked = park_owner.then(|| park_publisher(t));
     // The root round's TurnEnd lands here; the steered row opens a held
     // continuation round, so the drain is outstanding from this point on.
     t.h.llm.release.notify_one();
     requested(t, 2).await?;
+    if let Some(parked) = parked.as_mut() {
+        tokio::time::timeout(DEADLINE, parked.reached())
+            .await
+            .context("owner never published the root round")?;
+    }
     let saved = reservation(t).await?;
-    Ok((task, saved))
+    Ok((task, saved, parked))
 }
 
 fn task_id(task: &Value) -> Result<String> {
@@ -63,9 +89,18 @@ async fn fresh_task_completes(t: &TwoBackends, task: &Value, message_id: &str) -
     Ok(next_task)
 }
 
-/// Freeze A's publisher so only B's background sweep can settle the task.
-/// The guard releases A when dropped, including on a failed assertion.
-fn freeze_publisher(t: &TwoBackends) -> harnx_a2a_server::fault_injection::Pause {
+/// A [`steered_drain_with_owner`] whose parked owner then loses its lease,
+/// with B supervising. Returns the task id and the guard that parks A.
+async fn steered_drain_after_owner_loss(
+    t: &TwoBackends,
+) -> Result<(String, harnx_a2a_server::fault_injection::Pause)> {
+    let (task, saved, parked) = steered_drain_with_owner(t, true).await?;
+    remove_owner_lease(t, &saved.allocation.storage_key).await?;
+    supervise(t, &t.b);
+    Ok((task_id(&task)?, parked.context("the owner was not parked")?))
+}
+
+fn park_publisher(t: &TwoBackends) -> harnx_a2a_server::fault_injection::Pause {
     let hooks = t.a.backend.runner.fault_hooks();
     hooks.pause(
         Boundary::Publication,
@@ -76,11 +111,7 @@ fn freeze_publisher(t: &TwoBackends) -> harnx_a2a_server::fault_injection::Pause
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_loss_during_steered_drain_settles_with_the_steered_answer() -> Result<()> {
     let t = TwoBackends::start_script(Script::SteeringHeld).await?;
-    let (task, saved) = steered_drain(&t).await?;
-    let id = task_id(&task)?;
-    let freeze = freeze_publisher(&t);
-    remove_owner_lease(&t, &saved.allocation.storage_key).await?;
-    supervise(&t, &t.b);
+    let (id, freeze) = steered_drain_after_owner_loss(&t).await?;
     // The drain is outstanding: B's sweep must hold instead of archiving the
     // root round's answer while the steered row is still owed.
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -152,9 +183,8 @@ async fn cancel_during_steered_continuation_settles_and_frees_the_context() -> R
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_loss_with_cancel_intent_settles_without_waiting_out_the_drain_hold() -> Result<()> {
     let t = TwoBackends::start_script(Script::SteeringHeld).await?;
-    let (task, saved) = steered_drain(&t).await?;
+    let (task, saved, freeze) = steered_drain_with_owner(&t, true).await?;
     let id = task_id(&task)?;
-    let freeze = freeze_publisher(&t);
     // Durable cancel intent without the owner reacting: the recovery sweep
     // must not let the outstanding drain preempt the cancel.
     t.b.backend
@@ -203,13 +233,9 @@ async fn provider_failure_during_steered_continuation_settles_failed() -> Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_hold_expires_and_settles_when_the_drain_never_completes() -> Result<()> {
     let t = TwoBackends::start_script(Script::SteeringHeld).await?;
-    let (task, saved) = steered_drain(&t).await?;
-    let id = task_id(&task)?;
-    // Freeze A's publisher: A's own follow loop would settle on lease loss
-    // instead of B's sweep, bypassing the drain hold under test.
-    let freeze = freeze_publisher(&t);
-    remove_owner_lease(&t, &saved.allocation.storage_key).await?;
-    supervise(&t, &t.b);
+    // A is parked: its own follow loop would settle on lease loss instead
+    // of B's sweep, bypassing the drain hold under test.
+    let (id, freeze) = steered_drain_after_owner_loss(&t).await?;
     let started = std::time::Instant::now();
     // The held continuation round never answers: recovery must hold the
     // drain window, then fall through to the owner-loss interrupt+settle

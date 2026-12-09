@@ -6,7 +6,7 @@ use crate::common;
 use crate::worker;
 
 use anyhow::{Context, Result};
-use async_nats::jetstream::{consumer::PullConsumer, kv::Operation};
+use async_nats::jetstream::consumer::{pull, DeliverPolicy};
 use futures_util::StreamExt;
 use harnx_core::{event::NullSink, instance::ServerScope, session::SessionLogEntry};
 use harnx_runtime::{
@@ -383,6 +383,12 @@ async fn wait_for_health(url: &str, expected: reqwest::StatusCode) -> Result<()>
     Ok(())
 }
 
+/// Watches readiness across SIGTERM and returns once the worker is not ready.
+/// The worker clears readiness when shutdown starts and exits when its
+/// handoff is done, which takes about 2 ms, so a test scheduled late can find
+/// the listener already gone instead of a 503. Either ends the watch; the
+/// worker's exit status and its explicit lease release, checked afterwards,
+/// show the shutdown was graceful. A unit test covers clearing readiness.
 async fn observe_not_ready(url: &str, armed: tokio::sync::oneshot::Sender<()>) -> Result<()> {
     let client = reqwest::Client::new();
     let mut armed = Some(armed);
@@ -398,12 +404,15 @@ async fn observe_not_ready(url: &str, armed: tokio::sync::oneshot::Sender<()>) -
                 Ok(response) if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
                     return Ok::<_, anyhow::Error>(());
                 }
+                // The listener answered before SIGTERM, so only an exited
+                // worker refuses the connection afterwards.
+                Err(error) if armed.is_none() && error.is_connect() => return Ok(()),
                 Ok(_) | Err(_) => tokio::task::yield_now().await,
             }
         }
     })
     .await
-    .context("health endpoint never returned 503 after it was armed")??;
+    .context("worker neither reported not ready nor exited after SIGTERM")??;
     Ok(())
 }
 
@@ -440,26 +449,28 @@ async fn wait_for_lease_state(
     Ok(())
 }
 
-async fn worker_consumer(jetstream: &async_nats::jetstream::Context) -> Result<PullConsumer> {
-    let stream = jetstream
-        .get_stream(&format!("WORK_NOTIFY_{CLUSTER}"))
+/// Subscribe to JetStream's NAK advisories for the workers' activation
+/// consumer. The consumer's `num_redelivered` can't show a handoff: it counts
+/// redelivered messages not yet acknowledged, so an earlier scenario's
+/// redelivery being acknowledged can cancel this one out.
+async fn activation_naks(
+    jetstream: &async_nats::jetstream::Context,
+) -> Result<async_nats::Subscriber> {
+    let client = jetstream.client();
+    let naks = client
+        .subscribe(format!(
+            "$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED.WORK_NOTIFY_{CLUSTER}.workers"
+        ))
         .await?;
-    stream
-        .get_consumer("workers")
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    client.flush().await?;
+    Ok(naks)
 }
 
-async fn assert_redelivery_after(consumer: &PullConsumer, baseline: usize) -> Result<()> {
-    tokio::time::timeout(CI_TIMEOUT, async {
-        loop {
-            if consumer.get_info().await?.num_redelivered > baseline {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+async fn assert_activation_naked(naks: &mut async_nats::Subscriber) -> Result<()> {
+    tokio::time::timeout(CI_TIMEOUT, naks.next())
+        .await
+        .context("worker never returned its activation for redelivery")?
+        .context("activation NAK advisories closed")?;
     Ok(())
 }
 
@@ -587,11 +598,25 @@ async fn signal_and_wait_for_handoff(fixture: &Fixture, scenario: &RunningScenar
     let lease_bucket = open_lease_bucket(&fixture.jetstream, &lease_config)
         .await
         .context("open lease bucket after worker claimed the session")?;
+    // Lease markers are read with their headers as they arrive. The bucket
+    // keeps one message per key, so the replacement worker's acquisition can
+    // remove a marker before a separate read of it by revision.
+    let lease_subject = format!(
+        "{}{}",
+        lease_bucket.prefix,
+        lease_config.key_for_session(&scenario.session_key)
+    );
     let mut lease_changes = lease_bucket
-        .watch(lease_config.key_for_session(&scenario.session_key))
+        .stream
+        .create_consumer(pull::OrderedConfig {
+            filter_subject: lease_subject,
+            deliver_policy: DeliverPolicy::New,
+            ..Default::default()
+        })
+        .await?
+        .messages()
         .await?;
-    let consumer = worker_consumer(&fixture.jetstream).await?;
-    let baseline = consumer.get_info().await?.num_redelivered;
+    let mut naks = activation_naks(&fixture.jetstream).await?;
     let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
     let health_url = scenario.first_health_url.clone();
     let not_ready = tokio::spawn(async move { observe_not_ready(&health_url, armed_tx).await });
@@ -601,20 +626,17 @@ async fn signal_and_wait_for_handoff(fixture: &Fixture, scenario: &RunningScenar
 
     tokio::time::timeout(CI_TIMEOUT, async {
         loop {
-            let entry = lease_changes
+            let message = lease_changes
                 .next()
                 .await
                 .context("lease release watch closed")??;
-            if entry.operation == Operation::Put {
-                continue;
-            }
-            // A release leaves a KV purge marker. A lease left to expire
-            // leaves a marker too, but one nats-server writes, without
-            // the KV operation header.
-            let marker = lease_bucket.stream.get_raw_message(entry.revision).await?;
-            if marker
+            // A release leaves a KV purge marker. A put carries no KV
+            // operation header, and a lease left to expire leaves a marker
+            // that nats-server writes without one.
+            if message
                 .headers
-                .get("KV-Operation")
+                .as_ref()
+                .and_then(|headers| headers.get("KV-Operation"))
                 .is_some_and(|operation| operation.as_str() == "PURGE")
             {
                 return Ok::<_, anyhow::Error>(());
@@ -623,7 +645,7 @@ async fn signal_and_wait_for_handoff(fixture: &Fixture, scenario: &RunningScenar
     })
     .await
     .context("worker did not explicitly release its lease after SIGTERM")??;
-    assert_redelivery_after(&consumer, baseline).await?;
+    assert_activation_naked(&mut naks).await?;
     wait_for_lease_state(&fixture.jetstream, &scenario.session_key, true)
         .await
         .context("replacement worker never acquired the released session lease")

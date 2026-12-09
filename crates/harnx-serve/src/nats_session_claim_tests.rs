@@ -30,6 +30,8 @@ use crate::session_actor::SessionKey;
 use crate::test_support::TestConfigSandbox;
 use crate::{Server, ServerHandle, DEFAULT_DRAIN_TIMEOUT};
 
+mod guard_incarnation;
+
 const CLUSTER: &str = "claim-test";
 const AGENT: &str = "plain";
 

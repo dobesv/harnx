@@ -38,14 +38,19 @@ struct Fixture {
     registry: SessionRegistry,
     log: NatsSessionLog,
     lease: Arc<NatsSessionLease>,
+    agent_ref: &'static str,
     _control: AbortOnDropHandle<()>,
 }
 
 impl Fixture {
     async fn new(sandbox: &TestConfigSandbox) -> Self {
+        Self::with_cluster(sandbox, "shared").await
+    }
+
+    async fn with_cluster(sandbox: &TestConfigSandbox, cluster: &str) -> Self {
         let config = remote_config(sandbox).await;
-        let client = config.nats_client("shared").await.unwrap();
-        let js = config.nats_jetstream("shared").await.unwrap();
+        let client = config.nats_client(cluster).await.unwrap();
+        let js = config.nats_jetstream(cluster).await.unwrap();
         let mut scoped = config.clone();
         scoped.use_agent_by_name("plain").unwrap();
         let metadata = SessionMetadataStore::ensure(&js, 1).await.unwrap();
@@ -112,6 +117,11 @@ impl Fixture {
             registry,
             log,
             lease,
+            agent_ref: if cluster == harnx_runtime::config::LOCAL_CLUSTER_KEY {
+                "plain"
+            } else {
+                "plain@shared"
+            },
             _control: AbortOnDropHandle::new(control),
         }
     }
@@ -128,7 +138,7 @@ impl Fixture {
             Duration::from_secs(30),
             handle_ag_ui_rpc_bytes(
                 Method::POST,
-                "plain@shared",
+                self.agent_ref,
                 "interaction-rpc",
                 Bytes::from(request.to_string()),
                 &self.config,
@@ -274,4 +284,79 @@ async fn assert_recorded_conflicts(fixture: &Fixture) {
             })
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_interaction_conflict_keeps_exact_answer_without_actor_history_payload() {
+    let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
+    let sandbox = TestConfigSandbox::new();
+    let fixture = Fixture::with_cluster(&sandbox, harnx_runtime::config::LOCAL_CLUSTER_KEY).await;
+    let marker = "conflict-history-body-not-retained-".repeat(2048);
+    for index in 0..32 {
+        fixture
+            .log
+            .append_event_async(&SessionLogEntry::Message {
+                id: Some(format!("history-{index}")),
+                role: harnx_core::message::MessageRole::Assistant,
+                content: harnx_core::message::MessageContent::Text(marker.clone()),
+                timestamp: None,
+                fence_token: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    fixture
+        .log
+        .append_event_async(&ag_ui_interactions::tests::ready())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.respond("first", 3, "approve").await["result"]["outcome"],
+        "applied"
+    );
+    assert_recorded_conflicts(&fixture).await;
+    let handle = fixture
+        .registry
+        .get_or_spawn(SessionKey::local("plain", "interaction-rpc"));
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    handle
+        .tx
+        .send(SessionCommand::Observe { reply })
+        .await
+        .unwrap();
+    let subscription = receive.await.unwrap();
+    assert!(subscription.snapshot.messages.is_empty());
+    assert!(subscription.log_entries.is_none());
+    assert!(subscription.session_base.is_none());
+    let replay = &subscription.observer.as_ref().unwrap().replay;
+    let metadata = serde_json::to_string(replay.metadata()).unwrap();
+    assert!(!metadata.contains("conflict-history-body-not-retained"));
+    assert!(!metadata.contains("operator note"));
+    assert!(metadata.len() < marker.len());
+    fixture.lease.release().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_interaction_conflict_reports_source_failure_instead_of_missing_recorded_answer() {
+    let _guard = harnx_runtime::client::TestStateGuard::new(None).await;
+    let sandbox = TestConfigSandbox::new();
+    let fixture = Fixture::with_cluster(&sandbox, harnx_runtime::config::LOCAL_CLUSTER_KEY).await;
+    fixture
+        .log
+        .append_event_async(&ag_ui_interactions::tests::ready())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.respond("first", 3, "approve").await["result"]["outcome"],
+        "applied"
+    );
+    fixture
+        .log
+        .append_event_async(&SessionLogEntry::Unknown)
+        .await
+        .unwrap();
+    let failed = fixture.respond("first", 3, "deny").await;
+    assert_eq!(failed["error"]["code"], -32003, "source failures must use the existing routing-failure error, not a shortened conflict: {failed}");
+    assert!(failed["error"]["data"].is_null());
+    fixture.lease.release().await.unwrap();
 }

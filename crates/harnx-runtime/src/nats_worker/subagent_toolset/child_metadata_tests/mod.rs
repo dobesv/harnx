@@ -61,7 +61,7 @@ pub(super) fn patch() -> ChildSessionMetadataPatch {
 pub(super) fn patch_json() -> Value {
     json!({
         "title": {"value": "  Child plan  ", "manual": true},
-        "variables": {"topic": "rust", "empty": ""},
+        "variables": [{"name": "topic", "value": "rust"}, {"name": "empty", "value": ""}],
         "properties": {"set": [{"name": "customer", "value": "acme", "inherit": true}]}
     })
 }
@@ -120,6 +120,7 @@ fn assistant_row(text: &str) -> SessionLogEntry {
 
 fn turn_end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
+        context_tokens: None,
         through_seq,
         fence_token: 1,
         timestamp: None,
@@ -889,6 +890,50 @@ async fn nats_candidate_only_admission_conflicts_without_append() -> Result<()> 
     assert_eq!(
         fixture.events("cand-meta").await?.len(),
         1,
+        "nothing appended"
+    );
+    Ok(())
+}
+
+/// A `session_send` naming a variable twice is a recoverable error before
+/// any reservation: the record keeps its revision and nothing is appended.
+#[tokio::test]
+async fn nats_send_duplicate_variable_names_dispatch_nothing() -> Result<()> {
+    let fixture = fixture().await?;
+    let seed = fixture
+        .request(
+            "seed-call",
+            json!({"message": "hi", "session_id": "dup-meta"}),
+        )
+        .await?;
+    fixture.send(&seed).await?;
+    let before = fixture.record("dup-meta").await?.expect("record exists");
+    let events_before = fixture.events("dup-meta").await?.len();
+
+    let request = fixture
+        .request(
+            "dup-call",
+            json!({
+                "message": "again",
+                "session_id": "dup-meta",
+                "metadata": {"variables": [
+                    {"name": "topic", "value": "rust"},
+                    {"name": "topic", "value": "go"}
+                ]}
+            }),
+        )
+        .await?;
+    let message = fixture.send_error(&request).await?;
+    assert!(
+        message.contains("duplicate variable name `topic`"),
+        "got: {message}"
+    );
+    let record = fixture.record("dup-meta").await?.expect("record exists");
+    assert_eq!(record.revision, before.revision, "no mutation");
+    assert_eq!(record.metadata, before.metadata, "record untouched");
+    assert_eq!(
+        fixture.events("dup-meta").await?.len(),
+        events_before,
         "nothing appended"
     );
     Ok(())

@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::document::{SpecDocument, SpecKind};
 use crate::error::SpecResult;
 use crate::naming::Namer;
-use crate::normalize::{normalize_document, NormalizedOperation};
+use crate::normalize::{normalize_document, NormalizeDiagnostics, NormalizedOperation};
 use crate::security::SecuritySchemes;
 
 /// A whole normalized specification, ready for discovery and dispatch.
@@ -27,7 +27,7 @@ pub struct Catalog {
     /// `info.version`, informational.
     pub info_version: String,
     /// Normalized server URLs (Swagger 2.0 `host`/`basePath`/`schemes`,
-    /// OpenAPI 3.0 `servers[].url`) — documentation only. The configured
+    /// OpenAPI 3.x `servers[].url`) — documentation only. The configured
     /// `--base-url` controls execution and is never taken from here.
     pub server_metadata: Vec<String>,
     /// Startup diagnostics for credential placements this release cannot
@@ -40,6 +40,12 @@ pub struct Catalog {
     /// constructible only up to its source; see the plan's blocked-acceptance
     /// record.
     pub schema_diagnostics: Vec<String>,
+    /// Startup diagnostics for `x-harnx-call-template` /
+    /// `x-harnx-result-template` values that were dropped because they are
+    /// not strings or do not compile. Each names the tool and the extension,
+    /// never the template text. Like schema diagnostics they describe the
+    /// source document and survive operation selection.
+    pub template_diagnostics: Vec<String>,
     /// The document's declared scheme names, informational.
     pub security_scheme_names: Vec<String>,
     pub(crate) credential_header_names: Vec<String>,
@@ -79,9 +85,8 @@ impl Catalog {
     pub fn build(document: &SpecDocument, server_name: &str) -> SpecResult<Self> {
         let mut namer = Namer::new(server_name)?;
         let schemes = SecuritySchemes::collect(document)?;
-        let mut schema_diagnostics = Vec::new();
-        let operations =
-            normalize_document(document, &mut namer, &schemes, &mut schema_diagnostics)?;
+        let mut diagnostics = NormalizeDiagnostics::default();
+        let operations = normalize_document(document, &mut namer, &schemes, &mut diagnostics)?;
         Ok(Self {
             server_name: server_name.to_string(),
             spec_kind: document.kind,
@@ -90,7 +95,8 @@ impl Catalog {
             info_version: info_field(&document.root, "version"),
             server_metadata: server_metadata(document),
             credential_diagnostics: dedup(&schemes.unsupported_scheme_types),
-            schema_diagnostics,
+            schema_diagnostics: diagnostics.schema,
+            template_diagnostics: diagnostics.template,
             security_scheme_names: schemes.scheme_names,
             credential_header_names: schemes.header_api_keys.into_keys().collect(),
             credential_query_names: schemes.query_api_keys.into_keys().collect(),
@@ -124,18 +130,30 @@ impl Catalog {
     }
 
     /// The compact discovery list. One `ToolSpec` per operation.
+    ///
+    /// `meta` carries the operation's display templates when it declares
+    /// any, and stays `None` otherwise.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         self.operations
             .iter()
-            .map(|operation| ToolSpec {
-                name: operation.raw_tool_name.clone(),
-                description: operation.description.clone(),
-                input_schema: operation.input_schema.clone(),
-                cancellation_guarantee: Default::default(),
-                idempotent_hint: operation.is_idempotent(),
-                read_only_hint: operation.is_read_only(),
-                timeout_secs: None,
-                meta: None,
+            .map(|operation| {
+                let mut spec = ToolSpec {
+                    name: operation.raw_tool_name.clone(),
+                    description: operation.description.clone(),
+                    input_schema: operation.input_schema.clone(),
+                    cancellation_guarantee: Default::default(),
+                    idempotent_hint: operation.is_idempotent(),
+                    read_only_hint: operation.is_read_only(),
+                    timeout_secs: None,
+                    meta: None,
+                };
+                if let Some(template) = &operation.call_template {
+                    spec = spec.with_call_template(template);
+                }
+                if let Some(template) = &operation.result_template {
+                    spec = spec.with_result_template(template);
+                }
+                spec
             })
             .collect()
     }
@@ -183,7 +201,7 @@ impl NormalizedOperation {
     fn is_idempotent(&self) -> bool {
         matches!(
             self.method.as_str(),
-            "get" | "head" | "options" | "put" | "delete"
+            "get" | "head" | "options" | "query" | "put" | "delete"
         )
     }
 }
@@ -360,5 +378,132 @@ mod tests {
         assert_eq!(branches, vec!["multipart/form-data"]);
         // The published input is the envelope; branches stay out of it.
         assert!(operation.input_schema["properties"]["body"]["properties"]["parts"].is_object());
+    }
+
+    /// One searchable operation whose extensions the caller supplies, next
+    /// to a plain operation that declares none.
+    fn template_document(extensions: Value) -> SpecDocument {
+        let mut search = json!({
+            "operationId": "searchMessages",
+            "parameters": [{
+                "name": "query",
+                "in": "query",
+                "schema": {"type": "string", "x-vendor-hint": "drop-me"}
+            }],
+            "responses": {"200": {"description": "ok"}}
+        });
+        search
+            .as_object_mut()
+            .unwrap()
+            .extend(extensions.as_object().unwrap().clone());
+        document(json!({
+            "openapi": "3.0.1",
+            "paths": {
+                "/search": {"get": search},
+                "/plain": {"get": {"operationId": "plain", "responses": {}}}
+            }
+        }))
+    }
+
+    fn spec<'a>(specs: &'a [ToolSpec], name: &str) -> &'a ToolSpec {
+        specs.iter().find(|spec| spec.name == name).unwrap()
+    }
+
+    #[test]
+    fn operation_templates_become_tool_meta() {
+        harnx_core::require_nextest();
+        let catalog = Catalog::build(
+            &template_document(json!({
+                "x-harnx-call-template": "Searched for \"{{ args.query.query }}\"",
+                "x-harnx-result-template": "HTTP {{ result.status }}"
+            })),
+            "srv",
+        )
+        .unwrap();
+        assert!(catalog.template_diagnostics.is_empty());
+        let specs = catalog.tool_specs();
+        let meta = spec(&specs, "searchMessages").meta.as_ref().unwrap();
+        assert_eq!(
+            Value::Object(meta.clone()),
+            json!({
+                "call_template": "Searched for \"{{ args.query.query }}\"",
+                "result_template": "HTTP {{ result.status }}"
+            })
+        );
+        assert!(spec(&specs, "plain").meta.is_none());
+    }
+
+    #[test]
+    fn operations_without_templates_keep_meta_none() {
+        harnx_core::require_nextest();
+        let catalog = Catalog::build(&template_document(json!({})), "srv").unwrap();
+        assert!(catalog.template_diagnostics.is_empty());
+        assert!(catalog.tool_specs().iter().all(|spec| spec.meta.is_none()));
+    }
+
+    #[test]
+    fn schema_extensions_are_stripped_while_operation_templates_survive() {
+        harnx_core::require_nextest();
+        let catalog = Catalog::build(
+            &template_document(json!({"x-harnx-call-template": "Searched"})),
+            "srv",
+        )
+        .unwrap();
+        let specs = catalog.tool_specs();
+        let search = spec(&specs, "searchMessages");
+        assert_eq!(
+            search.meta.as_ref().unwrap()["call_template"],
+            json!("Searched")
+        );
+        assert!(
+            !search.input_schema.to_string().contains("x-vendor-hint"),
+            "schema x-* keys must still be compacted away: {}",
+            search.input_schema
+        );
+        assert_eq!(
+            search.input_schema["properties"]["query"]["properties"]["query"],
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn invalid_or_non_string_template_is_dropped_and_its_sibling_kept() {
+        harnx_core::require_nextest();
+        for (extensions, kept_key, kept_value, dropped_key, problem) in [
+            (
+                json!({
+                    "x-harnx-call-template": "{{ args.query.query",
+                    "x-harnx-result-template": "HTTP {{ result.status }}"
+                }),
+                "result_template",
+                "HTTP {{ result.status }}",
+                "x-harnx-call-template",
+                "it does not compile as a MiniJinja template",
+            ),
+            (
+                json!({
+                    "x-harnx-call-template": "Searched",
+                    "x-harnx-result-template": 42
+                }),
+                "call_template",
+                "Searched",
+                "x-harnx-result-template",
+                "it is not a string",
+            ),
+        ] {
+            let catalog = Catalog::build(&template_document(extensions), "srv").unwrap();
+            let specs = catalog.tool_specs();
+            assert_eq!(specs.len(), 2, "the operation stays listed");
+            let meta = spec(&specs, "searchMessages").meta.as_ref().unwrap();
+            assert_eq!(meta.len(), 1, "only the valid key survives: {meta:?}");
+            assert_eq!(meta[kept_key], json!(kept_value));
+            assert_eq!(
+                catalog.template_diagnostics,
+                vec![format!(
+                    "API tool searchMessages (GET /search): dropped {dropped_key} because \
+                     {problem}; the tool keeps its default display"
+                )]
+            );
+        }
     }
 }

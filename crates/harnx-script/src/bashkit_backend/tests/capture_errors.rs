@@ -5,6 +5,7 @@ async fn fatal_command_error_survives_full_stderr_capture() {
     for cap in [0, 3, 9, 32] {
         let result = BashKitBackend
             .run(crate::ScriptRequest {
+                env: Default::default(),
                 script: "printf '123456789' >&2\nprobe\necho after",
                 python_functions: None,
                 limits: ScriptLimits {
@@ -60,7 +61,12 @@ async fn late_parse_error_is_capped_by_bashkit_before_classification() {
         };
         let observed = Arc::new(Mutex::new(String::new()));
         let chunks = observed.clone();
-        let mut bash = BashKitBackend::builder(&limits).build();
+        let mut bash = BashKitBackend::builder(
+            &limits,
+            &crate::ScriptEnv::default(),
+            Arc::new(InMemoryFs::new()),
+        )
+        .build();
         let result = bash
             .exec_streaming(
                 "set -e\nprintf '123456789' >&2\nif",

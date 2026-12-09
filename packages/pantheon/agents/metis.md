@@ -1,12 +1,13 @@
 ---
 role: subagent
-model: bedrock:us.zai.glm-5.3
+model: claude:claude-opus-5-5
 model_fallbacks:
-- gemini:gemini-4-hydrogen
 - codex:gpt-6.2-sol
 - openai:gpt-6.2-sol
-- claude:claude-sonnet-5-5
+- gemini:gemini-4-neon
+- bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-planner
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -35,7 +36,7 @@ description: "Pre-planning consultant \u2014 analyzes user requests before Daeda
   \ generates plans, identifying hidden intentions, ambiguities, and AI failure points.\
   \ Produces directives that guide the planner. Named after Metis (MEE-tis), the Greek\
   \ goddess of wisdom, prudence, and deep counsel.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Run commands inside the birdcage sandbox with hook support"
 
 [dependencies]
-harnx-sandbox-common = { path = "../harnx-sandbox-common" }
+harnx-sandbox-common = { workspace = true }
 harnx-core = { path = "../harnx-core" }
 clap = { workspace = true, features = ["derive"] }
 anyhow = { workspace = true }

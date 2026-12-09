@@ -19,14 +19,17 @@ results, and a multi-agent code review pipeline.
 
 | Agent | Model | Best For |
 |-------|-------|----------|
-| `hephaestus` | gpt-6.2-sol:high | Large refactors, migrations, deep implementation |
+| `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks, mechanical chores |
+| `arachne` | claude-sonnet-5-5 | Well-specified changes that follow existing patterns, test fixes, dependency updates |
+| `hephaestus` | claude-opus-5-5 | The default implementer: work that needs judgment, large refactors, migrations, hard debugging |
+| `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
 | `iris` | gemini-4-hydrogen | UI, frontend, visual engineering |
 | `apollo` | gemini-4-hydrogen | Creative solutions, novel UX |
-| `athena` | us.zai.glm-5.3 | Complex multi-file features, agent of last resort |
-| `hermes` | gpt-6-luna | Quick fixes, one-liners, config tweaks |
-| `hestia` | gpt-6-luna | Maintenance, dependency updates, linting |
-| `plato` | gpt-6.2-astra:max | Architecture, data modeling, complex algorithms |
 | `peitho` | gemini-4-hydrogen | Documentation, READMEs, release notes |
+
+`hermes`, `arachne`, `hephaestus` and `plato` have the same tools and differ in
+model strength and cost, cheapest first. The orchestrators pick the lowest one
+that fits the task and default to `hephaestus`.
 
 ### Research & Quality
 
@@ -37,7 +40,7 @@ results, and a multi-agent code review pipeline.
 | `librarian` | gemini-4-hydrogen | External knowledge — web search, docs, GitHub |
 | `oracle` | gpt-6.2-astra:max | Architectural decisions and consultation |
 | `argus` | gemini-4-hydrogen | Independent verification — PASS/FAIL with evidence |
-| `mnemosyne` | us.zai.glm-5.3 | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
+| `mnemosyne` | gemini-4-hydrogen | Knowledge compounding — reconciles durable knowledge into the authoritative docs, instructions, comments and tests |
 | `clio` | gemini-4-hydrogen | Git operations — squash, rebase, push |
 
 ### Code Review Pipeline (Aristarchus)
@@ -48,7 +51,9 @@ results, and a multi-agent code review pipeline.
 - Selects reviewers by changed file kind: code and tests get the core Muses plus applicable specialists, with a proportionate Urania approach review for code, architectural test changes, and docs that change system contracts or structure; docs get Euterpe and Terpsichore; mechanical changes get Terpsichore; dependency-only updates get Laocoön, which inspects published artifacts without executing package code. Mixed changes combine the applicable reviewers. Agent prompts and instructions count as code.
 - Reviews look for simpler approaches, unnecessary scope, vacuous or costly tests, and safe removal of obsolete code, tests, and docs. Requirement adjustments are explicit options with benefits and lost guarantees; they never silently change the acceptance criteria. Useful improvements can remain non-blocking.
 - **3 Judges**: Minos, Rhadamanthus, Aeacus — independently assess findings with consensus voting; skipped when completed Muse reviews report only Highlights or no findings
-- Produces structured reports with blocker/suggestion/highlight findings and inline PR comments
+- Captures immutable Git refs and content hashes with `review_save_snapshot`; checks per-file/domain coverage and exact finding excerpts with `review_save_validation`. Missing coverage and invalid anchors remain visible and prevent approval. These script tools save their JSON to plan notes themselves, so no agent copies it.
+- Builds bounded file groups with `review_save_plan`, carrying complete scoped instructions and advisory checklists with provenance. Global contract sweeps follow the group reviews; oversized files remain visible as deferred coverage.
+- Produces Markdown reports plus JSON review records under `.agent/reviews/`; returns them to the caller without posting to GitHub. See [review records](REVIEW.md) for the helper contract and limits.
 
 ### Compaction Agents
 
@@ -57,7 +62,7 @@ results, and a multi-agent code review pipeline.
 lightweight context-compression agents (gpt-6-luna) used to keep
 long conversations within token limits.
 
-See [compaction prompt design](../../docs/agent-guide.md#compaction-prompt-design)
+See [compaction prompt design](../../docs/agents/prompts.md#compaction-prompt-design)
 for retention priorities, research sources, and evaluation guidance.
 
 ---
@@ -67,7 +72,7 @@ for retention priorities, research sources, and evaluation guidance.
 Install from GHCR (replace `v0.1.0` with the current release):
 
 ```sh
-harnx-pkg add ghcr.io/dobesv/harnx-packages/pantheon v0.4.23
+harnx-pkg add ghcr.io/dobesv/harnx-packages/pantheon v0.5.2
 ```
 
 Use a harnx build containing the model and client updates accompanying this package refresh.
@@ -82,7 +87,7 @@ GEMINI_API_KEY=AIza...
 BEDROCK_API_KEY=...   # Amazon Bedrock API key
 ```
 
-Hestia also tries direct MiniMax M3.1 Flash after Luna when `MINIMAX_API_KEY`
+Hermes also tries direct MiniMax M3.1 Flash after Luna when `MINIMAX_API_KEY`
 is configured. Optional direct Z.AI routing uses `ZAI_API_KEY` and the
 [example package patch](zai.patch.example.yaml); Bedrock remains in the chain.
 See the [model policy](MODELS.md) for setup and request compatibility behavior.
@@ -181,10 +186,32 @@ agents via the `variables` system. These cover:
 - Agent identity/instructions for each specialist
 - Tool usage guides (shell execution, ast-grep search, ast-grep rewrite)
 - Cross-cutting protocols (output style, natural writing style, repo documentation
-  discovery, quality review gate, Clio delegation, Jira/GitHub lookup)
+  discovery, quality review gate and delivery, issue tracker lookup, async delegation)
 
 You can override individual shared files by creating matching files in your
 local `~/.config/harnx/agents/shared/` directory.
+
+When editing a fragment, don't restate what the model already receives from tool
+descriptions: the bash tools, the `<agent>_session_*` tools (which also carry
+each target agent's `description:`) and the `bash_tools/` templates describe
+their own parameters and results. A fragment should hold only policy the tools
+can't express, such as when to prefer one tool or how long to keep waiting.
+`crates/harnx-runtime/tests/it/agent_prompt_rendering.rs` pins some phrases with
+plain substring matches, so a line break inside a pinned phrase fails the test.
+
+---
+
+## Plan publishing
+
+When a stored plan is used for a PR delivery, Clio renders it as public-safe
+Markdown and publishes it to `refs/plans/<branch>` via the `bash_publish_plan`
+tool (`bash_tools/publish_plan.yaml` + `scripts/publish_plan.py`), then adds
+`Plan: <blob URL>` to the delivery commit message next to `Plan-Id:`. The
+publisher takes the Markdown as a parameter, scans it for secrets and email
+addresses, checks the GitHub destination and repository visibility, and pushes
+a single-file commit on top of the remote plan ref (non-force, reusing the
+commit when the content is unchanged). Flagged content stops publication so
+Clio can sanitize and retry.
 
 ---
 
@@ -201,7 +228,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 
 | Server | Namespace | Requires | Notes |
 |--------|-----------|----------|-------|
-| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution and the PR-stability waiter used after delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection. |
+| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution, the PR-stability waiter, and the `publish_plan` tool for publishing plans on delivery. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection before exec/spawn. |
 | `proxy_auth.yaml` | `proxy_auth_*` | None (bundled binary) | Long-lived GitHub/Atlassian auth proxy tool service. Provides `proxy_auth_environment` used by bash middleware. |
 | `fs.yaml` | `fs_*` | None (bundled binary) | Filesystem read/write. Opts into repository and development-tool allow batches. |
 | `plans.yaml` | `plans_*` | None (bundled binary) | NATS-backed plan/task/note management using canonical `cid:plan:` URLs. |

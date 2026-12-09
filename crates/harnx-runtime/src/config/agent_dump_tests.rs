@@ -102,6 +102,7 @@ fn render_test_agent_dump_fixture(
 
 fn make_tool_declaration(name: &str, description: &str) -> crate::tool::ToolDeclaration {
     crate::tool::ToolDeclaration {
+        prompt: None,
         name: name.to_string(),
         description: description.to_string(),
         parameters: Default::default(),

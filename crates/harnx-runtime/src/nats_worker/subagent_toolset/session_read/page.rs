@@ -17,7 +17,7 @@ pub(crate) struct EventWindow<'a> {
 }
 
 impl<'a> EventWindow<'a> {
-    fn bounded(self, read: &SequentialRead) -> Self {
+    pub(crate) fn bounded(self, read: &SequentialRead) -> Self {
         let lower = read.index_min.map_or(0, |min| {
             self.entries.partition_point(|(index, _)| *index < min)
         });

@@ -2,7 +2,7 @@ use super::*;
 use crate::nats_test_common::spawn_nats_server;
 use harnx_core::message::{MessageContent, MessageRole};
 
-fn user(text: &str) -> SessionLogEntry {
+pub(super) fn user(text: &str) -> SessionLogEntry {
     SessionLogEntry::Message {
         id: None,
         role: MessageRole::User,
@@ -19,6 +19,11 @@ async fn fenced_append_reports_the_cancel_that_moved_the_tail() {
     };
     let js = async_nats::jetstream::new(async_nats::connect(server.url()).await.unwrap());
     let log = NatsSessionLog::new_with_replicas(js, "fenced-session", 1);
+    cancel_after_the_tail_conflicts(&log).await;
+}
+
+/// Both log layouts must report the entry that moved the tail.
+pub(super) async fn cancel_after_the_tail_conflicts(log: &NatsSessionLog) {
     let tail = log.append_event_async(&user("go")).await.unwrap();
     // Another writer interrupts before the worker's next append.
     let cancel = SessionLogEntry::cancel_request("c-1".into(), "test".into());

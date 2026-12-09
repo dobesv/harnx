@@ -20,6 +20,9 @@
 //! fallback: "(no more scripted responses)"
 //! ```
 //!
+//! A tool may also set `input_schema` to advertise its own argument schema
+//! (`properties`, `required`, ...) instead of the permissive default.
+//!
 //! Tool calls consume `responses` in order (FIFO). Once exhausted, `fallback`
 //! is returned. `call_template`, when present, is emitted in the tool's `_meta`
 //! so the harnx TUI renders the call nicely (the same mechanism the real bash
@@ -45,6 +48,10 @@ pub struct MockToolDef {
     /// MiniJinja template the TUI uses to render the tool call (via `_meta`).
     #[serde(default)]
     pub call_template: Option<String>,
+    /// Advertised JSON Schema for the tool's arguments. Defaults to a
+    /// permissive object schema with no declared properties.
+    #[serde(default)]
+    pub input_schema: Option<Map<String, Value>>,
 }
 
 /// Parsed mock-MCP script.
@@ -104,6 +111,7 @@ pub struct MockMcpServer {
     challenge_cursor: AtomicUsize,
     request_log: Option<std::path::PathBuf>,
     audit_lock: std::sync::Mutex<()>,
+    initialized: tokio::sync::watch::Sender<bool>,
 }
 
 impl MockMcpServer {
@@ -120,6 +128,7 @@ impl MockMcpServer {
             challenge_cursor: AtomicUsize::new(0),
             request_log: None,
             audit_lock: std::sync::Mutex::new(()),
+            initialized: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -176,7 +185,7 @@ impl MockMcpServer {
     fn build_tools(&self) -> Vec<Tool> {
         // Permissive schema: the mock LLM supplies whatever arguments the
         // call_template references (path, command, …); accept them all.
-        let input_schema = Map::from_iter([
+        let permissive = Map::from_iter([
             ("type".to_string(), Value::String("object".to_string())),
             ("properties".to_string(), Value::Object(Map::new())),
             ("additionalProperties".to_string(), Value::Bool(true)),
@@ -188,7 +197,9 @@ impl MockMcpServer {
                 let mut tool = Tool::new(
                     def.name.clone(),
                     def.description.clone(),
-                    input_schema.clone(),
+                    def.input_schema
+                        .clone()
+                        .unwrap_or_else(|| permissive.clone()),
                 );
                 if let Some(template) = &def.call_template {
                     let meta = json!({ "call_template": template })
@@ -261,6 +272,7 @@ impl ServerHandler for MockMcpServer {
 
     async fn on_initialized(&self, _context: rmcp::service::NotificationContext<RoleServer>) {
         self.record("notifications/initialized", Value::Null);
+        self.initialized.send_replace(true);
     }
 
     async fn list_tools(
@@ -268,6 +280,12 @@ impl ServerHandler for MockMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        // rmcp dispatches the notification and request independently. Finish
+        // logging the legacy handshake before a list-only client can exit.
+        if self.script.legacy && self.request_log.is_some() {
+            // The channel stays open while this handler owns the sender.
+            let _ = self.initialized.subscribe().wait_for(|done| *done).await;
+        }
         self.record("tools/list", Value::Null);
         Ok(ListToolsResult::with_all_items(self.build_tools()))
     }
@@ -426,5 +444,22 @@ fallback: "(done)"
         // read_file has a call_template -> _meta set; run does not.
         assert!(tools[0].meta.is_some());
         assert!(tools[1].meta.is_none());
+    }
+
+    #[test]
+    fn tool_may_declare_its_own_input_schema() {
+        let server = MockMcpServer::from_script_str(
+            "tools:\n  - name: t\n    input_schema:\n      type: object\n      properties:\n        subId: {type: string}\n      required: [subId]\n",
+        )
+        .unwrap();
+        let tools = server.build_tools();
+        assert_eq!(
+            Value::Object((*tools[0].input_schema).clone()),
+            json!({"type": "object", "properties": {"subId": {"type": "string"}}, "required": ["subId"]})
+        );
+        let default = MockMcpServer::from_script_str(SCRIPT)
+            .unwrap()
+            .build_tools();
+        assert_eq!(default[0].input_schema["additionalProperties"], json!(true));
     }
 }

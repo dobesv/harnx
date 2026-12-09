@@ -7,8 +7,10 @@
 //! Both tools operate only over NATS JetStream. No filesystem or HTTP access.
 
 pub mod handlers;
+mod overflow;
 mod script_result;
 mod script_schema;
+mod structural_read;
 mod toolset;
 
 pub use script_result::ResultStyle;

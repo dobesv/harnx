@@ -128,7 +128,8 @@ pub async fn execute_tool_round_with_persistence(
     .await?;
     let eval_ctx = build_round_eval_context(&params, tool_round, durable.as_ref()).await;
     let tool_loop_guard = params.tool_loop_guard;
-    let guard = crate::tool_loop_guard::begin_round(tool_loop_guard.as_deref(), config, input);
+    let guard =
+        crate::tool_loop_guard::begin_round(tool_loop_guard.as_deref(), config, input, &eval_ctx);
     let (to_eval, refused) =
         screen_round_with_saved_denials(guard, config, &tool_calls, &eval_ctx, legacy_denied)
             .await?;
@@ -145,10 +146,16 @@ pub async fn execute_tool_round_with_persistence(
     )
     .await?;
     anyhow::ensure!(!abort_signal.aborted(), "interrupted during tool execution");
-    let results = crate::tool_loop_guard::finish_round(guard, results, refused, &tool_calls);
-    let mut results = populate_result_markdown(results, &eval_ctx);
+    let finished =
+        crate::tool_loop_guard::finish_round(guard, config, results, refused, &tool_calls);
+    let mut results = populate_result_markdown(finished.results, &eval_ctx);
     persist_tool_results(config, &mut results, dry_run, durable.as_ref()).await?;
-    Ok(results)
+    // The round's results are in the transcript, pointers included, so the
+    // stop reads as what followed them.
+    match finished.stop {
+        Some(terminal) => Err(repetition_stop_error(terminal, Ok(()))),
+        None => Ok(results),
+    }
 }
 
 /// Whether any call in the round targets a NATS tool that declared
@@ -787,6 +794,7 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
     let bash_inner_declarations =
         bash_catalog_for_slot(config, &bash_context_slot, bash_inner_declarations);
     let stack = base_provider_stack(config, nats_provider, extra_base_providers);
+    let bash_script_shapes = with_script_tool_shapes(&stack.script_shapes, &script_tools);
     // Script tools wrap only base providers, so they can never dispatch to
     // `bash` or to each other (decision 1, R10). The round snapshot's script
     // tools are threaded in (decision 12): the same accepted view that
@@ -803,6 +811,7 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
         bash_active,
         bash_inner_declarations,
         stack: &stack,
+        script_shapes: bash_script_shapes,
         script_provider: &script_provider,
         slot: bash_context_slot,
         full_payload: operator_command,
@@ -816,6 +825,8 @@ struct ScriptModeBashParams<'a> {
     bash_active: bool,
     bash_inner_declarations: Vec<ToolDeclaration>,
     stack: &'a BaseProviderStack,
+    /// The base tools' shapes plus the round's script tools'.
+    script_shapes: std::collections::BTreeMap<String, crate::ScriptShape>,
     script_provider: &'a Arc<dyn ToolProvider>,
     slot: Option<Arc<crate::bash_provider::BashEvalContextSlot>>,
     full_payload: bool,
@@ -830,6 +841,7 @@ fn script_mode_bash_provider(params: ScriptModeBashParams<'_>) -> Arc<dyn ToolPr
         bash_active,
         bash_inner_declarations,
         stack,
+        script_shapes,
         script_provider,
         slot,
         full_payload,
@@ -845,7 +857,7 @@ fn script_mode_bash_provider(params: ScriptModeBashParams<'_>) -> Arc<dyn ToolPr
             slot,
             payload_limit: stack.payload_limit.clone(),
             full_payload,
-            script_shapes: stack.script_shapes.clone(),
+            script_shapes,
         })
         .with_attachment_fetcher(stack.attachment_fetcher.clone())
         .with_media_store(stack.media_store.clone()),
@@ -902,6 +914,30 @@ fn base_provider_stack(
         attachment_fetcher,
         media_store,
     }
+}
+
+/// The `bash` tool can call the round's script tools, so their declared
+/// result fields and mapping join the base tools'. A script tool that
+/// collides with a base tool is not in the accepted view, and the base
+/// tool's shape is kept regardless.
+fn with_script_tool_shapes(
+    base: &std::collections::BTreeMap<String, crate::ScriptShape>,
+    script_tools: &[Arc<crate::config::script_tools::ResolvedScriptTool>],
+) -> std::collections::BTreeMap<String, crate::ScriptShape> {
+    let mut shapes = base.clone();
+    for tool in script_tools {
+        let definition = tool.definition();
+        if definition.output_schema.is_none() && definition.script_output.is_none() {
+            continue;
+        }
+        shapes
+            .entry(definition.name.clone())
+            .or_insert_with(|| crate::ScriptShape {
+                output: definition.script_output.clone(),
+                output_schema: definition.output_schema.clone(),
+            });
+    }
+    shapes
 }
 
 fn base_script_shapes(
@@ -1552,6 +1588,7 @@ mod tests {
         result_template: Option<&str>,
     ) -> ToolDeclaration {
         ToolDeclaration {
+            prompt: None,
             name: name.to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1661,6 +1698,7 @@ mod tests {
 
         // Declaration with kind
         let decl = ToolDeclaration {
+            prompt: None,
             name: "fs_read".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1701,6 +1739,7 @@ mod tests {
 
         // Declaration without kind
         let decl = ToolDeclaration {
+            prompt: None,
             name: "unknown_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1959,6 +1998,71 @@ mod tests {
                     assert!(
                         markdown.is_none(),
                         "no template => markdown must be None (consumer falls back to output)"
+                    );
+                }
+                other => panic!("expected Completed event, got {other:?}"),
+            }
+        });
+    }
+
+    /// A script tool declared in YAML with both templates renders them through
+    /// the same display path as MCP tools: exact call markdown from the call
+    /// arguments and exact result markdown from a concrete result value.
+    #[test]
+    fn script_tool_yaml_templates_render_call_and_result_markdown() {
+        let yaml = r#"
+name: jira_issue_search
+description: Search Jira.
+parameters:
+  type: object
+  properties:
+    jql: {type: string}
+bash: tool_input
+output: json
+call_template: 'Searched Jira: {{ args.jql }}'
+result_template: >-
+  {{ result.error if result.is_error else result.issues | length ~ ' issues' }}
+"#;
+        let definition: harnx_core::script_tool::ScriptToolDefinition =
+            serde_yaml::from_str(yaml).unwrap();
+        let decl = crate::config::script_tools::script_tool_declaration(&definition);
+        let mut decl_map = HashMap::new();
+        decl_map.insert(decl.name.clone(), decl);
+
+        let args = json!({"jql": "project = X"});
+        let call = ToolCall::new(
+            "jira_issue_search".to_string(),
+            args.clone(),
+            Some("call-1".to_string()),
+            None,
+        );
+        let result = json!({"issues": [{"key": "X-1"}, {"key": "X-2"}]});
+
+        with_recording_sink(|sink| {
+            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_result_with_template(&call, &result, &decl_map);
+            // A failed run has no `issues`; the template shows its error.
+            let failure = json!({"is_error": true, "error": "script tool 'jira_issue_search' timed out after 5s"});
+            emit_tool_result_with_template(&call, &failure, &decl_map);
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 3);
+            match &events[0] {
+                AgentEvent::Tool(ToolEvent::Started { markdown, .. }) => {
+                    assert_eq!(markdown.as_deref(), Some("Searched Jira: project = X"));
+                }
+                other => panic!("expected Started event, got {other:?}"),
+            }
+            match &events[1] {
+                AgentEvent::Tool(ToolEvent::Completed { markdown, .. }) => {
+                    assert_eq!(markdown.as_deref(), Some("2 issues"));
+                }
+                other => panic!("expected Completed event, got {other:?}"),
+            }
+            match &events[2] {
+                AgentEvent::Tool(ToolEvent::Completed { markdown, .. }) => {
+                    assert_eq!(
+                        markdown.as_deref(),
+                        Some("script tool 'jira_issue_search' timed out after 5s")
                     );
                 }
                 other => panic!("expected Completed event, got {other:?}"),

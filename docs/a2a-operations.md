@@ -29,7 +29,7 @@ an alternative to `--healthz-addr` (CLI wins). Metrics require `--metrics-addr`;
 there's no environment variable fallback. `/healthz` and `/metrics` aren't served
 on the A2A application port. Blank hosts bind `0.0.0.0`; restrict these unauthenticated
 operational listeners to the probe/scraper network rather than public ingress.
-See [Kubernetes deployment](kubernetes-deployment.md#a2a-backends-behind-ingress)
+See [Kubernetes deployment](deployment/overview.md#a2a-backends-behind-ingress)
 for named ports and a readiness probe.
 
 ## Request logs
@@ -66,12 +66,12 @@ Tokens and message parts aren't logged. The shared `HARNX_LOG_*` settings apply;
 External JSON-RPC router parse/envelope/parameter-decoding and method-not-found
 errors aren't hooked by these records. Unknown export paths aren't recorded
 either. Use HTTP metrics for those responses. See the
-[A2A server README](../crates/harnx-a2a-server/README.md#request-logging) for the
+[A2A server README](../crates/harnx-a2a-server/docs/setup.md#request-logging) for the
 field list and coverage details.
 
 ## Provisioning and limits
 
-Verified dependency pair: **NATS Server 2.11.6 / async-nats 0.50.0**. The lease
+Verified dependency pair: **NATS Server 2.15.3 / async-nats 0.53.0**. The lease
 bucket uses the server's message-TTL and limit-marker features. Don't infer support
 from the older minimum version for conditional publication alone.
 
@@ -276,7 +276,7 @@ Before rolling back to a version without interactive tool approval:
 
 ## Measured scope and capacity gaps
 
-Task7 tests use Linux light sandbox, actual NATS 2.11.6 file storage and R1. The
+Task7 measurements used Linux light sandbox, actual NATS 2.11.6 file storage and R1. The
 224 KiB answer case emits 69 chunks through a real worker and independent reader,
 retains 65 events at about 478 KiB, and completes in about 9.5 seconds (100 ms
 coalescing plus test barriers). Checkpointed authority is about 690 KiB; the full pending terminal authority

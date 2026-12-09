@@ -121,7 +121,7 @@ async fn non_modal_concurrent_conflicting_submit_conflicts() -> Result<()> {
 
     let slow = action_submission(&surface_id, publish_seq, "slow_act", None);
     let other = action_submission(&surface_id, publish_seq, "invisible_act", None);
-    let slow_task = spawn_submission(fixture.session.clone(), slow.clone());
+    let slow_task = spawn_submission(fixture.session.clone(), slow);
     let other_task = spawn_submission(fixture.session.clone(), other);
 
     // Whichever action wins the generation gate first applies; the other
@@ -138,19 +138,20 @@ async fn non_modal_concurrent_conflicting_submit_conflicts() -> Result<()> {
     fixture.slow_release.store(true, Ordering::SeqCst);
 
     let (slow_outcome, other_outcome) = (slow_task.await??, other_task.await??);
-    let mut outcomes = vec![slow_outcome, other_outcome];
-    outcomes.sort_by_key(|outcome| format!("{outcome:?}"));
-    assert_eq!(
-        outcomes,
-        vec![
-            SurfaceActionOutcome::Applied,
-            SurfaceActionOutcome::Conflicting
-        ],
-        "exactly one submit wins the generation"
-    );
-    assert!(fixture.slow_counter.load(Ordering::SeqCst) <= 1);
     let entries = fixture.entries().await?;
     assert_eq!(surface_action_entries(&entries).len(), 1);
+    let accepted =
+        harnx_runtime::surfaces::existing_surface_action(&entries, &surface_id, publish_seq)
+            .expect("one accepted action for this generation");
+    let (winner, loser, slow_calls) = match accepted.action.as_str() {
+        "slow_act" => (slow_outcome, other_outcome, 1),
+        "invisible_act" => (other_outcome, slow_outcome, 0),
+        action => panic!("unexpected accepted action: {action}"),
+    };
+    // The winner can observe its durable record before the worker's final reply.
+    assert!(winner.is_applied(), "recorded winner returned {winner:?}");
+    assert_eq!(loser, SurfaceActionOutcome::Conflicting);
+    assert_eq!(fixture.slow_counter.load(Ordering::SeqCst), slow_calls);
 
     fixture.daemon.abort();
     let _ = fixture.daemon.await;

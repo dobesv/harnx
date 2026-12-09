@@ -46,8 +46,10 @@ mod attachment;
 mod handler;
 mod handlers;
 mod mutation_result;
+mod overflow;
 mod params;
 mod sandbox_transport;
+mod structural_read;
 pub(crate) use handlers::ROLLBACK_FILE_DESCRIPTION;
 pub use sandbox_transport::SANDBOX_HTTP_MAX_REQUEST_BODY_BYTES;
 pub(crate) use sandbox_transport::{location_args, WRITE_BYTES_DESCRIPTION};
@@ -71,6 +73,7 @@ pub struct FsServer {
     history: Arc<HistoryManager>,
     repo_locks: Arc<Mutex<HashMap<PathBuf, Weak<RwLock<()>>>>>,
     file_locks: Arc<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>>,
+    structure_cache: Arc<Mutex<crate::structure::IndexCache>>,
 }
 
 /// Build a `_meta` block with only the call template. We deliberately

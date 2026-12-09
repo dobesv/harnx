@@ -118,7 +118,7 @@ Use the absolute path to `harnx-mcp-server` (find it with `which harnx-mcp-serve
 
 Claude Desktop only supports spawning local stdio processes in `claude_desktop_config.json`. It does not support remote HTTP URLs directly.
 
-To connect Claude Desktop to an HTTP instance of `harnx-mcp-server`, use a stdio-to-HTTP proxy like `harnx-mcp-remote`:
+To connect Claude Desktop to an HTTP instance of `harnx-mcp-server`, use the stdio-to-HTTP proxy mode of `harnx-mcp-remote` (`--mcp-stdio`; without it the binary registers on NATS instead of serving stdio):
 
 ```json
 {
@@ -126,6 +126,7 @@ To connect Claude Desktop to an HTTP instance of `harnx-mcp-server`, use a stdio
     "harnx-remote": {
       "command": "/path/to/harnx-mcp-remote",
       "args": [
+        "--mcp-stdio",
         "--url",
         "http://127.0.0.1:3010/mcp"
       ]

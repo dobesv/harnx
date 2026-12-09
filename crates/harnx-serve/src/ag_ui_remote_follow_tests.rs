@@ -1,8 +1,10 @@
 use super::*;
 use crate::ag_ui_remote_follow::{
-    event_frames, remote_terminal_frame, terminal_after_lease_poll, terminal_from_history,
-    AdvisoryForwarder, QueuedEvent, RemoteFollowTerminal, LEASE_ABSENT_THRESHOLD,
-    WORKER_LOST_MESSAGE,
+    reference::{
+        event_frames, remote_terminal_frame, terminal_from_history, AdvisoryForwarder, QueuedEvent,
+        RemoteFollowTerminal,
+    },
+    terminal_after_lease_poll, LEASE_ABSENT_THRESHOLD, WORKER_LOST_MESSAGE,
 };
 use harnx_runtime::nats_event_sink::LiveEventState;
 
@@ -119,10 +121,19 @@ fn worker_loss_uses_run_error_terminal() {
         .expect("confirmed lease absence must terminate the run");
     assert_eq!(
         terminal,
-        RemoteFollowTerminal::Error(WORKER_LOST_MESSAGE.to_string())
+        crate::ag_ui_remote_follow::RemoteFollowTerminal::Error(WORKER_LOST_MESSAGE.to_string())
     );
 
-    assert_terminal_frame(terminal, "RUN_ERROR", Some(WORKER_LOST_MESSAGE));
+    let events = decode_sse_bytes_chunks(vec![crate::ag_ui_remote_follow::remote_terminal_frame(
+        terminal,
+        "thread-worker-lost",
+        "run-worker-lost",
+    )]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "RUN_ERROR");
+    assert_eq!(events[0]["message"], WORKER_LOST_MESSAGE);
+    assert_eq!(events[0]["threadId"], "thread-worker-lost");
+    assert_eq!(events[0]["runId"], "run-worker-lost");
 }
 
 #[test]
@@ -132,6 +143,7 @@ fn durable_completion_uses_run_finished_terminal() {
     let history = vec![(
         2,
         harnx_core::session::SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 1,
             timestamp: None,
@@ -150,8 +162,16 @@ fn lease_return_resets_worker_loss_window() {
     let mut absent_count = LEASE_ABSENT_THRESHOLD - 1;
     assert_eq!(terminal_after_lease_poll(&mut absent_count, true), None);
     assert_eq!(absent_count, 0);
-    assert_eq!(terminal_after_lease_poll(&mut absent_count, false), None);
-    assert_eq!(absent_count, 1);
+    for expected in 1..LEASE_ABSENT_THRESHOLD {
+        assert_eq!(terminal_after_lease_poll(&mut absent_count, false), None);
+        assert_eq!(absent_count, expected);
+    }
+    assert_eq!(
+        terminal_after_lease_poll(&mut absent_count, false),
+        Some(crate::ag_ui_remote_follow::RemoteFollowTerminal::Error(
+            WORKER_LOST_MESSAGE.into()
+        ))
+    );
 }
 #[tokio::test]
 async fn completed_remote_path_orders_boundary_before_hydrated_handoff() {
@@ -179,7 +199,7 @@ async fn completed_remote_path_orders_boundary_before_hydrated_handoff() {
         frame_event(&snapshot_event(vec![user_msg("remote test")])).expect("snapshot frame"),
     ));
 
-    let stream = crate::ag_ui_remote_follow::completed_remote_stream(
+    let stream = crate::ag_ui_remote_follow::reference::completed_remote_stream(
         initial_frames,
         snapshot_frame,
         control_frames,
@@ -271,7 +291,7 @@ async fn remote_attach_suppresses_completed_tool_tail_without_forwarded_start() 
     let thread_id = Uuid::new_v4().to_string();
     let run_id = Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut forwarder = crate::ag_ui_remote_follow::AdvisoryForwarder::new(tx);
+    let mut forwarder = crate::ag_ui_remote_follow::reference::AdvisoryForwarder::new(tx);
 
     assert!(
         forwarder
@@ -317,7 +337,7 @@ async fn remote_poll_terminal_closes_text_when_final_advisory_is_missing() {
     let thread_id = Uuid::new_v4().to_string();
     let run_id = Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let mut forwarder = crate::ag_ui_remote_follow::AdvisoryForwarder::new(tx);
+    let mut forwarder = crate::ag_ui_remote_follow::reference::AdvisoryForwarder::new(tx);
 
     assert!(
         forwarder

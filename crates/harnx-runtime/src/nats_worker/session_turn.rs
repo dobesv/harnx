@@ -476,19 +476,24 @@ impl SessionTurn {
         if self.abort_signal.aborted() {
             return Ok(());
         }
-        let usage = self
+        let accounting = self
             .per_session
             .read()
             .session
             .as_ref()
-            .map(|session| session.completion_usage().clone())
+            .map(|session| {
+                (
+                    session.completion_usage().clone(),
+                    session.context_tokens.clone(),
+                )
+            })
             .unwrap_or_default();
         WorkerRuntime::record_session_turn_end(
             &self.backend,
             &self.lease,
             Some(&*self.event_sink),
             turn_cursor,
-            usage,
+            accounting,
         )
         .await
     }
@@ -1197,6 +1202,7 @@ mod pending_input_admission_tests {
 
     fn turn_end(through_seq: u64) -> SessionLogEntry {
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq,
             fence_token: 0,
             timestamp: None,

@@ -163,6 +163,7 @@ async fn dispatch_outcome(
     } else {
         let output = dispatch_authorized_call(
             call,
+            &call.json_data,
             evaluation.ctx,
             evaluation.abort_signal,
             evaluation.authorization,

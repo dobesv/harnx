@@ -30,7 +30,8 @@ async fn spawn_test_nats_honors_binary_override_and_preserves_guards() {
         return;
     };
     let _binary = TestEnvGuard::new("NATS_SERVER_BIN", binary);
-    let _path = TestEnvGuard::new("PATH", "");
+    let decoy = tempfile::tempdir().unwrap();
+    let _path = TestEnvGuard::new("PATH", path_with_decoy(decoy.path()));
     let (url, mut server, store) = spawn_test_nats()
         .await
         .expect("binary override must be used");
@@ -44,6 +45,28 @@ async fn spawn_test_nats_honors_binary_override_and_preserves_guards() {
     assert!(store_path.is_dir(), "store guard must remain caller-owned");
     drop(store);
     assert!(!store_path.exists());
+}
+
+/// A `PATH` whose first `nats-server` exits at once, so a lookup that ignored
+/// `NATS_SERVER_BIN` fails startup. The rest of `PATH` stays: a version
+/// manager's shim (asdf's is a bash script) needs it to find its interpreter
+/// and the real binary.
+#[cfg(unix)]
+fn path_with_decoy(directory: &std::path::Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let decoy = directory.join("nats-server");
+    std::fs::write(&decoy, "#!/bin/sh\nexit 42\n").unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(directory.to_owned()).chain(std::env::split_paths(&rest)))
+        .unwrap()
+}
+
+/// Without executable scripts, an empty `PATH` is the only way to prove the
+/// override was used.
+#[cfg(not(unix))]
+fn path_with_decoy(_directory: &std::path::Path) -> std::ffi::OsString {
+    std::ffi::OsString::new()
 }
 
 #[cfg(unix)]

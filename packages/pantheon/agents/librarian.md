@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-researcher
+compress_threshold: 800000
 use_tools:
 - context7_query-docs
 - context7_resolve-library-id
@@ -18,7 +19,7 @@ use_tools:
 description: "External knowledge researcher \u2014 searches the web, library documentation,\
   \ and public GitHub repositories to find best practices, patterns, API references,\
   \ and solutions to technical questions.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: librarian_core
   description: Core identity and instructions for Librarian

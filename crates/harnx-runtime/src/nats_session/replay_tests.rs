@@ -161,6 +161,7 @@ fn replay_with_declarations_renders_tool_call_and_result_templates() {
         ),
     ];
     let declaration = ToolDeclaration {
+        prompt: None,
         name: "read".into(),
         description: String::new(),
         parameters: Default::default(),
@@ -218,6 +219,7 @@ fn replay_with_kind_propagates_declared_kind() {
 
     // Declaration with Edit kind
     let declaration = ToolDeclaration {
+        prompt: None,
         name: "edit".into(),
         description: String::new(),
         parameters: Default::default(),
@@ -303,6 +305,7 @@ fn replay_marks_image_attachments_in_user_and_assistant_messages() {
 fn replay_control_entries_emit_nothing() {
     let entries: Vec<_> = vec![
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 1,
             fence_token: 7,
             timestamp: None,

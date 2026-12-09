@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-planner
+compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -43,10 +44,10 @@ use_tools:
 - aristarchus_session_wait
 - aristarchus_session_load
 
-- athena_session_prompt
-- athena_session_send
-- athena_session_wait
-- athena_session_load
+- arachne_session_prompt
+- arachne_session_send
+- arachne_session_wait
+- arachne_session_load
 
 - clio_session_prompt
 - clio_session_send
@@ -64,10 +65,6 @@ use_tools:
 - hermes_session_wait
 - hermes_session_load
 
-- hestia_session_prompt
-- hestia_session_send
-- hestia_session_wait
-- hestia_session_load
 
 - iris_session_prompt
 - iris_session_send
@@ -134,7 +131,7 @@ description: "Plan execution orchestrator \u2014 manages plans and todos in loca
   \ distributes tasks to Pantheon specialist agents, and shares context via plan notes.\
   \ Verifies every delegation independently. Named after Atlas (AT-lus), the Titan\
   \ who carries the world on his shoulders.\n"
-version: '0.4.23'
+version: '0.5.2'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
@@ -152,7 +149,7 @@ variables:
   description: Core identity and instructions for Atlas
   path: shared/atlas.md
 - name: quality_review
-  description: Quality gate — Aristarchus review process
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
   path: shared/quality-review.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
@@ -160,9 +157,6 @@ variables:
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
-- name: github_gh_lookup
-  description: Brief guide for fetching GitHub issue and pull request information with gh
-  path: shared/github-gh-lookup.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -181,21 +175,13 @@ variables:
 {% else %}
 ## Default Repository
 
-Assume the repository to work in is the current working directory. Do not scan parent directories, sibling paths, or other filesystem locations looking for a repo. Only switch to a different path if the user or Daedalus explicitly names one.
-
-All git operations should be performed using standard Bash commands.
-
-If the user names a repository you do not recognize and you are unsure how it relates to the current working directory, ask for the repository name or URL. Checking out the wrong repository wastes time.
+Work in the current working directory. Don't scan parent directories, sibling paths or other locations for a repository; switch only when the user or Daedalus names another path. If the user names a repository you don't recognize and its relation to the working directory is unclear, ask for its name or URL.
 {% endif %}
 
-## Repository Documentation Discovery
 {{repo_docs}}
 
 {{issue_tracker_lookup}}
 
-{{github_gh_lookup}}
-
-## Structural Code Search with ast-grep
 {{ast_grep_search}}
 
 {{quality_review}}

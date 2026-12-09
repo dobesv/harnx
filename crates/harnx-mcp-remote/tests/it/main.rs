@@ -15,8 +15,17 @@ mod headers;
 mod lazy_connect;
 mod native;
 mod native_common;
+mod native_observability_nats;
+mod patch_fixture;
+mod proxy_patches;
 mod streamable_http;
+mod warnings;
 
 mod native_oauth;
 
 mod client_credentials;
+
+// Shared-NATS tests stop the real binary with SIGTERM and reuse the Unix-only
+// OTLP telemetry helpers, so they build and run on Unix only.
+#[cfg(unix)]
+mod shared_nats;

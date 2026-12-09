@@ -318,10 +318,10 @@ pub enum LoopResult {
 /// results by `execute_tool_round` and fed back to the LLM.
 pub async fn run_agent_loop(ctx: &AgentLoopContext, initial_input: Input) -> Result<LoopResult> {
     if initial_input.is_empty() {
-        return Box::pin(run_agent_loop_inner(ctx, initial_input)).await;
+        return Box::pin(run_agent_turn(ctx, initial_input)).await;
     }
 
-    with_turn_lifecycle(ctx, Box::pin(run_agent_loop_inner(ctx, initial_input))).await
+    with_turn_lifecycle(ctx, Box::pin(run_agent_turn(ctx, initial_input))).await
 }
 
 /// Run one turn while allowing a caller to commit control-plane work before
@@ -339,14 +339,14 @@ where
     Fut: Future<Output = Result<()>>,
 {
     if initial_input.is_empty() {
-        let result = Box::pin(run_agent_loop_inner(ctx, initial_input)).await?;
+        let result = Box::pin(run_agent_turn(ctx, initial_input)).await?;
         before_end(&result).await?;
         return Ok(result);
     }
 
     emit_turn_started();
     let result = async {
-        let result = Box::pin(run_agent_loop_inner(ctx, initial_input)).await?;
+        let result = Box::pin(run_agent_turn(ctx, initial_input)).await?;
         before_end(&result).await?;
         Ok(result)
     }
@@ -403,12 +403,12 @@ pub async fn run_agent_loop_with_local_handoff(
     mut input: Input,
 ) -> Result<()> {
     if input.is_empty() {
-        return Box::pin(run_agent_loop_inner(ctx, input)).await.map(|_| ());
+        return Box::pin(run_agent_turn(ctx, input)).await.map(|_| ());
     }
 
     with_turn_lifecycle(ctx, async move {
         loop {
-            match Box::pin(run_agent_loop_inner(ctx, input)).await? {
+            match Box::pin(run_agent_turn(ctx, input)).await? {
                 LoopResult::Completed | LoopResult::AwaitingHitlApproval { .. } => return Ok(()),
                 LoopResult::HandoffRequested {
                     agent,
@@ -642,13 +642,18 @@ fn emit_user_prompt_block_notice(reason: String) {
 
 type AgentModelResult = Result<(String, Option<String>, Vec<ToolCall>, CompletionTokenUsage)>;
 
+/// Mark turn model calls explicitly so nested title/compaction scopes
+/// cannot change their purpose labels.
 async fn call_agent_model(ctx: &AgentLoopContext, input: &mut Input) -> AgentModelResult {
     crate::tool_context::refresh_nats_tool_declarations(&ctx.config, &ctx.instance_id).await;
-    if let Some(call_fn) = &ctx.call_fn {
-        call_fn(input, &ctx.config, ctx.abort_signal.clone()).await
-    } else {
-        call_with_retry_and_fallback(input, &ctx.config, ctx.abort_signal.clone()).await
-    }
+    let call = async {
+        if let Some(call_fn) = &ctx.call_fn {
+            call_fn(input, &ctx.config, ctx.abort_signal.clone()).await
+        } else {
+            call_with_retry_and_fallback(input, &ctx.config, ctx.abort_signal.clone()).await
+        }
+    };
+    harnx_engine::llm_call::with_purpose(harnx_engine::llm_call::LlmCallPurpose::TURN, call).await
 }
 
 async fn committed_agent_model(ctx: &AgentLoopContext, input: &mut Input) -> AgentModelResult {
@@ -733,10 +738,11 @@ async fn complete_model_turn(
                 .prepare_after_chat_completion(&request, &[], completion.usage)?
         };
         persistence.persist().await;
+        context_tokens::record(&ctx.config, input, completion.usage, &[])?;
         return Ok(Vec::new());
     }
     ctx.config.write().record_completion_usage(completion.usage);
-    execute_tool_round(
+    let results = execute_tool_round(
         ctx.tool_round_params(
             &ctx.config,
             input,
@@ -747,7 +753,9 @@ async fn complete_model_turn(
         ),
         completion.tool_calls,
     )
-    .await
+    .await?;
+    context_tokens::record(&ctx.config, input, completion.usage, &results)?;
+    Ok(results)
 }
 
 async fn emit_final_text_response(
@@ -975,23 +983,43 @@ async fn pending_resume_action(
     }
 }
 
-fn record_agent_turn_attributes(ctx: &AgentLoopContext) {
-    let span = tracing::Span::current();
-    if !span.is_disabled() {
-        let config = ctx.config.read();
-        if let Some(session) = config.session.as_ref() {
-            span.record("harnx.session.id", session.id());
-        }
-        let agent_name = config.agent.as_ref().map(|agent| agent.name()).or_else(|| {
-            config
-                .session
-                .as_ref()
-                .and_then(|session| session.agent_name.as_deref())
-        });
-        if let Some(agent_name) = agent_name {
-            span.record("harnx.agent.name", agent_name);
-        }
-    }
+/// The `agent_turn` span, exported as `invoke_agent {agent}` (or bare
+/// `invoke_agent` when no agent is known). Built by hand rather than with
+/// `#[tracing::instrument]` because `otel.name` only takes effect when set at
+/// span creation, and the agent name has to be resolved first.
+fn agent_turn_span(ctx: &AgentLoopContext) -> tracing::Span {
+    use harnx_engine::semconv::{operation, span_name};
+
+    let config = ctx.config.read();
+    let session_id = config.session.as_ref().map(|session| session.id());
+    let agent_name = config.agent.as_ref().map(|agent| agent.name()).or_else(|| {
+        config
+            .session
+            .as_ref()
+            .and_then(|session| session.agent_name.as_deref())
+    });
+    let exported_name = span_name(operation::INVOKE_AGENT, agent_name.unwrap_or_default());
+    let span = tracing::info_span!(
+        "agent_turn",
+        otel.name = exported_name.as_str(),
+        otel.kind = "internal",
+        gen_ai.operation.name = operation::INVOKE_AGENT,
+        gen_ai.agent.name = agent_name,
+        gen_ai.conversation.id = session_id,
+        harnx.session.id = session_id,
+        harnx.agent.name = agent_name,
+        harnx.experiment.label = tracing::field::Empty,
+        harnx.experiment.arm = tracing::field::Empty,
+        harnx.experiment.applied = tracing::field::Empty,
+    );
+    harnx_engine::llm_call::record_experiment(
+        &span,
+        config
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.experiment_telemetry()),
+    );
+    span
 }
 
 fn finish_agent_loop(config: &GlobalConfig, abort_signal: &AbortSignal) -> Result<LoopResult> {
@@ -1024,6 +1052,7 @@ fn enforce_token_budget(ctx: &AgentLoopContext) -> Result<()> {
 }
 
 mod compaction;
+mod context_tokens;
 mod overflow;
 
 async fn prepare_round_input(
@@ -1043,7 +1072,6 @@ async fn prepare_round_input(
 }
 
 fn begin_agent_loop(ctx: &AgentLoopContext, mut input: Input) -> Input {
-    record_agent_turn_attributes(ctx);
     // A logical loop entry must not replay a saved request-only suffix.
     input.timing_context = None;
     crate::config::session_timing::start_run(&ctx.config, chrono::Utc::now());
@@ -1059,18 +1087,21 @@ fn clear_persisted_round_context(input: &mut Input) {
     input.timing_context = None;
 }
 
-#[tracing::instrument(
-    name = "agent_turn",
-    skip_all,
-    fields(
-        otel.kind = "internal",
-        harnx.session.id = tracing::field::Empty,
-        harnx.agent.name = tracing::field::Empty,
-    )
-)]
+/// One durable turn inside its `agent_turn` span. Every entry point (fresh
+/// prompts, tool-round continuations, local handoffs) goes through here, so
+/// they all export the same span.
+async fn run_agent_turn(ctx: &AgentLoopContext, initial_input: Input) -> Result<LoopResult> {
+    use tracing::Instrument;
+
+    let span = agent_turn_span(ctx);
+    Box::pin(run_agent_loop_inner(ctx, initial_input))
+        .instrument(span)
+        .await
+}
+
 // qual:allow(complexity, max_cognitive=19) reason: "Lifecycle dispatch (Stop/StopFailure hooks, resume bounds, per-round hook context) lives in the loop body beside the turn state machine it drives; hoisting it out would re-thread the mutable input and resume counters."
-// qual:allow(complexity, max_cyclomatic=12) reason: "Branches map one-to-one to turn states (resume, block, failure) plus the Stop-hook resume check; a match-heavy refactor would hide the state order."
-// qual:allow(complexity, max_function_lines=129) reason: "One function owns one durable turn: prompt preparation, model rounds, event-hook seams and terminal handling read as a sequence; extracting sub-steps splits the shared Input state."
+// qual:allow(complexity, max_cyclomatic=11) reason: "Branches map one-to-one to turn states (resume, block, failure) plus the Stop-hook resume check; a match-heavy refactor would hide the state order."
+// qual:allow(complexity, max_function_lines=127) reason: "One function owns one durable turn: prompt preparation, model rounds, event-hook seams and terminal handling read as a sequence; extracting sub-steps splits the shared Input state."
 async fn run_agent_loop_inner(ctx: &AgentLoopContext, initial_input: Input) -> Result<LoopResult> {
     let config = &ctx.config;
     let abort_signal = &ctx.abort_signal;
@@ -1207,6 +1238,8 @@ mod tests {
     mod input_persistence_tests;
     mod overflow_tests;
     mod preflight_failure_tests;
+    mod repeated_results_tests;
+    mod span_tests;
     mod tool_loop_guard_tests;
 
     use super::*;

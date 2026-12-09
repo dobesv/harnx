@@ -59,6 +59,8 @@ pub struct MaterializedToolResult {
     pub status: InnerToolCallStatus,
     // Preserve the legacy null UI payload even though model results use DONE.
     normalized_null: bool,
+    // Transient provenance for trace projection, not part of the saved tool result.
+    pub(super) image_error_wrapped: bool,
 }
 
 impl MaterializedToolResult {
@@ -68,6 +70,7 @@ impl MaterializedToolResult {
             result,
             status,
             normalized_null: false,
+            image_error_wrapped: false,
         }
     }
 
@@ -140,6 +143,9 @@ struct NextDispatch {
     ctx: Arc<ToolEvalContext>,
     abort: AbortSignal,
     call: ToolCall,
+    /// Parsed arguments the caller issued, which the leaf span records in
+    /// place of the effective arguments middleware passes to `next`.
+    issued_arguments: Arc<Value>,
     lossless: bool,
     origin: ToolMiddlewareOrigin,
     active: watch::Receiver<()>,
@@ -195,7 +201,14 @@ impl NextDispatch {
             call,
             json_data: arguments,
         };
-        let output = dispatch_authorized_call(&effective, &self.ctx, &self.abort, None).await;
+        let output = dispatch_authorized_call(
+            &effective,
+            &self.issued_arguments,
+            &self.ctx,
+            &self.abort,
+            None,
+        )
+        .await;
         materialize_dispatch_result(
             &ToolEvaluation {
                 ctx: &self.ctx,
@@ -228,6 +241,7 @@ pub(super) async fn run_middleware(
         ctx: Arc::new(evaluation.ctx.clone()),
         abort: evaluation.abort_signal.clone(),
         call: approved.call.clone(),
+        issued_arguments: Arc::new(approved.json_data.clone()),
         lossless: evaluation.lossless,
         origin: evaluation.origin,
         active,

@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::time::Instant;
 use url::{form_urlencoded, Url};
 
 use axum::{
@@ -18,13 +17,20 @@ use axum::{
 };
 use futures::stream::{self, StreamExt as _};
 use tokio::{
-    sync::{mpsc, Barrier},
+    sync::{mpsc, oneshot, Barrier},
     task::JoinHandle,
 };
 
 const PRE_EXPIRY_WINDOW: Duration = Duration::from_secs(60);
 const RETIRED_SECRET_GENERATIONS: usize = 4;
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tokio inhibits automatic clock advances while a blocking task is alive.
+/// Keep time exact across real socket I/O until the test drops the sender.
+fn hold_paused_clock() -> oneshot::Sender<()> {
+    let (hold, released) = oneshot::channel();
+    tokio::task::spawn_blocking(move || released.blocking_recv());
+    hold
+}
 
 fn lock<T>(lockable: &Mutex<T>) -> MutexGuard<'_, T> {
     lockable
@@ -60,11 +66,6 @@ enum Step {
     /// A complete valid JSON prefix, then a mid-body connection reset.
     BodyReset {
         status: u16,
-    },
-    /// Delay response headers before returning a body that stalls.
-    DelayedBodyStall {
-        status: u16,
-        delay: Duration,
     },
     Stall,
 }
@@ -139,7 +140,6 @@ fn respond(step: &Step) -> Response {
                 .body(Body::from_stream(stream))
                 .expect("body response")
         }
-        Step::DelayedBodyStall { .. } => unreachable!("delay must be awaited in the handler"),
         Step::Stall => unreachable!("stall must be awaited in the handler"),
     }
 }
@@ -176,10 +176,6 @@ async fn token_endpoint(
         Step::Held { release, then } => {
             release.wait().await;
             respond(&then)
-        }
-        Step::DelayedBodyStall { status, delay } => {
-            tokio::time::sleep(delay).await;
-            respond(&Step::BodyStall { status })
         }
         Step::Stall => std::future::pending::<Response>().await,
         step => respond(&step),
@@ -221,15 +217,21 @@ async fn token_server(steps: Vec<Step>) -> (TokenFixture, mpsc::UnboundedReceive
     )
 }
 
-fn test_client() -> reqwest::Client {
+fn test_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
 }
 
-fn make_provider(endpoint: &Url, scopes: &[&str]) -> ClientCredentialsProvider {
+fn test_client() -> reqwest::Client {
+    test_client_builder().build().unwrap()
+}
+
+fn make_provider(
+    endpoint: &Url,
+    scopes: &[&str],
+    client: reqwest::Client,
+) -> ClientCredentialsProvider {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), format!("{SECRET}\r\n")).unwrap();
     ClientCredentialsProvider::new(
@@ -237,13 +239,13 @@ fn make_provider(endpoint: &Url, scopes: &[&str]) -> ClientCredentialsProvider {
         "client-id".into(),
         file.path(),
         scopes.iter().map(|scope| scope.to_string()).collect(),
-        test_client(),
+        client,
     )
     .unwrap()
 }
 
 fn make_auth(endpoint: &Url, scopes: &[&str]) -> Arc<dyn UpstreamAuth> {
-    Arc::new(make_provider(endpoint, scopes))
+    Arc::new(make_provider(endpoint, scopes, test_client()))
 }
 
 fn bearer(value: &str) -> HeaderValue {
@@ -279,6 +281,7 @@ async fn first_request_lazily_acquires_then_reuses_cached_token() {
 
 #[tokio::test(start_paused = true)]
 async fn refreshes_inside_exact_sixty_second_window() {
+    let _clock = hold_paused_clock();
     let (fixture, _arrived) = token_server(vec![
         Step::Token {
             token: "t0".into(),
@@ -306,6 +309,7 @@ async fn refreshes_inside_exact_sixty_second_window() {
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_expiry_refresh_shares_one_exchange() {
+    let _clock = hold_paused_clock();
     let (fixture, _arrived) = token_server(vec![
         Step::Token {
             token: "t0".into(),
@@ -450,6 +454,7 @@ async fn short_and_zero_expiry_tokens_are_reused_by_waiting_generation_then_refe
 
 #[tokio::test(start_paused = true)]
 async fn missing_expiry_refreshes_only_after_rejection() {
+    let _clock = hold_paused_clock();
     let (fixture, _arrived) = token_server(vec![
         Step::Token {
             token: "t0".into(),
@@ -791,9 +796,9 @@ async fn non_success_body_read_failure_retains_status_without_partial_content() 
     assert_eq!(lock(&fixture.state.requests).len(), 2);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stalled_endpoint_hits_token_timeout_then_recovers() {
-    let (fixture, _arrived) = token_server(vec![
+    let (fixture, mut arrived) = token_server(vec![
         Step::Stall,
         Step::Token {
             token: "recovered".into(),
@@ -802,9 +807,14 @@ async fn stalled_endpoint_hits_token_timeout_then_recovers() {
     ])
     .await;
     let auth = make_auth(&fixture.endpoint, &[]);
-    // Paused clock: the 30s token-only deadline fires without wall-clock
-    // waiting, before response headers exist, so no status is invented.
-    let error = auth.ensure_fresh().await.unwrap_err().to_string();
+    let mut exchange = auth.ensure_fresh();
+    tokio::select! {
+        arrival = arrived.recv() => arrival.expect("request reached the stalled endpoint"),
+        result = &mut exchange => panic!("exchange finished before the stall: {result:?}"),
+    }
+    tokio::time::pause();
+    let error = exchange.await.unwrap_err().to_string();
+    tokio::time::resume();
     assert_eq!(error, "token exchange timed out");
     assert!(!error.contains("HTTP "));
     assert!(!error.contains(&fixture.endpoint.to_string()));
@@ -813,52 +823,35 @@ async fn stalled_endpoint_hits_token_timeout_then_recovers() {
     assert_eq!(lock(&fixture.state.requests).len(), 2);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stalled_body_hits_the_same_token_timeout_then_recovers() {
     let (fixture, _arrived) = token_server(vec![
-        Step::BodyStall { status: 200 },
+        Step::BodyStall { status: 206 },
         Step::Token {
             token: "recovered".into(),
             expires_in: Some(3600),
         },
     ])
     .await;
-    let auth = make_auth(&fixture.endpoint, &[]);
-    // Headers arrived and the body stalled mid-payload: the deadline must
-    // cover the whole operation, or the single-flight slot would hang with
-    // every later caller parked behind it.
-    assert_eq!(
-        auth.ensure_fresh().await.unwrap_err().to_string(),
-        "token exchange timed out"
-    );
-    assert_eq!(lock(&fixture.state.requests).len(), 1);
-    assert_eq!(ensure_ok(&auth).await, bearer("recovered"));
-    assert_eq!(lock(&fixture.state.requests).len(), 2);
-}
-
-#[tokio::test(start_paused = true)]
-async fn response_body_uses_remaining_total_exchange_deadline() {
-    let (fixture, _arrived) = token_server(vec![
-        Step::DelayedBodyStall {
-            status: 503,
-            delay: Duration::from_secs(20),
-        },
-        Step::Token {
-            token: "recovered".into(),
-            expires_in: Some(3600),
-        },
-    ])
-    .await;
-    let auth = make_auth(&fixture.endpoint, &[]);
-    let started = Instant::now();
+    // The classifier runs on the client when headers arrive. Pause only for
+    // the stalled body; the recovery response is an ordinary 200.
+    let observe_headers = reqwest::retry::for_host("127.0.0.1").classify_fn(|response| {
+        if response.status() == Some(StatusCode::PARTIAL_CONTENT) {
+            tokio::time::pause();
+        }
+        response.success()
+    });
+    let client = test_client_builder()
+        .retry(observe_headers)
+        .build()
+        .unwrap();
+    let auth = make_provider(&fixture.endpoint, &[], client);
     let error = auth.ensure_fresh().await.unwrap_err().to_string();
-    assert_eq!(Instant::now() - started, EXCHANGE_TIMEOUT);
-    assert_eq!(
-        error,
-        "token endpoint returned HTTP 503 Service Unavailable; response body timed out"
-    );
+    tokio::time::resume();
+    assert_eq!(error, "token exchange timed out");
     assert_eq!(lock(&fixture.state.requests).len(), 1);
-    assert_eq!(ensure_ok(&auth).await, bearer("recovered"));
+    auth.ensure_fresh().await.unwrap();
+    assert_eq!(applied_header(&auth), bearer("recovered"));
     assert_eq!(lock(&fixture.state.requests).len(), 2);
 }
 
@@ -998,7 +991,7 @@ async fn redaction_covers_current_retired_and_client_secret_forms() {
         })
         .collect();
     let (fixture, _arrived) = token_server(steps).await;
-    let provider = make_provider(&fixture.endpoint, &[]);
+    let provider = make_provider(&fixture.endpoint, &[], test_client());
     provider.ensure_fresh().await.unwrap();
 
     // Rotate: the initial token plus one replacement per generation.

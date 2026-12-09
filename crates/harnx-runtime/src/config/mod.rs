@@ -93,6 +93,7 @@ pub use self::agent::{
     apply_package_agent_transforms, complete_agent_variables, list_agents, list_assistant_agents,
     list_assistant_agents_for_display, render_agent_dump, Agent, AgentConfig, AgentVariables,
 };
+pub use self::agent_ops_split::AgentRoute;
 pub(crate) use self::attachments::attachment_marker;
 pub use self::attachments::{write_attachment, Base64Encoder};
 pub(crate) use self::env_split::{classify_env_line, EnvLine};
@@ -102,7 +103,8 @@ use self::patches_split::package_dir_name;
 pub(crate) use self::patches_split::server_display_name;
 use self::session::Session;
 pub use self::session_meta::{
-    find_matching_session, sort_sessions_for_picker, sort_sessions_for_picker_with_context,
+    find_matching_session, matching_sessions_newest_first, session_matches_context,
+    session_recency_key, sort_sessions_for_picker, sort_sessions_for_picker_with_context,
     PickerMatchMode, PickerQueryContext, SessionMeta,
 };
 pub use harnx_core::attachments::{
@@ -354,6 +356,7 @@ fn handoff_tool_declarations_for_agents(
                 });
 
             ToolDeclaration {
+                prompt: None,
                 name,
                 description: handoff_description(&agent_name, catalog_description),
                 parameters,

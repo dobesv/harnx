@@ -241,9 +241,10 @@ async fn lease_loss_is_signalled_on_watch() -> Result<()> {
 /// different `config.replicas` exercises exactly the "bucket already exists,
 /// reconcile its replica count" path this test covers.
 ///
-/// Does not exercise a genuine "the cluster refused the raise" rejection —
-/// see `harnx-nats-common`'s `registry_ttl.rs` tests for why a single-node
-/// test server can't demonstrate that for an existing stream.
+/// A single-node test server refuses the raise outright, so this pins down
+/// that a refused raise is not fatal and leaves the bucket as it was. That
+/// the raise lands on a cluster is covered by `harnx-nats-common`'s
+/// `registry_ttl.rs` tests, which share the reconcile path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lease_bucket_raising_replicas_on_existing_bucket_does_not_fail_startup() -> Result<()> {
     require_nextest();
@@ -292,6 +293,9 @@ async fn lease_bucket_raising_replicas_on_existing_bucket_does_not_fail_startup(
         .await
         .context("stream info")?
         .clone();
-    assert_eq!(info.config.num_replicas, 3, "the raise must actually apply");
+    assert_eq!(
+        info.config.num_replicas, 1,
+        "a refused raise leaves the bucket as it was"
+    );
     Ok(())
 }

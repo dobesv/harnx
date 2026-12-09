@@ -231,19 +231,23 @@ impl ReadOptions {
     }
 }
 
+/// Every property the read contract accepts. `session_load` nests them under
+/// `read`; a tool that takes the options at the top level of its own schema
+/// builds on this map, so descriptions and defaults have one source.
+pub(crate) fn read_properties() -> serde_json::Map<String, Value> {
+    [sequential_read_properties(), continuation_read_properties()]
+        .into_iter()
+        .filter_map(|properties| match properties {
+            Value::Object(properties) => Some(properties),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 /// The `read` object of the shared schema. Every level rejects unknown
 /// fields so nested arguments fail loudly instead of drifting.
 pub(crate) fn read_object_schema() -> Value {
-    let mut properties = sequential_read_properties();
-    properties
-        .as_object_mut()
-        .expect("schema properties")
-        .extend(
-            continuation_read_properties()
-                .as_object()
-                .expect("continuation properties")
-                .clone(),
-        );
     json!({
         "type": "object",
         "description": "Bounded, filterable view of the sub-agent session's durable log. \
@@ -251,7 +255,7 @@ pub(crate) fn read_object_schema() -> Value {
     serialized result respects max_output_bytes. Omitted preview material is \
     reported in omitted_ranges and can be recovered with entry_index + \
     byte_offset continuation.",
-        "properties": properties,
+        "properties": read_properties(),
         "additionalProperties": false
     })
 }
@@ -340,7 +344,7 @@ pub(crate) fn render_event_text(entry: &SessionLogEntry) -> String {
         .unwrap_or_else(|_| format!("{{unrenderable {} entry}}", entry_type(entry)))
 }
 
-fn entry_matches(read: &SequentialRead, index: u64, entry: &SessionLogEntry) -> bool {
+pub(crate) fn entry_matches(read: &SequentialRead, index: u64, entry: &SessionLogEntry) -> bool {
     if read.index_min.is_some_and(|min| index < min) {
         return false;
     }

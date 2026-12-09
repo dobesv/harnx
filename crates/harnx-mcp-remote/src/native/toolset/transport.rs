@@ -1,8 +1,11 @@
 //! Upstream MCP calls, MRTR mapping and cooperative cancellation.
 
+use crate::message_patches::MessagePatches;
 use harnx_toolset::{ToolInvocation, ToolInvokeError};
 use harnx_toolset_server::mrtr;
 use serde_json::Value;
+
+use super::json_redaction::redact_value;
 
 fn call_params(
     invocation: &ToolInvocation,
@@ -42,19 +45,70 @@ fn call_params(
     Ok(params)
 }
 
+/// Why an upstream `tools/call` produced no tool result.
+pub(crate) enum CallFailure {
+    /// An rmcp service error, kept unflattened so callers can classify
+    /// session loss before turning it into text.
+    Service(rmcp::service::ServiceError),
+    /// The response channel closed before the upstream answered.
+    Exited,
+    /// Already a harnx tool error: invalid arguments, cancellation, an MRTR
+    /// challenge or an unexpected response.
+    Tool(ToolInvokeError),
+    /// An MRTR input request harnx can't turn into a challenge. The text
+    /// quotes upstream-controlled data (request keys, decode errors), so
+    /// each caller sanitizes it for its credential mode.
+    UnusableInputRequest(String),
+}
+
 /// Dispatch one upstream `tools/call`, mirroring the bridge's MRTR handling:
 /// responses and state ride beside the arguments, an upstream
 /// `input_required` becomes a harnx challenge, and cancellation is
 /// cooperative. Upstream-sourced text (JSON-RPC errors, tool result
 /// content) is redacted against the in-use credential first.
+///
+/// `--tool-call-patch` rewrites the finished params (MRTR fields, `_meta`
+/// and trace context included) right before the send; a failure stops the
+/// call before it reaches the upstream. `--tool-result-patch` applies only to
+/// completed results, never to MRTR challenges or protocol errors.
 pub(super) async fn call_upstream(
     invocation: &ToolInvocation,
     client: &crate::native::pool::PoolClient,
+    patches: &MessagePatches,
+    server_name: &str,
 ) -> Result<Value, ToolInvokeError> {
-    let peer = &client.peer;
-    let params = call_params(invocation)?;
+    match dispatch_call(invocation, &client.peer, patches, server_name).await {
+        Ok(result) => patched_result(result, client.auth(), patches, server_name),
+        Err(CallFailure::Service(error)) => Err(upstream_error(error, client)),
+        Err(CallFailure::Exited) => Err(ToolInvokeError::Fatal(
+            "remote MCP server exited during call".into(),
+        )),
+        Err(CallFailure::Tool(error)) => Err(error),
+        Err(CallFailure::UnusableInputRequest(text)) => Err(ToolInvokeError::Recoverable(
+            client.redact(&text).into_owned(),
+        )),
+    }
+}
+
+/// The principal-free part of an upstream call: build the params, send them
+/// cancellably, and map MRTR `input_required` to a harnx challenge. Native
+/// mode and shared NATS mode both dispatch through here, so both apply
+/// `--tool-call-patch` to the finished params.
+pub(crate) async fn dispatch_call(
+    invocation: &ToolInvocation,
+    peer: &rmcp::service::Peer<rmcp::service::RoleClient>,
+    patches: &MessagePatches,
+    server_name: &str,
+) -> Result<rmcp::model::CallToolResult, CallFailure> {
+    let params = patches
+        .tool_call(call_params(invocation).map_err(CallFailure::Tool)?)
+        .map_err(|error| {
+            CallFailure::Tool(patch_failure(server_name, "tool call not sent", error))
+        })?;
     if invocation.cancel.is_cancelled() {
-        return Err(ToolInvokeError::Recoverable("call cancelled".into()));
+        return Err(CallFailure::Tool(ToolInvokeError::Recoverable(
+            "call cancelled".into(),
+        )));
     }
     let mut request = peer
         .send_cancellable_request(
@@ -62,7 +116,7 @@ pub(super) async fn call_upstream(
             rmcp::service::PeerRequestOptions::no_options(),
         )
         .await
-        .map_err(|error| upstream_error(error, client))?;
+        .map_err(CallFailure::Service)?;
     let result = tokio::select! {
         biased;
         _ = invocation.cancel.cancelled() => {
@@ -73,59 +127,71 @@ pub(super) async fn call_upstream(
                 request.cancel(Some("invocation cancelled".into())),
             )
             .await;
-            return Err(ToolInvokeError::Recoverable("invocation cancelled".into()));
+            return Err(CallFailure::Tool(ToolInvokeError::Recoverable("invocation cancelled".into())));
         }
         result = &mut request.rx => result
-            .map_err(|_| ToolInvokeError::Fatal("remote MCP server exited during call".into()))
-            .and_then(|result| result.map_err(|error| upstream_error(error, client)))?,
+            .map_err(|_| CallFailure::Exited)
+            .and_then(|result| result.map_err(CallFailure::Service))?,
     };
     match result {
-        rmcp::model::ServerResult::CallToolResult(result) => serialize_result(result, client),
-        rmcp::model::ServerResult::InputRequiredResult(input_required) => {
+        rmcp::model::ServerResult::CallToolResult(result) => Ok(result),
+        rmcp::model::ServerResult::InputRequiredResult(input_required) => Err(
             harnx_toolset_server::mrtr::challenge_from_mrtr(&input_required)
-                .map(|challenge| Err(ToolInvokeError::InputRequired(Box::new(challenge))))
-                .unwrap_or_else(|error| Err(ToolInvokeError::Recoverable(error)))
-        }
-        _ => Err(ToolInvokeError::Recoverable(
+                .map(|challenge| {
+                    CallFailure::Tool(ToolInvokeError::InputRequired(Box::new(challenge)))
+                })
+                .unwrap_or_else(CallFailure::UnusableInputRequest),
+        ),
+        _ => Err(CallFailure::Tool(ToolInvokeError::Recoverable(
             "unexpected MCP response for tools/call".into(),
-        )),
+        ))),
     }
+}
+
+/// Serialize a completed result, running `--tool-result-patch` on its
+/// already-redacted JSON so the patch never sees the in-use credential. The
+/// patched result is redacted again on the way out.
+pub(crate) fn patched_result(
+    result: rmcp::model::CallToolResult,
+    auth: &dyn crate::UpstreamAuth,
+    patches: &MessagePatches,
+    server_name: &str,
+) -> Result<Value, ToolInvokeError> {
+    if !patches.has_tool_result_patch() {
+        return serialize_result(result, auth);
+    }
+    let redacted = serialize_result(result, auth)?;
+    let patched = patches
+        .tool_result_value(redacted)
+        .map_err(|error| patch_failure(server_name, "upstream tool result rejected", error))?;
+    serialize_result(patched, auth)
+}
+
+/// Recoverable error for a failed message patch, also logged. The patch
+/// error names the flag, stage and failure kind only, never message content.
+/// The log names the configured server, not the requested tool, which is a
+/// per-user upstream name.
+fn patch_failure(
+    server_name: &str,
+    context: &str,
+    error: crate::message_patches::MessagePatchError,
+) -> ToolInvokeError {
+    let message = format!("{context}: {error}");
+    log::warn!("MCP server '{server_name}': {message}");
+    ToolInvokeError::Recoverable(message)
 }
 
 /// Serialize one upstream tool result, redacting the in-use credential from
-/// every string on the way out.
-fn serialize_result(
+/// every string and from keys in `structuredContent` and `_meta` on the way
+/// out ([`redact_value`]).
+pub(crate) fn serialize_result(
     result: rmcp::model::CallToolResult,
-    client: &crate::native::pool::PoolClient,
+    auth: &dyn crate::UpstreamAuth,
 ) -> Result<Value, ToolInvokeError> {
     let mut value = serde_json::to_value(result)
         .map_err(|_| ToolInvokeError::Recoverable("MCP tool result is not serializable".into()))?;
-    redact_value(&mut value, client);
+    redact_value(&mut value, auth);
     Ok(value)
-}
-
-/// Walk a serialized tool result and redact the in-use credential from every
-/// string: a provider can echo the submitted token in result content.
-// qual:allow(iosp) reason: "recursive serde_json walk is match + recurse by nature; each arm is one line"
-fn redact_value(value: &mut Value, client: &crate::native::pool::PoolClient) {
-    match value {
-        Value::String(text) => {
-            if let std::borrow::Cow::Owned(redacted) = client.redact(text) {
-                *text = redacted;
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                redact_value(item, client);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_value(item, client);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Map upstream service errors to recoverable tool errors. The text is
@@ -186,6 +252,70 @@ mod tests {
             .as_ref()
             .is_some_and(|meta| meta.get(key).is_some());
         assert!(!present, "capability must not be sent unasked: {params:?}");
+    }
+
+    const SECRET: &str = "native-mrtr-secret-6b1e";
+
+    async fn fake_client(
+        response: rmcp::model::InputRequiredResult,
+    ) -> (
+        crate::native::upstream_connector::UpstreamConnection,
+        crate::native::pool::PoolClient,
+    ) {
+        let connection = crate::fake_mrtr_upstream::connect(response).await;
+        let auth = crate::native::upstream_auth::StaticHeaderAuth::new(
+            Some(SECRET),
+            std::collections::HashMap::new(),
+        )
+        .expect("valid bearer");
+        let client =
+            crate::native::pool::PoolClient::for_connection(&connection, std::sync::Arc::new(auth));
+        (connection, client)
+    }
+
+    /// An input request harnx can't present comes back as a recoverable
+    /// error quoting its upstream-chosen key; the in-use credential is
+    /// redacted from that text on the real `call_upstream` path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unusable_input_request_text_is_redacted() {
+        harnx_core::require_nextest();
+        let key = format!("sample-{SECRET}");
+        let (_connection, client) =
+            fake_client(crate::fake_mrtr_upstream::unusable_input_request(&key)).await;
+        let error = call_upstream(
+            &invocation(&[]),
+            &client,
+            &MessagePatches::default(),
+            "remote",
+        )
+        .await
+        .expect_err("an unusable input request fails the call");
+        let ToolInvokeError::Recoverable(text) = error else {
+            panic!("expected a recoverable error, got {error:?}");
+        };
+        assert!(text.contains("needs sampling"), "{text}");
+        assert!(text.contains("sample-"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    /// A presentable input request still becomes a harnx challenge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn presentable_input_request_becomes_a_challenge() {
+        harnx_core::require_nextest();
+        let (_connection, client) =
+            fake_client(crate::fake_mrtr_upstream::confirm_request("Proceed?")).await;
+        let error = call_upstream(
+            &invocation(&[]),
+            &client,
+            &MessagePatches::default(),
+            "remote",
+        )
+        .await
+        .expect_err("an input request is not a result");
+        let ToolInvokeError::InputRequired(challenge) = error else {
+            panic!("expected a challenge, got {error:?}");
+        };
+        assert_eq!(challenge.key, "confirm");
     }
 
     #[test]

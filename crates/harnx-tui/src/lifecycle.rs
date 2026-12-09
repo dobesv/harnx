@@ -37,6 +37,50 @@ pub(crate) struct NewSessionSelection {
     pub selected: usize,
     pub origin_agent: Option<String>,
     pub origin_session: Option<String>,
+    pub match_context: Option<Arc<PickerQueryContext>>,
+}
+
+impl NewSessionSelection {
+    /// Reopen the session picker this selection came from, showing `error`.
+    pub(crate) fn into_picker(self, error: Option<String>) -> ModalState {
+        ModalState::SessionPicker {
+            sessions: self.sessions,
+            selected: self.selected,
+            origin_agent: self.origin_agent,
+            origin_session: self.origin_session,
+            error,
+            match_context: self.match_context,
+        }
+    }
+}
+
+/// One session-picker listing: the sorted sessions, a listing error, and the
+/// execution context the sort was computed against. Rendering highlights
+/// matching rows from `match_context` instead of re-observing git state.
+pub(crate) struct PickerSessions {
+    pub sessions: Vec<SessionMeta>,
+    pub error: Option<String>,
+    /// `None` when the listing failed before any context was observed.
+    pub match_context: Option<Arc<PickerQueryContext>>,
+}
+
+impl PickerSessions {
+    /// Sort `sessions` against `query` and keep `query` for highlighting.
+    fn sorted(sessions: Vec<SessionMeta>, query: PickerQueryContext) -> Self {
+        Self {
+            sessions: sort_sessions_for_picker_with_context(sessions, &query),
+            error: None,
+            match_context: Some(Arc::new(query)),
+        }
+    }
+
+    pub(crate) fn failed(error: String) -> Self {
+        Self {
+            sessions: vec![],
+            error: Some(error),
+            match_context: None,
+        }
+    }
 }
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
@@ -345,6 +389,10 @@ impl Tui {
         }
 
         let mut tui = Self::assemble(config, code_theme, app, event_tx, event_rx);
+        if matches!(tui.app.modal, Some(ModalState::AgentPicker { .. })) {
+            // Startup shows the agent picker at once; suggestions fill in.
+            tui.spawn_resume_load();
+        }
         tui.transcript_view_ownership.active_destination = tui.current_history_destination();
         if initial_history_failed {
             tui.history_repair_target = Some(tui.current_history_target());
@@ -358,7 +406,7 @@ impl Tui {
     /// Plain field mapping from the pieces `init` built, extracted so the
     /// startup frame stays under the function-size budget. Nothing here
     /// awaits or spawns; `init` owns the setup ordering.
-    // qual:allow(complexity, max_function_lines=79) reason: "plain field-mapping struct literal with #[cfg(test)] hooks; construction needs each Tui field initialized together and has no branching"
+    // qual:allow(complexity, max_function_lines=86) reason: "plain field-mapping struct literal with #[cfg(test)] hooks; construction needs each Tui field initialized together and has no branching"
     fn assemble(
         config: &GlobalConfig,
         code_theme: Option<syntect::highlighting::Theme>,
@@ -402,6 +450,10 @@ impl Tui {
             #[cfg(test)]
             picker_sessions_override: None,
             #[cfg(test)]
+            resume_load_override: None,
+            #[cfg(test)]
+            resume_session_failure: None,
+            #[cfg(test)]
             info_overlay_override: None,
             #[cfg(test)]
             history_repair_retry_delay_override: None,
@@ -434,6 +486,8 @@ impl Tui {
             picker_refresh_seq: 0,
             picker_incarnation: 0,
             picker_refresh_target: None,
+            picker_activation_error: None,
+            resume_load: Default::default(),
             new_session_reservation_abort: None,
             new_session_reservation_seq: 0,
             picker_unread_toggle_abort: None,
@@ -472,14 +526,14 @@ impl Tui {
             if agents.is_empty() {
                 return None;
             }
-            return Some(ModalState::AgentPicker {
-                agents,
-                selected: 0,
-                query: String::new(),
-            });
+            return Some(ModalState::agent_picker(agents));
         }
         if config.read().session.is_none() {
-            let (sessions, fetch_error) = Self::picker_sessions(config).await;
+            let PickerSessions {
+                sessions,
+                error: fetch_error,
+                match_context,
+            } = Self::picker_sessions(config).await;
             // Always show picker when agent active but no session — even empty list
             // because picker now always has a "New session" first item
             let origin_agent = config.read().active_agent_ref();
@@ -490,6 +544,7 @@ impl Tui {
                 origin_agent,
                 origin_session,
                 error: fetch_error,
+                match_context,
             });
         }
         None
@@ -533,9 +588,7 @@ impl Tui {
     /// session IDs whose invalidations arrive during load, then refreshes their
     /// read-state after the snapshot to ensure a race during load doesn't leave
     /// stale unread values.
-    pub(crate) async fn picker_sessions(
-        config: &GlobalConfig,
-    ) -> (Vec<harnx_runtime::config::SessionMeta>, Option<String>) {
+    pub(crate) async fn picker_sessions(config: &GlobalConfig) -> PickerSessions {
         // Boxed to keep the NATS subscription and snapshot future off callers' stacks.
         Box::pin(async {
             let cfg = config.read().clone();
@@ -574,15 +627,12 @@ impl Tui {
                         cluster,
                         error
                     );
-                    return (
-                        vec![],
-                        Some(format!("NATS sessions unavailable: {error:#}")),
-                    );
+                    return PickerSessions::failed(format!("NATS sessions unavailable: {error:#}"));
                 }
             };
             Self::refresh_dirty_picker_sessions(&cfg, &cluster, &dirty_session_ids, &mut sessions)
                 .await;
-            (Self::sort_picker_sessions(&cfg, sessions).await, None)
+            Self::sort_picker_sessions(&cfg, sessions).await
         })
         .await
     }
@@ -652,41 +702,38 @@ impl Tui {
         }
     }
 
+    /// Observe the current context once and sort against it; the context is
+    /// returned with the sessions so the picker can highlight matches later.
     async fn sort_picker_sessions(
         cfg: &harnx_runtime::config::Config,
         sessions: Vec<harnx_runtime::config::SessionMeta>,
-    ) -> Vec<harnx_runtime::config::SessionMeta> {
-        let mode = if cfg.remote_agent.is_some() {
+    ) -> PickerSessions {
+        let query = PickerQueryContext::observe_current(Self::picker_match_mode(cfg)).await;
+        PickerSessions::sorted(sessions, query)
+    }
+
+    fn picker_match_mode(cfg: &harnx_runtime::config::Config) -> PickerMatchMode {
+        if cfg.remote_agent.is_some() {
             PickerMatchMode::Remote
         } else {
             PickerMatchMode::Local
-        };
-        let query = PickerQueryContext::observe_current(mode).await;
-        sort_sessions_for_picker_with_context(sessions, &query)
+        }
     }
 
     /// Direct session list fetch without subscribe-before-snapshot (fallback).
+    // qual:allow(iosp) — maps the listing result to sorted sessions or a picker error; both arms delegate
     async fn picker_sessions_direct(
         cfg: &harnx_runtime::config::Config,
         cluster: &str,
         agent_name: Option<&str>,
-    ) -> (Vec<harnx_runtime::config::SessionMeta>, Option<String>) {
+    ) -> PickerSessions {
         match cfg.list_remote_sessions_with_meta(cluster).await {
             Ok(sessions) => {
                 let sessions = sessions
                     .into_iter()
                     .filter(|session| session.agent_name.as_deref() == agent_name)
                     .collect();
-                let mode = if cfg.remote_agent.is_some() {
-                    PickerMatchMode::Remote
-                } else {
-                    PickerMatchMode::Local
-                };
-                let query = PickerQueryContext::observe_current(mode).await;
-                (
-                    sort_sessions_for_picker_with_context(sessions, &query),
-                    None,
-                )
+                Self::sort_picker_sessions(cfg, sessions).await
             }
             Err(error) => {
                 log::warn!(
@@ -694,10 +741,7 @@ impl Tui {
                     cluster,
                     error
                 );
-                (
-                    vec![],
-                    Some(format!("NATS sessions unavailable: {error:#}")),
-                )
+                PickerSessions::failed(format!("NATS sessions unavailable: {error:#}"))
             }
         }
     }
@@ -744,19 +788,10 @@ impl Tui {
     pub(crate) fn apply_new_session_reservation_failed(
         &mut self,
         error: String,
-        sessions: Vec<SessionMeta>,
-        selected: usize,
-        origin_agent: Option<String>,
-        origin_session: Option<String>,
+        restore: NewSessionSelection,
     ) {
         self.retire_picker_refresh();
-        self.app.modal = Some(ModalState::SessionPicker {
-            sessions,
-            selected,
-            origin_agent,
-            origin_session,
-            error: Some(error),
-        });
+        self.app.modal = Some(restore.into_picker(Some(error)));
     }
 
     #[cfg(test)]
@@ -870,6 +905,9 @@ impl Tui {
 
         let mut event_source = CrosstermEventSource;
         let result = self.run_loop_inner(&mut terminal, &mut event_source).await;
+        // However the loop ended (quit, Ctrl+D, error), background picker
+        // loads must not keep listing clusters after the TUI is gone.
+        self.retire_resume_load();
         self.abandon_pending_exit_cancel().await;
         Self::restore_terminal(&mut terminal)?;
         result
@@ -1746,6 +1784,7 @@ mod tests {
     fn messages_to_transcript_uses_markdown_when_template_exists() {
         let mut decl_map: HashMap<String, ToolDeclaration> = HashMap::new();
         let decl = ToolDeclaration {
+            prompt: None,
             name: "bash_exec".to_string(),
             description: String::new(),
             parameters: Default::default(),
@@ -1804,6 +1843,7 @@ mod tests {
     #[test]
     fn messages_to_transcript_falls_back_to_yaml_when_no_template() {
         let decl = ToolDeclaration {
+            prompt: None,
             name: "no_template_tool".to_string(),
             description: String::new(),
             parameters: Default::default(),

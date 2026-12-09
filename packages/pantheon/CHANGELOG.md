@@ -1,6 +1,114 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.5.2 (2026-12-02)
+
+### Features
+
+- render shared server instructions once per request (#3110)
+- add Tree-sitter outlines and targeted source reads (#3115)
+- bash tool takes env for passing text into a script (#3125)
+- stop re-fetching large results after every compaction (#3138)
+- support JSON and YAML structural reads (#3142)
+- make the implementers a model ladder (#3139)
+- support outlines and selected source reads (#3152)
+- validate review inputs and structured findings (#3169)
+- offer bounded outlines for oversized tool output (#3175)
+- script tools can declare their result fields (#3181)
+- account for every model request in trace spans (#3145)
+- add bounded outlines and selected source reads (#3186)
+- bound review groups and resolve scoped guidance (#3185)
+- honour first-line shebangs in script-mode bash tool (#3203)
+- Prepare bounded Aristarchus review groups with scoped instruction provenance and focused advisory checklists, retain oversized files as deferred coverage, and preserve change-wide contract reviews.
+- Track Aristarchus review inputs and file/domain coverage in JSON, validate finding excerpts against changed source, and report incomplete reviews without approving them.
+
+#### Pantheon's general implementers are now a ladder of model strength and cost: Hermes, Arachne, Hephaestus and Plato.
+
+Breaking: the `athena` and `hestia` agents are removed. Patches, sessions and `use_tools` entries that name them (`athena_session_*`, `hestia_session_*`) stop resolving; use `arachne` or `hephaestus` instead.
+
+- `arachne` is new: it takes well-specified work that follows existing patterns, including test fixes and dependency updates, on Sonnet 5.5 first.
+- `hephaestus` is the default implementer and now starts on Opus 5.5, then Sol 6.2 at high effort. Its prompt gains the role guidance the other implementers have: find the cause before fixing, finish a refactor at every call site, and say when the task as described would give a worse result.
+- `hermes` takes over mechanical chores and Hestia's optional direct MiniMax fallback. Its Bedrock fallback is now Luna instead of MiniMax M2.5, which stops at 8K output tokens.
+- Atlas and Sisyphus choose between the four by difficulty and send anything unclear to `hephaestus`.
+- Seven agents no longer start on GLM 5.3: Metis, Urania and Nemesis start on Opus 5.5, Opis on Sol 6.2, and Mnemosyne and Tyche on Gemini 4 Hydrogen. Rhadamanthus stays on GLM 5.3 so the three Judges use three model families.
+- Erato and Iris fall back to Kimi K3 on Bedrock, because GLM 5.3 can't read images.
+- The compactors try Bedrock Luna before Gemini 3.5 Flash-Lite and Haiku 5.5.
+- Apollo no longer lists `plans_list_tasks`, which no other implementer had.
+
+### Fixes
+
+- make reusable Responses instructions cache eligible (#3105)
+- don't read stdin when the prompt is given as arguments (#3134)
+- use provider counts for context budgets (#3141)
+- keep plan and file mutation results compact (#3156)
+- make review fixtures portable on Windows (#3182)
+- keep what tool results said so agents stop re-reading (#3189)
+- queue a session's fenced appends instead of racing them (#3214)
+- Compaction summaries keep more of what tool results said, so agents have less reason to read the same files again after each compaction. The summarizer now sees the text each tool result gave the model (up to 32,000 characters per result; the oldest results are still dropped when the summarizer's own window is full) instead of the one-line summary written for the person watching, and the compaction prompts ask it to keep what those results showed. History reads no longer get "unchanged result" pointers, which nested. Agents can set a default `compress_threshold` in their front matter; a session override still wins, and the threshold stays capped at 90% of the model's input limit. Pantheon's research agents (Pytheas, Librarian, Zosimus, Oracle) and its 12 review Muses default to 800,000 tokens, and the other agents to 200,000.
+- Tighten Pantheon agent prompts: shared guidance no longer repeats what tool descriptions already say, duplicated and general-knowledge instructions are gone, and each agent's prompt is substantially shorter.
+
+#### `bash_exec` and `bash_spawn` take `env` as a list of `{name, value}` entries.
+
+This lets OpenAI strict mode send both tools strict. A variable named twice is rejected as a recoverable error, like an invalid name, and only `{name, value}` objects count as entries. The older `{name: value}` map and `null` are still accepted. The shipped proxy-auth middleware and the example credential middleware accept either form and forward the list form; the credential middleware rejects malformed or repeated entries before the provider's values replace them.
+
+Custom middleware that edits `env` on `bash_exec` or `bash_spawn` now receives the list form from model calls and must stop treating it as a map. `docs/middleware/configuration.md` (section "Bash env is a name/value list") shows how to handle both forms.
+
+In bash scripts, a tool parameter that is a list of `{name, value}` strings is now a repeated `--flag NAME=value` option, split at the first `=`: `bash_exec --env FOO=bar` or `fetch_fetch_markdown --headers Accept=text/html --headers X-Token=abc`. A value without `=` or an empty name is a usage error (exit 2) that doesn't quote the argument. `help <tool>` shows `[--env <name=value>]...`, and `--json` and Python `tools.NAME(...)` still take the list of objects.
+
+#### Navigate Markdown, Rust, TypeScript/TSX and Python with fs_read outlines and targeted section/symbol reads.
+
+Outlines expose bounded hierarchies, signatures, source ranges and snapshot-bound identifiers. Selection includes Markdown subtrees and code documentation/attributes, reports ambiguous or stale references, and supports byte continuation. Grammars ship in the binary and indexes cache working-tree content. Agent discovery guidance uses structural navigation selectively while preserving mandatory instruction loading.
+
+#### Render shared tool-server instructions once per model request and reduce repeated subagent tool documentation.
+
+Native tool servers can register a Jinja instruction template, rendered when their tools are selected directly or through Bash code mode. Subagent session tools share one delegation guide across all targets while retaining full CLI/MCP help, parameter contracts and target deadline guidance. Bash code mode uses the same mechanism for its language guide, and compaction estimates account for the compact definitions plus shared instructions.
+
+## 0.5.1 (2026-11-29)
+
+### Features
+
+- support mTLS for schema fetching (#3090)
+- support stable OpenAPI 3.1 and 3.2 specifications (#3091)
+
+### Fixes
+
+- update rust crate a2a_lf to v0.4.3 (#3079)
+- update rust crate a2a_pb to v0.4.0 (#3083)
+- update rust crate a2a_server_lf to v0.6.0 (#3086)
+
+## 0.5.0 (2026-11-29)
+
+### Breaking Changes
+
+- Python in scripts calls tools as tools.NAME(...) (#2966)
+
+### Features
+
+- help lists the fields of a tool's JSON result (#2914)
+- report a change at a chosen level, a one-line summary in… (#2930)
+- assess simplicity and test value in reviews (#2975)
+- add harnx validate to check config before deploying (#2961)
+- add previews and pending file controls (#2989)
+- report script usage with harnx info script-usage (#3029)
+- Clio now publishes a clean rendering of a stored plan to `refs/plans/<branch>` via the `bash_publish_plan` tool during a PR delivery, adding `Plan: <blob URL>` to the delivery commit next to `Plan-Id:`. The publisher (`scripts/publish_plan.py`) takes the rendered Markdown as a call parameter, scans it for secrets and email addresses, checks the GitHub destination and repository visibility, commits on top of the remote plan ref (reusing the commit when the content is unchanged), and pushes without force.
+
+### Fixes
+
+- update rust crate determinator to 0.13.0 (#2891)
+- update dependency @assistant-ui/react-ag-ui to v0.1.11 (#2836)
+- connect without waiting before the first attempt (#2918)
+- update assistant-ui (#2937)
+- resolve snapshot ids without refs, and teach an undo that applies (#2946)
+- Improve plan and code reviews to compare simpler approaches, challenge costly requirement assumptions explicitly, detect vacuous and unnecessarily slow tests, and identify safe removal of obsolete code, tests, and documentation. Keep optional improvements non-blocking and scope Argus verification to repository policy.
+
+#### Python in scripts now calls tools as `tools.NAME(...)`, in the `bash` tool, in a script tool's `python:` body, and in middleware and hook scripts.
+
+`call_tool(name, args)` is removed from every Python context, and a script that still uses it fails with `NameError`. Convert a call by passing the tool's schema properties as keywords: `call_tool("x", {"a": 1})` becomes `tools.x(a=1)`. Required properties may also be positional, a property name Python cannot spell is passed as `**{"from": 1}`, and a tool whose name is not an identifier or is chosen at run time is `getattr(tools, name)(**args)`. A script that can call tools cannot start with a `from __future__` import.
+
+Upgrade the `coding` and `pantheon` packages together with harnx (`harnx-pkg update`). An installed older package on a newer harnx fails its `proxy-auth` middleware with `NameError: name 'call_tool' is not defined`, and because that middleware denies on error, every `bash_exec` and `bash_spawn` is refused until the packages are updated. A newer package on an older harnx fails the same way on `tools`.
+
+A wrong tool name raises `AttributeError` and a wrong argument raises `TypeError`, before the tool is called. A keyword the tool's schema does not list is now a `TypeError`, unless the schema allows additional properties or lists no properties at all; `call_tool` passed any object through. In the `bash` tool a call returns what the tool's command prints with `-o json` as a dict, or its text as a string, and a tool failure raises `RuntimeError`. In script tool bodies, middleware and hooks a call returns what `call_tool` returned there. In middleware a tool's own error comes back as a result marked `is_error` (or `isError`) that the script must check, and only a call that cannot complete ends the run. `help <tool>` shows the call on a `PYTHON` line. The shipped `coding` and `pantheon` middleware are converted. The old limit of about 95 Python invocations per script no longer applies.
+
 ## 0.4.23 (2026-11-24)
 
 ### Features

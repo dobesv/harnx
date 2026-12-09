@@ -465,6 +465,10 @@ impl Tools {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDeclaration {
+    /// Request-only instructions and compact model presentation. Full help and
+    /// parameter schemas remain authoritative on this declaration.
+    #[serde(skip, default)]
+    pub prompt: Option<crate::tool_prompt::ToolPrompt>,
     pub name: String,
     pub description: String,
     pub parameters: JsonSchema,
@@ -592,6 +596,15 @@ fn make_template_env<'a>() -> Environment<'a> {
         strip_shebang_line(value).to_string()
     });
     env
+}
+
+/// Compile a MiniJinja tool template without rendering it.
+///
+/// Undefined variables are accepted because the shared environment uses
+/// `UndefinedBehavior::Chainable`.
+pub fn validate_tool_template(template: &str) -> anyhow::Result<()> {
+    make_template_env().template_from_str(template)?;
+    Ok(())
 }
 
 /// Render a MiniJinja call template.
@@ -750,6 +763,24 @@ pub fn extract_all_display_text(result: &Value) -> Option<String> {
     }
 }
 
+/// The text of an MCP `CallToolResult` addressed to the model: every text part
+/// except those whose `annotations.audience` is an array without
+/// `"assistant"`, such as a one-line "Found 10 matches" summary written for
+/// the person watching. `None` when no such part has text.
+pub fn extract_assistant_text(result: &Value) -> Option<String> {
+    let content = result.get("content")?.as_array()?;
+    let parts: Vec<&str> = content
+        .iter()
+        .filter(|item| {
+            item.pointer("/annotations/audience")
+                .and_then(Value::as_array)
+                .is_none_or(|audience| audience.iter().any(|a| a.as_str() == Some("assistant")))
+        })
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 /// Extracts user-visible text from an MCP `CallToolResult` value.
 ///
 /// The result value has the shape:
@@ -858,6 +889,26 @@ mod tests {
             extract_user_display_text(&result),
             Some("line one\nline two".to_string())
         );
+    }
+
+    #[test]
+    fn assistant_text_leaves_out_parts_written_only_for_the_user() {
+        let result = json!({
+            "content": [
+                {"type": "text", "text": "1: fn main() {}", "annotations": {"audience": ["assistant"]}},
+                {"type": "text", "text": "Read main.rs (1 line)", "annotations": {"audience": ["user"]}},
+                {"type": "text", "text": "both", "annotations": {"audience": ["user", "assistant"]}},
+                {"type": "text", "text": "plain"}
+            ]
+        });
+        assert_eq!(
+            extract_assistant_text(&result).as_deref(),
+            Some("1: fn main() {}\nboth\nplain")
+        );
+        let user_only = json!({
+            "content": [{"type": "text", "text": "summary", "annotations": {"audience": ["user"]}}]
+        });
+        assert_eq!(extract_assistant_text(&user_only), None);
     }
 
     #[test]
@@ -978,6 +1029,17 @@ mod tests {
             extract_user_display_text(&result),
             Some("has annotations but no audience".to_string())
         );
+    }
+
+    #[test]
+    fn test_validate_tool_template_accepts_undefined_variables() {
+        assert!(validate_tool_template("{{ args.missing.deep }}").is_ok());
+    }
+
+    #[test]
+    fn test_validate_tool_template_returns_error_on_bad_syntax() {
+        let error = validate_tool_template("{{ args.query").unwrap_err();
+        assert!(error.to_string().contains("unexpected end of input"));
     }
 
     #[test]

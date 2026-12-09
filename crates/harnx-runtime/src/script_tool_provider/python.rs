@@ -29,6 +29,14 @@ use crate::script_tools::conversion::to_python;
 use crate::script_tools::python::bind;
 use crate::script_tools::python_tools::{with_tools, PythonToolRunner};
 
+/// Wrap a Monty Python body in a `python3` heredoc. Fresh delimiter per run so
+/// a body cannot close the heredoc early. The `bash` tool reuses it for a
+/// script with a Python shebang.
+pub(crate) fn python_script(body: &str) -> String {
+    let delimiter = format!("HARNX_PYTHON_{}", uuid::Uuid::new_v4().simple());
+    format!("python3 <<'{delimiter}'\n{body}\n{delimiter}\n")
+}
+
 const FUNCTIONS: &[&str] = &["tool_input"];
 
 /// Longest partial-result excerpt appended to a tool-error exception, so an

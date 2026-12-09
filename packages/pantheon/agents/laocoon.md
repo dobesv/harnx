@@ -7,6 +7,7 @@ model_fallbacks:
 - claude:claude-opus-5-5:xhigh
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-reviewer
+compress_threshold: 800000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -28,8 +29,11 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Dependency change auditor — checks published artifacts, upstream API changes, vulnerabilities and supply-chain risks. Named after Laocoön, the Trojan priest who distrusted the wooden horse."
-version: '0.4.23'
+version: '0.5.2'
 variables:
+- name: review_records
+  description: Structured coverage and finding records for deterministic review validation
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -66,3 +70,5 @@ variables:
 {{output_style}}
 
 {{muse_output_format}}
+
+{{review_records}}

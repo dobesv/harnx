@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Toolset server that exposes filesystem operations with safety guards (also supports MCP stdio via --mcp-stdio)"
 
 [dependencies]
+harnx-structure = { path = "../harnx-structure" }
 anyhow = { workspace = true }
 async-nats = { workspace = true }
 async-trait = { workspace = true }

@@ -7,7 +7,8 @@
 mod body;
 mod input;
 mod params;
-mod sites;
+pub(crate) mod sites;
+mod templates;
 
 use serde_json::{Map, Value};
 
@@ -25,11 +26,11 @@ use sites::{operation_sites, OperationSite};
 pub use body::{BodySpec, FormField};
 pub use input::path_template_names;
 pub use params::{MergedParam, ParamSpec, ParamStyle};
+pub use templates::{CALL_TEMPLATE_EXTENSION, RESULT_TEMPLATE_EXTENSION};
 
-/// The HTTP methods an operation can use: every method OpenAPI 3.0
-/// advertises, so no advertised method is skipped.
-const METHODS: [&str; 8] = [
-    "get", "put", "post", "delete", "patch", "head", "options", "trace",
+/// Fixed operation fields; QUERY was added in OpenAPI 3.2.
+pub(crate) const METHODS: [&str; 9] = [
+    "get", "put", "post", "delete", "patch", "head", "options", "trace", "query",
 ];
 
 /// Path-item fields that are not operations. Any other path-item key that is
@@ -40,7 +41,7 @@ const PATH_ITEM_FIELDS: [&str; 4] = ["summary", "description", "servers", "param
 /// One normalized API operation: the T2 deliverable consumed by dispatch.
 #[derive(Clone, Debug)]
 pub struct NormalizedOperation {
-    /// Lowercased HTTP method (`get`, `post`, ...).
+    /// HTTP method: lowercase fixed fields, verbatim `additionalOperations` keys.
     pub method: String,
     /// The path template exactly as declared (`/rest/api/3/issue/{issueIdOrKey}`).
     pub path: String,
@@ -61,46 +62,71 @@ pub struct NormalizedOperation {
     pub body: Option<BodySpec>,
     /// The full tool input schema (groups + `$defs`).
     pub input_schema: Value,
+    /// Validated `x-harnx-call-template`, published as the tool's
+    /// `call_template` meta.
+    pub call_template: Option<String>,
+    /// Validated `x-harnx-result-template`, published as the tool's
+    /// `result_template` meta.
+    pub result_template: Option<String>,
 }
 
 impl NormalizedOperation {
+    /// Fixed OpenAPI fields are lowercase; extension method tokens are case-sensitive.
+    pub(crate) fn wire_method(&self) -> String {
+        if METHODS.contains(&self.method.as_str()) {
+            self.method.to_ascii_uppercase()
+        } else {
+            self.method.clone()
+        }
+    }
+
     /// `OPERATION /path` context for diagnostics.
     pub fn context(&self) -> String {
         format!("{} {}", self.method.to_uppercase(), self.path)
     }
 
     pub fn is_read_only(&self) -> bool {
-        matches!(self.method.as_str(), "get" | "head" | "options")
+        matches!(self.method.as_str(), "get" | "head" | "options" | "query")
     }
 }
 
+/// Startup diagnostics collected while normalizing a document.
+#[derive(Debug, Default)]
+pub struct NormalizeDiagnostics {
+    /// Contradictory-schema messages, deduplicated.
+    pub schema: Vec<String>,
+    /// Dropped `x-harnx-call-template` / `x-harnx-result-template` values,
+    /// naming the tool and the key but never the template text.
+    pub template: Vec<String>,
+}
+
 /// The mutable state threaded through every operation: name assignment and
-/// the contradictory-schema diagnostics the server surfaces at startup.
+/// the diagnostics the server surfaces at startup.
 struct NormalizeState<'a> {
     namer: &'a mut Namer,
     schemes: &'a SecuritySchemes,
-    schema_diagnostics: &'a mut Vec<String>,
+    diagnostics: &'a mut NormalizeDiagnostics,
     materialization_budget: &'a mut MaterializationBudget,
 }
 
 /// Normalize every operation of a document into one table.
 ///
 /// Names are assigned by `namer` from the operation ID (or method/path
-/// fallback); `schema_diagnostics` collects the contradictory-schema
-/// messages the server should surface at startup. Credential-placement
-/// diagnostics are derived from the schemes themselves (see
+/// fallback); `diagnostics` collects the contradictory-schema and dropped
+/// display-template messages the server should surface at startup.
+/// Credential-placement diagnostics are derived from the schemes themselves (see
 /// [`Catalog::build`](crate::catalog::Catalog)), not per operation.
 pub fn normalize_document(
     document: &SpecDocument,
     namer: &mut Namer,
     schemes: &SecuritySchemes,
-    schema_diagnostics: &mut Vec<String>,
+    diagnostics: &mut NormalizeDiagnostics,
 ) -> SpecResult<Vec<NormalizedOperation>> {
     normalize_document_with_budget(
         document,
         namer,
         schemes,
-        schema_diagnostics,
+        diagnostics,
         MaterializationBudget::new(
             crate::compact::materialization::DEFAULT_MATERIALIZATION_VALUE_BUDGET,
             crate::compact::materialization::DEFAULT_MATERIALIZATION_BYTE_BUDGET,
@@ -113,15 +139,18 @@ fn normalize_document_with_budget(
     document: &SpecDocument,
     namer: &mut Namer,
     schemes: &SecuritySchemes,
-    schema_diagnostics: &mut Vec<String>,
+    diagnostics: &mut NormalizeDiagnostics,
     mut materialization_budget: MaterializationBudget,
 ) -> SpecResult<(Vec<NormalizedOperation>, MaterializationCost)> {
+    if let Some(dialect) = document.root.get("jsonSchemaDialect") {
+        crate::compact::dialect::validate_dialect(dialect, "document jsonSchemaDialect")?;
+    }
     let mut operations = Vec::new();
     for site in operation_sites(document)? {
         let state = NormalizeState {
             namer: &mut *namer,
             schemes,
-            schema_diagnostics: &mut *schema_diagnostics,
+            diagnostics: &mut *diagnostics,
             materialization_budget: &mut materialization_budget,
         };
         operations.push(normalize_operation(&site, state)?);
@@ -141,7 +170,7 @@ fn normalize_operation(
         byte_budget,
     );
     let parts = collect_parts(site, state.schemes, &mut compactor)?;
-    record_diagnostics(state.schema_diagnostics, &mut compactor);
+    record_diagnostics(&mut state.diagnostics.schema, &mut compactor);
     let materialized = compactor.materialization_used();
     let defs = compactor.finish()?;
     state.materialization_budget.charge(
@@ -151,10 +180,17 @@ fn normalize_operation(
     )?;
     let mut body = parts.body;
     resolve_body_input(&mut body, &defs, &site.context)?;
+    let raw_tool_name = assign_tool_name(site, state.namer)?;
+    let templates = templates::display_templates(
+        site.operation,
+        &raw_tool_name,
+        &site.context,
+        &mut state.diagnostics.template,
+    );
     let mut normalized = NormalizedOperation {
         method: site.method.to_string(),
         path: site.path.to_string(),
-        raw_tool_name: assign_tool_name(site, state.namer)?,
+        raw_tool_name,
         description: operation_description(site),
         deprecated: is_deprecated(site.operation),
         tags: operation_tags(site),
@@ -165,6 +201,8 @@ fn normalize_operation(
         protected_params: parts.groups.protected,
         body,
         input_schema: Value::Null,
+        call_template: templates.call,
+        result_template: templates.result,
     };
     normalized.input_schema = input::assemble_input_schema(&normalized, &defs)?;
     input::validate_path_template(&normalized, &site.context)?;
@@ -315,6 +353,8 @@ mod tests {
                 form_fields: Vec::new(),
             }),
             input_schema: Value::Null,
+            call_template: None,
+            result_template: None,
         };
         let schema = input::assemble_input_schema(&operation, &Map::new()).unwrap();
         assert_eq!(schema["required"], json!(["path", "body"]));

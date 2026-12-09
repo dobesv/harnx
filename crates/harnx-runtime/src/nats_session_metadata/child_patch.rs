@@ -24,7 +24,9 @@ use super::{
 };
 use anyhow::Result;
 use harnx_core::agent_config::AgentVariables;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use std::fmt;
 
 /// The metadata a parent may set on a child session through the session
 /// tools. Field semantics match the descriptive metadata a child can set
@@ -32,8 +34,8 @@ use serde::Deserialize;
 ///
 /// Every field is optional. An omitted field keeps the session's current
 /// state, an omitted `properties` update keeps the stored properties, and a
-/// supplied `variables` map replaces the stored overrides wholesale —
-/// including an explicit empty map, which clears them. Values are stored as
+/// supplied `variables` list replaces the stored overrides wholesale —
+/// including an explicit empty list, which clears them. Values are stored as
 /// given, never truncated.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,12 +44,91 @@ pub struct ChildSessionMetadataPatch {
     /// the title and its manual flag; `manual: true` (default false) keeps a
     /// later automatic title replacement from overwriting it.
     pub title: Option<SessionTitlePatch>,
-    /// Stored session variables, replaced wholesale when supplied.
+    /// Stored session variables, replaced wholesale when supplied. Tool input
+    /// declares a list of `{name, value}` entries (so strict-mode providers
+    /// can send the schema); the older `{name: value}` map form is still
+    /// accepted for recorded calls and middleware. A name given twice is
+    /// rejected at deserialization, before any reservation or mutation.
+    #[serde(deserialize_with = "deserialize_variables")]
     pub variables: Option<AgentVariables>,
     /// Session properties, with the same names, values, inheritance flags
     /// and limits an agent's own property write goes through. Read-only
     /// identity properties are rejected here exactly as they are there.
     pub properties: Option<SessionPropertiesUpdate>,
+}
+
+/// One `metadata.variables` list entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariableEntry {
+    name: String,
+    value: String,
+}
+
+/// Read `variables` from either the declared list of `{name, value}`
+/// entries or the legacy `{name: value}` map. Null means omitted; an empty
+/// list or map clears. Duplicate names fail in both forms instead of letting
+/// the later entry silently win.
+fn deserialize_variables<'de, D>(deserializer: D) -> Result<Option<AgentVariables>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct VariablesVisitor;
+
+    fn insert<E: de::Error>(
+        variables: &mut AgentVariables,
+        name: String,
+        value: String,
+    ) -> Result<(), E> {
+        if variables.contains_key(&name) {
+            return Err(E::custom(format_args!(
+                "duplicate variable name `{name}` in metadata.variables"
+            )));
+        }
+        variables.insert(name, value);
+        Ok(())
+    }
+
+    impl<'de> Visitor<'de> for VariablesVisitor {
+        type Value = Option<AgentVariables>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a list of {name, value} string entries")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut variables = AgentVariables::default();
+            while let Some(VariableEntry { name, value }) = seq.next_element()? {
+                insert(&mut variables, name, value)?;
+            }
+            Ok(Some(variables))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut variables = AgentVariables::default();
+            while let Some((name, value)) = map.next_entry::<String, String>()? {
+                insert(&mut variables, name, value)?;
+            }
+            Ok(Some(variables))
+        }
+    }
+
+    deserializer.deserialize_option(VariablesVisitor)
 }
 
 /// What applying a [`ChildSessionMetadataPatch`] to an existing record did.

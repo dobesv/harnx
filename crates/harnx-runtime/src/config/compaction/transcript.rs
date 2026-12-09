@@ -7,12 +7,16 @@
 //! sit inside `<tool_call>` and the delegate's echo of them inside
 //! `<tool_result>`, never inside `<user>`.
 
-use super::{is_turn_prompt, render_tool_output, truncate_middle};
+use super::{is_turn_prompt, render_redacted_tool_output, render_tool_output, truncate_middle};
 use fancy_regex::{Captures, Regex};
 use harnx_core::message::{Message, MessageContent, MessageContentPart, MessageRole};
 use harnx_core::runtime_note::is_reserved_message_id;
 use harnx_core::session::ToolOutput;
 use harnx_core::text::estimate_token_length;
+use harnx_core::trace_capture::{
+    omitted_placeholder, redact_model_value, redact_tool_arguments, split_data_uri, EXCLUDED,
+};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -65,13 +69,18 @@ fn attribute(name: &str, value: &str) -> String {
     format!(" {name}=\"{value}\"")
 }
 
-fn render_parts(parts: &[MessageContentPart]) -> String {
+fn render_parts(parts: &[MessageContentPart], trace: bool) -> String {
     parts
         .iter()
         .map(|part| match part {
             MessageContentPart::Text { text } => text.clone(),
             MessageContentPart::ImageUrl { image_url } => {
-                format!("[image: {}]", image_url.url)
+                let url = &image_url.url;
+                let shown = trace
+                    .then(|| split_data_uri(url))
+                    .flatten()
+                    .map(|(_, payload)| omitted_placeholder(payload.len()));
+                format!("[image: {}]", shown.as_deref().unwrap_or(url))
             }
         })
         .collect::<Vec<_>>()
@@ -93,6 +102,11 @@ struct Section {
     body: String,
     close: String,
     stub: Option<String>,
+    /// The tool whose arguments or result `body` holds, if known. The trace
+    /// rendering leaves an excluded tool's body out.
+    tool: Option<String>,
+    /// Optional trace-only rendering built while capture is enabled.
+    traced_body: Option<String>,
 }
 
 impl Section {
@@ -109,6 +123,8 @@ impl Section {
             body: escape_element_tags(body).into_owned(),
             close: format!("\n</{tag}>"),
             stub: None,
+            tool: None,
+            traced_body: None,
         }
     }
 
@@ -119,11 +135,37 @@ impl Section {
             body: String::new(),
             close: String::new(),
             stub: None,
+            tool: None,
+            traced_body: None,
         }
+    }
+
+    /// Keep tool identity for named exclusion before flattening on a span.
+    fn with_tool_content(mut self, tool: Option<String>, traced: Option<String>) -> Self {
+        self.tool = tool;
+        self.traced_body = traced;
+        self
     }
 
     fn render(&self) -> String {
         format!("{}{}{}", self.open, self.body, self.close)
+    }
+
+    /// Named exclusions apply before flattening. Other sections keep their
+    /// model-visible text, with known binary placeholders when prepared.
+    fn render_traced(&self, excluded: &dyn Fn(&str) -> bool) -> String {
+        if self.body.is_empty() && self.close.is_empty() {
+            // A stub or self-closing element: tag and attributes only.
+            return self.open.clone();
+        }
+        let body = if self.tool.as_deref().is_some_and(excluded) {
+            EXCLUDED
+        } else if let Some(traced) = &self.traced_body {
+            traced
+        } else {
+            &self.body
+        };
+        format!("{}{body}{}", self.open, self.close)
     }
 
     fn frame_tokens(&self) -> usize {
@@ -140,6 +182,7 @@ impl Section {
         self.open = stub;
         self.body.clear();
         self.close.clear();
+        self.traced_body = None;
         true
     }
 }
@@ -153,13 +196,17 @@ struct RenderedMessage {
 }
 
 impl RenderedMessage {
-    fn from_message(message: &Message, max_tool_chars: usize) -> Self {
+    fn from_message(message: &Message, max_tool_chars: usize, trace: bool) -> Self {
         if let MessageContent::ToolCalls(calls) = &message.content {
-            return Self::new(Kind::Tool, tool_sections(calls, max_tool_chars));
+            return Self::new(Kind::Tool, tool_sections(calls, max_tool_chars, trace));
         }
         let (kind, tag) = message_kind_and_tag(message);
-        let body = render_content(&message.content);
+        let body = render_content(&message.content, false);
         let mut section = Section::element(tag, "", &body);
+        if trace {
+            section.traced_body =
+                Some(Section::element(tag, "", &render_content(&message.content, true)).body);
+        }
         if kind == Kind::Tool {
             section.stub = Some(format!(
                 "<tool_result{}{}/>",
@@ -192,6 +239,14 @@ impl RenderedMessage {
         render_sections(&self.sections)
     }
 
+    fn render_traced(&self, excluded: &dyn Fn(&str) -> bool) -> String {
+        self.sections
+            .iter()
+            .map(|section| section.render_traced(excluded))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
     fn recount(&mut self) {
         self.tokens = estimate_token_length(&self.render());
     }
@@ -222,9 +277,9 @@ fn message_kind_and_tag(message: &Message) -> (Kind, &'static str) {
     }
 }
 
-fn render_content(content: &MessageContent) -> String {
+fn render_content(content: &MessageContent, trace: bool) -> String {
     match content {
-        MessageContent::Array(parts) => render_parts(parts),
+        MessageContent::Array(parts) => render_parts(parts, trace),
         _ => content.to_text(),
     }
 }
@@ -254,15 +309,60 @@ fn tool_status(output: &serde_json::Value) -> &'static str {
     }
 }
 
-fn tool_sections(calls: &harnx_core::message::MessageContentToolCalls, cap: usize) -> Vec<Section> {
+/// Redacted tool text as a section body, with our element tags escaped the
+/// same way as in the body the summarizer sees. No prose scan is applied
+/// after structured binary placeholders.
+fn traced_text(text: &str) -> String {
+    escape_element_tags(text).into_owned()
+}
+
+/// Known binary placeholders for the trace copy only, before flattening.
+fn redact_for_trace(value: &Value) -> Value {
+    redact_model_value(value).value
+}
+
+/// What the trace may show of tool call arguments, serialized as the
+/// summarizer sees them.
+fn traced_arguments(arguments: &Value) -> String {
+    let redacted = redact_tool_arguments(arguments).value;
+    traced_text(&serde_json::to_string(&redacted).unwrap_or_default())
+}
+
+/// What the trace may show of a tool result: the summarizer's rendering of
+/// the result with its output passed through the shared trace redactor.
+fn traced_result(output: &ToolOutput, cap: usize) -> String {
+    let redacted = ToolOutput {
+        id: None,
+        name: output.name.clone(),
+        output: redact_for_trace(&output.output),
+        markdown: None,
+        content: Vec::new(),
+        user_surfaces: Vec::new(),
+        switch_agent: None,
+    };
+    traced_text(&render_redacted_tool_output(&redacted, cap))
+}
+
+/// `trace` adds each tool section's redacted rendering for a trace span;
+/// without it (LLM input capture off) none is built.
+fn tool_sections(
+    calls: &harnx_core::message::MessageContentToolCalls,
+    cap: usize,
+    trace: bool,
+) -> Vec<Section> {
     let mut sections = Vec::new();
     if !calls.text.is_empty() {
         sections.push(Section::element("assistant", "", &calls.text));
     }
     for result in &calls.tool_results {
         let name = attribute("name", &result.call.name);
+        // Preserve the live transcript's pre-existing serialization and media handling.
         let args = serde_json::to_string(&result.call.arguments).unwrap_or_default();
-        sections.push(Section::element("tool_call", &name, &args));
+        let call = Section::element("tool_call", &name, &args).with_tool_content(
+            Some(result.call.name.clone()),
+            trace.then(|| traced_arguments(&result.call.arguments)),
+        );
+        sections.push(call);
         let output = ToolOutput {
             id: result.call.id.clone(),
             name: result.call.name.clone(),
@@ -274,10 +374,17 @@ fn tool_sections(calls: &harnx_core::message::MessageContentToolCalls, cap: usiz
         };
         let status = attribute("status", tool_status(&result.output));
         // The three-tier renderer already sanitizes before applying its cap.
+        // The summarizer sees the result's user-audience summary when it has
+        // one, and the trace shows the same tier: user-audience text the
+        // model received isn't hidden from a span recording that request.
         let mut section = Section::from_sanitized(
             "tool_result",
             &format!("{name}{status}"),
             &render_tool_output(&output, cap),
+        )
+        .with_tool_content(
+            Some(result.call.name.clone()),
+            trace.then(|| traced_result(&output, cap)),
         );
         section.stub = Some(format!(
             "<tool_result{name}{status}{}/>",
@@ -290,7 +397,7 @@ fn tool_sections(calls: &harnx_core::message::MessageContentToolCalls, cap: usiz
 
 /// What the summarizer sees of a message replayed after its summary: who
 /// spoke and what they said, with tool arguments and results left out.
-fn kept_sections(message: &Message, cap: usize) -> Vec<(Kind, Section)> {
+fn kept_sections(message: &Message, cap: usize, trace: bool) -> Vec<(Kind, Section)> {
     let excerpt = |text: &str| truncate_middle(&strip_data_urls(text), cap);
     if let MessageContent::ToolCalls(calls) = &message.content {
         let mut sections = Vec::new();
@@ -309,8 +416,13 @@ fn kept_sections(message: &Message, cap: usize) -> Vec<(Kind, Section)> {
     match message_kind_and_tag(message) {
         (Kind::Tool, tag) => vec![(Kind::Tool, Section::empty(tag, ""))],
         (kind, tag) => {
-            let body = excerpt(&render_content(&message.content));
-            vec![(kind, Section::from_sanitized(tag, "", &body))]
+            let body = excerpt(&render_content(&message.content, false));
+            let mut section = Section::from_sanitized(tag, "", &body);
+            if trace {
+                let traced = excerpt(&render_content(&message.content, true));
+                section.traced_body = Some(traced_text(&traced));
+            }
+            vec![(kind, section)]
         }
     }
 }
@@ -321,12 +433,12 @@ const KEPT_CLOSE: &str = "\n</kept_after_summary>";
 /// Render the replayed messages within `limit` tokens. Excerpting bodies can't
 /// shrink element tags, so a round of many tool calls can overflow `limit` by
 /// itself; the fewest elements that make the block fit are then left out.
-fn render_kept(sections: &[(Kind, Section)], limit: usize) -> String {
+fn render_kept(sections: &[(Kind, Section)], limit: usize, trace: bool) -> String {
     if sections.is_empty() {
         return "<kept_after_summary/>".into();
     }
     let order = kept_omission_order(sections);
-    let render = |omitted: usize| {
+    let render = |omitted: usize, trace: bool| {
         let mut shown = vec![true; sections.len()];
         order[..omitted]
             .iter()
@@ -336,32 +448,36 @@ fn render_kept(sections: &[(Kind, Section)], limit: usize) -> String {
             .zip(shown)
             .filter_map(|((_, section), show)| show.then_some(section))
             .collect();
-        let full = wrap_kept(&shown, omitted, None);
+        let full = wrap_kept(&shown, omitted, None, false);
         if estimate_token_length(&full) <= limit {
-            full
+            if trace {
+                wrap_kept(&shown, omitted, None, true)
+            } else {
+                full
+            }
         } else {
-            wrap_kept(&shown, omitted, Some(limit))
+            wrap_kept(&shown, omitted, Some(limit), trace)
         }
     };
-    let all = render(0);
+    let all = render(0, false);
     if estimate_token_length(&all) <= limit {
-        return all;
+        return if trace { render(0, true) } else { all };
     }
     // Search for the fewest omissions that fit. Each candidate is measured,
     // so the result stays within `limit` unless even the bare marker doesn't.
     let (mut low, mut high) = (1, sections.len());
-    let mut best = render(high);
+    let mut best = high;
     while low < high {
         let omitted = low + (high - low) / 2;
-        let candidate = render(omitted);
+        let candidate = render(omitted, false);
         if estimate_token_length(&candidate) <= limit {
-            best = candidate;
+            best = omitted;
             high = omitted;
         } else {
             low = omitted + 1;
         }
     }
-    best
+    render(best, trace)
 }
 
 /// The order elements are left out of the kept block in: tool calls first,
@@ -379,7 +495,7 @@ fn kept_omission_order(sections: &[(Kind, Section)]) -> Vec<usize> {
 
 /// The kept block with `omitted` elements noted as left out. Under a `limit`,
 /// every shown body gets an equal share, excerpted from both ends.
-fn wrap_kept(sections: &[&Section], omitted: usize, limit: Option<usize>) -> String {
+fn wrap_kept(sections: &[&Section], omitted: usize, limit: Option<usize>, trace: bool) -> String {
     let marker = (omitted > 0).then(|| format!("[{omitted} replayed elements not listed]"));
     let share = limit.map(|limit| {
         let fixed = estimate_token_length(&format!("{KEPT_OPEN}{KEPT_CLOSE}"))
@@ -389,10 +505,18 @@ fn wrap_kept(sections: &[&Section], omitted: usize, limit: Option<usize>) -> Str
     let bodies = sections.iter().map(|section| {
         let mut section = (*section).clone();
         if let Some(share) = share {
-            section.body =
-                excerpt_text(&section.body, share.saturating_sub(section.frame_tokens()));
+            let budget = share.saturating_sub(section.frame_tokens());
+            section.body = excerpt_text(&section.body, budget);
+            section.traced_body = section
+                .traced_body
+                .as_ref()
+                .map(|body| excerpt_text(body, budget));
         }
-        section.render()
+        if trace {
+            section.render_traced(&|_| false)
+        } else {
+            section.render()
+        }
     });
     format!(
         "{KEPT_OPEN}{}{KEPT_CLOSE}",
@@ -419,6 +543,7 @@ impl Transcript {
         max_tool_chars: usize,
         prior: Option<&str>,
     ) -> Self {
+        let trace = harnx_core::trace_capture::TraceContentCapture::current().llm_input;
         let mut rendered: Vec<_> = prior
             .filter(|s| !s.is_empty())
             .map(RenderedMessage::prior_summary)
@@ -427,7 +552,7 @@ impl Transcript {
         rendered.extend(
             messages
                 .into_iter()
-                .map(|message| RenderedMessage::from_message(message, max_tool_chars)),
+                .map(|message| RenderedMessage::from_message(message, max_tool_chars, trace)),
         );
         mark_turn_replies(&mut rendered);
         Self {
@@ -441,9 +566,10 @@ impl Transcript {
     /// summarizer sees them as context, so it can attribute requests and
     /// avoid repeating what will be replayed anyway.
     pub(crate) fn with_kept<'a>(mut self, kept: impl IntoIterator<Item = &'a Message>) -> Self {
+        let trace = harnx_core::trace_capture::TraceContentCapture::current().llm_input;
         self.kept = kept
             .into_iter()
-            .flat_map(|message| kept_sections(message, self.max_tool_chars))
+            .flat_map(|message| kept_sections(message, self.max_tool_chars, trace))
             .collect();
         self
     }
@@ -451,15 +577,49 @@ impl Transcript {
     /// Apply lossy stages only as needed. The source remains intact for a retry
     /// on a different model, which may have a larger context window.
     pub(crate) fn fit(&self, budget: usize) -> String {
+        self.fitted(budget).1
+    }
+
+    /// [`fit`](Self::fit), plus the same transcript as a trace span may show
+    /// it: every section that `excluded` names a tool of carries
+    /// [`EXCLUDED`] in place of its arguments or result. The two differ only
+    /// in those bodies and typed inline images; the trace copy is never sent to a model.
+    pub(crate) fn fit_traced(
+        &self,
+        budget: usize,
+        excluded: &dyn Fn(&str) -> bool,
+    ) -> (String, String) {
+        let (fitting, rendered) = self.fitted(budget);
+        (rendered, fitting.render_traced(excluded))
+    }
+
+    /// The transcript as a compaction request's chat span may record it, when
+    /// `sent` is what [`fit`](Self::fit) produced for `budget`: the same text
+    /// with excluded tools' arguments and results left out. The transcript is flattened text, so the
+    /// span's own projection can't tell tool content from prose.
+    ///
+    /// `None` when LLM input capture is off, or when the refit doesn't match
+    /// `sent` (fitting isn't expected to vary), so nothing is recorded.
+    pub(crate) fn traced_for_capture(&self, budget: usize, sent: &str) -> Option<String> {
+        let capture = harnx_core::trace_capture::TraceContentCapture::current();
+        if !capture.llm_input {
+            return None;
+        }
+        let excluded = |tool: &str| capture.is_excluded_tool(tool);
+        let (fitted, traced) = self.fit_traced(budget, &excluded);
+        (fitted == sent).then_some(traced)
+    }
+
+    fn fitted(&self, budget: usize) -> (FittingTranscript, String) {
         let mut fitting = FittingTranscript::new(self.clone(), budget);
         let mut rendered = fitting.render();
         if estimate_token_length(&rendered) <= budget {
-            return rendered;
+            return (fitting, rendered);
         }
         let mut cached_budget = budget;
         'fit: loop {
             fitting.cached_budget = cached_budget;
-            let stages: [fn(&mut FittingTranscript); 5] = [
+            let stages: &[fn(&mut FittingTranscript)] = &[
                 FittingTranscript::shrink_tools,
                 FittingTranscript::drop_middle,
                 FittingTranscript::excerpt_older,
@@ -471,19 +631,20 @@ impl Transcript {
                 rendered = fitting.render();
                 let exact = estimate_token_length(&rendered);
                 if exact <= budget {
-                    return rendered;
+                    return (fitting, rendered);
                 }
                 if fitting.fits() && cached_budget > 0 {
                     // Per-message rounding usually overcounts, but the estimator's
                     // f32 accumulation can undercount too. Refit from the source
                     // with headroom rather than nesting excerpts or accepting overflow.
-                    let correction = (exact - budget).max(cached_budget / 100 + 1);
+                    let correction =
+                        (exact - budget).max(cached_budget / REFIT_HEADROOM_DIVISOR + 1);
                     cached_budget = cached_budget.saturating_sub(correction);
                     fitting = FittingTranscript::new(self.clone(), budget);
                     continue 'fit;
                 }
             }
-            return rendered;
+            return (fitting, rendered);
         }
     }
 }
@@ -492,6 +653,10 @@ impl Transcript {
 pub fn render_transcript(messages: &[Message], max_tool_chars: usize) -> String {
     FittingTranscript::new(Transcript::new(messages, max_tool_chars, None), usize::MAX).render()
 }
+
+/// A refit after an estimator undercount lowers the cached budget by at
+/// least 1% of it.
+const REFIT_HEADROOM_DIVISOR: usize = 100;
 
 const TRANSCRIPT_OPEN: &str = "<transcript>\n";
 const TRANSCRIPT_CLOSE: &str = "\n</transcript>\n\n";
@@ -515,7 +680,7 @@ struct FittingTranscript {
 impl FittingTranscript {
     fn new(transcript: Transcript, budget: usize) -> Self {
         let latest = |kind| transcript.messages.iter().rposition(|m| m.kind == kind);
-        let kept = render_kept(&transcript.kept, budget / 2);
+        let kept = render_kept(&transcript.kept, budget / 2, false);
         Self {
             frame_tokens: estimate_token_length(&format!(
                 "{TRANSCRIPT_OPEN}{TRANSCRIPT_CLOSE}{kept}"
@@ -539,6 +704,16 @@ impl FittingTranscript {
     fn render(&self) -> String {
         #[cfg(test)]
         FULL_RENDER_COUNT.with(|count| count.set(count.get() + 1));
+        self.render_messages(RenderedMessage::render, &self.kept)
+    }
+
+    /// [`render`](Self::render) with each message rendered for a trace span.
+    fn render_traced(&self, excluded: &dyn Fn(&str) -> bool) -> String {
+        let kept = render_kept(&self.transcript.kept, self.budget / 2, true);
+        self.render_messages(|message| message.render_traced(excluded), &kept)
+    }
+
+    fn render_messages(&self, render: impl Fn(&RenderedMessage) -> String, kept: &str) -> String {
         let mut sections = Vec::new();
         let markers = self.markers();
         if !markers.is_empty() {
@@ -550,12 +725,12 @@ impl FittingTranscript {
                 .messages
                 .iter()
                 .filter(|message| !message.omitted)
-                .map(RenderedMessage::render),
+                .map(render),
         );
         format!(
             "{TRANSCRIPT_OPEN}{}{TRANSCRIPT_CLOSE}{}",
             sections.join("\n\n"),
-            self.kept
+            kept
         )
     }
 
@@ -635,6 +810,9 @@ impl FittingTranscript {
         for section in &mut message.sections {
             let body_budget = allowance.saturating_sub(section.frame_tokens());
             section.body = excerpt_text(&section.body, body_budget);
+            if let Some(traced) = &section.traced_body {
+                section.traced_body = Some(excerpt_text(traced, body_budget));
+            }
         }
         self.recount(index);
     }

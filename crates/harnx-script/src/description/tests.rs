@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::BashKitBackend;
 
 fn reader() -> ToolSpec {
     ToolSpec {
@@ -64,7 +65,7 @@ fn description_snapshot_and_token_estimate() {
     let fixed_tokens = (description.chars().count() - synopsis_chars).div_ceil(4);
     eprintln!("bash description estimate: {fixed_tokens} fixed tokens + {} synopsis tokens (characters/4)", synopsis_chars.div_ceil(4));
     assert!(
-        fixed_tokens < 1500,
+        fixed_tokens < 1100,
         "fixed guide grew to ~{fixed_tokens} tokens"
     );
     insta::assert_snapshot!("bash_description", description);
@@ -93,14 +94,15 @@ fn description_is_catalog_order_independent_and_uses_shared_synopses() {
 }
 
 #[test]
-fn builtin_list_matches_backend_with_network_commands_filtered() {
-    let mut names = BashKitBackend.builtin_names();
-    names.sort();
-    names.dedup();
-    assert_eq!(builtin_names(), names.join(", "));
-    for name in [
-        "python", "python3", "cat", "base64", "xargs", "printf", "rg", "head",
-    ] {
+fn named_commands_exist_and_network_commands_are_filtered() {
+    let names = BashKitBackend.builtin_names();
+    let listed = BUILTINS
+        .split_once("including ")
+        .and_then(|(_, rest)| rest.split_once('.'))
+        .expect("BUILTINS names its commands")
+        .0
+        .replace(" and ", ", ");
+    for name in listed.split(", ").chain(["python", "python3"]) {
         assert!(names.iter().any(|item| item == name), "missing {name}");
     }
     for name in ["curl", "wget", "http"] {

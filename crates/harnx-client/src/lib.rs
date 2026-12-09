@@ -165,6 +165,41 @@ mod tests {
     }
 
     #[test]
+    fn every_client_type_reports_its_semconv_provider_name() {
+        let expected = [
+            ("openai", "openai"),
+            ("openai-compatible", "openai-compatible"),
+            ("codex", "openai"),
+            ("gemini", "gcp.gemini"),
+            ("claude", "anthropic"),
+            ("cohere", "cohere"),
+            ("azure-openai", "azure.ai.openai"),
+            ("vertexai", "gcp.vertex_ai"),
+            ("bedrock", "aws.bedrock"),
+            ("llama-server", "llama-server"),
+        ];
+        assert_eq!(
+            ClientConfig::TYPE_NAMES.len(),
+            expected.len(),
+            "a new client type needs a provider mapping"
+        );
+        let data: crate::ModelData =
+            serde_json::from_value(json!({ "name": "m" })).expect("model data should parse");
+        for (type_name, provider) in expected {
+            let config = ClientConfig::deserialize_as(type_name, json!({}))
+                .expect("every listed type has a provider struct")
+                .expect("an empty provider config deserializes");
+            // The configured name is empty here; the provider must come from
+            // the type alone.
+            let model = crate::Model::from_config("", std::slice::from_ref(&data))
+                .pop()
+                .expect("test model should exist");
+            let client = super::init_client(&[config], &model).expect("client should init");
+            assert_eq!(client.provider_name(), Some(provider), "{type_name}");
+        }
+    }
+
+    #[test]
     fn deserialize_as_picks_the_variant_each_type_name_tags() {
         for &type_name in ClientConfig::TYPE_NAMES {
             let config = ClientConfig::deserialize_as(type_name, json!({}))

@@ -19,6 +19,7 @@ use invocation::{
 };
 mod mcp;
 pub mod mrtr;
+pub mod name_value;
 pub mod result_limits;
 #[cfg(test)]
 use mcp::call_tool_result_from_value;
@@ -308,6 +309,7 @@ async fn setup_subscriptions(
     )
     .await?;
     let registration = Registration {
+        instructions_template: toolset.instructions_template(),
         package,
         config,
         server: server_name,

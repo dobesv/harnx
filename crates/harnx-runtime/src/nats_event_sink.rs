@@ -13,9 +13,10 @@
 //! - ADVISORY (fan-out `sessions.{id}.events` only, non-durable, lossy-OK): streaming token
 //!   deltas (ModelEvent::MessageChunk/ThoughtChunk), thinking/status indicators,
 //!   tool-progress chunks. NEVER authoritative; safe to miss.
-//! - Each advisory message carries `after_seq: u64` = the session-log stream's last_seq
-//!   at emit time, enabling gap-free client attach.
+//! - Each advisory message carries `after_seq: u64` = the number of the session log's
+//!   newest entry at emit time, enabling gap-free client attach.
 
+use crate::nats_session_log::NatsSessionLog;
 use anyhow::Result;
 use async_nats::jetstream;
 use harnx_core::event::{AgentEvent, AgentEventSink};
@@ -26,6 +27,8 @@ use std::time::Duration;
 
 mod isolation;
 pub use isolation::LiveEventState;
+mod observer;
+pub use observer::SessionObserver;
 
 const CONTROL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -52,9 +55,9 @@ pub fn events_subject(session_id: &str) -> String {
 
 /// Envelope for advisory events published to the fan-out subject.
 ///
-/// Each advisory message carries `after_seq` = the session-log stream's current
-/// `last_seq` at emit time. Clients use this for dedup/ordering:
-/// - Durable entries are applied by stream seq (monotonic, idempotent)
+/// Each advisory message carries `after_seq` = the number of the session log's
+/// newest entry at emit time. Clients use this for dedup/ordering:
+/// - Durable entries are applied by entry number (monotonic, idempotent)
 /// - Live origin must clear the client's sequence fence (`LiveEventState`),
 ///   which drops anything predating a `Cancel` the client has observed.
 /// - An advisory envelope also requires `after_seq >= client's last-applied durable seq`
@@ -65,9 +68,9 @@ pub fn events_subject(session_id: &str) -> String {
 /// - On failover, advisory deltas may drop mid-turn; final state reconciles from durable log
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvisoryEnvelope {
-    /// The session-log stream sequence this advisory follows.
+    /// The number of the session-log entry this advisory follows.
     /// Clients should only render this event if they have applied all durable
-    /// entries up to and including this sequence.
+    /// entries up to and including this one.
     pub after_seq: u64,
     /// The actual agent event (Model chunk, tool progress, status, etc.)
     pub event: AgentEvent,
@@ -93,15 +96,15 @@ impl AdvisoryEnvelope {
 /// NATS event sink that publishes AgentEvents to the advisory fan-out subject.
 ///
 /// Implements `AgentEventSink` and wraps the worker's shared NATS client.
-/// Each event is wrapped in an `AdvisoryEnvelope` with the current session-log
-/// stream `last_seq` as `after_seq` for client-side dedup.
+/// Each event is wrapped in an `AdvisoryEnvelope` with the session log's newest
+/// entry number as `after_seq` for client-side dedup.
 #[derive(Clone)]
 pub struct NatsEventSink {
     /// NATS client for publishing (core NATS, non-durable).
     client: async_nats::Client,
     /// Cached fan-out subject (`sessions.{id}.events`).
     subject: String,
-    /// Cached durable-log sequence this sink stamps on advisories as
+    /// Cached durable-log entry number this sink stamps on advisories as
     /// `after_seq`. Maintained WITHOUT a per-event JetStream round-trip:
     /// seeded at construction and advanced through the shared handle
     /// [`NatsEventSink::after_seq_handle`] hands the log backend, which
@@ -119,8 +122,8 @@ pub struct NatsEventSink {
 }
 
 impl NatsEventSink {
-    /// Create a new NATS event sink, seeding `after_seq` from the session
-    /// log stream's current `last_sequence` (a single query, NOT per-event).
+    /// Create a new NATS event sink, seeding `after_seq` from the number of
+    /// the session log's newest entry (a single lookup, NOT per-event).
     ///
     /// # Arguments
     /// * `client` - Shared NATS client for core publish (non-durable)
@@ -134,8 +137,8 @@ impl NatsEventSink {
         Self::create(client, jetstream, session_id, false).await
     }
 
-    /// Like [`NatsEventSink::new`], but re-reads the session log stream's
-    /// latest sequence immediately before each publish and re-stamps the
+    /// Like [`NatsEventSink::new`], but looks up the number of the session
+    /// log's newest entry immediately before each publish and re-stamps the
     /// envelope's `after_seq`.
     ///
     /// Use this for publishers that are NOT the session's own writer and keep
@@ -144,9 +147,9 @@ impl NatsEventSink {
     /// advanced by the log backend through [`NatsEventSink::after_seq_handle`],
     /// which an out-of-band publisher has no access to; without re-stamping,
     /// every client that applied newer durable entries would fence the
-    /// advisories away. The session's own sinks do not need this: one JetStream
-    /// stream-info request per published advisory is the price, and only the
-    /// out-of-band publisher pays it.
+    /// advisories away. The session's own sinks do not need this: one tail
+    /// lookup per published advisory is the price, and only the out-of-band
+    /// publisher pays it.
     pub async fn with_live_seq_tracking(
         client: async_nats::Client,
         jetstream: jetstream::Context,
@@ -161,35 +164,27 @@ impl NatsEventSink {
         session_id: impl Into<String>,
         track_live_seq: bool,
     ) -> Self {
-        let session_id = session_id.into();
-        let stream_name = crate::nats_session_log::stream_name_for_session(&session_id);
-        // One lookup for both the seed and the live-tracking handle; on
-        // failure tracking stays unbound and the next publish retries it.
-        let mut seed = 0;
-        let mut live_stream = None;
-        if let Ok(mut stream) = jetstream.get_stream(&stream_name).await {
-            seed = stream
-                .info()
-                .await
-                .map(|i| i.state.last_sequence)
-                .unwrap_or(0);
-            if track_live_seq {
-                live_stream = Some(stream);
+        let log = NatsSessionLog::new(jetstream, session_id);
+        // A failed lookup leaves the stamp at 0; a tracking sink tries again
+        // on its first publish.
+        let seed = match log.tail_number_async().await {
+            Ok(number) => Some(number),
+            Err(error) => {
+                log::debug!(
+                    "after_seq seed lookup failed for session '{}': {error:#}; \
+                     advisories start stamped 0",
+                    log.storage_key()
+                );
+                None
             }
-        }
-        let subject = events_subject(&session_id);
-        let after_seq = Arc::new(AtomicU64::new(seed));
-        let live_seq = if track_live_seq {
-            Some(LiveSeq {
-                jetstream,
-                stream_name,
-                stream: live_stream,
-                after_seq: Arc::clone(&after_seq),
-                rebind_not_before: None,
-            })
-        } else {
-            None
         };
+        let subject = events_subject(log.storage_key());
+        let after_seq = Arc::new(AtomicU64::new(seed.unwrap_or(0)));
+        let live_seq = track_live_seq.then(|| {
+            let mut live = LiveSeq::new(log, Arc::clone(&after_seq));
+            live.found_once = seed.is_some();
+            live
+        });
         let publisher = spawn_publisher(client.clone(), subject.clone(), live_seq);
         Self {
             client,
@@ -270,76 +265,105 @@ impl NatsEventSink {
 }
 
 /// Live per-publish re-stamp source for `after_seq`; see
-/// [`NatsEventSink::with_live_seq_tracking`]. The stream handle binds
-/// lazily: a construction-time lookup failure keeps `stream: None`, and the
-/// next publish retries the lookup, so a transient outage cannot disable
-/// tracking for the sink's whole lifetime.
+/// [`NatsEventSink::with_live_seq_tracking`]. A failed lookup, at
+/// construction or on a publish, is tried again by a later publish, so a
+/// transient outage cannot disable tracking for the sink's whole lifetime.
 #[derive(Clone)]
 struct LiveSeq {
-    jetstream: jetstream::Context,
-    stream_name: String,
-    stream: Option<jetstream::stream::Stream>,
+    log: NatsSessionLog,
     after_seq: Arc<AtomicU64>,
-    /// Earliest retry of an unbound `get_stream`. Publishing is a single
-    /// FIFO task, so a broker outage must not add one failed lookup per
-    /// advisory; until this instant the publish keeps the stamped sequence.
-    rebind_not_before: Option<tokio::time::Instant>,
+    /// Whether a lookup has succeeded, at construction or on a publish.
+    /// Until one has, the session's log may not exist yet, and a failed
+    /// lookup backs off; after one has, a failed lookup is taken as passing
+    /// and the next publish looks again. A lookup that times out backs off
+    /// either way.
+    found_once: bool,
+    /// Earliest lookup after one that failed while none had succeeded, or
+    /// after one that timed out. Publishing is a single FIFO task, so a log
+    /// that isn't there, or a stream that doesn't answer, must not cost a
+    /// lookup per advisory; until this instant the publish keeps its stamp.
+    retry_not_before: Option<tokio::time::Instant>,
+    /// The back-off after a lookup that timed out:
+    /// [`LIVE_SEQ_TIMEOUT_BACKOFF`], except in tests that wait it out.
+    timeout_backoff: Duration,
 }
 
-/// How long an unbound live-seq source waits before retrying `get_stream`.
-const LIVE_SEQ_REBIND_BACKOFF: Duration = Duration::from_secs(5);
+/// How long a sink whose lookups have never succeeded waits after one that
+/// failed with an error before it looks again.
+const LIVE_SEQ_UNFOUND_BACKOFF: Duration = Duration::from_secs(5);
+
+/// How long a publish waits for its tail lookup. A cohort session's lookup
+/// retries a read while its stream elects a leader, which can take many
+/// seconds, and every advisory queued behind it would wait as long; past
+/// this the advisory goes out with the stamp it has.
+const LIVE_SEQ_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a sink waits after a lookup that timed out before it looks
+/// again, whether or not a lookup has succeeded before. A stream that gives
+/// no answer, such as one without a leader, tends to stay that way for
+/// seconds, and without a back-off every advisory queued behind the next
+/// lookup would wait out [`LIVE_SEQ_LOOKUP_TIMEOUT`] too. It is separate
+/// from [`LIVE_SEQ_UNFOUND_BACKOFF`], which covers a log that may not exist
+/// yet: a stream that times out is there and usually answers again soon, so
+/// this back-off is shorter and keeps stale stamps no longer than one more
+/// timed-out lookup would.
+const LIVE_SEQ_TIMEOUT_BACKOFF: Duration = Duration::from_secs(2);
 
 impl LiveSeq {
-    /// Refresh `after_seq` from the stream's current `last_sequence`, binding
-    /// the stream handle first when a construction-time lookup failed. A
-    /// binding or refresh failure keeps the stamped sequence — advisories are
-    /// lossy by contract — and retries on the next publish.
-    async fn restamp(&mut self, envelope: &mut AdvisoryEnvelope) {
-        if self.stream.is_none() {
-            if self
-                .rebind_not_before
-                .is_some_and(|not_before| tokio::time::Instant::now() < not_before)
-            {
-                return;
-            }
-            match self.rebind().await {
-                Ok(()) => self.rebind_not_before = None,
-                Err(error) => {
-                    self.rebind_not_before =
-                        Some(tokio::time::Instant::now() + LIVE_SEQ_REBIND_BACKOFF);
-                    log::debug!(
-                        "live after_seq tracking unavailable for '{}': {error}; \
-                         advisories keep their previous stamp",
-                        self.stream_name
-                    );
-                    return;
-                }
-            }
-        }
-        match self
-            .stream
-            .as_mut()
-            .expect("rebind leaves a stream on success")
-            .info()
-            .await
-        {
-            Ok(info) => {
-                let seq = info.state.last_sequence;
-                self.after_seq.fetch_max(seq, Ordering::Relaxed);
-                envelope.after_seq = self.after_seq.load(Ordering::Relaxed);
-            }
-            Err(error) => {
-                log::debug!(
-                    "live after_seq refresh failed for '{}': {error:#}",
-                    self.stream_name
-                );
-            }
+    fn new(log: NatsSessionLog, after_seq: Arc<AtomicU64>) -> Self {
+        Self {
+            log,
+            after_seq,
+            found_once: false,
+            retry_not_before: None,
+            timeout_backoff: LIVE_SEQ_TIMEOUT_BACKOFF,
         }
     }
 
-    async fn rebind(&mut self) -> anyhow::Result<()> {
-        self.stream = Some(self.jetstream.get_stream(&self.stream_name).await?);
-        Ok(())
+    /// Stamp `envelope` with the number of the log's newest entry, or with
+    /// the newest number this sink knows when the lookup fails, times out,
+    /// or is skipped: advisories are lossy by contract, and a stamp is never
+    /// lower than one already published.
+    async fn restamp(&mut self, envelope: &mut AdvisoryEnvelope) {
+        self.refresh().await;
+        envelope.after_seq = envelope
+            .after_seq
+            .max(self.after_seq.load(Ordering::Relaxed));
+    }
+
+    /// Raise `after_seq` to the number of the log's newest entry, unless
+    /// backing off.
+    async fn refresh(&mut self) {
+        if self
+            .retry_not_before
+            .is_some_and(|not_before| tokio::time::Instant::now() < not_before)
+        {
+            return;
+        }
+        let (failure, backoff) =
+            match tokio::time::timeout(LIVE_SEQ_LOOKUP_TIMEOUT, self.log.tail_number_async()).await
+            {
+                Ok(Ok(number)) => {
+                    self.found_once = true;
+                    self.retry_not_before = None;
+                    self.after_seq.fetch_max(number, Ordering::Relaxed);
+                    return;
+                }
+                Ok(Err(error)) => (
+                    format!("{error:#}"),
+                    (!self.found_once).then_some(LIVE_SEQ_UNFOUND_BACKOFF),
+                ),
+                Err(_) => (
+                    format!("no answer within {LIVE_SEQ_LOOKUP_TIMEOUT:?}"),
+                    Some(self.timeout_backoff),
+                ),
+            };
+        self.retry_not_before = backoff.map(|backoff| tokio::time::Instant::now() + backoff);
+        log::debug!(
+            "live after_seq refresh failed for session '{}': {failure}; \
+             advisories keep their previous stamp",
+            self.log.storage_key()
+        );
     }
 }
 
@@ -395,10 +419,11 @@ fn spawn_publisher(
 /// authority left to consult before sending.
 ///
 /// With a live seq source, the envelope's `after_seq` is re-stamped from the
-/// stream's current `last_sequence` right before the publish, so caught-up
-/// clients do not fence the advisory away (J-A2). A failed refresh keeps the
-/// stamped sequence: advisories are lossy by contract, and blocking the single
-/// publisher FIFO on a control read would stall every later event.
+/// log's newest entry number right before the publish, so caught-up
+/// clients do not fence the advisory away (J-A2). A failed or slow refresh
+/// keeps the newest number the sink knows: advisories are lossy by contract,
+/// and blocking the single publisher FIFO on a control read would stall
+/// every later event, so the lookup is bounded.
 async fn publish_live_envelope(
     client: &async_nats::Client,
     subject: &str,
@@ -710,16 +735,7 @@ impl SessionEventStream {
     /// Drain already-buffered events only after `refresh_generation` has completed.
     /// Unlike polling `next`, this cannot consume a message then abandon its fence read.
     pub fn try_next(&mut self) -> Option<AdvisoryEnvelope> {
-        use futures_util::{FutureExt, StreamExt};
-        if self.pending.is_some() {
-            return self.pending.take();
-        }
-        loop {
-            let message = self.subscriber.next().now_or_never()??;
-            if let Ok(envelope) = AdvisoryEnvelope::from_bytes(&message.payload) {
-                return Some(envelope);
-            }
-        }
+        try_buffered_advisory(&mut self.pending, &mut self.subscriber)
     }
 
     /// Check if an advisory envelope should be rendered.
@@ -742,7 +758,14 @@ impl SessionEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nats_session_log::cohort_test_support::{
+        broker, new_id, subscribe_registered, two_sessions,
+    };
+    use crate::nats_session_log::stream_name_for_session;
+    use futures_util::StreamExt;
     use harnx_core::event::{ModelEvent, NoticeEvent};
+    use harnx_core::message::{MessageContent, MessageRole};
+    use harnx_core::session::SessionLogEntry;
 
     #[test]
     fn advisory_envelope_serializes() {
@@ -795,8 +818,354 @@ mod tests {
         let back = AdvisoryEnvelope::from_bytes(&env.to_bytes().unwrap()).unwrap();
         assert_eq!(back.after_seq, 15);
     }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn note(text: &str) -> AgentEvent {
+        AgentEvent::Notice(NoticeEvent::Info(text.into()))
+    }
+
+    async fn append(log: &NatsSessionLog, count: u64) {
+        for i in 1..=count {
+            let entry = SessionLogEntry::Message {
+                id: None,
+                role: MessageRole::User,
+                content: MessageContent::Text(format!("m{i}")),
+                timestamp: None,
+                fence_token: None,
+            };
+            log.append_event_async(&entry).await.unwrap();
+        }
+    }
+
+    /// Publish `event` through `sink` and return the stamp it arrives with.
+    async fn stamp_of(
+        sink: &NatsEventSink,
+        advisories: &mut async_nats::Subscriber,
+        event: AgentEvent,
+    ) -> u64 {
+        sink.emit_required(event);
+        sink.flush().await.unwrap();
+        let message = tokio::time::timeout(WAIT, advisories.next())
+            .await
+            .expect("the advisory arrives")
+            .expect("the subscription stays open");
+        AdvisoryEnvelope::from_bytes(&message.payload)
+            .unwrap()
+            .after_seq
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cohort_session_s_advisories_carry_its_entry_number() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let (first, second) = two_sessions(&js).await;
+        let key = first.storage_key().to_owned();
+        let mut advisories = subscribe_registered(&js.client(), &events_subject(&key)).await;
+        // Made before any entry exists, so only the publish's lookup can
+        // stamp the advisory.
+        let tracking =
+            NatsEventSink::with_live_seq_tracking(js.client(), js.clone(), key.clone()).await;
+
+        // The second session's entries come first, so the first session's
+        // entry 2 is stream sequence 7: a stamp taken from the stream would
+        // be 7, and one taken from the first session's log is 2.
+        append(&second, 5).await;
+        append(&first, 2).await;
+
+        assert_eq!(stamp_of(&tracking, &mut advisories, note("live")).await, 2);
+        let seeded = NatsEventSink::new(js.client(), js.clone(), key).await;
+        assert_eq!(stamp_of(&seeded, &mut advisories, note("seed")).await, 2);
+    }
+
+    /// Lookups of `stream` the broker routes until `marker` arrives on
+    /// `observed`, which subscribes to everything. The marker goes out on
+    /// `calls`, the connection the lookups use, after they are done: the
+    /// broker delivers one connection's messages in the order it sent them.
+    async fn lookups_until_marker(
+        observed: &mut async_nats::Subscriber,
+        calls: &async_nats::Client,
+        stream: &str,
+    ) -> usize {
+        let marker = calls.new_inbox();
+        calls.publish(marker.clone(), "".into()).await.unwrap();
+        calls.flush().await.unwrap();
+        let lookup = format!("$JS.API.STREAM.INFO.{stream}");
+        let mut lookups = 0;
+        loop {
+            let message = tokio::time::timeout(WAIT, observed.next())
+                .await
+                .expect("the marker arrives")
+                .expect("the subscription stays open");
+            match message.subject.as_str() {
+                subject if subject == marker => return lookups,
+                subject if subject == lookup => lookups += 1,
+                _ => {}
+            }
+        }
+    }
+
+    /// A legacy session's log holding `count` entries, through a handle
+    /// that creates its stream.
+    async fn legacy_log(js: &jetstream::Context, key: &str, count: u64) -> NatsSessionLog {
+        let log = NatsSessionLog::new_with_replicas(js.clone(), key, 1);
+        append(&log, count).await;
+        log
+    }
+
+    /// A sink whose lookups have succeeded looks again on the next publish
+    /// after a failed one: one failure must not leave stale stamps for the
+    /// length of a back-off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lookup_after_a_good_one_does_not_back_off() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let key = new_id();
+        let log = legacy_log(&js, &key, 2).await;
+        let mut advisories = subscribe_registered(&js.client(), &events_subject(&key)).await;
+        let sink =
+            NatsEventSink::with_live_seq_tracking(js.client(), js.clone(), key.clone()).await;
+        assert_eq!(stamp_of(&sink, &mut advisories, note("seeded")).await, 2);
+
+        js.delete_stream(stream_name_for_session(&key))
+            .await
+            .unwrap();
+        assert_eq!(
+            stamp_of(&sink, &mut advisories, note("lookup fails")).await,
+            2
+        );
+        append(&log, 5).await;
+        assert_eq!(
+            stamp_of(&sink, &mut advisories, note("looked up again")).await,
+            5
+        );
+    }
+
+    /// A stamp never goes below what the sink already published, whether
+    /// the lookup failed or was skipped during a back-off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publish_without_a_lookup_keeps_the_newest_stamp() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let after_seq = Arc::new(AtomicU64::new(7));
+        let mut live = LiveSeq::new(NatsSessionLog::new(js.clone(), new_id()), after_seq);
+        for path in ["failed lookup", "back-off"] {
+            let mut envelope = AdvisoryEnvelope::new(3, note(path));
+            live.restamp(&mut envelope).await;
+            assert_eq!(envelope.after_seq, 7, "{path}");
+        }
+    }
+
+    const LOOKUPS: &str = "tests.sink_lookups";
+
+    async fn next_lookup(lookups: &mut async_nats::Subscriber) -> async_nats::Message {
+        tokio::time::timeout(WAIT, lookups.next())
+            .await
+            .expect("the sink looks the tail up")
+            .expect("the subscription stays open")
+    }
+
+    /// A broker that routes lookups of one legacy session's stream, holding
+    /// two entries, to the test, which answers them through the domain's own
+    /// API, or not at all.
+    struct HeldLookups {
+        _server: harnx_test_bins::NatsServerHandle,
+        client: async_nats::Client,
+        /// Looks the tail up through the mapping, on `client`.
+        js: jetstream::Context,
+        key: String,
+        /// Appends past the mapping.
+        log: NatsSessionLog,
+        lookups: async_nats::Subscriber,
+    }
+
+    impl HeldLookups {
+        async fn start() -> Option<Self> {
+            let key = new_id();
+            let stream = stream_name_for_session(&key);
+            let config = format!(
+                "jetstream: {{ domain: sink }}\nmappings: {{ \"$JS.API.STREAM.INFO.{stream}\": \"{LOOKUPS}\" }}"
+            );
+            let server = harnx_test_bins::spawn_configured_nats_server(&config)
+                .await
+                .unwrap()?;
+            let client = async_nats::connect(server.url()).await.unwrap();
+            let direct = jetstream::with_domain(client.clone(), "sink");
+            let mut js = jetstream::new(client.clone());
+            js.set_timeout(Duration::from_secs(60));
+            let log = legacy_log(&direct, &key, 2).await;
+            let lookups = subscribe_registered(&client, LOOKUPS).await;
+            Some(Self {
+                _server: server,
+                client,
+                js,
+                key,
+                log,
+                lookups,
+            })
+        }
+
+        async fn answer_next(&mut self) {
+            let request = next_lookup(&mut self.lookups).await;
+            let stream = stream_name_for_session(&self.key);
+            let reply = self
+                .client
+                .request(
+                    format!("$JS.sink.API.STREAM.INFO.{stream}"),
+                    request.payload,
+                )
+                .await
+                .unwrap();
+            self.client
+                .publish(request.reply.unwrap(), reply.payload)
+                .await
+                .unwrap();
+        }
+
+        /// Lookups sent before this call and not yet taken. The marker goes
+        /// out on `client`, the connection the lookups use, and the broker
+        /// delivers one connection's messages in the order it sent them.
+        async fn lookups_before_marker(&mut self) -> usize {
+            let marker = self.client.new_inbox();
+            self.client
+                .publish(LOOKUPS, marker.clone().into())
+                .await
+                .unwrap();
+            self.client.flush().await.unwrap();
+            let mut lookups = 0;
+            while next_lookup(&mut self.lookups).await.payload != marker.as_bytes() {
+                lookups += 1;
+            }
+            lookups
+        }
+    }
+
+    fn stamp(message: Option<async_nats::Message>) -> u64 {
+        AdvisoryEnvelope::from_bytes(&message.unwrap().payload)
+            .unwrap()
+            .after_seq
+    }
+
+    /// A lookup that hangs does not hold the publisher up: the advisory goes
+    /// out with the stamp it has once the lookup's bound passes, and one
+    /// queued behind it goes out with that stamp too, without waiting on a
+    /// lookup of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_lookup_does_not_stall_the_publisher() {
+        let Some(mut held) = HeldLookups::start().await else {
+            return;
+        };
+        let mut advisories = subscribe_registered(&held.client, &events_subject(&held.key)).await;
+        let creating = tokio::spawn(NatsEventSink::with_live_seq_tracking(
+            held.client.clone(),
+            held.js.clone(),
+            held.key.clone(),
+        ));
+        held.answer_next().await;
+        let sink = creating.await.unwrap();
+
+        // Only a lookup could stamp an advisory with the new entry.
+        append(&held.log, 1).await;
+        // Both are queued before the first one's lookup is even sent, so the
+        // second is published the moment that lookup's bound passes, at the
+        // start of the back-off, however slow the broker is.
+        sink.emit_required(note("slow"));
+        sink.emit_required(note("queued"));
+        // Left unanswered.
+        let _unanswered = next_lookup(&mut held.lookups).await;
+        tokio::time::timeout(WAIT, sink.flush())
+            .await
+            .expect("the publisher moves on from a lookup that hangs")
+            .unwrap();
+        for name in ["slow", "queued"] {
+            let message = tokio::time::timeout(WAIT, advisories.next()).await.unwrap();
+            assert_eq!(stamp(message), 2, "{name}");
+        }
+        assert_eq!(
+            held.lookups_before_marker().await,
+            0,
+            "the queued advisory falls inside the timed-out lookup's back-off"
+        );
+    }
+
+    /// The back-off after a lookup that timed out ends: the next publish
+    /// after it looks again and carries the tail it finds. A timeout before
+    /// any lookup has succeeded takes the same back-off, not the longer one
+    /// for a log that may not exist yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_that_timed_out_is_tried_again_after_its_back_off() {
+        for found_once in [false, true] {
+            let Some(mut held) = HeldLookups::start().await else {
+                return;
+            };
+            let log = NatsSessionLog::new(held.js.clone(), held.key.clone());
+            let mut live = LiveSeq::new(log, Arc::new(AtomicU64::new(2)));
+            live.found_once = found_once;
+            live.timeout_backoff = Duration::from_millis(100);
+
+            let mut envelope = AdvisoryEnvelope::new(2, note("slow"));
+            let (_unanswered, ()) =
+                tokio::join!(next_lookup(&mut held.lookups), live.restamp(&mut envelope));
+            assert_eq!(envelope.after_seq, 2, "found_once: {found_once}");
+
+            // The back-off began when the lookup gave up, before `restamp`
+            // returned.
+            tokio::time::sleep(live.timeout_backoff).await;
+            append(&held.log, 1).await;
+            let mut envelope = AdvisoryEnvelope::new(2, note("answered"));
+            tokio::join!(held.answer_next(), live.restamp(&mut envelope));
+            assert_eq!(envelope.after_seq, 3, "found_once: {found_once}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_tail_lookup_backs_off() {
+        let Some((server, js)) = broker().await else {
+            return;
+        };
+        let key = new_id();
+        let stream = stream_name_for_session(&key);
+        let observer = async_nats::connect(server.url()).await.unwrap();
+        let mut observed = subscribe_registered(&observer, ">").await;
+        let calls = js.client();
+
+        let sink = NatsEventSink::with_live_seq_tracking(calls.clone(), js.clone(), key).await;
+        assert_eq!(
+            lookups_until_marker(&mut observed, &calls, &stream).await,
+            1,
+            "construction seeds the stamp with one lookup"
+        );
+
+        sink.emit_required(note("first"));
+        sink.emit_required(note("second"));
+        sink.flush().await.unwrap();
+        assert_eq!(
+            lookups_until_marker(&mut observed, &calls, &stream).await,
+            1,
+            "the second publish falls inside the first one's back-off"
+        );
+    }
 }
 
 #[cfg(test)]
 #[path = "nats_event_sink/isolation_tests.rs"]
 mod isolation_tests;
+
+fn try_buffered_advisory(
+    pending: &mut Option<AdvisoryEnvelope>,
+    subscriber: &mut async_nats::Subscriber,
+) -> Option<AdvisoryEnvelope> {
+    use futures_util::{FutureExt, StreamExt};
+    if pending.is_some() {
+        return pending.take();
+    }
+    loop {
+        let message = subscriber.next().now_or_never()??;
+        if let Ok(envelope) = AdvisoryEnvelope::from_bytes(&message.payload) {
+            return Some(envelope);
+        }
+    }
+}

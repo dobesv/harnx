@@ -10,6 +10,8 @@ use harnx_runtime::{client::ToolCall, config::Config};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 
+#[path = "ag_ui_tests/actor_unavailable.rs"]
+mod actor_unavailable;
 #[path = "ag_ui_handoff_tests.rs"]
 mod handoff_tests;
 #[path = "ag_ui_lifecycle_tests.rs"]
@@ -18,6 +20,8 @@ mod lifecycle_tests;
 mod promptless_history;
 #[path = "ag_ui_remote_follow_tests.rs"]
 mod remote_follow_tests;
+#[path = "ag_ui_tests/resume_handoff.rs"]
+mod resume_handoff;
 
 fn collect_events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
     let mut events = Vec::new();
@@ -1599,13 +1603,16 @@ async fn ag_ui_run_returns_conflict_when_prompt_is_rejected() {
         else {
             panic!("run must subscribe before prompting");
         };
-        let (_event_tx, event_rx) = tokio::sync::broadcast::channel(1);
+        let event_tx = crate::local_events::LocalEventSender::channel(1);
+        let event_rx = event_tx.subscribe();
         assert!(reply
             .send(SubscribeResult {
+                observer_error: None,
                 snapshot: HistorySnapshot::default(),
                 history_warnings: vec![],
                 state: SessionState::Idle,
                 events: event_rx,
+                observer: None,
                 log_entries: None,
                 tokens_usage: None,
                 session_base: None,
@@ -2470,7 +2477,7 @@ where
 {
     let mut body = response.into_body().into_data_stream();
     let mut read = SseRead::default();
-    let mut partial = String::new();
+    let mut partial = Vec::new();
 
     while !done(&read) {
         let next = tokio::time::timeout(timeout, tokio_stream::StreamExt::next(&mut body))
@@ -2479,10 +2486,13 @@ where
         let chunk = next
             .expect("sse stream ended before expected frame")
             .expect("stream chunk");
-        partial.push_str(std::str::from_utf8(&chunk).expect("sse utf8"));
+        partial.extend_from_slice(&chunk);
 
-        while let Some(idx) = partial.find("\n\n") {
-            let frame = partial[..idx].trim().to_string();
+        while let Some(idx) = partial.windows(2).position(|bytes| bytes == b"\n\n") {
+            let frame = std::str::from_utf8(&partial[..idx])
+                .expect("sse utf8")
+                .trim()
+                .to_string();
             partial.drain(..idx + 2);
             if frame.is_empty() {
                 continue;
@@ -3834,6 +3844,7 @@ fn control_snapshot_events_emits_usage_on_turn_end_with_usage() {
     let entries = vec![(
         1,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,
@@ -3868,6 +3879,7 @@ fn control_snapshot_events_usage_includes_context_fields_when_provided() {
         (
             1,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -3882,6 +3894,7 @@ fn control_snapshot_events_usage_includes_context_fields_when_provided() {
         (
             2,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 9,
                 fence_token: 42,
                 timestamp: None,
@@ -3934,6 +3947,7 @@ fn control_snapshot_events_skips_turn_end_without_usage() {
     let entries = vec![(
         1,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,
@@ -4007,6 +4021,7 @@ fn control_snapshot_events_processes_multiple_control_entries_in_order() {
         (
             2,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -4282,6 +4297,7 @@ async fn promptless_idle_attach_uses_durable_tail_for_boundary() {
         (
             9u64,
             SessionLogEntry::TurnEnd {
+                context_tokens: None,
                 through_seq: 5,
                 fence_token: 42,
                 timestamp: None,
@@ -4348,6 +4364,7 @@ async fn promptless_idle_attach_emits_hydrated_usage() {
     let log_entries = vec![(
         2u64,
         SessionLogEntry::TurnEnd {
+            context_tokens: None,
             through_seq: 5,
             fence_token: 42,
             timestamp: None,
@@ -4437,4 +4454,24 @@ async fn promptless_idle_attach_skips_legacy_sub_agent_starts() {
         &["RUN_STARTED", "CUSTOM", "MESSAGES_SNAPSHOT", "RUN_FINISHED"],
     );
     assert_attach_boundary(&events[1], 3);
+}
+
+#[tokio::test]
+async fn read_sse_until_accepts_utf8_split_at_every_transport_byte() {
+    let value = serde_json::json!({"type":"CUSTOM","name":"chunk-test","value":"雪🦀 \\\n\""});
+    let expected = value.clone();
+    let output = crate::sse_output::produce(
+        crate::sse_output::OutputBudget {
+            chunk_bytes: 1,
+            queue_slots: 1,
+        },
+        move |writer| async move { writer.event(value, false, true).await },
+    );
+    let bytes = tokio_stream::StreamExt::map(output, |chunk| chunk.map(|chunk| chunk.bytes));
+    let response = crate::sse_output::response(Box::pin(bytes), "thread", ()).unwrap();
+    let read = read_sse_until(response, Duration::from_secs(5), |read| {
+        !read.events.is_empty()
+    })
+    .await;
+    assert_eq!(read.events, vec![expected]);
 }

@@ -35,6 +35,7 @@ async fn timeout_preserves_worker_panic_diagnostic() {
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "panic_during_cleanup",
             python_functions: None,
             limits: ScriptLimits {
@@ -62,6 +63,7 @@ async fn timeout_preserves_worker_panic_diagnostic() {
 #[tokio::test]
 async fn completed_run_is_not_reclassified_when_parent_resumes_after_deadline() {
     let mut run = Box::pin(BashKitBackend.run(crate::ScriptRequest {
+        env: Default::default(),
         script: "echo completed",
         python_functions: None,
         limits: ScriptLimits {
@@ -108,6 +110,7 @@ async fn admission_wait_observes_cancel_and_deadline_without_starting_script() {
     for timed_out in [false, true] {
         let token = CancellationToken::new();
         let mut run = Box::pin(BashKitBackend.run(crate::ScriptRequest {
+            env: Default::default(),
             script: "echo must-not-start",
             python_functions: None,
             limits: ScriptLimits {
@@ -156,6 +159,7 @@ fn cancelled_queued_closures_retain_admission_until_blocking_pool_drains() {
         for remaining in (0..MAX_SCRIPT_WORKERS).rev() {
             let token = CancellationToken::new();
             let mut run = Box::pin(BashKitBackend.run(crate::ScriptRequest {
+                env: Default::default(),
                 script: "echo must-not-start",
                 python_functions: None,
                 limits: ScriptLimits::default(),

@@ -278,6 +278,7 @@ async fn picker_boundaries_and_invalid_selection_keep_modal_and_draft() {
         agents: vec!["alpha".into(), "beta".into()],
         selected: 0,
         query: "missing".into(),
+        resume: Default::default(),
     });
     for key in [KeyCode::Up, KeyCode::Down, KeyCode::Enter] {
         tui.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
@@ -293,6 +294,7 @@ async fn picker_boundaries_and_invalid_selection_keep_modal_and_draft() {
         origin_agent: Some("origin".into()),
         origin_session: Some("session".into()),
         error: Some("old error".into()),
+        match_context: None,
     });
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .await

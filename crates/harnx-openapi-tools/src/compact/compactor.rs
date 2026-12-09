@@ -27,7 +27,7 @@ const NESTED_OBJECT_KEYS: &[&str] = &[
 ];
 
 /// Child positions that hold a list of schemas.
-const NESTED_LIST_KEYS: &[&str] = &["allOf", "anyOf", "oneOf"];
+const NESTED_LIST_KEYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
 
 /// Guard against hostile/deeply nested schemas.
 const MAX_SCHEMA_DEPTH: usize = 128;
@@ -187,6 +187,7 @@ impl<'a> SchemaCompactor<'a> {
         match schema {
             Value::Bool(_) => Ok(schema.clone()),
             Value::Object(object) => {
+                super::dialect::validate_schema(self.root, object, &self.context)?;
                 if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
                     self.compact_reference(object, reference)
                 } else {
@@ -242,6 +243,9 @@ impl<'a> SchemaCompactor<'a> {
                 result.insert(key.to_string(), compacted);
             }
             "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contentSchema"
             | "additionalItems"
             | "not"
             | "if"
@@ -286,14 +290,14 @@ impl<'a> SchemaCompactor<'a> {
         Ok(Value::Object(compacted))
     }
 
-    /// Compact `{"$ref": "…"}` with optional sibling keywords, which win over
-    /// the target per JSON Schema reference semantics.
+    /// Compact `{"$ref": "…"}` with optional sibling keywords. JSON Schema
+    /// 2020-12 applies siblings alongside the target, so keep the rewritten
+    /// reference rather than merging maps (which would lose constraints).
     ///
     /// The target is always collected into `$defs` under a stable name, like a
     /// bare reference. When the reference recurses while its target is still
-    /// being compacted, the cycle is represented by the `$ref` form with the
-    /// siblings merged in — never by inlining (which would recurse until the
-    /// depth guard trips).
+    /// being compacted, the cycle stays a `$ref`. The legacy Swagger/3.0
+    /// branch retains its existing merge behavior, including nullable widening.
     fn compact_reference(
         &mut self,
         object: &Map<String, Value>,
@@ -301,9 +305,29 @@ impl<'a> SchemaCompactor<'a> {
     ) -> SpecResult<Value> {
         if has_no_retained_siblings(object) {
             self.reference_to_def(reference)
+        } else if super::dialect::uses_json_schema(self.root) {
+            self.compact_json_schema_reference(object, reference)
         } else {
             self.compact_sibling_reference(object, reference)
         }
+    }
+
+    fn compact_json_schema_reference(
+        &mut self,
+        object: &Map<String, Value>,
+        reference: &str,
+    ) -> SpecResult<Value> {
+        let rewritten = self.reference_to_def(reference)?;
+        self.materialization_budget.charge(
+            retained_object_cost(object).multiply(SIBLING_COPY_COUNT),
+            &self.context,
+            reference,
+        )?;
+        let Value::Object(mut siblings) = self.compact_retained_siblings(object)? else {
+            unreachable!("schema siblings are an object");
+        };
+        siblings.insert("$ref".into(), rewritten["$ref"].clone());
+        Ok(Value::Object(siblings))
     }
 
     fn compact_sibling_reference(

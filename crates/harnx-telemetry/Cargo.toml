@@ -17,12 +17,12 @@ testing = ["opentelemetry_sdk/testing"]
 anyhow = { workspace = true }
 async-nats = { workspace = true, optional = true }
 async-trait = { workspace = true }
+harnx-core = { workspace = true }
 http = { workspace = true }
 log = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 opentelemetry-otlp = { workspace = true, default-features = false, features = ["http-proto", "reqwest-client", "grpc-tonic", "tls-ring", "tls-webpki-roots", "trace"] }
-opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"] }
 reqwest = { workspace = true }
 rmcp = { workspace = true, optional = true }
@@ -36,7 +36,6 @@ tracing-subscriber = { workspace = true, default-features = false, features = ["
 async-nats = { workspace = true }
 axum = { workspace = true }
 harnx-client = { path = "../harnx-client" }
-harnx-core = { path = "../harnx-core" }
 harnx-engine = { path = "../harnx-engine" }
 opentelemetry-proto = { workspace = true, default-features = false, features = ["gen-tonic", "gen-tonic-messages", "trace"] }
 prost = { workspace = true }

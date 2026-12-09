@@ -1,7 +1,8 @@
 //! Counts identical tool calls with identical results and decides when to
 //! warn, refuse, or end the turn.
 
-use super::digest::{fingerprint, Fingerprint};
+use super::digest::{fingerprint, CallKey, Fingerprint};
+use super::result_repeat::{ResultRepeatGuard, ResultVerdict};
 use super::RepetitionTerminal;
 use crate::tool::ToolCall;
 use chrono::{DateTime, DurationRound, Local, TimeDelta, Utc};
@@ -29,21 +30,6 @@ fn window() -> TimeDelta {
 
 fn window_minutes() -> u64 {
     TOOL_REPEAT_WINDOW.as_secs() / 60
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct CallKey {
-    name: String,
-    arguments: Fingerprint,
-}
-
-impl CallKey {
-    fn of(call: &ToolCall) -> Self {
-        Self {
-            name: call.name.clone(),
-            arguments: fingerprint(&call.arguments),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,8 +69,11 @@ impl Refusal {
     }
 }
 
-/// How every note starts, so [`strip_note`] can recognise one.
+/// How a repeated call's note starts, so [`strip_note`] can recognise one.
 const NOTE_PREFIX: &str = "[harnx] Same call and same result ";
+
+/// Every note the guards append to a result.
+const NOTE_PREFIXES: [&str; 2] = [NOTE_PREFIX, super::result_repeat::REREAD_NOTE_PREFIX];
 
 /// The note appended to an executed call's result when it repeats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,9 +106,33 @@ pub enum ToolRepeatVerdict {
     Stop(RepetitionTerminal),
 }
 
+/// Which parts of the guard act, as the agent's `loop_detection` settings
+/// and tools decide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuardModes {
+    /// Note, refuse and stop repeated identical calls.
+    pub tool_calls: bool,
+    /// Recognise results repeated from before a compaction.
+    pub repeated_results: bool,
+    /// The agent can read an earlier result back, so a repeated result may be
+    /// returned as a pointer.
+    pub pointers: bool,
+}
+
+impl Default for GuardModes {
+    fn default() -> Self {
+        Self {
+            tool_calls: true,
+            repeated_results: true,
+            pointers: false,
+        }
+    }
+}
+
 /// Per-turn state. It only ever sees the calls of the current tool loop.
 #[derive(Debug, Default)]
 pub struct ToolRepeatGuard {
+    modes: GuardModes,
     executions: HashMap<CallKey, Vec<Execution>>,
     refusals: HashMap<CallKey, Vec<DateTime<Utc>>>,
     // A call of the current response was refused.
@@ -127,22 +140,58 @@ pub struct ToolRepeatGuard {
     // The same for the previous response; `begin_batch` moves it over.
     previous_response_refused: bool,
     compaction_marker: Option<usize>,
+    // Outlives a compaction, unlike the rest.
+    results: ResultRepeatGuard,
 }
 
 impl ToolRepeatGuard {
+    /// Forget everything: a user or parent message gave the model new
+    /// instructions, or the turn is over.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            modes: self.modes,
+            ..Self::default()
+        };
     }
 
-    /// Call once at the start of each tool round. A user or parent message, or
-    /// a compaction since the last round, starts the count over: the model has
-    /// new instructions, or no longer has the earlier results in its context.
+    pub fn configure(&mut self, modes: GuardModes) {
+        self.modes = modes;
+    }
+
+    /// Whether a repeated result may be returned as a pointer.
+    pub fn pointers(&self) -> bool {
+        self.modes.pointers
+    }
+
+    /// The conversation was compacted. The model no longer has the earlier
+    /// results in its context, so identical calls start counting from zero,
+    /// while the record of which results it was sent carries on.
+    pub fn compacted(&mut self) {
+        self.restart_calls();
+        self.results.compacted();
+    }
+
+    /// Start the count of identical calls over and keep the record of which
+    /// results the model was sent.
+    pub fn restart_calls(&mut self) {
+        let results = std::mem::take(&mut self.results);
+        let compaction_marker = self.compaction_marker;
+        self.reset();
+        self.results = results;
+        self.compaction_marker = compaction_marker;
+    }
+
+    /// Call once at the start of each tool round. A user or parent message
+    /// starts everything over; a compaction since the last round starts the
+    /// count of identical calls over.
     pub fn begin_round(&mut self, user_message_arrived: bool, compaction_marker: usize) {
         let compacted = self
             .compaction_marker
             .is_some_and(|seen| seen != compaction_marker);
-        if user_message_arrived || compacted {
+        if user_message_arrived {
             self.reset();
+        } else if compacted {
+            self.compacted();
         }
         self.compaction_marker = Some(compaction_marker);
     }
@@ -162,6 +211,9 @@ impl ToolRepeatGuard {
     /// response contained a refusal (see [`Self::begin_batch`]) or when this
     /// would be the call's third refusal in the window.
     pub fn decide(&mut self, call: &ToolCall, now: DateTime<Utc>) -> ToolRepeatVerdict {
+        if !self.modes.tool_calls {
+            return ToolRepeatVerdict::Run;
+        }
         let key = CallKey::of(call);
         let matching = self.matching_executions(&key, now);
         if matching.len() < TOOL_REPEAT_LIMIT {
@@ -194,7 +246,18 @@ impl ToolRepeatGuard {
         output: &Value,
         now: DateTime<Utc>,
     ) -> Option<RepeatNote> {
-        let result = fingerprint(output);
+        self.record_print(call, fingerprint(output), now)
+    }
+
+    fn record_print(
+        &mut self,
+        call: &ToolCall,
+        result: Fingerprint,
+        now: DateTime<Utc>,
+    ) -> Option<RepeatNote> {
+        if !self.modes.tool_calls {
+            return None;
+        }
         let executions = self.executions.entry(CallKey::of(call)).or_default();
         executions.retain(|execution| now - execution.at < window());
         executions.push(Execution { at: now, result });
@@ -203,6 +266,37 @@ impl ToolRepeatGuard {
             .filter(|execution| execution.result == result)
             .count();
         (count >= 2).then_some(RepeatNote { count })
+    }
+
+    /// Compare an executed call's result, as the tool returned it, with the
+    /// results this turn received before a compaction.
+    pub fn record_result(&mut self, call: &ToolCall, output: &Value) -> ResultVerdict {
+        if !self.modes.repeated_results {
+            return ResultVerdict::Untracked;
+        }
+        self.results.record(call, output, self.modes.pointers)
+    }
+
+    /// Record an executed call whose stored result is a pointer. The pointer
+    /// names the content the tool returned, so the call counts as an
+    /// execution with that result, as it did live. `None` when `stored` is
+    /// not a pointer.
+    pub fn record_stored_pointer(
+        &mut self,
+        call: &ToolCall,
+        stored: &Value,
+        now: DateTime<Utc>,
+    ) -> Option<(Option<RepeatNote>, ResultVerdict)> {
+        let (print, bytes) = super::result_repeat::pointer_content(stored)?;
+        let note = self.record_print(call, print, now);
+        let verdict = self.results.record_content(call, print, bytes, true);
+        Some((note, verdict))
+    }
+
+    /// Call once a round's results are recorded. Returns the stop when the
+    /// model keeps asking only for results it already has.
+    pub fn end_round(&mut self) -> Option<RepetitionTerminal> {
+        self.results.end_round()
     }
 
     /// Times of executions in the window whose result matches the most recent one.
@@ -268,7 +362,7 @@ pub fn strip_note(output: &Value) -> Value {
 }
 
 fn is_note(text: &str) -> bool {
-    text.starts_with(NOTE_PREFIX)
+    NOTE_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
 }
 
 // Only a block exactly like the one `append_note` pushes is a note; a block
@@ -300,7 +394,11 @@ fn strip_note_field(map: &mut serde_json::Map<String, Value>) {
 }
 
 fn strip_note_text(text: &mut String) {
-    if let Some(start) = text.rfind(&format!("\n\n{NOTE_PREFIX}")) {
+    let start = NOTE_PREFIXES
+        .iter()
+        .filter_map(|prefix| text.rfind(&format!("\n\n{prefix}")))
+        .max();
+    if let Some(start) = start {
         text.truncate(start);
     }
 }

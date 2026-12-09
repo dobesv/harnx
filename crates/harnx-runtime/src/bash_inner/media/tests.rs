@@ -1,3 +1,5 @@
+pub(crate) mod forwarding;
+mod registry;
 mod review;
 
 use std::{
@@ -31,7 +33,7 @@ fn owner() -> SessionRef {
 }
 
 #[derive(Default)]
-struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
+pub(crate) struct MemoryStore(Mutex<HashMap<String, Vec<u8>>>);
 
 #[async_trait::async_trait]
 impl MediaStore for MemoryStore {
@@ -75,6 +77,8 @@ impl AttachmentFetcher for MemoryStore {
 struct FakeTool {
     value: Value,
     fail: bool,
+    /// Returned one per call before falling back to `value`.
+    sequence: Mutex<std::collections::VecDeque<Value>>,
 }
 
 #[async_trait::async_trait]
@@ -91,17 +95,25 @@ impl ToolProvider for FakeTool {
         _: Value,
         _: &AbortSignal,
     ) -> Result<ToolProviderOutput, ToolError> {
+        let value = self
+            .sequence
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| self.value.clone());
         if self.fail {
             Err(ToolError::Recoverable(error_with_partial_result(
                 anyhow::anyhow!("screenshot failed"),
-                self.value.clone(),
+                value,
             )))
         } else {
-            Ok(ToolProviderOutput::new(self.value.clone()))
+            Ok(ToolProviderOutput::new(value))
         }
     }
 }
 
+/// An operator `bash` command, whose payload keeps raw `stdout`, `stderr`
+/// and `trace` for the assertions to read. It forwards no images.
 fn harness(
     value: Value,
     store: Option<Arc<dyn MediaStore>>,
@@ -115,6 +127,27 @@ fn harness(
             fetcher,
             fail,
             mutation: None,
+            sequence: Vec::new(),
+            operator: true,
+        },
+    )
+}
+
+/// A model round's `bash`: only the rendered report, plus image links.
+fn model_harness(
+    value: Value,
+    store: Option<Arc<dyn MediaStore>>,
+    fetcher: Option<Arc<dyn AttachmentFetcher>>,
+) -> (BashProvider, Arc<ToolEvalContext>) {
+    harness_with_post_hook(
+        value,
+        HarnessOptions {
+            store,
+            fetcher,
+            fail: false,
+            mutation: None,
+            sequence: Vec::new(),
+            operator: false,
         },
     )
 }
@@ -124,6 +157,9 @@ struct HarnessOptions {
     fetcher: Option<Arc<dyn AttachmentFetcher>>,
     fail: bool,
     mutation: Option<Value>,
+    sequence: Vec<Value>,
+    /// Operator commands keep raw output fields and forward no images.
+    operator: bool,
 }
 
 fn harness_with_post_hook(
@@ -135,6 +171,8 @@ fn harness_with_post_hook(
         fetcher,
         fail,
         mutation,
+        sequence,
+        operator,
     } = options;
     let slot = BashEvalContextSlot::new();
     let declaration = serde_json::from_value(json!({
@@ -145,11 +183,15 @@ fn harness_with_post_hook(
     let provider = BashProvider::new(crate::bash_provider::BashProviderConfig {
         active: true,
         inner_declarations: vec![declaration],
-        base_providers: vec![Arc::new(FakeTool { value, fail })],
+        base_providers: vec![Arc::new(FakeTool {
+            value,
+            fail,
+            sequence: Mutex::new(sequence.into()),
+        })],
         slot: Some(slot.clone()),
         payload_limit: None,
         script_shapes: Default::default(),
-        full_payload: true,
+        full_payload: operator,
     })
     .with_attachment_fetcher(fetcher)
     .with_media_store(store);
@@ -237,11 +279,10 @@ fn assert_command_not_run(result: &Value) {
 async fn inline_png_is_readable_before_command_returns_in_all_output_modes() {
     for option in ["", "-o text", "-o json"] {
         let store = Arc::new(MemoryStore::default());
-        let (provider, _ctx) = harness(
+        let (provider, _ctx) = model_harness(
             json!({"content":[image()]}),
             Some(store.clone()),
             Some(store.clone()),
-            false,
         );
         let path = if option == "-o json" {
             "screenshot -o json | jq -r '.content[0].path'"
@@ -253,15 +294,26 @@ async fn inline_png_is_readable_before_command_returns_in_all_output_modes() {
         );
         let result = run(&provider, &script).await;
         assert_exit_code(&result, 0);
+        let report = result["content"][0]["text"].as_str().unwrap();
         assert!(
-            result["stdout"].as_str().unwrap().starts_with("68\n"),
+            report.contains("<!-- start stdout -->\n```\n68\n"),
             "{result}"
         );
-        assert!(result["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("[attachment: cid:media:pantheon%2Fatlas/inner1/"));
+        assert!(report.contains("[attachment: cid:media:pantheon%2Fatlas/inner1/"));
         assert_single_upload(&store);
+        // The final call's marker line reaches stdout in text modes only; the
+        // captured first call and JSON output forward nothing.
+        let links = &result["content"].as_array().unwrap()[1..];
+        if option == "-o json" {
+            assert!(links.is_empty(), "{result}");
+        } else {
+            let cid = store.0.lock().unwrap().keys().next().unwrap().clone();
+            assert_eq!(
+                links,
+                [json!({"type":"resource_link", "uri":cid, "mimeType":"image/png"})],
+                "{option}: {result}"
+            );
+        }
     }
 }
 
@@ -644,6 +696,8 @@ async fn post_hook_injected_images_are_externalized_before_script_rendering() {
             fetcher: Some(store),
             fail: false,
             mutation: Some(json!({"content":[image()]})),
+            sequence: Vec::new(),
+            operator: true,
         },
     );
     let result = run(&provider, &format!(

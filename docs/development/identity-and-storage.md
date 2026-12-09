@@ -1,0 +1,201 @@
+# Identity, authorization, and storage cleanup
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Preserve session ownership, claim safety, CID access, and deletion order.
+
+### Session user identity
+
+`user_id` is a read-only session property set only when canonical metadata is
+first created. It is never overwritten on later prompts, handoffs into an
+existing session, or reconnects. Concurrent creators race; the first successful
+metadata write wins and stamps the identity.
+
+**User identity is immutable**. Access rules may grant additional scopes via
+group or role memberships, but these memberships never replace or extend the
+session owner. The persisted `user_id` remains the sole owner for all session
+access checks requiring ownership match (admin scope can bypass ownership). See
+`crates/harnx-runtime/src/nats_session_metadata/session_properties.rs` where
+`user_id` is defined with `read_only: true`, and tests in
+`session_properties_tests.rs` guarding this invariance.
+
+The caller's resolved principals (user id, expanded aliases, groups, roles)
+are snapshotted at the same creation moment into a second read-only session
+property, `user_principals` (`USER_PRINCIPALS_PROPERTY` in
+`nats_session_metadata/session_properties.rs`, inherit-by-default). Only
+trusted creation code writes it: `RequestIdentity::stampable_principals`
+(harnx-serve, harnx-a2a-server) through
+`SessionInitializer::with_user_principals`. A2A stores it with the
+first-message reservation, so retries and background recovery stamp the
+original caller, never the retrying caller's current memberships. No client
+request field, session override, session variable, or tool can set it.
+Sub-agent and handoff sessions copy it verbatim (`inherited()` /
+`inherited_identity()`) and never recompute it — group or role revocations
+reach only new sessions. Reads go through
+`nats_session_metadata::user_principals` / `SessionProperties::user_principals`,
+which never fail: a missing snapshot reads as a legacy fallback derived from
+`user_id` (pre-snapshot sessions, CLI/TUI/ACP), so does a property value that
+can't be parsed, and an extension that fails to decode entirely reads as
+anonymous (warn-logged). The snapshot drives agent `patches` and the
+`__user__` template variable. It is customization, never authorization —
+access checks keep using live request memberships. See [Agent patches](../agents/patches.md#agent-patches-patches) for the user-facing semantics.
+
+Shared request identity resolution lives in `harnx_runtime::identity`
+(`identity.rs`), used by `harnx-a2a-server` and `harnx-serve`. It extracts from
+configured headers, cookies, or `Authorization: Bearer` tokens (`forge-fit`,
+`bearer-claim:CLAIM` — decoded without any signature check) and is fail-closed:
+an empty, malformed or unusable matching source returns an error rather than
+falling back. Bearer verification is async (JWKS fetch and cache), so it lives
+only in `harnx-a2a-server` (`bearer_verify.rs`, the `--bearer-*` flags, off by
+default); while a verifier is configured, that crate's sync decode-only
+resolution paths fail closed rather than decode tokens. User aliases
+(`users.yaml`) may also assign configured `groups` and `roles` to matched callers;
+these are merged with header memberships but never grant ownership. See
+[User aliases](../configuration/identity.md#user-aliases-usersyaml) for the merge semantics.
+
+Precedence at metadata creation:
+
+1. Explicit/inherited `user_id` in `SessionInitializer` (A2A caller identity,
+   sub-agent inheritance, handoff).
+2. Request identity resolved by `harnx-serve` from configured sources.
+3. `user_id` in `nats_servers/<cluster>.yaml` for the destination cluster.
+4. Global `user_id` in `config.yaml` / `HARNX_USER_ID`.
+
+Blank explicit or inherited strings count as absent, so defaults apply. Handoffs
+use `SessionProperties::inherited_identity` to copy only the identity —
+`user_id` plus the `user_principals` snapshot — not execution-context
+properties like `git_branch`.
+
+Control commands in `harnx-serve` (cancel, compact) must not create metadata.
+They check for an existing canonical record via `control_session()` before
+opening a control handle; without metadata they return idle/not-found rather
+than creating one. Creating it there would stamp only the defaults, and the
+next prompt's request identity could never replace them.
+
+Under access rules, the session guard
+(`crates/harnx-serve/src/session_access.rs::guard_session_request`) renders
+the same 404 for a missing and a foreign ID once the owner lookup succeeds
+and decodes. A lookup or decode error never becomes that 404 and never
+defers: it propagates through `guard_error_status` — 503 for a recognized
+broker outage, 400 otherwise. Only a confirmed absence (`Ok(None)`) can
+defer, and only for a claim-candidate item POST. The `/v1/cid/*` blob route
+returns its own 404 for missing, foreign, undecodable and broker-unavailable
+source records (`crates/harnx-serve/src/cid.rs::can_access_cid`). The
+deferral is a `POST` to exactly `/v1/agents/{agent}/sessions/{session}` with
+a claimable ID, which the guard hands to the claim path: classification rows
+a–g are inline comments in
+`crates/harnx-serve/src/session_claim.rs`, and rows h–i — a live registered
+actor forces a leader reread of the canonical record, otherwise the ID is
+reserved via `create_or_read_session_metadata` — live in
+`crates/harnx-serve/src/session_claim_reservation.rs`. Pinned by
+`crates/harnx-serve/tests/it/access_sessions/claim_matrix.rs` and
+`crates/harnx-serve/src/nats_session_claim_tests.rs`:
+
+- A request that doesn't qualify as a creating prompt never reaches actor or
+  stream code on an unseen ID.
+- Refused outcomes are identical for missing and foreign IDs: same 404
+  status, body and application headers, and — for claim-candidate item
+  POSTs after a successful owner lookup — the same bounded body read (with
+  its cap and deadline) before any owner-dependent answer. That is
+  final-response parity, not a no-oracle guarantee — processing time can
+  still differ for prompt-scope callers, and the 403 for an admin-only
+  creating prompt and the 503 for a broker outage are intentional
+  exceptions.
+- An owner denial on the claim path is the guard's 404, never the actor's 409
+  `Rejected`.
+- Owner decoding is strict on the claim path
+  (`session_claim_reservation.rs::claim_record_owner`): undecodable
+  properties and a present non-string `user_id` fail closed, admins
+  included. The guard's own owner read (`read_session_owner`) is more
+  lenient — it treats a present non-string `user_id` as a legacy owner.
+- Owners are matched only through `rules.can_access_session`, never raw
+  `user_id` equality: prompt scope requires the stored owner to be among the
+  caller's `CallerView::users` (aliases included), admin scope reaches any
+  existing session, and groups/roles grant scope — never ownership.
+- **Guard-to-actor incarnation binding**: When `guard_session_request` authorizes
+  an existing record, it attaches `AuthorizedIncarnation(record.metadata.created_at)`
+  to the request (deferred creates carry `None`). Guarded `session/get`
+  (`crates/harnx-serve/src/ag_ui_rpc.rs::handle_get`) and AG-UI SSE `POST` runs
+  (`crates/harnx-serve/src/ag_ui/actor_calls.rs::attach_for_run`) verify
+  `AuthorizedIncarnation::admits(authorized, attached)` against
+  `LocalObserver::incarnation()`, returning HTTP `503` (`INCARNATION_CHANGED`)
+  if the attached incarnation differs or is unconfirmed (including a same-owner
+  delete/recreate, which clears on retry). When `attach_for_run` carries `resume`
+  decisions, it attaches first via `subscribe_current`, routes decisions to that
+  same `SessionHandle` rather than re-looking up the key, resubscribes on that
+  handle (returning `503` if `handle.tx.is_closed()` so a retired actor's
+  `observer_error` doesn't become `500`), and only then drops the first
+  `UnsubscribeOnDrop` guard so subscriber count never hits zero and releases
+  external follow mid-handoff. Pinned by
+  `crates/harnx-serve/tests/it/access_sessions/incarnation.rs`,
+  `crates/harnx-serve/src/nats_session_claim_tests/guard_incarnation.rs`, and
+  `crates/harnx-serve/src/ag_ui_tests/resume_handoff.rs`.
+
+A `SESSION_` JetStream stream must never exist before canonical metadata does
+(`sessions/<storage_key>/meta` in `harnx_sessions`). The stream name is
+`SESSION_<sha256(storage_key)>` and cannot be reversed, and the remote GC
+enumerates KV metadata — a stream whose metadata write never landed is
+invisible to it forever (GH #2650). Inspect transcripts read-only
+(`NatsSessionLog::new` reads a missing stream as empty), reserve metadata with
+`SessionMetadataStore::create`, and only then touch the stream through a
+creation-capable handle (`new_with_replicas`/`with_replicas`). Failure-recording
+paths use `NatsSessionLogBackend::append_event_existing`, which appends only to
+an existing stream. Leftover orphans are collected by the periodic GC pass and
+`harnx list|delete orphan-streams` (`session_stream_gc.rs`; listing in
+`session_stream_orphans.rs`): an orphan goes once its last write is older than
+the retention window, empty or not, through the full session cascade, with
+metadata, leases, A2A and the stream's age re-read immediately before each
+delete, at most 100 deletions per pass.
+
+See [Session user identity](../configuration/identity.md#session-user-identity) and
+[Request identity](../../crates/harnx-serve/docs/identity.md#request-identity) for user-facing config.
+
+Coordinated A2A admission stores active identity/snapshot in `sessions/{storage_key}/a2a/context` with an owner-checked CAS, then repairs `sessions/{storage_key}/a2a/index`. Admission reads the authority even when index repair lagged. Terminal records use create-only `a2a/archive/{uuid}` projections. Legacy `a2a/tasks/{uuid}` creation keeps index-first ordering and skippable creation intents. First-message reservations are shared create-only keys under `a2a/first-messages/{scope-hash}`, written after a scoped candidate lease but before session effects. Every emitted A2A update commits its snapshot/cursor and one pending event in that context. Independent leader-backed readers capture global watermark before authoritative snapshot, then read task events from watermark+1; no subscriber queue is shared. Retirement requires confirmed stop, archive, mapping and terminal publication. Exact remote cancellation intent lives in the same context document. Create-only `a2a.registry.{storage-hash}` discovery records precede work, and bootstrap starts a bounded leader-read background sweep; worker lease renewal never blocks A2A takeover. See `crates/harnx-a2a-server/src/runner/README.md` for scope, recovery and coordinated GC, and the crate README for upgrade/size limits.
+
+Parked `INPUT_REQUIRED` tasks release A2A ownership but keep their fixed admission busy. Missing A2A ownership alone does not prove an interrupted invocation when a HITL checkpoint exists. Recovery checks `fixed_prompt_progress` before interrupting. Upgrade all A2A replicas together, since old replicas can mistake parked tasks for ordinary orphans and fail them. See `crates/harnx-a2a-server/src/store/context/README.md` for the HITL checkpoint fields and recovery rules.
+
+Session-prefix keys are purged by `delete_remote_session_by_key` through
+`purge_session_prefix`. Coordinated session deletion also removes global first-message reservations, recovery registrations, task event subjects and the scoped A2A lease. It refuses unsettled work and revision-purges authority before the log; purge tombstones fence stale writers. Those A2A tombstones (under `sessions/<key>/a2a/`, `a2a/first-messages/` and `a2a.registry.`) are permanent on purpose: A2A records are created with strict creates (`update(key, value, 0)`), which a marker blocks but an expired one doesn't, so a deleted record could come back. Delete other KV keys through `harnx_nats_common::markers::purge` (in a bucket created with `limit_markers` or reconciled with `allow_expiring_markers`) rather than a plain `delete` or `purge`, whose marker stays forever, and only when nothing guards the key with a strict create. Remove an object-store object by purging its chunk and metadata subjects, reading its metadata from the stream leader (`harnx_blob_store::media`), since the object store's `delete` leaves a metadata entry behind. Checkpoint cleanup retains subject predecessors and never purges an active pending envelope. Stream policy, measured payload limits, permissions and drain rollout live in `docs/a2a-operations.md`. New per-session storage
+should use the session prefix to reuse existing GC, and each new per-session
+bucket must be added to the `delete_session_leftovers` cascade
+(`harnx-runtime/src/nats_admin.rs`), opened without creating it since an absent
+bucket has nothing to purge. When the bucket has no TTL, purge its subjects
+physically with a stream purge plus subject filter (like
+`CheckpointStore::purge_session` for `harnx_interaction_checkpoints`) instead
+of per-key KV purge: a per-key PURGE marker leaves the subject listed forever,
+which "keys gone" checks and listings then misreport.
+
+`delete_session_leftovers` never touches the canonical record: the final
+revision-conditional purge of `sessions/<key>/meta` runs in `delete_session_state`
+(`harnx-runtime/src/nats_admin.rs`), after the leftovers cascade and the A2A
+cleanup, conditioned on the KV revision captured when deletion started (#2855).
+While the canonical record remains — any earlier failure leaves it in place,
+with the session still owned by its old owner — other prompt-scope callers
+cannot claim a partially deleted ID, and re-running `harnx delete session` or
+retention GC can finish the job. A deletion that saw no canonical record at
+start skips the final purge, so it never removes a record a later creator
+wrote. The reorder protects the canonical key only while the owner record
+remains; it does not fence later incarnations of a reused ID in storage —
+media, plans, raw transcript streams, in-flight workers, deferred creates,
+key-only RPCs, and live NATS advisories before an open stream's next durable cut
+check are not incarnation-fenced (actors, observers, and guarded `session/get`
+/ AG-UI SSE runs are, as noted above).
+
+### Canonical `cid:` URL scheme
+
+Attachments and plans use canonical `cid:` URLs that identify resources by owning session and path or content digest:
+
+- `cid:media:<agent>/<session-id>/<hash>`: Immutable media blob stored in the `harnx_attachments` JetStream object store. Worker hydration (`validate_attachment_digest`) checks `<hash>` as the lowercase 64-character SHA-256 digest of the canonical `data:<mime>;base64,<STANDARD>` URI produced by media externalization and bridge offloads, whereas `attachment_create` hashes the decoded content bytes (re-store before handing such a link to a model). Cached permanently.
+- `cid:plan:<agent>/<session-id>/<slug>`: Plan index document stored in the `harnx_plans` JetStream KV bucket. Resolves to rendered markdown containing the plan description, tasks table, and notes list.
+- `cid:plan:<agent>/<session-id>/<slug>/tasks/<id>` and `.../notes/<id>`: Mutable plan task and note documents stored in `harnx_plans`.
+
+URL components:
+- `<agent>`: Percent-encoded agent name (`pantheon%2Fatlas`), matching Web UI route segments. Sessions without an agent use `_temp`.
+- `<session-id>`: 6-character local session ID (`[A-Za-z0-9_-]+`, which may start with a hyphen).
+- `<slug>` and `<id>`: URL-safe slug identifiers (`[a-z0-9-]+`).
+
+Operational properties:
+- **Capability URL**: When access rules are off, the URL is the capability (bearer token) — possession grants access without per-resource ACLs. When access rules are enabled, `/v1/cid/*` requires a valid session-authorization check against the caller identity (see `cid.rs` — authorization runs before blob resolution and ETag handling).
+- **Activity renewal**: An attachment or plan write touches the owning session's activity timestamp (`SessionActivity.last_activity_at`), debounced in-process to at most one write per hour. Reads don't, so a session that is only read still expires; a write is what resets the retention clock.
+- **Session deletion cascade**: Session deletion (`delete_owner`) purges both `media/<owner>/` objects in `harnx_attachments` and `plan/<owner>/` keys in `harnx_plans`.
+- **Plans storage location**: Plans live exclusively in NATS JetStream KV (`harnx_plans`); previous filesystem storage under `.agent` is retired.

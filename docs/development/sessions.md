@@ -1,0 +1,348 @@
+# Durable sessions and transcript protocol
+
+[Documentation](../README.md) · [Contributor guide](README.md)
+
+Extend durable entries, metadata, and follow-mode readers safely.
+
+### Session log entries and transcript protocol
+
+Local broker failover keeps the authenticated endpoint stable and runs election
+through `nats_local_server::LocalBroker` even while a frontend is idle. Create
+production connections with `harnx_nats_common::connect::NatsEndpoint`; use the
+operation-specific recovery helpers documented in
+[Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation). Retrying a handler whose side
+effects are unknown is unsafe. Failover tests must retain existing clients and
+in-flight work while removing the owner, rather than testing only fresh clients.
+
+`SessionLogEntry` (`harnx-core/src/session.rs`) and `SessionEvent` (`harnx-core/src/event.rs`)
+are different types with different change-cost:
+
+- **`SessionLogEntry`** — durable transcript entries persisted to NATS. Adding a variant is a
+  **transcript-protocol change**; canonical replay hard-rejects `Unknown`, so older workers
+  cannot read transcripts with new variants. Deploy readers before writers. Precedents:
+  `TurnEnd` (#1490), `Error` (#1545), `SubAgentStarted` (#1604).
+
+- **`SessionEvent`** — advisory events emitted to live subscribers, not persisted. Adding an
+  optional field (with `#[serde(default, skip_serializing_if)]`) is a safe additive change.
+  Used when a live client needs data that isn't in the durable entry (e.g. `after_seq` field
+  in `HandoffCommitted` added in #1803).
+
+When extending handoff or session metadata, check which type carries the data. The durable
+entry is the source of truth; the advisory event is a convenience for clients that haven't
+reloaded the transcript.
+
+Required match-site updates (3 compile-time exhaustive matches):
+- `config/session.rs` — reconstruction into `Session.messages`
+- `nats_session.rs` — `render_log_entry_to_sink` (usually a no-op arm with comment)
+- `session_history.rs` — `entry_type` and `entry_searchable_text`
+
+Wildcard matches elsewhere (`session_reconstruct.rs`, fence helpers, etc.) compile without
+changes but should be audited for correctness. `message_role_for_assignment`
+(`config/remote_session_ops.rs`) is one such site: omitting `ToolCalls` made
+`renumber_remote_messages_for_window` wipe every reloaded tool message's `log_seq`,
+silently disabling TUI transcript actions on tool rows (#2557).
+
+Compaction appends the messages it keeps to the log again, after its marker
+(`relog_entries` in `config/session.rs`). A kept tool round becomes a second
+`ToolCalls` + `ToolResults` pair with the original call ids and the original
+timestamp. Code that counts rounds or calls over raw entries has to skip a
+`ToolCalls` whose call ids were all seen earlier, as `analyze_session` in
+`script_usage/session.rs` does; counting the copies doubles the figures for
+exactly the long sessions that get compacted.
+
+Tool rounds are "open" only through `interactions::pending::open_rounds`
+(`harnx-runtime/src/interactions/pending.rs`); any new derivation of open or
+suspended rounds must share it rather than copy the round-boundary logic. A
+private copy in `interaction_checkpoint/guard.rs` that skipped `Clear` let a
+pre-Clear suspended round be redispatched after `.empty session` (#2744 review),
+which also required `find_orphan_tool_calls` and
+`nats_worker/agent_loop/handoff_recovery.rs` to honor `Clear` separately. The durable interaction and surface variants (`ToolCallCompleted`, `InteractionRequested`,
+`SuspensionReady`, `InteractionResponse`, and `SurfaceAction`) follow the readers-before-writers
+rule above. For `SessionLogEntry::SurfaceAction`, the writers are `harnx surface act`, the TUI surface
+action modal, the `harnx-serve` `session/surface_action` RPC, and the worker control path.
+Readers across the cluster must be upgraded before producers write any `SurfaceAction` entries.
+Control clients must also upgrade before workers: older clients cannot parse the worker's
+early `Pending` acknowledgement and fall back to idle execution after 40 seconds, risking a
+duplicate tool run while the worker is still executing. Rollback below this release is one-way
+once any `SurfaceAction` exists in a transcript, because older readers hard-reject unknown log
+entry variants. Reader arms live in `config/session/replay.rs`, `session_history.rs`, and
+`interaction_checkpoint/guard.rs`, and rollout order plus the `harnx_interaction_checkpoints`
+store are documented in [Cluster rollout and rollback](../middleware/deployment.md#cluster-rollout-and-rollback).
+
+Mid-tool entries (arriving between `ToolCalls` and `ToolResults`) must be queued in
+`messages_queued_during_tool` during reconstruction so tool_use→tool_result adjacency is
+preserved. See `SubAgentStarted` handling in `config/session.rs` for the pattern.
+
+A `ToolCalls`+`ToolResults` pair replays into ONE `MessageRole::Tool` message whose `log_seq`
+is the `ToolCalls` seq (`config/session/replay.rs::tool_results`); the `ToolResults` seq itself
+produces no message. The live TUI path mirrors this: a `ToolCalls` entry holds a round's
+assistant prose and calls, so an `AssistantText` backfill in `assign_live_log_seq`
+(`harnx-tui/src/agent_events.rs`) keeps `pending_tool_seq` — prose and `ToolCall` items of
+one round share a single `LogSeqAssigned` seq. Break either mapping and tool rounds get
+`seq: None`, which silently disables TUI delete/edit/rewind on those rows.
+
+Session identity is `(agent, local_id)` within a cluster. Use `Session::storage_key()`,
+`NatsSession::storage_key()`, or `SessionInitializer::session_key(local_id)` for all
+broker storage, control, execution, and parent references. Internal protocol fields
+named `session_id` carry this key; public metadata, tool results, hooks, and
+confirmation requests retain the local ID.
+See [Session identity](../nats/storage.md#session-identity). Do not pass a local ID to by-key APIs.
+
+The storage key (SHA-256 of JSON `[agent, local_id]`) is distinct from the bare
+local ID used in web routes. A web session URL `/agents/{agent}/sessions/{session}`
+uses the bare `local_id` (percent-encoded), while storage keys go to KV buckets
+under `sessions/{storage_key}/...`. The `web_session_url` property records the web
+route, not the storage key. See `harnx_core::session_identity::session_key` for
+derivation and `crates/harnx-runtime/src/nats_worker/web_session_url.rs` for an
+example of the distinction.
+
+Client/control code can append to another session's log via
+`NatsSessionLog::new(jetstream, storage_key)`. Worker/tool output must instead go
+through the session log backend while holding the lease, so the append is fenced
+on the tail the turn last observed and a `Cancel` that landed meanwhile stops it.
+
+Read and write a session's log only through `NatsSessionLog`; don't name a
+`SESSION_<hash>` stream in new code. Where the log lives comes from the
+session's metadata record (`nats_session_log/location.rs`): a record with the
+`dev.harnx.session_log` extension is a cohort session, whose entries are
+subjects under one prefix of a shared stream (see
+[storage](../nats/storage.md#jetstream-resources)), and anything else is a
+`SESSION_<hash>` stream. The numbers the API takes and returns are entry
+numbers, counting from 1 within the session. They equal stream sequences only
+for a `SESSION_<hash>` stream, so never pass one to a raw JetStream call.
+
+A process that has not read a session's record takes it for a legacy session
+and tries its `SESSION_<hash>` stream first, so a legacy log costs no metadata
+request and keeps working while the metadata bucket is unavailable. Only when
+that stream is missing is the record read, and only what was read is cached.
+This rests on one invariant: **a cohort session never has a `SESSION_<hash>`
+stream.** Nothing creates one before a fresh read of the record says the
+session is legacy, and the release that starts creating cohort sessions must
+refuse to while a legacy stream exists for the storage key.
+
+The record is read again where a stale answer would do harm: before writing
+entry 1, before reporting a log as empty or its stream as missing, before a
+fenced append that finds its prefix empty where it expected entries reports a
+conflict, before refusing an append to a location marked closed, and before
+answering a page whose walk ended short of the tail it had just read. A read
+past the tail of a non-empty cohort log does not re-check, which keeps idle
+polls at one broker request. That is only correct if a session's location is
+replaced after its old prefix has been purged, so code that deletes or moves a
+cohort session must purge first.
+
+A cohort entry's message id starts with `<storage key>:<incarnation>:`. Each
+incarnation of a session has a prefix of its own, ending in its incarnation, so
+a session deleted and created again on the same day never reads an earlier
+incarnation's entries as its own. Entries left under an earlier prefix belong
+to no record: they are orphans, and nothing removes them yet. A process whose
+cached location names an earlier incarnation keeps reading and appending there
+until that prefix is purged, and then finds it empty. A fenced append that
+finds its prefix empty where it expected entries, or another incarnation's
+entry at the tail, reads the record again before reporting a conflict, and
+retries at the location the record names if it has changed. A refused append
+reads the entry it tried to write and returns it when the message id is its
+own, so a retry after a lost ack finds its entry even after others have
+followed it.
+
+A cohort log exists once its metadata record names an open location. Nothing
+else marks it as started: no per-session stream is made and no entry is
+written up front. A legacy log exists once its `SESSION_<hash>` stream does.
+Code that creates a session and needs other handles to append to its log
+straight away calls `ensure_log_async` on a handle with a replica count
+(`new_with_replicas` or `with_replicas`). Handles from `NatsSessionLog::new`
+have none and only open logs that exist; they cannot create either kind of
+stream, though they may write a cohort session's entry 1 once its cohort stream
+exists. `ensure_log_async` looks before it creates: the session's own stream
+first, then a fresh read of the record. So a cohort session never gets a
+`SESSION_<hash>` stream, and a closed location is refused. Once a deleted
+session's record is gone, though, the record reads as legacy and
+`ensure_log_async` creates the session's own stream, as for any legacy
+session. Don't bootstrap a log with a read instead: a read with a
+replica count creates a missing legacy stream, but never a cohort stream.
+
+Read the tail with `tail_number_async`, which answers the newest entry's
+number (0 for none) without reading the entry, and follow a log with
+`follow_after`. Outside `nats_session_log`, don't open a consumer on a
+session's log or read a stream's `last_sequence`: a cohort stream's sequence
+counts every session's entries. Neither call creates a log. `follow_after`
+reads a cohort session's record each time it opens, so it answers any closed
+location as a deleted transcript. `tail_number_async` reads the record again
+only when the cached location is closed or its prefix is empty, so it answers
+a close as deleted only once this process has seen it or the prefix has been
+purged. The event sink stamps advisories' `after_seq` from
+`tail_number_async` and from the numbers the worker's appends return, so it is
+an entry number in both layouts. A cohort follower starts after an entry that
+must still exist (or at the start of the prefix for 0) and stays on that
+prefix. It ends with an error at an entry numbered no higher than the last it
+delivered; the caller decides where to follow from next (see
+[NATS](nats.md#following-a-sessions-log)).
+
+A required read (`load_events_latest_required_async`) of a cohort log fails
+when the record names a closed location or is gone, when the cohort stream is
+missing, and when the log changes under the read three times in a row (each
+time it reads the record again and starts over where it now points). An open
+location whose prefix holds no entries is an empty transcript when a second
+read of the record still names it and its stream exists; a location the record
+no longer names counts as a change. That is the price of having no started
+mark: a prefix emptied behind the record's back, by an operator purge or by a
+cohort stream lost and created again by another session, reads as a new, empty
+log. A legacy stream's sequence counter shows that its entries were removed; a
+cohort prefix has nothing like it. The opposite gap, a new session adopting
+entries no record names, can't open: a new prefix holds nothing until the
+session appends to it. So the creation claim
+(`nats_session/metadata.rs::create_or_read_metadata`) doesn't look under the
+prefix. It answers `Orphaned` for a cohort session only while the storage
+key's own `SESSION_<hash>` stream exists, even empty, without a record; it
+asks `NatsSessionLog::own_stream_exists`, which makes one lookup and never
+creates the stream.
+
+The worker appends the durable `HandoffCommitted` entry **before** emitting the advisory
+`SessionEvent::HandoffCommitted` (see `agent_loop.rs:979-1001`). This guarantees a live
+handoff's sequence is strictly greater than any attach boundary captured before the commit,
+enabling clients to gate navigation on `after_seq > attached_seq`.
+
+The handoff tool result in parent `ToolResults` is prepared before dispatch: the runtime
+reserves the child session ID during tool execution, and the result includes both the target
+agent and child session ID in text (`"Handing off to <agent>; target session: <id>."`) and in
+a structured `handoff: {agent, session_id}` marker without a user-only audience restriction.
+Subsequent dispatch reuses the reserved ID, ensuring parent model context, session dumps, web,
+and TUI interfaces link to the exact child session.
+
+Worker appends go through `FencedSessionLogSink`, which carries the lease fence and
+the expected tail. Stream-tail CAS is the authority: JetStream's finite dedup window
+alone is not enough, so keep the same message ID and expected-last-sequence across a
+retry and treat a conflict as a decision to re-read, never as a reason to append
+again. A `Cancel` is an ordinary log entry any holder of the session can write,
+including frontends that hold no lease. See [Interruption](../nats/interruption.md#interruption).
+
+Fenced appends from one process to one session take turns through a per-session
+queue in `nats_worker/backend.rs` (`wait_append_turn`). A tool round records each
+call's result from its own task as the call finishes, and racing those siblings
+for the tail exhausts the bounded CAS retry ("session log tail kept moving"). New
+fenced write paths must go through the backend's fenced append methods so they join
+the queue. Read the expected tail before queuing, never once the turn comes: a
+`Cancel` that lands during the wait must reach `resolve_conflict` as an entry past
+the expected tail. A lease can lapse during the wait, so a writer that confirms
+ownership does it inside its turn (`append_event_fenced_with_revalidated_lease`).
+A `Cancel` never queues: it competes through the tail CAS so it is not stuck
+behind the results of the work it stops. The CAS retry remains the guard against
+writers in other processes.
+
+A lease record carries its holder's liveness identity: pid, a one-way hash of
+the host identity (machine id, boot id and pid namespace on Linux) and, on Linux,
+process start time. A worker that finds a session lease whose holder is provably
+dead on this host reclaims it right away (CAS purge at the observed revision, then
+a normal acquire) instead of deferring until the TTL expires — that is what
+keeps a one-shot `prompt` retry on the same session fast after `--timeout-secs`
+killed the previous worker. Proof means dead: the pid is gone, or exists but is
+a different process or a zombie. Anything else — missing identity fields
+(records from older binaries), a different host or pid namespace, a live pid,
+EPERM, or any platform that can't record a strong host identity (macOS and
+Windows never reclaim; Linux needs a readable boot id and pid namespace, and a
+machine id alone never suffices) — keeps the TTL as the only reclaim path for
+generic acquisitions (GC and k8s leader election). Worker activation has a
+second path: a lease still present past three effective TTLs on the broker's
+own clock (`STREAM.INFO` `ts` minus the entry's `created`, never the worker's
+UTC; a present-but-unknown TTL or unusable time evidence disables it and parks
+the holder) is reclaimed by the same revision CAS. See the age-recovery bullets
+in [Latency contract](../nats/latency.md#latency-contract). Never reclaim a holder that
+keeps renewing within its TTL, and never let a frontend wait on a lease (see
+[Interrupt acceptance](runtime.md#interrupt-acceptance)).
+
+Every write to a lease key must leave it expiring. A plain `delete` or
+`delete_expect_revision` leaves a marker with no TTL that stays until the key
+is written again, so releases, reclaims and forced deletions use
+`purge_expect_revision_with_ttl` / `purge_with_ttl`. And never take a lease with
+async-nats' `create_with_ttl`: over a delete or purge marker, which every
+released or expired lease leaves, it retries with a plain `update` and drops
+the TTL, so a holder that dies before its first renewal keeps the session
+forever. `nats_lease/slot.rs` publishes the create itself, expecting the
+marker's revision.
+
+### Adding per-session data
+
+Don't add a typed field to `SessionMetadata`. It denies unknown fields, so
+every older reader fails on the records that carry the field, and during a
+rolling deploy older workers stop running those sessions. Use an extension
+namespace, which older readers keep as opaque JSON. Descriptive values that
+agents or frontends set, such as a branch or issue link, belong in session
+properties (`dev.harnx.session_properties`): a row in `PROPERTY_DEFINITIONS`
+(`nats_session_metadata/session_properties.rs`) brings its validation, its
+line in `harnx_write_session_meta`'s description and whether sub-agent
+sessions inherit it. Identity-bearing properties (`user_id`,
+`user_principals`) are the opposite: `read_only: true` and written only by
+trusted creation code through `SessionInitializer`, because access rules and
+agent tailoring trust what they hold. Internal lifecycle state that must stay
+unwritable by clients and agents—such as `_experiment`—uses a leading-underscore
+key inside `dev.harnx.session_properties` outside `PROPERTY_DEFINITIONS` and
+outside public custom-property name grammar, skipped by generic `inherited()` and
+`custom_count()` and updated only at trusted creation or fenced activation
+boundaries. See [Session properties](../nats/storage.md#session-properties).
+
+`SessionInitializer` is never serialized, so it can carry in-memory-only
+fields (`metadata_patch` in `nats_session_metadata/initializer.rs`, applied
+by `SessionMetadata::new` before the first KV create) without touching the
+wire schema. Creation-time settings must ride the initializer so they are in
+the initial record; reserve-then-mutate leaves the session briefly durable
+without its intended settings, and the first-write regression tests in
+`nats_session_creation.rs` reject that shape. When a caller has creation-provenance
+constraints (such as sub-agent parent inheritance), `NatsSession::new_with_resolved_options_initializer`
+(`crates/harnx-runtime/src/nats_session.rs`) verifies the resolved `SessionMetadataClaim`—including
+a winner recovered after a create error—before repairing activity or opening a
+creation-capable transcript.
+
+## Durable vs Advisory Event Contract
+
+`SessionLogEntry` (`harnx-core/src/session.rs`) is durable and persisted to NATS JetStream.
+`AgentEvent` (`harnx-core/src/event.rs`) is advisory and emitted to the lossy fan-out subject
+`sessions.{id}.events`. The durable entry is authoritative; advisories are best-effort previews.
+
+### Follow mode MUST emit durable entries only
+
+`SessionEventStream::attach()` (`nats_event_sink.rs:386`) subscribes to advisories first, then
+loads durable history. Live clients call `refresh_history()` on wake to poll for newly committed
+entries — this is REQUIRED because some durable entries (e.g. `TurnEnd`) have NO advisory event.
+
+When implementing `--follow` or live-tail rendering (CLI or TUI):
+
+1. Replay `stream.history()` for initial output.
+2. In the follow loop, `tokio::select!{ next() | timeout | ctrl_c() }`.
+3. On wake, record `old_len = stream.history().len()`.
+4. Call `stream.refresh_history().await` and emit `history()[old_len..]` as `SessionLogEntry`. On transient failure, log and continue polling — reads fail fast; the caller owns retry cadence (see `CompletionPoller` in `nats_session/completion.rs`).
+5. NEVER serialize `AdvisoryEnvelope.event` directly — it's a preview, not durable state.
+
+`--follow` is read-only observation; it does not interrupt or cancel the running session.
+
+### Session Unread State
+
+Session-level unread state tracks sessions requiring user attention. Key endpoints:
+
+- **TUI**: In the session picker, press `'u'` or `'U'` to toggle unread on the selected session.
+- **Web**: SSE `/v1/agents/{agent}/sessions/{session}/events` emits `event: read-updated` when read-state changes, triggering session list refresh.
+- **JSON-RPC**: `session/mark_read` and `session/mark_unread` methods control state.
+
+Implementation details in [Session unread state](../nats/unread.md#session-unread-state).
+
+### HTTP observer reads
+
+`harnx-serve` attach/follow uses `SessionObserver`, an immutable incarnation-bound
+cut and payload-light `ReplayPlan`, not `SessionEventStream::history()`.
+Subscription precedes discovery. Bounded polling runs independently of HTTP
+output until a watched outcome wins; discovery progress isn't delivery authority.
+One ordered writer advances its delivered fence only after the whole output unit
+and required companions. A separate cancellation fence can retire queued live
+output while HTTP is stalled.
+
+Remote completion stops ordinary intake and freezes its committed ordinal before
+waiting on output. The physical covering terminal row fences unattributed live
+advisories; it does **not** cap completion snapshot content. Successful poll
+completion retains its full read cut, including later queued prompts and post-turn
+rows already read. Errors and biased interrupts don't gain a hydration point.
+Missed durable controls recover at existing attach/Finished-with-base hydration
+points, or on reattach after a nonhydrated error. Historical text never becomes
+ordinary live deltas.
+
+See [observer memory](observer-memory.md) for measured costs, queue ownership,
+remaining count-bounded transport exposure and reproduction commands. The
+materialized CLI/TUI recipe above and standalone history API contracts remain
+unchanged.

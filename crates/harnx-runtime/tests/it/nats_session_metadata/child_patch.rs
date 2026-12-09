@@ -84,7 +84,7 @@ async fn child_patch_lands_in_the_first_canonical_record() -> Result<()> {
     let mut initializer = SessionInitializer::named("metis", Default::default());
     let patch = child_patch(json!({
         "title": {"value": "  Refactor the parser  ", "manual": true},
-        "variables": {"priority": "high"},
+        "variables": [{"name": "priority", "value": "high"}],
         "properties": {
             "set": [{"name": "git_branch", "value": "dobesv/feature"}],
             "add_labels": ["metadata"]
@@ -148,7 +148,7 @@ async fn child_patch_applies_at_the_expected_revision_and_preserves_unrelated_st
 
     let patch = child_patch(json!({
         "title": {"value": "Parent title"},
-        "variables": {"only": "this"},
+        "variables": [{"name": "only", "value": "this"}],
         "properties": {"set": [{"name": "github_issue", "value": 2970}]}
     }));
     match applied_at(&store, &storage_key, &patch, record.revision).await? {

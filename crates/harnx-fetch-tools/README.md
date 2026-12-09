@@ -16,7 +16,7 @@ cargo install --path crates/harnx-fetch-tools
 harnx-fetch-tools
 ```
 
-Pass `--name <NAME>` to override the registered toolset name. `--list-tools [--format text|json]` prints the tools the server publishes and exits without connecting to NATS; see [Listing a Server's Tools](../../docs/configuration-guide.md#listing-a-servers-tools---list-tools). MCP HTTP mode listens on port 3006 by default:
+Pass `--name <NAME>` to override the registered toolset name. `--list-tools [--format text|json]` prints the tools the server publishes and exits without connecting to NATS; see [Listing a Server's Tools](../../docs/configuration/tool-servers.md#listing-a-servers-tools---list-tools). MCP HTTP mode listens on port 3006 by default:
 
 ```bash
 harnx-fetch-tools --mcp-http --host 127.0.0.1 --port 3006
@@ -36,11 +36,19 @@ In a `bash` tool script, all six fetch tools print the page text on stdout, so `
 
 - Notes go to stderr as `<tool>: <note>`: how many characters remain after the printed text and the `start_index` that continues exactly where it stopped (counted after the byte cap, so it follows what the script received, whether `max_length` or the byte cap cut it), the byte cap that cut the text (`max_output_bytes`, default 131072, whole lines from the start), and for `fetch_json` a warning that a cut preview is not valid JSON. `head_lines` and `tail_lines` are ignored in a script, with a note saying so (`fetch_markdown: tail_lines is ignored in a script; pipe to tail`).
 - A non-2xx status, a blocked address and the other failures are errors: nothing on stdout, the message on stderr, exit 1.
-- A fetched image becomes a line `[attachment: <cid> (<mime>, <size>)] path=/attachments/<cid>`, and the bytes are readable at that path.
+- A fetched image becomes a line `[attachment: <cid> (<mime>, <size>)] path=/attachments/<cid>`, and the bytes are readable at that path. If that line reaches the script's stdout and the script exits 0, the model is shown the image; redirect or capture the output to keep it out (see [Showing images to the model](../harnx-script/README.md#showing-images-to-the-model)).
 - `-o json` prints `text`, `notes`, `url`, `final_url` and `content_type`.
 
 ## Parameters
 
 Every tool accepts `url`, `headers`, `proxy`, `max_length`, `start_index`, `head_lines`, `tail_lines`, and `max_output_bytes`. `fetch_youtube_transcript` also accepts `lang` (default `en`).
+
+`headers` is a list of `{name, value}` string entries (both required, no other keys), which lets OpenAI strict mode send the tools strict:
+
+```json
+{"url": "https://example.com/api", "headers": [{"name": "Accept", "value": "application/json"}, {"name": "X-Api-Key", "value": "secret"}]}
+```
+
+Names are unique ignoring case; a repeated name, an invalid header name or an invalid value is a recoverable tool error. Omitting `headers`, `null` and `[]` all send no extra headers. The older `{"Accept": "application/json"}` map is still accepted on input but is not in the published schema.
 
 `max_length` (default 131072 characters) and `start_index` preserve upstream compatibility and run first. Smart truncation then keeps 250 head lines and 750 tail lines within a 131072-byte (128 KiB) budget, with per-line clipping off by default. Set `max_length` to `0` to disable the compatibility character limit; the smart truncation limits still apply. Responses are always capped at 10 MiB before transformation and requests have a 30-second deadline.

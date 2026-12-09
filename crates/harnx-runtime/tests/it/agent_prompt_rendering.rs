@@ -316,13 +316,13 @@ fn agent_prompt_rendering_renders_all_shipped_agents() {
     );
 }
 
-const ELIGIBLE_SHELL_AGENTS: [&str; 34] = [
+const ELIGIBLE_SHELL_AGENTS: [&str; 33] = [
     "coding/coder",
     "pantheon/aeacus",
     "pantheon/apollo",
+    "pantheon/arachne",
     "pantheon/argus",
     "pantheon/aristarchus",
-    "pantheon/athena",
     "pantheon/atlas",
     "pantheon/calliope",
     "pantheon/clio",
@@ -330,7 +330,6 @@ const ELIGIBLE_SHELL_AGENTS: [&str; 34] = [
     "pantheon/euterpe",
     "pantheon/hephaestus",
     "pantheon/hermes",
-    "pantheon/hestia",
     "pantheon/iris",
     "pantheon/laocoon",
     "pantheon/melpomene",
@@ -583,7 +582,7 @@ async fn optional_zai_patch_prefers_direct_glm_and_retains_bedrock() {
     }
     let config = Config::load_from_file(&temp.path().join("config.yaml")).unwrap();
     for (name, expected) in [
-        ("pantheon/athena", true),
+        ("pantheon/arachne", true),
         ("pantheon/mnemosyne", true),
         ("pantheon/atlas", true),
         ("coding/coder", true),
@@ -636,6 +635,66 @@ fn clio_prompt_checks_for_an_existing_pull_request_after_push() {
     );
 }
 
+/// Check Clio's publisher binding and delivery fields after resolving its prompt.
+#[test]
+fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let agent_path = Config::agent_file("pantheon/clio");
+    let mut agent = load_with_qualified_name(&agent_path, "pantheon/clio").expect("load Clio");
+    let tools = agent.use_tools().expect("Clio tools");
+    for required in ["plans_get_plan", "bash_publish_plan"] {
+        assert!(
+            tools.iter().any(|tool| tool == required),
+            "Clio must have the registered `{required}` tool"
+        );
+    }
+    resolve_variables(&mut agent).expect("resolve Clio variables");
+    let prompt = agent.system_text().expect("render Clio prompt");
+
+    // Callers consume these delivery fields; publication prose can change.
+    for field in ["plan_url:", "head_sha:"] {
+        assert!(
+            prompt.contains(field),
+            "Clio prompt is missing delivery field {field}"
+        );
+    }
+}
+
+/// Check that caller configurations can delegate to Clio; handoff prose is
+/// intentionally left free to change with the workflow.
+#[test]
+fn delivery_callers_have_clio_delegation_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    for name in ["pantheon/sisyphus", "pantheon/atlas"] {
+        let agent_path = Config::agent_file(name);
+        let mut agent = load_with_qualified_name(&agent_path, name)
+            .unwrap_or_else(|error| panic!("failed to load {name}: {error}"));
+        let tools = agent.use_tools().expect("caller tools");
+        assert!(
+            tools.iter().any(|tool| tool == "clio_session_send"),
+            "{name} must be able to delegate to Clio"
+        );
+        assert!(
+            !tools.iter().any(|tool| tool == "bash_publish_plan"),
+            "{name} must leave publication to Clio"
+        );
+        resolve_variables(&mut agent).expect("resolve caller variables");
+        agent
+            .system_text()
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
 #[test]
 fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
     harnx_core::require_nextest();
@@ -646,12 +705,6 @@ fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
 
     let clio = render_agent_prompt("pantheon/clio", &[]).expect("render Clio prompt");
     assert!(clio.contains("Plan-Id: cid:plan:<agent>/<sid>/<slug>"));
-
-    let atlas = render_agent_prompt("pantheon/atlas", &[]).expect("render Atlas prompt");
-    assert!(atlas.contains("Plan-Id: cid:plan:"));
-    assert!(atlas.contains("cid:plan:"));
-    assert!(!atlas.contains("when given a plan name:"));
-    assert!(!atlas.contains("with the extracted plan name"));
 
     let daedalus = render_agent_prompt("pantheon/daedalus", &[]).expect("render Daedalus prompt");
     assert!(daedalus.contains("plans_add_plan"));
@@ -767,6 +820,7 @@ fn review_prompts_assemble_full_role_guidance_without_obsolete_overrides() {
         "nemesis",
         "polyhymnia",
         "tyche",
+        "laocoon",
     ] {
         let core = fs::read_to_string(
             workspace_root.join(format!("packages/pantheon/agents/shared/{name}.md")),
@@ -837,6 +891,87 @@ fn muses_and_judges_render_shared_review_economy_once() {
         let prompt =
             render_agent_prompt(&format!("pantheon/{name}"), &[]).expect("render reviewer");
         assert_eq!(prompt.matches(policy.trim()).count(), 1, "{name}");
+    }
+}
+
+#[test]
+fn review_record_contract_is_installed_with_the_accounting_tools() {
+    harnx_core::require_nextest();
+    let workspace = workspace_root().expect("workspace root");
+    let (_temp, _guard) = install_packages(&workspace);
+    let contract =
+        fs::read_to_string(workspace.join("packages/pantheon/agents/shared/review-records.md"))
+            .expect("review contract");
+    for name in [
+        "aristarchus",
+        "calliope",
+        "euterpe",
+        "thalia",
+        "terpsichore",
+        "urania",
+        "melpomene",
+        "polyhymnia",
+        "erato",
+        "nemesis",
+        "opis",
+        "tyche",
+        "laocoon",
+        "minos",
+        "rhadamanthus",
+        "aeacus",
+    ] {
+        let qualified = ["pantheon", name].join("/");
+        let prompt = render_agent_prompt(&qualified, &[]).expect("reviewer prompt");
+        assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
+    }
+    for (qualified, tool) in [
+        ("pantheon/aristarchus", "review_save_snapshot"),
+        ("pantheon/aristarchus", "review_save_plan"),
+        ("pantheon/aristarchus", "review_save_validation"),
+        ("pantheon/pytheas", "review_save_snapshot"),
+    ] {
+        let path = Config::agent_file(qualified);
+        let agent = load_with_qualified_name(&path, qualified).expect("agent");
+        assert!(agent
+            .use_tools()
+            .expect("tools")
+            .iter()
+            .any(|name| name == tool));
+    }
+}
+
+/// The review script tools save accounting JSON so no agent copies it. They
+/// must load from the package, and the Bash templates they call must ship.
+#[test]
+fn review_save_script_tools_load_and_call_shipped_templates() {
+    harnx_core::require_nextest();
+    let workspace = workspace_root().expect("workspace root");
+    let (temp, _guard) = install_packages(&workspace);
+    let config = Config::load_from_file(&temp.path().join("config.yaml")).expect("load config");
+    let accepted = config.accepted_script_tools();
+    for name in [
+        "review_save_snapshot",
+        "review_save_plan",
+        "review_save_validation",
+    ] {
+        let tool = accepted
+            .iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap_or_else(|| panic!("{name} is not an accepted script tool"));
+        for inner in &tool.definition().tools {
+            if let Some(template) = inner.strip_prefix("bash_") {
+                let path = workspace.join(format!("packages/pantheon/bash_tools/{template}.yaml"));
+                assert!(
+                    path.is_file(),
+                    "{name} calls {inner}, which no template defines"
+                );
+            } else {
+                assert!(
+                    inner.starts_with("plans_") || inner == "fs_write",
+                    "{name} calls unexpected tool {inner}"
+                );
+            }
+        }
     }
 }
 
@@ -960,13 +1095,12 @@ fn daedalus_research_and_review_tools_keep_the_execution_approval_middleware() {
 }
 
 /// Target agents that should declare `sandbox_connect` in their front-matter `use_tools`.
-const TARGET_AGENTS: [&str; 11] = [
+const TARGET_AGENTS: [&str; 10] = [
     "atlas",
     "apollo",
-    "athena",
+    "arachne",
     "hephaestus",
     "hermes",
-    "hestia",
     "iris",
     "peitho",
     "plato",
@@ -977,6 +1111,7 @@ const TARGET_AGENTS: [&str; 11] = [
 /// Synthetic sandbox_connect tool declaration for testing.
 fn sandbox_connect_tool() -> ToolDeclaration {
     ToolDeclaration {
+        prompt: None,
         name: "sandbox_connect".to_string(),
         description: "Connect to sandbox".to_string(),
         parameters: Default::default(),
@@ -1032,10 +1167,10 @@ fn target_agents_declare_sandbox_connect_in_use_tools() {
     );
 }
 
-/// All 22 test cases for sandbox branching behavior verification.
+/// All 20 test cases for sandbox branching behavior verification.
 /// Categories:
 /// - CREATE: atlas (2 test cases)
-/// - INHERIT/Workers: apollo, athena, hephaestus, hermes, hestia, iris, peitho, plato (16 test cases)
+/// - INHERIT/Workers: apollo, arachne, hephaestus, hermes, iris, peitho, plato (14 test cases)
 /// - DUAL/Research: pytheas, zosimus (4 test cases)
 fn branch_test_cases() -> Vec<BranchTestCase> {
     let mut cases = vec![
@@ -1054,12 +1189,11 @@ fn branch_test_cases() -> Vec<BranchTestCase> {
         },
     ];
 
-    const WORKERS: [&str; 8] = [
+    const WORKERS: [&str; 7] = [
         "pantheon/apollo",
-        "pantheon/athena",
+        "pantheon/arachne",
         "pantheon/hephaestus",
         "pantheon/hermes",
-        "pantheon/hestia",
         "pantheon/iris",
         "pantheon/peitho",
         "pantheon/plato",
@@ -1164,8 +1298,9 @@ fn shared_sandbox_workflow_fragments_are_pure_markdown_and_harnx_native() {
     );
 }
 
-const COMPACTION_PROMPT_PHRASES: [&str; 3] = [
+const COMPACTION_PROMPT_PHRASES: [&str; 4] = [
     "someone reading only the summary should be able to tell what the user last asked and what the agent last answered",
+    "The summary is the only place a result survives",
     "If the latest user prompt isn't kept verbatim after the summary, quote it",
     "Only `<user>` elements are the user's own words",
 ];
@@ -1222,18 +1357,17 @@ fn compaction_prompts_contain_shared_request_reply_instruction() {
         .for_each(|path| assert_compaction_prompt_contains_phrases(path));
 }
 
-/// Agents that integrate the shared async-delegation protocol. Every one of
+/// Agents that integrate the shared async-delegation policy. Every one of
 /// them must resolve the `{{async_delegation}}` include and select the
 /// send/wait/load tools for each of its delegation targets.
-const ASYNC_DELEGATION_AGENTS: [&str; 16] = [
+const ASYNC_DELEGATION_AGENTS: [&str; 15] = [
     "apollo",
+    "arachne",
     "aristarchus",
-    "athena",
     "atlas",
     "daedalus",
     "hephaestus",
     "hermes",
-    "hestia",
     "iris",
     "melpomene",
     "metis",
@@ -1248,23 +1382,14 @@ const ASYNC_DELEGATION_AGENTS: [&str; 16] = [
 /// that resolves the include contains it exactly once; a duplicate include
 /// renders it twice, and an unresolved one (or a missing protocol) renders it
 /// zero times.
-const ASYNC_DELEGATION_HEADING: &str = "Async Sub-Agent Delegation (session_send / session_wait)";
+const ASYNC_DELEGATION_HEADING: &str = "# Async Sub-Agent Delegation";
 
-/// Semantic phrases the shared async-delegation protocol must contribute to
-/// every integrating agent's rendered prompt: preferred 240-second soft wait,
-/// inherited hard policy, durable handle, re-wait safety, explicit
-/// next_index→read.index_min paging, and cancellation only when the tool is
-/// available.
-const ASYNC_DELEGATION_PHRASES: [&str; 9] = [
+/// Pantheon owns orchestration preferences; the runtime owns the shared tool
+/// contract (covered by nats_tool_provider::prompt_tests against native specs).
+const ASYNC_DELEGATION_PHRASES: [&str; 3] = [
     "Send with `wait: {}` to wait up to 240 seconds",
-    "hard execution deadline stays inherited from the target agent's policy",
-    "durable handle: `session_id` + `prompt_id`",
-    "the child's final reply is in `response`",
-    "Repeated waits recover the same result and never consume it",
-    "returned `next_index` as `read.index_min`",
-    "If a `{agent}_session_cancel` tool is available to you",
-    "Soft wait expiry alone never stops the child",
-    "`{agent}_session_prompt` remains fully supported for synchronous delegation",
+    "Harnx supplies the session-tool contract once in the system prompt",
+    "repeat 240-second waits until it finishes",
 ];
 
 /// Every session tool name the pantheon worker registers per configured agent,
@@ -1379,6 +1504,7 @@ fn worker_session_declarations(agents_dir: &Path) -> Vec<ToolDeclaration> {
     for stem in agent_stems(agents_dir, &mut scratch) {
         for tool in SESSION_TOOL_SUFFIXES {
             declarations.push(ToolDeclaration {
+                prompt: None,
                 name: format!("{stem}_{tool}"),
                 description: "subagent session tool".to_string(),
                 parameters: Default::default(),
@@ -1399,7 +1525,7 @@ fn worker_session_declarations(agents_dir: &Path) -> Vec<ToolDeclaration> {
 /// delegation guidance (review B1): for every integrating agent, the
 /// production selector must pick send/wait/load for each declared prompt
 /// target without granting unrequested cancellation, and the production
-/// renderer must expand the shared protocol with no unresolved or
+/// renderer must expand the package policy with no unresolved or
 /// duplicated include.
 #[test]
 fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agents() {
@@ -1460,9 +1586,8 @@ fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agent
 /// Fragment hygiene for the shared async-delegation include (review B1):
 /// like the sandbox fragments it must stay pure markdown — no Jinja tags —
 /// and keep the policy anchors the integrating agents inherit verbatim.
-/// The sandbox fragment's forbidden-term list does not apply here: this
-/// fragment must say the wait never *extends* the deadline and that a soft
-/// *expiry* never cancels the child, so async-specific checks replace it.
+/// The runtime now supplies protocol details, so this fragment checks only
+/// Pantheon's orchestration preferences and avoids repeating that contract.
 #[test]
 fn shared_async_delegation_fragment_is_pure_markdown_and_policy_aligned() {
     let Some(workspace_root) = workspace_root() else {

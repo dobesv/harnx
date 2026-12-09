@@ -5,7 +5,7 @@ use super::BEARER_TOKEN_ENV;
 use crate::DEFAULT_SERVER_NAME;
 
 pub fn print_help() {
-    eprintln!("harnx-openapi-tools - Swagger 2.0 / OpenAPI 3.0 tool server");
+    eprintln!("harnx-openapi-tools - Swagger 2.0 / OpenAPI 3.0–3.2 tool server");
     eprintln!();
     eprintln!(
         "Usage: harnx-openapi-tools --spec <file>|--spec-url <url> --base-url <url> [OPTIONS]"
@@ -13,10 +13,12 @@ pub fn print_help() {
     eprintln!();
     eprintln!("Specification (exactly one source is required):");
     eprintln!(
-        "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0 document (JSON or YAML)"
+        "  --spec <FILE>               Local Swagger 2.0 / OpenAPI 3.0–3.2 document (JSON or YAML)"
     );
     eprintln!("  --spec-url <URL>             Fetch the specification once at startup (bounded,");
-    eprintln!("                              no redirects, no API credentials or client identity)");
+    eprintln!("                              no redirects, no inherited API credentials)");
+    eprintln!("  --spec-tls-cert <FILE>       Client certificate PEM for spec fetching only.");
+    eprintln!("  --spec-tls-key <FILE>        Client private key PEM (requires --spec-tls-cert).");
     eprintln!("  --spec-patch <JAQ>           Ordered trusted jaq source patch, applied before");
     eprintln!("                              normalization. Repeatable (max 32).");
     eprintln!("  --include-operation <SEL>    Keep only matching operations: 'id:<glob>' against");
@@ -34,6 +36,44 @@ pub fn print_help() {
     eprintln!("                              Repeatable.");
     eprintln!("  --allow-header <NAME>        Let calls supply this extra header (e.g. Range,");
     eprintln!("                              X-Atlassian-Token). Repeatable.");
+    eprintln!(
+        "  --session-id-header <NAME>   Opt in: send the invoking session's local correlation ID"
+    );
+    eprintln!(
+        "                              to --base-url on API operation requests (never model args)."
+    );
+    eprintln!(
+        "                              Omitted if absent, non-header-safe, or under MCP hosting"
+    );
+    eprintln!(
+        "                              (--mcp-stdio / --mcp-http). Operator opt-in is not user"
+    );
+    eprintln!("                              consent, and disabling does not remove already-sent");
+    eprintln!(
+        "                              copies. NATS ACLs only limit who may send calls; when"
+    );
+    eprintln!("                              HTTP input supplies forwarded IDs, require verified");
+    eprintln!(
+        "                              identity sources with no bypass. Correlation label only,"
+    );
+    eprintln!("                              not unique or proof of identity. Blocks TRACE.");
+    eprintln!(
+        "  --user-id-header <NAME>      Opt in: send the stamped session owner/operator user_id"
+    );
+    eprintln!(
+        "                              to --base-url on API operation requests (not necessarily"
+    );
+    eprintln!(
+        "                              the prompt sender). Omitted if absent, non-header-safe,"
+    );
+    eprintln!("                              or under MCP hosting. Operator opt-in is not user");
+    eprintln!("                              consent, and disabling does not remove already-sent");
+    eprintln!(
+        "                              copies. NATS ACLs only limit who may send calls; when"
+    );
+    eprintln!("                              HTTP input supplies forwarded IDs, require verified");
+    eprintln!("                              identity sources with no bypass. Supplements, never");
+    eprintln!("                              replaces, server credentials. Blocks TRACE.");
     eprintln!("  --bearer-token <TOKEN>       Fixed bearer token (or {BEARER_TOKEN_ENV}).");
     eprintln!("  --oauth-token-url <URL>      OAuth2 client_credentials token endpoint.");
     eprintln!("  --oauth-client-id <ID>       OAuth client ID.");
@@ -57,7 +97,9 @@ pub fn print_help() {
     eprintln!("  --name <NAME>                Standalone server name tools are budgeted against");
     eprintln!("                              (default: {DEFAULT_SERVER_NAME})");
     eprintln!("  --list-tools                 Print the advertised tools and exit (no NATS, no");
-    eprintln!("                              API, no secret reads; --base-url not required)");
+    eprintln!(
+        "                              API; local --spec reads no secrets; no --base-url needed)"
+    );
     eprintln!("  --format <text|json>         Output shape for --list-tools (default: text)");
     eprintln!("  --enable-tool <glob>         Enable only tools matching the glob. Repeatable.");
     eprintln!("  --metrics-addr <ADDR>        Prometheus metrics endpoint (unset disables).");
