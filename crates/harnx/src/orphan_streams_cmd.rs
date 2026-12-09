@@ -10,8 +10,13 @@ use crate::init_frontend_config;
 use crate::main_runtime::CommandInterrupt;
 use anyhow::{bail, ensure, Result};
 use harnx_core::abort::wait_abort_signal;
-use harnx_runtime::session_stream_gc::OrphanStreamCleanupStats;
+use harnx_runtime::cohort_stream_orphans::{
+    CohortOrphanInventory, EmptyOldStream, OrphanPrefixKind, OrphanPrefixReport,
+};
 use harnx_runtime::session_stream_orphans::OrphanStreamInventory;
+
+mod cleanup_report;
+pub use cleanup_report::render_cleanup_report;
 
 fn wall_clock_secs() -> u64 {
     std::time::SystemTime::now()
@@ -63,7 +68,7 @@ pub(crate) async fn run_orphan_stream_delete_command(
     // After admission, keep the lease release on the awaited exit path.
     let abort = interrupt.handle_in_command();
     let cleanup = tokio::select! {
-        result = harnx_runtime::session_stream_gc::cleanup_orphan_session_streams(
+        result = harnx_runtime::session_stream_gc::cleanup_orphan_sessions(
             &config, &args.cluster, wall_clock_secs(), &options,
         ) => result,
         _ = wait_abort_signal(abort) => Err(anyhow::anyhow!("interrupted by user")),
@@ -74,11 +79,11 @@ pub(crate) async fn run_orphan_stream_delete_command(
             args.cluster
         );
     }
-    let stats = cleanup?;
+    let report = cleanup?;
 
     print!(
         "{}",
-        render_cleanup_report(&stats, &args.cluster, grace_secs, max_deletions)
+        render_cleanup_report(report, &args.cluster, grace_secs, max_deletions)
     );
     Ok(())
 }
@@ -157,20 +162,20 @@ pub fn format_unix_secs(secs: u64) -> String {
     }
 }
 
-/// Dry-run report for `harnx list orphan-streams`.
-pub fn render_orphan_inventory(
+/// The `SESSION_` section of the dry-run report.
+fn render_legacy_inventory(
+    out: &mut String,
     inventory: &OrphanStreamInventory,
     cluster: &str,
     now_unix_secs: u64,
-) -> String {
-    let mut out = String::new();
+) {
     out.push_str(&format!(
         "SESSION_ streams with no session metadata on cluster '{cluster}' \
          (dry run, nothing is deleted):\n"
     ));
     if inventory.orphans.is_empty() && inventory.unmapped.is_empty() {
         out.push_str("  none\n");
-        return out;
+        return;
     }
     for orphan in &inventory.orphans {
         out.push_str(&format!("{}\n", orphan.stream_name));
@@ -190,18 +195,12 @@ pub fn render_orphan_inventory(
                 .as_deref()
                 .unwrap_or("(none)")
         ));
-        out.push_str(&format!(
-            "  session lease:  {}\n",
-            yes_no(orphan.session_lease_present, "present", "no")
-        ));
-        out.push_str(&format!(
-            "  a2a lease:      {}\n",
-            yes_no(orphan.a2a_lease_present, "present", "no")
-        ));
-        out.push_str(&format!(
-            "  a2a unresolved: {}\n",
-            yes_no(orphan.a2a_unresolved_tasks, "yes", "no")
-        ));
+        push_guard_lines(
+            out,
+            orphan.session_lease_present,
+            orphan.a2a_lease_present,
+            orphan.a2a_unresolved_tasks,
+        );
     }
     if !inventory.unmapped.is_empty() {
         out.push_str(
@@ -214,46 +213,109 @@ pub fn render_orphan_inventory(
             out.push_str(&format!("    reason:   {}\n", unmapped.reason));
         }
     }
+}
+
+/// Dry-run report for `harnx list orphan-streams`. The cohort section is
+/// left out when the cluster has no `SESSIONS_` stream, so such a cluster
+/// reports exactly what it did before cohort streams existed.
+pub fn render_orphan_inventory(
+    inventory: &OrphanStreamInventory,
+    cluster: &str,
+    now_unix_secs: u64,
+) -> String {
+    let mut out = String::new();
+    render_legacy_inventory(&mut out, inventory, cluster, now_unix_secs);
+    if !inventory.cohort.is_empty() {
+        render_cohort_inventory(&mut out, &inventory.cohort, cluster, now_unix_secs);
+    }
     out
 }
 
-/// Result report for `harnx delete orphan-streams`.
-pub fn render_cleanup_report(
-    stats: &OrphanStreamCleanupStats,
+fn render_cohort_inventory(
+    out: &mut String,
+    cohort: &CohortOrphanInventory,
     cluster: &str,
-    grace_secs: u64,
-    max_deletions: usize,
-) -> String {
-    let mut out = format!(
-        "Orphan session stream cleanup on cluster '{cluster}' \
-         (grace={}h, max={max_deletions}): streams={} idle={} deleted={} \
-         skipped_recent={} skipped_active={} skipped_metadata={} deferred={} \
-         unmapped={} errors={}\n",
-        grace_secs_to_hours(grace_secs),
-        stats.streams,
-        stats.idle,
-        stats.deleted,
-        stats.skipped_recent,
-        stats.skipped_active,
-        stats.skipped_metadata,
-        stats.deferred,
-        stats.unmapped,
-        stats.errors
-    );
-    if stats.unmapped > 0 {
-        out.push_str(&format!(
-            "Unmappable streams are reported and never deleted automatically; see \
-             'harnx list orphan-streams --cluster {cluster}'.\n"
-        ));
+    now_unix_secs: u64,
+) {
+    out.push_str(&format!(
+        "\nCohort session logs that no session record names on cluster '{cluster}' \
+         (dry run, nothing is deleted):\n"
+    ));
+    let empty_streams: Vec<_> = cohort
+        .streams
+        .iter()
+        .filter(|stream| stream.messages == 0)
+        .collect();
+    if cohort.orphans.is_empty() && empty_streams.is_empty() && cohort.unmapped.is_empty() {
+        out.push_str("  none\n");
+        return;
     }
-    if stats.deferred > 0 {
-        out.push_str(&format!(
-            "{} candidates were beyond this run's batch limit and are deferred to the next \
-             pass; re-run the command until the backlog clears, or pass a larger --max.\n",
-            stats.deferred
-        ));
+    for orphan in &cohort.orphans {
+        render_orphan_prefix(out, orphan, now_unix_secs);
     }
-    out
+    for stream in empty_streams {
+        let note = match stream.empty_old {
+            None => "",
+            Some(EmptyOldStream::Eligible) => ", eligible for removal",
+            Some(EmptyOldStream::NamedByRecord) => ", kept: a session record names it",
+        };
+        out.push_str(&format!("{}: empty{note}\n", stream.stream_name));
+    }
+    if !cohort.unmapped.is_empty() {
+        out.push_str(
+            "\nCohort streams and subjects that cannot be mapped to a session \
+             (kept for manual review):\n",
+        );
+        for unmapped in &cohort.unmapped {
+            out.push_str(&format!("  {}\n", unmapped.stream_name));
+            if let Some(subject) = &unmapped.subject {
+                out.push_str(&format!("    subject:  {subject}\n"));
+            }
+            out.push_str(&format!("    reason:   {}\n", unmapped.reason));
+        }
+    }
+}
+
+/// One orphan prefix. The guard lines describe the orphan session only when
+/// no record has the key: a superseded prefix's key belongs to a live
+/// session, whose leases say nothing about the prefix.
+fn render_orphan_prefix(out: &mut String, orphan: &OrphanPrefixReport, now_unix_secs: u64) {
+    let kind = match orphan.kind {
+        OrphanPrefixKind::NoRecord => "no session record",
+        OrphanPrefixKind::Superseded => "session created again",
+    };
+    out.push_str(&format!("{}\n", orphan.prefix));
+    out.push_str(&format!("  storage key:    {}\n", orphan.storage_key));
+    out.push_str(&format!("  kind:           {kind}\n"));
+    out.push_str(&format!("  entries:        {}\n", orphan.entries));
+    out.push_str(&format!(
+        "  last write:     {} (age {})\n",
+        format_unix_secs(orphan.last_write_unix_secs),
+        format_age_secs(now_unix_secs.saturating_sub(orphan.last_write_unix_secs))
+    ));
+    if orphan.kind == OrphanPrefixKind::NoRecord {
+        push_guard_lines(
+            out,
+            orphan.session_lease_present,
+            orphan.a2a_lease_present,
+            orphan.a2a_unresolved_tasks,
+        );
+    }
+}
+
+fn push_guard_lines(out: &mut String, session_lease: bool, a2a_lease: bool, a2a_unresolved: bool) {
+    out.push_str(&format!(
+        "  session lease:  {}\n",
+        yes_no(session_lease, "present", "no")
+    ));
+    out.push_str(&format!(
+        "  a2a lease:      {}\n",
+        yes_no(a2a_lease, "present", "no")
+    ));
+    out.push_str(&format!(
+        "  a2a unresolved: {}\n",
+        yes_no(a2a_unresolved, "yes", "no")
+    ));
 }
 
 fn yes_no<'a>(flag: bool, yes: &'a str, no: &'a str) -> &'a str {
@@ -267,7 +329,10 @@ fn yes_no<'a>(flag: bool, yes: &'a str, no: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harnx_runtime::cohort_stream_gc::CohortCleanupStats;
+    use harnx_runtime::cohort_stream_orphans::{CohortStreamReport, UnmappedCohortReport};
     use harnx_runtime::session_stream_gc::DEFAULT_MAX_ORPHAN_DELETIONS_PER_RUN;
+    use harnx_runtime::session_stream_gc::{OrphanCleanupReport, OrphanStreamCleanupStats};
     use harnx_runtime::session_stream_orphans::{OrphanStreamReport, UnmappedStreamReport};
 
     fn assert_contains_all(text: &str, fragments: &[&str]) {
@@ -381,6 +446,7 @@ mod tests {
                 subjects: vec!["not.a.session.subject".into()],
                 reason: "no subject".into(),
             }],
+            cohort: Default::default(),
         };
         let text = render_orphan_inventory(&inventory, "prod", 1_736_086_400);
         assert_contains_all(
@@ -394,6 +460,200 @@ mod tests {
                 "SESSION_unmappable",
                 "reason:   no subject",
             ],
+        );
+    }
+
+    #[test]
+    fn an_inventory_without_cohort_streams_renders_as_before() {
+        assert_eq!(
+            render_orphan_inventory(&OrphanStreamInventory::default(), "prod", 0),
+            "SESSION_ streams with no session metadata on cluster 'prod' \
+             (dry run, nothing is deleted):\n  none\n"
+        );
+        let inventory = OrphanStreamInventory {
+            orphans: vec![report("alpha")],
+            unmapped: vec![UnmappedStreamReport {
+                stream_name: "SESSION_unmappable".into(),
+                subjects: vec!["not.a.session.subject".into()],
+                reason: "no subject".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_orphan_inventory(&inventory, "prod", 1_736_086_400),
+            "SESSION_ streams with no session metadata on cluster 'prod' \
+             (dry run, nothing is deleted):\n\
+             SESSION_alpha\n\
+             \x20 storage key:    alpha\n\
+             \x20 created:        2025-01-04T14:13:20Z (age 1d 0h)\n\
+             \x20 messages:       0\n\
+             \x20 bytes:          0\n\
+             \x20 last message:   (none)\n\
+             \x20 session lease:  no\n\
+             \x20 a2a lease:      no\n\
+             \x20 a2a unresolved: no\n\
+             \n\
+             SESSION_ streams that cannot be mapped to a session key (kept for manual review):\n\
+             \x20 SESSION_unmappable\n\
+             \x20   subjects: not.a.session.subject\n\
+             \x20   reason:   no subject\n"
+        );
+    }
+
+    const PREFIX: &str = "slog.20261203.athena.k1.0123456789abcdef0123456789abcdef";
+
+    fn cohort_stream(name: &str, messages: u64) -> CohortStreamReport {
+        CohortStreamReport {
+            stream_name: name.into(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            messages,
+            bytes: messages * 100,
+            prefixes: usize::from(messages > 0),
+            empty_old: None,
+        }
+    }
+
+    fn prefix_report(kind: OrphanPrefixKind) -> OrphanPrefixReport {
+        OrphanPrefixReport {
+            stream_name: "SESSIONS_20261203_athena".into(),
+            prefix: PREFIX.into(),
+            storage_key: "k1".into(),
+            incarnation: "0123456789abcdef0123456789abcdef".into(),
+            kind,
+            entries: 3,
+            last_write_unix_secs: 1_736_000_000,
+            session_lease_present: true,
+            a2a_lease_present: false,
+            a2a_unresolved_tasks: true,
+        }
+    }
+
+    fn with_cohort(cohort: CohortOrphanInventory) -> OrphanStreamInventory {
+        OrphanStreamInventory {
+            cohort,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cohort_orphans_render_in_their_own_section() {
+        let inventory = with_cohort(CohortOrphanInventory {
+            streams: vec![
+                cohort_stream("SESSIONS_20261203_athena", 3),
+                cohort_stream("SESSIONS_20261202_athena", 0),
+            ],
+            orphans: vec![prefix_report(OrphanPrefixKind::NoRecord)],
+            unmapped: vec![
+                UnmappedCohortReport {
+                    stream_name: "SESSIONS_20261203_handmade".into(),
+                    subject: None,
+                    reason: "foreign subjects".into(),
+                },
+                UnmappedCohortReport {
+                    stream_name: "SESSIONS_20261203_athena".into(),
+                    subject: Some("slog.20261203.athena.k2.bad.1".into()),
+                    reason: "not a prefix".into(),
+                },
+            ],
+        });
+
+        let text = render_orphan_inventory(&inventory, "prod", 1_736_086_400);
+
+        assert_eq!(
+            text,
+            "SESSION_ streams with no session metadata on cluster 'prod' \
+             (dry run, nothing is deleted):\n  none\n\
+             \n\
+             Cohort session logs that no session record names on cluster 'prod' \
+             (dry run, nothing is deleted):\n\
+             slog.20261203.athena.k1.0123456789abcdef0123456789abcdef\n\
+             \x20 storage key:    k1\n\
+             \x20 kind:           no session record\n\
+             \x20 entries:        3\n\
+             \x20 last write:     2025-01-04T14:13:20Z (age 1d 0h)\n\
+             \x20 session lease:  present\n\
+             \x20 a2a lease:      no\n\
+             \x20 a2a unresolved: yes\n\
+             SESSIONS_20261202_athena: empty\n\
+             \n\
+             Cohort streams and subjects that cannot be mapped to a session \
+             (kept for manual review):\n\
+             \x20 SESSIONS_20261203_handmade\n\
+             \x20   reason:   foreign subjects\n\
+             \x20 SESSIONS_20261203_athena\n\
+             \x20   subject:  slog.20261203.athena.k2.bad.1\n\
+             \x20   reason:   not a prefix\n"
+        );
+    }
+
+    #[test]
+    fn an_old_empty_stream_is_reported_as_eligible_or_kept() {
+        let empty_old = |name: &str, empty_old| CohortStreamReport {
+            empty_old,
+            ..cohort_stream(name, 0)
+        };
+        let inventory = with_cohort(CohortOrphanInventory {
+            streams: vec![
+                empty_old("SESSIONS_20261204_athena", None),
+                empty_old("SESSIONS_20261203_athena", Some(EmptyOldStream::Eligible)),
+                empty_old(
+                    "SESSIONS_20261202_athena",
+                    Some(EmptyOldStream::NamedByRecord),
+                ),
+            ],
+            ..Default::default()
+        });
+
+        let text = render_orphan_inventory(&inventory, "prod", 0);
+
+        assert!(
+            text.ends_with(
+                "(dry run, nothing is deleted):\n\
+                 SESSIONS_20261204_athena: empty\n\
+                 SESSIONS_20261203_athena: empty, eligible for removal\n\
+                 SESSIONS_20261202_athena: empty, kept: a session record names it\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_superseded_prefix_renders_without_guard_lines() {
+        let inventory = with_cohort(CohortOrphanInventory {
+            streams: vec![cohort_stream("SESSIONS_20261203_athena", 3)],
+            orphans: vec![prefix_report(OrphanPrefixKind::Superseded)],
+            unmapped: Vec::new(),
+        });
+
+        let text = render_orphan_inventory(&inventory, "prod", 1_736_086_400);
+
+        assert!(
+            text.ends_with(
+                "slog.20261203.athena.k1.0123456789abcdef0123456789abcdef\n\
+                 \x20 storage key:    k1\n\
+                 \x20 kind:           session created again\n\
+                 \x20 entries:        3\n\
+                 \x20 last write:     2025-01-04T14:13:20Z (age 1d 0h)\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_cohort_section_with_nothing_to_report_renders_none() {
+        let inventory = with_cohort(CohortOrphanInventory {
+            streams: vec![cohort_stream("SESSIONS_20261203_athena", 3)],
+            ..Default::default()
+        });
+
+        let text = render_orphan_inventory(&inventory, "prod", 0);
+
+        assert!(
+            text.ends_with(
+                "Cohort session logs that no session record names on cluster 'prod' \
+                 (dry run, nothing is deleted):\n  none\n"
+            ),
+            "{text}"
         );
     }
 
@@ -421,6 +681,79 @@ mod tests {
                 "grace=48h",
                 "deferred to the next",
             ],
+        );
+    }
+
+    #[test]
+    fn a_cleanup_without_cohort_streams_renders_as_before() {
+        let stats = OrphanStreamCleanupStats {
+            streams: 3,
+            idle: 2,
+            deleted: 1,
+            deferred: 1,
+            unmapped: 1,
+            ..Default::default()
+        };
+        let report = OrphanCleanupReport {
+            streams: stats.clone(),
+            cohort: CohortCleanupStats::default(),
+        };
+        let expected = "Orphan session stream cleanup on cluster 'prod' (grace=24h, max=1): \
+             streams=3 idle=2 deleted=1 skipped_recent=0 skipped_active=0 skipped_metadata=0 \
+             deferred=1 unmapped=1 errors=0\n\
+             Unmappable streams are reported and never deleted automatically; see \
+             'harnx list orphan-streams --cluster prod'.\n\
+             1 candidates were beyond this run's batch limit and are deferred to the next \
+             pass; re-run the command until the backlog clears, or pass a larger --max.\n";
+        assert_eq!(
+            render_cleanup_report(report, "prod", SECONDS_PER_DAY, 1),
+            expected
+        );
+        assert_eq!(
+            render_cleanup_report(&stats, "prod", SECONDS_PER_DAY, 1),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_cohort_block_reports_purges_and_kept() {
+        let report = OrphanCleanupReport {
+            streams: OrphanStreamCleanupStats::default(),
+            cohort: CohortCleanupStats {
+                streams: 2,
+                prefixes: 9,
+                idle_orphans: 6,
+                purged: 3,
+                entries_purged: 40,
+                sessions_deleted: 1,
+                skipped_recent: 1,
+                skipped_active: 1,
+                skipped_metadata: 1,
+                deferred: 1,
+                unmapped: 2,
+                streams_deleted: 1,
+                errors: 0,
+            },
+        };
+
+        let text = render_cleanup_report(report, "prod", SECONDS_PER_DAY, 3);
+
+        assert!(
+            text.ends_with(
+                "Cohort session log cleanup on cluster 'prod': streams=2 prefixes=9 \
+                 idle_orphans=6 purged=3 entries_purged=40 sessions_deleted=1 \
+                 streams_deleted=1 skipped_recent=1 skipped_active=1 skipped_metadata=1 deferred=1 unmapped=2 \
+                 errors=0\n\
+                 Unmappable cohort streams and subjects are reported and never purged; see \
+                 'harnx list orphan-streams --cluster prod'.\n\
+                 1 cohort prefixes were beyond this run's batch limit and are deferred to the \
+                 next pass.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.starts_with("Orphan session stream cleanup on cluster 'prod'"),
+            "{text}"
         );
     }
 

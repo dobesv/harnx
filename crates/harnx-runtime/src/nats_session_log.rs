@@ -59,6 +59,9 @@ mod ended;
 use by_layout::IfDeleted;
 pub(crate) use cohort::purge_cohort_log;
 use cohort::Appended;
+pub(crate) use cohort::{list_cohort_prefixes, prefix_tail};
+#[cfg(test)]
+pub(crate) use cohort::{CohortPrefixes, PrefixTail};
 pub(crate) use conflict::{is_sequence_conflict, TailConflict};
 pub(crate) use ended::{log_ended, LogEnded, LogEndedError};
 pub(crate) use follow::{Followed, FollowedLog};

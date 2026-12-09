@@ -511,7 +511,8 @@ pub(crate) fn stream_missing(kind: &GetStreamErrorKind) -> bool {
     }
 }
 
-fn delete_stream_missing(kind: &DeleteStreamErrorKind) -> bool {
+/// Whether a delete-stream error means the stream does not exist.
+pub(crate) fn delete_stream_missing(kind: &DeleteStreamErrorKind) -> bool {
     match kind {
         DeleteStreamErrorKind::JetStream(error) => error.kind() == ErrorCode::STREAM_NOT_FOUND,
         _ => false,

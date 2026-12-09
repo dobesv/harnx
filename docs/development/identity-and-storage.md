@@ -145,7 +145,11 @@ an existing stream. Leftover orphans are collected by the periodic GC pass and
 `session_stream_orphans.rs`): an orphan goes once its last write is older than
 the retention window, empty or not, through the full session cascade, with
 metadata, leases, A2A and the stream's age re-read immediately before each
-delete, at most 100 deletions per pass.
+delete, at most 100 deletions per pass. The same pass and commands sweep
+cohort logs that no record names, by prefix rather than by stream, and delete
+old, empty cohort streams, each with its own batch limit
+(`cohort_stream_gc.rs`; listing in `cohort_stream_orphans.rs`; rules in
+[Cohort Stream Sweep](../nats/retention.md#cohort-stream-sweep)).
 
 See [Session user identity](../configuration/identity.md#session-user-identity) and
 [Request identity](../../crates/harnx-serve/docs/identity.md#request-identity) for user-facing config.
@@ -257,8 +261,9 @@ included, is deleted.
 `delete_transcript` then always deletes the session's own `SESSION_<hash>`
 stream if it exists, whatever the record said, and for a cohort session purges
 `<prefix>.*` with `purge_cohort_log` (`nats_session_log/cohort/purge.rs`), a
-filtered purge with no sequence. The cohort stream itself is never deleted, and
-a missing one is not created. `SessionDeleteResult::stream_deleted` is true when
+filtered purge with no sequence. The cascade never deletes the cohort stream
+itself, which the orphan sweep removes once it is old and empty, and never
+creates a missing one. `SessionDeleteResult::stream_deleted` is true when
 the own stream was deleted or the purge removed at least one entry.
 
 The close stops every append that reads the record. An append from a cached
@@ -267,7 +272,8 @@ keeps appending until the purge; its next append then finds the prefix empty,
 reads the record and fails. The one gap is entry 1 of a session with no
 entries: an append that read the record before the close publishes it with
 nothing to conflict with, so it can land after the purge, and appends from a
-cached open location follow it. Nothing removes those entries yet. Which reads
+cached open location follow it. Once the record is gone, the orphan sweep
+purges those entries when they are idle. Which reads
 of a closed location fail is set out in
 [sessions](sessions.md#deleting-a-cohort-session).
 

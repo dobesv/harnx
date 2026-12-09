@@ -57,6 +57,8 @@ mod script_shape;
 pub mod script_tool_provider;
 pub mod script_usage;
 pub use script_shape::ScriptShape;
+pub mod cohort_stream_gc;
+pub mod cohort_stream_orphans;
 mod script_tools;
 pub mod server_identity;
 pub mod session_history;

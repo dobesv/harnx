@@ -1,43 +1,23 @@
 use super::store::CheckpointStore;
-use anyhow::{ensure, Context, Result};
-use async_nats::jetstream::response::Response;
+use anyhow::{Context, Result};
 use harnx_nats_common::leader_reads;
-use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
 
 impl CheckpointStore {
+    /// Every key `pattern` matches, including keys already purged, as the
+    /// stream leader lists them.
     pub async fn keys(&self, pattern: &str) -> Result<Vec<String>> {
-        let filter = format!("{}{pattern}", self.kv.prefix);
-        let mut keys = BTreeSet::new();
-        let mut offset = 0;
-        loop {
-            let request = serde_json::json!({"subjects_filter": filter, "offset": offset});
-            let page: SubjectPage = match self
-                .js
-                .request(format!("STREAM.INFO.{}", self.kv.stream_name), &request)
-                .await?
-            {
-                Response::Ok(page) => page,
-                Response::Err { error } => return Err(error.into()),
-            };
-            ensure!(
-                page.cluster
-                    .as_ref()
-                    .is_none_or(|c| c.leader.as_deref().is_some_and(|s| !s.is_empty())),
-                "interaction checkpoint stream has no leader"
-            );
-            let subjects = page.state.subjects.unwrap_or_default();
-            offset += subjects.len();
-            let done = subjects.is_empty() || offset >= page.total;
-            keys.extend(subjects.into_keys().filter_map(|subject| {
-                subject
-                    .strip_prefix(self.kv.prefix.as_str())
-                    .map(str::to_owned)
-            }));
-            if done {
-                return Ok(keys.into_iter().collect());
-            }
-        }
+        let prefix = self.kv.prefix.as_str();
+        let subjects = leader_reads::subjects(
+            &self.js,
+            &self.kv.stream_name,
+            &format!("{prefix}{pattern}"),
+        )
+        .await
+        .context("list interaction checkpoint keys")?;
+        Ok(subjects
+            .into_keys()
+            .filter_map(|subject| subject.strip_prefix(prefix).map(str::to_owned))
+            .collect())
     }
 
     /// Per-key cleanup for completed rounds; session deletion uses `purge_session` to remove subjects physically.
@@ -86,21 +66,4 @@ impl CheckpointStore {
         }
         Ok(count)
     }
-}
-
-#[derive(Deserialize)]
-struct SubjectPage {
-    #[serde(default)]
-    total: usize,
-    cluster: Option<Cluster>,
-    #[serde(default)]
-    state: State,
-}
-#[derive(Deserialize)]
-struct Cluster {
-    leader: Option<String>,
-}
-#[derive(Default, Deserialize)]
-struct State {
-    subjects: Option<HashMap<String, u64>>,
 }

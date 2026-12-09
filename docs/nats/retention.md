@@ -91,8 +91,9 @@ until the prefix purge in step 2 empties the prefix; its next append then finds
 the prefix empty, reads the record again and fails. One race is left: the
 first entry of a session that has no entries yet, written by a writer that read
 the record before the close, can land after the purge, and later appends from
-any writer whose cached location is the open one then land after it. Nothing
-removes such entries yet.
+any writer whose cached location is the open one then land after it. Once the
+record is gone, the [cohort stream sweep](#cohort-stream-sweep) purges such
+entries when they go idle.
 
 Once the location is closed, reads that load entries through a handle that
 only opens logs answer an empty log, as they do for a missing `SESSION_`
@@ -107,12 +108,12 @@ the session stays listed, and re-running the deletion finishes it without
 writing the record again. The exception is a failure of the last step, removing
 the record, when the broker applied it and only its reply was lost: the session
 is then gone and no longer listed. The cohort stream stays after its last
-session is deleted, and nothing removes empty cohort streams yet. If the
-record's log location can't be read, the deletion logs a warning, skips the
-close and the prefix purge, and deletes everything else, the record included;
-entries under that prefix stay behind. `stream_deleted=true` in `harnx delete
-session` output means the session's own stream was deleted or at least one
-entry was purged from its cohort prefix.
+session is deleted, until the sweep finds it old and empty. If the record's
+log location can't be read, the deletion logs a warning, skips the close and
+the prefix purge, and deletes everything else, the record included; entries
+under that prefix stay behind for the sweep. `stream_deleted=true` in `harnx
+delete session` output means the session's own stream was deleted or at least
+one entry was purged from its cohort prefix.
 
 When the close finds the record changed since it was read, `harnx delete
 session` and the retention and orphan-stream GC passes read it again. While it
@@ -209,7 +210,107 @@ that is older than the retention window, unless a session or A2A lease or an
 unresolved A2A task holds it. The guards, the metadata and the stream's age are
 read again immediately before each delete, and one pass deletes at most 100
 orphans (`session_stream_gc.rs`). `harnx list orphan-streams --cluster
-<cluster>` reports the orphans as a dry run.
+<cluster>` reports the orphans as a dry run, and `harnx delete orphan-streams
+--cluster <cluster>` runs the same cleanup on demand; both also cover cohort
+streams (see [Orphan Stream Commands](#orphan-stream-commands)).
+
+### Cohort Stream Sweep
+
+A cohort stream, `SESSIONS_<yyyymmdd>_<label>`, holds many sessions' logs,
+each under its own prefix (see [storage](storage.md#jetstream-resources)).
+After the `SESSION_` sweep, the hourly pass purges the idle orphan prefixes in
+cohort streams, then deletes the cohort streams left old and empty
+(`cohort_stream_gc.rs`). It uses the same retention window.
+
+An orphan prefix holds entries and is named by no live session record: either
+its storage key has no record, or the record names another log location, or
+none, because the session was deleted and created again. A prefix that the
+record names, open or closed, is not an orphan; a closed one is left to the
+session's own deletion, which a retry finishes. A prefix whose record names a
+location that can't be read is kept. The sweep finds a stream's prefixes by
+listing their entry 1, and reads records from the stream leader. A prefix is
+idle once its newest entry is older than the retention window. An idle orphan
+is removed according to its kind:
+
+- **Created again:** the prefix alone is purged. The leases and A2A state of
+  its storage key belong to the new session, so they don't hold it.
+- **No record:** the prefix is what is left of a whole session. The guards
+  are read in this order, slowest first: it is kept while the key's own
+  `SESSION_` stream or another of its prefixes that the pass listed was
+  written within the window; then while a session lease, a scoped A2A lease or
+  an unresolved A2A task holds the key; then, the record read once more, if
+  one has appeared. If none holds, the whole session cascade runs, as for an
+  orphan `SESSION_` stream, and then every prefix of the key that the pass
+  listed is purged. A cascade that fails part way leaves the prefixes, and
+  with them the key, for the next pass.
+
+Every guard, the record and the newest entry included, is read again just
+before the purge. A record created for the key in the few requests between the
+sweep's last read and the cascade's own read is deleted with the rest, and so
+is a lease taken in the one request between its read and the record's.
+
+After the purges, the pass deletes each cohort stream whose date is at least
+two days before the pass's UTC date and that no live record names, open or
+closed, if a `STREAM.INFO` made just before the delete shows it holds no
+messages and still has a cohort's subjects. An answer that names no leader is
+an error, not the stream's state: while a replicated stream has no leader, any
+replica answers that request from its own store. The `SESSION_` sweep refuses
+such an answer the same way. A session's location is minted
+when its record is created, so by then every record that will name the stream
+is more than a day old. The pass lists the session records once for this; if
+the listing fails or a record's location can't be read, it counts one error
+and deletes no stream that pass.
+
+One pass purges at most 100 prefixes and deletes at most 100 cohort streams.
+Each limit is counted on its own and apart from the `SESSION_` sweep's. A
+key's prefixes are purged together, even past the limit. Prefixes left over
+are counted as deferred; streams left over are not counted, and a later pass
+deletes them.
+
+A `SESSIONS_` stream whose name or subjects are not a cohort's, or that has an
+age, message, byte or per-subject limit that could remove one entry on its
+own, is counted as unmapped, logged and never touched, and so is a subject
+that is not a prefix's entry 1. A stream whose prefixes can't be listed, a
+listing that names no leader included, counts an error and is neither swept
+nor removed that pass. Because the pass can't then tell whether a key has a
+recent log in that stream, it keeps every prefix whose key has no record,
+counts each as deferred and logs one warning; superseded prefixes are still
+purged.
+
+The cohort sweep works on the `SESSIONS_` streams that the `SESSION_` sweep's
+stream listing returned, so a cluster with no `SESSIONS_` stream gets the
+requests it got before cohort streams existed. A failure to list the streams
+fails both sweeps before anything is deleted. The sweep reads the record of
+every listed prefix and the newest entry of every orphan. When a cohort
+counter is not zero, the `session GC completed` log line, at info or debug
+level, adds `cohort_orphans`, `cohort_purged`, `cohort_kept`, `cohort_unmapped`
+and `cohort_streams_deleted` before `errors`; otherwise the line is as before.
+
+### Orphan Stream Commands
+
+`harnx list orphan-streams --cluster <cluster>` deletes nothing. When the
+cluster has any `SESSIONS_` stream, a cohort section follows the `SESSION_`
+one. It lists every orphan prefix, idle or not, with its storage key, kind
+(`no session record` or `session created again`), entries and last write, plus
+the lease and A2A lines for a prefix with no record. Each cohort stream with no
+messages follows: `<name>: empty, eligible for removal` when it is old enough
+and no record names it, `<name>: empty, kept: a session record names it`, or
+`<name>: empty` when it is too young or the records could not all be read.
+Unmapped streams and subjects, and prefixes whose record names a location that
+can't be read, come last. A stream whose prefixes can't be listed fails the
+command.
+
+`harnx delete orphan-streams --cluster <cluster>` holds the session GC lease
+and runs the `SESSION_` sweep, then the cohort sweep, with the grace period
+(`--grace-hours`, or the retention window) as their window. `--max` sets all
+three batch limits. When the cluster has any `SESSIONS_` stream, a second line,
+`Cohort session log cleanup on cluster '<cluster>': ...`, reports `streams`,
+`prefixes`, `idle_orphans`, `purged`, `entries_purged`, `sessions_deleted`,
+`streams_deleted`, `skipped_recent`, `skipped_active`, `skipped_metadata`,
+`deferred`, `unmapped` and `errors`, with a note when any were unmapped or
+deferred. Both sweeps work from one stream listing. The command fails only
+when that listing fails, before anything is deleted; any later failure is
+counted in `errors` and the report is printed.
 
 ### Stream Retention Decision (`max_age`)
 

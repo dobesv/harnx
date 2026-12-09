@@ -247,6 +247,50 @@ pub(crate) async fn store_entries(js: &Context, location: &CohortLocation, first
     }
 }
 
+/// A cohort session with a record, holding `entries` entries stored
+/// directly.
+pub(crate) async fn session_with_entries(
+    js: &Context,
+    entries: u64,
+) -> (SessionMetadata, CohortLocation) {
+    store_session(
+        js,
+        record(AGENT, &new_id(), SessionLogLayout::Cohort),
+        entries,
+    )
+    .await
+}
+
+/// Create `metadata`'s record and the stream its location is in, and store
+/// `entries` entries there directly.
+pub(crate) async fn store_session(
+    js: &Context,
+    metadata: SessionMetadata,
+    entries: u64,
+) -> (SessionMetadata, CohortLocation) {
+    create_record(js, &metadata).await;
+    let location = location_in(&metadata);
+    js.get_or_create_stream(location.stream_config(1).unwrap())
+        .await
+        .unwrap();
+    store_entries(js, &location, 1, entries).await;
+    (metadata, location)
+}
+
+/// Point the record at another incarnation of `old` in the same stream, as
+/// creating the session again does, without purging `old`, and store one
+/// entry there; the new location.
+pub(crate) async fn created_again_with_an_entry(
+    js: &Context,
+    metadata: &SessionMetadata,
+    old: &CohortLocation,
+) -> CohortLocation {
+    let new = another_incarnation(old);
+    put_record(js, &with_location(metadata, &new)).await;
+    store_entries(js, &new, 1, 1).await;
+    new
+}
+
 /// A cohort log holding entries `1..=last`: the first appended, which
 /// creates the stream, the rest stored directly.
 pub(super) async fn log_with_entries(js: &Context, last: u64) -> CohortLocation {

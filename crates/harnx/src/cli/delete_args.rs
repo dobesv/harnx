@@ -10,9 +10,10 @@ pub struct DeleteArgs {
 pub enum DeleteSubcommands {
     /// Delete a remote NATS session: its log, lease, metadata and attachments
     Session(DeleteSessionArgs),
-    /// Delete remote NATS sessions whose stream has no session metadata and
-    /// has not been written for the grace period, after re-checking every
-    /// guard (last write, leases, metadata)
+    /// Delete remote NATS sessions whose stream has no session metadata, and
+    /// purge cohort session logs that no session record names, once unwritten
+    /// for the grace period, after re-checking every guard (last write,
+    /// leases, metadata); also remove old, empty cohort streams
     OrphanStreams(DeleteOrphanStreamsArgs),
     /// Delete remote NATS sessions whose effective activity is older than the
     /// retention days, in one bounded, guarded pass (see --dry-run)
@@ -68,13 +69,16 @@ pub struct DeleteOrphanStreamsArgs {
     /// Cluster key from nats_servers/<name>.yaml
     #[arg(long)]
     pub cluster: String,
-    /// A stream must have gone this many hours without a write (since its
-    /// creation, if it holds no messages) to be deleted. Defaults to the
-    /// configured session retention (cleanup_remote_sessions_days); pass it
-    /// explicitly when no retention is configured.
+    /// A stream or cohort session log must have gone this many hours without
+    /// a write (a stream: since its creation, if it holds no messages) to be
+    /// deleted. Defaults to the configured session retention
+    /// (cleanup_remote_sessions_days); pass it explicitly when no retention
+    /// is configured. An empty cohort stream is removed two UTC dates after
+    /// its own, whatever this says.
     #[arg(long)]
     pub grace_hours: Option<u64>,
-    /// Maximum number of orphan streams deleted in one run
+    /// Maximum deletions in one run, counted separately for legacy streams,
+    /// cohort session logs and cohort streams
     #[arg(
         long,
         default_value_t = harnx_runtime::session_stream_gc::DEFAULT_MAX_ORPHAN_DELETIONS_PER_RUN

@@ -15,6 +15,7 @@
 //! [`crate::nats_session_log::stream_name_for_session`]. Streams that cannot be
 //! mapped are reported and never touched.
 
+use crate::cohort_stream_orphans::{cohort_inventory, is_cohort_stream, CohortOrphanInventory};
 use crate::config::Config;
 use crate::nats_session_log::{stream_name_for_session, STREAM_NAME_PREFIX};
 use crate::session_stream_gc::StreamGcContext;
@@ -48,30 +49,40 @@ pub struct UnmappedStreamReport {
 }
 
 /// All `SESSION_` streams on one cluster, split into mapped orphans (no
-/// metadata) and unmappable streams.
+/// metadata) and unmappable streams, and the cohort session logs no session
+/// record names.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OrphanStreamInventory {
     pub orphans: Vec<OrphanStreamReport>,
     pub unmapped: Vec<UnmappedStreamReport>,
+    pub cohort: CohortOrphanInventory,
 }
 
-/// List all `SESSION_` streams on `cluster` that have no session metadata.
+/// List all `SESSION_` streams on `cluster` that have no session metadata,
+/// and the session logs in `SESSIONS_` cohort streams that no session record
+/// names.
 ///
 /// Read-only. Metadata is read from the stream leader like every other
 /// metadata read, so a follower that has not applied a just-written metadata
-/// record cannot produce a false orphan.
+/// record cannot produce a false orphan. One stream listing serves both, and
+/// the cohort streams are inventoried after it ends.
 pub async fn list_orphan_session_streams(
     config: &Config,
     cluster: &str,
 ) -> Result<OrphanStreamInventory> {
     let ctx = StreamGcContext::connect(config, cluster).await?;
     let mut inventory = OrphanStreamInventory::default();
+    let mut cohort_streams = Vec::new();
     let mut streams = ctx.jetstream.streams();
     while let Some(info) = streams.try_next().await? {
         if is_session_stream(&info.config) {
             inventory_stream(&ctx, &mut inventory, &info).await?;
+        } else if is_cohort_stream(&info.config) {
+            cohort_streams.push(info);
         }
     }
+    let now_unix_secs = unix_secs(chrono::Utc::now().timestamp());
+    inventory.cohort = cohort_inventory(&ctx, &cohort_streams, now_unix_secs).await?;
     Ok(inventory)
 }
 

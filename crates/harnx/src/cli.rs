@@ -215,8 +215,9 @@ pub struct ListArgs {
 pub enum ListSubcommands {
     /// List sessions (local or remote based on --agent context)
     Sessions,
-    /// List remote NATS session streams that have no session metadata (dry run,
-    /// deletes nothing)
+    /// List remote NATS session streams that have no session metadata, and
+    /// cohort session logs that no session record names (dry run, deletes
+    /// nothing)
     OrphanStreams(ListOrphanStreamsArgs),
     /// List available tools, optionally matching a tool selector
     Tools(ListToolsArgs),
