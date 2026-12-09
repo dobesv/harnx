@@ -40,8 +40,8 @@ Non-goals:
 **D1 Explicit `view: "body"`.** `view` switches modes and `offset` changes meaning under `view=outline`, so under `view=body`, `offset`/`limit` mean body lines. Body mode is never implied: `grep` or `context` without `view=body` is an error, so `{index_min, limit:2, call_id}` keeps meaning "two events, YAML".
 
 **D2 Parameters and validation.**
-- New on the history tool only: `grep` (regex string), `context` (integer 0–100, default 0), and `"body"` in the `view` enum. Under `view=body`: `offset` (body line >= 1, default 1), `limit` (lines, 1–100,000, default unbounded within the byte budget), `byte_offset` (body byte position), `byte_limit` (bytes), and `open_round` (carried positional pairing context across capped scans).
-- Shared `session_read::read_properties()`, `ReadOptions` and `read_object_schema()` stay unchanged. The history schema overrides `limit` to allow up to 100,000.
+- New on the history tool only: `grep` (regex string), `context` (integer 0–100, default 0), and `"body"` in the `view` enum. Under `view=body`: `offset` (body line >= 1, default 1), `limit` (lines, 1–100,000 enforced in body parsing while the shared JSON schema keeps `maximum: 500` for non-body reads), `byte_offset` (body byte position), `byte_limit` (bytes), and `open_round` (carried positional pairing context across capped scans, verified against the logged entry at its index).
+- Shared `session_read::read_properties()`, `ReadOptions` and `read_object_schema()` stay unchanged.
 - Body view is dispatched before navigation and legacy continuation validation. It requires `call_id`. `index_min`/`index_max` are allowed. Rejected with an error naming the conflicting field: `jaq`, `select`, `content_pointer`, `section`, `language`, `max_depth`, `entry_index`, `text_regex`, `types`, `tool_name`, `head_lines`, `tail_lines`. Line selectors (`offset`, `limit`, `grep`, `context`) and byte selectors (`byte_offset`, `byte_limit`) are mutually exclusive.
 
 **D3 Body definition and lookup.**
@@ -50,7 +50,7 @@ Non-goals:
 - Body text (`tool_result_body(&ToolOutput) -> String`, shared by reader and compaction):
   1. Walk `output.content` array keeping items whose audience is absent or includes `"assistant"`; text items contribute text, other kept items contribute a one-line marker. If at least one text item was kept, join with `\n`.
   2. Otherwise, pretty-printed `structuredContent`.
-  3. Otherwise, string `output`, or pretty-printed JSON of `output` when not an MCP envelope (omitting `_meta`).
+  3. Otherwise, string `output`, or pretty-printed JSON of `output` when not an MCP envelope (non-array `content` is treated as non-envelope JSON, omitting `_meta`).
   4. Otherwise, markers from step 1.
 - Base64 `data:` URLs are stripped with size markers. `user_surfaces`, `_meta` and `markdown` are excluded.
 
@@ -84,7 +84,7 @@ Every `next` is a complete argument object that can be submitted unchanged.
 ## Tasks and Statuses
 
 - **T0 (completed):** Whole-response budget, 32 KiB default, headroom clamp (`session_history/budget.rs`, `read.rs`, `navigation.rs`, `provider.rs`).
-- **T1 (implemented, verified, and approved in cycle-4 review; tracked active in plan store during review follow-ups):** `view: "body"` in `harnx_agent_session_history_read` (`session_history/body.rs` and submodules, `provider.rs`, `navigation.rs`).
+- **T1 (closed):** `view: "body"` in `harnx_agent_session_history_read` (`session_history/body.rs` and submodules, `provider.rs`, `navigation.rs`).
 - **T2 (completed):** Search-first pointer, earlier-results list, and recovery note (`loop_guard/result_repeat.rs`, `config/session/earlier_results.rs`, `compaction_summary.rs`).
 - **T3 (completed):** `call_id` and `bytes` handles in compaction transcript (`config/compaction/transcript.rs`).
 - **T4 (completed):** "Sources worth reloading" in compaction prompts (`config/compaction.rs`, 10 agent prompt files, `docs/agents/prompts.md`).
@@ -92,8 +92,8 @@ Every `next` is a complete argument object that can be submitted unchanged.
 ## Decisions and learnings
 
 - **Budget & clamped refit:** `HistoryRead::fit` shrinks from the unannotated page size because `HistoryBudget::annotate` adds a ~72 B `budget` object that the shared reader does not account for. Continuations preserve the caller's original `supplied` `max_output_bytes`, not the clamped value.
-- **Strict-mode null handling:** `HistoryRead::parse` drops `null` arguments before dispatching so body-only schema fields sent as `null` do not trigger `deny_unknown_fields` in `ReadOptions`.
-- **Legacy positional pairing & replay parity:** `body.rs::Lookup` shares `config/session/replay/ordering.rs` (`Ordering` + `classify`), resets open rounds on `Action::Clear`, and sets `ignore_system` from `!session.agent_instructions.is_empty()` via `HistoryRead::set_agent_instructions`. Capped scans carry pending open rounds in `open_round` JSON text so flat tool parameter rules stay satisfied. Synthetic replay placeholders omit `call_id` in compaction transcripts.
-- **Regex safety & grep fitting:** Body grep uses `fancy_regex::RegexBuilder` with a 100k backtrack limit, 2 MiB size/DFA limits, and a 10s search deadline. `Found::largest` probes the final step starts and binary-searches the remainder while checking actual serialized output size.
+- **Strict-mode null handling & provider binding:** `HistoryRead::parse` drops `null` arguments before dispatching so body-only schema fields sent as `null` do not trigger `deny_unknown_fields` in `ReadOptions`. `SessionHistoryProvider::bind_active_session` takes one config read guard for headroom clamp, `agent_instructions`, and active log target (`ActiveLog`).
+- **Legacy positional pairing & replay parity:** `body.rs::Lookup` shares `config/session/replay/ordering.rs` (`Ordering` + `classify`), resets open rounds on `Action::Clear`, and sets `ignore_system` from `!session.agent_instructions.is_empty()`. Capped scans carry pending open rounds in `open_round` JSON text and verify the logged calls entry at `open_round.entry` via `load_entry_async` + `confirm_open_round` (`body/round.rs`). Synthetic replay placeholders omit `call_id` in compaction transcripts.
+- **Regex safety, blocking execution & grep fitting:** Body extraction, grep, and fitting run inside `spawn_blocking`. Body grep uses `fancy_regex::RegexBuilder` with a 100k backtrack limit, 2 MiB size/DFA limits, and a 10s search deadline. `Found::largest` probes the final step starts and binary-searches the remainder while checking actual serialized output size.
 - **Per-read headroom clamp:** Kept per-read without a cross-call ledger so script-mode sequential calls are not over-clamped and round identity plumbing is avoided.
-- **Documentation & verification:** `docs/script-tools.md`, `docs/development/runtime.md`, `docs/development/sessions.md`, `docs/configuration/behavior.md`, and `docs/agents/prompts.md` were updated to reflect body view, budget/headroom behavior, replay pairing, and transcript handles. Review cycle 4 approved the changes with documented non-blocking caveats (grep fitter overlap skipping, bounded quadratic positional scan, uncapped `open_round` list, regex single-match deadline limitation, per-read clamp, raw-log body lookup vs `Rewind`/`EditEntries`).
+- **Documentation & PR review follow-up:** `docs/script-tools.md`, `docs/development/runtime.md`, `docs/development/sessions.md`, `docs/configuration/behavior.md`, and `docs/agents/prompts.md` were updated. PR review fixes ensured non-array `content` values fall back to JSON minus `_meta`, tightened changeset formatting, documented `limit` / `byte_limit` / earliest-match `call_id` semantics, and verified `open_round` against the log.
