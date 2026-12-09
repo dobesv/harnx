@@ -140,9 +140,36 @@ switches it and the list below.
   which forced the next compaction, whose note then sent the agent back to the
   same tool. Its `call_id` parameter is a pre-pass that reduces each matching
   entry to one call or result before the fit, so byte ranges and continuation
-  offsets refer to the reduced text. Keep the tool's parameters the reader's
-  own property definitions (`read_properties`), and keep any new way of
+  offsets refer to the reduced text. The tool's parameters come from
+  `session_read::read_properties()`, plus `call_id` and `jaq`
+  (`session_history/provider.rs`), the navigation options
+  (`properties()` in `session_history/navigation.rs`) and the body view's
+  (`properties()` in `session_history/body/args.rs`). Keep every parameter a scalar or an array
+  of scalars (strict mode and script flags need it; the body view's
+  `open_round` is JSON text for that reason), and keep any new way of
   returning log text behind the same byte budget.
+- The history tool's budget (`session_history/budget.rs`) defaults to 32 KiB,
+  not the reader's 128 KiB, and is held to 25% of the room left before
+  compaction with a 4 KiB floor. Every read path measures its final provider
+  response, the text block plus `structuredContent` in script mode, against
+  that budget. The clamp is per read: parallel reads in one round each get 25%
+  of the same snapshot, a deliberate choice over sharing one allowance across
+  the round, which would need state between calls. Continuations repeat the caller's
+  `max_output_bytes`, never the clamped value. The provider skips measuring the
+  session when the request is at or under the floor, because counting tokens
+  serializes the whole live history under the config lock.
+- `view: "body"` (`session_history/body/`) returns one result's text by line,
+  grep or byte. Found pages pin `index_max` to the result's entry so following
+  `next` doesn't rescan the log. Only a result found by its id pins `index_min`
+  there too. A legacy id-less result paired with its call by position needs the
+  call's round to pair again, so its pages start at the call's entry, or at the
+  scanned window's start with `open_round` when the call's entry came before it.
+  Scanning pages advance `index_min` only, carrying `open_round` while the
+  call's round is open; the provider replays the log from that round's calls
+  entry up to `index_min` and refuses an `open_round` whose round has closed.
+  Body extraction, grep and fitting run in `spawn_blocking`; the regex has
+  backtrack and size limits, and the search stops after 10 seconds with advice
+  to narrow it.
 - Own-history outline navigation (`session_history/navigation/`) uses those same
   physical scan bounds and filters. Its IDs bind the captured cluster/session,
   durable index and `call_id` projection. Hash and read the same sorted-key JSON

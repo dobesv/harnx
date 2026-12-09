@@ -29,9 +29,7 @@ pub(super) fn read(
     }
     let (text, entries) = collect_page(&visible[start..], params, structured)?;
     if entries.is_empty() && start < visible.len() {
-        return tool_error(
-            "One outline entry exceeds max_output_bytes; increase the byte budget (up to 122880).",
-        );
+        return tool_error(super::OUTLINE_ENTRY_TOO_LARGE);
     }
     let next = start + entries.len();
     let next_offset = (next < visible.len()).then_some(next + 1);

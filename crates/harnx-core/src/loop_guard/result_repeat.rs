@@ -224,6 +224,26 @@ pub fn read_arguments(entry: Option<usize>, call_id: Option<&str>) -> Value {
     Value::Object(arguments)
 }
 
+/// Arguments for [`HISTORY_TOOL`] that search one earlier result's body with
+/// `view: "body"`. The `grep` value is a placeholder the agent replaces with
+/// its own regex. `None` without a call id: the body view finds a result by
+/// call id only, so an index-only row has nothing to search with.
+pub fn search_arguments(entry: Option<usize>, call_id: Option<&str>) -> Option<Value> {
+    let id = call_id?;
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("call_id".into(), json!(id));
+    if let Some(entry) = entry {
+        // Same scan start as `read_arguments`.
+        arguments.insert("index_min".into(), json!(entry.saturating_sub(1)));
+    }
+    arguments.insert("view".into(), json!("body"));
+    arguments.insert("grep".into(), json!(SEARCH_PLACEHOLDER));
+    Some(Value::Object(arguments))
+}
+
+/// What the `grep` value of [`search_arguments`] says: replace it.
+pub const SEARCH_PLACEHOLDER: &str = "<regex>";
+
 /// The content a stored pointer stands for: its fingerprint and size. `None`
 /// when `pointer` is not a pointer.
 pub(super) fn pointer_content(pointer: &Value) -> Option<(Fingerprint, usize)> {
@@ -259,9 +279,28 @@ impl EarlierResult {
         }
     }
 
-    // Arguments that read the body back with the history tool.
+    // Arguments that read the call and its result back with the history tool.
     fn read_arguments(&self, entry: Option<usize>) -> Value {
         read_arguments(entry, self.call_id.as_deref())
+    }
+
+    // How to read the body back: search it first when a call id allows, then
+    // the bounded history read of the call and result.
+    fn read_instructions(&self, entry: Option<usize>) -> String {
+        let arguments = self.read_arguments(entry);
+        let Some(search) = search_arguments(entry, self.call_id.as_deref()) else {
+            return format!(
+                "To read it, call `{HISTORY_TOOL}` with {arguments}; add `head_lines`, \
+                 `tail_lines` or `max_output_bytes` to read less."
+            );
+        };
+        format!(
+            "To find something in it, call `{HISTORY_TOOL}` with {search}, replacing \
+             {SEARCH_PLACEHOLDER} with a regex (add `context` for surrounding lines). To read the \
+             call and its result as a bounded history read (previews may be cut), call \
+             `{HISTORY_TOOL}` with {arguments}; add `head_lines`, `tail_lines` or \
+             `max_output_bytes` to read less."
+        )
     }
 
     /// The note appended to a result returned in full again after a
@@ -292,12 +331,11 @@ impl EarlierResult {
     pub fn pointer_output(&self, entry: Option<usize>) -> Value {
         let size = format_size(self.bytes);
         let place = self.place(entry);
-        let arguments = self.read_arguments(entry);
+        let read = self.read_instructions(entry);
         let note = format!(
             "[harnx] Unchanged result: this call returned the same {size} that `{tool}` returned \
              earlier in this conversation ({place}). You were sent it again once after it was \
-             summarized, so the body is not repeated here. To read it, call `{HISTORY_TOOL}` \
-             with {arguments}; add `head_lines`, `tail_lines` or `max_output_bytes` to read less. \
+             summarized, so the body is not repeated here. {read} \
              harnx ends the turn after {POINTER_ROUNDS_BEFORE_STOP} responses in a row that only \
              ask again for results it has already pointed you to.",
             tool = self.tool,
@@ -588,16 +626,46 @@ mod tests {
         assert_eq!(pointer["earlier_entry"], 412);
         assert_eq!(pointer["earlier_call_id"], "call-7");
         let note = pointer_note(&pointer).unwrap();
+        let search = r#"{"call_id":"call-7","index_min":411,"view":"body","grep":"<regex>"}"#;
+        let read = r#"{"index_min":411,"limit":2,"call_id":"call-7"}"#;
+        // The search form comes first, then the bounded read of the call and result.
+        let (found_search, found_read) = (note.find(search), note.find(read));
+        assert!(found_search.is_some() && found_read.is_some(), "{note}");
+        assert!(found_search < found_read, "{note}");
         assert!(
-            note.contains(r#"{"index_min":411,"limit":2,"call_id":"call-7"}"#),
+            note.contains("bounded history read (previews may be cut)"),
             "{note}"
         );
+        assert!(!note.contains("whole result"), "{note}");
         assert!(note.contains("39.1KB"), "{note}");
         // Without a log entry the call id alone finds it.
         let note = pointer_note(&earlier.pointer_output(None))
             .unwrap()
             .to_string();
+        assert!(
+            note.contains(r#"{"call_id":"call-7","view":"body","grep":"<regex>"}"#),
+            "{note}"
+        );
         assert!(note.contains(r#"with {"call_id":"call-7"};"#), "{note}");
+    }
+
+    #[test]
+    fn a_pointer_without_a_call_id_keeps_the_whole_read_and_no_grep_hint() {
+        let earlier = EarlierResult {
+            call_id: None,
+            tool: "fetch".into(),
+            bytes: 40_000,
+            sha256: "ab".repeat(32),
+        };
+        let pointer = earlier.pointer_output(Some(412));
+        let note = pointer_note(&pointer).unwrap();
+        assert!(
+            note.contains(r#"with {"index_min":411,"limit":2};"#),
+            "{note}"
+        );
+        assert!(!note.contains("grep"), "{note}");
+        assert!(!note.contains("\"view\""), "{note}");
+        assert_eq!(search_arguments(Some(412), None), None);
     }
 
     #[test]

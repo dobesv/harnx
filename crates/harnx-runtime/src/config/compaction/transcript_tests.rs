@@ -1,5 +1,6 @@
 use super::render_tool_output;
 use super::transcript::{render_transcript, strip_data_urls, Transcript};
+use super::transcript_handle_tests::fixture_bytes;
 use harnx_core::message::{
     ImageUrl, Message, MessageContent, MessageContentPart, MessageContentToolCalls, MessageRole,
 };
@@ -219,17 +220,21 @@ fn tool_results_shrink_oldest_first_with_name_and_status() {
         &rendered,
         ExpectedFragments {
             kept: &[
-                "<tool_result name=\"old\" status=\"error\" output=\"omitted\"/>",
+                &format!(
+                    "<tool_result name=\"old\" status=\"error\" bytes=\"{}\" output=\"omitted\"/>",
+                    fixture_bytes(&old_body, true)
+                ),
                 &new_body,
             ],
             removed: &[&old_body, "earlier messages omitted"],
         },
     );
     let smaller = fit(&messages, 100);
-    assert!(
-        smaller.contains("<tool_result name=\"new\" status=\"completed\" output=\"omitted\"/>"),
-        "{smaller}"
+    let stub = format!(
+        "<tool_result name=\"new\" status=\"completed\" bytes=\"{}\" output=\"omitted\"/>",
+        fixture_bytes(&new_body, false)
     );
+    assert!(smaller.contains(&stub), "{smaller}");
 }
 
 #[test]
@@ -596,15 +601,18 @@ fn messages_render_as_closed_tags_inside_transcript() {
     ];
     assert_eq!(
         render_transcript(&messages, 2000),
-        "<transcript>\n\
-         <system>\nyou are X\n</system>\n\n\
-         <user>\nquestion\n</user>\n\n\
-         <assistant>\nchecking\n</assistant>\n\n\
-         <tool_call name=\"read\">\n{\"path\":\"/tmp/check\"}\n</tool_call>\n\n\
-         <tool_result name=\"read\" status=\"completed\">\n3 files\n</tool_result>\n\n\
-         <assistant>\nanswer\n</assistant>\n\
-         </transcript>\n\n\
-         <kept_after_summary/>"
+        format!(
+            "<transcript>\n\
+             <system>\nyou are X\n</system>\n\n\
+             <user>\nquestion\n</user>\n\n\
+             <assistant>\nchecking\n</assistant>\n\n\
+             <tool_call name=\"read\">\n{{\"path\":\"/tmp/check\"}}\n</tool_call>\n\n\
+             <tool_result name=\"read\" status=\"completed\" bytes=\"{}\">\n3 files\n</tool_result>\n\n\
+             <assistant>\nanswer\n</assistant>\n\
+             </transcript>\n\n\
+             <kept_after_summary/>",
+            fixture_bytes("3 files", false)
+        )
     );
 }
 
@@ -787,12 +795,15 @@ fn traced_rendering_shows_shrunk_tool_results_as_their_stubs() {
         msg(MessageRole::Assistant, "answer"),
     ];
     let transcript = Transcript::new(&messages, 2000, None);
-    let stub = "<tool_result name=\"new\" status=\"completed\" output=\"omitted\"/>";
+    let stub = &format!(
+        "<tool_result name=\"new\" status=\"completed\" bytes=\"{}\" output=\"omitted\"/>",
+        fixture_bytes(&body, false)
+    );
     let cases: [&dyn Fn(&str) -> bool; 2] = [&|_| false, &|_| true];
     for excluded in cases {
         let (sent, traced) = transcript.fit_traced(100, excluded);
-        assert!(sent.contains(stub), "{sent}");
-        assert!(traced.contains(stub), "{traced}");
+        assert!(sent.contains(stub.as_str()), "{sent}");
+        assert!(traced.contains(stub.as_str()), "{traced}");
         assert!(!traced.contains("new result"), "{traced}");
         assert!(!traced.contains("<tool_result name=\"new\" status=\"completed\">"));
         assert!(!traced.contains("[content omitted]"), "{traced}");

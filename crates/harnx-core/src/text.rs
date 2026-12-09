@@ -101,10 +101,24 @@ pub fn estimate_token_length(text: &str) -> usize {
     output.ceil() as usize
 }
 
+/// UTF-8 bytes per context token, in tenths, behind
+/// [`estimate_context_token_length`] and [`context_tokens_to_bytes`].
+const CONTEXT_BYTES_PER_TOKEN_TENTHS: usize = 33;
+/// Denominator of [`CONTEXT_BYTES_PER_TOKEN_TENTHS`].
+const TENTHS: usize = 10;
+
 /// Context-size fallback for code, JSON, paths and opaque reasoning signatures.
 /// Uses about 3.3 UTF-8 bytes per token; provider usage supersedes this heuristic.
 pub fn estimate_context_token_length(text: &str) -> usize {
-    text.len().saturating_mul(10).div_ceil(33)
+    text.len()
+        .saturating_mul(TENTHS)
+        .div_ceil(CONTEXT_BYTES_PER_TOKEN_TENTHS)
+}
+
+/// The inverse of [`estimate_context_token_length`]: about how many UTF-8
+/// bytes of text fit in `tokens` context tokens.
+pub fn context_tokens_to_bytes(tokens: usize) -> usize {
+    tokens.saturating_mul(CONTEXT_BYTES_PER_TOKEN_TENTHS) / TENTHS
 }
 
 /// Decimal digits grouped in threes with commas: `1234567` → `1,234,567`.
@@ -158,6 +172,9 @@ mod tests {
             super::estimate_context_token_length(&"a".repeat(3300)),
             1000
         );
+        assert_eq!(super::context_tokens_to_bytes(1000), 3300);
+        assert_eq!(super::context_tokens_to_bytes(0), 0);
+        assert_eq!(super::context_tokens_to_bytes(usize::MAX), usize::MAX / 10);
     }
 
     #[test]

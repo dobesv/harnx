@@ -7,6 +7,14 @@ const RANGE_START: &str = " (log entries ";
 const RANGE_SEPARATOR: &str = "–";
 const RANGE_END: &str = ")";
 const NOTE_END: &str = " were summarized above. \
+The full pre-compaction transcript remains in this session's log. \
+Rely on the summary first. To check a detail in an earlier result, search it with \
+`harnx_agent_session_history_read` (`view: \"body\"` and `grep`, with that call's `call_id`) \
+instead of reloading it whole, and don't reload results the summary already covers.]";
+
+/// The ending persisted in `Compress.prompt` before the search-first wording.
+/// Existing sessions still hold it, so display stripping must keep accepting it.
+const LEGACY_NOTE_END: &str = " were summarized above. \
 The full pre-compaction transcript remains in this session's log; use the \
 `harnx_agent_session_history_read` tool to search it by entry index, type, tool name, or text.]";
 
@@ -28,8 +36,9 @@ pub fn append_recovery_note(
 /// including summary whitespace, similar prose and embedded notes, is preserved.
 /// The original string remains available to log readers and model context.
 pub fn display_summary(prompt: &str) -> &str {
-    prompt
-        .strip_suffix(NOTE_END)
+    [NOTE_END, LEGACY_NOTE_END]
+        .into_iter()
+        .find_map(|end| prompt.strip_suffix(end))
         .and_then(|head| head.rsplit_once(NOTE_START))
         .filter(|(_, coverage)| valid_coverage(coverage))
         .map_or(prompt, |(summary, _)| summary)

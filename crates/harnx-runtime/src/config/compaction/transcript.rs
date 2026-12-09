@@ -25,23 +25,10 @@ thread_local! {
     pub(super) static FULL_RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-static DATA_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i:data):([^;,\s]*)(?:;[^;,\s]*)*;(?i:base64),([A-Za-z0-9+/_-]*={0,2})").unwrap()
-});
-
-/// Count decoded bytes without allocating or decoding a potentially huge payload.
-/// Sanitize before taking excerpts: a tail slice alone no longer has a `data:` prefix.
-pub(super) fn strip_data_urls(text: &str) -> Cow<'_, str> {
-    DATA_URL.replace_all(text, |captures: &fancy_regex::Captures<'_, str>| {
-        let mime = if captures[1].is_empty() {
-            "text/plain"
-        } else {
-            &captures[1]
-        };
-        let bytes = captures[2].trim_end_matches('=').len() * 3 / 4;
-        format!("[{mime} data: {bytes} bytes]")
-    })
-}
+/// Shared with the history tool's body view, whose `tool_result_body` the
+/// transcript's result sizes are measured against.
+pub(super) use crate::session_history::body::strip_data_urls;
+use crate::session_history::body::tool_result_body;
 
 /// Our own element names, wherever they appear in message or tool text. Text
 /// such as a file of this module, or a tool result quoting `</tool_result>`,
@@ -67,6 +54,36 @@ fn attribute(name: &str, value: &str) -> String {
         .replace('<', "&lt;")
         .replace(['\r', '\n'], " ");
     format!(" {name}=\"{value}\"")
+}
+
+/// The longest call id the transcript offers as a handle.
+const MAX_CALL_ID_LEN: usize = 200;
+
+/// ` call_id="…"` for an id the summarizer can copy back to the history tool
+/// unchanged: `^[A-Za-z0-9_.:@-]{1,200}$`, so `attribute` never rewrites it.
+/// Empty for a missing or unusual id; an id is never invented.
+fn call_id_attribute(id: Option<&str>) -> String {
+    let usable = |id: &&str| {
+        (1..=MAX_CALL_ID_LEN).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '@' | '-'))
+    };
+    id.filter(usable)
+        .map(|id| attribute("call_id", id))
+        .unwrap_or_default()
+}
+
+/// ` call_id="…" bytes="N"` for a typed tool result, `bytes` being the UTF-8
+/// length of the uncapped body the history tool's body view returns for it.
+/// `durable` is false for a result with no log entry; it gets only `bytes`.
+fn result_handles(output: &ToolOutput, durable: bool) -> String {
+    let id = output.id.as_deref().filter(|_| durable);
+    format!(
+        "{}{}",
+        call_id_attribute(id),
+        attribute("bytes", &tool_result_body(output).len().to_string())
+    )
 }
 
 fn render_parts(parts: &[MessageContentPart], trace: bool) -> String {
@@ -358,7 +375,8 @@ fn tool_sections(
         let name = attribute("name", &result.call.name);
         // Preserve the live transcript's pre-existing serialization and media handling.
         let args = serde_json::to_string(&result.call.arguments).unwrap_or_default();
-        let call = Section::element("tool_call", &name, &args).with_tool_content(
+        let call_attributes = format!("{name}{}", call_id_attribute(result.call.id.as_deref()));
+        let call = Section::element("tool_call", &call_attributes, &args).with_tool_content(
             Some(result.call.name.clone()),
             trace.then(|| traced_arguments(&result.call.arguments)),
         );
@@ -372,14 +390,21 @@ fn tool_sections(
             user_surfaces: result.user_surfaces.clone(),
             switch_agent: result.switch_agent.clone(),
         };
-        let status = attribute("status", tool_status(&result.output));
+        // A placeholder replay made up for a lost or pending result has no
+        // log entry to read back, so it gets no call_id.
+        let durable = !crate::config::session::is_synthetic_tool_result(result);
+        let result_attributes = format!(
+            "{name}{}{}",
+            attribute("status", tool_status(&result.output)),
+            result_handles(&output, durable)
+        );
         // The three-tier renderer already sanitizes before applying its cap.
         // The summarizer sees the result's user-audience summary when it has
         // one, and the trace shows the same tier: user-audience text the
         // model received isn't hidden from a span recording that request.
         let mut section = Section::from_sanitized(
             "tool_result",
-            &format!("{name}{status}"),
+            &result_attributes,
             &render_tool_output(&output, cap),
         )
         .with_tool_content(
@@ -387,7 +412,7 @@ fn tool_sections(
             trace.then(|| traced_result(&output, cap)),
         );
         section.stub = Some(format!(
-            "<tool_result{name}{status}{}/>",
+            "<tool_result{result_attributes}{}/>",
             attribute("output", "omitted")
         ));
         sections.push(section);
@@ -408,8 +433,12 @@ fn kept_sections(message: &Message, cap: usize, trace: bool) -> Vec<(Kind, Secti
             ));
         }
         sections.extend(calls.tool_results.iter().map(|result| {
-            let name = attribute("name", &result.call.name);
-            (Kind::Tool, Section::empty("tool_call", &name))
+            let attributes = format!(
+                "{}{}",
+                attribute("name", &result.call.name),
+                call_id_attribute(result.call.id.as_deref())
+            );
+            (Kind::Tool, Section::empty("tool_call", &attributes))
         }));
         return sections;
     }

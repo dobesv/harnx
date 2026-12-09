@@ -1,4 +1,5 @@
 //! Session-bound navigation over the same physically bounded history windows.
+use super::budget::{HistoryBudget, ReadKind};
 use crate::nats_worker::session_read::{LoadedWindow, ReadMode, ReadOptions, ResolvedRead};
 use harnx_core::session::SessionLogEntry;
 use serde::Deserialize;
@@ -14,12 +15,12 @@ use identity::{
 
 pub(super) fn properties() -> Map<String, Value> {
     json!({
-        "view":{"type":"string","enum":["content","outline"],"description":"content (default) keeps ordinary history reads. outline returns bounded chronological entry rows, including compaction boundaries. Add view=outline to an archived result's index_min/call_id arguments. With select and content_pointer, outlines only that explicit source."},
+        "view":{"type":"string","enum":["content","outline","body"],"description":"content (default) keeps ordinary history reads. outline returns bounded chronological entry rows, including compaction boundaries. Add view=outline to an archived result's index_min/call_id arguments. With select and content_pointer, outlines only that explicit source. body (requires call_id) returns that tool result's text as plain text, with grep/context, offset/limit (body lines) or byte_offset/byte_limit."},
         "select":{"type":"string","description":"Session-bound h1 entry ID from a history outline. Reads exactly this projected entry and rejects changed content or call_id. Keep the same call_id used for discovery. Cannot combine index ranges, filters or entry_index."},
         "content_pointer":{"type":"string","description":"Exact JSON Pointer in the selected entry AFTER call_id projection, e.g. /content or /results/0/output/content/0/text. Strings are original text; other values are explicitly serialized JSON. No tool envelope is automatically unwrapped. Requires select."},
         "section":{"type":"string","description":"Section/symbol ID, qualified name or JSON Pointer within content_pointer. Obtain IDs with view=outline, select and content_pointer. byte_offset then addresses bytes within this selected section. Requires select and content_pointer; omit view=outline."},
         "language":{"type":"string","description":"Embedded source format hint: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed. Without a hint, JSON values stay JSON and text detection is conservative. Requires select and content_pointer."},
-        "offset":{"type":"integer","minimum":1,"description":"One-based structural outline row offset. Requires view=outline, select and content_pointer. Follow continuation with the same max_depth."},
+        "offset":{"type":"integer","minimum":1,"description":"With view=body, the first body line to read or search (default 1). Otherwise a one-based structural outline row offset: requires view=outline, select and content_pointer; follow continuation with the same max_depth."},
         "max_depth":{"type":"integer","minimum":1,"description":"Maximum embedded outline depth, default 3. Requires view=outline, select and content_pointer. Follow expansion to discover deeper entries."}
     }).as_object().cloned().unwrap_or_default()
 }
@@ -61,7 +62,7 @@ impl HistoryNavigation {
             navigation.view.as_deref(),
             None | Some("content" | "outline")
         ) {
-            return Err("view must be content or outline".into());
+            return Err("view must be content, outline or body".into());
         }
         if navigation.select.is_some() {
             navigation.byte_offset = arguments
@@ -180,16 +181,8 @@ impl HistoryNavigation {
         &self,
         window: LoadedWindow,
         read: &ResolvedRead,
-        session: &str,
-        call_id: Option<&str>,
-        structured: bool,
+        context: &NavigationContext<'_>,
     ) -> Result<Value, String> {
-        let context = NavigationContext {
-            session,
-            call_id,
-            budget: read.max_output_bytes,
-            structured,
-        };
         match (window, &read.mode) {
             (
                 LoadedWindow::Sequential {
@@ -198,7 +191,7 @@ impl HistoryNavigation {
                     scanned_through,
                 },
                 ReadMode::Sequential(sequence),
-            ) => chronology::page(&entries, capped, scanned_through, sequence, &context),
+            ) => chronology::page(&entries, capped, scanned_through, sequence, context),
             (
                 LoadedWindow::Continuation { entries },
                 ReadMode::Continuation { entry_index, .. },
@@ -210,14 +203,14 @@ impl HistoryNavigation {
                     .ok_or_else(|| {
                         format!("entry {entry_index} is not present in this session log")
                     })?;
-                let id = history_entry_id(*entry_index, entry, &context)?;
+                let id = history_entry_id(*entry_index, entry, context)?;
                 if self.select.as_ref().is_some_and(|selected| selected != &id) {
                     return Err("Stale or foreign history ID: session, entry, call_id projection or navigation version changed; request a new outline".into());
                 }
                 if self.is_outline() && self.content_pointer.is_none() {
-                    return chronology::one(*entry_index, entry, &context);
+                    return chronology::one(*entry_index, entry, context);
                 }
-                self.source_page(*entry_index, entry, &id, &context).await
+                self.source_page(*entry_index, entry, &id, context).await
             }
             _ => Err("history navigation window does not match request".into()),
         }
@@ -234,28 +227,49 @@ fn has_selection_filters(options: &ReadOptions) -> bool {
         || options.text_regex.is_some()
 }
 
-struct NavigationContext<'a> {
+pub(super) struct NavigationContext<'a> {
     session: &'a str,
     call_id: Option<&'a str>,
+    /// Bytes the response may take: `limits.applied`.
     budget: usize,
+    limits: &'a HistoryBudget,
     structured: bool,
 }
 
-impl NavigationContext<'_> {
+impl<'a> NavigationContext<'a> {
+    /// What a navigation page is fitted to and labelled with.
+    pub(super) fn new(
+        session: &'a str,
+        call_id: Option<&'a str>,
+        limits: &'a HistoryBudget,
+        structured: bool,
+    ) -> Self {
+        Self {
+            session,
+            call_id,
+            budget: limits.applied,
+            limits,
+            structured,
+        }
+    }
+
+    /// Whether `value` fits once returned, with the `budget` field the
+    /// caller adds when the headroom clamp lowered the budget.
     fn fits(&self, value: &Value) -> bool {
-        crate::tool::session_json_output(value.clone(), self.structured)
-            .value
-            .to_string()
-            .len()
-            <= self.budget
+        self.limits
+            .fits(&self.limits.annotate(value.clone()), self.structured)
     }
 
     fn require_fit(&self, value: Value) -> Result<Value, String> {
         if self.fits(&value) {
             Ok(value)
         } else {
-            Err("history navigation metadata or one outline row exceeds max_output_bytes; increase the budget".into())
+            Err(self.too_small("history navigation metadata or one outline row"))
         }
+    }
+
+    fn too_small(&self, what: &str) -> String {
+        self.limits.too_small(what, ReadKind::Navigation)
     }
 }
 

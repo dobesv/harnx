@@ -1,7 +1,22 @@
 use super::*;
 
 const DATA_URL: &str = "data:image/png;base64,AQIDBA==";
-const OMITTED_OUTPUT: &str = r#"<tool_result name="edit" status="completed" output="omitted"/>"#;
+/// The stub a shrunk result leaves: its size (`bytes`) depends on the output,
+/// so match the handles and the omitted marker around it.
+const OMITTED_OUTPUT_START: &str =
+    r#"<tool_result name="edit" status="completed" call_id="dropped-call" bytes=""#;
+const OMITTED_OUTPUT_END: &str = r#"" output="omitted"/>"#;
+
+fn has_omitted_output(transcript: &str) -> bool {
+    transcript
+        .split_once(OMITTED_OUTPUT_START)
+        .is_some_and(|(_, rest)| {
+            rest.split_once(OMITTED_OUTPUT_END)
+                .is_some_and(|(bytes, _)| {
+                    !bytes.is_empty() && bytes.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+}
 
 fn budgeted_session(stream: bool) -> (GlobalConfig, Arc<CaptureLog>, Vec<Message>) {
     let output = format!(
@@ -50,7 +65,7 @@ fn assert_dropped_complement(transcript: &str) {
     for dropped in [
         "archived question",
         "archived answer",
-        "<tool_call name=\"edit\">",
+        "<tool_call name=\"edit\" call_id=\"dropped-call\">",
     ] {
         assert!(
             summarized.contains(dropped),
@@ -60,7 +75,7 @@ fn assert_dropped_complement(transcript: &str) {
     // The summarizer sees what is replayed, without tool arguments or results.
     for replayed in [
         "remove hex",
-        "<tool_call name=\"edit\"/>",
+        "<tool_call name=\"edit\" call_id=\"edit-1\"/>",
         "hex removed and verified",
     ] {
         assert!(
@@ -111,7 +126,7 @@ async fn compaction_budgets_sanitized_complement_without_changing_kept_set() {
         let _guard = TestStateGuard::new(Some(client.clone())).await;
         Config::compact_session(&config).await.unwrap();
         let transcript = assert_sanitized_request(&client);
-        assert!(transcript.contains(OMITTED_OUTPUT), "{transcript}");
+        assert!(has_omitted_output(&transcript), "{transcript}");
         assert_retention_and_reload(&config, &log, &expected);
     }
 }
@@ -124,6 +139,6 @@ async fn compaction_sanitizes_dropped_output_before_budget_reduction_is_needed()
     Config::compact_session(&config).await.unwrap();
     let transcript = assert_sanitized_request(&client);
     assert!(transcript.contains("dropped head [image/png data: 4 bytes]"));
-    assert!(!transcript.contains(OMITTED_OUTPUT));
+    assert!(!has_omitted_output(&transcript), "{transcript}");
     assert_retention_and_reload(&config, &log, &expected);
 }

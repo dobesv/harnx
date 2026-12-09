@@ -60,7 +60,11 @@ impl HistoryNavigation {
             base["call_id"] = call_id.into();
         }
         let mut args = selection_arguments(id, context.call_id);
-        args["max_output_bytes"] = context.budget.into();
+        // The caller's own budget, never the clamped one: the next read gets
+        // its own headroom clamp.
+        if let Some(supplied) = context.limits.supplied {
+            args["max_output_bytes"] = supplied.into();
+        }
         if let Some(pointer) = &self.content_pointer {
             args["content_pointer"] = pointer.clone().into();
         }
@@ -144,7 +148,7 @@ impl HistoryNavigation {
                 },
                 true,
             )
-            .map_err(navigation_error)?;
+            .map_err(|error| outline_error(error, context))?;
             // Cache accounting is private to this adapter, not navigation data.
             if let Some(fields) = outline.fields.as_object_mut() {
                 fields.shift_remove("cache_hit");
@@ -158,15 +162,7 @@ impl HistoryNavigation {
             } else {
                 next
             };
-            if let Some(next_depth) = index
-                .entries
-                .iter()
-                .filter(|e| e.depth > depth)
-                .map(|e| e.depth)
-                .min()
-            {
-                let mut expansion = args.clone();
-                expansion["max_depth"] = next_depth.into();
+            if let Some(expansion) = expansion(index, depth, &args) {
                 page["expansion"] = expansion;
             }
             page["outline"] = outline.fields;
@@ -175,8 +171,34 @@ impl HistoryNavigation {
             }
             limit /= 2;
         }
-        Err("One structural outline row with provenance exceeds max_output_bytes; increase the budget".into())
+        Err(context.too_small("One structural outline row with provenance"))
     }
+}
+
+/// The navigation error for an outline page. The budget may be the
+/// headroom clamp, which the caller can't raise, so one row too large for
+/// it gets the clamp-aware advice.
+fn outline_error(error: NavigationError, context: &NavigationContext<'_>) -> String {
+    match error {
+        NavigationError::Content(message) if message == navigation::OUTLINE_ENTRY_TOO_LARGE => {
+            context.too_small("One structural outline row with provenance")
+        }
+        error => navigation_error(error),
+    }
+}
+
+/// The arguments that show the next depth below `depth`, if any entry is
+/// deeper.
+fn expansion(index: &Index, depth: usize, args: &Value) -> Option<Value> {
+    let next_depth = index
+        .entries
+        .iter()
+        .filter(|e| e.depth > depth)
+        .map(|e| e.depth)
+        .min()?;
+    let mut expansion = args.clone();
+    expansion["max_depth"] = next_depth.into();
+    Some(expansion)
 }
 
 async fn parse(format: Format, source: String) -> Result<Arc<Index>, String> {
@@ -253,10 +275,9 @@ impl SelectedHistoryText<'_> {
                 high = mid - 1;
             }
         }
-        let page = best
-            .ok_or("history navigation metadata exceeds max_output_bytes; increase the budget")?;
+        let page = best.ok_or_else(|| context.too_small("history navigation metadata"))?;
         if page["text"] == "" && start < source.len() {
-            return Err("No selected content fits max_output_bytes; increase the budget".into());
+            return Err(context.too_small("No selected content"));
         }
         Ok(page)
     }

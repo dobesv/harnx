@@ -63,3 +63,34 @@ fn noncanonical_ids_and_invalid_pointer_escapes_fail_before_storage_reads() {
         assert!(HistoryRead::parse(json!({"select":id,"content_pointer":pointer})).is_err());
     }
 }
+
+/// An embedded outline row too big for the clamped 4 KiB budget gets the
+/// clamp's advice (narrow the read), not "increase the byte budget".
+#[tokio::test]
+async fn an_outline_row_over_the_clamp_says_to_narrow_the_read() {
+    // JSON escapes each U+0001 as six bytes, so this key's row is ~6 KB.
+    let key = "\u{1}".repeat(1_000);
+    let entries = vec![message(&json!({ key: 1, "small": 2 }).to_string())];
+    let past = Some(crate::session_history::budget::ContextHeadroom {
+        threshold_tokens: 150_000,
+        used_tokens: 400_000,
+    });
+    let id = discovered_id(&entries, None).await;
+    for structured in [false, true] {
+        let args = json!({"view":"outline","select":id,"content_pointer":"/content","offset":2});
+        let mut request = HistoryRead::parse(args).unwrap();
+        request.limit_to_headroom(past);
+        let loaded = vec![(1, entries[0].clone())];
+        let window = match request.resolved().mode {
+            ReadMode::Sequential(_) => LoadedWindow::Sequential {
+                entries: loaded,
+                capped: false,
+                scanned_through: Some(1),
+            },
+            ReadMode::Continuation { .. } => LoadedWindow::Continuation { entries: loaded },
+        };
+        let error = request.render(window, "own", structured).await.unwrap_err();
+        assert!(error.contains("compaction threshold"), "{error}");
+        assert!(!error.contains("increase the byte budget"), "{error}");
+    }
+}

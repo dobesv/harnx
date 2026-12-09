@@ -81,6 +81,24 @@ assistant prose and calls, so an `AssistantText` backfill in `assign_live_log_se
 one round share a single `LogSeqAssigned` seq. Break either mapping and tool rounds get
 `seq: None`, which silently disables TUI delete/edit/rewind on those rows.
 
+Tool-round pairing across replay and legacy id-less body lookups
+(`session_history/body.rs::Lookup`) shares `config/session/replay/ordering.rs`
+(`Ordering` + `classify`) rather than duplicating round-boundary rules. Two
+invariants apply when consuming `Ordering`:
+- `RowKind::Clear` drops any pending round and emits `Action::Clear`, not
+  `Action::Round`, so callers tracking an open round across `Action::Round` must
+  reset on `Action::Clear` (`Lookup::pair` does this).
+- `Ordering::new(ignore_system)` skips `MessageRole::System` only when
+  `!session.agent_instructions.is_empty()` (`config/session/replay.rs`), keeping
+  an open round alive across a system row (such as a runtime note); pass the
+  active session's setting rather than defaulting to `false`.
+
+Calls without a durable `ToolResults` entry replay as synthetic `{"error": ...}`
+placeholders (`is_synthetic_tool_result` in `config/session/replay.rs`). They exist
+only in reconstructed `Session.messages`, so `compaction/transcript.rs` omits
+`call_id` on them even though `tool_status` renders them `status="completed"`
+because they carry no `isError` field.
+
 Session identity is `(agent, local_id)` within a cluster. Use `Session::storage_key()`,
 `NatsSession::storage_key()`, or `SessionInitializer::session_key(local_id)` for all
 broker storage, control, execution, and parent references. Internal protocol fields

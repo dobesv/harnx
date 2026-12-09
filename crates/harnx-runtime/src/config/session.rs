@@ -6,11 +6,11 @@ pub(crate) use replay::load_from_log_for_test;
 use replay::LOST_TOOL_RESPONSE_ERROR;
 pub(crate) use replay::PENDING_TOOL_RESPONSE_ERROR;
 pub use replay::{
-    is_pending_tool_result, replay_log_entries_for_external, replay_nats_entries_into_session,
-    INTERRUPTED_TOOL_RESPONSE_ERROR, RUNTIME_NOTE_PREFIX,
+    is_pending_tool_result, is_synthetic_tool_result, replay_log_entries_for_external,
+    replay_nats_entries_into_session, INTERRUPTED_TOOL_RESPONSE_ERROR, RUNTIME_NOTE_PREFIX,
 };
 
-mod earlier_results;
+pub(crate) mod earlier_results;
 mod input_append;
 pub(crate) use input_append::prepare_input;
 use input_append::{append_session_message, begin_turn};
@@ -2616,7 +2616,9 @@ type: clear
             "{listed}"
         );
         assert!(
-            listed.contains(r#"read with {"index_min":6,"limit":2,"call_id":"call-1"}"#),
+            listed.contains(
+                r#"search with {"call_id":"call-1","index_min":6,"view":"body","grep":"<regex>"}, or bounded read of the call and result with {"index_min":6,"limit":2,"call_id":"call-1"}"#
+            ),
             "{listed}"
         );
         // The same archive gives the same text, so the prompt cache holds.

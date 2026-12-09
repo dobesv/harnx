@@ -37,14 +37,14 @@ tagged by speaker:
 <earlier_summary>…previous compaction summary…</earlier_summary>
 <user>…</user>
 <assistant>…</assistant>
-<tool_call name="bash_exec">{"command":"…"}</tool_call>
-<tool_result name="bash_exec" status="completed">…</tool_result>
+<tool_call name="bash_exec" call_id="call_01">{"command":"…"}</tool_call>
+<tool_result name="bash_exec" status="completed" call_id="call_01" bytes="1234">…</tool_result>
 <runtime_note>…</runtime_note>
 </transcript>
 
 <kept_after_summary>
 <user>…latest prompt…</user>
-<tool_call name="bash_exec"/>
+<tool_call name="bash_exec" call_id="call_02"/>
 </kept_after_summary>
 ```
 
@@ -74,6 +74,42 @@ every compaction. Results may still be shortened, so a prompt cannot recover
 missing details; it should identify consequential gaps instead of inventing
 them. The built-in fallback used without a configured `compaction_agent` is
 separate and asks for a concise summary scaled to the state worth keeping.
+
+Typed `<tool_call>` and `<tool_result>` elements carry a `call_id` attribute when
+the call has a usable id (letters, digits and `_ . : @ -`, up to 200 characters)
+— for `<tool_result>`, only when the result also has a durable log entry, so
+synthetic placeholders for lost or pending results omit `call_id`. A typed
+`<tool_result>` also carries `bytes`, the size of the result body that
+`harnx_agent_session_history_read` returns for it. Every compaction prompt
+(the built-in one, the `coding` and `pantheon` prompts and `example-compaction-agent`)
+asks for a "Sources worth reloading" section:
+
+- at most 15 entries, one line each: what the source is (URL or path, with the
+  revision, commit or version when known), what it established, and its `call_id`,
+  plus its log entry index when an earlier summary or history read gave one (the
+  transcript itself doesn't show entry indexes);
+- each `call_id` copied exactly from a `<tool_result call_id="…">` attribute in the
+  transcript or from the same section of the earlier summary, never from the bare
+  `<tool_call>` tags of `<kept_after_summary>`; a source without an id is listed
+  without one, and ids are never invented;
+- entries from the earlier summary carried forward, with duplicates merged and
+  entries the remaining work no longer needs dropped, so the cap holds across
+  repeated compactions; the section is left out when nothing qualifies;
+- an opening line saying a source can be reread with
+  `harnx_agent_session_history_read` and
+  `{"call_id": "<id>", "view": "body", "grep": "<regex>"}`; that a
+  `status: "scanning"` response, or a text-only one saying "the scan stopped" and
+  giving arguments to "continue scanning with", means to repeat the call with the
+  arguments it gives; and that, because a `call_id` can repeat in one log, a source
+  with a listed entry is reread with that entry as `index_min`, checking that the
+  reply's `entry_index` (or "entry N" header) names it.
+
+The researcher prompt words this for research: URLs and documentation versions,
+what question each source answered, primary sources over pages that only link
+to them, and two fetches of one URL kept as separate entries, each with its own
+`call_id`, when they returned different content. Harnx doesn't check the ids a
+summary writes; a wrong one makes the history tool report that it found no
+result with that id.
 
 When evaluating prompt changes, use transcripts with an earlier summary, a
 partially completed plan, changed files, a failed check, and a later user
