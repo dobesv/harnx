@@ -196,6 +196,42 @@ args:
   - status
 ```
 
+### Bounding Large Results (output policy flags)
+
+`harnx-mcp-bridge`, `harnx-mcp-remote` (shared, native and `--mcp-stdio` modes), `harnx-openapi-tools`, and `harnx-fetch-tools` accept five output-policy flags to bound oversized results and retain originals in session attachments. By default `harnx-mcp-bridge`, `harnx-mcp-remote` and `harnx-fetch-tools` cap each tool result at 131,072 bytes (128 KiB) of compact serialized JSON, while `harnx-openapi-tools` defaults to its inline reply ceiling (120 KiB, lower with `--host-payload-limit`) and clamps all caps to it.
+
+When a result exceeds its cap during a harnx session, the full original is stored as a session attachment and the preview names its `cid:media:` URL. For JSON, NDJSON, YAML, Markdown and mixed prose with line-start JSON, the preview is a structural outline whose rows carry IDs and paths that `attachment_read` accepts as `select`; other text gets a head/tail preview. The tool's own success or `isError` status is kept.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--max-result-bytes <N>` | `131072` (`122880` for OpenAPI; env `HARNX_MCP_MAX_RESULT_BYTES` in bridge/remote) | Byte cap per result, at least 1,024. The CLI flag wins over the environment variable. |
+| `--result-shape <SHAPE>` | `auto` | How oversized text is read: `auto` (detect), `json`, `ndjson`, `markdown`, `text` or `raw`. Sets the stored MIME type and the preview kind. |
+| `--no-retain-result` | retain | Don't store originals; previews say "original not retained". |
+| `--no-result-outline` | outline | Use head/tail previews instead of structural outlines. |
+| `--tool-result-policy <GLOB>=<KEY>:<VALUE>,...` | none | Per-tool override with keys `max_bytes`, `shape`, `retain` and `outline`. Repeatable; the first matching glob wins, and unset keys inherit the flags above. |
+
+- **Matching and per-binary rules**: In `harnx-mcp-bridge` and `harnx-mcp-remote`, globs match the same exposed tool names as `--enable-tool` (raw tool names), and the policy runs after `--tool-result-patch` (and credential redaction in `harnx-mcp-remote`); both binaries log the effective policy at startup. In `harnx-openapi-tools`, globs match operation tool names (without `<server>_`), and `max_bytes` is clamped to the reply limit. In `harnx-fetch-tools`, globs match tool names such as `fetch_json`, and the policy applies only to model-facing calls that pass none of `max_length`, `start_index`, `head_lines`, `tail_lines`, or `max_output_bytes`. Output policies never change tool schemas or add arguments.
+- **No-retention fallback**: Without a trusted calling session, in `--mcp-stdio` / `--mcp-http` mode, during `harnx-mcp-bridge --call-tool`, or when attachment storage fails, nothing is stored: the bounded preview says "original not retained" and keeps the tool's status. Re-run side-effecting tools with care, since the call already happened.
+- **User-only content**: Content blocks whose `annotations.audience` names `user` but not `assistant`, and A2UI surfaces whose audience names `user`, are never previewed or retained, since the model sees the preview and can read the attachment. Such a block that is oversized on its own sends the result to the whole-result summary, which leaves these blocks out of its preview and retained copy; a small one beside an oversized part stays in the result unchanged.
+- **Outline limits**: Inputs over 4 MiB or taking more than 2 seconds to parse fall back to head/tail previews. YAML past 10,000 outline entries only selects indexed rows, whereas JSON, NDJSON and mixed text still resolve any JSON Pointer. Mid-line JSON after prose and unfenced JSON inside Markdown are not segmented.
+
+Example in `tool_servers/<name>.yaml`:
+
+```yaml
+command: harnx-mcp-remote
+args:
+  - --url
+  - https://mcp.example.com/mcp
+  - --name
+  - example
+  - --max-result-bytes
+  - "65536"
+  - --tool-result-policy
+  - "search_*=shape:json,max_bytes:16384"
+  - --tool-result-policy
+  - "export_*=retain:false"
+```
+
 ### Patching MCP Messages (`--tools-list-patch`, `--tool-call-patch`, `--tool-result-patch`)
 
 `harnx-mcp-bridge` (serving, `--list-tools`, and `--call-tool`) and `harnx-mcp-remote` (shared NATS, native NATS and stdio proxy modes) accept three repeatable CLI flags that rewrite MCP tool messages with [jaq](https://github.com/01mf02/jaq) expressions:

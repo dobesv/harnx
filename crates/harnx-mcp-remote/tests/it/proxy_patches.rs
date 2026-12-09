@@ -242,3 +242,58 @@ async fn proxy_invalid_patch_expression_exits_before_connecting() -> Result<()> 
     server.shutdown().await;
     Ok(())
 }
+
+/// `--mcp-stdio` applies the output policy after the result patch, with no
+/// storage: an oversized result comes back bounded and marked "original not
+/// retained", and an upstream `isError` survives bounding.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_bounds_oversized_results_after_the_result_patch() -> Result<()> {
+    let server = spawn_http_test_server(None, false).await?;
+    let url = server.url();
+    let args = [
+        "--mcp-stdio",
+        "--url",
+        &url,
+        "--max-result-bytes",
+        "1024",
+        "--tool-call-patch",
+        ".arguments.subId = .arguments.q",
+        // Grow the result past the limit, and mark it failed when asked.
+        "--tool-result-patch",
+        r#"(.content[0].text | endswith("fail")) as $fail | .content[0].text = ("x" * 3000) | if $fail then .isError = true else . end"#,
+    ]
+    .map(str::to_owned);
+    // The command line wins over the environment.
+    let (proxy, _methods, stderr) =
+        spawn_proxy_client_env(&args, &[("HARNX_MCP_MAX_RESULT_BYTES", "65536")]).await?;
+    for (q, failed) in [("ok", false), ("fail", true)] {
+        let result = proxy
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("lookup").with_arguments(tool_args(json!({ "q": q }))),
+            )
+            .await?;
+        let value = serde_json::to_value(&result)?;
+        assert!(serde_json::to_vec(&value)?.len() <= 1024, "{value}");
+        assert_eq!(result.is_error == Some(true), failed, "{value}");
+        let text = text_content(&result);
+        assert!(
+            text.contains("exceeded the 1024-byte result limit"),
+            "{text}"
+        );
+        assert!(text.contains("original not retained"), "{text}");
+        assert!(!text.contains("cid:"), "{text}");
+    }
+
+    assert!(
+        stderr
+            .text()
+            .contains("tool result output policy: max_bytes=1024"),
+        "{}",
+        stderr.text()
+    );
+
+    proxy.cancel().await?;
+    server.shutdown().await;
+    Ok(())
+}

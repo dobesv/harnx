@@ -92,6 +92,14 @@ one compact JSON line, so it pipes into `jq`. A direct model call keeps the
 runtime prefixes the `grep` server name onto the raw `grep_query` tool).
 Errors keep their text form and exit status in every format.
 
+A result is limited to 131072 bytes, measured as compact serialized JSON. The
+report keeps at most 10 hits with short snippets, so only unusually long
+repository names or paths reach that limit. A larger report comes back as a
+successful text result with the start and end of the pretty-printed report and
+a notice suggesting a narrower query (`repo`, `path` or `language` filters, or a
+more specific pattern). Nothing is stored, so the omitted middle can't be read
+back. Reports within the limit are unchanged.
+
 The document has two shapes: hits carry `results_by_repository`, and a
 no-results (404) response carries `summary.message` and an empty `results`
 array. `harnx:script_output` and `harnx:output_schema` in the tool listing

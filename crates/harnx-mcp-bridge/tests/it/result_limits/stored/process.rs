@@ -12,13 +12,26 @@ pub(super) fn start(
     scope: &ServerScope,
     script: &Path,
 ) -> Result<tokio::process::Child> {
+    start_with(url, scope, script, &["--max-result-bytes", "2048"])
+}
+
+/// Starts the bridge binary serving over NATS with `flags` before `--`.
+/// `HARNX_MCP_MAX_RESULT_BYTES=4096` is always set, so flags must win over it.
+pub(super) fn start_with(
+    url: &str,
+    scope: &ServerScope,
+    script: &Path,
+    flags: &[&str],
+) -> Result<tokio::process::Child> {
     let binary = Path::new(env!("CARGO_BIN_EXE_harnx-mcp-bridge"))
         .parent()
         .unwrap()
         .join("harnx-mock-mcp");
     Ok(
         tokio::process::Command::new(env!("CARGO_BIN_EXE_harnx-mcp-bridge"))
-            .args(["--name", "limits", "--max-result-bytes", "2048", "--"])
+            .args(["--name", "limits"])
+            .args(flags)
+            .arg("--")
             .arg(binary)
             .arg("--script")
             .arg(script)

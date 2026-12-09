@@ -125,7 +125,7 @@ impl JsonSchema for ReadExecLogParams {
                 ("stream", "'stdout' or 'stderr'.", stream),
                 ("view", "content (default) or outline of retained log text", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["content","outline",null]})),
                 ("select", "Read original retained source by outline ID or qualified section/symbol/data path", generator.subschema_for::<Option<String>>()),
-                ("language", "Parser hint: markdown, rust, typescript, tsx, python, json or yaml", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["markdown","rust","typescript","tsx","python","json","yaml",null]})),
+                ("language", "Parser hint: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["markdown","rust","typescript","tsx","python","json","yaml","ndjson","mixed",null]})),
                 ("max_depth", "Outline nesting depth", generator.subschema_for::<Option<usize>>()),
                 ("byte_offset", "Continue within selected original source at this UTF-8 byte offset", generator.subschema_for::<Option<usize>>()),
                 ("on_overflow", "Model overflow: auto (default), head_tail or outline", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),

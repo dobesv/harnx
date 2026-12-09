@@ -3,7 +3,6 @@ use super::{invalid_params, ReadFileParams};
 use crate::script_result::ResultStyle;
 use harnx_core::safety::{TruncateOpts, DEFAULT_MAX_LINES};
 use harnx_structure::overflow::{self, OverflowMode, OverflowOutline};
-use harnx_structure::Format;
 use harnx_toolset_server::content::WithAudience;
 use rmcp::model::{CallToolResult, ContentBlock, ErrorData, Role};
 use serde_json::json;
@@ -65,12 +64,12 @@ pub(super) async fn read(
     if !would_overflow(source, params, &opts) {
         return None;
     }
-    let known = params
-        .language
-        .as_deref()
-        .and_then(overflow::named_format)
-        .or_else(|| Format::for_path(path).ok());
-    let outline = OverflowOutline::prepare(source, known).await;
+    let hint = harnx_structure::FormatHint {
+        language: params.language.as_deref(),
+        mime: None,
+        path: Some(path),
+    };
+    let outline = OverflowOutline::prepare_hint(source, &hint).await;
     if let Some(outline) = outline {
         let common = json!({"path":params.path, "language":outline.index.format.name()});
         let result = outline.fit(opts.max_output_bytes, |page| {

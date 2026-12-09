@@ -256,7 +256,7 @@ keep the existing protocol/marker minimum. Exit status remains authoritative.
 Use `read_exec_log` with `execution_id`, `stream` and either `view: outline` or
 `select: <entry ID>` to navigate retained originals without rerunning a command.
 An explicit `language` hint supports Markdown, Rust, TypeScript/TSX, Python,
-JSON and YAML. Outline pages take `offset`, `limit` and `max_depth`; selected
+JSON, YAML, NDJSON and mixed (prose with line-start JSON). Outline pages take `offset`, `limit` and `max_depth`; selected
 source takes `offset`/`limit` or a relative `byte_offset` and `max_output_bytes`.
 `line_numbers` defaults to true for model calls and false for scripts.
 

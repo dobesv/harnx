@@ -1,7 +1,7 @@
 //! Optional overflow presentation. Storage and result-envelope construction stay
 //! with the caller, which supplies a real recovery route and the whole budget.
 use crate::navigation::{self, NavigationError, NavigationOptions, NavigationPage, OUTPUT_CAP};
-use crate::{Format, Index, IndexCache, MAX_SOURCE_BYTES};
+use crate::{resolve_format, Format, FormatHint, Index, IndexCache, MAX_SOURCE_BYTES};
 use harnx_core::safety::{sanitize_output_text, truncate_output, TruncateOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -77,66 +77,53 @@ pub fn diagnostic_tail(source: &str) -> String {
     )
 }
 
-mod detection;
-pub use detection::detect;
-
-pub fn mime_format(mime: &str) -> Option<Format> {
-    match mime.split(';').next()?.trim().to_ascii_lowercase().as_str() {
-        "text/markdown" | "text/x-markdown" => Some(Format::Markdown),
-        "application/json" | "text/json" => Some(Format::Json),
-        "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml" => {
-            Some(Format::Yaml)
-        }
-        "text/rust" | "text/x-rust" | "application/x-rust" => Some(Format::Rust),
-        "text/typescript" | "application/typescript" | "text/x-typescript" => {
-            Some(Format::TypeScript)
-        }
-        "text/tsx" => Some(Format::Tsx),
-        "text/x-python" | "text/python" | "application/x-python" => Some(Format::Python),
-        _ => None,
-    }
-}
-
-pub fn named_format(name: &str) -> Option<Format> {
-    match name.to_ascii_lowercase().as_str() {
-        "markdown" => Some(Format::Markdown),
-        "rust" => Some(Format::Rust),
-        "typescript" => Some(Format::TypeScript),
-        "tsx" => Some(Format::Tsx),
-        "python" => Some(Format::Python),
-        "json" => Some(Format::Json),
-        "yaml" => Some(Format::Yaml),
-        _ => None,
-    }
-}
+pub use crate::resolve::{detect, mime_format, named_format};
 
 /// Parsing runs off the async worker. Every caller still resolves/authorizes
 /// the original bytes on every call; this cache contains syntax metadata only.
 pub async fn index(format: Format, source: String) -> Result<Arc<Index>, NavigationError> {
+    check_source(&source)?;
+    tokio::task::spawn_blocking(move || cached_parse(format, &source))
+        .await
+        .map_err(|e| NavigationError::Internal(format!("structural parser failed: {e}")))?
+}
+
+/// Synchronous form of [`index`] for callers already off the async worker.
+/// Parsing is bounded by the index's own time budget (about 2 seconds).
+pub fn index_blocking(format: Format, source: &str) -> Result<Arc<Index>, NavigationError> {
+    check_source(source)?;
+    cached_parse(format, source)
+}
+
+fn check_source(source: &str) -> Result<(), NavigationError> {
     if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
         return Err(NavigationError::Content(
             "Structural input exceeds 4 MiB or contains NUL bytes".into(),
         ));
     }
-    tokio::task::spawn_blocking(move || {
-        let snapshot = crate::snapshot(format, &source);
-        let cached = CACHE
-            .lock()
-            .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))?
-            .get(&snapshot);
-        if let Some(index) = cached {
-            return Ok(index);
-        }
-        let index =
-            Arc::new(crate::parse(format, &source, snapshot).map_err(NavigationError::Content)?);
-        CACHE
-            .lock()
-            .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))?
-            .insert(index.clone());
-        Ok(index)
-    })
-    .await
-    .map_err(|e| NavigationError::Internal(format!("structural parser failed: {e}")))?
+    Ok(())
+}
+
+fn cached_parse(format: Format, source: &str) -> Result<Arc<Index>, NavigationError> {
+    let snapshot = crate::snapshot(format, source);
+    let cached = cache()?.get(&snapshot);
+    cached.map_or_else(|| parse_into_cache(format, source, snapshot), Ok)
+}
+
+fn parse_into_cache(
+    format: Format,
+    source: &str,
+    snapshot: String,
+) -> Result<Arc<Index>, NavigationError> {
+    let index = Arc::new(crate::parse(format, source, snapshot).map_err(NavigationError::Content)?);
+    cache()?.insert(index.clone());
+    Ok(index)
+}
+
+fn cache() -> Result<std::sync::MutexGuard<'static, IndexCache>, NavigationError> {
+    CACHE
+        .lock()
+        .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))
 }
 
 /// An overflow candidate keeps no original bytes. The source must already have
@@ -146,17 +133,47 @@ pub struct OverflowOutline {
 }
 
 impl OverflowOutline {
+    /// Outline `source` when a known format (or, with `None`, content detection)
+    /// gives a complete, useful index. Same as [`Self::prepare_hint`] with only a
+    /// language.
     pub async fn prepare(source: &str, known: Option<Format>) -> Option<Self> {
+        let hint = FormatHint {
+            language: known.map(Format::name),
+            ..Default::default()
+        };
+        Self::prepare_hint(source, &hint).await
+    }
+
+    /// Resolve the format with [`resolve_format`] (the same resolver structural
+    /// reads use), then index off the async worker.
+    pub async fn prepare_hint(source: &str, hint: &FormatHint<'_>) -> Option<Self> {
+        let format = Self::format(source, hint)?;
+        Self::useful(index(format, source.to_owned()).await.ok()?)
+    }
+
+    /// Blocking form of [`Self::prepare_hint`].
+    pub fn prepare_blocking(source: &str, hint: &FormatHint<'_>) -> Option<Self> {
+        let format = Self::format(source, hint)?;
+        Self::useful(index_blocking(format, source).ok()?)
+    }
+
+    fn format(source: &str, hint: &FormatHint<'_>) -> Option<Format> {
         if source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
             return None;
         }
-        let format = known.or_else(|| detect(source))?;
-        let index = index(format, source.to_owned()).await.ok()?;
-        // Scalars, empty documents and malformed/mixed logs offer no useful navigation.
-        let useful = if format.is_data() {
-            index.entries.len() > 1
-        } else {
-            !index.entries.is_empty()
+        resolve_format(hint, source).ok().flatten()
+    }
+
+    fn useful(index: Arc<Index>) -> Option<Self> {
+        // Scalars, empty documents, malformed logs and prose without any JSON
+        // segment offer no useful navigation.
+        let useful = match index.format {
+            Format::Mixed => index
+                .entries
+                .iter()
+                .any(|entry| entry.depth == 2 && entry.kind != "text"),
+            format if format.is_data() => index.entries.len() > 1,
+            _ => !index.entries.is_empty(),
         };
         (index.complete && useful).then_some(Self { index })
     }
@@ -301,6 +318,9 @@ fn recovery_json(value: &Value) -> String {
     }
     escaped
 }
+
+mod preview;
+pub use preview::{preview, Recovery};
 
 #[cfg(test)]
 mod tests;

@@ -51,9 +51,18 @@ impl MixedParts {
             result["content"][4]["resource"]["_meta"],
             self.original["content"][4]["resource"]["_meta"]
         );
-        assert_eq!(
-            result["content"][5]["description"],
-            "Original resource: file:///blob"
+        let description = result["content"][5]["description"].as_str().unwrap();
+        assert!(
+            description.starts_with("Original resource: file:///blob. "),
+            "{description}"
+        );
+        // The description says how to read the binary original.
+        assert!(
+            description.contains(&format!(
+                "/attachments/{}",
+                result["content"][5]["uri"].as_str().unwrap()
+            )),
+            "{description}"
         );
     }
 

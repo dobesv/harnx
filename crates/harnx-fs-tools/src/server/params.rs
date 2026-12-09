@@ -128,7 +128,7 @@ impl JsonSchema for ReadFileParams {
             vec![
                 ("path", "Absolute path to the file to read. Prefer this tool over shell commands like sed, cat, head, tail for reading files. If the path is an image file (PNG/JPEG/GIF/WebP), it is returned as viewable image content.", path),
                 ("on_overflow", "Model-facing overflow policy: auto (default), head_tail or outline. Explicit selections disable auto; outline conflicts with them. Scripts keep source text.", on_overflow),
-                ("language", "Parser hint for outlines/overflow: markdown, rust, typescript, tsx, python, json or yaml. Also supports files with unknown extensions.", language),
+                ("language", "Parser hint for outlines/overflow: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed. Also supports files with unknown extensions.", language),
                 ("offset", "Start reading at this line number (1-indexed). Use to read a specific line range instead of `sed -n 'N,Mp'`.", offset),
                 ("limit", "Maximum number of lines to return from offset. Combine with offset to read a range.", limit),
                 ("tail", "Return only the last N lines of the file. Can be combined with offset to tail from a starting line (skip to offset, then take the last N lines after it).", tail),
@@ -137,7 +137,7 @@ impl JsonSchema for ReadFileParams {
                 ("tail_lines", "Return only the last N lines. Prefer this over piping through tail.", tail_lines),
                 ("max_output_bytes", "Truncate output to at most this many bytes.", max_output_bytes),
                 ("line_numbers", "Prefix each line with its number. Defaults to true, and to false when called from a bash script.", line_numbers),
-                ("view", "content (default) or outline for Markdown, Rust, TypeScript/TSX, Python, JSON, YAML. Outline offset/limit page entries.", view),
+                ("view", "content (default) or outline for Markdown, Rust, TypeScript/TSX, Python, JSON, YAML, NDJSON or mixed prose/JSON. Outline offset/limit page entries.", view),
                 ("select", "Read a section/definition by outline ID, qualified path or unique name. JSON/YAML use exact JSON Pointers: /key/0; YAML starts with /document_index. Empty string selects root. Escape ~ as ~0 and / as ~1; IDs disambiguate duplicate keys.", select),
                 ("max_depth", "Outline hierarchy depth, starting at 1. Omitted means all depths.", max_depth),
                 ("byte_offset", "Continue selected source at this UTF-8 byte offset, as reported by a truncated selection.", byte_offset),

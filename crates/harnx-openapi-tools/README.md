@@ -246,13 +246,34 @@ Defaults are sized for a stock `1 MiB` NATS broker (allowing `16 KiB` for invoca
 | Encoded HTTP request body | `256 KiB` | Applies after JSON/form/multipart/base64 encoding |
 | HTTP headers | `16 KiB`, `96` headers | Applies to request and response headers |
 | Request target | `16 KiB` | URL path and query bytes |
-| Inline reply ceiling | `120 KiB` | Accounts for compact + pretty JSON, `content` text + `structuredContent` duplication, and JSON escaping |
+| Inline reply ceiling | `120 KiB` | Accounts for compact + pretty JSON, `content` text + `structuredContent` duplication, and JSON escaping. Larger successful results become previews (see [Oversized results](#oversized-results)) |
 | Raw `text/*` response download | `60 KiB` | `reply_limit / 2`, capped at `256 KiB` |
 | Raw binary response download | `45 KiB` | `reply_limit / 8 * 3`, capped at `256 KiB` (base64 expands 3:4 across two copies) |
-| Raw JSON response download | `256 KiB` | Final 4-field envelope must still pass the `120 KiB` inline reply check |
+| Raw JSON response download | `256 KiB` | Larger bodies fail with `limit_exceeded`; a downloaded result over the reply ceiling becomes a preview |
 | Timeouts | `30s` HTTP, `60s` dispatch | `10s` connect timeout; advertised `timeout_secs` is `65s` |
 
-Because serialized bytes include JSON escaping, base64 expansion, and MCP text + `structuredContent` duplication, a request or response can hit `limit_exceeded` before reaching the `256 KiB` raw body ceiling. Over-limit calls fail cleanly with `limit_exceeded` instead of silently truncating payloads. Pass `--host-payload-limit <BYTES>` (or `DispatchLimits::with_host_payload_limit` in Rust) to tighten request and reply budgets for brokers or journal caps below `1 MiB`.
+Because serialized bytes include JSON escaping, base64 expansion, and MCP text + `structuredContent` duplication, a request can hit `limit_exceeded` before reaching the `256 KiB` raw body ceiling. Response bodies over their download limit still fail with `limit_exceeded`; nothing is truncated on the way in. Pass `--host-payload-limit <BYTES>` (or `DispatchLimits::with_host_payload_limit` in Rust) to tighten request and reply budgets for brokers or journal caps below `1 MiB`.
+
+### Oversized results
+
+A successful response that downloads within its limit but whose result is too large to return inline no longer fails. The server checks every shape a caller can receive (pretty JSON text, and compact text plus `structuredContent` for structured MCP callers); if any is over the tool's cap, every caller gets a text-only preview instead, with no `structuredContent`. Results that fit every shape are returned unchanged.
+
+The preview is a structural outline of the result (or a head/tail excerpt) with a notice. When the server is hosted over NATS and the call has a trusted invoking session, the full result is kept as a session attachment and the notice links it as a `cid:media:` URL. The stored original is the pretty-printed JSON of the sanitized result envelope (`status`, `headers`, `body_encoding`, `body`), the same text a caller without structured results would have seen; read parts of it back with `attachment_read` (`view=outline`, `select=/body/...`, `grep`). Over MCP stdio or HTTP, or without a session, the preview says the original was not retained. Either way the call succeeds and runs the API request once.
+
+| Flag | Meaning |
+|---|---|
+| `--max-result-bytes <BYTES>` | Cap per result, at least `1024`. Defaults to the reply limit (`120 KiB`, lower with `--host-payload-limit`) and is clamped to it |
+| `--result-shape <SHAPE>` | `auto` (default), `json`, `ndjson`, `markdown`, `text` or `raw` |
+| `--no-retain-result` | Don't store the full result as an attachment |
+| `--no-result-outline` | Head/tail previews instead of structural outlines |
+| `--tool-result-policy <GLOB=KEY:VALUE,...>` | Per-tool override; the glob matches operation tool names (as `--list-tools` prints them, without the `<server>_` prefix harnx adds). Keys `max_bytes`, `shape`, `retain`, `outline`. Repeatable; the first match wins; `max_bytes` is clamped like `--max-result-bytes` |
+
+```sh
+harnx-openapi-tools --spec jira.json --base-url https://example.atlassian.net \
+  --max-result-bytes 65536 \
+  --tool-result-policy 'search*=max_bytes:32768' \
+  --tool-result-policy 'getAttachment*=shape:raw,retain:false'
+```
 
 ## Display templates (`x-harnx-call-template`, `x-harnx-result-template`)
 

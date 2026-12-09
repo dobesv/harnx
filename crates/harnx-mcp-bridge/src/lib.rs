@@ -14,6 +14,7 @@ pub use harnx_toolset_server::result_limits;
 pub use message_patches::MessagePatches;
 
 mod message_patches;
+use harnx_toolset_server::output_policy::{OutputPolicies, OutputPolicyArgs};
 use result_limits::ResultLimits;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
@@ -57,7 +58,7 @@ impl From<ListingFormatArg> for harnx_toolset::listing::ListingFormat {
 }
 
 /// Command-line arguments for the MCP-to-NATS bridge.
-#[derive(Clone, Debug, PartialEq, Eq, Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(trailing_var_arg = true)]
 pub struct Args {
     /// Server name used for registration. Required when serving over NATS;
@@ -109,9 +110,11 @@ pub struct Args {
     #[arg(long = "tool-args", requires = "call_tool")]
     pub tool_args: Option<String>,
 
-    /// Maximum compact serialized JSON bytes per tool result (not per round).
-    #[arg(long, env = "HARNX_MCP_MAX_RESULT_BYTES", default_value_t = result_limits::DEFAULT_MAX_RESULT_BYTES, value_parser = result_limits::parse_max_result_bytes)]
-    pub max_result_bytes: usize,
+    /// How oversized tool results are bounded, previewed and retained:
+    /// `--max-result-bytes`, `--result-shape`, `--no-retain-result`,
+    /// `--no-result-outline` and per-tool `--tool-result-policy`.
+    #[command(flatten)]
+    pub output: OutputPolicyArgs,
 
     /// jaq expression that rewrites each `tools/list` result page received
     /// from the wrapped server, before the bridge maps or lists its tools
@@ -146,6 +149,12 @@ impl Args {
         T: Into<std::ffi::OsString> + Clone,
     {
         <Self as Parser>::parse_from(iter)
+    }
+
+    /// The output policies the flags select. Override globs match the same
+    /// upstream tool names as `--enable-tool`.
+    pub fn output_policies(&self) -> OutputPolicies {
+        self.output.policies()
     }
 
     /// Compile the message patch flags. Errors name the flag and the
@@ -703,7 +712,7 @@ impl Toolset for BridgeToolset {
         let result = self
             .dispatch(tool, args, CallExtras::default(), cancel)
             .await?;
-        self.result_limits.normalize(result, None).await
+        self.result_limits.normalize_tool(tool, result, None).await
     }
 
     async fn invoke_with_context(
@@ -731,7 +740,9 @@ impl Toolset for BridgeToolset {
                 invocation.cancel,
             )
             .await?;
-        self.result_limits.normalize(result, session.as_ref()).await
+        self.result_limits
+            .normalize_tool(&invocation.tool, result, session.as_ref())
+            .await
     }
 }
 
@@ -1071,11 +1082,11 @@ mod tests {
         let args = Args::parse_from(["mcp-bridge", "--", "echo"]);
         assert_eq!(super::result_limits::DEFAULT_MAX_RESULT_BYTES, 131_072);
         assert_eq!(
-            args.max_result_bytes,
+            args.output.max_result_bytes,
             super::result_limits::DEFAULT_MAX_RESULT_BYTES
         );
         let args = Args::parse_from(["mcp-bridge", "--max-result-bytes", "262144", "--", "echo"]);
-        assert_eq!(args.max_result_bytes, 262_144);
+        assert_eq!(args.output.max_result_bytes, 262_144);
     }
 
     #[test]

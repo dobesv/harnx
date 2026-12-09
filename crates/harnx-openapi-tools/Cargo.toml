@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Swagger 2.0 / OpenAPI 3.0–3.2 normalization and compact tool catalogs for the harnx OpenAPI tool server"
 
 [dependencies]
+async-nats.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 jsonschema.workspace = true
@@ -22,8 +23,10 @@ anyhow.workspace = true
 harnx-core.workspace = true
 harnx-http-auth.workspace = true
 harnx-jaq-patch.workspace = true
+harnx-nats-common.workspace = true
 harnx-toolset.workspace = true
-harnx-toolset-server = { path = "../harnx-toolset-server" }
+# Oversized results get structural (JSON) previews.
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["structured-preview"] }
 reqwest.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util.workspace = true
@@ -32,8 +35,8 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
-async-nats.workspace = true
 futures-util.workspace = true
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 libc.workspace = true
 rcgen.workspace = true

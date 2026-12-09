@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use harnx_core::cid_url::SessionRef;
 use harnx_toolset::{
-    ScriptOutput, ToolInvocation, ToolInvokeError, ToolProgressKind, ToolSpec, Toolset,
+    ScriptOutput, ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressKind,
+    ToolSpec, Toolset,
 };
+use harnx_toolset_server::output_policy::OutputPolicies;
+use harnx_toolset_server::result_limits::ResultLimits;
 use rmcp::model::{CallToolResult, ErrorData};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -14,6 +20,8 @@ use crate::server::{
 #[derive(Clone)]
 pub struct FetchToolset {
     server: FetchServer,
+    /// Bounds model results of calls without window arguments.
+    results: Arc<ResultLimits>,
 }
 
 impl FetchToolset {
@@ -25,7 +33,29 @@ impl FetchToolset {
     pub fn with_allow_private_ip(allow_private_ip: bool) -> Self {
         Self {
             server: FetchServer::new(allow_private_ip),
+            results: Arc::default(),
         }
+    }
+
+    /// Bound unwindowed model results with `policies` instead of the default
+    /// policy. Drops any storage set earlier, so set storage afterwards.
+    pub fn with_output_policies(mut self, policies: OutputPolicies) -> Self {
+        self.results = Arc::new(ResultLimits::from_policies(policies));
+        self
+    }
+
+    /// Keep oversized unwindowed results as attachments of the invoking
+    /// session in this JetStream's attachment store. Calls without a trusted
+    /// session get a bounded preview only.
+    pub fn with_result_storage(
+        mut self,
+        jetstream: async_nats::jetstream::Context,
+        replicas: usize,
+    ) -> Self {
+        let policies = self.results.policies().clone();
+        self.results =
+            Arc::new(ResultLimits::from_policies(policies).with_storage(jetstream, replicas));
+        self
     }
 
     pub fn server(&self) -> &FetchServer {
@@ -44,9 +74,18 @@ fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolInvokeError> {
         .map_err(|error| ToolInvokeError::Recoverable(format!("invalid tool arguments: {error}")))
 }
 
+/// Model calls without window arguments get the whole presented text, which
+/// the output policy bounds; everything else keeps its own rendering.
+fn presentation(style: ResultStyle, params: &FetchParams) -> ResultStyle {
+    match style {
+        ResultStyle::Model if !params.has_window() => ResultStyle::Presented,
+        style => style,
+    }
+}
+
 fn fetch_params(args: Value, style: ResultStyle) -> Result<FetchParams, ToolInvokeError> {
     let mut params: FetchParams = parse_args(args)?;
-    params.style = style;
+    params.style = presentation(style, &params);
     Ok(params)
 }
 
@@ -55,8 +94,29 @@ fn youtube_params(
     style: ResultStyle,
 ) -> Result<YoutubeTranscriptParams, ToolInvokeError> {
     let mut params: YoutubeTranscriptParams = parse_args(args)?;
-    params.fetch.style = style;
+    params.fetch.style = presentation(style, &params.fetch);
     Ok(params)
+}
+
+/// The attachment owner for retained results. A session that can't name an
+/// owner only loses retention. No warning: the parse error quotes the
+/// caller-supplied id, which must stay out of logs.
+fn owning_session(context: &ToolInvocationContext) -> Option<SessionRef> {
+    let session = context.invoking_session.as_ref()?;
+    SessionRef::new(
+        session.agent.clone().filter(|agent| !agent.is_empty()),
+        session.session_id.clone(),
+    )
+    .ok()
+}
+
+/// The text of a successful single-text-block result.
+fn sole_text(result: &CallToolResult) -> Option<&str> {
+    match (result.is_error, result.content.as_slice()) {
+        (Some(true), _) => None,
+        (_, [block]) => block.as_text().map(|text| text.text.as_str()),
+        _ => None,
+    }
 }
 
 fn map_result(result: Result<CallToolResult, ErrorData>) -> Result<Value, ToolInvokeError> {
@@ -112,7 +172,8 @@ impl Toolset for FetchToolset {
         args: Value,
         _cancel: CancellationToken,
     ) -> Result<Value, ToolInvokeError> {
-        self.invoke_styled(tool, args, ResultStyle::Model).await
+        self.invoke_styled(tool, args, ResultStyle::Model, None)
+            .await
     }
 
     async fn invoke_with_context(
@@ -124,7 +185,8 @@ impl Toolset for FetchToolset {
         } else {
             ResultStyle::Model
         };
-        self.invoke_styled(&invocation.tool, invocation.args, style)
+        let session = owning_session(&invocation.context);
+        self.invoke_styled(&invocation.tool, invocation.args, style, session.as_ref())
             .await
     }
 }
@@ -135,38 +197,83 @@ impl FetchToolset {
         tool: &str,
         args: Value,
         style: ResultStyle,
+        session: Option<&SessionRef>,
     ) -> Result<Value, ToolInvokeError> {
-        match tool {
-            "fetch_html" => map_result(
-                self.server
-                    .fetch_html_impl(fetch_params(args, style)?)
-                    .await,
-            ),
-            "fetch_markdown" => map_result(
-                self.server
-                    .fetch_markdown_impl(fetch_params(args, style)?)
-                    .await,
-            ),
-            "fetch_txt" => map_result(self.server.fetch_txt_impl(fetch_params(args, style)?).await),
-            "fetch_json" => map_result(
-                self.server
-                    .fetch_json_impl(fetch_params(args, style)?)
-                    .await,
-            ),
-            "fetch_readable" => map_result(
-                self.server
-                    .fetch_readable_impl(fetch_params(args, style)?)
-                    .await,
-            ),
-            "fetch_youtube_transcript" => map_result(
-                self.server
-                    .fetch_youtube_transcript_impl(youtube_params(args, style)?)
-                    .await,
-            ),
-            _ => Err(ToolInvokeError::Recoverable(format!(
-                "unknown fetch tool: {tool}"
-            ))),
+        let server = &self.server;
+        let (result, style) = match tool {
+            "fetch_html" => {
+                let params = fetch_params(args, style)?;
+                let style = params.style;
+                (server.fetch_html_impl(params).await, style)
+            }
+            "fetch_markdown" => {
+                let params = fetch_params(args, style)?;
+                let style = params.style;
+                (server.fetch_markdown_impl(params).await, style)
+            }
+            "fetch_txt" => {
+                let params = fetch_params(args, style)?;
+                let style = params.style;
+                (server.fetch_txt_impl(params).await, style)
+            }
+            "fetch_json" => {
+                let params = fetch_params(args, style)?;
+                let style = params.style;
+                (server.fetch_json_impl(params).await, style)
+            }
+            "fetch_readable" => {
+                let params = fetch_params(args, style)?;
+                let style = params.style;
+                (server.fetch_readable_impl(params).await, style)
+            }
+            "fetch_youtube_transcript" => {
+                let params = youtube_params(args, style)?;
+                let style = params.fetch.style;
+                (server.fetch_youtube_transcript_impl(params).await, style)
+            }
+            _ => {
+                return Err(ToolInvokeError::Recoverable(format!(
+                    "unknown fetch tool: {tool}"
+                )))
+            }
+        };
+        match (style, result) {
+            (ResultStyle::Presented, Ok(result)) => self.bound(tool, result, session).await,
+            (_, result) => map_result(result),
         }
+    }
+
+    /// `result` unchanged when it fits the tool's policy; otherwise a
+    /// preview of its text, retained when the call has a session and
+    /// storage. Images and error results pass through as before.
+    async fn bound(
+        &self,
+        tool: &str,
+        result: CallToolResult,
+        session: Option<&SessionRef>,
+    ) -> Result<Value, ToolInvokeError> {
+        let max_bytes = self.results.policies().for_tool(tool).max_bytes;
+        let fits = serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= max_bytes);
+        match sole_text(&result) {
+            Some(text) if !fits => {
+                let mime = output_mime(tool);
+                Ok(self
+                    .results
+                    .preview_tool_text(tool, text, mime, session)
+                    .await)
+            }
+            _ => map_result(Ok(result)),
+        }
+    }
+}
+
+/// The MIME type of each tool's text output, when the tool fixes one.
+fn output_mime(tool: &str) -> Option<&'static str> {
+    match tool {
+        "fetch_html" => Some("text/html"),
+        "fetch_markdown" | "fetch_readable" => Some("text/markdown"),
+        "fetch_json" => Some("application/json"),
+        _ => None,
     }
 }
 

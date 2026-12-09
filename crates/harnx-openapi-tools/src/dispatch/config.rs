@@ -1,6 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use harnx_http_auth::net::AddressClass;
+use harnx_toolset_server::output_policy::OutputPolicies;
 use url::Url;
 
 use crate::destination::{classify_endpoint, parse_endpoint, DestinationPermissions};
@@ -38,6 +39,10 @@ pub struct DispatchConfig {
     pub insecure: bool,
     pub limits: DispatchLimits,
     pub destinations: DestinationPermissions,
+    /// How results too large for one reply are bounded. Every `max_bytes`
+    /// is clamped to [`DispatchLimits::reply_limit`], which is also the
+    /// effective default.
+    pub output_policies: OutputPolicies,
 }
 
 impl DispatchConfig {

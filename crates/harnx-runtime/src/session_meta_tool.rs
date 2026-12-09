@@ -4,11 +4,13 @@
 //! names them, and they reach the metadata through the active session's
 //! persistence sink, so a worker writes under its lease fence.
 
+use crate::bash_inner::media::MediaStore;
 use crate::config::GlobalConfig;
 use crate::nats_session_metadata::{
     repository_contexts, session_properties, Inheritance, SessionMetadata, SessionPropertiesUpdate,
     PROPERTY_DEFINITIONS,
 };
+use crate::retained_output::{serialized_len, OversizedSource, OversizedText, MAX_RESULT_BYTES};
 use crate::{tool::session_json_output, ScriptShape};
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
@@ -168,11 +170,22 @@ pub fn session_meta_view(metadata: &SessionMetadata) -> anyhow::Result<Value> {
 /// is active in the captured config when a call arrives.
 pub struct SessionMetaProvider {
     config: GlobalConfig,
+    /// Where an oversized result's original is kept; `None` without a
+    /// session store (the preview then says it was not retained).
+    media_store: Option<Arc<dyn MediaStore>>,
 }
 
 impl SessionMetaProvider {
     pub fn new(config: GlobalConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            media_store: None,
+        }
+    }
+
+    pub(crate) fn with_media_store(mut self, store: Option<Arc<dyn MediaStore>>) -> Self {
+        self.media_store = store;
+        self
     }
 
     pub(crate) fn script_shape() -> ScriptShape {
@@ -208,6 +221,40 @@ fn session_meta_output_schema() -> Value {
 
 fn recoverable(error: anyhow::Error) -> ToolError {
     ToolError::Recoverable(error)
+}
+
+/// The tool result, held to [`MAX_RESULT_BYTES`] for the model. Session
+/// metadata has no narrower read, so an oversized view is kept as a JSON
+/// attachment and the caller gets a text preview with its `cid:`, without
+/// `structuredContent`, the same as an oversized script-tool result.
+async fn bounded_output(
+    view: Value,
+    structured_result: bool,
+    store: Option<&dyn MediaStore>,
+) -> ToolProviderOutput {
+    let output = session_json_output(view, structured_result);
+    if serialized_len(&output.value) <= MAX_RESULT_BYTES {
+        return output;
+    }
+    retained_preview(&output.value["content"][0]["text"], store)
+        .await
+        .into()
+}
+
+async fn retained_preview(text: &Value, store: Option<&dyn MediaStore>) -> Value {
+    let source = OversizedSource {
+        subject: "Session metadata",
+        text: text.as_str().unwrap_or_default(),
+        mime: Some("application/json"),
+        label: None,
+    };
+    let retained = OversizedText::retain(store, source).await;
+    let wrap = |text: String| json!({"content": [{"type": "text", "text": text}]});
+    let fallback = wrap("Session metadata exceeded the result limit.".to_owned());
+    retained
+        .fit(MAX_RESULT_BYTES, wrap)
+        .await
+        .unwrap_or(fallback)
 }
 
 /// Run one metadata round trip, giving up when the turn is aborted or the
@@ -275,7 +322,7 @@ impl ToolProvider for SessionMetaProvider {
         }
         .ok_or_else(no_metadata)?;
         let view = session_meta_view(&metadata).map_err(recoverable)?;
-        Ok(session_json_output(view, origin.structured_result))
+        Ok(bounded_output(view, origin.structured_result, self.media_store.as_deref()).await)
     }
 }
 

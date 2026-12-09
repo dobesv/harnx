@@ -68,6 +68,7 @@ fn finish(full: &str, page: &FetchedPage, params: &FetchParams, json: bool) -> C
         ResultStyle::Script => script_page(full, page, params, json),
         ResultStyle::Model if json => text_result(json_output(full, params)),
         ResultStyle::Model => text_result(output(full, params)),
+        ResultStyle::Presented => text_result(full),
     }
 }
 

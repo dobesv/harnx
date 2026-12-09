@@ -4,5 +4,7 @@
 
 mod fetch_integration;
 mod mcp_http_client;
+mod output_policy;
 mod script_fetch;
 mod ssrf;
+mod window_golden;

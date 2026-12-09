@@ -1,3 +1,4 @@
+use super::super::bounded::{bounded_document, ReadDocument};
 use super::super::params::*;
 use super::super::store::*;
 use super::{pagination::KeyPage, OperationContext};
@@ -232,11 +233,17 @@ pub(crate) async fn get(
         "task_ids": task_ids,
         "note_ids": note_ids,
     });
-    result_document(
-        value,
-        vec![ResponseResource::new(&url, "plan", label)],
-        context.structured_result,
+    let resources = vec![ResponseResource::new(&url, "plan", label)];
+    bounded_document(
+        context,
+        ReadDocument {
+            subject: "Plan",
+            url,
+            value,
+            resources,
+        },
     )
+    .await
 }
 
 fn child_ids<F>(

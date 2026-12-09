@@ -39,13 +39,41 @@ const OWN_VALUE_FLAGS: &[&str] = &[
 /// Unknown names return `None` so the caller can report a value-free error.
 pub(super) fn split_value_flag(arg: &str) -> Option<(&str, Option<String>)> {
     if let Some((flag, value)) = arg.split_once('=') {
-        if SHARED_VALUE_FLAGS.contains(&flag) || OWN_VALUE_FLAGS.contains(&flag) {
+        if takes_value(flag) {
             return Some((flag, Some(value.to_string())));
         }
         return None;
     }
-    if SHARED_VALUE_FLAGS.contains(&arg) || OWN_VALUE_FLAGS.contains(&arg) {
-        return Some((arg, None));
+    takes_value(arg).then_some((arg, None))
+}
+
+fn takes_value(flag: &str) -> bool {
+    [
+        SHARED_VALUE_FLAGS,
+        OWN_VALUE_FLAGS,
+        super::OutputPolicyFlags::VALUE_FLAGS,
+    ]
+    .iter()
+    .any(|flags| flags.contains(&flag))
+}
+
+/// Parse each `--allow-destination HOST[:PORT]` value once.
+pub(super) fn parsed_destinations(values: &[String]) -> Vec<(String, Option<u16>)> {
+    values
+        .iter()
+        .map(|value| split_destination(value))
+        .collect()
+}
+
+/// Parse `host` or `host:port`. Bracketed IPv6 hosts with an explicit port
+/// (`[::1]:8080`) split on the last colon; a trailing segment that does not
+/// parse as a port leaves the whole value as the host.
+pub(super) fn split_destination(value: &str) -> (String, Option<u16>) {
+    match value.rsplit_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(port) => (host.to_string(), Some(port)),
+            Err(_) => (value.to_string(), None),
+        },
+        None => (value.to_string(), None),
     }
-    None
 }

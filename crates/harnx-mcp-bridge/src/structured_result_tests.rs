@@ -96,29 +96,23 @@ async fn bridge_forwards_the_structured_result_request_only_when_asked() {
     );
 }
 
-/// A script-style result's data lives in `structuredContent`, which cannot be
-/// offloaded to an attachment, so an oversized one is an explicit error that
-/// says how to get under the limit.
+/// A script-style result's data lives in `structuredContent`. Over the limit
+/// with no session to store the original in, the reply is a bounded text
+/// summary of the result's shape: no structured payload, still a success.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bridged_script_result_over_the_limit_is_a_clear_error() {
+async fn bridged_script_result_over_the_limit_is_a_bounded_text_summary() {
     let (bridge, _requested) = bridge_with_child(200 * 1024).await;
     let result = bridge
         .invoke("cat", serde_json::json!({}), CancellationToken::new())
         .await
-        .expect("an oversized result is a recoverable error, not a failure");
-    assert_eq!(result["isError"], true, "{result}");
-    assert!(result.get("structuredContent").is_none());
-    let text = result["content"][0]["text"].as_str().expect("error text");
-    assert!(text.contains("exceeds max-result-bytes"), "{text}");
-    for way_out in ["--max-output-bytes", "--limit", "--max-result-bytes"] {
-        assert!(text.contains(way_out), "{way_out} missing from: {text}");
-    }
+        .expect("an oversized result is bounded, not a failure");
+    assert_bounded_summary(&result);
 }
 
 /// A full default 128 KiB page is already over the bridge's limit, because
 /// the limit counts the serialized envelope, not just the page text (#2984
-/// is still open): a script must pass a page size under the cap, which the
-/// error's advice names.
+/// is still open): without a session the script gets a bounded summary, not
+/// the page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_default_128_kib_page_is_over_the_bridge_limit() {
     let (bridge, requested) = bridge_with_child(131_072).await;
@@ -135,9 +129,21 @@ async fn a_full_default_128_kib_page_is_over_the_bridge_limit() {
         .await
         .expect("the call itself succeeds");
     assert_eq!(*requested.lock().expect("child state"), [true]);
-    assert_eq!(result["isError"], true, "{result}");
-    assert!(result.get("structuredContent").is_none());
-    let text = result["content"][0]["text"].as_str().expect("error text");
-    assert!(text.contains("exceeds max-result-bytes"), "{text}");
-    assert!(text.contains("--max-output-bytes"), "{text}");
+    assert_bounded_summary(&result);
+}
+
+fn assert_bounded_summary(result: &serde_json::Value) {
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    assert!(
+        result.to_string().len() <= result_limits::DEFAULT_MAX_RESULT_BYTES,
+        "{result}"
+    );
+    let text = result["content"][0]["text"].as_str().expect("summary text");
+    assert!(
+        text.contains("exceeded the 131072-byte result limit"),
+        "{text}"
+    );
+    assert!(text.contains("original not retained"), "{text}");
+    assert!(text.contains("\"structuredContent\": object{1}"), "{text}");
 }

@@ -58,8 +58,10 @@ fn text_result(text: impl Into<String>) -> CallToolResult {
 impl GrepServer {
     /// Runs one search and returns either the whole report document as
     /// `structuredContent` (`structured`, a script's inner call) or the same
-    /// document pretty-printed as text (a direct model call). Errors are
-    /// unchanged by the request style.
+    /// document pretty-printed as text (a direct model call). A report over
+    /// `bounded::MAX_RESULT_BYTES` drops `structuredContent` and comes back as
+    /// a bounded text preview with a narrowing hint. Errors are unchanged by
+    /// the request style.
     pub async fn grep_query_impl(
         &self,
         params: GrepQueryParams,
@@ -103,11 +105,12 @@ impl GrepServer {
             }
         };
 
-        Ok(if structured {
-            CallToolResult::structured(document)
-        } else {
-            text_result(format::render_document(&document))
-        })
+        let text = format::render_document(&document);
+        let result = match structured {
+            true => CallToolResult::structured(document),
+            false => text_result(text.clone()),
+        };
+        Ok(super::bounded::bounded_report(result, text).await)
     }
 }
 

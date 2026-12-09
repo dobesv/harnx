@@ -41,10 +41,22 @@ pub(crate) async fn call_tool_direct(
     anyhow::ensure!(tool_args.is_object(), "--tool-args must be a JSON object");
 
     let name = args.name.as_deref().unwrap_or("mcp-diagnostic");
+    // No NATS here, so nothing is retained: an oversized result becomes a
+    // bounded preview marked "original not retained".
+    let policies = args.output_policies();
+    let effective = policies.for_tool(tool);
+    log::info!(
+        "tool result output policy: {} (direct call: originals are not retained); \
+         effective for '{tool}': max_bytes={} shape={} outline={}",
+        policies.describe(),
+        effective.max_bytes,
+        effective.shape.name(),
+        effective.outline,
+    );
     let mut bridge = BridgeToolset::new_with_patches(name, args.child.clone(), patches)
         .await
         .context("failed to connect to MCP child server")?
-        .with_result_limits(ResultLimits::new(args.max_result_bytes)?);
+        .with_result_limits(ResultLimits::from_policies(policies));
     // Always reap after discovery, including unknown tools and protocol failures.
     let result = invoke_direct(&bridge, tool, tool_args).await;
     let cleanup = bridge.shutdown().await;

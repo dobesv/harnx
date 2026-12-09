@@ -16,6 +16,7 @@ mod journal_listing;
 mod name_unit;
 mod nats_server;
 mod new_message;
+mod output_policy;
 mod partial_result;
 mod progress;
 mod registration_handle;

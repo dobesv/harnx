@@ -51,4 +51,26 @@ Every tool accepts `url`, `headers`, `proxy`, `max_length`, `start_index`, `head
 
 Names are unique ignoring case; a repeated name, an invalid header name or an invalid value is a recoverable tool error. Omitting `headers`, `null` and `[]` all send no extra headers. The older `{"Accept": "application/json"}` map is still accepted on input but is not in the published schema.
 
-`max_length` (default 131072 characters) and `start_index` preserve upstream compatibility and run first. Smart truncation then keeps 250 head lines and 750 tail lines within a 131072-byte (128 KiB) budget, with per-line clipping off by default. Set `max_length` to `0` to disable the compatibility character limit; the smart truncation limits still apply. Responses are always capped at 10 MiB before transformation and requests have a 30-second deadline.
+When a call passes any of `max_length`, `start_index`, `head_lines`, `tail_lines` or `max_output_bytes`, its output is cut in-band exactly as before output policies existed (see [Oversized results](#oversized-results) for calls that pass none). `max_length` (default 131072 characters) and `start_index` preserve upstream compatibility and run first. Smart truncation then keeps 250 head lines and 750 tail lines within a 131072-byte (128 KiB) budget, with per-line clipping off by default. Set `max_length` to `0` to disable the compatibility character limit; the smart truncation limits still apply. Responses are always capped at 10 MiB before transformation and requests have a 30-second deadline.
+
+## Oversized results
+
+A direct call that passes none of the window arguments above gets the whole page text (for `fetch_json`, the complete pretty-printed JSON with no `[JSON preview…]` prefix) when it fits the tool's output policy, 131072 serialized bytes by default. A larger one gets a preview instead: a notice and a structural outline of the text (JSON paths, Markdown headings) or a head/tail excerpt. The call still succeeds.
+
+When the server is hosted over NATS and the call has a trusted invoking session, the full text is kept as a session attachment and the notice names its `cid:media:` URL; read parts back with `attachment_read` (`view=outline`, `select=/items/12`, `grep`, `byte_offset`/`byte_limit`). Over MCP stdio or HTTP, or without a session, the preview says the original was not retained, and its size stays within the same 131072-byte default budget. Image results and `bash` script results are unchanged by the policy.
+
+| Flag | Meaning |
+|---|---|
+| `--max-result-bytes <BYTES>` | Serialized result cap, at least `1024` (default `131072`). Keep it under the broker's `max_payload` |
+| `--result-shape <SHAPE>` | `auto` (default), `json`, `ndjson`, `markdown`, `text` or `raw` |
+| `--no-retain-result` | Don't store the full text as an attachment |
+| `--no-result-outline` | Head/tail previews instead of structural outlines |
+| `--tool-result-policy <GLOB=KEY:VALUE,...>` | Per-tool override; the glob matches tool names such as `fetch_json`. Keys `max_bytes`, `shape`, `retain`, `outline`. Repeatable; the first match wins |
+
+```sh
+harnx-fetch-tools --max-result-bytes 65536 \
+  --tool-result-policy 'fetch_json=shape:json' \
+  --tool-result-policy 'fetch_html=retain:false'
+```
+
+Outlines index up to 10,000 entries. Larger JSON, NDJSON and mixed text (for example a 2 MB array of 24,000 small records) still get an outline: container rows keep their full counts and sizes (`"items": array[24000] 3.2 MiB` for the pretty-printed original), and only the first members get rows of their own. Every JSON Pointer still selects from the retained original, including records and fields with no row, such as `/items/23456/name`. YAML past the budget selects only indexed entries.

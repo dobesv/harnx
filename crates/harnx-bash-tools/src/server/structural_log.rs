@@ -104,7 +104,7 @@ impl BashServer {
             None => overflow::detect(&source),
         };
         let Some(format) = format else {
-            return tool_error("Cannot detect log format; supply language=markdown, rust, typescript, tsx, python, json or yaml");
+            return tool_error("Cannot detect log format; supply language=markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed");
         };
         let index = match overflow::index(format, source.clone()).await {
             Ok(index) => index,

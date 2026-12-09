@@ -147,6 +147,10 @@ async fn run(cli: &cli::Cli) -> anyhow::Result<()> {
     let readiness = harnx_healthz::init(&healthz_flags).await?;
 
     log_startup(cli);
+    log::info!(
+        "tool result output policy: {} (stdio proxy: originals are not retained)",
+        cli.output.policies().describe()
+    );
 
     let transport = rmcp::transport::stdio();
     let serve_ct = CancellationToken::new();

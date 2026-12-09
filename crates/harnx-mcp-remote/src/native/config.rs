@@ -6,6 +6,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
 
 use crate::message_patches::MessagePatches;
+use harnx_toolset_server::output_policy::OutputPolicies;
 
 /// Which connect methods the page offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,8 @@ pub struct NativeConfig {
     /// Compiled `--tools-list-patch`/`--tool-call-patch`/`--tool-result-patch`
     /// pipelines, compiled here so a bad expression fails startup.
     pub message_patches: Arc<MessagePatches>,
+    /// Output policies from `--max-result-bytes` and related flags.
+    pub output_policies: OutputPolicies,
 }
 
 /// Startup text shared by the two places that reject the mixed
@@ -148,6 +151,7 @@ impl NativeConfig {
             single_user: cli.single_user,
             credentials_key_file,
             message_patches,
+            output_policies: cli.output.policies(),
         })
     }
 

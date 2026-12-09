@@ -22,6 +22,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use harnx_nats_common::connect::{NatsConnection, NatsEndpoint};
 use harnx_toolset::Toolset;
+use harnx_toolset_server::result_limits::ResultLimits;
 use harnx_toolset_server::{FilteredToolset, ServeConfig, ServeLifecycle};
 
 use crate::cli::Cli;
@@ -70,8 +71,15 @@ pub async fn run(cli: &Cli, log_startup: impl FnOnce()) -> Result<()> {
     };
     let upstream = SharedUpstream::new(parts);
     let client_credentials = cli.oauth_token_url.is_some();
+    let policies = cli.output.policies();
+    log::info!("tool result output policy: {}", policies.describe());
+    // Oversized results are stored through the serving connection's JetStream.
+    let result_limits = ResultLimits::from_policies(policies).with_storage(
+        async_nats::jetstream::new(connection.client.clone()),
+        connection.replicas,
+    );
     let toolset =
-        SharedToolset::start(name, upstream, &connection, client_credentials, patches).await?;
+        SharedToolset::start(name, upstream, result_limits, client_credentials, patches).await?;
 
     let shutdown = harnx_nats_common::shutdown::cancel_token_on_shutdown_signal();
     harnx_toolset_server::serve_with_config(

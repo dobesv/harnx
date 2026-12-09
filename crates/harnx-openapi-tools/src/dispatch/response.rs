@@ -49,11 +49,10 @@ pub(super) async fn finish(
     if !status.is_success() && !status.is_redirection() {
         return Err(http_error(status, body_encoding, &body));
     }
-    let result = json!({"status":status.as_u16(), "headers":headers, "body_encoding":body_encoding, "body":body});
-    limits
-        .check_result(&result)
-        .map_err(|error| error.with_status(status))?;
-    Ok(result)
+    // Results too large for a reply are bounded by the output policy later.
+    Ok(
+        json!({"status":status.as_u16(), "headers":headers, "body_encoding":body_encoding, "body":body}),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

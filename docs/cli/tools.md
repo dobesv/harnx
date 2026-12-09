@@ -190,7 +190,8 @@ harnx-mcp-bridge --call-tool <tool-name> [--tool-args <json-object>] [--enable-t
 ### Options
 
 - **`--list-tools`**: Starts the wrapped server, performs the initial MCP handshake, prints the advertised tools (including descriptions and hints), and exits. Incompatible with `--call-tool`.
-- **`--call-tool <name>`**: Starts the wrapped server, invokes the named tool with arguments, prints the full JSON result to stdout, and exits. Incompatible with `--list-tools`.
+- **`--call-tool <name>`**: Starts the wrapped server, invokes the named tool with arguments, prints the JSON result (bounded by the result limit) to stdout, and exits. Incompatible with `--list-tools`.
+- **Output-policy flags** (`--max-result-bytes`, `--result-shape`, `--no-retain-result`, `--no-result-outline`, `--tool-result-policy`): Bound oversized results, here as well as when serving. See [Bounding Large Results](../configuration/tool-servers.md#bounding-large-results-output-policy-flags).
 - **`--tool-args <json-object>`**: Arguments for the tool call as a JSON object (for example, `'{"timezone": "UTC"}'`). Defaults to `{}` if omitted. Requires `--call-tool`.
 - **`--enable-tool <glob>`**: Repeatable filter pattern. When specified, only matching tools can be registered, listed, or called. If `--call-tool` targets an excluded tool, execution is rejected before invocation.
 - **`--tools-list-patch <jaq>`**, **`--tool-call-patch <jaq>`**, **`--tool-result-patch <jaq>`**: Repeatable, CLI-only `jaq` expressions (no env-var equivalents) applied in order to `tools/list` results, outgoing `tools/call` params, and completed `tools/call` results across NATS serving, `--list-tools`, and `--call-tool`. See [Patching MCP Messages](../configuration/tool-servers.md#patching-mcp-messages---tools-list-patch---tool-call-patch---tool-result-patch).
@@ -212,8 +213,8 @@ harnx-mcp-bridge --call-tool search --tool-args '["rust"]' -- npx -y @modelconte
 
 ### Output and Error Contracts
 
-- **Successful execution**: Prints the complete MCP `CallToolResult` JSON object to stdout and exits with status **0**.
-- **Tool-reported failure (`isError: true`)**: Prints the complete `CallToolResult` JSON object to stdout, prints `error: tool '<name>' reported isError: true` to stderr, and exits with status **1**. Complete response payloads (text, images, embedded resources, structured content, and metadata) are preserved.
+- **Successful execution**: Prints the MCP `CallToolResult` JSON object to stdout and exits with status **0**. A result within the limit is printed unchanged. A direct call has no session to keep an original in, so a result over the limit is replaced by a bounded preview marked "original not retained"; it still exits **0**, so check the output rather than the exit status if truncation matters.
+- **Tool-reported failure (`isError: true`)**: Prints the `CallToolResult` JSON object to stdout, prints `error: tool '<name>' reported isError: true` to stderr, and exits with status **1**. Payloads within the limit (text, images, embedded resources, structured content, and metadata) are preserved; an oversized one is previewed the same way as a success and keeps `isError: true`.
 - **Non-complete results**: If a tool returns a payload containing a `resultType` other than `"complete"` (such as `"partial"`), the command exits with status **1**.
 - **Protocol, transport, and discovery errors**: If the child fails to start, the handshake fails, the tool is not found, or the transport disconnects, the error is written to stderr and the command exits with status **1**. No fabricated tool result is emitted to stdout.
 

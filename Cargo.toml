@@ -78,6 +78,25 @@ keywords = ["chatgpt", "llm", "cli", "ai", "tui"]
 # where you need to step through code in gdb/lldb.
 debug = "line-tables-only"
 
+# Structural reads parse sources up to 4 MiB under a 2 s deadline. Unoptimized,
+# the tree-sitter runtime and grammars take about 3x longer, so a 2.5 MB JSON
+# body that indexes in ~0.5 s with these settings misses the deadline in tests
+# run under load. The C sources are small, so this costs little build time.
+[profile.dev.package.tree-sitter]
+opt-level = 3
+[profile.dev.package.tree-sitter-json]
+opt-level = 3
+[profile.dev.package.tree-sitter-yaml]
+opt-level = 3
+[profile.dev.package.tree-sitter-md]
+opt-level = 3
+[profile.dev.package.tree-sitter-rust]
+opt-level = 3
+[profile.dev.package.tree-sitter-typescript]
+opt-level = 3
+[profile.dev.package.tree-sitter-python]
+opt-level = 3
+
 [profile.release]
 lto = true
 # Keep symbols and line tables (don't strip) so crash backtraces in released

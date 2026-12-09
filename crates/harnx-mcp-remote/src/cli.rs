@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
+use harnx_toolset_server::output_policy::OutputPolicyArgs;
 
 #[derive(Debug, Clone, Parser)]
 #[command(name = "harnx-mcp-remote")]
@@ -77,6 +78,14 @@ pub struct Cli {
     /// `CallToolResult`.
     #[arg(long = "tool-result-patch", value_name = "JAQ", action = ArgAction::Append)]
     pub tool_result_patch: Vec<String>,
+
+    /// How oversized tool results are bounded, previewed and retained:
+    /// `--max-result-bytes` (or HARNX_MCP_MAX_RESULT_BYTES), `--result-shape`,
+    /// `--no-retain-result`, `--no-result-outline` and per-tool
+    /// `--tool-result-policy`. All modes; `--mcp-stdio` has no attachment
+    /// storage, so it never retains originals.
+    #[command(flatten)]
+    pub output: OutputPolicyArgs,
 
     /// Prometheus metrics endpoint address (e.g., "0.0.0.0:9090").
     /// Also reads from HARNX_METRICS_ADDR env.

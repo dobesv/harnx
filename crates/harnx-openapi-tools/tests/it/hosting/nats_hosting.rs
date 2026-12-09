@@ -462,10 +462,10 @@ async fn nats_near_limit_round_trips_stay_under_the_broker_cap() -> Result<()> {
 /// an escaped-text request just over the 384 KiB argument budget (still far
 /// below the broker's 1 MiB cap) return the documented small `limit_exceeded`
 /// recoverable error without ever reaching the API, and over-limit
-/// escaped-text and base64 replies return the small error with no raw
-/// payload echo.
+/// escaped-text replies become bounded text-only previews while base64
+/// replies over the binary download budget still fail small.
 #[tokio::test(flavor = "multi_thread")]
-async fn nats_over_limit_requests_and_replies_fail_small_without_http() -> Result<()> {
+async fn nats_over_limit_requests_fail_small_and_replies_preview() -> Result<()> {
     use base64::Engine as _;
 
     require_nextest();
@@ -504,17 +504,18 @@ async fn nats_over_limit_requests_and_replies_fail_small_without_http() -> Resul
     );
 
     // Over-limit escaped-text reply: escapes push the projected envelope
-    // over the result budget; the error reply stays small and carries no
-    // raw payload.
+    // over the result budget; the reply is a bounded preview. No session on
+    // the request, so nothing is retained.
     recorder.enqueue(PlannedResponse::text(
         "200",
         vec![],
         escaped_text_body(50_000, 7_000).into_bytes(),
     ));
     let reply = call_tool(&client, &server, "getText", json!({})).await?;
-    assert_over_limit(reply, "over-limit reply", &["x".repeat(256)]);
+    assert_preview(reply, "over-limit reply");
 
-    // Over-limit binary reply: the same error shape, with no payload echo.
+    // Over-limit binary reply: over the binary download budget, so still the
+    // small error with no payload echo.
     let big = vec![0x33u8; 100_000];
     let b64_big = base64::engine::general_purpose::STANDARD.encode(&big);
     recorder.enqueue(binary_response(big));
@@ -524,6 +525,50 @@ async fn nats_over_limit_requests_and_replies_fail_small_without_http() -> Resul
         "over-limit binary reply",
         &[b64_big[..128].to_string()],
     );
+    Ok(())
+}
+
+/// End to end through the spawned binary: the NATS runner hands the
+/// dispatcher JetStream, so an oversized reply for a request with a parent
+/// session is retained and its `cid:` reads back with `attachment_read`.
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_oversized_reply_is_retained_for_the_parent_session() -> Result<()> {
+    require_nextest();
+    let (recorder, _broker, server, client) = nats_matrix_setup().await?;
+    let items: Vec<Value> = (0..2_000)
+        .map(|id| json!({"id": id, "note": format!("item {id:05} {}", "n".repeat(60))}))
+        .collect();
+    let body = json!({"items": items});
+    recorder.enqueue(PlannedResponse::json(
+        "200",
+        vec![],
+        serde_json::to_vec(&body)?,
+    ));
+    let sent_before = recorder.request_count();
+    let mut request = tool_request("getText", json!({}));
+    request.parent_agent = Some("pantheon/tester".into());
+    request.parent_local_session_id = Some("nat123".into());
+    let reply = call_tool_request(&client, &server, request).await?;
+    assert_eq!(recorder.request_count(), sent_before + 1);
+    let text = assert_preview(reply, "retained reply");
+    assert!(text.contains("\"items\": array[2000]"), "{}", &text[..600]);
+    let url = text
+        .split_whitespace()
+        .find(|word| word.starts_with("cid:media:"))
+        .with_context(|| format!("retained original named: {}", &text[..400]))?
+        .trim_end_matches(['.', ',', ')', ']', ';'])
+        .to_owned();
+
+    let js = async_nats::jetstream::new(client.clone());
+    let read = harnx_attachment_tools::handlers::attachment_read(
+        &js,
+        serde_json::from_value(json!({"url": url, "select": "/body/items/42"}))?,
+        harnx_attachment_tools::ResultStyle::Script,
+    )
+    .await?;
+    let read = serde_json::to_value(read)?;
+    let selected = read["structuredContent"]["text"].as_str().context("text")?;
+    assert_eq!(serde_json::from_str::<Value>(selected)?, body["items"][42]);
     Ok(())
 }
 
@@ -543,6 +588,38 @@ fn binary_response(body: Vec<u8>) -> PlannedResponse {
         )],
         body,
     }
+}
+
+/// Assert the reply is a successful, bounded, text-only preview of an
+/// over-limit result, and return its text.
+fn assert_preview(reply: ToolReply, context: &str) -> String {
+    let size = serde_json::to_vec(&reply).expect("serialize reply").len();
+    let result = reply
+        .result
+        .unwrap_or_else(|_| panic!("{context}: a preview is not an error"));
+    assert!(
+        size <= 122_880 + 4096,
+        "{context}: reply is bounded, {size} bytes"
+    );
+    assert!(
+        serde_json::to_vec(&result).unwrap().len() <= 122_880,
+        "{context}: preview fits the result cap"
+    );
+    assert_eq!(result["isError"], false, "{context}");
+    assert!(
+        result.get("structuredContent").is_none(),
+        "{context}: the preview is text only"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{context}: preview text"))
+        .to_owned();
+    assert!(
+        text.starts_with("[Result exceeded the 122880-byte result limit"),
+        "{context}: {}",
+        &text[..text.len().min(200)]
+    );
+    text
 }
 
 /// Assert the reply is a recoverable `limit_exceeded` error with no raw

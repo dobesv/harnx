@@ -49,8 +49,8 @@ async fn detection_is_conservative_and_only_complete_useful_documents_qualify() 
         "note: a\nresult: b\n",
         "{}",
         "42",
-        "{\"x\":1}\nerror: failed",
         "{\"x\":",
+        "[INFO] x\n[WARN] y\n",
     ] {
         assert!(
             OverflowOutline::prepare(source, None).await.is_none(),
@@ -61,6 +61,9 @@ async fn detection_is_conservative_and_only_complete_useful_documents_qualify() 
         ("{\"x\":1}", Format::Json),
         ("---\na: 1\nb: 2\n", Format::Yaml),
         ("# Main\nbody\n## Next\n", Format::Markdown),
+        ("{\"a\":1}\n{\"a\":2}\n", Format::Ndjson),
+        ("{\"x\":1}\nerror: failed", Format::Mixed),
+        ("[INFO] start\n[1, 2]\n[INFO] done\n", Format::Mixed),
     ] {
         assert_eq!(
             OverflowOutline::prepare(source, None)
@@ -79,6 +82,13 @@ async fn detection_is_conservative_and_only_complete_useful_documents_qualify() 
             .await
             .is_none()
     );
+    // Scalars have nothing to navigate, with or without a declared format.
+    for (source, known) in [("\"just a string\"", Some(Format::Json)), ("42", None)] {
+        assert!(
+            OverflowOutline::prepare(source, known).await.is_none(),
+            "{source}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -104,7 +114,7 @@ async fn whole_envelope_budget_keeps_ids_cursors_and_original_source() {
         assert!(text.contains("offset"));
         let id = text
             .lines()
-            .find(|line| line.starts_with("v2-"))
+            .find(|line| line.starts_with("v3-"))
             .unwrap()
             .split_whitespace()
             .next()

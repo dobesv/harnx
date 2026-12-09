@@ -508,6 +508,39 @@ async fn list_tools_json_honours_enable_tool() -> Result<()> {
     Ok(())
 }
 
+/// Output policies shape results only: the advertised tool schemas are the
+/// same with or without policy flags (no injected arguments).
+#[tokio::test]
+async fn output_policy_flags_leave_tool_schemas_unchanged() -> Result<()> {
+    let schema =
+        json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]});
+    let tools = json!([{"name": "mixed_tool", "description": "schema", "input_schema": schema}]);
+    let plain = Fixture::new(json!({"tools": tools}))?
+        .run(&["--list-tools", "--format", "json"])
+        .await?;
+    let with_policy = Fixture::new(json!({"tools": tools}))?
+        .run(&[
+            "--list-tools",
+            "--format",
+            "json",
+            "--max-result-bytes",
+            "2048",
+            "--result-shape",
+            "json",
+            "--no-result-outline",
+            "--tool-result-policy",
+            "mixed_*=shape:ndjson,retain:false",
+        ])
+        .await?;
+    assert!(with_policy.status.success(), "{with_policy:?}");
+    let plain: Value = serde_json::from_slice(&plain.stdout)?;
+    let with_policy: Value = serde_json::from_slice(&with_policy.stdout)?;
+    assert_eq!(plain, with_policy);
+    let listed = &with_policy["tools"][0];
+    assert_eq!(listed["input_schema"], schema, "{listed}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn format_requires_list_tools() -> Result<()> {
     Fixture::new(json!({}))?
@@ -524,23 +557,49 @@ async fn default_result_limit_preserves_results_above_old_cap() -> Result<()> {
     Ok(())
 }
 
+/// Without a session there is nowhere to retain the original, so an oversized
+/// success is replaced by a bounded summary. It is still the tool's success,
+/// so `--call-tool` exits zero.
 #[tokio::test]
-async fn oversized_contextless_result_is_bounded_error_and_nonzero() -> Result<()> {
+async fn oversized_contextless_success_is_bounded_summary_and_exits_zero() -> Result<()> {
     let fixture = Fixture::new(
         json!({"call_result": {"content": [{"type": "text", "text": "large".repeat(30000)}]}}),
     )?;
     let output = fixture.run(&["--call-tool", "mixed_tool"]).await?;
-    assert!(!output.status.success());
+    assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout)?;
     assert!(
         serde_json::to_vec(&result)?.len()
             <= harnx_mcp_bridge::result_limits::DEFAULT_MAX_RESULT_BYTES
     );
-    assert_eq!(result["isError"], true);
+    assert_ne!(result["isError"], true, "{result}");
     let message = result["content"][0]["text"].as_str().unwrap();
-    assert!(message.contains("original was not retained"));
-    assert!(message.contains("side effects may already have occurred"));
-    assert!(!message.contains("cid:"));
+    assert!(
+        message.contains("exceeded the 131072-byte result limit"),
+        "{message}"
+    );
+    assert!(message.contains("original not retained"), "{message}");
+    assert!(!message.contains("cid:"), "{message}");
+    Ok(())
+}
+
+/// An oversized result the upstream marked `isError` stays an error after
+/// bounding, so `--call-tool` still exits nonzero.
+#[tokio::test]
+async fn oversized_upstream_error_stays_error_and_exits_nonzero() -> Result<()> {
+    let fixture = Fixture::new(json!({"call_result": {
+        "content": [{"type": "text", "text": "large".repeat(30000)}],
+        "isError": true
+    }}))?;
+    let output = fixture.run(&["--call-tool", "mixed_tool"]).await?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(
+        serde_json::to_vec(&result)?.len()
+            <= harnx_mcp_bridge::result_limits::DEFAULT_MAX_RESULT_BYTES
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reported isError: true"));
     Ok(())
 }
 
@@ -548,15 +607,29 @@ async fn oversized_contextless_result_is_bounded_error_and_nonzero() -> Result<(
 async fn result_limit_env_cli_precedence_and_validation() -> Result<()> {
     let expected = json!({"content": [{"type": "text", "text": "x".repeat(2000)}]});
     let fixture = Fixture::new(json!({"call_result": expected}))?;
+    // The environment limit applies: the 2 KB result is bounded to 1 KiB.
     let output = fixture
         .command(&["--call-tool", "mixed_tool"], false)
         .env("HARNX_MCP_MAX_RESULT_BYTES", "1024")
         .output()
         .await?;
-    assert!(!output.status.success());
+    assert!(output.status.success(), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout)?;
     assert!(serde_json::to_vec(&result)?.len() <= 1024);
-    assert_eq!(result["isError"], true);
+    assert_ne!(result, expected);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded the 1024-byte result limit"),
+        "{result}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("effective for 'mixed_tool': max_bytes=1024"),
+        "{stderr}"
+    );
+    // The command line wins over the environment.
     let output = fixture
         .command(
             &["--max-result-bytes", "4096", "--call-tool", "mixed_tool"],
@@ -594,6 +667,56 @@ async fn result_limit_env_cli_precedence_and_validation() -> Result<()> {
         .output()
         .await?;
     assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+/// `--tool-result-policy` overrides are matched against the exposed tool name
+/// in order; the first match wins even when a later one also matches.
+#[tokio::test]
+async fn first_matching_tool_result_policy_wins() -> Result<()> {
+    let expected = json!({"content": [{"type": "text", "text": "x".repeat(2000)}]});
+    let fixture = Fixture::new(json!({"call_result": expected}))?;
+    let output = fixture
+        .command(
+            &[
+                "--max-result-bytes",
+                "1024",
+                "--tool-result-policy",
+                "mixed_*=max_bytes:8192",
+                "--tool-result-policy",
+                "mixed_tool=max_bytes:1024",
+                "--call-tool",
+                "mixed_tool",
+            ],
+            false,
+        )
+        .output()
+        .await?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?, expected);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("effective for 'mixed_tool': max_bytes=8192"),
+        "{stderr}"
+    );
+    // An override for another tool leaves the default in force.
+    let output = fixture
+        .command(
+            &[
+                "--max-result-bytes",
+                "1024",
+                "--tool-result-policy",
+                "other=max_bytes:8192",
+                "--call-tool",
+                "mixed_tool",
+            ],
+            false,
+        )
+        .output()
+        .await?;
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(serde_json::to_vec(&result)?.len() <= 1024, "{result}");
     Ok(())
 }
 

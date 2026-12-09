@@ -18,11 +18,13 @@
 //! path runs Monty bodies through the same `InnerCallRun::call` outcomes via
 //! `python.rs` host functions (`tool_input`, and `tools` through `with_tools`).
 
+mod bounded;
 mod dispatch;
 mod outcome;
 mod provider;
 pub(crate) mod python;
 mod tool_input;
+mod visible_stdout;
 
 pub(crate) use provider::ScriptToolProviderConfig;
 pub use provider::{ScriptEvalContextSlot, ScriptToolProvider};

@@ -17,7 +17,7 @@ harnx-blob-store = { path = "../harnx-blob-store" }
 harnx-core = { path = "../harnx-core" }
 harnx-nats-common = { workspace = true }
 harnx-toolset = { path = "../harnx-toolset" }
-harnx-toolset-server = { path = "../harnx-toolset-server" }
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["structured-preview"] }
 log = { workspace = true }
 rmcp = { workspace = true }
 schemars = { workspace = true }
@@ -29,6 +29,7 @@ tokio-util = { workspace = true }
 url = "2"
 
 [dev-dependencies]
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

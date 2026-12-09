@@ -208,9 +208,12 @@ fn data_depth_and_width_limits_are_explicit_without_recursive_walks() {
     assert!(idx.notes.iter().any(|n| n.contains("path exceeds")));
     let source = format!("[{}]", vec!["0"; MAX_ENTRIES + 1].join(","));
     let idx = index(Format::Json, &source);
-    assert!(!idx.complete);
+    // Width overflow keeps the first members and stays selectable.
+    assert!(idx.complete, "{:?}", idx.notes);
     assert_eq!(idx.entries.len(), MAX_ENTRIES);
     assert!(idx.notes.iter().any(|n| n.contains("budget")));
+    assert_eq!(idx.matches("/9998").unwrap().len(), 1);
+    assert!(idx.matches("/9999").unwrap().is_empty());
 }
 
 #[test]

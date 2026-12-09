@@ -84,7 +84,7 @@ fn text_success_returns_stdout_as_content() {
         run(ScriptStatus::Ok, 0, "hello\nworld\n", "", false),
         ScriptToolOutput::Text,
     )
-    .into_provider_result();
+    .provider_result();
     let value = output_value(result);
     assert_eq!(
         value["content"][0]["text"], "hello\nworld\n",
@@ -101,7 +101,7 @@ fn text_success_keeps_stderr_without_failing() {
         run(ScriptStatus::Ok, 0, "ok\n", "a warning\n", false),
         ScriptToolOutput::Text,
     )
-    .into_provider_result();
+    .provider_result();
     let value = output_value(result);
     assert_eq!(value["status"], "ok");
     assert_eq!(value["stderr"], "a warning\n");
@@ -119,7 +119,7 @@ fn python_host_stop_names_the_recorded_reason() {
     );
     stopped.host_stop =
         Some("bash script exceeded its limit of 10000 tool-call attempts".to_string());
-    let (message, partial) = recoverable_message(stopped.into_provider_result());
+    let (message, partial) = recoverable_message(stopped.provider_result());
     assert!(
         message.contains("stopped: bash script exceeded"),
         "the recorded reason must be named: {message}"
@@ -142,7 +142,7 @@ fn json_success_returns_exactly_one_parsed_value() {
         ),
         ScriptToolOutput::Json,
     )
-    .into_provider_result();
+    .provider_result();
     let value = output_value(result);
     assert_eq!(value, json!({"title": "bug", "state": "open"}));
 }
@@ -154,7 +154,7 @@ fn json_mode_rejects_malformed_and_multiple_values() {
             run(ScriptStatus::Ok, 0, stdout, "", false),
             ScriptToolOutput::Json,
         )
-        .into_provider_result();
+        .provider_result();
         let (message, _) = recoverable_message(result);
         assert!(
             message.contains("printed invalid JSON"),
@@ -169,7 +169,7 @@ fn script_caller_result(
 ) -> Result<ToolProviderOutput, ToolError> {
     let mut outcome = outcome(run(ScriptStatus::Ok, 0, stdout, "", false), output);
     outcome.structured_result = true;
-    outcome.into_provider_result()
+    outcome.provider_result()
 }
 
 /// A script caller reads `structuredContent`, so the value goes there:
@@ -204,7 +204,7 @@ fn mcp_mode_keeps_structured_content_for_script_callers_only() {
         run(ScriptStatus::Ok, 0, &stdout, "", false),
         ScriptToolOutput::Mcp,
     )
-    .into_provider_result();
+    .provider_result();
     assert_eq!(
         output_value(direct),
         json!({"content": [{"type": "text", "text": "2 open issues"}]})
@@ -229,7 +229,7 @@ fn mcp_mode_rejects_a_value_that_is_not_an_envelope() {
             run(ScriptStatus::Ok, 0, stdout, "", false),
             ScriptToolOutput::Mcp,
         )
-        .into_provider_result();
+        .provider_result();
         let (message, partial) = recoverable_message(result);
         assert!(message.contains(problem), "{stdout}: {message}");
         assert!(
@@ -245,7 +245,7 @@ fn non_zero_exit_becomes_error_with_status_and_stderr() {
         run(ScriptStatus::Ok, 2, "", "usage: bad flag\n", false),
         ScriptToolOutput::Text,
     )
-    .into_provider_result();
+    .provider_result();
     let (message, partial) = recoverable_message(result);
     assert!(
         message.contains("exited with code 2"),
@@ -266,7 +266,7 @@ fn timeout_reports_the_limit() {
         run(ScriptStatus::TimedOut, 124, "partial", "", false),
         ScriptToolOutput::Text,
     )
-    .into_provider_result();
+    .provider_result();
     let (message, _) = recoverable_message(result);
     assert!(
         message.contains("timed out after 300s"),
@@ -281,7 +281,7 @@ fn abort_is_fatal_for_the_batch() {
         ScriptToolOutput::Text,
     );
     outcome.aborted = true;
-    match outcome.into_provider_result() {
+    match outcome.provider_result() {
         Err(ToolError::Fatal(error)) => {
             assert!(
                 format!("{error}").contains("was cancelled"),
@@ -309,7 +309,7 @@ fn truncated_text_carries_a_marker() {
         run(ScriptStatus::Ok, 0, "aaaa\nbbbb", "", true),
         ScriptToolOutput::Text,
     )
-    .into_provider_result();
+    .provider_result();
     let value = output_value(result);
     let text = value["content"][0]["text"].as_str().unwrap();
     assert!(
@@ -352,7 +352,7 @@ fn json_mode_rejects_truncated_stdout_even_with_a_valid_prefix() {
         run(ScriptStatus::Ok, 0, "{\"ok\": true}0000", "", true),
         ScriptToolOutput::Json,
     )
-    .into_provider_result();
+    .provider_result();
     let (message, partial) = recoverable_message(result);
     assert!(
         message.contains("capture cap"),
@@ -387,7 +387,7 @@ fn failure_payload_carries_the_inner_call_trace() {
         dropped: 3,
         first_failed: Some(entry),
     };
-    let (_, partial) = recoverable_message(failed.into_provider_result());
+    let (_, partial) = recoverable_message(failed.provider_result());
     let partial = partial.expect("failure payload rides along");
     assert_eq!(partial["trace"][0]["name"], "probe_run");
     assert_eq!(partial["trace"][0]["status"], "tool_error");
@@ -593,4 +593,16 @@ async fn python_body_inner_calls_keep_model_style_results() {
         Some("True"),
         "{value}"
     );
+}
+
+/// The provider returns the capped result, not the raw classification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_caps_oversized_output() {
+    let harness = faketool_harness(json!({"bash": "seq 1 60000"}), BTreeMap::new());
+    let value = harness.call_wrap().await;
+    let len = serde_json::to_vec(&value).unwrap().len();
+    assert!(len <= harnx_core::safety::DEFAULT_MAX_BYTES, "{len}");
+    let text = value["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("original not retained"), "{text}");
+    assert!(text.starts_with("[Script tool output exceeded"), "{text}");
 }

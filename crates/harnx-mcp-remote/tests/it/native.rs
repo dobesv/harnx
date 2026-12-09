@@ -11,5 +11,6 @@ mod http;
 mod lifecycle;
 mod message_patches;
 mod nats_structured_result;
+mod output_policy;
 mod pool;
 mod security;

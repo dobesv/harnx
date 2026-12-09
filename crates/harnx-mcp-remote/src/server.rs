@@ -16,6 +16,9 @@ use crate::client_handler::RemoteClientHandler;
 use crate::message_patches::{MessagePatchError, MessagePatches};
 use crate::transport::{build_client_credentials_transport, build_transport, UpstreamTransport};
 use rmcp::transport::streamable_http_client::StreamableHttpError;
+use stdio_bound::{finish_result, ResultLimits};
+
+mod stdio_bound;
 
 /// Replaces untrusted upstream text in failed tool results and decoded MCP
 /// service errors under client-credentials mode. Upstream text can echo the
@@ -156,6 +159,7 @@ fn tool_call_succeeded(result: &Result<CallToolResult, ErrorData>) -> bool {
 pub struct RemoteProxyServer {
     cli: Cli,
     patches: MessagePatches,
+    limits: ResultLimits,
     connection: Mutex<Option<RunningService<RoleClient, RemoteClientHandler>>>,
     shutdown: CancellationToken,
 }
@@ -166,6 +170,7 @@ impl RemoteProxyServer {
     pub fn new(cli: Cli) -> Result<Self, harnx_jaq_patch::PipelineCompileError> {
         Ok(Self {
             patches: MessagePatches::from_flags(&cli)?,
+            limits: ResultLimits::from_policies(cli.output.policies()),
             cli,
             connection: Mutex::new(None),
             shutdown: CancellationToken::new(),
@@ -411,11 +416,7 @@ impl RemoteProxyServer {
         };
         // The result patch sees the message after the safe-error decision
         // above, which keys on the upstream's original `isError`.
-        let result = result.map(|result| {
-            self.patches
-                .tool_result(result)
-                .unwrap_or_else(|error| patch_failure("upstream tool result rejected", error))
-        });
+        let result = finish_result(&self.patches, &self.limits, &tool_name, result).await;
         // mcp-remote is stdio-only; without a cached list, labels follow the upstream tool namespace.
         harnx_metrics::record_tool_call(
             &tool_name,

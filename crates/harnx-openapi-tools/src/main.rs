@@ -17,5 +17,14 @@ async fn main() -> Result<()> {
     // failure exits with a clear diagnostic before any broker connection or
     // listener is opened, and `--list-tools` never connects anywhere.
     let dispatcher = cli.build_dispatcher().await?;
-    harnx_toolset_server::run_toolset_main(dispatcher).await
+    // Only NATS serving has a client, and with it attachment storage for
+    // oversized results; MCP modes return previews alone.
+    harnx_toolset_server::run_toolset_main_with_factory(move |client| match client {
+        Some(client) => {
+            let replicas = harnx_nats_common::connect::parse_replicas_env()?.unwrap_or(1);
+            Ok(dispatcher.with_result_storage(async_nats::jetstream::new(client), replicas))
+        }
+        None => Ok(dispatcher),
+    })
+    .await
 }

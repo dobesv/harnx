@@ -424,9 +424,11 @@ stdout is parsed:
 - Non-empty stderr with an exit code of `0` is preserved in the `stderr` field
   of the result payload; it does not fail the tool call.
 - If stdout exceeds the 1 MiB stream capture cap, the output is marked with
-  `stdout_truncated: true` and the truncation marker
-  `[stdout truncated at the script output cap; discarded output is unavailable]`
-  is appended. The tool call still succeeds.
+  `stdout_truncated: true` and labelled as cut at the script output cap. The
+  tool call still succeeds. Output that large is always over the result limit,
+  so it is retained and previewed as described in
+  [Oversized results](#oversized-results); the retained original holds only
+  the captured bytes.
 
 ### `output: json`
 
@@ -458,6 +460,49 @@ stdout is parsed:
     structuredContent: {items: .items}
   }'
   ```
+
+### Oversized results
+
+A script tool's result is limited to 131072 bytes, measured as the serialized
+tool output: stdout plus `stderr`, the other result fields and JSON escaping.
+Smaller results are returned unchanged. Past the limit:
+
+- Stderr is trimmed first (to 32 KiB, then a short tail, then a note that it
+  was omitted). If the result then fits, stdout is returned whole.
+- Otherwise the complete stdout is stored as a session attachment and the
+  result becomes a preview: a notice with the size, MIME type and `cid:` URL,
+  then an outline (JSON, NDJSON, YAML, Markdown or mixed prose/JSON) or a
+  head/tail excerpt.
+  Read the original with `attachment_read`: `select` with an outline ID or
+  path from the preview, `view=outline`, `grep`, or line and byte ranges. JSON
+  and MCP output is stored as `application/json`; text is stored under the
+  format it is detected as, or `text/plain`. `output: json` stores stdout as
+  printed. `output: mcp` stores the result as the model would see it: without
+  `structuredContent` (unless a script made the call) and without content
+  blocks addressed only to the user, since the model can read the attachment.
+  When removing user-only blocks makes an `output: mcp` result fit the limit,
+  the filtered result is returned directly with no retention or overflow notice.
+- For `output: json` and `output: mcp` the preview is text content only, with
+  no `structuredContent`, so a calling script never reads the preview as data.
+  An MCP result's `isError: true` is kept; an `isError` key in `output: json`
+  data is just data.
+- Without attachment storage (no session), or when storing fails, the preview
+  says `original not retained`. A successful run stays a success either way.
+
+Failures stay failures, and their message and `partial_result` are cut to fit
+the same limit: stderr first, then stdout, then trace rows (counted in
+`trace_dropped`). For `output: json`, unparseable stdout is retained when the
+error exceeds the limit; stdout cut by the capture cap is also retained. When
+retained, the message names its `cid:` URL (`partial_result.stdout_original`).
+Capture-capped stdout is labelled partial: it is not the complete output, and
+`partial_result.stdout_original_partial` is `true`.
+
+`output: mcp` stdout in a failure is shown and stored only as the model would
+see it: when it parses, `partial_result.stdout` and the stored copy leave out
+`structuredContent` (unless a script made the call) and content blocks
+addressed only to the user. Stdout that doesn't parse, including any the
+capture cap cut, can't be filtered: it is never stored, and
+`partial_result.stdout` shows it only when it is short enough to show whole.
 
 ## Describing the result for scripts
 
@@ -571,8 +616,8 @@ The shape depends on `output`:
 | Case | `result` |
 | :--- | :--- |
 | `output: text` | `{status: "ok", exit_code, limit_hit, content: [{type: "text", text}]}`, plus `stderr` when stderr is non-empty and `stdout_truncated: true` when the output cap cut stdout. The script's stdout is `result.content[0].text`. |
-| `output: json` | The parsed JSON value the script printed, as it is: an object, array, string or number. |
-| `output: mcp` | The object the script printed, without `structuredContent`: `{content: [...]}`. |
+| `output: json` | The parsed JSON value the script printed, as it is: an object, array, string or number. Over the result limit, a preview: `{content: [{type: "text", text}]}`. |
+| `output: mcp` | The object the script printed, without `structuredContent`: `{content: [...]}`. Over the result limit, a preview in `content[0].text`, keeping `isError`. |
 | Failure (any mode) | `{is_error: true, error: "<message>", partial_result: {...}}`. The message names the failure and carries bounded stderr; `partial_result` holds `status`, `exit_code`, `stdout`, `stderr`, `limit_hit` and the inner-call trace. |
 
 A failed run has none of the success fields, so a success template that reads
@@ -684,7 +729,9 @@ under the following limits:
   Native interpreter operations observe cancellation at their next boundary,
   not instantly; the BashKit parser, memory, job, and VFS limits retain their
   defaults (see `crates/harnx-script/README.md`).
-- **Output caps**: Captured stdout and stderr are capped at 1 MiB each.
+- **Output caps**: Captured stdout and stderr are capped at 1 MiB each. The
+  tool result is limited to 131072 serialized bytes; see
+  [Oversized results](#oversized-results).
 - **Command limit**: Bash scripts can execute at most 10,000 commands per run.
 - **Concurrency cap**: At most 8 inner tool calls can execute in parallel.
 - **Call budget**: A script can execute at most 1,000 inner tool calls per run.

@@ -29,7 +29,8 @@ impl RemoteCredentialsToolset {
             self.lifecycle.server_name(),
         )
         .await?;
-        // Result limits reuse the bridge's shared implementation (T4).
+        // Result limits reuse the bridge's shared implementation (T4); the
+        // per-tool policy keys on the upstream tool name.
         let session = invocation
             .context
             .invoking_session
@@ -43,7 +44,7 @@ impl RemoteCredentialsToolset {
             });
         self.lifecycle
             .result_limits
-            .normalize(result, session.as_ref())
+            .normalize_tool(&invocation.tool, result, session.as_ref())
             .await
     }
 

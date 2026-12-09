@@ -55,12 +55,14 @@ pub(crate) async fn read(
     if !overflow::exceeds(source, &opts) {
         return None;
     }
-    let known = params
-        .language
-        .as_deref()
-        .and_then(overflow::named_format)
-        .or_else(|| overflow::mime_format(&blob.mime_type));
-    if let Some(outline) = OverflowOutline::prepare(source, known).await {
+    // Same resolution as the structural read path, so preview IDs and paths
+    // select the same entries when passed back to attachment_read.
+    let hint = harnx_structure::FormatHint {
+        language: params.language.as_deref(),
+        mime: Some(&blob.mime_type),
+        path: None,
+    };
+    if let Some(outline) = OverflowOutline::prepare_hint(source, &hint).await {
         let common = json!({"url":params.url,"language":outline.index.format.name()});
         let result = outline.fit(opts.max_output_bytes, |page| {
             CallToolResult::success(vec![

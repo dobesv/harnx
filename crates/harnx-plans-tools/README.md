@@ -108,4 +108,13 @@ command) to see the top-level page fields. Plan list items are summaries with
 `plans_get_plan`. Python calls such as `tools.plans_list_plans()` return a dict.
 Use `next_cursor` as `cursor` to read the next page.
 
+A `get_plan`, `get_task` or `get_note` result is limited to 131072 bytes,
+measured as compact serialized JSON. Larger results come back as a successful
+text preview of the document's rendered Markdown, headed by a notice with the
+plan or item URL. The document is already stored, so nothing new is written:
+read it with `attachment_read` on that URL, using `view=outline` and then
+`select` with an outline ID, `grep`, or line and byte ranges. Oversized
+results drop `structuredContent` in every call style. Results within the limit
+are unchanged.
+
 Writes use revision compare-and-set and retry conflicts up to five times. Writes touch owner session activity so active plans follow session retention instead of a separate filesystem cleanup policy. Reads don't, so a session whose plans are only read still expires.

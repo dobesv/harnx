@@ -53,7 +53,7 @@ The server name comes from `--name` or `HARNX_MCP_REMOTE_NAME`, and agents see t
 What shared mode keeps from `harnx-mcp-bridge`:
 
 - **`--enable-tool <glob>`** (repeatable) publishes only upstream tools whose raw names match a glob. Calls to other tools are rejected, not just hidden. The flag is shared-mode only: with `--mcp-stdio` or `--credentials-key-file` it is a usage error, so it is never silently ignored.
-- **Result-size limits.** A result over the default size limit is replaced by a bounded reply, and the original is kept as an attachment the caller can read, the same as for the bridge. Without a trusted calling session the call fails with a bounded error and nothing is kept.
+- **Result-size limits.** A result over the size limit is replaced by a bounded preview (a structural outline for JSON, NDJSON and Markdown), and the original is kept as an attachment the caller can read, the same as for the bridge. Without a trusted calling session, or in `--mcp-stdio` mode, the preview says the original was not retained and nothing is kept; the result keeps its success or `isError` status. The `--max-result-bytes`, `--result-shape`, `--no-retain-result`, `--no-result-outline` and `--tool-result-policy` flags tune this; see [Bounding Large Results](../../docs/configuration/tool-servers.md#bounding-large-results-output-policy-flags).
 - **Instructions.** The upstream's `instructions_template` (from its server info) is published with the registration, with or without `--enable-tool`.
 - **Output schemas.** Each upstream tool's `outputSchema` is stored as a summary, so `help <tool>` in a `bash` script lists the result fields.
 
@@ -338,7 +338,7 @@ generation, local and hosted setup, and provider recipes.
 
 ## Environment Variables
 
-Command-line flags for the shared and stdio modes (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, `--oauth-scope`, `--mcp-stdio`, `--enable-tool`, `--tools-list-patch`, `--tool-call-patch`, and `--tool-result-patch`) have corresponding environment variables:
+Command-line flags for the shared and stdio modes (except `--header`, `--oauth-client-id`, `--oauth-client-secret-file`, `--oauth-scope`, `--mcp-stdio`, `--enable-tool`, `--tools-list-patch`, `--tool-call-patch`, `--tool-result-patch`, `--result-shape`, `--no-retain-result`, `--no-result-outline`, and `--tool-result-policy`) have corresponding environment variables:
 
 | Flag | Environment Variable | Description |
 | :--- | :--- | :--- |
@@ -354,3 +354,4 @@ Command-line flags for the shared and stdio modes (except `--header`, `--oauth-c
 | `--name <NAME>` | `HARNX_MCP_REMOTE_NAME` | Tool server name; required in shared NATS mode. |
 | `--mcp-stdio` | (None) | Run the stdio proxy instead of registering on NATS. |
 | `--enable-tool <GLOB>` | (None) | Repeatable. Publish only matching upstream tools. Shared NATS mode only. |
+| `--max-result-bytes <BYTES>` | `HARNX_MCP_MAX_RESULT_BYTES` | Per-result serialized byte cap (default `131072`, minimum `1024`; CLI wins). All modes. |

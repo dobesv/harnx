@@ -6,18 +6,35 @@ Add native or MCP tools, map errors, and preserve result limits.
 
 ### MCP bridge result limits
 
-Bridged MCP tool results are capped at 128 KiB serialized JSON by default
-(`--max-result-bytes` / `HARNX_MCP_MAX_RESULT_BYTES`, minimum 1024). Oversized parts
-offload to NATS attachments with original MIME and bytes; oversized aggregates fall back
-to `application/json`, preserving success status for collective fitting parts if representable,
-or returning an explicit error for unrepresentable schemas/metadata. Calls without trusted
-session identity or NATS storage (e.g. direct CLI) return bounded recoverable errors
-without retaining originals. Native tool results above 128 KiB pass unchanged when within
-server storage/wire limits (broker `max_payload` and journal KV row budget); the 128 KiB
-presentation cap applies only to bridged results. See
+`harnx_toolset_server::result_limits::ResultLimits` applies an
+`OutputPolicies` cap to results from `harnx-mcp-bridge`, `harnx-mcp-remote`,
+`harnx-openapi-tools` and `harnx-fetch-tools`, set with `--max-result-bytes`
+(minimum 1024) and the other output-policy flags. The bridge, remote and fetch
+servers default to 128 KiB of serialized JSON, and the bridge and remote also
+read `HARNX_MCP_MAX_RESULT_BYTES`. `harnx-openapi-tools` defaults to its inline
+reply ceiling (120 KiB, lower with `--host-payload-limit`) and clamps every cap
+to it. A result within its cap passes unchanged. Otherwise
+each oversized part becomes a bounded preview (an outline for JSON, NDJSON,
+YAML, Markdown and mixed text, head/tail otherwise) and anything that still
+doesn't fit becomes one text summary of the whole result as `application/json`.
+Truncation never turns a success into an error, and an upstream `isError` is
+kept. Originals are stored as session attachments when the call has a trusted
+session, storage and `retain`; otherwise the preview says "original not
+retained". Native toolsets that bound their own results (`plans`,
+`grep_query`, script tools, session metadata) reuse the same notice, preview
+and `FitJob` helpers; other native results pass unchanged when within server
+storage/wire limits (broker `max_payload` and journal KV row budget). See
 [MCP bridge result limits](../../crates/harnx-mcp-bridge/README.md#result-limits-and-original-attachments) and
 [oversized terminal tool replies](../nats/tool-results.md#oversized-terminal-tool-replies) for per-result caps, attachment paging,
 and output-only terminal guard.
+
+Invariants when changing or adopting `ResultLimits` and `FitJob`:
+
+- **Enable `structured-preview`**: `harnx-toolset-server` gates `harnx-structure` behind the optional `structured-preview` Cargo feature. Without it, previews silently fall back to head/tail and `detected_mime` falls back to JSON-or-`text/plain`.
+- **Preflight multi-part replacements**: `Normalization::replace_parts` (`crates/harnx-toolset-server/src/result_limits.rs`, `parts.rs`) checks every oversized part with `parts::may_replace` before uploading any attachment, so a fallback to `aggregate()` does not leave deterministic orphan attachments.
+- **Top-level audience filtering**: `result_limits` uses `harnx_core::tool_audience::{is_user_only_block, without_user_only_blocks}` (shared with script-tool bounding and `trace_capture::redact`), filtering only top-level `content[]` blocks (`annotations.audience` has `user` without `assistant`, or any `user`-addressed `application/a2ui+json` resource). Oversized user-only parts fail `may_replace` and route to `aggregate()`, which strips top-level user-only blocks before previewing and retaining; small plain `user`-only text blocks beside an oversized visible part stay unchanged because `harnx_engine` still uses its separate `a2ui` checks.
+- **Blocking parse boundary**: `FitJob::run` (`presentation.rs`) runs `fit()` via `tokio::task::spawn_blocking` because `harnx-structure` enforces a ~2 s parse budget (`PARSE_BUDGET`), 4 MiB input cap (`MAX_SOURCE_BYTES`), and 10,000-entry index cap (`MAX_ENTRIES`). Don't run `overflow::preview` directly on an async worker thread.
+- **Sanitized storage logs**: `result_limits/storage.rs` (and `harnx_runtime::retained_output::store_text`) omit the error chain when logging attachment write failures because the chain names the session-owned object key.
 
 ### MCP bridge request timeout policy
 

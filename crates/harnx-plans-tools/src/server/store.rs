@@ -259,6 +259,7 @@ pub(crate) fn result_text(text: impl Into<String>) -> Result<CallToolResult, Err
 
 pub(crate) const PLAN_MARKDOWN_MIME: &str = "text/markdown; charset=utf-8";
 
+#[derive(Clone)]
 pub(crate) struct ResponseResource {
     url: String,
     name: &'static str,
@@ -308,7 +309,7 @@ fn result_json_with_resources(
     result_text_with_resources(text, resources)
 }
 
-fn result_text_with_resources(
+pub(crate) fn result_text_with_resources(
     text: String,
     resources: Vec<ResponseResource>,
 ) -> Result<CallToolResult, ErrorData> {
