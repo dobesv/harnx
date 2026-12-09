@@ -1043,3 +1043,6 @@ mod read_output;
 
 #[path = "it/mutation_output.rs"]
 mod mutation_output;
+
+#[path = "it/oversized_read.rs"]
+mod oversized_read;

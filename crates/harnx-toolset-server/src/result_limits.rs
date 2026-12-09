@@ -1,59 +1,74 @@
-//! Per-result presentation limits. Stored originals are never truncated.
+//! Per-result presentation limits driven by [`OutputPolicies`]. Stored
+//! originals are never truncated.
+//!
+//! A result within the tool's `max_bytes` passes unchanged. Otherwise each
+//! oversized content part becomes a bounded preview, and anything that still
+//! can't fit becomes one text summary of the whole result. With a trusted
+//! session, storage and `retain`, originals are kept as session attachments and
+//! previews point at them; without any of those, or when storage fails, the
+//! preview says the original was not retained. Truncation never marks a
+//! successful result as an error, and an upstream `isError` is kept.
 
+mod aggregate;
 mod parts;
+mod presentation;
+mod preview;
 mod storage;
+mod text;
 
 use async_nats::jetstream;
-use base64::{engine::general_purpose::STANDARD, Engine};
-use harnx_blob_store::media::MediaBlob;
 use harnx_core::cid_url::SessionRef;
 use harnx_toolset::ToolInvokeError;
 use serde_json::{json, Value};
 
-use parts::replace_part;
-use storage::{data_url_cid, fatal, AttachmentUploads, Storage};
+use crate::output_policy::{OutputPolicies, OutputPolicy};
+use parts::{may_replace, replace_part};
+pub use presentation::{recovery_hint, result_limit_notice, text_mime, FitJob};
+use storage::{Retention, Storage};
 
 pub const DEFAULT_MAX_RESULT_BYTES: usize = harnx_core::safety::DEFAULT_MAX_BYTES;
-/// Room for an explicit error, attachment reference and retrieval instructions.
+/// Room for a notice, attachment reference and retrieval instructions.
 pub const MIN_MAX_RESULT_BYTES: usize = 1024;
 
 pub fn parse_max_result_bytes(raw: &str) -> Result<usize, String> {
     let value = raw
         .parse::<usize>()
         .map_err(|_| "expected a positive byte count".to_string())?;
-    if value < MIN_MAX_RESULT_BYTES {
-        return Err(format!(
-            "must be at least {MIN_MAX_RESULT_BYTES} serialized bytes"
-        ));
-    }
-    Ok(value)
+    check_max_result_bytes(value)
 }
 
-/// Reuses the serving connection; callers without attested ownership cannot offload.
+pub fn check_max_result_bytes(value: usize) -> Result<usize, String> {
+    match value >= MIN_MAX_RESULT_BYTES {
+        true => Ok(value),
+        false => Err(format!(
+            "must be at least {MIN_MAX_RESULT_BYTES} serialized bytes"
+        )),
+    }
+}
+
+/// Applies [`OutputPolicies`] to MCP `CallToolResult` JSON. Reuses the serving
+/// connection; callers without attested ownership cannot retain originals.
+#[derive(Default)]
 pub struct ResultLimits {
-    max_bytes: usize,
+    policies: OutputPolicies,
     storage: Option<Storage>,
 }
 
-impl Default for ResultLimits {
-    fn default() -> Self {
+impl ResultLimits {
+    /// The default policy with a different byte cap.
+    pub fn new(max_bytes: usize) -> anyhow::Result<Self> {
+        let policies = OutputPolicies::builder()
+            .max_bytes(max_bytes)
+            .build()
+            .map_err(|error| anyhow::anyhow!("max-result-bytes {error}"))?;
+        Ok(Self::from_policies(policies))
+    }
+
+    pub fn from_policies(policies: OutputPolicies) -> Self {
         Self {
-            max_bytes: DEFAULT_MAX_RESULT_BYTES,
+            policies,
             storage: None,
         }
-    }
-}
-
-impl ResultLimits {
-    pub fn new(max_bytes: usize) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            max_bytes >= MIN_MAX_RESULT_BYTES,
-            "max-result-bytes must be at least {MIN_MAX_RESULT_BYTES}"
-        );
-        Ok(Self {
-            max_bytes,
-            storage: None,
-        })
     }
 
     pub fn with_storage(mut self, jetstream: jetstream::Context, replicas: usize) -> Self {
@@ -61,37 +76,104 @@ impl ResultLimits {
         self
     }
 
+    pub fn policies(&self) -> &OutputPolicies {
+        &self.policies
+    }
+
+    /// Bound `original` with the default policy, ignoring per-tool overrides.
     pub async fn normalize(
         &self,
         original: Value,
         session: Option<&SessionRef>,
     ) -> Result<Value, ToolInvokeError> {
-        let bytes = serde_json::to_vec(&original).map_err(fatal)?;
-        if bytes.len() <= self.max_bytes {
-            return Ok(original);
+        let policy = *self.policies.default_policy();
+        Ok(self.apply(policy, original, session).await)
+    }
+
+    /// Bound `original` with the policy for `tool`, the name the wrapper exposes.
+    pub async fn normalize_tool(
+        &self,
+        tool: &str,
+        original: Value,
+        session: Option<&SessionRef>,
+    ) -> Result<Value, ToolInvokeError> {
+        let policy = self.policies.for_tool(tool);
+        Ok(self.apply(policy, original, session).await)
+    }
+
+    async fn apply(
+        &self,
+        policy: OutputPolicy,
+        original: Value,
+        session: Option<&SessionRef>,
+    ) -> Value {
+        let size = serialized_len(&original);
+        if size <= policy.max_bytes {
+            return original;
         }
-        let (Some(session), Some(storage)) = (session, &self.storage) else {
-            let advice = match paging_advice(&original) {
-                Some(advice) => format!(": a script {advice}"),
-                None => ".".to_owned(),
-            };
-            return Ok(error(&format!("MCP result exceeds max-result-bytes; original was not retained because trusted session attachment storage is unavailable. Tool side effects may already have occurred. Narrow the tool request before retrying{advice}")));
-        };
-        StoredResult {
+        let retention = self.retention(policy, session).await;
+        Normalization {
             original: &original,
-            bytes: &bytes,
-            session,
-            uploads: storage.uploads(session).await?,
+            size,
+            policy,
+            retention: retention.as_ref(),
         }
-        .normalize(self.max_bytes)
+        .run()
         .await
+    }
+
+    /// Upload capability when `policy` retains and a session and storage exist.
+    async fn retention<'a>(
+        &'a self,
+        policy: OutputPolicy,
+        session: Option<&'a SessionRef>,
+    ) -> Option<Retention<'a>> {
+        match (policy.retain, session, &self.storage) {
+            (true, Some(session), Some(storage)) => storage.retention(session).await,
+            _ => None,
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-enum AggregateReason {
-    PreserveFields,
-    SchemaError,
+/// One oversized result and what can be done with it.
+struct Normalization<'a> {
+    original: &'a Value,
+    /// Compact serialized size of `original`.
+    size: usize,
+    policy: OutputPolicy,
+    retention: Option<&'a Retention<'a>>,
+}
+
+impl Normalization<'_> {
+    async fn run(&self) -> Value {
+        let Some(plan) = PartPlan::new(self.original, self.policy.max_bytes) else {
+            return self.aggregate().await;
+        };
+        match self.replace_parts(plan).await {
+            Some(result) if serialized_len(&result) <= self.policy.max_bytes => result,
+            // Escaping, metadata, commas and all envelope fields count toward the cap.
+            _ => self.aggregate().await,
+        }
+    }
+
+    async fn replace_parts(&self, plan: PartPlan) -> Option<Value> {
+        // Check every part before uploading any: one only the aggregate
+        // summary can represent would leave earlier parts' copies orphaned.
+        let content = &self.original["content"];
+        if !plan
+            .indices
+            .iter()
+            .all(|&index| may_replace(&content[index], plan.budget, self))
+        {
+            return None;
+        }
+        let mut result = self.original.clone();
+        for index in plan.indices {
+            let replacement = replace_part(&result["content"][index], plan.budget, self).await?;
+            result["content"][index] = replacement;
+        }
+        Some(result)
+    }
 }
 
 struct PartPlan {
@@ -100,13 +182,11 @@ struct PartPlan {
 }
 
 impl PartPlan {
-    fn new(original: &Value, max_bytes: usize) -> Result<Self, AggregateReason> {
-        let parts = original
-            .get("content")
-            .and_then(Value::as_array)
-            .ok_or(AggregateReason::SchemaError)?;
+    /// `None` when the whole result needs the aggregate summary.
+    fn new(original: &Value, max_bytes: usize) -> Option<Self> {
+        let parts = original.get("content").and_then(Value::as_array)?;
         // Only parts that cannot fit alone in a minimal result are oversized.
-        // Many individually fitting parts use the explicit aggregate fallback.
+        // Many individually fitting parts use the aggregate summary.
         let indices: Vec<usize> = parts
             .iter()
             .enumerate()
@@ -114,108 +194,19 @@ impl PartPlan {
             .map(|(index, _)| index)
             .collect();
         if indices.is_empty() {
-            return Err(AggregateReason::PreserveFields);
+            return None;
         }
         let mut skeleton = original.clone();
         for &index in &indices {
             skeleton["content"][index] = Value::Null;
         }
         let base_bytes = serialized_len(&skeleton).saturating_sub(4 * indices.len());
-        let available = max_bytes
-            .checked_sub(base_bytes)
-            .ok_or(AggregateReason::PreserveFields)?;
-        Ok(Self {
+        let available = max_bytes.checked_sub(base_bytes)?;
+        Some(Self {
             budget: available / indices.len(),
             indices,
         })
     }
-}
-
-/// Original JSON and upload capability stay together throughout fallback handling.
-struct StoredResult<'a> {
-    original: &'a Value,
-    bytes: &'a [u8],
-    session: &'a SessionRef,
-    uploads: AttachmentUploads<'a>,
-}
-
-impl StoredResult<'_> {
-    async fn normalize(&self, max_bytes: usize) -> Result<Value, ToolInvokeError> {
-        let plan = match PartPlan::new(self.original, max_bytes) {
-            Ok(plan) => plan,
-            Err(reason) => return self.aggregate(max_bytes, reason).await,
-        };
-        let mut result = self.original.clone();
-        for index in plan.indices {
-            let Some(replacement) = replace_part(
-                &result["content"][index],
-                plan.budget,
-                self.session,
-                &self.uploads,
-            )
-            .await?
-            else {
-                return self
-                    .aggregate(max_bytes, AggregateReason::SchemaError)
-                    .await;
-            };
-            result["content"][index] = replacement;
-        }
-        // Escaping, metadata, commas and all envelope fields count toward the cap.
-        if serialized_len(&result) <= max_bytes {
-            Ok(result)
-        } else {
-            self.aggregate(max_bytes, AggregateReason::SchemaError)
-                .await
-        }
-    }
-
-    async fn aggregate(
-        &self,
-        max_bytes: usize,
-        reason: AggregateReason,
-    ) -> Result<Value, ToolInvokeError> {
-        let url = data_url_cid(
-            self.session,
-            "application/json",
-            &STANDARD.encode(self.bytes),
-        );
-        self.uploads
-            .put(MediaBlob {
-                url: &url,
-                bytes: self.bytes,
-                mime_type: "application/json",
-            })
-            .await?;
-        let marker = format!("MCP result exceeds max-result-bytes. Full original result (application/json): {url}. Read with attachment_read using byte_offset/byte_limit, or narrow the tool request.");
-        let mut aggregate = self.original.clone();
-        aggregate["content"] = json!([{"type": "text", "text": marker}]);
-        if matches!(reason, AggregateReason::PreserveFields)
-            && serialized_len(&aggregate) <= max_bytes
-        {
-            return Ok(aggregate);
-        }
-        // Never substitute arbitrary objects into structuredContent or _meta.
-        let advice = paging_advice(self.original)
-            .map(|advice| format!(" A script {advice}"))
-            .unwrap_or_default();
-        let result = error(&format!("{marker} Original structuredContent, metadata or content cannot be represented within the limit; this is an explicit size error, not a replacement output schema. Tool side effects may already have occurred.{advice}"));
-        if serialized_len(&result) <= max_bytes {
-            Ok(result)
-        } else {
-            // Session identities themselves can make a CID too long for the cap.
-            Ok(error("MCP result exceeds max-result-bytes. Original retained in session attachment storage, but its reference cannot fit within this limit. Increase max-result-bytes. Tool side effects may already have occurred."))
-        }
-    }
-}
-
-/// What a script can do about an oversized result, as the words after "a script". Only results with
-/// `structuredContent` come from tools whose flags a script can change; a
-/// direct call to another server has no such flags to suggest.
-fn paging_advice(original: &Value) -> Option<&'static str> {
-    original.get("structuredContent").map(|_| {
-        "can page with a smaller --max-output-bytes or --limit, or the operator can raise the bridge's --max-result-bytes."
-    })
 }
 
 fn serialized_len(value: &Value) -> usize {
@@ -223,8 +214,4 @@ fn serialized_len(value: &Value) -> usize {
     serde_json::to_vec(value)
         .expect("serialize JSON Value")
         .len()
-}
-
-fn error(message: &str) -> Value {
-    json!({"content": [{"type": "text", "text": message}], "isError": true})
 }

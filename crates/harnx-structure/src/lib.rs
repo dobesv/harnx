@@ -5,21 +5,35 @@ mod cache;
 mod code;
 mod data;
 mod data_pointer;
+mod data_resolve;
+#[cfg(test)]
+mod data_resolve_tests;
+mod data_shape;
 mod data_syntax;
 #[cfg(test)]
 mod data_tests;
 mod data_values;
+mod data_walk;
+#[cfg(test)]
+mod format_tests;
+mod json_scan;
 mod markdown;
+mod mixed;
+mod resolve;
+mod segments;
+mod size;
 #[cfg(test)]
 mod tests;
 
 pub use cache::IndexCache;
 pub use data_pointer::validate_json_pointer;
+pub use resolve::{detect, mime_format, named_format, resolve_format, FormatHint};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+pub use size::human_size;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, Node, ParseOptions, Parser};
+use tree_sitter::{Language, Node, ParseOptions, Parser, Tree};
 
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
@@ -28,10 +42,15 @@ const MAX_LABEL_BYTES: usize = 240;
 const MAX_QUALIFIED_BYTES: usize = 1024;
 // Bump when extraction rules change. Dependency versions are pinned in Cargo.lock;
 // the cache is in-process and cannot survive a binary/grammar upgrade.
-const INDEX_VERSION: &str = "v2";
+// v3: data rows carry counts/sizes, Markdown fences become `code` entries,
+// NDJSON and mixed prose/JSON formats exist, and wide data is depth-limited.
+const INDEX_VERSION: &str = "v3";
+pub(crate) const PARSE_BUDGET: Duration = Duration::from_secs(2);
 const ID_HASH_HEX: usize = 32;
 const ID_PREFIX_BYTES: usize = INDEX_VERSION.len() + 1 + ID_HASH_HEX;
 
+/// A structural source format. Data formats (`Json`, `Yaml`, `Ndjson`, `Mixed`)
+/// are addressed with JSON Pointers; the others with qualified names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Markdown,
@@ -39,8 +58,15 @@ pub enum Format {
     TypeScript,
     Tsx,
     Python,
+    /// Exactly one strict JSON value.
     Json,
+    /// A YAML document stream; `/N` selects document N.
     Yaml,
+    /// Whitespace-separated JSON values, normally one per line; `/N` selects record N.
+    Ndjson,
+    /// Prose with JSON values starting on their own lines; `/N` selects segment N
+    /// (`text` or a JSON value), and JSON segments have JSON Pointer children.
+    Mixed,
 }
 
 impl Format {
@@ -53,7 +79,8 @@ impl Format {
             "py" | "pyi" => Ok(Self::Python),
             "json" => Ok(Self::Json),
             "yaml" | "yml" => Ok(Self::Yaml),
-            _ => Err("Structural reads support Markdown, Rust, TypeScript/TSX, Python, JSON and YAML extensions. Use an ordinary content read for this file.".into()),
+            "ndjson" | "jsonl" => Ok(Self::Ndjson),
+            _ => Err("Structural reads support Markdown, Rust, TypeScript/TSX, Python, JSON, NDJSON and YAML extensions; pass language (for example mixed) or use an ordinary content read for this file.".into()),
         }
     }
 
@@ -66,6 +93,24 @@ impl Format {
             Self::Python => "python",
             Self::Json => "json",
             Self::Yaml => "yaml",
+            Self::Ndjson => "ndjson",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    /// MIME type to store a retained original under, so that [`resolve_format`]
+    /// maps it back to this format. `Mixed` is plain text that detection resolves.
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Markdown => "text/markdown",
+            Self::Rust => "text/x-rust",
+            Self::TypeScript => "text/typescript",
+            Self::Tsx => "text/tsx",
+            Self::Python => "text/x-python",
+            Self::Json => "application/json",
+            Self::Yaml => "application/yaml",
+            Self::Ndjson => "application/x-ndjson",
+            Self::Mixed => "text/plain",
         }
     }
 
@@ -76,13 +121,18 @@ impl Format {
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Json => tree_sitter_json::LANGUAGE.into(),
+            Self::Json | Self::Ndjson | Self::Mixed => tree_sitter_json::LANGUAGE.into(),
             Self::Yaml => tree_sitter_yaml::LANGUAGE.into(),
         }
     }
 
     pub fn is_data(self) -> bool {
-        matches!(self, Self::Json | Self::Yaml)
+        matches!(self, Self::Json | Self::Yaml | Self::Ndjson | Self::Mixed)
+    }
+
+    /// Formats whose values use strict JSON syntax and key decoding.
+    pub(crate) fn is_json_syntax(self) -> bool {
+        matches!(self, Self::Json | Self::Ndjson)
     }
 }
 
@@ -132,54 +182,53 @@ pub fn parse(format: Format, source: &str, snapshot: String) -> Result<Index, St
     if snapshot != self::snapshot(format, source) {
         return Err("Structural snapshot does not match source, format or index version".into());
     }
-    let mut parser = Parser::new();
-    parser
-        .set_language(&format.language())
-        .map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    let parser_source = data_syntax::parser_source(format, source);
-    let mut progress = |_: &tree_sitter::ParseState| {
-        if start.elapsed() > Duration::from_secs(2) {
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    };
-    let tree = parser
-        .parse_with_options(
-            &mut |offset, _| &parser_source[offset..],
-            None,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        )
-        .ok_or("Structural parsing exceeded its time budget; use an ordinary content read")?;
-    let mut index = Index {
-        format,
-        snapshot,
-        entries: Vec::new(),
-        complete: !tree.root_node().has_error(),
-        notes: Vec::new(),
-        line_starts: std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(i, _)| i + 1))
-            .collect(),
-    };
-    if !index.complete {
-        index.notes.push("Incomplete syntax: outline is partial; selection is disabled. Use an ordinary content read.".into());
-    }
-    if format.is_data() {
-        data::extract(tree.root_node(), source, &mut index);
+    let deadline = Instant::now() + PARSE_BUDGET;
+    let mut index = Index::new(format, snapshot, source);
+    if format == Format::Mixed {
+        mixed::extract_mixed(source, &mut index, deadline);
     } else {
-        extract(tree.root_node(), source, &mut index);
-    }
-    if format == Format::Markdown {
-        markdown::finish_sections(source, &mut index.entries);
+        let tree = parse_tree(format, source, deadline)
+            .ok_or("Structural parsing exceeded its time budget; use an ordinary content read")?;
+        index.complete = !tree.root_node().has_error();
+        if !index.complete {
+            index.notes.push("Incomplete syntax: outline is partial; selection is disabled. Use an ordinary content read.".into());
+        }
+        if format.is_data() {
+            data::extract(tree.root_node(), source, &mut index, MAX_ENTRIES, deadline);
+        } else {
+            extract(tree.root_node(), source, &mut index, deadline);
+        }
+        if format == Format::Markdown {
+            markdown::finish_sections(source, &mut index.entries);
+        }
     }
     // Line offsets are needed only while extracting ranges, not in the cache.
     index.line_starts = Vec::new();
     Ok(index)
 }
 
+/// Parse with the format's grammar, sharing the caller's deadline. `None` means
+/// the time budget ran out.
+pub(crate) fn parse_tree(format: Format, source: &str, deadline: Instant) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&format.language()).ok()?;
+    let parser_source = data_syntax::parser_source(format, source);
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if Instant::now() > deadline {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    parser.parse_with_options(
+        &mut |offset, _| &parser_source[offset..],
+        None,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    )
+}
+
 // qual:allow(iosp) — Iterative syntax traversal dispatches language adapters while tracking lexical parents.
-fn extract(root: Node<'_>, source: &str, index: &mut Index) {
+fn extract(root: Node<'_>, source: &str, index: &mut Index, deadline: Instant) {
     let mut cursor = root.walk();
     let mut ancestors = Vec::new();
     let mut visited = 0;
@@ -194,6 +243,7 @@ fn extract(root: Node<'_>, source: &str, index: &mut Index) {
         let parent = ancestors.last().copied().flatten();
         let added = if index.format == Format::Markdown {
             markdown::heading(node, source, index)
+                .or_else(|| markdown::fence(node, source, index, deadline))
         } else {
             code::definition(node, source, parent, index)
         };
@@ -240,6 +290,19 @@ pub(crate) fn line_at(index: &Index, byte: usize) -> usize {
 }
 
 impl Index {
+    pub(crate) fn new(format: Format, snapshot: String, source: &str) -> Self {
+        Self {
+            format,
+            snapshot,
+            entries: Vec::new(),
+            complete: true,
+            notes: Vec::new(),
+            line_starts: std::iter::once(0)
+                .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
+        }
+    }
+
     pub(crate) fn push(&mut self, mut entry: Entry) -> usize {
         let ordinal = self.entries.len();
         // 128 bits bind IDs to content and extraction version without repeating
@@ -267,8 +330,10 @@ impl Index {
         if self.format.is_data() {
             return data_pointer::matches(self, selector);
         }
+        if self.format == Format::Markdown {
+            return Ok(markdown::matches(self, selector));
+        }
         let separator = match self.format {
-            Format::Markdown => " > ",
             Format::Python => ".",
             _ => "::",
         };

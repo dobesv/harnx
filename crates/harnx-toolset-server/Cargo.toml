@@ -13,12 +13,16 @@ async-nats = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
 futures-util = { workspace = true }
 harnx-blob-store = { path = "../harnx-blob-store" }
 harnx-core = { path = "../harnx-core" }
 harnx-healthz = { workspace = true }
 harnx-metrics = { workspace = true }
 harnx-nats-common = { workspace = true }
+# Outline previews pull in tree-sitter grammars; only wrappers that bound
+# results enable them.
+harnx-structure = { path = "../harnx-structure", optional = true }
 harnx-telemetry = { workspace = true, features = ["mcp", "nats"] }
 harnx-toolset = { path = "../harnx-toolset" }
 log = { workspace = true }
@@ -32,7 +36,13 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 globset = { workspace = true }
 
+[features]
+# Structural outlines (JSON, NDJSON, Markdown, YAML, mixed) in oversized
+# result previews. Without it, previews are head/tail.
+structured-preview = ["dep:harnx-structure"]
+
 [dev-dependencies]
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
 harnx-test-bins = { path = "../harnx-test-bins" }
 harnx-telemetry = { workspace = true, features = ["testing"] }
 metrics = { workspace = true }

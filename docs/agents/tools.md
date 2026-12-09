@@ -172,16 +172,32 @@ as Jinja. Server renaming and enable-tool filtering preserve the template.
 The `harnx-attachment-tools` server provides tools for reading and storing NATS-backed media and plan documents:
 
 - **`attachment_read(url, ...)`**: Read an attachment or rendered plan by its `cid:` URL (`cid:media:` or `cid:plan:`).
-  - Returns image blocks for images, truncated text for text media and rendered plans, and errors for unsupported binary formats.
+  - Returns image blocks for images, truncated text or structural outlines for text media and rendered plans, and errors for unsupported binary formats.
   - Parameters:
-    - `url` (string, required): The canonical `cid:` URL to read.
-    - `offset` (integer, optional): Line number to start reading from (1-indexed).
-    - `limit` (integer, optional): Maximum number of lines to return from offset.
+    - `url` (string, required): The canonical `cid:` URL to read (`cid:media:` or `cid:plan:`).
+    - `view` (string, optional): `"content"` (default) or `"outline"` (structural outline of supported text).
+    - `select` (string, optional): Outline ID, section/symbol path, or JSON Pointer. YAML paths start with `/0` for the first document; Markdown fence data uses `<fence path>#<JSON Pointer>` (for example `Report > code[1]#/items/0`). Returns original source; cannot combine with `view: "outline"` or `max_depth`.
+    - `language` (string, optional): Parser hint (`markdown`, `rust`, `typescript`, `tsx`, `python`, `json`, `yaml`, `ndjson`, `mixed`) for structural reads or automatic overflow when MIME metadata is insufficient (`mixed` is prose with JSON values starting on their own lines). Repeat on `select` and continuation calls.
+    - `max_depth` (integer, optional, minimum 1): Maximum nesting depth of outline entries.
+    - `on_overflow` (string, optional): `"auto"` (default: discovers a bounded outline when useful), `"head_tail"` (ordinary truncation), or `"outline"` (prefers an outline with explicit fallback). Explicit selections disable `auto`; `outline` conflicts with them. Script text is unchanged.
+    - `offset` (integer, optional, minimum 1): Line number to start reading from (1-indexed), or 1-indexed outline row when `view: "outline"`; relative to selected source with `select`.
+    - `limit` (integer, optional): Maximum number of lines to return from `offset` (or outline rows).
     - `head_lines` (integer, optional): Return only the first N lines.
     - `tail_lines` (integer, optional): Return only the last N lines.
-    - `max_output_bytes` (integer, optional): Maximum output size in bytes.
+    - `max_output_bytes` (integer, optional): Maximum output size in bytes (capped at 120 KiB for structural reads).
     - `grep` (string, optional): Regex pattern to filter lines before truncation.
-  - In a `bash` script (`bash_tools`), the command prints the text on stdout and paging or cut-off notices on stderr, with no truncation markers in the data. Byte mode reports `next_byte_offset` and `end_of_content` as fields (see [the crate README](../../crates/harnx-attachment-tools/README.md#output-in-bash-scripts)); line mode names the `offset` that continues in a stderr note, and a cap-cut note without `Use offset=` means the byte cap stopped inside a two-sided head/tail cut — no single continuation line exists, and that is not proof the content ended. An invalid `grep` pattern leaves the text unfiltered with a stderr note. Behind the MCP bridge, a full default 128 KiB page still exceeds the bridge's result limit (#2984): pass a smaller `--byte-limit` or `--max-output-bytes`.
+    - `byte_offset` (integer, optional, minimum 0): Zero-based byte offset (UTF-8 boundary) for ordinary reads, or relative to selected source with `select`. Cannot combine with line/grep selectors, or with `offset` when `select` is set.
+    - `byte_limit` (integer, optional, minimum 1): Maximum bytes to return from `byte_offset` (defaults to 131,072 bytes / 128 KiB when `byte_offset` is provided without `byte_limit`). Rejected on structural reads (`view: "outline"` or `select`).
+  - **Structural outlines and retained tool results**:
+    - When `harnx-mcp-bridge`, `harnx-mcp-remote`, `harnx-openapi-tools`, `harnx-fetch-tools`, script tools, or session metadata truncate an oversized result in a session, they store the full original as a session attachment (`cid:media:...`) and return a bounded preview with its `cid:` URL (oversized `plans` `get_*` reads point at the existing `cid:plan:...` URL). Stored originals use a MIME type matching their content (`application/json`, `application/x-ndjson`, `application/yaml`, `text/markdown`, or `text/plain` for mixed or plain text).
+    - Inspect retained originals with `attachment_read`:
+      - Pass `select` with an outline ID or path from the preview (for example `/items/17`, `/0/services/api`, or `Report > code[1]#/items/0`). For JSON, NDJSON and mixed text, `select` also resolves any JSON Pointer even past the 10,000-entry outline budget.
+      - Pass `view: "outline"` (with `offset`, `limit`, `max_depth`, or `language`) to expand or page the structural table of contents.
+      - Pass `grep`, `offset`/`limit` (line ranges), or `byte_offset`/`byte_limit` (byte ranges) to page any text attachment. Pass `language: "ndjson"` or `language: "mixed"` if an older `text/plain` attachment needs a hint.
+      - Binary originals stored under `shape: raw` (`application/octet-stream`) cannot be displayed by `attachment_read`; read `/attachments/<cid>` from a `bash_tools` script instead.
+    - Outline rows show JSON and YAML container counts and sizes (`"items": array[1000] 56.1 KiB`, `"meta": object{2} 20 B`), Markdown fenced code blocks (`code[1]`, `code[2]`, …) under their enclosing section with parsed `json`/`yaml`/`ndjson` fence children (`<fence path>#<JSON Pointer>`), NDJSON streams (`NDJSON records[N] <size>`, `/N` records), and `mixed` segments (`/N` in source order: `text` for prose runs and data kinds for line-start JSON values).
+    - **Known limitations**: JSON starting mid-line after prose and unfenced JSON inside a Markdown document are not segmented. YAML past the 10,000-entry outline budget only selects indexed rows. With `on_overflow: "auto"` and in wrapper previews, inputs over 4 MiB or taking more than 2 seconds to parse fall back to head/tail truncation. An explicit `view: "outline"` instead fails on those inputs, and returns a partial outline with `select` disabled for code/Markdown over 200,000 syntax nodes.
+  - In a `bash` script (`bash_tools`), the command prints the text on stdout and paging or cut-off notices on stderr, with no truncation markers in the data. Byte mode reports `next_byte_offset` and `end_of_content` as fields (see [the crate README](../../crates/harnx-attachment-tools/README.md#output-in-bash-scripts)); line mode names the `offset` that continues in a stderr note, and a cap-cut note without `Use offset=` means the byte cap stopped inside a two-sided head/tail cut — no single continuation line exists, and that is not proof the content ended. An invalid `grep` pattern leaves the text unfiltered with a stderr note. Behind the MCP bridge, a full default 128 KiB page exceeds the bridge's result limit and comes back as a bounded preview naming a retained original: pass a smaller `--byte-limit` or `--max-output-bytes` to get clean pages.
 - **`attachment_create(content, mime_type, encoding?)`**: Create a text or binary attachment in NATS Object Storage (`harnx_attachments`) owned by the invoking session.
   - Returns the canonical `cid:media:` URL for the stored attachment. The handler accepts up to 5 MiB decoded, but the complete JSON request must fit NATS `max_payload` (default 1 MiB). Base64 expands bytes by about 4/3, so the default broker permits less than 768 KiB of binary content after request/header overhead; script mode also reserves 1 KiB for the envelope. Requests are not chunked. Larger attachments require a higher broker limit.
   - Text MIME types require UTF-8 decoded bytes, even with base64 encoding or a different charset parameter. Use `application/octet-stream` to retain arbitrary bytes unchanged; `attachment_read` cannot display that binary type.
@@ -210,6 +226,8 @@ use_tools:
 
 - **`harnx_read_session_meta()`** returns the session ID, agent, title and creation time, the session's properties, and `observed_repositories`: the repositories and branches the session's tool calls have worked in.
 - **`harnx_write_session_meta(set, clear, add_labels, remove_labels)`** changes properties and returns the same view afterwards. `clear` runs first, then `set`, then `remove_labels`, then `add_labels`.
+
+Either tool's result is limited to 131072 serialized bytes, like a script tool's. A larger view is stored as a session attachment and replaced by a successful text preview with its `cid:` URL, which `attachment_read` reads back exactly. Without attachment storage, or if storing fails, the preview says the original was not retained.
 
 Each property holds a value and an `inherit` flag. A sub-agent session started from this one copies the properties marked `inherit`, so a delegated child knows the issue and branch it is working on. Harnx knows these properties:
 

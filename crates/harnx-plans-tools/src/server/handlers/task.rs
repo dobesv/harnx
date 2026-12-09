@@ -1,3 +1,4 @@
+use super::super::bounded::{bounded_document, ReadDocument};
 use super::super::params::*;
 use super::super::store::*;
 use super::{pagination::KeyPage, require_plan, OperationContext};
@@ -55,11 +56,17 @@ pub(crate) async fn get(
         .map_err(map_internal)?
         .ok_or_else(|| ErrorData::invalid_params(format!("task not found: {url}"), None))?;
     let task = parse_task(&stored.content).map_err(map_internal)?;
-    result_document(
-        task_json(&task),
-        item_resources(&plan, &url, "task", &task_label(&task, &url)),
-        context.structured_result,
+    let resources = item_resources(&plan, &url, "task", &task_label(&task, &url));
+    bounded_document(
+        context,
+        ReadDocument {
+            subject: "Task",
+            url,
+            value: task_json(&task),
+            resources,
+        },
     )
+    .await
 }
 
 fn task_location(plan: &str, id: &str) -> Result<(CidUrl, CidUrl), ErrorData> {

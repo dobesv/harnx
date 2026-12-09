@@ -2,7 +2,6 @@
 //! shared upstream session and maps failures to safe tool errors.
 
 use async_trait::async_trait;
-use harnx_nats_common::connect::NatsConnection;
 use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolSpec, Toolset};
 use harnx_toolset_server::result_limits::ResultLimits;
 use rmcp::service::ServiceError;
@@ -34,20 +33,16 @@ pub(super) struct SharedToolset {
 
 impl SharedToolset {
     /// Fetch the startup catalog and build the toolset around `upstream`.
-    /// Oversized results are stored through `connection`'s JetStream. The
-    /// message patches apply to the startup listing and to every call.
+    /// `result_limits` bounds every call's result. The message patches apply
+    /// to the startup listing and to every call.
     pub(super) async fn start(
         name: String,
         upstream: SharedUpstream,
-        connection: &NatsConnection,
+        result_limits: ResultLimits,
         client_credentials: bool,
         patches: MessagePatches,
     ) -> anyhow::Result<Self> {
         let catalog = upstream.startup(client_credentials, &patches).await?;
-        let result_limits = ResultLimits::default().with_storage(
-            async_nats::jetstream::new(connection.client.clone()),
-            connection.replicas,
-        );
         log::info!(
             "harnx-mcp-remote: registering {} upstream tool(s) on NATS",
             catalog.tools.len()
@@ -227,12 +222,13 @@ impl Toolset for SharedToolset {
             cancel,
         };
         let result = self.call(&invocation).await?;
-        self.result_limits.normalize(result, None).await
+        self.result_limits.normalize_tool(tool, result, None).await
     }
 
     /// Bounded like `BridgeToolset::invoke_with_context`: an oversized result
     /// is stored as an attachment for the trusted invoking session, or
-    /// replaced with a bounded error when there is none.
+    /// replaced with a bounded preview marked "original not retained" when
+    /// there is none.
     async fn invoke_with_context(
         &self,
         invocation: ToolInvocation,
@@ -247,7 +243,9 @@ impl Toolset for SharedToolset {
                 ToolInvokeError::Recoverable(format!("invalid caller session: {error}"))
             })?;
         let result = self.call(&invocation).await?;
-        self.result_limits.normalize(result, session.as_ref()).await
+        self.result_limits
+            .normalize_tool(&invocation.tool, result, session.as_ref())
+            .await
     }
 }
 

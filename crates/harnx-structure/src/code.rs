@@ -117,7 +117,9 @@ fn describe<'a>(node: Node<'a>, source: &str, format: Format) -> Option<Definiti
             _ => return None,
         },
         Format::TypeScript | Format::Tsx => return typescript(node, source),
-        Format::Markdown | Format::Json | Format::Yaml => return None,
+        Format::Markdown | Format::Json | Format::Yaml | Format::Ndjson | Format::Mixed => {
+            return None
+        }
     };
     let name = if node.kind() == "impl_item" {
         let ty = node.child_by_field_name("type")?;

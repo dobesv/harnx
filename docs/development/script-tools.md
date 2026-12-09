@@ -101,7 +101,14 @@ three things a tool declares decide how well it works there.
   (`"harnx:structured_result": true`), so a tool behind `harnx-mcp-bridge` or
   in the k8s sandbox gets its shell form; a server older than this answers in
   model style and the command prints that text. A bridged script-style result
-  over the bridge's result limit is an error that says how to page.
+  over the bridge's result limit becomes a bounded text preview without
+  `structuredContent`, with the original retained as a session attachment when
+  the call has a session.
+
+  Custom script tools (`crates/harnx-runtime/src/script_tool_provider/{bounded.rs,visible_stdout.rs}`) and `session_meta_tool` bound results to `MAX_RESULT_BYTES` (131,072 serialized bytes) via `crate::retained_output::OversizedText` (`FitJob`):
+
+    - `output: json` passes `is_error: false` to `bounded_envelope` so a top-level `isError` key in printed JSON data never becomes an MCP error; `output: mcp` keeps `mcp_is_error(value)`.
+    - `output: mcp` strips top-level user-only blocks (`harnx_core::tool_audience::without_user_only_blocks`) and direct-call `structuredContent` before both oversized previews/retention and `partial_result.stdout` (`visible_stdout`). Unparseable or capture-truncated `output: mcp` stdout cannot be filtered, so it is never retained (`stdout_original` is omitted) and `unfiltered_stdout` replaces it with `STDOUT_UNFILTERED` if it wouldn't fit uncut.
 
 Plan mutations return line counts instead of document diffs. Their update
 confirmations include the stored KV revision: `ToolRepeatGuard` keys executions

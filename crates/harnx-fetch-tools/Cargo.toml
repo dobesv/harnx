@@ -9,13 +9,15 @@ description = "Native URL fetching and content extraction toolset server"
 
 [dependencies]
 anyhow = { workspace = true }
+async-nats = { workspace = true }
 async-trait = { workspace = true }
 dom_smoothie = { workspace = true }
 futures-util = { workspace = true }
 harnx-core = { path = "../harnx-core" }
 harnx-metrics = { workspace = true }
+harnx-nats-common = { workspace = true }
 harnx-toolset = { path = "../harnx-toolset" }
-harnx-toolset-server = { path = "../harnx-toolset-server" }
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["structured-preview"] }
 html_to_markdown = { workspace = true }
 ipnet = { workspace = true }
 log = { workspace = true }
@@ -29,6 +31,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
+harnx-test-bins = { path = "../harnx-test-bins" }
+sha2 = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

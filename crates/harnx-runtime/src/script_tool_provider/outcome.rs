@@ -59,7 +59,7 @@ impl ScriptToolOutcome {
         }
     }
 
-    fn succeeded(&self) -> bool {
+    pub(super) fn succeeded(&self) -> bool {
         !self.aborted
             && self.result.status == harnx_script::ScriptStatus::Ok
             && self.result.exit_code == 0
@@ -71,7 +71,7 @@ impl ScriptToolOutcome {
     }
 
     /// The status half of the failure message (R7).
-    fn status_message(&self) -> String {
+    pub(super) fn status_message(&self) -> String {
         if self.aborted || self.result.status == harnx_script::ScriptStatus::Cancelled {
             return format!("script tool '{}' was cancelled", self.name);
         }
@@ -120,26 +120,45 @@ impl ScriptToolOutcome {
     /// stream truncation flags and the inner-call trace stay visible to the
     /// model.
     fn failure_payload(&self) -> Value {
+        let visible = self.visible_stdout();
+        self.failure_payload_with(visible.as_deref(), &FailureLimits::default())
+    }
+
+    /// [`Self::failure_payload`] with each stream and the trace cut to
+    /// `limits`, so the final serialized error can be fitted to the cap.
+    /// `stdout` is what the model may see of it. `None` (`mcp` stdout that
+    /// doesn't parse) still shows a short, uncut capture whole, as before
+    /// filtering existed; a cut one would show an arbitrary slice of
+    /// unfiltered content, so it is left out.
+    pub(super) fn failure_payload_with(
+        &self,
+        stdout: Option<&str>,
+        limits: &FailureLimits,
+    ) -> Value {
+        let bound =
+            |text: &str, opts: &TruncateOpts| truncate_output(&sanitize_output_text(text), opts);
+        let error = self.result.error.as_deref().or(self.host_stop.as_deref());
+        let shown = self.trace.entries.len().min(limits.trace_rows);
+        let stdout = match stdout {
+            Some(stdout) => bound(stdout, &limits.stdout),
+            None => self.unfiltered_stdout(&limits.stdout),
+        };
         let mut payload = json!({
             "status": self.status(),
             "exit_code": self.result.exit_code,
-            "stdout": Self::bounded_stream(&self.result.stdout),
-            "stderr": Self::bounded_stream(&self.result.stderr),
+            "stdout": stdout,
+            "stderr": bound(&self.result.stderr, &limits.stderr),
             "stdout_truncated": self.result.stdout_truncated,
             "stderr_truncated": self.result.stderr_truncated,
             "limit_hit": self.result.limit_hit,
-            "error": self
-                .result
-                .error
-                .as_deref()
-                .map(sanitize_output_text)
-                .or_else(|| self.host_stop.as_deref().map(sanitize_output_text)),
-            "trace": Self::trace_json(&self.trace.entries),
+            "error": error.map(|error| bound(error, &limits.stderr)),
+            "trace": Self::trace_json(&self.trace.entries[..shown]),
         });
-        if self.trace.dropped > 0 {
-            // Inner calls over the trace retention cap; their rows are gone,
-            // so the count is the only record left.
-            payload["trace_dropped"] = json!(self.trace.dropped);
+        let dropped = self.trace.dropped + (self.trace.entries.len() - shown);
+        if dropped > 0 {
+            // Inner calls over the trace retention cap (or cut to fit the
+            // result cap); their rows are gone, so the count is what's left.
+            payload["trace_dropped"] = json!(dropped);
         }
         if let Some(failed_call) = self.failed_call() {
             payload["failed_call"] = failed_call;
@@ -201,15 +220,22 @@ impl ScriptToolOutcome {
         ToolProviderOutput::new(self.text_payload())
     }
 
-    // qual:allow(iosp) — each branch is one optional payload field of the R7 output contract; the branches and the json! calls are the same concern
     fn text_payload(&self) -> Value {
+        self.text_payload_with(
+            self.displayed_stdout(),
+            &Self::bounded_stream(&self.result.stderr),
+        )
+    }
+
+    /// The text result with `text` as its content and `stderr` (already
+    /// bounded) beside it.
+    pub(super) fn text_payload_with(&self, text: String, stderr: &str) -> Value {
         let mut payload = json!({
             "status": "ok",
             "exit_code": self.result.exit_code,
             "limit_hit": self.result.limit_hit,
-            "content": [{"type": "text", "text": self.displayed_stdout()}],
+            "content": [{"type": "text", "text": text}],
         });
-        let stderr = Self::bounded_stream(&self.result.stderr);
         if !stderr.trim().is_empty() {
             // Non-empty stderr with exit 0 is not a failure (R7), but it
             // would otherwise be invisible to the model.
@@ -223,7 +249,7 @@ impl ScriptToolOutcome {
 
     /// Sanitized stdout, carrying the truncation marker when the cap cut it
     /// (decision 7: keep the truncated text and say so).
-    fn displayed_stdout(&self) -> String {
+    pub(super) fn displayed_stdout(&self) -> String {
         let mut stdout = sanitize_output_text(&self.result.stdout);
         if !self.result.stdout_truncated {
             return stdout;
@@ -296,7 +322,9 @@ impl ScriptToolOutcome {
         Ok(ToolProviderOutput::new(value))
     }
 
-    pub(super) fn into_provider_result(self) -> Result<ToolProviderOutput, ToolError> {
+    /// Classify the run (R7) without the result cap; see
+    /// `into_bounded_result` for what the model receives.
+    pub(super) fn provider_result(&self) -> Result<ToolProviderOutput, ToolError> {
         if self.aborted {
             return Err(self.error_result(true));
         }
@@ -307,6 +335,23 @@ impl ScriptToolOutcome {
             ScriptToolOutput::Text => Ok(self.text_result()),
             ScriptToolOutput::Json => self.json_result(),
             ScriptToolOutput::Mcp => self.mcp_result(),
+        }
+    }
+}
+
+/// How much of each stream and of the trace a failure payload keeps.
+pub(super) struct FailureLimits {
+    pub(super) stdout: TruncateOpts,
+    pub(super) stderr: TruncateOpts,
+    pub(super) trace_rows: usize,
+}
+
+impl Default for FailureLimits {
+    fn default() -> Self {
+        Self {
+            stdout: TruncateOpts::default(),
+            stderr: TruncateOpts::default(),
+            trace_rows: usize::MAX,
         }
     }
 }

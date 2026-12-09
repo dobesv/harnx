@@ -1,6 +1,7 @@
 //! Grammar compatibility and strict JSON lexical validation, with original ranges.
-use super::{data::partial, node_text, Format, Index, MAX_NODES};
+use super::{data::partial, node_text, Format, Index};
 use std::borrow::Cow;
+use std::time::Instant;
 use tree_sitter::{Node, TreeCursor};
 
 #[derive(Clone, Copy)]
@@ -12,7 +13,7 @@ enum JsonQuoteState {
 
 pub(super) fn parser_source(format: Format, source: &str) -> Cow<'_, [u8]> {
     let mut bytes = Cow::Borrowed(source.as_bytes());
-    if format != Format::Json {
+    if !format.is_json_syntax() {
         return bytes;
     }
     // tree-sitter-json 0.24.8 omits '+' from its exponent sign grammar.
@@ -38,20 +39,26 @@ fn positive_exponent(bytes: &[u8], i: usize) -> bool {
     i > 0 && matches!(bytes[i - 1], b'e' | b'E') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
 }
 
-pub(super) fn validate_tree(root: Node<'_>, source: &str, index: &mut Index) {
+/// Nodes between deadline checks while validating.
+const DEADLINE_STRIDE: usize = 4096;
+
+/// Check every syntax node of a data tree. Data trees have no node cap: a
+/// 4 MiB array of small records has millions of nodes, and selection needs
+/// all of them validated. The parse deadline bounds the walk instead.
+pub(super) fn validate_tree(root: Node<'_>, source: &str, index: &mut Index, deadline: Instant) {
     let mut cursor = root.walk();
-    let mut visited = 0;
+    let mut visited = 0usize;
     let mut covered = 0;
     loop {
         visited += 1;
-        if visited > MAX_NODES {
+        if visited.is_multiple_of(DEADLINE_STRIDE) && Instant::now() > deadline {
             partial(
                 index,
-                "Data syntax node budget reached; selection is disabled.",
+                "Structural indexing exceeded its time budget; outline is partial and selection is disabled.",
             );
             return;
         }
-        if index.format == Format::Json
+        if index.format.is_json_syntax()
             && (!valid_json_node(cursor.node(), source)
                 || !valid_json_gap(cursor.node(), source, &mut covered))
         {
@@ -64,12 +71,34 @@ pub(super) fn validate_tree(root: Node<'_>, source: &str, index: &mut Index) {
             break;
         }
     }
-    if index.format == Format::Json && !json_whitespace(&source.as_bytes()[covered..]) {
+    if index.format.is_json_syntax() && invalid_stream(root, &source.as_bytes()[covered..]) {
         partial(
             index,
             "Input is not strict JSON; outline is partial and selection is disabled.",
         );
     }
+}
+
+/// Trailing bytes after the last leaf must be whitespace, and top-level
+/// values must be separated.
+fn invalid_stream(root: Node<'_>, trailing: &[u8]) -> bool {
+    !json_whitespace(trailing) || adjacent_roots(root)
+}
+
+/// The grammar accepts a stream of top-level values with nothing between them
+/// (`123{"a":1}`, `123true`). NDJSON records need a separator. Rejecting such
+/// input keeps record numbering unambiguous between the outline and the byte
+/// scanner that resolves pointers past the entry budget.
+fn adjacent_roots(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    let mut previous_end = None;
+    for child in root.children(&mut cursor) {
+        if previous_end == Some(child.start_byte()) {
+            return true;
+        }
+        previous_end = Some(child.end_byte());
+    }
+    false
 }
 
 fn json_whitespace(bytes: &[u8]) -> bool {

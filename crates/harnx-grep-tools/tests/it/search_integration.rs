@@ -209,3 +209,54 @@ async fn grep_query_handler_runs_full_pipeline_over_rmcp() {
     assert_eq!(result.is_error, Some(false));
     assert_eq!(text_content(&result), golden_output());
 }
+
+/// The report keeps 10 hits with snippets capped at 400 characters, but file
+/// paths are unbounded: 10 hits with 20 KB paths render past the 131072-byte
+/// result cap. Both call styles get a successful head/tail preview that says
+/// how to narrow the search.
+#[tokio::test]
+async fn oversized_reports_are_bounded_with_a_narrowing_hint() {
+    let hits: Vec<Value> = (0..10)
+        .map(|n| {
+            serde_json::json!({
+                "repo": { "raw": format!("owner{n}/repository-{n}") },
+                "path": { "raw": format!("src/{}/file_{n}.py", "nested/".repeat(2_500)) },
+                "branch": { "raw": "main" },
+                "total_matches": { "raw": "8" },
+                "content": { "snippet": (0..8)
+                    .map(|line| format!("<span data-line=\"{line}\">value_{n} = compute_{line}(arguments)</span>"))
+                    .collect::<Vec<_>>()
+                    .join("\n") }
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "facets": { "count": 10, "lang": { "buckets": [] }, "repo": { "buckets": [] } },
+        "hits": { "hits": hits }
+    });
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let grep = GrepServer::with_base_url(endpoint(&server));
+    for structured in [false, true] {
+        let result = grep
+            .grep_query_impl(params("compute"), structured)
+            .await
+            .expect("search result");
+        let size = serde_json::to_vec(&result).unwrap().len();
+        assert!(size <= 131_072, "{size} bytes");
+        assert_ne!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let text = &result.content[0].as_text().expect("text").text;
+        assert!(
+            text.starts_with("[Search result exceeded the 131072-byte result limit"),
+            "{size} bytes: {text:.300}"
+        );
+        assert!(text.contains("Narrow the query"), "{text:.300}");
+        assert!(text.contains("\"query\": \"compute\""), "{text:.300}");
+        assert!(text.contains("omitted; original not retained]"));
+    }
+}

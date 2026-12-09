@@ -31,12 +31,75 @@ any defaults erase their presence. An explicit selection (including head/tail=0)
 disables `auto`; combining it with `outline` is an argument error. Script callers
 keep ordinary content. `max_output_bytes` alone is a budget, not a selection.
 
-`OverflowOutline::prepare` requires a complete useful index of the original
-UTF-8 source. Known extensions, MIME types and language hints take precedence.
-Otherwise detection accepts JSON, Markdown with multiple headings, or YAML with
-an explicit document marker and multiple top-level mappings. Plain logs and
-scalar YAML are not guessed. Parser/source limits still apply; malformed, mixed,
-unsupported, incomplete or oversized inputs fall back without an outline.
+`OverflowOutline::prepare_hint` (and the older `prepare(source, known)`)
+requires a complete useful index of the original UTF-8 source. The format comes
+from `resolve_format`, described below. Scalars, empty documents, prose without
+a JSON segment, incomplete parses and inputs over `MAX_SOURCE_BYTES` fall back
+without an outline.
+
+## Format resolution
+
+`resolve_format(&FormatHint { language, mime, path }, source)` is the one
+resolver used by overflow previews, `attachment_read`, `fs_read` and
+`read_exec_log`, so an ID or path shown in a preview selects the same entry when
+the original is read back. Precedence is an explicit `language` name, then a
+specific MIME type (`mime_format`), then a known file extension, then
+`detect(source)`. Generic `text/plain` and unknown extensions are not evidence.
+Detection is conservative and runs in this order:
+
+1. strict JSON (a container, not a scalar);
+2. YAML with an explicit document marker and multiple top-level mappings;
+3. Markdown with multiple headings;
+4. NDJSON: at least two non-blank lines, each a complete JSON object or array
+   (declared NDJSON also accepts scalar records);
+5. mixed: prose with at least one JSON object or array that starts at the
+   beginning of a line. `[INFO] x` and other bracketed log prefixes stay text.
+
+`Ok(None)` means nothing identified a structure; an unknown `language` is an
+error. MIME types `application/x-ndjson`, `application/ndjson`,
+`application/jsonl` and `application/x-jsonlines` map to `ndjson`; `.ndjson` and `.jsonl` paths do too.
+`Format::mime_type()` gives the MIME type to store an original under.
+
+## Outline rows and paths
+
+- JSON/YAML containers show counts and source size: `"items": array[1000] 56.1 KiB`,
+  `"meta": object{2} 20 B`. Scalars show their kind (`"a": number`). Sizes use
+  `human_size` (`812 B`, `56.1 KiB`, `4.0 MiB`). Wide or deep data keeps every
+  shallower entry and notes that deeper entries were left out; those stay
+  selectable through their parent.
+- NDJSON has a `stream` root (`NDJSON records[N] <size>`); record `N` is `/N`,
+  nested values use JSON Pointer below it (`/3/tags/0`).
+- Mixed text has a root, then `/N` segments in source order: `text` for prose
+  runs and a data kind for each JSON value, whose children continue the JSON
+  Pointer (`/1/target`).
+- Markdown fenced code blocks are `code` entries named `code[N]`, numbered from
+  1 in document order and nested under their enclosing section
+  (`Report > code[1]`). A `json`, `yaml`, `ndjson` or `jsonl` fence
+  that parses gets data children whose path is the section path, the fence name,
+  `#` and a JSON Pointer: `Report > Results > code[2]#/items/0`. Both IDs and
+  these paths work with `select` and return the original bytes.
+
+Changing extraction or ranges bumps the version prefix in IDs (now `v3`), so
+IDs from an older index are rejected even when the bytes are unchanged.
+
+## Bounded previews
+
+`overflow::preview(source, &hint, budget, recover: Option<&Recovery>) -> String`
+is pure (no storage or I/O) and never returns more than `budget` bytes. With a
+`Recovery { tool, args }` it tries a structural outline (IDs, paths and `select`
+instructions for `tool`), then a head/tail preview naming the omitted byte range.
+Without one, the original was not retained: JSON gets a top-level summary (root
+kind, top-level keys or array length, sizes, no IDs) and other text a head/tail
+preview marked as not retained. It can parse for up to about two seconds, so
+call it from blocking context in async code.
+
+```rust
+use harnx_structure::{overflow::{preview, Recovery}, FormatHint};
+let args = serde_json::json!({"url": "cid:media:agent/abc/123"});
+let hint = FormatHint { mime: Some("application/json"), ..Default::default() };
+let text = preview(source, &hint, 8 * 1024, Some(&Recovery { tool: "attachment_read", args: &args }));
+assert!(text.len() <= 8 * 1024);
+```
 
 `fit` measures the caller's **entire serialized envelope**, including escaped
 labels, status, diagnostics and retrieval instructions, reducing a shallow

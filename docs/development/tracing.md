@@ -12,7 +12,7 @@ Size caps are independent of placeholders. `trace_capture::{shrink,leaves,omit}`
 
 ## Visibility at actual result carriage
 
-`redact_tool_arguments` has no UI filtering. `redact_tool_value` is for actual execution results: omit top-level `user_surfaces` and user-only blocks in top-level `content[]`, not nested lookalikes or JSON held in text. When malformed image handling wraps the provider reply, transient engine provenance applies the same policy to that original result carriage; tool-authored `original_output` keys stay ordinary data. Chat preserves model-visible plain user-audience summaries. Reuse `harnx_engine::a2ui::strip_user_audience_resources` for the actual top-level A2UI carriage; don't broaden runtime filtering to match telemetry.
+`redact_tool_arguments` has no UI filtering. `redact_tool_value` is for actual execution results: omit top-level `user_surfaces` and user-only blocks in top-level `content[]` via `harnx_core::tool_audience::is_user_only_block` (shared with result-limit and script-tool bounding, never nested lookalikes or JSON held in text). When malformed image handling wraps the provider reply, transient engine provenance applies the same policy to that original result carriage; tool-authored `original_output` keys stay ordinary data. Chat projection (`chat_content::Projector`) and surface actions still preserve model-visible plain user-audience summaries and reuse `harnx_engine::a2ui::strip_user_audience_resources` for actual top-level A2UI carriage; don't broaden that engine filtering to match telemetry.
 
 ## Flattened transcripts
 

@@ -48,11 +48,11 @@ async fn below_exact_above_default_cap() -> Result<()> {
     assert_eq!(len(&original), DEFAULT_MAX_RESULT_BYTES + 1);
     let result = limits.normalize(original, None).await?;
     bounded(&result, DEFAULT_MAX_RESULT_BYTES);
-    assert_eq!(result["isError"], true);
+    assert_ne!(result["isError"], true, "{result}");
     assert!(result["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("original was not retained"));
+        .contains("original not retained"));
     assert!(!result.to_string().contains("cid:"));
     Ok(())
 }
@@ -84,15 +84,14 @@ async fn session_without_storage_is_bounded_and_honest() -> Result<()> {
         .normalize(text(&"x".repeat(1025)), Some(&session()))
         .await?;
     bounded(&result, 1024);
-    assert_eq!(result["isError"], true);
-    assert!(result
-        .to_string()
-        .contains("side effects may already have occurred"));
+    assert_ne!(result["isError"], true, "{result}");
+    assert!(
+        result.to_string().contains("original not retained"),
+        "{result}"
+    );
     assert!(!result.to_string().contains("cid:"));
     Ok(())
 }
-
-const SCRIPT_ADVICE: &str = "a script can page";
 
 fn oversized_with(field: &str) -> Value {
     let mut result = text("small");
@@ -100,23 +99,32 @@ fn oversized_with(field: &str) -> Value {
     result
 }
 
+/// An oversized result carrying `structuredContent` becomes a text-only
+/// success whose summary names the replaced fields and outlines them.
 #[tokio::test]
-async fn paging_advice_is_for_results_that_carry_structured_content() -> Result<()> {
+async fn oversized_structured_content_becomes_text_only_outline() -> Result<()> {
     let limits = ResultLimits::new(1024)?;
     let structured = limits
         .normalize(oversized_with("structuredContent"), Some(&session()))
         .await?;
+    bounded(&structured, 1024);
+    assert_eq!(structured["isError"], false, "{structured}");
+    assert!(structured.get("structuredContent").is_none());
+    let message = structured["content"][0]["text"].as_str().unwrap();
     assert!(
-        structured.to_string().contains(SCRIPT_ADVICE),
-        "{structured}"
+        message.contains("content, structuredContent were replaced by this text"),
+        "{message}"
+    );
+    assert!(
+        message.contains("\"structuredContent\": object{1}"),
+        "{message}"
     );
     let plain = limits
         .normalize(text(&"x".repeat(2048)), Some(&session()))
         .await?;
-    assert!(!plain.to_string().contains(SCRIPT_ADVICE), "{plain}");
-    assert!(plain
-        .to_string()
-        .ends_with("Narrow the tool request before retrying.\"}],\"isError\":true}"));
+    bounded(&plain, 1024);
+    assert_ne!(plain["isError"], true, "{plain}");
+    assert!(!plain.to_string().contains("structuredContent"), "{plain}");
     Ok(())
 }
 
@@ -125,7 +133,6 @@ mod stored {
     use super::*;
     use crate::bridge_roundtrip::{spawn_nats_server, TOKEN};
     use anyhow::Context;
-    use harnx_toolset::ToolInvokeError;
     use harnx_toolset::{ToolInvocation, ToolInvocationContext, Toolset};
     use tokio_util::sync::CancellationToken;
 
@@ -157,24 +164,23 @@ mod stored {
     mod process;
 
     #[tokio::test]
-    async fn aggregate_size_error_advises_paging_only_for_structured_content() -> Result<()> {
+    async fn oversized_structured_or_meta_aggregate_is_stored_as_json() -> Result<()> {
         let Some((_server, js)) = setup().await? else {
             return Ok(());
         };
-        let limits = ResultLimits::new(1024)?.with_storage(js, 1);
-        for (field, advised) in [("structuredContent", true), ("_meta", false)] {
-            let result = limits
-                .normalize(oversized_with(field), Some(&session()))
-                .await?;
+        let limits = ResultLimits::new(1024)?.with_storage(js.clone(), 1);
+        for field in ["structuredContent", "_meta"] {
+            let original = oversized_with(field);
+            let bytes = serde_json::to_vec(&original)?;
+            let result = limits.normalize(original, Some(&session())).await?;
             bounded(&result, 1024);
+            assert_eq!(result["isError"], false, "{result}");
+            assert!(result.get(field).is_none(), "{result}");
+            let uri = cid("application/json", &bytes);
             let message = result["content"][0]["text"].as_str().unwrap();
-            assert_eq!(result["isError"], true, "{result}");
-            assert!(message.contains("explicit size error"), "{message}");
-            assert_eq!(
-                message.to_lowercase().contains(SCRIPT_ADVICE),
-                advised,
-                "{message}"
-            );
+            assert!(message.contains(&uri), "{message}");
+            assert!(message.contains("attachment_read"), "{message}");
+            assert_eq!(stored(&js, &uri).await?, (bytes, "application/json".into()));
         }
         Ok(())
     }
@@ -238,7 +244,9 @@ mod stored {
             .await?;
         bounded(&result, 1024);
         assert_eq!(result["isError"], false);
-        assert_eq!(result["structuredContent"], original["structuredContent"]);
+        // The aggregate is text-only; small `_meta` survives, and the
+        // structured payload is in the stored original.
+        assert!(result.get("structuredContent").is_none(), "{result}");
         assert_eq!(result["_meta"], original["_meta"]);
         let bytes = serde_json::to_vec(&original)?;
         let uri = cid("application/json", &bytes);
@@ -283,8 +291,7 @@ mod stored {
     }
 
     #[tokio::test]
-    async fn large_structured_metadata_and_part_annotations_get_explicit_error_and_full_json(
-    ) -> Result<()> {
+    async fn large_structured_metadata_and_part_annotations_store_full_json() -> Result<()> {
         let Some((_server, js)) = setup().await? else {
             return Ok(());
         };
@@ -297,7 +304,7 @@ mod stored {
             let bytes = serde_json::to_vec(&original)?;
             let result = limits.normalize(original, Some(&session())).await?;
             bounded(&result, 1024);
-            assert_eq!(result["isError"], true);
+            assert_eq!(result["isError"], false, "{result}");
             assert!(result.get("structuredContent").is_none());
             assert!(result.get("_meta").is_none());
             let uri = cid("application/json", &bytes);
@@ -311,7 +318,7 @@ mod stored {
     }
 
     #[tokio::test]
-    async fn invalid_base64_and_oversized_links_use_explicit_json_fallback() -> Result<()> {
+    async fn invalid_base64_and_oversized_links_use_json_aggregate() -> Result<()> {
         let Some((_server, js)) = setup().await? else {
             return Ok(());
         };
@@ -328,7 +335,7 @@ mod stored {
                 .normalize(original, Some(&session()))
                 .await?;
             bounded(&result, 1024);
-            assert_eq!(result["isError"], true);
+            assert_eq!(result["isError"], false, "{result}");
             assert_eq!(
                 stored(&js, &cid("application/json", &bytes)).await?.0,
                 bytes
@@ -338,7 +345,7 @@ mod stored {
     }
 
     #[tokio::test]
-    async fn missing_owner_does_not_create_bucket_but_actual_storage_failure_is_fatal() -> Result<()>
+    async fn missing_owner_does_not_create_bucket_and_storage_failure_is_not_retained() -> Result<()>
     {
         let Some((_server, js)) = setup().await? else {
             return Ok(());
@@ -347,24 +354,35 @@ mod stored {
         let oversized = text(&"x".repeat(3000));
         let result = limits.normalize(oversized.clone(), None).await?;
         bounded(&result, 1024);
-        assert_eq!(result["isError"], true);
+        assert_ne!(result["isError"], true, "{result}");
+        assert!(result.to_string().contains("original not retained"));
         assert!(js
             .get_object_store(harnx_blob_store::ATTACHMENTS_BUCKET)
             .await
             .is_err());
         limits.normalize(oversized, Some(&session())).await?;
         js.delete_stream("OBJ_harnx_attachments").await?;
+        // A storage failure loses only the original; the result is still
+        // bounded and says so.
         let result = limits
             .normalize(text(&"different".repeat(3000)), Some(&session()))
-            .await;
-        assert!(
-            matches!(result, Err(ToolInvokeError::Fatal(message)) if message.contains("attachment storage failed"))
-        );
+            .await?;
+        assert_not_retained(&result);
         Ok(())
     }
 
+    fn assert_not_retained(result: &Value) {
+        bounded(result, 1024);
+        assert_ne!(result["isError"], true, "{result}");
+        assert!(
+            result.to_string().contains("original not retained"),
+            "{result}"
+        );
+        assert!(!result.to_string().contains("cid:"), "{result}");
+    }
+
     #[tokio::test]
-    async fn bucket_initialization_outage_is_fatal_while_fitting_results_need_no_storage(
+    async fn bucket_initialization_outage_is_not_retained_while_fitting_results_need_no_storage(
     ) -> Result<()> {
         let Some((server, _js)) = setup().await? else {
             return Ok(());
@@ -383,10 +401,8 @@ mod stored {
         );
         let result = limits
             .normalize(text(&"x".repeat(3000)), Some(&session()))
-            .await;
-        assert!(
-            matches!(result, Err(ToolInvokeError::Fatal(message)) if message.contains("attachment storage failed"))
-        );
+            .await?;
+        assert_not_retained(&result);
         Ok(())
     }
 
@@ -427,8 +443,90 @@ mod stored {
         process::stop(&mut child).await
     }
 
+    /// The first `cid:media:` URL in `text`.
+    fn cid_in(text: &str) -> String {
+        let start = text.find("cid:media:").expect("cid: URL in preview");
+        text[start..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | ']'))
+            .collect::<String>()
+            .trim_end_matches('.')
+            .to_owned()
+    }
+
+    /// End to end through the bridge binary's NATS invocation path: an
+    /// oversized JSON result comes back as a structural outline naming a
+    /// retained `cid:` that the real `attachment_read` handler can read. The
+    /// default limit (65536) would pass this ~20 KiB result unchanged, so the
+    /// first matching `--tool-result-policy` must be wired for the result to
+    /// be bounded at all, and the outline rows need `structured-preview`.
     #[tokio::test]
-    async fn bridge_context_offloads_but_contextless_invoke_cannot() -> Result<()> {
+    async fn bridge_process_outlines_oversized_json_with_a_readable_cid() -> Result<()> {
+        use crate::bridge_roundtrip::wait_for_registration;
+        use harnx_attachment_tools::{handlers::attachment_read, ResultStyle};
+        use harnx_core::instance::ServerScope;
+        use harnx_toolset::server_identity_token;
+
+        let Some((server, js)) = setup().await? else {
+            return Ok(());
+        };
+        let items: Vec<Value> = (0..300)
+            .map(|n| json!({"id": n, "name": format!("item {n}")}))
+            .collect();
+        let source = serde_json::to_string_pretty(&json!({"items": items}))?;
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("fixture.json");
+        std::fs::write(
+            &script,
+            serde_json::to_vec(
+                &json!({"tools": [{"name": "large"}], "call_result": text(&source), "responses": ["unused"]}),
+            )?,
+        )?;
+        let scope = ServerScope::new();
+        let mut child = process::start_with(
+            &server.url,
+            &scope,
+            &script,
+            &[
+                "--max-result-bytes",
+                "65536",
+                "--tool-result-policy",
+                "lar*=max_bytes:4096",
+                "--tool-result-policy",
+                "large=max_bytes:65536",
+            ],
+        )?;
+        let client = async_nats::ConnectOptions::with_token(TOKEN.into())
+            .connect(&server.url)
+            .await?;
+        wait_for_registration(&client, &scope, &server_identity_token(None, "", "limits")).await?;
+        let value = process::invoke(&client, &scope).await?;
+        process::stop(&mut child).await?;
+
+        bounded(&value, 4096);
+        assert_ne!(value["isError"], true, "{value}");
+        let preview = value["content"][0]["text"].as_str().unwrap();
+        assert!(preview.contains("\"items\": array[300]"), "{preview}");
+        let url = cid_in(preview);
+        assert_eq!(url, cid("application/json", source.as_bytes()));
+        let read = attachment_read(
+            &js,
+            serde_json::from_value(json!({"url": url, "select": "/items/3"}))?,
+            ResultStyle::Script,
+        )
+        .await?;
+        let read = serde_json::to_value(read)?;
+        assert_ne!(read["isError"], true, "{read}");
+        let selected = read["structuredContent"]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(selected)?,
+            json!({"id": 3, "name": "item 3"})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_context_offloads_but_contextless_invoke_is_not_retained() -> Result<()> {
         let Some((_server, js)) = setup().await? else {
             return Ok(());
         };
@@ -486,8 +584,7 @@ mod stored {
         let result = bridge
             .invoke("large", json!({}), CancellationToken::new())
             .await?;
-        assert_eq!(result["isError"], true);
-        assert!(result.to_string().contains("original was not retained"));
+        assert_not_retained(&result);
         bridge.shutdown().await?;
         Ok(())
     }

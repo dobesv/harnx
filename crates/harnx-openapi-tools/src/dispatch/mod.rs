@@ -8,6 +8,7 @@ mod error;
 mod headers;
 mod identity;
 mod limits;
+mod output;
 mod params;
 mod response;
 mod transport;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use harnx_toolset::{ToolInvocation, ToolInvokeError, ToolSpec, Toolset};
+use harnx_toolset_server::result_limits::ResultLimits;
 use reqwest::{
     header::{HeaderName, HeaderValue, CONTENT_TYPE},
     Method, Request,
@@ -35,7 +37,8 @@ pub use limits::DispatchLimits;
 use self::{
     error::{DispatchError, DispatchResult},
     headers::{canonicalize_headers, check_header_budget, shape_schema, HeaderPolicy},
-    identity::InvocationIdentity,
+    identity::{trusted_identity, InvocationIdentity},
+    output::owning_session,
     transport::{HttpDispatch, INVOCATION_TIMEOUT},
 };
 
@@ -50,6 +53,7 @@ pub struct Dispatcher {
     protected_queries: Vec<String>,
     http: HttpDispatch,
     limits: DispatchLimits,
+    results: ResultLimits,
     invocation_timeout: Duration,
 }
 
@@ -81,6 +85,12 @@ impl Dispatcher {
             .enumerate()
             .map(|(index, operation)| (operation.tool.name.clone(), index))
             .collect();
+        let results = ResultLimits::from_policies(
+            config
+                .output_policies
+                .clone()
+                .clamp_max_bytes(config.limits.reply_limit()),
+        );
         Ok(Self {
             name: catalog.server_name,
             operations,
@@ -88,6 +98,7 @@ impl Dispatcher {
             headers,
             protected_queries: catalog.credential_query_names,
             limits: config.limits,
+            results,
             http: HttpDispatch::lazy(endpoints, config),
             invocation_timeout: INVOCATION_TIMEOUT,
         })
@@ -287,7 +298,7 @@ impl Toolset for Dispatcher {
     ) -> Result<Value, ToolInvokeError> {
         // Plain invoke shares the context-aware path; without a context the
         // identity slots stay empty and the headers are omitted.
-        self.run(tool, args, cancel, InvocationIdentity::default())
+        self.run(tool, args, cancel, InvocationIdentity::default(), None)
             .await
     }
 
@@ -296,29 +307,17 @@ impl Toolset for Dispatcher {
         invocation: ToolInvocation,
     ) -> Result<Value, ToolInvokeError> {
         let identity = trusted_identity(&invocation.context);
+        let session = owning_session(&invocation.context);
         let ToolInvocation {
             tool, args, cancel, ..
         } = invocation;
-        self.run(&tool, args, cancel, identity).await
-    }
-}
-
-/// Extract the trusted identity values from the invocation context: the
-/// session header value is the caller's local session id
-/// (`invoking_session.session_id`), never the storage key; the user header
-/// value is the transport-stamped user id. Both are omitted when absent.
-fn trusted_identity(context: &harnx_toolset::ToolInvocationContext) -> InvocationIdentity {
-    InvocationIdentity {
-        session: context
-            .invoking_session
-            .as_ref()
-            .map(|session| session.session_id.clone()),
-        user: context.user_id.clone(),
+        self.run(&tool, args, cancel, identity, session.as_ref())
+            .await
     }
 }
 
 impl Dispatcher {
-    async fn run(
+    async fn execute(
         &self,
         tool: &str,
         args: Value,

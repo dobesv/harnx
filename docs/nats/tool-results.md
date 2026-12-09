@@ -6,12 +6,21 @@ Understand bounded terminal replies and attachment offloading.
 
 ### Oversized terminal tool replies
 
+This page covers the shared NATS tool-server and worker **broker/journal payload
+backstop** (typically the 1 MiB default `max_payload`). It is separate from the
+per-tool opt-in output policies (default 128 KiB, or 120 KiB for
+`harnx-openapi-tools`) that `harnx-mcp-bridge`, `harnx-mcp-remote`,
+`harnx-openapi-tools`, `harnx-fetch-tools`, script tools, and capped native
+tools (`plans` `get_*`, `grep_query`, session metadata) apply before a reply
+reaches the journal; see
+[Bounding Large Results](../configuration/tool-servers.md#bounding-large-results-output-policy-flags).
+
 The shared NATS tool server checks native and bridged terminal replies against
 both the connected broker's `max_payload` and the journal stream's independent
 message-size limit. The budget includes the complete invocation row, CAS headers,
 and final reply metadata. This is a per-record/message limit, not a whole-session
-limit. Native results that fit aren't subject to the MCP bridge's 128 KiB
-presentation cap.
+limit. Uncapped native results that fit aren't subject to the MCP wrappers'
+128 KiB presentation cap.
 
 When a successful reply exceeds that budget because of inline `image/*` blocks
 and has a trusted invoking session owner, the server stores those decoded
@@ -30,8 +39,7 @@ the projected reply still exceeds the budget), an oversized terminal reply is
 stored as an `application/json` attachment under the trusted invoking session,
 then replaced by an explicit recoverable size error with its `cid:media:`
 reference. Without trusted ownership, the error says the original wasn't retained.
-Read retained output with `attachment_read` byte paging; don't blindly retry
-side-effecting tools. The first bounded completion committed
+Read retained output with `attachment_read` (`byte_offset`/`byte_limit`, `grep`, or `view=outline`/`select` up to 4 MiB); don't blindly retry side-effecting tools. The first bounded completion committed
 by journal CAS is delivered unchanged and reused on replay, without rerunning the
 tool or hydrating the large original into the reply. Fatal and interrupted
 outcomes keep their categories. Attachment outages and other non-size storage or

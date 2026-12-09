@@ -1,3 +1,4 @@
+use super::super::bounded::{bounded_document, ReadDocument};
 use super::super::params::*;
 use super::super::store::*;
 use super::{pagination::KeyPage, require_plan, OperationContext};
@@ -124,11 +125,17 @@ pub(crate) async fn get(
         .map_err(map_internal)?
         .ok_or_else(|| ErrorData::invalid_params(format!("note not found: {url}"), None))?;
     let note = parse_note(&stored.content).map_err(map_internal)?;
-    result_document(
-        note_json(&note),
-        item_resources(&plan, &url, "note", &note_label(&note, &url)),
-        context.structured_result,
+    let resources = item_resources(&plan, &url, "note", &note_label(&note, &url));
+    bounded_document(
+        context,
+        ReadDocument {
+            subject: "Note",
+            url,
+            value: note_json(&note),
+            resources,
+        },
     )
+    .await
 }
 
 fn note_location(plan: &str, id: &str) -> Result<(CidUrl, CidUrl), ErrorData> {

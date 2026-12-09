@@ -31,7 +31,8 @@ mod flags;
 mod help;
 
 use diagnostics::{emit_catalog_diagnostics, CatalogDiagnostics};
-use flags::split_value_flag;
+use flags::{parsed_destinations, split_value_flag};
+pub use harnx_toolset_server::output_policy::OutputPolicyFlags;
 
 /// Environment variable consulted when `--bearer-token` is not passed.
 ///
@@ -65,6 +66,9 @@ pub struct ServerCli {
     pub insecure: bool,
     pub allow_destinations: Vec<String>,
     pub host_payload_limit: Option<usize>,
+    /// `--max-result-bytes`, `--result-shape`, `--no-retain-result`,
+    /// `--no-result-outline` and `--tool-result-policy`.
+    pub output_policy: OutputPolicyFlags,
 
     /// `--name`, the effective standalone server name.
     pub name: Option<String>,
@@ -93,6 +97,7 @@ impl ServerCli {
                 "--mcp-stdio" => cli.mcp_stdio = true,
                 "--mcp-http" => cli.mcp_http = true,
                 "--insecure" => cli.insecure = true,
+                _ if cli.output_policy.set_switch(&arg) => {}
                 _ => {
                     let Some((flag, inline)) = split_value_flag(&arg) else {
                         if arg.starts_with('-') {
@@ -160,6 +165,9 @@ impl ServerCli {
             "--user-id-header" => self.user_id_header = Some(value),
             "--allow-destination" => self.allow_destinations.push(value),
             "--host-payload-limit" => self.assign_host_payload_limit(value)?,
+            _ if OutputPolicyFlags::VALUE_FLAGS.contains(&flag) => {
+                self.output_policy.assign(flag, &value).map_err(prefixed)?
+            }
             "--name" => self.name = Some(value),
             "--format" | "--host" | "--port" | "--enable-tool" | "--metrics-addr"
             | "--healthz-addr" => {
@@ -244,6 +252,7 @@ impl ServerCli {
     /// [`DispatchConfig`](crate::dispatch::DispatchConfig). Field values move,
     /// so no operator argument is cloned here.
     fn into_dispatch_config(self) -> Result<DispatchConfig> {
+        let output_policies = self.output_policy.build().map_err(prefixed)?;
         let Self {
             base_url,
             bearer_token,
@@ -278,6 +287,7 @@ impl ServerCli {
             tls_key,
             tls_ca,
             insecure,
+            output_policies,
             ..Default::default()
         };
         apply_operator_controls(&mut config, &allow_destinations, host_payload_limit)?;
@@ -354,27 +364,6 @@ fn apply_operator_controls(
     Ok(())
 }
 
-/// Parse each `--allow-destination HOST[:PORT]` value once.
-fn parsed_destinations(values: &[String]) -> Vec<(String, Option<u16>)> {
-    values
-        .iter()
-        .map(|value| split_destination(value))
-        .collect()
-}
-
-/// Parse `host` or `host:port`. Bracketed IPv6 hosts with an explicit port
-/// (`[::1]:8080`) split on the last colon; a trailing segment that does not
-/// parse as a port leaves the whole value as the host.
-fn split_destination(value: &str) -> (String, Option<u16>) {
-    match value.rsplit_once(':') {
-        Some((host, port)) => match port.parse::<u16>() {
-            Ok(port) => (host.to_string(), Some(port)),
-            Err(_) => (value.to_string(), None),
-        },
-        None => (value.to_string(), None),
-    }
-}
-
 /// Resolve the `--bearer-token` environment fallback. The environment is
 /// only consulted when the flag is absent.
 fn env_bearer_token() -> Option<String> {
@@ -383,10 +372,16 @@ fn env_bearer_token() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Prefix a shared output policy parse error with this binary's name.
+fn prefixed(error: String) -> anyhow::Error {
+    anyhow::anyhow!("harnx-openapi-tools: {error}")
+}
+
 pub use help::print_help;
 
 #[cfg(test)]
 mod tests {
+    use super::flags::split_destination;
     use super::*;
 
     fn parse(args: &[&str]) -> Result<ServerCli> {
@@ -665,6 +660,40 @@ mod tests {
         let dispatcher = cli.build_dispatcher().await.unwrap();
         let tools = harnx_toolset::Toolset::tools(&dispatcher);
         assert!(!tools.is_empty(), "fixture must advertise its tools");
+    }
+
+    #[test]
+    fn output_policy_flags_are_accepted_in_both_forms() {
+        let cli = parse(&[
+            "--spec",
+            "api.json",
+            "--max-result-bytes=4096",
+            "--result-shape",
+            "markdown",
+            "--tool-result-policy=get*=retain:false",
+            "--no-retain-result",
+            "--no-result-outline",
+        ])
+        .unwrap();
+        let flags = &cli.output_policy;
+        assert_eq!(flags.max_result_bytes, Some(4096));
+        assert_eq!(
+            flags.result_shape,
+            Some(harnx_toolset_server::output_policy::ResultShape::Markdown)
+        );
+        assert_eq!(flags.tool_result_policies.len(), 1);
+        assert!(flags.no_retain_result && flags.no_result_outline);
+    }
+
+    #[test]
+    fn invalid_output_policy_value_carries_the_binary_prefix() {
+        let error = parse(&["--spec", "a.json", "--result-shape", "nope"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("harnx-openapi-tools: invalid --result-shape"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -28,18 +28,30 @@ impl FsServer {
         if bytes.len() > structure::MAX_SOURCE_BYTES {
             return tool_error("Structural reads are limited to 4 MiB files. Use ordinary content reads or search.");
         }
-        let detected = match params.language.as_deref() {
-            Some(name) => harnx_structure::overflow::named_format(name)
-                .ok_or_else(|| "Unsupported language hint".to_string()),
-            None => Format::for_path(path),
-        };
-        let format = match detected {
-            Ok(format) => format,
-            Err(message) => return tool_error(message),
-        };
+        if params
+            .language
+            .as_deref()
+            .is_some_and(|name| harnx_structure::named_format(name).is_none())
+        {
+            return tool_error("Unsupported language hint");
+        }
         let source = match String::from_utf8(bytes) {
             Ok(source) if !source.contains('\0') => source,
             _ => return tool_error("Structural reads require UTF-8 text without NUL bytes. Use an ordinary content read."),
+        };
+        // Shared with overflow previews: language, then extension, then content.
+        let hint = harnx_structure::FormatHint {
+            language: params.language.as_deref(),
+            mime: None,
+            path: Some(path),
+        };
+        let format = match harnx_structure::resolve_format(&hint, &source) {
+            Ok(Some(format)) => format,
+            Ok(None) => match Format::for_path(path) {
+                Ok(format) => format,
+                Err(message) => return tool_error(message),
+            },
+            Err(message) => return tool_error(message),
         };
         let (source, index, hit) = self.structural_index(format, source).await?;
         let options = NavigationOptions {

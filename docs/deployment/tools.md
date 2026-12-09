@@ -89,7 +89,9 @@ env:
 Oversized originals use the existing session-owned `harnx_attachments` object
 store when trusted caller identity is available. Keep that store available and
 size its retention for original outputs, not only previews. Contextless calls
-cannot retain oversized originals and return explicit errors. See
+(no trusted session, `--call-tool`, or a storage failure) can't retain originals:
+they get a bounded preview marked "original not retained" and keep the tool's
+own status. See
 [bridge result limits](../../crates/harnx-mcp-bridge/README.md#result-limits-and-original-attachments)
 and [journal/broker limits](../nats/tool-results.md#oversized-terminal-tool-replies).
 

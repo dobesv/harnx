@@ -21,7 +21,7 @@ harnx-jaq-patch = { workspace = true }
 harnx-metrics = { workspace = true }
 harnx-telemetry = { workspace = true, features = ["mcp"] }
 harnx-toolset = { path = "../harnx-toolset" }
-harnx-toolset-server = { path = "../harnx-toolset-server" }
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["structured-preview"] }
 log = { workspace = true }
 rmcp = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -46,6 +46,7 @@ name = "harnx-mcp-remote"
 path = "src/main.rs"
 
 [dev-dependencies]
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
 futures.workspace = true
 anyhow = { workspace = true }
 async-nats = { workspace = true }

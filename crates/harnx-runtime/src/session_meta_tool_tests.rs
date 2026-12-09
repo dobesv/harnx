@@ -333,3 +333,127 @@ async fn experiment_read_tool_exposes_both_arms_separately_from_writable_custom_
             .expect("existing output schema admits internal properties");
     }
 }
+
+mod oversized {
+    use super::*;
+    use crate::retained_output::test_support::{cid_in, owner, FailingStore, MemoryStore};
+    use crate::retained_output::{serialized_len, MAX_RESULT_BYTES};
+
+    /// A view well over the result cap: many custom text properties.
+    fn large_view() -> Value {
+        let mut metadata = metadata();
+        let properties: serde_json::Map<String, Value> = (0..600)
+            .map(|index| {
+                let value = format!("note {index}: {}", "x".repeat(400));
+                (
+                    format!("note-{index:04}"),
+                    json!({"value": value, "inherit": false}),
+                )
+            })
+            .collect();
+        metadata.extensions.insert(
+            SESSION_PROPERTIES_NAMESPACE.to_string(),
+            Value::Object(properties),
+        );
+        session_meta_view(&metadata).expect("view")
+    }
+
+    fn text(output: &ToolProviderOutput) -> &str {
+        output.value["content"][0]["text"].as_str().expect("text")
+    }
+
+    fn assert_bounded(output: &ToolProviderOutput) {
+        assert!(serialized_len(&output.value) <= MAX_RESULT_BYTES);
+        assert!(output.value.get("isError").is_none(), "{}", output.value);
+        assert!(output.value.get("structuredContent").is_none());
+    }
+
+    #[tokio::test]
+    async fn normal_size_results_are_unchanged() {
+        let store = MemoryStore::default();
+        let small = session_meta_view(&metadata()).unwrap();
+        for structured in [false, true] {
+            let output = bounded_output(small.clone(), structured, Some(&store)).await;
+            assert_eq!(
+                output.value,
+                session_json_output(small.clone(), structured).value
+            );
+        }
+        assert!(store.is_empty(), "nothing retained");
+    }
+
+    #[tokio::test]
+    async fn oversized_view_is_retained_exactly_and_previewed() {
+        for structured in [false, true] {
+            let store = MemoryStore::default();
+            let view = large_view();
+            let original = view.to_string();
+            assert!(original.len() > MAX_RESULT_BYTES);
+            let output = bounded_output(view, structured, Some(&store)).await;
+            assert_bounded(&output);
+            let preview = text(&output);
+            assert!(preview.contains("Session metadata exceeded"), "{preview}");
+            assert!(preview.contains("/properties/note-0000"), "{preview}");
+            let (bytes, mime) = store.get(&cid_in(preview));
+            assert!(bytes == original.as_bytes(), "stored bytes differ");
+            assert_eq!(mime, "application/json");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_storage_the_preview_is_bounded_and_says_so() {
+        let failing = FailingStore;
+        for store in [
+            None,
+            Some(&failing as &dyn crate::bash_inner::media::MediaStore),
+        ] {
+            let output = bounded_output(large_view(), false, store).await;
+            assert_bounded(&output);
+            let preview = text(&output);
+            assert!(preview.contains("original not retained"), "{preview}");
+            assert!(!preview.contains("cid:"), "{preview}");
+        }
+    }
+
+    /// The provider passes its store through, and the broker-stored original
+    /// reads back byte for byte.
+    #[tokio::test]
+    async fn nats_provider_retains_through_the_session_store() -> anyhow::Result<()> {
+        harnx_core::require_nextest();
+        let Some(server) = harnx_test_bins::spawn_nats_server().await? else {
+            return Ok(());
+        };
+        let js = async_nats::jetstream::new(async_nats::connect(server.url()).await?);
+        let store = crate::bash_inner::media::nats_store(js.clone(), Some(owner()), 1);
+        let mut metadata = metadata();
+        let view = large_view();
+        metadata.extensions.insert(
+            SESSION_PROPERTIES_NAMESPACE.to_string(),
+            view["properties"].clone(),
+        );
+        let expected = session_meta_view(&metadata)?.to_string();
+        let provider = provider_for(metadata).with_media_store(Some(store));
+        let output = match provider
+            .call_tool(
+                READ_TOOL_NAME,
+                json!({}),
+                &harnx_core::abort::create_abort_signal(),
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(_) => panic!("oversized metadata must stay a success"),
+        };
+        assert_bounded(&output);
+        let url = harnx_core::cid_url::CidUrl::parse(&cid_in(text(&output)))?;
+        let bucket = harnx_blob_store::optional_attachments_bucket(&js)
+            .await?
+            .expect("attachments bucket");
+        let (bytes, mime) = harnx_blob_store::get_media(&bucket, &url)
+            .await?
+            .expect("stored original");
+        assert!(bytes == expected.as_bytes(), "stored bytes differ");
+        assert_eq!(mime, "application/json");
+        Ok(())
+    }
+}

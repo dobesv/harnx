@@ -101,10 +101,10 @@ async fn mcp_stdio_discovers_invokes_and_shuts_down() -> Result<()> {
 }
 
 /// MCP stdio: a near-limit reply projects as a success envelope and an
-/// over-limit reply becomes a small `limit_exceeded` error result with no
-/// raw payload — the MCP result adapter's share of the byte budgets.
+/// over-limit reply becomes a bounded text-only preview (no session or
+/// storage here, so nothing is retained).
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_stdio_projects_near_limit_replies_and_over_limit_errors() -> Result<()> {
+async fn mcp_stdio_projects_near_limit_replies_and_over_limit_previews() -> Result<()> {
     require_nextest();
     let recorder = MockRecorder::spawn_http(Arc::new(|_| {
         PlannedResponse::text("200", vec![], b"ack".to_vec())
@@ -130,7 +130,7 @@ async fn mcp_stdio_projects_near_limit_replies_and_over_limit_errors() -> Result
     assert_eq!(envelope["body"].as_str().map(str::len), Some(48_000));
 
     // Over-limit reply: the projected envelope crosses the budget, so the
-    // call returns the documented recoverable error, not the payload.
+    // call returns a bounded preview instead of the envelope.
     let body = escaped_text_body(50_000, 7_000);
     recorder.enqueue(PlannedResponse::text(
         "200",
@@ -138,17 +138,7 @@ async fn mcp_stdio_projects_near_limit_replies_and_over_limit_errors() -> Result
         body.clone().into_bytes(),
     ));
     let reply = session.tools_call("getText", json!({})).await?;
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .expect("error text");
-    let error: Value = serde_json::from_str(text)
-        .with_context(|| format!("error text must be the JSON error doc: {text}"))?;
-    assert_eq!(error["error"]["kind"], "limit_exceeded", "{text}");
-    assert!(
-        !text.contains(&body[..256]),
-        "over-limit error must not echo the raw payload"
-    );
+    assert_mcp_preview(&reply, "over-limit reply");
     session.shutdown().await
 }
 
@@ -451,7 +441,9 @@ async fn mcp_stdio_binary_request_reply_escaped_request_and_over_limit_errors() 
         "over-limit request must never reach the API"
     );
 
-    // Over-limit binary reply: small error doc, no payload echo.
+    // Over-limit binary reply: over the binary download budget, so still the
+    // small error doc with no payload echo (only decoded results between the
+    // reply cap and the download budget become previews).
     let big = vec![0x77u8; 100_000];
     let b64_big = base64::engine::general_purpose::STANDARD.encode(&big);
     recorder.enqueue(binary_response(big));
@@ -533,8 +525,8 @@ async fn mcp_stdio_structured_result_projects_envelope_and_compact_text() -> Res
     let envelope = envelope_from_text(text);
     assert_eq!(envelope["body_encoding"], "base64");
 
-    // Over-limit reply under the structured capability: the documented error
-    // doc, with no payload echo in either projection.
+    // Over-limit binary reply under the structured capability: over the
+    // download budget, so the documented error doc in either projection.
     let big = vec![0xA0u8; 100_000];
     recorder.enqueue(binary_response(big));
     let reply = session
@@ -550,8 +542,8 @@ async fn mcp_stdio_structured_result_projects_envelope_and_compact_text() -> Res
 }
 
 /// MCP Streamable HTTP projects near-limit replies as success envelopes and
-/// over-limit replies as the small `limit_exceeded` error doc, in both the
-/// legacy text projection and the structured-result projection.
+/// over-limit replies as bounded text-only previews, alongside the
+/// structured-result projection for near-limit replies.
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
     require_nextest();
@@ -595,7 +587,7 @@ async fn mcp_http_projects_near_limit_and_over_limit_results() -> Result<()> {
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "getText", "arguments": {}}}),
     )
     .await?;
-    assert_mcp_over_limit(&call, "HTTP over-limit reply", &[body[..256].to_string()]);
+    assert_mcp_preview(&call, "HTTP over-limit reply");
 
     // Structured session: the near-limit binary reply arrives as the dual
     // structuredContent + compact text projection.
@@ -632,6 +624,34 @@ fn binary_response(body: Vec<u8>) -> PlannedResponse {
         )],
         body,
     }
+}
+
+/// Assert an MCP tools/call reply is the bounded preview of an over-limit
+/// result: a successful, text-only result (never `structuredContent`) that
+/// starts with the limit notice and fits the 122,880-byte default cap.
+fn assert_mcp_preview(reply: &Value, context: &str) {
+    let result = &reply["result"];
+    let size = result.to_string().len();
+    assert_eq!(
+        result["isError"], false,
+        "{context}: preview is not an error ({size} bytes)"
+    );
+    assert!(
+        result.get("structuredContent").is_none(),
+        "{context}: the preview must be text only"
+    );
+    let content = result["content"].as_array().expect("content blocks");
+    assert_eq!(content.len(), 1, "{context}: one text block");
+    let text = content[0]["text"].as_str().expect("preview text");
+    assert!(
+        text.starts_with("[Result exceeded the 122880-byte result limit"),
+        "{context}: notice first: {}",
+        &text[..text.len().min(200)]
+    );
+    assert!(
+        size <= 122_880,
+        "{context}: preview is bounded, {size} bytes"
+    );
 }
 
 /// Assert an MCP tools/call reply is the documented over-limit error: an

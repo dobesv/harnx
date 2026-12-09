@@ -56,7 +56,7 @@ pub(super) fn yaml_span(mut span: Range<usize>, source: &str) -> Range<usize> {
 }
 
 pub(super) fn key_text(node: Node<'_>, source: &str, format: Format) -> Option<String> {
-    if format == Format::Json {
+    if format.is_json_syntax() {
         return serde_json::from_str(node_text(node, source)).ok();
     }
     let value = scalar_key_node(node)?;

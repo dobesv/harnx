@@ -96,6 +96,16 @@ impl FetchParams {
         Ok(())
     }
 
+    /// Whether the call names any windowing argument. Such calls keep the
+    /// in-band truncation they always had; the rest go to the output policy.
+    pub fn has_window(&self) -> bool {
+        self.max_length.is_some()
+            || self.start_index.is_some()
+            || self.head_lines.is_some()
+            || self.tail_lines.is_some()
+            || self.max_output_bytes.is_some()
+    }
+
     pub fn truncation_opts(&self) -> TruncateOpts {
         let defaults = TruncateOpts::default();
         TruncateOpts {

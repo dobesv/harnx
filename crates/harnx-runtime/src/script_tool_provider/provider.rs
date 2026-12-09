@@ -372,6 +372,7 @@ impl ScriptToolProvider {
             trace,
             host_stop,
         }
-        .into_provider_result()
+        .into_bounded_result(self.media_store.as_deref())
+        .await
     }
 }

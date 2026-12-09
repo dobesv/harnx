@@ -1,6 +1,6 @@
 //! Attachment tools in `bash` scripts: clean paging output through the real
-//! NATS tool path, and the MCP bridge's result limit, which still rejects a
-//! full 128 KiB structured page (#2984) until the caller pages smaller.
+//! NATS tool path, and the MCP bridge's result limit, which turns a full
+//! 128 KiB structured page into a bounded preview naming a retained original.
 
 use super::*;
 use harnx_blob_store::media::{ensure_attachments_bucket, put_media, AttachmentsBucket};
@@ -312,21 +312,23 @@ echo SENTINEL"#
     Ok(())
 }
 
-/// The attachment server behind the MCP bridge: the structured-result request
-/// crosses the bridge, a smaller page comes back clean, and a full default
-/// 128 KiB page is still rejected by the bridge's result limit (#2984) — the
-/// operator must pass a `--byte-limit` under the cap.
+/// The attachment server behind the MCP bridge: a full default 128 KiB page
+/// is over the bridge's result limit (#2984), so the bridge stores it and
+/// replies with a bounded preview naming a new `cid:media:` original. The
+/// call still succeeds, and a smaller page comes back clean.
 #[tokio::test(flavor = "multi_thread")]
-async fn bridged_full_page_still_trips_the_result_limit() -> Result<()> {
+async fn bridged_full_page_is_bounded_with_a_retained_original() -> Result<()> {
     let big = "x".repeat(150_000);
     let Some(output) = run_script(Transport::McpBridge, &big, "text/plain", |url| {
         format!(
             r#"url='{url}'
-if attachments_attachment_read --url "$url" --byte-offset 0; then
-  echo "unexpected-success"
+if page=$(attachments_attachment_read --url "$url" --byte-offset 0); then
+  echo "bounded"
 else
-  echo "rejected"
+  echo "failed"
 fi
+echo "bytes=$(printf '%s' "$page" | wc -c)"
+echo "stored=$(printf '%s' "$page" | grep -o 'cid:media:[A-Za-z0-9_/-]*' | grep -v -F "$url" | head -n 1)"
 echo -n "$(attachments_attachment_read --url "$url" --byte-offset 0 --byte-limit 4096 -o json | jq -r .end_of_content)""#
         )
     })
@@ -335,12 +337,22 @@ echo -n "$(attachments_attachment_read --url "$url" --byte-offset 0 --byte-limit
         return Ok(());
     };
     assert_eq!(output["status"], "ok", "{output}");
-    assert_eq!(stdout_block(&output), "rejected\nfalse", "{output}");
-    let stderr = stderr_block(&output);
-    assert!(stderr.contains("max-result-bytes"), "{output}");
+    let stdout = stdout_block(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [status, bytes, stored, end_of_content] = lines[..] else {
+        panic!("four lines expected: {output}");
+    };
+    assert_eq!(status, "bounded", "isError must stay false: {output}");
+    let bytes: usize = bytes.trim_start_matches("bytes=").trim().parse()?;
     assert!(
-        stderr.contains("--max-output-bytes") || stderr.contains("--limit"),
-        "the error must tell a script how to page smaller: {output}"
+        bytes <= harnx_toolset_server::result_limits::DEFAULT_MAX_RESULT_BYTES,
+        "{output}"
     );
+    let stored = stored.trim_start_matches("stored=");
+    assert!(
+        stored.starts_with("cid:media:") && stored.len() > "cid:media:".len() + 40,
+        "bounded preview must name the retained original: {output}"
+    );
+    assert_eq!(end_of_content, "false", "{output}");
     Ok(())
 }

@@ -81,9 +81,12 @@ fs_read(path="/repo/config.yaml", select="/0/services/api")
 
 The same interface supports Markdown (`.md`, `.markdown`, `.mdown`), Rust (`.rs`),
 TypeScript (`.ts`, `.mts`, `.cts`), TSX (`.tsx`), Python (`.py`, `.pyi`), JSON
-(`.json`) and YAML (`.yaml`, `.yml`), with case-insensitive extensions.
-Unsupported extensions return an explicit error directing callers to ordinary
-content reads. Structural reads require UTF-8 text without NULs, at most 4 MiB.
+(`.json`), NDJSON (`.ndjson`, `.jsonl`) and YAML (`.yaml`, `.yml`), with
+case-insensitive extensions. Other files are detected from content (JSON, YAML,
+Markdown, NDJSON or prose with line-start JSON, see
+[format resolution](../harnx-structure/README.md#format-resolution)), or take a
+`language` hint; when nothing is detected the call returns an explicit error
+directing callers to ordinary content reads. Structural reads require UTF-8 text without NULs, at most 4 MiB.
 Existing ordinary text/image reads keep their behavior and permissions.
 
 Each outline row contains an ID, kind, qualified name, inclusive source line
@@ -109,7 +112,11 @@ compiler name resolution, macro expansion, import resolution or language server.
   `.`. Selection includes decorators and original docstrings.
 - JSON and YAML include containers, scalar-valued keys and sequence items.
   Signatures show names and value kinds, without scalar values or container
-  bodies. Paths use the exact JSON Pointer syntax described below.
+  bodies; containers add their count and size (`array[1000] 56.1 KiB`,
+  `object{2} 20 B`). Paths use the exact JSON Pointer syntax described below.
+- NDJSON records are `/N`; mixed text segments are `/N` with JSON children below.
+- Markdown fenced code blocks are `code[N]` entries; parsed JSON/YAML/NDJSON fences add
+  children such as `Report > code[1]#/items/0`.
 
 #### JSON and YAML paths
 
@@ -199,9 +206,13 @@ The bounded in-process LRU holds up to 16 indexes / 8 MiB of index data, shared
 by server clones. Keys hash working-tree bytes, language and extraction version;
 file timestamps and Git HEAD are not cache keys. Every read reauthorizes the
 path and reads/hashes current bytes. Parsing runs on a blocking worker with a
-two-second parse budget and an extraction budget of 200,000 nodes / 10,000
-entries. Syntax traversal is iterative, so deep expressions do not consume Rust
-call-stack space or hide subsequent definitions. `cache_hit` reports reuse on outline calls. No file
+two-second parse budget and an extraction budget of 10,000 entries (code and
+Markdown also stop at 200,000 syntax nodes; data trees are bounded only by the
+time budget). Data past the entry budget stays complete: deeper levels and
+later members of large containers lose their rows, container rows keep their
+real counts and sizes, and JSON, NDJSON and mixed text resolve any JSON Pointer
+from the source bytes, including paths with no outline row. Syntax traversal is
+iterative, so deep expressions do not consume Rust call-stack space or hide subsequent definitions. `cache_hit` reports reuse on outline calls. No file
 contents or indexes are persisted. Concurrent cold reads may parse independently.
 
 The backend uses `tree-sitter` and six grammar crates, locked in `Cargo.lock`
@@ -280,9 +291,10 @@ a cold cache miss and a warm hit.
 Each selection took one call; the extra warm outline call is for measurement.
 For comparison, exhaustive outlines of `oas3.json` and `ci.yaml` were 40,388 and
 17,209 bytes respectively, larger than either source file. The 391,765-byte
-model catalog (`crates/harnx/models.yaml`) reached the 10,000-entry index budget:
-its outline was explicitly partial and selection was refused, even at shallow
-display depth. Use ordinary bounded reads for files beyond the index budget.
+model catalog (`crates/harnx/models.yaml`) reached the 10,000-entry index budget
+when measured, and its outline was partial. It now indexes completely (about
+0.1 s) with its first 10,000 entries, a note on the omitted rows, and selection
+of every indexed path; YAML paths without a row need an indexed ancestor.
 No model/provider requests or token/billing measurements were made.
 
 Reproduce the synthetic input and the depth-limited measurements:

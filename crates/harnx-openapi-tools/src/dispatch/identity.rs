@@ -178,6 +178,22 @@ fn client_owned_header(name: &str) -> bool {
     matches!(name, "accept" | "accept-encoding")
 }
 
+/// Extract the trusted identity values from the invocation context: the
+/// session header value is the caller's local session id
+/// (`invoking_session.session_id`), never the storage key; the user header
+/// value is the transport-stamped user id. Both are omitted when absent.
+pub(super) fn trusted_identity(
+    context: &harnx_toolset::ToolInvocationContext,
+) -> InvocationIdentity {
+    InvocationIdentity {
+        session: context
+            .invoking_session
+            .as_ref()
+            .map(|session| session.session_id.clone()),
+        user: context.user_id.clone(),
+    }
+}
+
 #[cfg(test)]
 mod sensitivity_tests {
     use reqwest::header::{HeaderMap, HeaderName};

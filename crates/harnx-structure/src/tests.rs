@@ -18,13 +18,115 @@ fn markdown_sections_exclude_examples_and_include_subtrees() {
     let index = build_index(Format::Markdown, source);
     assert!(index.complete, "{:?}", index.notes);
     let names: Vec<_> = index.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["Guide", "Setup", "Child", "End"]);
+    // Fences are `code` rows; headings inside them stay examples.
+    assert_eq!(
+        names,
+        ["Guide", "Setup", "code[1]", "code[2]", "Child", "End"]
+    );
     assert_eq!(
         source_for(&index, source, "Setup"),
         &source[source.find("## Setup").unwrap()..source.find("Child\n").unwrap()]
     );
-    assert_eq!(index.entries[2].qualified, "Guide > Child");
+    assert_eq!(
+        index.matches("Child").unwrap()[0].qualified,
+        "Guide > Child"
+    );
+    assert_eq!(index.entries[2].qualified, "Guide > Setup > code[1]");
+    assert_eq!(index.entries[2].signature, "md 7 B");
+    assert_eq!(
+        source_for(&index, source, "code[2]"),
+        "~~~\n## Also fake\n~~~\n"
+    );
     assert!(source_for(&index, source, "Guide").contains("## End\ntail"));
+}
+
+#[test]
+fn markdown_data_fences_have_selectable_children() {
+    let source = "# Report\n\n## Results\n\n```json\n{\"items\": [1, {\"a\": 2}], \"ok\": true}\n```\n\n```yaml\nname: x\nlist:\n  - 1\n```\n\n```json\n{broken\n```\n";
+    let index = build_index(Format::Markdown, source);
+    assert!(index.complete, "{:?}", index.notes);
+    let rows: Vec<_> = index
+        .entries
+        .iter()
+        .map(|e| (e.kind, e.qualified.as_str(), e.signature.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("section", "Report", "Report"),
+            ("section", "Report > Results", "Results"),
+            ("code", "Report > Results > code[1]", "json object{2} 36 B"),
+            (
+                "array",
+                "Report > Results > code[1]#/items",
+                "\"items\": array[2] 22 B"
+            ),
+            (
+                "number",
+                "Report > Results > code[1]#/items/0",
+                "\"0\": number"
+            ),
+            (
+                "object",
+                "Report > Results > code[1]#/items/1",
+                "\"1\": object{1} 8 B"
+            ),
+            (
+                "number",
+                "Report > Results > code[1]#/items/1/a",
+                "\"a\": number"
+            ),
+            (
+                "boolean",
+                "Report > Results > code[1]#/ok",
+                "\"ok\": boolean"
+            ),
+            (
+                "code",
+                "Report > Results > code[2]",
+                "yaml documents[1] 20 B"
+            ),
+            (
+                "mapping",
+                "Report > Results > code[2]#/0",
+                "\"0\": mapping{2} 20 B"
+            ),
+            (
+                "string",
+                "Report > Results > code[2]#/0/name",
+                "\"name\": string"
+            ),
+            (
+                "sequence",
+                "Report > Results > code[2]#/0/list",
+                "\"list\": sequence[1] 12 B"
+            ),
+            (
+                "number",
+                "Report > Results > code[2]#/0/list/0",
+                "\"0\": number"
+            ),
+            ("code", "Report > Results > code[3]", "json 8 B"),
+        ]
+    );
+    // Exact source bytes by full path, by suffix path and by ID.
+    assert_eq!(
+        source_for(&index, source, "Report > Results > code[1]#/items/1"),
+        "{\"a\": 2}"
+    );
+    assert_eq!(source_for(&index, source, "code[1]#/items/1/a"), "\"a\": 2");
+    assert_eq!(
+        source_for(&index, source, "code[2]#/0/list"),
+        "list:\n  - 1\n"
+    );
+    let id = index.entries[3].id.clone();
+    assert_eq!(
+        source_for(&index, source, &id),
+        "\"items\": [1, {\"a\": 2}]"
+    );
+    // Data children never match bare names; sections keep their ranges.
+    assert!(index.matches("items").unwrap().is_empty());
+    assert!(source_for(&index, source, "Results").ends_with("{broken\n```\n"));
 }
 
 #[test]

@@ -6,6 +6,7 @@ mod dispatch_auth;
 mod dispatch_identity;
 mod dispatch_jira;
 mod dispatch_limits;
+mod dispatch_output_policy;
 mod dispatch_params;
 mod dispatch_recorder;
 mod dispatch_stop;

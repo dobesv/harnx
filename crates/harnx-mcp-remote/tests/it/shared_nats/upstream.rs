@@ -157,6 +157,21 @@ pub struct TextArgs {
 #[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub struct BigArgs {
     pub bytes: usize,
+    /// When set, return a pretty-printed JSON object with this many items
+    /// instead of `bytes` of filler.
+    #[serde(default)]
+    pub json_items: Option<usize>,
+    /// Mark the result `isError`.
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// `{"items": [{"id": 0, "name": "item 0"}, …]}`, pretty-printed.
+pub fn big_json(count: usize) -> String {
+    let items: Vec<Value> = (0..count)
+        .map(|n| json!({"id": n, "name": format!("item {n}")}))
+        .collect();
+    serde_json::to_string_pretty(&json!({ "items": items })).expect("JSON")
 }
 
 #[derive(Clone)]
@@ -209,9 +224,16 @@ impl MockHandler {
         Parameters(args): Parameters<BigArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.record("big");
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            "x".repeat(args.bytes),
-        )]))
+        let text = match args.json_items {
+            Some(count) => big_json(count),
+            None => "x".repeat(args.bytes),
+        };
+        let content = vec![ContentBlock::text(text)];
+        Ok(if args.is_error {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        })
     }
 
     #[tool(description = "Fail with a JSON-RPC error echoing the request headers")]

@@ -176,8 +176,7 @@ async fn build_lifecycle(
         &config.server_name,
     )
     .await?;
-    let result_limits = harnx_toolset_server::result_limits::ResultLimits::default()
-        .with_storage(js.clone(), replicas);
+    let result_limits = stored_result_limits(&config, &js, replicas);
     let connector = Arc::new(HttpUpstreamConnector::from_config(&config)?);
     let auth_factory = Arc::new(NativeAuthFactory {
         credentials: credentials.clone(),
@@ -209,6 +208,20 @@ async fn build_lifecycle(
     });
     lifecycle.oauth = oauth;
     Ok((Arc::new(lifecycle), list_changed_rx))
+}
+
+/// The configured output policy, storing oversized originals through `js`.
+fn stored_result_limits(
+    config: &NativeConfig,
+    js: &async_nats::jetstream::Context,
+    replicas: usize,
+) -> harnx_toolset_server::result_limits::ResultLimits {
+    log::info!(
+        "tool result output policy: {}",
+        config.output_policies.describe()
+    );
+    harnx_toolset_server::result_limits::ResultLimits::from_policies(config.output_policies.clone())
+        .with_storage(js.clone(), replicas)
 }
 
 struct NativeStores {

@@ -52,6 +52,7 @@ pub mod nats_worker;
 pub mod observer_replay;
 pub mod operator_tools;
 pub mod remote_session_cleanup;
+mod retained_output;
 mod script_shape;
 pub mod script_tool_provider;
 pub mod script_usage;

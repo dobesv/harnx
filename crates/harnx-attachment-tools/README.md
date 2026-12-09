@@ -101,9 +101,12 @@ For supported text, discover its structure before fetching a section or block:
 ```
 
 The same parser and navigation engine as [filesystem structural reads](../harnx-fs-tools/README.md)
-supports Markdown, Rust, TypeScript, TSX, Python, JSON and YAML. MIME parameters
-and case are normalized. Markdown/JSON/YAML and common source MIME types identify
-the grammar; `text/plain` needs `language`. CID storage currently has no filename
+supports Markdown, Rust, TypeScript, TSX, Python, JSON, YAML, NDJSON
+(`application/x-ndjson`) and mixed prose with line-start JSON. MIME parameters
+and case are normalized. Markdown/JSON/YAML/NDJSON and common source MIME types
+identify the grammar; for `text/plain` the content is detected with the same
+resolver overflow previews use (see [format resolution](../harnx-structure/README.md#format-resolution)),
+or pass `language`. CID storage currently has no filename
 metadata, so filename-based detection is unavailable. The hint overrides text MIME
 detection and must be repeated for selection and continuation. Images and binary
 MIME types cannot be structurally read, even with a hint. Ordinary image/binary
@@ -111,9 +114,16 @@ read behavior is unchanged. Rendered plans, tasks and notes use their resolved
 Markdown; each request re-renders mutable documents before checking IDs.
 
 - `view: "outline"` returns IDs, qualified paths, kinds, signatures, and absolute
-  line/byte ranges. Markdown entries include heading subtrees. `offset`/`limit`
-  page rows (1-based); `max_depth` hides deeper entries. Follow `next_offset`
-  with the same depth and language. An outline is syntactic, not a summary.
+  line/byte ranges. Markdown entries include heading subtrees and fenced code
+  blocks (`code[1]`, `code[2]`, …), with parsed `json`, `yaml`/`yml`, and
+  `ndjson`/`jsonl` fence children addressable as `<fence path>#<JSON Pointer>`
+  (for example `Report > code[1]#/items/0`). JSON and YAML containers show counts
+  and sizes (`"items": array[1000] 56.1 KiB`, `"meta": object{2} 20 B`). NDJSON
+  uses a `stream` root (`NDJSON records[N] <size>`) with `/N` records, and
+  `mixed` lists `/N` segments in source order (`text` for prose runs and data
+  kinds for line-start JSON values). `offset`/`limit` page rows (1-based);
+  `max_depth` hides deeper entries. Follow `next_offset` with the same depth and
+  language. An outline is syntactic, not a summary.
 - `select` accepts an outline ID or the existing section/symbol path syntax.
   JSON uses exact JSON Pointers (`/a~1b` for key `a/b`, `~0` for `~`); YAML
   always prefixes a document index (`/0/services/api`). Ambiguous paths return
@@ -129,9 +139,17 @@ Markdown; each request re-renders mutable documents before checking IDs.
   and `max_depth`. Offsets/limits/depth/byte budgets must be positive, except
   `byte_offset` starts at zero. An invalid UTF-8 boundary is an error.
 - Input is bounded to 4 MiB UTF-8 without NUL bytes, checked during blob
-  resolution. Parsing retains the two-second/200,000-node/10,000-entry budgets;
-  incomplete syntax or budget exhaustion yields an explicitly partial outline
-  and disables selection. Unsupported formats need ordinary content reads.
+  resolution. Parsing retains the two-second and 10,000-entry budgets (code and
+  Markdown also stop at 200,000 syntax nodes). Past the entry budget, data
+  outlines stay complete with fewer rows, keeping real container counts and
+  sizes; JSON, NDJSON and mixed text still select any JSON Pointer (for example
+  `/4799/name` in a 4,800-record array) from the source bytes, whereas YAML past
+  10,000 entries only selects indexed rows. Incomplete syntax, inputs over 4 MiB,
+  or parses taking more than two seconds yield an explicitly partial outline (and
+  disable selection), or fall back to head/tail under `on_overflow: auto` (or
+  the fallback notice under `on_overflow: outline`). Mid-line JSON after prose
+  (such as `Result: {...}`) and unfenced JSON inside a Markdown document are not
+  segmented. Unsupported formats need ordinary content reads.
   Output is capped at 120 KiB before envelope overhead. Outlines account for
   encoded row/entry bytes in script mode; selected source is capped as text.
   MCP bridge serialized-result limits still apply; reduce the byte budget if needed.
@@ -153,7 +171,7 @@ a separate user summary, matching ordinary attachment reads.
 Creates a text or binary attachment in NATS Object Storage owned by the caller's session.
 
 - Returns the canonical `cid:media:<agent>/<session-id>/<hash>` URL for the stored attachment.
-- Default `utf-8` encoding accepts only text MIME types (`text/*`, `application/json`, `application/xml`, `application/yaml`, `application/x-yaml`).
+- Default `utf-8` encoding accepts only text MIME types (`text/*`, `application/json`, `application/typescript`, `application/x-rust`, `application/x-python`, `application/xml`, `application/yaml`, `application/x-yaml`, `application/x-ndjson`, `application/ndjson`, `application/jsonl`, `application/x-jsonlines`).
 - `base64` encoding accepts strict standard base64 and any MIME type. Stored bytes are decoded before hashing. Text MIME types still require UTF-8 decoded content because `attachment_read` decodes text as UTF-8, regardless of charset parameters. To retain non-UTF-8 bytes unchanged, use a binary MIME type such as `application/octet-stream` (not displayable by `attachment_read`).
 - The handler limits decoded payloads to 5 MiB. Oversized encoded input is rejected before decoding; the decoded-size check still handles the final base64 quantum.
 - The complete JSON tool request must also fit NATS `max_payload` (default 1 MiB). Base64 occupies `4 * ceil(decoded_bytes / 3)` bytes, so the default broker permits less than 768 KiB of binary content after request/header overhead; script mode also reserves 1 KiB for the envelope. Exact capacity depends on the serialized request. Requests are not chunked. A 5 MiB binary attachment needs 6,990,508 base64 bytes plus overhead, so requires a higher broker limit (for example, 8 MiB).
@@ -209,10 +227,11 @@ for structured results and the commands behave like file tools:
 
 **MCP bridge limit**: the bridge counts the serialized envelope, not just the
 page text, against its `--max-result-bytes` (default 128 KiB). A full default
-128 KiB page from `attachment_read` is therefore rejected with an explicit
-error until #2984 is fixed; scripts behind a bridge must pass a smaller
-`--byte-limit` or `--max-output-bytes`, or the operator raises the bridge's
-limit. Direct NATS tool servers have no such cap.
+128 KiB page from `attachment_read` is therefore over the limit (#2984): the
+bridge returns a bounded preview that names a retained original (or says it was
+not retained) instead of the page. Scripts behind a bridge that want clean
+pages pass a smaller `--byte-limit` or `--max-output-bytes`, or the operator
+raises the bridge's limit. Direct NATS tool servers have no such cap.
 
 ## NATS Object Store usage
 

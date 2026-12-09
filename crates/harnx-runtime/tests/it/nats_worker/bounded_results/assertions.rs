@@ -25,7 +25,10 @@ pub(super) async fn assert_bridge_result(
         json!({"type": "text", "text": "fitting MCP part"})
     );
     let preview = bridge["content"][0]["text"].as_str().unwrap();
-    assert!(preview.contains("bridge START") && preview.contains("bridge END"));
+    assert!(
+        preview.contains("bridge START") && preview.contains("bridge END"),
+        "{preview}"
+    );
     assert_eq!(
         harnx_runtime::nats_attachments::get_session_attachment(js, 1, attachment_url(preview))
             .await?,

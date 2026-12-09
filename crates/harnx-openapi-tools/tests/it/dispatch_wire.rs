@@ -497,12 +497,23 @@ async fn response_limits_distinguish_near_budget_binary_and_escaped_text_from_ov
         vec![],
         "\0".repeat(10 * 1024),
     ));
-    let failure = err(
-        invoke(&d, "transfer", json!({})).await.unwrap_err(),
-        "limit_exceeded",
+    // Over the inline cap only once escaped and duplicated into
+    // structuredContent: a successful text-only preview, not an error.
+    let preview = invoke(&d, "transfer", json!({})).await.unwrap();
+    assert_eq!(preview["isError"], json!(false));
+    assert!(
+        preview.get("structuredContent").is_none(),
+        "{}",
+        preview.to_string().len()
     );
-    assert_eq!(failure["error"]["status"], 200);
-    assert!(failure.to_string().len() < 256);
+    let text = preview["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("[Result exceeded the 122880-byte result limit"),
+        "{}",
+        &text[..text.len().min(200)]
+    );
+    assert!(serde_json::to_vec(&preview).unwrap().len() <= 122_880);
+    assert_eq!(mock.request_count(), 3);
 }
 
 #[tokio::test]

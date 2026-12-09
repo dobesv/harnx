@@ -19,11 +19,14 @@ text, and errors for non-displayable binary content.
 
 For supported text use view=outline to discover sections, symbols or JSON/YAML
 paths, then select an outline ID or qualified path to read original source.
-MIME metadata identifies Markdown, Rust, TypeScript/TSX, Python, JSON or YAML;
-use language for plain text (CID storage has no filenames). Rendered plans
-are Markdown. max_depth limits outline nesting; offset/limit page outline rows
-or lines relative to selected source. max_output_bytes caps structural output
-at 120 KiB. Structural input is bounded to 4 MiB UTF-8 without NUL bytes.
+MIME metadata identifies Markdown, Rust, TypeScript/TSX, Python, JSON, YAML or
+NDJSON. text/plain content is checked for JSON, NDJSON, YAML, Markdown and
+mixed (prose with JSON values starting on their own lines); pass language when
+that guess is wrong (CID storage has no filenames). Markdown json, yaml and
+ndjson code fences are outlined too: select code[N]#/pointer, e.g.
+code[2]#/items/0. Rendered plans are Markdown. max_depth limits outline
+nesting; offset/limit page outline rows or lines relative to selected source.
+max_output_bytes caps structural output at 120 KiB. Structural input is bounded to 4 MiB UTF-8 without NUL bytes.
 Selection byte_offset is relative to selected source: repeat select and language
 to continue. Without select, byte_offset keeps its absolute attachment meaning.
 Structural reads reject grep/head_lines/tail_lines/byte_limit; select also rejects
@@ -239,8 +242,8 @@ fn attachment_read_schema() -> serde_json::Value {
                 "description": "Content (default) or structural outline of supported text" },
             "select": { "type": "string",
                 "description": "Outline ID, section/symbol path, or JSON Pointer. YAML paths start /0 for the first document. Returns original source; cannot combine view=outline or max_depth." },
-            "language": { "type": "string", "enum": ["markdown", "rust", "typescript", "tsx", "python", "json", "yaml"],
-                "description": "Parser hint for structural reads or automatic overflow when MIME metadata is insufficient; repeat on selection/continuation" },
+            "language": { "type": "string", "enum": ["markdown", "rust", "typescript", "tsx", "python", "json", "yaml", "ndjson", "mixed"],
+                "description": "Parser hint for structural reads or automatic overflow when MIME metadata is insufficient (mixed: prose with JSON values starting on their own lines); repeat on selection/continuation" },
             "max_depth": { "type": "integer", "minimum": 1,
                 "description": "Maximum nesting depth of outline entries" },
             "on_overflow": harnx_structure::overflow::schema(),

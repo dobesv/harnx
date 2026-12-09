@@ -1,3 +1,4 @@
+mod bounded;
 mod handler;
 pub mod model;
 mod params;

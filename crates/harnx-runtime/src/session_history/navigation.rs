@@ -18,7 +18,7 @@ pub(super) fn properties() -> Map<String, Value> {
         "select":{"type":"string","description":"Session-bound h1 entry ID from a history outline. Reads exactly this projected entry and rejects changed content or call_id. Keep the same call_id used for discovery. Cannot combine index ranges, filters or entry_index."},
         "content_pointer":{"type":"string","description":"Exact JSON Pointer in the selected entry AFTER call_id projection, e.g. /content or /results/0/output/content/0/text. Strings are original text; other values are explicitly serialized JSON. No tool envelope is automatically unwrapped. Requires select."},
         "section":{"type":"string","description":"Section/symbol ID, qualified name or JSON Pointer within content_pointer. Obtain IDs with view=outline, select and content_pointer. byte_offset then addresses bytes within this selected section. Requires select and content_pointer; omit view=outline."},
-        "language":{"type":"string","description":"Embedded source format hint: markdown, rust, typescript, tsx, python, json or yaml. Without a hint, JSON values stay JSON and text detection is conservative. Requires select and content_pointer."},
+        "language":{"type":"string","description":"Embedded source format hint: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed. Without a hint, JSON values stay JSON and text detection is conservative. Requires select and content_pointer."},
         "offset":{"type":"integer","minimum":1,"description":"One-based structural outline row offset. Requires view=outline, select and content_pointer. Follow continuation with the same max_depth."},
         "max_depth":{"type":"integer","minimum":1,"description":"Maximum embedded outline depth, default 3. Requires view=outline, select and content_pointer. Follow expansion to discover deeper entries."}
     }).as_object().cloned().unwrap_or_default()
@@ -134,7 +134,7 @@ impl HistoryNavigation {
             .is_some_and(|s| harnx_structure::overflow::named_format(s).is_none())
         {
             return Err(
-                "unsupported language; use markdown, rust, typescript, tsx, python, json or yaml"
+                "unsupported language; use markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed"
                     .into(),
             );
         }

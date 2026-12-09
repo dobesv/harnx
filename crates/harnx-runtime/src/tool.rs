@@ -903,9 +903,10 @@ fn base_provider_stack(
             config.clone(),
         )) as Arc<dyn ToolProvider>,
     );
-    base_providers.push(Arc::new(crate::session_meta_tool::SessionMetaProvider::new(
-        config.clone(),
-    )) as Arc<dyn ToolProvider>);
+    base_providers.push(Arc::new(
+        crate::session_meta_tool::SessionMetaProvider::new(config.clone())
+            .with_media_store(media_store.clone()),
+    ) as Arc<dyn ToolProvider>);
     base_providers.extend(extra_base_providers);
     BaseProviderStack {
         base_providers,

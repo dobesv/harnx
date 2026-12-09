@@ -31,6 +31,18 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The output policies, storing oversized originals through the serving
+/// connection's JetStream.
+fn stored_result_limits(
+    policies: harnx_toolset_server::output_policy::OutputPolicies,
+    connection: &NatsConnection,
+) -> ResultLimits {
+    ResultLimits::from_policies(policies).with_storage(
+        async_nats::jetstream::new(connection.client.clone()),
+        connection.replicas,
+    )
+}
+
 async fn run() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
     // Clap can waive a required argument when it conflicts with another mode.
@@ -61,6 +73,8 @@ async fn run() -> anyhow::Result<ExitCode> {
         return call_tool_direct(tool_name, &args, patches).await;
     }
 
+    let policies = args.output_policies();
+    log::info!("tool result output policy: {}", policies.describe());
     let name = args
         .name
         .context("--name is required when serving over NATS")?;
@@ -85,11 +99,7 @@ async fn run() -> anyhow::Result<ExitCode> {
             client,
             replicas: endpoint.resolved_replicas(),
         };
-        let limits = ResultLimits::new(args.max_result_bytes)?.with_storage(
-            async_nats::jetstream::new(connection.client.clone()),
-            connection.replicas,
-        );
-        let bridge = bridge.with_result_limits(limits);
+        let bridge = bridge.with_result_limits(stored_result_limits(policies, &connection));
         // Apply filter to bridge toolset if specified
         let toolset: Arc<dyn harnx_toolset::Toolset> = match &filter_set {
             Some(set) => Arc::new(FilteredToolset::new(bridge, set.clone())),

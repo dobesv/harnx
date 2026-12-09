@@ -20,6 +20,9 @@ pub enum ResultStyle {
     Model,
     /// Plain page text in `structuredContent`, for a script to pipe.
     Script,
+    /// The whole presented text for a model call without window arguments;
+    /// the toolset bounds it with the operator's output policy.
+    Presented,
 }
 
 /// Build the script-style result for a page whose transformed text is `full`.

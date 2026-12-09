@@ -63,33 +63,33 @@ impl DispatchLimits {
         )
     }
 
-    pub(super) fn check_result(self, envelope: &Value) -> DispatchResult<()> {
-        const MSG: &str = "serialized tool reply exceeds the inline result budget";
-        // The MCP adapter derives both fields from the same native value.
-        // Check its structured/compact and legacy/pretty shapes. This also
-        // bounds the native reply, which contains only one envelope.
-        let compact = serde_json::to_string(envelope).map_err(|_| DispatchError::limit(MSG))?;
-        check_json(
-            self.result,
-            &json!({
-                "content": [{"type": "text", "text": compact}],
-                "structuredContent": envelope,
-                "isError": false
-            }),
-            MSG,
-        )?;
-        let pretty =
-            serde_json::to_string_pretty(envelope).map_err(|_| DispatchError::limit(MSG))?;
-        check_json(
-            self.result,
-            &json!({"content": [{"type": "text", "text": pretty}], "isError": false}),
-            MSG,
-        )
-    }
-
-    pub(super) fn reply_limit(self) -> usize {
+    /// Largest inline reply, after `--host-payload-limit`. Output policy
+    /// caps are clamped to it.
+    pub fn reply_limit(self) -> usize {
         self.result
     }
+}
+
+/// Whether every reply shape built from the native `envelope` fits in
+/// `max_bytes`. The MCP adapter derives both fields from the same native
+/// value: structured callers get compact text plus `structuredContent`, the
+/// rest `pretty` text (see [`pretty_text`]). This also bounds the native
+/// reply, which contains only one envelope.
+pub(super) fn fits_every_projection(envelope: &Value, pretty: &str, max_bytes: usize) -> bool {
+    const MSG: &str = "serialized tool reply exceeds the result limit";
+    let structured = json!({
+        "content": [{"type": "text", "text": envelope.to_string()}],
+        "structuredContent": envelope,
+        "isError": false
+    });
+    let legacy = json!({"content": [{"type": "text", "text": pretty}], "isError": false});
+    check_json(max_bytes, &structured, MSG).is_ok() && check_json(max_bytes, &legacy, MSG).is_ok()
+}
+
+/// The legacy reply's text, and the original an oversized result retains.
+pub(super) fn pretty_text(envelope: &Value) -> String {
+    // A serde_json Value always serializes.
+    serde_json::to_string_pretty(envelope).unwrap_or_else(|_| envelope.to_string())
 }
 
 fn check_tree(value: &Value) -> DispatchResult<()> {

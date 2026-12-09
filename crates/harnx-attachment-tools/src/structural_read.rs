@@ -6,7 +6,7 @@ use anyhow::Result;
 use harnx_blob_store::ResolvedBlob;
 use harnx_core::safety::sanitize_output_text;
 use harnx_structure::navigation::{self, NavigationError, NavigationOptions, NavigationPage};
-use harnx_structure::{Format, IndexCache};
+use harnx_structure::{Format, FormatHint, IndexCache};
 use harnx_toolset_server::content::WithAudience;
 use rmcp::model::{CallToolResult, ContentBlock, Role};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -34,39 +34,11 @@ async fn navigate(
     params: &AttachmentReadParams,
     style: ResultStyle,
 ) -> Result<NavigationPage, NavigationError> {
-    let format =
-        language(params.language.as_deref(), &blob.mime_type).map_err(NavigationError::Content)?;
-    if blob.bytes.len() > harnx_structure::MAX_SOURCE_BYTES {
-        return Err(NavigationError::Content(
-            "Structural reads are limited to 4 MiB; use ordinary content reads".into(),
-        ));
-    }
-    let source = String::from_utf8(blob.bytes)
-        .ok()
-        .filter(|source| !source.contains('\0'))
-        .ok_or_else(|| {
-            NavigationError::Content("Structural reads require UTF-8 text without NUL bytes".into())
-        })?;
+    let source = structural_source(blob.bytes, params.language.as_deref())?;
+    let format = language(params.language.as_deref(), &blob.mime_type, &source)
+        .map_err(NavigationError::Content)?;
     let (source, index, hit) = tokio::task::spawn_blocking(move || {
-        let key = harnx_structure::snapshot(format, &source);
-        let cached = CACHE
-            .lock()
-            .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))?
-            .get(&key);
-        let (index, hit) = match cached {
-            Some(index) => (index, true),
-            None => {
-                let index = Arc::new(
-                    harnx_structure::parse(format, &source, key)
-                        .map_err(NavigationError::Content)?,
-                );
-                CACHE
-                    .lock()
-                    .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))?
-                    .insert(index.clone());
-                (index, false)
-            }
-        };
+        let (index, hit) = cached_index(format, &source)?;
         Ok::<_, NavigationError>((source, index, hit))
     })
     .await
@@ -88,6 +60,57 @@ async fn navigate(
     page.fields["url"] = params.url.clone().into();
     page.fields["content_type"] = blob.mime_type.into();
     Ok(page)
+}
+
+/// Check the language hint and size, then decode the attachment as text.
+fn structural_source(bytes: Vec<u8>, language: Option<&str>) -> Result<String, NavigationError> {
+    if language.is_some_and(|name| harnx_structure::named_format(name).is_none()) {
+        return Err(NavigationError::Content(
+            "Unsupported language; use markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed".into(),
+        ));
+    }
+    if bytes.len() > harnx_structure::MAX_SOURCE_BYTES {
+        return Err(NavigationError::Content(
+            "Structural reads are limited to 4 MiB; use ordinary content reads".into(),
+        ));
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|source| !source.contains('\0'))
+        .ok_or_else(|| {
+            NavigationError::Content("Structural reads require UTF-8 text without NUL bytes".into())
+        })
+}
+
+/// Look up the parsed index for `source`, parsing and caching it on a miss.
+/// Returns whether the index came from the cache. Blocking.
+fn cached_index(
+    format: Format,
+    source: &str,
+) -> Result<(Arc<harnx_structure::Index>, bool), NavigationError> {
+    let key = harnx_structure::snapshot(format, source);
+    let cached = cache()?.get(&key);
+    cached.map_or_else(
+        || parse_into_cache(format, source, key).map(|index| (index, false)),
+        |index| Ok((index, true)),
+    )
+}
+
+fn parse_into_cache(
+    format: Format,
+    source: &str,
+    key: String,
+) -> Result<Arc<harnx_structure::Index>, NavigationError> {
+    let index =
+        Arc::new(harnx_structure::parse(format, source, key).map_err(NavigationError::Content)?);
+    cache()?.insert(index.clone());
+    Ok(index)
+}
+
+fn cache() -> Result<std::sync::MutexGuard<'static, IndexCache>, NavigationError> {
+    CACHE
+        .lock()
+        .map_err(|_| NavigationError::Internal("structure cache poisoned".into()))
 }
 
 /// Validate combinations before any CID lookup, download or plan rendering.
@@ -134,57 +157,23 @@ fn validate_selection(params: &AttachmentReadParams) -> Result<(), String> {
     Ok(())
 }
 
-fn language(hint: Option<&str>, mime: &str) -> Result<Format, String> {
-    let base = mime
-        .split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase();
-    if base.starts_with("image/")
-        || (!base.starts_with("text/")
-            && !matches!(
-                base.as_str(),
-                "application/json"
-                    | "application/yaml"
-                    | "application/x-yaml"
-                    | "application/typescript"
-                    | "application/x-python"
-                    | "application/x-rust"
-            ))
-    {
+/// Same resolver as overflow previews ([`harnx_structure::resolve_format`]):
+/// `language` wins, then a specific MIME type, then content detection. So an
+/// outline ID or path shown in a preview resolves when read back here.
+fn language(hint: Option<&str>, mime: &str, source: &str) -> Result<Format, String> {
+    let base = crate::handlers::normalize_mime_base(mime);
+    if !crate::handlers::is_text_mime(&base) && harnx_structure::mime_format(&base).is_none() {
         return Err(
             "Structural reads require a supported text attachment, not image or binary content"
                 .into(),
         );
     }
-    let name = if let Some(hint) = hint {
-        hint
-    } else {
-        match base.as_str() {
-        "text/markdown" | "text/x-markdown" => "markdown",
-        "application/json" | "text/json" => "json",
-        "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml" => "yaml",
-        "text/rust" | "text/x-rust" | "application/x-rust" => "rust",
-        "text/typescript" | "application/typescript" | "text/x-typescript" => "typescript",
-        "text/tsx" => "tsx",
-        "text/x-python" | "text/python" | "application/x-python" => "python",
-        _ => return Err("MIME metadata does not identify a supported language; pass language=markdown, rust, typescript, tsx, python, json or yaml. CID storage does not retain filenames.".into()),
-    }
+    let hint = FormatHint {
+        language: hint,
+        mime: Some(mime),
+        path: None,
     };
-    match name.to_ascii_lowercase().as_str() {
-        "markdown" => Ok(Format::Markdown),
-        "rust" => Ok(Format::Rust),
-        "typescript" => Ok(Format::TypeScript),
-        "tsx" => Ok(Format::Tsx),
-        "python" => Ok(Format::Python),
-        "json" => Ok(Format::Json),
-        "yaml" => Ok(Format::Yaml),
-        _ => Err(
-            "Unsupported language; use markdown, rust, typescript, tsx, python, json or yaml"
-                .into(),
-        ),
-    }
+    harnx_structure::resolve_format(&hint, source)?.ok_or_else(|| "Content and MIME metadata do not identify a supported structure; pass language=markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed. CID storage does not retain filenames.".into())
 }
 
 fn model_result(page: NavigationPage) -> CallToolResult {

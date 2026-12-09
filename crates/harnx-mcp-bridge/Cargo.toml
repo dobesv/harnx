@@ -21,7 +21,7 @@ harnx-nats-common = { workspace = true }
 harnx-telemetry = { workspace = true, features = ["mcp"] }
 harnx-toolset = { path = "../harnx-toolset" }
 harnx-healthz = { workspace = true }
-harnx-toolset-server = { path = "../harnx-toolset-server" }
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["structured-preview"] }
 libc = { workspace = true }
 log = { workspace = true }
 rmcp = { workspace = true }
@@ -34,6 +34,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+harnx-attachment-tools = { path = "../harnx-attachment-tools" }
 harnx-runtime = { path = "../harnx-runtime" }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }

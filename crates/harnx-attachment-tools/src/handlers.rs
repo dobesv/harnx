@@ -37,6 +37,10 @@ const TEXT_MIME_TYPES: &[&str] = &[
     "application/xml",
     "application/yaml",
     "application/x-yaml",
+    "application/x-ndjson",
+    "application/ndjson",
+    "application/jsonl",
+    "application/x-jsonlines",
 ];
 
 /// Parameters for `attachment_read`.

@@ -3,12 +3,11 @@
 //! Ordinary text, object keys, URLs and JSON held inside strings stay unchanged.
 //! Only root string-form tool arguments are parsed, to recognize media fields.
 
-mod audience;
 mod binary;
 
 use serde_json::Value;
 
-use audience::is_user_only_block;
+use crate::tool_audience::is_user_only_block;
 use binary::replace_binary;
 pub use binary::split_data_uri;
 

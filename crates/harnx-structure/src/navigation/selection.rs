@@ -18,9 +18,13 @@ pub(super) fn read(
         Err(message) => return tool_error(message),
     };
     if matches.is_empty() {
-        return tool_error(
-            "No section, symbol or data path matches select. Request view=outline to discover candidates.",
-        );
+        return match crate::data_resolve::resolve(source, index, selector) {
+            Ok(Some(entry)) => read_entry(source, &entry, params),
+            Ok(None) => tool_error(
+                "No section, symbol or data path matches select. Request view=outline to discover candidates.",
+            ),
+            Err(message) => tool_error(message),
+        };
     }
     if matches.len() > 1 {
         return ambiguous(&matches);
