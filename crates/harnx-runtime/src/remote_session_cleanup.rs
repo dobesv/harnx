@@ -1,3 +1,4 @@
+use crate::cohort_stream_gc::CohortCleanupStats;
 use crate::config::Config;
 use crate::nats_admin::{self, kv_bucket_missing, CanonicalMetadataPurge};
 use crate::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
@@ -34,6 +35,18 @@ pub struct RemoteCleanupStats {
     /// `SESSION_` streams that could not be mapped back to a storage key;
     /// reported and never deleted.
     pub orphan_unmapped: usize,
+    /// Prefixes in `SESSIONS_` cohort streams that no session record names
+    /// and that nothing has written to for the retention window.
+    pub cohort_orphans: usize,
+    pub cohort_purged: usize,
+    /// Idle orphan prefixes kept: held by a lease or an A2A task, named by a
+    /// record or written to during the pass, or left for the next pass by
+    /// the batch limit.
+    pub cohort_kept: usize,
+    /// Cohort streams and subjects that can't be matched to a session;
+    /// reported and never purged.
+    pub cohort_unmapped: usize,
+    pub cohort_streams_deleted: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,39 +315,68 @@ async fn run_remote_cleanup_inner(
         handle_candidate(&context, &session_id, &mut stats).await;
     }
 
-    // A stream whose metadata was never written, or was lost with a recreated
-    // bucket, is invisible to the scan above. Judge each such orphan by its own
-    // last write, against the same retention window. The listing already in
-    // hand saves a metadata read per known session.
-    let orphan_options = OrphanStreamCleanupOptions {
-        idle_secs: days.saturating_mul(SECONDS_PER_DAY),
-        max_deletions: DEFAULT_MAX_ORPHAN_DELETIONS_PER_RUN,
-    };
     let known_metadata_keys: std::collections::HashSet<String> = records
         .iter()
         .map(|record| record.metadata.storage_key())
         .collect();
     let orphan_context =
         StreamGcContext::from_parts(jetstream.clone(), metadata_store.clone(), lease_store);
-    match crate::session_stream_gc::orphan_cleanup_pass(
-        &orphan_context,
-        Some(&known_metadata_keys),
+    let pass = OrphanPass {
+        context: &orphan_context,
+        known_metadata_keys: &known_metadata_keys,
+        days,
+        cluster,
         now_unix_secs,
-        &orphan_options,
-    )
-    .await
-    {
-        Ok(orphans) => record_orphan_cleanup(&mut stats, &orphans),
-        Err(error) => {
-            warn!(
-                "orphan session stream cleanup failed: cluster={} days={} err={error:#}",
-                cluster, days
-            );
-            stats.errors += 1;
-        }
-    }
+    };
+    pass.run(&mut stats).await;
 
     Ok(stats)
+}
+
+/// The sweeps for what the metadata scan can't see, after it.
+struct OrphanPass<'a> {
+    context: &'a StreamGcContext,
+    known_metadata_keys: &'a std::collections::HashSet<String>,
+    days: u64,
+    cluster: &'a str,
+    now_unix_secs: u64,
+}
+
+impl OrphanPass<'_> {
+    async fn run(&self, stats: &mut RemoteCleanupStats) {
+        let (cluster, days) = (self.cluster, self.days);
+        // A stream whose metadata was never written, or was lost with a
+        // recreated bucket, is invisible to the scan. Judge each such orphan
+        // by its own last write, against the same retention window. The
+        // listing already in hand saves a metadata read per known session.
+        // Cohort session logs no record names are found only by listing the
+        // cohort streams' prefixes; they are judged by the same window, in
+        // the streams the same stream listing returned.
+        let options = OrphanStreamCleanupOptions {
+            idle_secs: days.saturating_mul(SECONDS_PER_DAY),
+            max_deletions: DEFAULT_MAX_ORPHAN_DELETIONS_PER_RUN,
+        };
+        match crate::session_stream_gc::orphan_cleanup_passes(
+            self.context,
+            Some(self.known_metadata_keys),
+            self.now_unix_secs,
+            &options,
+        )
+        .await
+        {
+            Ok(report) => {
+                record_orphan_cleanup(stats, &report.streams);
+                record_cohort_cleanup(stats, &report.cohort);
+            }
+            Err(error) => {
+                warn!(
+                    "orphan session stream cleanup failed: cluster={cluster} days={days} \
+                     err={error:#}"
+                );
+                stats.errors += 1;
+            }
+        }
+    }
 }
 
 fn record_orphan_cleanup(stats: &mut RemoteCleanupStats, orphans: &OrphanStreamCleanupStats) {
@@ -343,6 +385,15 @@ fn record_orphan_cleanup(stats: &mut RemoteCleanupStats, orphans: &OrphanStreamC
     stats.orphan_kept = orphans.kept();
     stats.orphan_unmapped = orphans.unmapped;
     stats.errors += orphans.errors;
+}
+
+fn record_cohort_cleanup(stats: &mut RemoteCleanupStats, cohort: &CohortCleanupStats) {
+    stats.cohort_orphans = cohort.idle_orphans;
+    stats.cohort_purged = cohort.purged;
+    stats.cohort_kept = cohort.kept();
+    stats.cohort_unmapped = cohort.unmapped;
+    stats.cohort_streams_deleted = cohort.streams_deleted;
+    stats.errors += cohort.errors;
 }
 
 async fn acquire_gc_lease(

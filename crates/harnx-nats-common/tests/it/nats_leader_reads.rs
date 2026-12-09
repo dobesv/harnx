@@ -1,11 +1,13 @@
 //! Fidelity of leader-read KV metadata: `entry_with_headers` answers with
 //! the entry and the headers of one stored message, so a caller can judge
-//! one revision's payload, revision, timestamp and headers together.
+//! one revision's payload, revision, timestamp and headers together. Also
+//! the leader's subject listing, `subjects`.
 use crate::registry_ttl::{spawn_nats_server, test_jetstream, NatsServerHandle};
 use anyhow::{Context, Result};
 use async_nats::header::{NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, NATS_MESSAGE_TTL};
 use async_nats::jetstream::{self, kv, stream::StorageType};
-use harnx_nats_common::leader_reads::{entry, entry_with_headers, get, EntryWithHeaders};
+use harnx_nats_common::leader_reads::{entry, entry_with_headers, get, subjects, EntryWithHeaders};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The header a KV store writes on the markers that delete and purge a key;
@@ -38,13 +40,22 @@ async fn probe_store(jetstream: &jetstream::Context, bucket: &str) -> Result<kv:
 async fn probe_fixture(
     bucket: &str,
 ) -> Result<Option<(NatsServerHandle, jetstream::Context, kv::Store)>> {
+    let Some((server, jetstream)) = broker().await? else {
+        return Ok(None);
+    };
+    let store = probe_store(&jetstream, bucket).await?;
+    Ok(Some((server, jetstream, store)))
+}
+
+/// The broker and its JetStream context, or `None` when no `nats-server`
+/// binary is available and the test must skip.
+async fn broker() -> Result<Option<(NatsServerHandle, jetstream::Context)>> {
     let Some(server) = spawn_nats_server().await? else {
         eprintln!("skipping: no nats-server binary available");
         return Ok(None);
     };
     let jetstream = test_jetstream(&server).await?;
-    let store = probe_store(&jetstream, bucket).await?;
-    Ok(Some((server, jetstream, store)))
+    Ok(Some((server, jetstream)))
 }
 
 /// Publish `value` under `key` with `Nats-TTL` seconds, the way
@@ -243,5 +254,57 @@ async fn absent_key_answers_none_and_invalid_key_fails() -> Result<()> {
     // so it stays refused exactly as before.
     assert!(entry_with_headers(&store, "wild*card").await.is_err());
     assert!(entry_with_headers(&store, "trailing.").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn subjects_lists_matches_with_counts() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some((_server, jetstream)) = broker().await? else {
+        return Ok(());
+    };
+    jetstream
+        .create_stream(jetstream::stream::Config {
+            name: "LISTED".into(),
+            subjects: vec!["listed.>".into()],
+            ..Default::default()
+        })
+        .await
+        .context("create stream")?;
+    for subject in ["listed.a.1", "listed.a.1", "listed.a.2", "listed.b.1"] {
+        jetstream
+            .publish(subject, "entry".into())
+            .await
+            .context("publish")?
+            .await
+            .context("await publish")?;
+    }
+
+    let listed = subjects(&jetstream, "LISTED", "listed.*.1").await?;
+
+    let expected = [("listed.a.1".to_string(), 2), ("listed.b.1".to_string(), 1)];
+    assert_eq!(listed, BTreeMap::from(expected));
+    assert!(subjects(&jetstream, "LISTED", "listed.c.*")
+        .await?
+        .is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn subjects_fails_for_a_stream_that_does_not_exist() -> Result<()> {
+    harnx_core::require_nextest();
+    let Some((_server, jetstream)) = broker().await? else {
+        return Ok(());
+    };
+
+    let error = subjects(&jetstream, "MISSING", "missing.>")
+        .await
+        .expect_err("a missing stream has no subjects to list");
+
+    let refusal = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<jetstream::Error>())
+        .expect("the server's refusal is kept");
+    assert_eq!(refusal.kind(), jetstream::ErrorCode::STREAM_NOT_FOUND);
     Ok(())
 }

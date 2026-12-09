@@ -5080,6 +5080,7 @@ dependencies = [
  "rcgen",
  "rustls-native-certs",
  "rustls-pemfile",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

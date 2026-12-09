@@ -23,6 +23,7 @@ use harnx_nats_common::leader_reads;
 use harnx_nats_common::recovery::{retry_until, RECOVERY_TIMEOUT};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use time::OffsetDateTime;
 use tokio::time::Instant;
 
 /// The append mechanics: fencing, retries, and the first entry's checks.
@@ -34,7 +35,16 @@ mod read;
 /// Deleting a session's entries from the shared stream.
 mod purge;
 
+/// Listing the sessions a cohort stream holds, and the tail of each.
+mod prefixes;
+
+#[cfg(test)]
+mod prefixes_tests;
+
 pub(super) use append::append;
+pub(crate) use prefixes::{list_cohort_prefixes, prefix_tail};
+#[cfg(test)]
+pub(crate) use prefixes::{CohortPrefixes, PrefixTail};
 pub(crate) use purge::purge_cohort_log;
 #[cfg(test)]
 pub(super) use read::{entries, latest_through};
@@ -47,6 +57,8 @@ pub(super) struct CohortEntry {
     /// The `Nats-Msg-Id` it was stored with. A writer whose ack was lost
     /// finds its own entry by it.
     pub message_id: Option<String>,
+    /// When the stream stored it, by the server's clock.
+    pub stored_at: OffsetDateTime,
 }
 
 impl CohortEntry {
@@ -265,6 +277,7 @@ fn cohort_entry(loc: &CohortLocation, raw: StreamMessage) -> Result<CohortEntry>
             .headers
             .get(NATS_MESSAGE_ID)
             .map(|id| id.as_str().to_owned()),
+        stored_at: raw.time,
         payload: raw.payload,
     })
 }

@@ -70,7 +70,7 @@ fn log_cleanup_stats(stats: &RemoteCleanupStats, cluster: &str) {
         log::info!(
             "session GC completed for cluster='{cluster}': scanned={} deleted={} \
              skipped_active={} skipped_metadata_changed={} orphan_streams={} \
-             orphan_deleted={} orphan_kept={} orphan_unmapped={} errors={}",
+             orphan_deleted={} orphan_kept={} orphan_unmapped={}{} errors={}",
             stats.scanned,
             stats.deleted,
             stats.skipped_active,
@@ -79,26 +79,56 @@ fn log_cleanup_stats(stats: &RemoteCleanupStats, cluster: &str) {
             stats.orphan_deleted,
             stats.orphan_kept,
             stats.orphan_unmapped,
+            cohort_fields(stats),
             stats.errors
         );
     } else {
         log::debug!(
             "session GC completed for cluster='{cluster}': scanned={} deleted=0 \
-             skipped_active={} skipped_metadata_changed=0 errors=0",
+             skipped_active={} skipped_metadata_changed=0{} errors=0",
             stats.scanned,
-            stats.skipped_active
+            stats.skipped_active,
+            cohort_fields(stats)
         );
     }
 }
 
-/// A pass that deleted something, hit a revision conflict or error, or kept
-/// an idle orphan (including those deferred by the batch limit) logs at info.
+/// The cohort sweep's counters for the log line, or nothing when they are
+/// all zero, so a cluster without cohort streams logs what it always has.
+fn cohort_fields(stats: &RemoteCleanupStats) -> String {
+    let counts = [
+        stats.cohort_orphans,
+        stats.cohort_purged,
+        stats.cohort_kept,
+        stats.cohort_unmapped,
+        stats.cohort_streams_deleted,
+    ];
+    if counts.iter().all(|count| *count == 0) {
+        return String::new();
+    }
+    format!(
+        " cohort_orphans={} cohort_purged={} cohort_kept={} cohort_unmapped={} \
+         cohort_streams_deleted={}",
+        stats.cohort_orphans,
+        stats.cohort_purged,
+        stats.cohort_kept,
+        stats.cohort_unmapped,
+        stats.cohort_streams_deleted
+    )
+}
+
+/// A pass that deleted or purged something, hit a revision conflict or
+/// error, or kept an idle orphan (including those deferred by the batch
+/// limit) logs at info.
 fn cleanup_has_activity(stats: &RemoteCleanupStats) -> bool {
     [
         stats.deleted,
         stats.skipped_metadata_changed,
         stats.orphan_deleted,
         stats.orphan_kept,
+        stats.cohort_purged,
+        stats.cohort_kept,
+        stats.cohort_streams_deleted,
         stats.errors,
     ]
     .into_iter()
@@ -135,6 +165,47 @@ mod tests {
         ] {
             assert!(cleanup_has_activity(&stats), "expected info log: {stats:?}");
         }
+    }
+
+    #[test]
+    fn cohort_purges_and_kept_prefixes_raise_gc_log_level() {
+        for stats in [
+            RemoteCleanupStats {
+                cohort_purged: 1,
+                ..Default::default()
+            },
+            RemoteCleanupStats {
+                cohort_kept: 1,
+                ..Default::default()
+            },
+            RemoteCleanupStats {
+                cohort_streams_deleted: 1,
+                ..Default::default()
+            },
+        ] {
+            assert!(cleanup_has_activity(&stats), "expected info log: {stats:?}");
+        }
+        assert!(!cleanup_has_activity(&RemoteCleanupStats {
+            cohort_orphans: 2,
+            cohort_unmapped: 1,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn cohort_counters_are_logged_only_when_there_are_any() {
+        assert_eq!(cohort_fields(&RemoteCleanupStats::default()), "");
+        let stats = RemoteCleanupStats {
+            cohort_orphans: 3,
+            cohort_purged: 2,
+            cohort_kept: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            cohort_fields(&stats),
+            " cohort_orphans=3 cohort_purged=2 cohort_kept=1 cohort_unmapped=0 \
+             cohort_streams_deleted=0"
+        );
     }
 
     #[test]

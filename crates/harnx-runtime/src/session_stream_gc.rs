@@ -20,6 +20,8 @@
 //! few requests wide, and the stream had gone unwritten for the whole
 //! retention period before it.
 
+use crate::cohort_stream_gc::{cohort_cleanup_pass, CohortCleanupStats};
+use crate::cohort_stream_orphans::is_cohort_stream;
 use crate::config::Config;
 use crate::nats_admin;
 use crate::nats_session_log::stream_name_for_session;
@@ -28,6 +30,7 @@ use crate::session_stream_orphans::{is_session_stream, storage_key_from_stream, 
 use anyhow::{ensure, Context, Result};
 use async_nats::jetstream::{self, kv::Operation, stream::Info as StreamInfo};
 use futures_util::TryStreamExt;
+use harnx_nats_common::leader_reads;
 use std::collections::HashSet;
 
 /// Most streams one pass deletes. A backlog drains over several hourly passes
@@ -101,15 +104,20 @@ pub struct OrphanStreamCleanupWindow {
 
 impl OrphanStreamCleanupWindow {
     /// Streams last written at or after this time are not idle.
-    fn cutoff(&self) -> u64 {
+    pub(crate) fn cutoff(&self) -> u64 {
         self.now_unix_secs.saturating_sub(self.idle_secs)
     }
 }
 
-/// Delete idle orphan streams, at most `max_deletions` of them.
+/// Delete idle orphan streams, at most `max_deletions` of them. The
+/// `SESSION_` sweep alone; [`cleanup_orphan_sessions`] also sweeps cohort
+/// streams.
 ///
 /// `now_unix_secs` is injectable so tests can age a stream past the window
 /// without waiting out the clock.
+// qual:api reason: "The SESSION_ sweep on its own, which the integration
+// tests of that sweep call; the CLI runs both sweeps through
+// cleanup_orphan_sessions."
 pub async fn cleanup_orphan_session_streams(
     config: &Config,
     cluster: &str,
@@ -117,7 +125,39 @@ pub async fn cleanup_orphan_session_streams(
     options: &OrphanStreamCleanupOptions,
 ) -> Result<OrphanStreamCleanupStats> {
     let ctx = StreamGcContext::connect(config, cluster).await?;
-    orphan_cleanup_pass(&ctx, None, now_unix_secs, options).await
+    let (stats, _) = sweep_session_streams(&ctx, None, now_unix_secs, options).await?;
+    Ok(stats)
+}
+
+/// What one `harnx delete orphan-streams` run did: the `SESSION_` sweep and
+/// the cohort prefix sweep.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrphanCleanupReport {
+    pub streams: OrphanStreamCleanupStats,
+    pub cohort: CohortCleanupStats,
+}
+
+/// The report of a run on a cluster with no `SESSIONS_` stream.
+impl From<&OrphanStreamCleanupStats> for OrphanCleanupReport {
+    fn from(streams: &OrphanStreamCleanupStats) -> Self {
+        Self {
+            streams: streams.clone(),
+            cohort: CohortCleanupStats::default(),
+        }
+    }
+}
+
+/// [`cleanup_orphan_session_streams`], then the cohort prefix sweep with the
+/// same window and its own batch of `max_deletions`. It fails only before
+/// anything is deleted; every later failure is counted in the report.
+pub async fn cleanup_orphan_sessions(
+    config: &Config,
+    cluster: &str,
+    now_unix_secs: u64,
+    options: &OrphanStreamCleanupOptions,
+) -> Result<OrphanCleanupReport> {
+    let ctx = StreamGcContext::connect(config, cluster).await?;
+    orphan_cleanup_passes(&ctx, None, now_unix_secs, options).await
 }
 
 /// Apply every guard to one session's stream, reading each from live state,
@@ -186,7 +226,12 @@ impl StreamGcContext {
         ))
     }
 
-    async fn fresh_stream_info(&self, stream_name: &str) -> Result<Option<StreamInfo>> {
+    /// The stream's info as its leader reports it; `None` when it is gone.
+    /// While a replicated stream has no leader, any replica answers
+    /// `STREAM.INFO` from its own store and names none; such an answer is an
+    /// error, never the stream's state, since a delete it allowed would still
+    /// go through the meta leader.
+    pub(crate) async fn fresh_stream_info(&self, stream_name: &str) -> Result<Option<StreamInfo>> {
         let mut stream = match self.jetstream.get_stream(stream_name).await {
             Ok(stream) => stream,
             Err(error) if nats_admin::stream_missing(&error.kind()) => return Ok(None),
@@ -199,6 +244,10 @@ impl StreamGcContext {
             .info()
             .await
             .with_context(|| format!("failed to inspect session stream '{stream_name}'"))?;
+        ensure!(
+            leader_reads::answered_by_leader(info.cluster.as_ref()),
+            "session stream '{stream_name}' has no leader; a replica's info is not its state"
+        );
         Ok(Some(info.clone()))
     }
 
@@ -243,16 +292,36 @@ struct IdleStream {
     storage_key: String,
 }
 
-/// `known_metadata_keys` is an optional prefilter from a metadata listing the
-/// caller already made (the periodic GC's activity scan): streams whose
-/// session it lists are skipped without a read. It is a snapshot, and the
-/// guarded delete re-reads metadata from the leader before deleting anything.
-pub(crate) async fn orphan_cleanup_pass(
+/// The `SESSION_` sweep, then the cohort sweep over the `SESSIONS_` streams
+/// the same stream listing returned, so a cluster with no cohort stream
+/// makes the requests the `SESSION_` sweep alone makes. A stale entry is
+/// harmless to the cohort sweep: a stream gone since lists nothing. Fails
+/// only when the options are invalid or the listing fails, before anything
+/// is deleted; the cohort sweep counts every failure of its own.
+pub(crate) async fn orphan_cleanup_passes(
     ctx: &StreamGcContext,
     known_metadata_keys: Option<&HashSet<String>>,
     now_unix_secs: u64,
     options: &OrphanStreamCleanupOptions,
-) -> Result<OrphanStreamCleanupStats> {
+) -> Result<OrphanCleanupReport> {
+    let (streams, cohort_streams) =
+        sweep_session_streams(ctx, known_metadata_keys, now_unix_secs, options).await?;
+    let cohort = cohort_cleanup_pass(ctx, &cohort_streams, now_unix_secs, options).await;
+    Ok(OrphanCleanupReport { streams, cohort })
+}
+
+/// The `SESSION_` sweep, and the `SESSIONS_` streams its listing returned.
+///
+/// `known_metadata_keys` is an optional prefilter from a metadata listing the
+/// caller already made (the periodic GC's activity scan): streams whose
+/// session it lists are skipped without a read. It is a snapshot, and the
+/// guarded delete re-reads metadata from the leader before deleting anything.
+async fn sweep_session_streams(
+    ctx: &StreamGcContext,
+    known_metadata_keys: Option<&HashSet<String>>,
+    now_unix_secs: u64,
+    options: &OrphanStreamCleanupOptions,
+) -> Result<(OrphanStreamCleanupStats, Vec<StreamInfo>)> {
     validate_cleanup_options(options)?;
     let window = OrphanStreamCleanupWindow {
         now_unix_secs,
@@ -261,7 +330,10 @@ pub(crate) async fn orphan_cleanup_pass(
     let mut stats = OrphanStreamCleanupStats::default();
     // List first and delete afterwards: the listing pages by offset, and
     // deleting while paging would shift later streams into pages already read.
-    let mut idle = list_idle_streams(ctx, window.cutoff(), &mut stats).await?;
+    let ListedStreams {
+        mut idle,
+        cohort_streams,
+    } = list_streams(ctx, window.cutoff(), &mut stats).await?;
     if let Some(known) = known_metadata_keys {
         idle.retain(|stream| !known.contains(&stream.storage_key));
     }
@@ -280,24 +352,39 @@ pub(crate) async fn orphan_cleanup_pass(
         let result = ctx.delete_guarded(&stream.storage_key, window).await;
         record_delete_result(&mut stats, stream, result);
     }
-    Ok(stats)
+    Ok((stats, cohort_streams))
+}
+
+/// What one listing of the cluster's streams keeps: the idle `SESSION_`
+/// streams, and the `SESSIONS_` streams whole. Nothing else is held, so a
+/// cluster's thousands of `SESSION_` streams are not kept in memory.
+struct ListedStreams {
+    idle: Vec<IdleStream>,
+    cohort_streams: Vec<StreamInfo>,
 }
 
 /// Every `SESSION_` stream last written before `cutoff`, counting the streams
-/// examined and the ones that can't be mapped to a session.
-async fn list_idle_streams(
+/// examined and the ones that can't be mapped to a session, and every
+/// `SESSIONS_` stream.
+async fn list_streams(
     ctx: &StreamGcContext,
     cutoff: u64,
     stats: &mut OrphanStreamCleanupStats,
-) -> Result<Vec<IdleStream>> {
+) -> Result<ListedStreams> {
     let mut idle = Vec::new();
+    let mut cohort_streams = Vec::new();
     let mut streams = ctx.jetstream.streams();
     while let Some(info) = streams.try_next().await? {
         if is_session_stream(&info.config) {
             idle.extend(idle_stream(&info, cutoff, stats));
+        } else if is_cohort_stream(&info.config) {
+            cohort_streams.push(info);
         }
     }
-    Ok(idle)
+    Ok(ListedStreams {
+        idle,
+        cohort_streams,
+    })
 }
 
 /// `info`'s session if its stream was last written before `cutoff`. Counts
@@ -357,7 +444,7 @@ fn record_delete_result(
 }
 
 /// When the stream was last written, or created if it holds no messages.
-fn last_write_unix_secs(info: &StreamInfo) -> u64 {
+pub(crate) fn last_write_unix_secs(info: &StreamInfo) -> u64 {
     if info.state.messages > 0 {
         unix_secs(info.state.last_timestamp.unix_timestamp())
     } else {

@@ -108,13 +108,16 @@ nats_lease_acquisition_timeout_secs: 60
   A2A work holds the session. The guards, the metadata and the stream's age are
   read again immediately before each delete, and each delete runs the whole
   cascade above. One pass deletes at most 100 such streams, so a backlog drains
-  at about 100 an hour.
+  at about 100 an hour. The sweep also purges session logs that no session
+  record names from shared cohort streams, and deletes old, empty cohort
+  streams, each with a batch limit of its own (see
+  [Cohort Stream Sweep](../nats/retention.md#cohort-stream-sweep)).
 
-  `harnx list orphan-streams --cluster <cluster>` reports streams without
-  metadata as a dry run; `harnx delete orphan-streams --cluster <cluster>` runs
-  the same guarded cleanup on demand, for streams without metadata only. The
-  hourly sweep runs wherever `cleanup_remote_sessions_days` is positive. When
-  retention is unset or set to `0` (disabled), the CLI path needs an explicit
+  `harnx list orphan-streams --cluster <cluster>` reports both kinds of orphan
+  as a dry run; `harnx delete orphan-streams --cluster <cluster>` runs the same
+  guarded cleanup on demand. The hourly sweep runs wherever
+  `cleanup_remote_sessions_days` is positive. When retention is unset or set to
+  `0` (disabled), the CLI path needs an explicit
   `harnx delete orphan-streams --cluster <cluster> --grace-hours <n>`; a zero
   grace period is always rejected.
 

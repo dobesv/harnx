@@ -153,7 +153,9 @@ incarnation of a session has a prefix of its own, ending in its incarnation, so
 a session deleted and created again on the same day never reads an earlier
 incarnation's entries as its own. The deletion cascade purges the prefix the
 record names; entries it leaves under a prefix no record names (when it could
-not read the location) are orphans, and nothing removes them yet. A process whose
+not read the location) are orphans, which the
+[cohort stream sweep](../nats/retention.md#cohort-stream-sweep) purges once
+they are idle. A process whose
 cached location names an earlier incarnation keeps reading and appending there
 until that prefix is purged, and then finds it empty. A fenced append that
 finds its prefix empty where it expected entries, or another incarnation's
@@ -162,6 +164,17 @@ retries at the location the record names if it has changed. A refused append
 reads the entry it tried to write and returns it when the message id is its
 own, so a retry after a lost ack finds its entry even after others have
 followed it.
+
+The orphan sweep and `harnx list orphan-streams` find a cohort stream's
+prefixes by listing only entry-1 subjects, one per prefix, from the stream
+leader (`nats_session_log/cohort/prefixes.rs`). That rests on another
+invariant: **a prefix that holds entries holds entry 1.** Numbering starts at
+1, an append is accepted only while the entry it follows is the newest under
+the prefix, the cohort stream has no age, size or per-subject limit that could
+remove an entry on its own, and a purge removes a whole prefix. A change that
+numbers from 0, skips a number, deletes single entries, purges part of a prefix
+or gives the stream such a limit would leave entries the listing can't see:
+the sweep would never remove them, nor the stream that holds them.
 
 A cohort log exists once its metadata record names an open location. Nothing
 else marks it as started: no per-session stream is made and no entry is
@@ -290,8 +303,9 @@ The deletion cascade closes the location the record names, purges the entries
 under its prefix, and purges the record last (see
 [identity and storage](identity-and-storage.md#deleting-a-cohort-sessions-transcript)
 for the order and what a failure at each step leaves). The cohort stream stays,
-even after its last session is deleted; nothing removes empty cohort streams
-yet.
+even after its last session is deleted, until the
+[cohort stream sweep](../nats/retention.md#cohort-stream-sweep) finds it old
+and empty.
 
 An append that finds the location closed fails with `LogEndedError`
 (`nats_session_log/ended.rs`), `LogEnded::Deleted`, whose text is
@@ -301,7 +315,8 @@ record only when the prefix is empty where it expected entries, so it keeps
 appending until the purge and fails at its next append after it. Entry 1 of a
 session with no entries can still land after the purge when its append read
 the record before the close, and appends from a cached open location then
-follow it; nothing removes those entries yet.
+follow it; once the record is gone, the sweep purges those entries when they
+are idle.
 
 Reads that load entries through a handle from `NatsSessionLog::new`, which
 only opens logs, answer an empty log once the location is closed, as they do

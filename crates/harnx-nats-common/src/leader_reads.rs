@@ -11,15 +11,23 @@
 //!
 //! While the stream has no leader the request is refused, so the read fails
 //! rather than reporting the key missing.
+//!
+//! A subject listing goes through `STREAM.INFO`, which every replica answers
+//! from its own store while the stream has no leader, naming none in the
+//! answer. [`subjects`] refuses such a page rather than take it as the list,
+//! and [`answered_by_leader`] tells any other `STREAM.INFO` answer apart.
 use anyhow::{ensure, Context, Result};
 use async_nats::jetstream::{
-    kv,
+    self, kv,
     message::StreamMessage,
-    stream::{LastRawMessageError, LastRawMessageErrorKind},
+    response::Response,
+    stream::{ClusterInfo, LastRawMessageError, LastRawMessageErrorKind},
     ErrorCode,
 };
 use async_nats::HeaderMap;
 use bytes::Bytes;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use tokio::time::Instant;
 
@@ -131,6 +139,89 @@ pub async fn get(store: &kv::Store, key: &str) -> Result<Option<Bytes>> {
         .map(|entry| entry.value))
 }
 
+/// Whether a `STREAM.INFO` answer that reported `cluster` came from the
+/// stream's leader. A server running the stream on its own names itself as
+/// the leader, and one that reports no cluster at all has no other replica
+/// to lag it. A cluster with no leader, or an empty one, means a replica
+/// answered from its own store.
+pub fn answered_by_leader(cluster: Option<&ClusterInfo>) -> bool {
+    cluster.is_none_or(|cluster| {
+        cluster
+            .leader
+            .as_deref()
+            .is_some_and(|leader| !leader.is_empty())
+    })
+}
+
+/// Every subject of `stream` that matches `filter`, with how many messages
+/// each holds, as the stream leader lists them. A stream that does not
+/// exist fails with the server's refusal; a page that names no leader fails
+/// as well, so a lagging replica's list is never taken as the answer.
+///
+/// Pages are sorted by subject and requested by offset. A subject created
+/// between two page requests shifts the next page and lists one subject
+/// twice; one removed between them shifts a later subject behind the offset,
+/// and that subject is not listed at all. Either needs more than one page,
+/// 100,000 subjects. A caller deciding a delete must therefore not take the
+/// listing as proof that a subject it did not return does not exist.
+pub async fn subjects(
+    js: &jetstream::Context,
+    stream: &str,
+    filter: &str,
+) -> Result<BTreeMap<String, u64>> {
+    let mut listed = BTreeMap::new();
+    let mut offset = 0;
+    loop {
+        let page = subject_page(js, stream, filter, offset)
+            .await
+            .with_context(|| format!("list the subjects of stream {stream} matching {filter}"))?;
+        ensure!(
+            answered_by_leader(page.cluster.as_ref()),
+            "stream {stream} has no leader"
+        );
+        let subjects = page.state.subjects.unwrap_or_default();
+        offset += subjects.len();
+        let listed_all = subjects.is_empty() || offset >= page.total;
+        listed.extend(subjects);
+        if listed_all {
+            return Ok(listed);
+        }
+    }
+}
+
+async fn subject_page(
+    js: &jetstream::Context,
+    stream: &str,
+    filter: &str,
+    offset: usize,
+) -> Result<SubjectPage> {
+    let request = serde_json::json!({"subjects_filter": filter, "offset": offset});
+    match js
+        .request(format!("STREAM.INFO.{stream}"), &request)
+        .await?
+    {
+        Response::Ok(page) => Ok(page),
+        Response::Err { error } => Err(error.into()),
+    }
+}
+
+/// One page of a stream's subjects, as `STREAM.INFO` lists them.
+#[derive(Deserialize)]
+struct SubjectPage {
+    /// How many subjects match the filter across every page.
+    #[serde(default)]
+    total: usize,
+    cluster: Option<ClusterInfo>,
+    #[serde(default)]
+    state: PageState,
+}
+
+#[derive(Default, Deserialize)]
+struct PageState {
+    #[serde(default)]
+    subjects: Option<HashMap<String, u64>>,
+}
+
 /// Retry a leader read while its failure is transient, for as long as
 /// [`crate::recovery::read`] retries. Nothing answers a read while the stream
 /// elects a leader, where a follower used to, and an election is over in
@@ -214,6 +305,28 @@ mod tests {
         assert!(is_transient(&unanswered));
         assert!(is_transient(&refused_with(10008)));
         assert!(is_transient(&refused_with(10118)));
+    }
+
+    /// Whether a page parsed from `json` is the leader's.
+    fn page_is_leaders(json: serde_json::Value) -> bool {
+        let page: SubjectPage = serde_json::from_value(json).unwrap();
+        answered_by_leader(page.cluster.as_ref())
+    }
+
+    #[test]
+    fn a_page_whose_cluster_names_no_leader_is_not_the_leaders() {
+        assert!(!page_is_leaders(serde_json::json!({"cluster": {}})));
+        assert!(!page_is_leaders(
+            serde_json::json!({"cluster": {"leader": ""}})
+        ));
+    }
+
+    #[test]
+    fn a_page_without_a_cluster_or_naming_a_leader_is_the_leaders() {
+        assert!(page_is_leaders(serde_json::json!({"total": 0})));
+        assert!(page_is_leaders(
+            serde_json::json!({"cluster": {"leader": "n1"}})
+        ));
     }
 
     #[test]

@@ -101,3 +101,17 @@ a cascade can reclaim. Exit status is `0` for a clean pass, nonzero when any
 session errored, any partial effects are possible, or the GC lease was lost
 mid-pass — the summary still prints first. The worker's periodic cleanup,
 orphan pass and marker behavior are unchanged by this command.
+
+### `harnx list orphan-streams --cluster <cluster>` and `harnx delete orphan-streams --cluster <cluster> [--grace-hours <n>] [--max <n>]`
+
+The orphan commands find what the metadata scan can't: `SESSION_` streams with
+no session metadata, and session logs in `SESSIONS_` cohort streams that no
+session record names. `list` reports them and deletes nothing. `delete` holds
+the `session_metadata_gc` lease, like a worker pass, and removes those that have
+gone unwritten for the grace period: `--grace-hours`, or by default the
+configured `cleanup_remote_sessions_days`, which must then be positive. It also
+deletes old, empty cohort streams. `--max` (default `100`) bounds the `SESSION_`
+streams deleted, the cohort prefixes purged and the cohort streams deleted, each
+on its own. The guards and what both commands print are described in [Cohort
+Stream Sweep](../nats/retention.md#cohort-stream-sweep) and [Orphan Stream
+Commands](../nats/retention.md#orphan-stream-commands).

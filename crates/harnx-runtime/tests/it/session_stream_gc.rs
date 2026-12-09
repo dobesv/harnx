@@ -6,16 +6,21 @@ use crate::worker;
 use anyhow::Result;
 use async_nats::jetstream::stream;
 use chrono::{TimeZone, Utc};
+use futures_util::TryStreamExt;
+use harnx_runtime::cohort_stream_gc::CohortCleanupStats;
 use harnx_runtime::nats_session_log::{stream_name_for_session, subject_for_session};
 use harnx_runtime::nats_session_metadata::{
-    activity_key, SessionActivity, SessionInitializer, SessionMetadata, SessionMetadataStore,
+    activity_key, session_log_location, SessionActivity, SessionInitializer, SessionMetadata,
+    SessionMetadataStore,
 };
 use harnx_runtime::remote_session_cleanup::{
     run_periodic_remote_cleanup_with, CleanupOutcome, PeriodicCleanupOverrides, RemoteCleanupStats,
 };
+use harnx_runtime::session_log_layout::{CohortLocation, SessionLogLayout};
 use harnx_runtime::session_stream_gc::{
-    cleanup_orphan_session_streams, delete_orphan_stream_guarded, GuardedOrphanDelete,
-    OrphanStreamCleanupOptions, OrphanStreamCleanupStats, OrphanStreamCleanupWindow,
+    cleanup_orphan_session_streams, cleanup_orphan_sessions, delete_orphan_stream_guarded,
+    GuardedOrphanDelete, OrphanCleanupReport, OrphanStreamCleanupOptions, OrphanStreamCleanupStats,
+    OrphanStreamCleanupWindow,
 };
 use harnx_runtime::session_stream_orphans::{
     list_orphan_session_streams, OrphanStreamInventory, OrphanStreamReport,
@@ -637,4 +642,133 @@ async fn periodic_gc_keeps_fresh_orphan_streams() -> Result<()> {
         RemoteCleanupStats::default(),
     )
     .await
+}
+
+/// The cohort stream of a live session holding `live_entries` entries, and
+/// in it the prefix of a session whose record is gone, holding
+/// `orphan_entries`. The live session's activity is recorded at `now`, so
+/// the metadata scan keeps it.
+async fn seed_cohort_sessions(
+    jetstream: &async_nats::jetstream::Context,
+    now: u64,
+    live_entries: u64,
+    orphan_entries: u64,
+) -> Result<(CohortLocation, CohortLocation)> {
+    let store = SessionMetadataStore::ensure(jetstream, 1).await?;
+    let live = SessionMetadata::new(
+        "cohort-live",
+        SessionInitializer::named(AGENT, Default::default())
+            .with_log_layout(SessionLogLayout::Cohort)?,
+    );
+    store.create(&live).await?;
+    seed_activity(&store, &live.storage_key(), now).await?;
+    let live_location = session_log_location(&live)?.expect("a cohort session's location");
+    let orphan_location =
+        CohortLocation::mint(Some(AGENT), &storage_key("cohort-orphan"), live.created_at)?;
+    jetstream
+        .create_stream(live_location.stream_config(1)?)
+        .await?;
+    for (location, entries) in [
+        (&live_location, live_entries),
+        (&orphan_location, orphan_entries),
+    ] {
+        for number in 1..=entries {
+            jetstream
+                .publish(location.entry_subject(number), "entry".into())
+                .await?
+                .await?;
+        }
+    }
+    Ok((live_location, orphan_location))
+}
+
+/// How many entries the stream holds under `location`'s prefix, counted at
+/// the stream: a read through a new log handle would answer from the
+/// process-wide location cache.
+async fn entries_under(
+    jetstream: &async_nats::jetstream::Context,
+    location: &CohortLocation,
+) -> Result<usize> {
+    let stream = jetstream.get_stream(&location.stream).await?;
+    let info = stream.info_with_subjects(location.entries_filter()).await?;
+    Ok(info
+        .try_fold(0, |total, (_, count)| async move { Ok(total + count) })
+        .await?)
+}
+
+/// The hourly GC also purges cohort prefixes no record names, with the
+/// retention window as the idle window, and leaves the live sessions beside
+/// them alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_periodic_pass_sweeps_cohort_orphans() -> Result<()> {
+    let Some(fixture) = StreamFixture::start().await? else {
+        return Ok(());
+    };
+    // days = 1, so two days puts the prefixes past the window.
+    let now = wall_clock_secs() + 2 * IDLE_SECS;
+    let (live, orphan) = seed_cohort_sessions(&fixture.jetstream, now, 3, 2).await?;
+
+    let outcome = fixture.periodic_cleanup("periodic-gc-cohort", now).await;
+
+    assert_eq!(
+        outcome,
+        CleanupOutcome::Ran(RemoteCleanupStats {
+            cohort_orphans: 1,
+            cohort_purged: 1,
+            ..Default::default()
+        })
+    );
+    assert_eq!(entries_under(&fixture.jetstream, &orphan).await?, 0);
+    assert_eq!(entries_under(&fixture.jetstream, &live).await?, 3);
+    Ok(())
+}
+
+/// `harnx delete orphan-streams` sweeps both kinds of orphan on one cluster:
+/// a `SESSION_` stream with no metadata and a cohort prefix with no record,
+/// and reports both. The live cohort session beside them keeps its log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_command_sweeps_both_kinds_of_orphan_and_reports_both() -> Result<()> {
+    let Some(fixture) = StreamFixture::start().await? else {
+        return Ok(());
+    };
+    let now = wall_clock_secs() + 2 * IDLE_SECS;
+    let legacy = storage_key("both-kinds-legacy");
+    seed_stream(&fixture.jetstream, &legacy, 2).await?;
+    let (live, orphan) = seed_cohort_sessions(&fixture.jetstream, now, 3, 2).await?;
+
+    let report = cleanup_orphan_sessions(
+        &fixture.config,
+        "local",
+        now,
+        &OrphanStreamCleanupOptions {
+            idle_secs: IDLE_SECS,
+            max_deletions: 5,
+        },
+    )
+    .await?;
+
+    assert_eq!(
+        report,
+        OrphanCleanupReport {
+            streams: OrphanStreamCleanupStats {
+                streams: 1,
+                idle: 1,
+                deleted: 1,
+                ..Default::default()
+            },
+            cohort: CohortCleanupStats {
+                streams: 1,
+                prefixes: 2,
+                idle_orphans: 1,
+                purged: 1,
+                entries_purged: 2,
+                sessions_deleted: 1,
+                ..Default::default()
+            },
+        }
+    );
+    assert!(!stream_exists(&fixture.jetstream, &legacy).await);
+    assert_eq!(entries_under(&fixture.jetstream, &orphan).await?, 0);
+    assert_eq!(entries_under(&fixture.jetstream, &live).await?, 3);
+    Ok(())
 }
