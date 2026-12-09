@@ -5,22 +5,13 @@ use crate::session_stats_render::rfc3339;
 use chrono::{DateTime, Utc};
 
 const KIB: f64 = 1024.0;
-const GROUP: usize = 3;
 const TENTHS: f64 = 10.0;
 const TENTHS_PER_UNIT: u64 = 10;
 pub(crate) const NONE: &str = "-";
 
 /// Digits grouped in threes: `1234567` -> `1,234,567`.
 pub(crate) fn num(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / GROUP);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(GROUP) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+    harnx_core::text::group_digits(value)
 }
 
 /// Bytes as KiB with one decimal and grouped integer digits.

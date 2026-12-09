@@ -1,6 +1,6 @@
 ---
 source: crates/harnx-runtime/src/config/agent_dump_tests.rs
-assertion_line: 223
+assertion_line: 224
 expression: rendered
 ---
 ---
@@ -13,6 +13,7 @@ use_tools:
 - harnx_agent_session_history_read
 - harnx_read_session_meta
 - harnx_write_session_meta
+- harnx_agent_session_compact
 variables:
 - name: project_name
   description: Project name

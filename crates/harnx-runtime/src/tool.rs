@@ -93,6 +93,48 @@ pub async fn execute_tool_round(
     .await
 }
 
+/// Note which durable round is executing, so a provider can match its
+/// call's `ToolCallOrigin` against the session. A round with no durable
+/// sequence (dry run, no sink) clears the record. The returned guard puts
+/// the previous record back when the round ends, however it ends, so a
+/// finished round can't validate a later call and a nested round (a tool
+/// that runs its own round on this config) doesn't erase the outer one.
+fn record_executing_round(
+    config: &GlobalConfig,
+    seq: Option<u64>,
+    calls: &[ToolCall],
+) -> ExecutingRoundGuard {
+    let round = seq.map(|seq| harnx_core::session::ExecutingToolRound {
+        seq,
+        call_ids: calls.iter().filter_map(|call| call.id.clone()).collect(),
+    });
+    let previous = config
+        .write()
+        .session
+        .as_mut()
+        .map(|session| std::mem::replace(&mut session.executing_tool_round, round));
+    ExecutingRoundGuard {
+        config: config.clone(),
+        previous,
+    }
+}
+
+struct ExecutingRoundGuard {
+    config: GlobalConfig,
+    /// `None` when there was no session to record on.
+    previous: Option<Option<harnx_core::session::ExecutingToolRound>>,
+}
+
+impl Drop for ExecutingRoundGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            if let Some(session) = self.config.write().session.as_mut() {
+                session.executing_tool_round = previous;
+            }
+        }
+    }
+}
+
 pub async fn execute_tool_round_with_persistence(
     params: ToolRoundParams<'_>,
     mut tool_calls: Vec<ToolCall>,
@@ -104,32 +146,19 @@ pub async fn execute_tool_round_with_persistence(
     );
     harnx_engine::tool::ensure_tool_call_ids(&mut tool_calls);
     let tool_round = persistence.open_round(&params, &tool_calls)?;
+    let _executing = record_executing_round(params.config, tool_round, &tool_calls);
     let legacy_denied = persistence.denied_results();
     let config = params.config;
-    let input = params.input;
     let abort_signal = params.abort_signal;
     let dry_run = config.read().dry_run;
-    // A call on a tool that declared `harnx:input_required` must find the
-    // durable interaction path open even when no middleware is configured;
-    // an undeclared tool's challenge degrades to an error result instead.
-    let input_declared = round_may_request_input(
-        config,
-        params.instance_id,
-        params.input.agent().name(),
-        &tool_calls,
-    )
-    .await;
-    let durable = crate::interaction_checkpoint::live::DurableRound::open(
-        config,
-        tool_round,
-        &tool_calls,
-        input_declared,
-    )
-    .await?;
+    let durable = open_durable_round(&params, tool_round, &tool_calls).await?;
     let eval_ctx = build_round_eval_context(&params, tool_round, durable.as_ref()).await;
-    let tool_loop_guard = params.tool_loop_guard;
-    let guard =
-        crate::tool_loop_guard::begin_round(tool_loop_guard.as_deref(), config, input, &eval_ctx);
+    let guard = crate::tool_loop_guard::begin_round(
+        params.tool_loop_guard.as_deref(),
+        config,
+        params.input,
+        &eval_ctx,
+    );
     let (to_eval, refused) =
         screen_round_with_saved_denials(guard, config, &tool_calls, &eval_ctx, legacy_denied)
             .await?;
@@ -156,6 +185,31 @@ pub async fn execute_tool_round_with_persistence(
         Some(terminal) => Err(repetition_stop_error(terminal, Ok(()))),
         None => Ok(results),
     }
+}
+
+/// Open the round's durable interaction checkpoint. A call on a tool that
+/// declared `harnx:input_required` must find the durable interaction path open
+/// even when no middleware is configured; an undeclared tool's challenge
+/// degrades to an error result instead.
+async fn open_durable_round(
+    params: &ToolRoundParams<'_>,
+    tool_round: Option<u64>,
+    tool_calls: &[ToolCall],
+) -> Result<Option<crate::interaction_checkpoint::live::DurableRound>> {
+    let input_declared = round_may_request_input(
+        params.config,
+        params.instance_id,
+        params.input.agent().name(),
+        tool_calls,
+    )
+    .await;
+    crate::interaction_checkpoint::live::DurableRound::open(
+        params.config,
+        tool_round,
+        tool_calls,
+        input_declared,
+    )
+    .await
 }
 
 /// Whether any call in the round targets a NATS tool that declared
@@ -907,6 +961,12 @@ fn base_provider_stack(
         crate::session_meta_tool::SessionMetaProvider::new(config.clone())
             .with_media_store(media_store.clone()),
     ) as Arc<dyn ToolProvider>);
+    // No script shape: compacting is a loop-level action a script can't take.
+    base_providers.push(
+        Arc::new(crate::session_compact_tool::SessionCompactProvider::new(
+            config.clone(),
+        )) as Arc<dyn ToolProvider>,
+    );
     base_providers.extend(extra_base_providers);
     BaseProviderStack {
         base_providers,

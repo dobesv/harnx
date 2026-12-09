@@ -298,6 +298,17 @@ pub(super) struct WorkerRuntime {
     pub(super) busy_waiter_probe: Option<Arc<super::daemon_config::BusyWaiterProbe>>,
 }
 
+/// The prompt an activation stands for: its requested seq, or else the latest
+/// prompt. The selector is copy-aware: the prompts a compaction re-logs and
+/// runtime context (timing and context-size notes, hook context) aren't new
+/// prompts, while an ID-less user message that only looks like a note is.
+fn activation_prompt_seq(
+    requested_seq: Option<u64>,
+    entries: &[(u64, harnx_core::session::SessionLogEntry)],
+) -> Option<u64> {
+    requested_seq.or_else(|| harnx_core::session_reconstruct::latest_prompt_seq(entries))
+}
+
 impl WorkerRuntime {
     fn uses_targeted_activation(&self) -> bool {
         self.activation_mode == WorkerActivationMode::WorkerTargeted
@@ -586,22 +597,7 @@ impl WorkerRuntime {
             self.lease.replicas,
         );
         let entries = backend.load_events_latest_async().await?;
-        let requested_seq = activation.requested_seq.or_else(|| {
-            entries.iter().rev().find_map(|(seq, entry)| match entry {
-                harnx_core::session::SessionLogEntry::Message { role, content, .. }
-                    if role.is_user() =>
-                {
-                    // Skip timing notices — use shared classifier to ensure only valid notices skipped
-                    if harnx_core::timing_identity::is_timing_notice(&content.to_text()) {
-                        None
-                    } else {
-                        Some(*seq)
-                    }
-                }
-                _ => None,
-            })
-        });
-        let Some(requested_seq) = requested_seq else {
+        let Some(requested_seq) = activation_prompt_seq(activation.requested_seq, &entries) else {
             return Ok(false);
         };
         Ok(
@@ -1604,6 +1600,112 @@ mod tests {
         assert_eq!(
             busy_nak_delay(Duration::from_secs(9)),
             Duration::from_secs(12)
+        );
+    }
+
+    /// An activation without a requested seq stands for the latest prompt. A
+    /// context-size note the turn persisted after that prompt isn't one, so
+    /// the finished turn still covers the activation; a user prompt that only
+    /// looks like a note (no reserved id) is a new prompt.
+    #[test]
+    fn activation_coverage_skips_context_size_notes_but_not_lookalike_prompts() {
+        use crate::nats_session::{requested_seq_status, RequestedSeqStatus};
+        use harnx_core::message::{MessageContent, MessageRole};
+        use harnx_core::session::SessionLogEntry;
+        let text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.";
+        let message = |id: Option<String>, role, text: &str| SessionLogEntry::Message {
+            id,
+            role,
+            content: MessageContent::Text(text.into()),
+            timestamp: None,
+            fence_token: Some(1),
+        };
+        let mut entries = vec![
+            (
+                1,
+                message(Some("prompt".into()), MessageRole::User, "Rename it."),
+            ),
+            (
+                2,
+                message(
+                    Some(harnx_core::runtime_note::context_size_note_id("0", 1)),
+                    MessageRole::User,
+                    text,
+                ),
+            ),
+            (3, message(None, MessageRole::Assistant, "Done.")),
+            (
+                4,
+                SessionLogEntry::TurnEnd {
+                    through_seq: 1,
+                    fence_token: 1,
+                    timestamp: None,
+                    usage: None,
+                    context_tokens: None,
+                },
+            ),
+        ];
+        assert_eq!(super::activation_prompt_seq(None, &entries), Some(1));
+        assert_eq!(
+            requested_seq_status(&entries, 1).unwrap(),
+            RequestedSeqStatus::Covered
+        );
+        entries.push((5, message(None, MessageRole::User, text)));
+        assert_eq!(super::activation_prompt_seq(None, &entries), Some(5));
+        assert_eq!(
+            requested_seq_status(&entries, 5).unwrap(),
+            RequestedSeqStatus::Pending
+        );
+    }
+
+    /// A compaction re-logs the kept prompt under its own id after the
+    /// `Compress` marker. That copy was already answered, so the activation
+    /// still stands for the original prompt, which the turn covered.
+    #[test]
+    fn activation_coverage_skips_compaction_copies_of_the_prompt() {
+        use crate::nats_session::{requested_seq_status, RequestedSeqStatus};
+        use harnx_core::message::{MessageContent, MessageRole};
+        use harnx_core::session::SessionLogEntry;
+        let message = |id: Option<&str>, role, text: &str| SessionLogEntry::Message {
+            id: id.map(Into::into),
+            role,
+            content: MessageContent::Text(text.into()),
+            timestamp: None,
+            fence_token: Some(1),
+        };
+        let entries = vec![
+            (1, message(Some("prompt"), MessageRole::User, "Rename it.")),
+            (2, message(None, MessageRole::Assistant, "Working.")),
+            (
+                3,
+                SessionLogEntry::Compress {
+                    prompt: "summary".into(),
+                },
+            ),
+            (4, message(Some("prompt"), MessageRole::User, "Rename it.")),
+            (5, message(None, MessageRole::Assistant, "Done.")),
+            (
+                6,
+                SessionLogEntry::TurnEnd {
+                    through_seq: 1,
+                    fence_token: 1,
+                    timestamp: None,
+                    usage: None,
+                    context_tokens: None,
+                },
+            ),
+        ];
+        assert_eq!(super::activation_prompt_seq(None, &entries), Some(1));
+        assert_eq!(super::activation_prompt_seq(Some(4), &entries), Some(4));
+        assert_eq!(
+            requested_seq_status(&entries, 1).unwrap(),
+            RequestedSeqStatus::Covered
+        );
+        assert_ne!(
+            requested_seq_status(&entries, 4).unwrap(),
+            RequestedSeqStatus::Covered,
+            "the copy's own seq isn't covered, so picking it would rerun the turn"
         );
     }
 }

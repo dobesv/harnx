@@ -260,3 +260,31 @@ pub(super) async fn responses_request_body(
         .is_err());
     capture.await.unwrap()
 }
+
+/// `harnx_agent_session_compact` is sent strict: `notes` and `mode` both
+/// required, `mode` a nullable enum, no extra properties.
+#[tokio::test]
+async fn session_compact_schema_is_sent_strict() {
+    let body = responses_request_body(harnx_client::client::ChatCompletionsData {
+        messages: vec![harnx_core::message::Message::new(
+            harnx_core::message::MessageRole::User,
+            harnx_core::message::MessageContent::Text("work".into()),
+        )],
+        temperature: None,
+        top_p: None,
+        functions: Some(vec![crate::session_compact_tool::tool_declaration()]),
+        stream: false,
+        attachments_dir: None,
+    })
+    .await;
+    let tool = &body["tools"][0];
+    assert_eq!(tool["name"], crate::session_compact_tool::TOOL_NAME);
+    assert_eq!(tool["strict"], true, "{tool}");
+    let parameters = &tool["parameters"];
+    assert_eq!(parameters["additionalProperties"], false, "{parameters}");
+    assert_eq!(parameters["required"], json!(["notes", "mode"]));
+    assert_eq!(parameters["properties"]["notes"]["type"], "string");
+    let mode = &parameters["properties"]["mode"];
+    assert_eq!(mode["type"], json!(["string", "null"]), "{mode}");
+    assert_eq!(mode["enum"], json!(["notes", "summarize", null]), "{mode}");
+}

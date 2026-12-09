@@ -363,9 +363,7 @@ fn is_executable_user_message(
 ) -> bool {
     // Replayed runtime notes, hook-added context and valid timing notices are
     // context, not prompts.
-    role.is_user()
-        && !harnx_core::timing_identity::is_timing_notice(&content.to_text())
-        && !harnx_core::runtime_note::is_runtime_context_id(id)
+    harnx_core::runtime_note::is_executable_user_prompt(id, role, content)
 }
 
 /// Verify that the durable user rows the fold selected for injection are all

@@ -309,6 +309,19 @@ impl Model {
         messages: &[Message],
         tools: &[crate::tool::ToolDeclaration],
     ) -> usize {
+        let tools = serde_json::to_string(tools)
+            .map(|json| estimate_context_token_length(&json))
+            .unwrap_or_default();
+        let tokens = self
+            .messages_tokens_with_images(messages)
+            .saturating_add(tools);
+        tokens.saturating_add(tokens.div_ceil(10))
+    }
+
+    /// [`Self::messages_tokens`] plus `ESTIMATED_IMAGE_TOKENS` for each image
+    /// part in a message, as [`Self::estimate_request_tokens`] counts them.
+    /// Images in tool results are already counted by `messages_tokens`.
+    pub fn messages_tokens_with_images(&self, messages: &[Message]) -> usize {
         let images = messages
             .iter()
             .filter_map(|message| match &message.content {
@@ -321,14 +334,8 @@ impl Model {
                 _ => None,
             })
             .sum::<usize>();
-        let tools = serde_json::to_string(tools)
-            .map(|json| estimate_context_token_length(&json))
-            .unwrap_or_default();
-        let tokens = self
-            .messages_tokens(messages)
+        self.messages_tokens(messages)
             .saturating_add(images.saturating_mul(ESTIMATED_IMAGE_TOKENS))
-            .saturating_add(tools);
-        tokens.saturating_add(tokens.div_ceil(10))
     }
 
     pub fn total_tokens(&self, messages: &[Message]) -> usize {

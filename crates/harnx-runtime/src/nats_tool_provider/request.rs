@@ -375,6 +375,7 @@ impl NatsToolProvider {
                     input_required: None,
                     value,
                     execution_context,
+                    agent_compact: None,
                 })
             }
             Err(ToolErrorPayload::Recoverable(message)) => {
@@ -413,6 +414,7 @@ impl NatsToolProvider {
                 summary: input.summary,
                 request_state: input.request_state,
             }),
+            agent_compact: None,
         })
     }
 }

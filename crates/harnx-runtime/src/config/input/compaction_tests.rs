@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::TestStateGuard;
 use crate::config::{session, session_persistence::SessionAppendSink, ConfigLock};
+use crate::test_utils::session_replay::{reload_session, replayed_session};
 use crate::test_utils::{MockClient, MockTurnBuilder};
 use harnx_core::session::SessionLogEntry;
 use serde_json::Value;
@@ -43,38 +44,18 @@ fn setup(entries: &[SessionLogEntry], prompt: &str) -> (GlobalConfig, Arc<Captur
     for e in entries {
         log.append(e).unwrap();
     }
-    let mut base = session::new(&config, "continuity", None).unwrap();
-    base.agent_instructions = prompt.into();
-    let mut sess = session::replay_nats_entries_into_session(
-        &log.0.lock().unwrap(),
+    config.session = Some(replayed_session(
+        &config,
         "continuity",
-        base,
-        false,
-    )
-    .unwrap();
-    sess.runtime = Some(Arc::new(log.clone() as Arc<dyn SessionAppendSink>));
-    config.session = Some(sess);
+        prompt,
+        &log.0.lock().unwrap(),
+        log.clone(),
+    ));
     (Arc::new(ConfigLock::new(config)), log)
 }
 
 fn reload(config: &GlobalConfig, log: &CaptureLog) {
-    let base = {
-        let guard = config.read();
-        let previous = guard.session.as_ref().unwrap();
-        let mut base = session::new(&guard, "continuity", None).unwrap();
-        base.id = previous.id.clone();
-        base.agent_instructions = previous.agent_instructions.clone();
-        base.runtime = previous.runtime.clone();
-        base
-    };
-    let loaded = session::replay_nats_entries_into_session(
-        &log.0.lock().unwrap(),
-        "continuity",
-        base,
-        false,
-    )
-    .unwrap();
-    config.write().session = Some(loaded);
+    reload_session(config, "continuity", &log.0.lock().unwrap());
 }
 
 fn request(config: &GlobalConfig, client: &MockClient, input: &mut Input) -> Vec<Message> {
@@ -759,9 +740,7 @@ fn injected_durable_messages_survive_compaction_with_identity() {
     assert_eq!(pushed.id.as_deref(), Some("late-1"));
     assert_eq!(pushed.log_seq, Some(3));
 
-    let before = log.0.lock().unwrap().len();
-    session::compress_keeping_recent(&mut session, "summary".into(), 1);
-    let relogged = log.0.lock().unwrap()[before..].to_vec();
+    let relogged = compact_before_second_message(&mut session, &log);
     let late_rows: Vec<&SessionLogEntry> = relogged
         .iter()
         .filter(|(_, entry)| {
@@ -787,6 +766,17 @@ fn injected_durable_messages_survive_compaction_with_identity() {
             "compaction must preserve the injected prompt's admission identity"
         );
     }
+}
+
+/// Compact the first message, keeping the rest verbatim, and return the entries
+/// the compaction appended to `log`.
+fn compact_before_second_message(
+    session: &mut session::Session,
+    log: &CaptureLog,
+) -> Vec<(usize, SessionLogEntry)> {
+    let before = log.0.lock().unwrap().len();
+    session::compress_keeping_recent(session, "summary".into(), 1);
+    log.0.lock().unwrap()[before..].to_vec()
 }
 
 /// Issue #2493: replay-synthesized runtime notes (sub-agent starts, cancels)
@@ -838,9 +828,7 @@ fn assert_replayed_note_survives_compaction(note_event: SessionLogEntry) {
         note.id
     );
 
-    let before = log.0.lock().unwrap().len();
-    session::compress_keeping_recent(&mut session, "summary".into(), 1);
-    let relogged = log.0.lock().unwrap()[before..].to_vec();
+    let relogged = compact_before_second_message(&mut session, &log);
     let note_rows: Vec<&SessionLogEntry> = relogged
         .iter()
         .filter(|(_, entry)| {

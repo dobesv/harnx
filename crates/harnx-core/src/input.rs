@@ -80,6 +80,11 @@ pub struct Input {
     /// beforehand is discarded, and again after a successful model call. It is
     /// never persisted.
     pub transient_note: Option<String>,
+    /// This round's context-size note (`config/context_size_notice.rs`).
+    /// It is persisted before the request is built; request building adds
+    /// this copy after the timing note when the history prefix doesn't
+    /// already hold it. Cleared with the timing context between rounds.
+    pub context_size_note: Option<crate::message::Message>,
     /// Context added by lifecycle event hooks and the pending context queue.
     /// Unlike `injected_user_text`, which on worker mid-turn rounds
     /// carries folded durable rows that only exist in memory — this text has
@@ -87,6 +92,11 @@ pub struct Input {
     /// even under `skip_user_log_append`, and request building adds it as a
     /// trailing user message. The agent loop clears it once per round (#2198).
     pub hook_context: Option<String>,
+    /// The agent's accepted compact request from the round that just
+    /// finished. The loop sets it when advancing past that round and the next
+    /// preflight takes it, so it fires at most once and never outlives the
+    /// in-memory turn (a cancelled round or a restart doesn't compact).
+    pub agent_compaction: Option<crate::tool::AgentCompactRequest>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,7 +136,9 @@ impl Input {
             preferred_assistant_message_id: None,
             timing_context: None,
             transient_note: None,
+            context_size_note: None,
             hook_context: None,
+            agent_compaction: None,
         }
     }
 
@@ -195,6 +207,8 @@ impl Input {
         tool_results: Vec<ToolResult>,
     ) -> Self {
         self.session_input_start = None;
+        // Only the round advance that produced a request may set it.
+        self.agent_compaction = None;
         match self.tool_calls.as_mut() {
             Some(exist_tool_results) => {
                 exist_tool_results.merge(tool_results, output, thought);

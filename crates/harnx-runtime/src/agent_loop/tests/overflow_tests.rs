@@ -83,23 +83,7 @@ fn assert_recovered_requests(mock: &MockClient, prompt: &str) {
 }
 
 fn assert_compaction_lifecycle(sink: &CollectingSink) {
-    let events = sink.events.lock().unwrap();
-    let lifecycle: Vec<_> = events
-        .iter()
-        .filter_map(|(event, _)| match event {
-            AgentEvent::Session(harnx_core::event::SessionEvent::CompactingStarted { .. }) => {
-                Some("started")
-            }
-            AgentEvent::Session(harnx_core::event::SessionEvent::CompactingCompleted {
-                ..
-            }) => Some("completed"),
-            AgentEvent::Session(harnx_core::event::SessionEvent::CompactingFailed { .. }) => {
-                Some("failed")
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(lifecycle, ["started", "completed"]);
+    assert_eq!(sink.compaction_lifecycle(), ["started", "completed"]);
 }
 
 #[tokio::test]
@@ -155,6 +139,39 @@ async fn overflow_rebases_prepared_cursor_without_repersisting_or_losing_request
         texts(&config.read().session.as_ref().unwrap().messages),
         ["Current question"]
     );
+}
+
+#[tokio::test]
+async fn overflow_retry_drops_the_pre_compaction_context_size_note() {
+    const STALE: &str = "[Runtime note] Context size: about 900,000 tokens before compaction";
+    let config = config_with_old_history();
+    let mock = client(MockTurn::with_text("all done"));
+    let _mock = crate::client::TestStateGuard::new(Some(mock.clone())).await;
+    let ctx = context(config.clone());
+    let mut input = crate::config::input::from_str(&config, "Current question", None);
+    prepare_round_input(&ctx, &mut input, false).await.unwrap();
+    input.context_size_note = Some(
+        Message::new(MessageRole::User, MessageContent::Text(STALE.into()))
+            .with_id(harnx_core::runtime_note::context_size_note_id("0", 1)),
+    );
+    super::super::overflow::call(&ctx, &mut input)
+        .await
+        .unwrap();
+    assert_recovered_requests(&mock, "Current question");
+    let (overflowed, retry) = {
+        let history = mock.conversation_history();
+        let requests = &history.conversation_history;
+        (texts(&requests[0].messages), texts(&requests[2].messages))
+    };
+    assert!(
+        overflowed.iter().any(|text| text == STALE),
+        "the overflowing request carried the note"
+    );
+    assert!(
+        !retry.iter().any(|text| text == STALE),
+        "the retry must not report the pre-compaction size"
+    );
+    assert!(input.context_size_note.is_none());
 }
 
 #[tokio::test]

@@ -65,6 +65,8 @@ When no usable provider count is available, or the selected model changes, Harnx
 
 If a provider rejects a request because it exceeds the context window, Harnx forces compression and retries that request once, even when threshold-based compression is disabled. This also applies to a turn's first request, but only after that request has failed. Newly submitted input stays verbatim and isn't appended again. If the retry fails, the error says compaction was tried. If there's no older content to compress without losing the new prompt, recovery stops with an error instead of summarizing that prompt away.
 
+An agent can also compact itself at a natural break instead of waiting for the threshold. Give it `compact_notice_tokens` and the `harnx_agent_session_compact` and `harnx_agent_session_history_read` tools: the runtime then reminds it as the context grows, and the agent calls the compact tool with resumption notes. Compaction runs before its next request and keeps the call and its notes verbatim. See [Session Compaction Tool](agents/tools.md#session-compaction-tool).
+
 ## Why don't LLMs call tools even though they support tool use?
 
 Several things can prevent tool calls from working:

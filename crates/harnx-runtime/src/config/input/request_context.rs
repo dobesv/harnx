@@ -7,6 +7,7 @@ pub(super) fn append(input: &Input, messages: &mut Vec<Message>, with_session: b
     append_injected_user_messages(input, messages);
     append_hook_context(input, messages);
     append_timing_context(input, messages);
+    append_context_size_note(input, messages);
     append_transient_note(input, messages);
 }
 
@@ -64,6 +65,16 @@ fn append_timing_context(input: &Input, messages: &mut Vec<Message>) {
         });
         if !already_present {
             messages.push(timing.message.clone());
+        }
+    }
+}
+
+/// After the timing note, unless the history already holds this note (a tool
+/// continuation's history ends with it).
+fn append_context_size_note(input: &Input, messages: &mut Vec<Message>) {
+    if let Some(note) = &input.context_size_note {
+        if !messages.iter().any(|message| message.id == note.id) {
+            messages.push(note.clone());
         }
     }
 }

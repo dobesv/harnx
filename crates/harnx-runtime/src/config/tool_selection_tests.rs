@@ -169,6 +169,7 @@ fn bash_inner_set_excludes_control_tools() {
             tool("switch_agent"),
             tool("ask_user"),
             tool("atlas_session_handoff"),
+            tool(crate::session_compact_tool::TOOL_NAME),
         ])),
         ..Config::default()
     };
@@ -180,10 +181,36 @@ fn bash_inner_set_excludes_control_tools() {
             "switch_agent".to_string(),
             "ask_user".to_string(),
             "atlas_session_handoff".to_string(),
+            crate::session_compact_tool::TOOL_NAME.to_string(),
         ]),
     );
 
     assert_eq!(config.bash_tool_names(&agent), vec!["fs_read"]);
+}
+
+/// The compact tool stays at the model boundary: listed in both `use_tools`
+/// and `bash_tools`, it's offered to the model directly, never inside the
+/// script tool.
+#[test]
+fn compact_tool_is_offered_directly_but_not_in_scripts() {
+    let name = crate::session_compact_tool::TOOL_NAME;
+    let config = Config {
+        tools: Tools::init_from_mcp(Some(vec![tool("fs_read"), tool(name)])),
+        ..Config::default()
+    };
+    let agent = agent_with(
+        Some(vec![name.to_string()]),
+        Some(vec!["fs_read".to_string(), name.to_string()]),
+    );
+
+    assert_eq!(config.bash_tool_names(&agent), vec!["fs_read"]);
+    let offered: Vec<String> = config
+        .select_tools(&agent)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|declaration| declaration.name)
+        .collect();
+    assert!(offered.iter().any(|offered| offered == name), "{offered:?}");
 }
 
 #[test]

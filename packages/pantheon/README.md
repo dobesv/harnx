@@ -27,9 +27,10 @@ results, and a multi-agent code review pipeline.
 | `apollo` | gemini-4-hydrogen | Creative solutions, novel UX |
 | `peitho` | gemini-4-hydrogen | Documentation, READMEs, release notes |
 
-`hermes`, `arachne`, `hephaestus` and `plato` have the same tools and differ in
-model strength and cost, cheapest first. The orchestrators pick the lowest one
-that fits the task and default to `hephaestus`.
+`hermes`, `arachne`, `hephaestus` and `plato` share the core engineering tools
+and differ in model strength and cost, cheapest first (`hephaestus`, like
+`iris`, also enables self-compaction via `harnx_agent_session_compact`). The
+orchestrators pick the lowest one that fits the task and default to `hephaestus`.
 
 ### Research & Quality
 

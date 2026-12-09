@@ -113,6 +113,32 @@ Text inside `<tool_call>` or `<tool_result>` is the agent's actions and what cam
 requirement, even when it quotes a message marked `role: user`. `<kept_after_summary>` lists the \
 messages replayed verbatim after your summary; use it for context rather than copying it out. In every section, keep what the user said and what the agent replied that bears on it. Quote short requests, questions, and statements directly, and summarize long ones, keeping their results, links, numbers, warnings, and recommendations. If the latest user prompt isn't kept verbatim after the summary, quote it. Give the most recent requests and replies the most weight: someone reading only the summary should be able to tell what the user last asked and what the agent last answered.";
 
+/// Built-in tool an agent calls to compact its own context with resumption notes.
+pub(crate) const AGENT_COMPACT_TOOL_NAME: &str = crate::session_compact_tool::TOOL_NAME;
+
+/// Where an agent's resumption notes are after it compacted itself. The notes
+/// stay in the kept compact call, so the summary only has to point at it. The
+/// call id says which compact call is current when an older one survives in the
+/// tail. `CompactionLog::append` writes `Compress` before re-logging the kept
+/// call, so a reload can miss the call; the archived `ToolCalls` entry is still
+/// readable by call id.
+pub(crate) fn agent_notes_pointer(tool_call_id: &str) -> String {
+    let history = crate::session_history::TOOL_NAME;
+    format!(
+        "Your resumption notes are in your `{AGENT_COMPACT_TOOL_NAME}` call below \
+         (tool call id `{tool_call_id}`). If that call isn't shown below, read it with \
+         `{history}` using call_id `{tool_call_id}`."
+    )
+}
+
+/// The whole summary of a notes-mode agent compaction: no compaction agent ran.
+pub(crate) fn agent_notes_summary(tool_call_id: &str) -> String {
+    format!(
+        "The earlier conversation was compacted at your request. {}",
+        agent_notes_pointer(tool_call_id)
+    )
+}
+
 /// Truncate `text` to at most `max_chars`, keeping the head and tail and
 /// inserting an elision marker in the middle. Returns the input unchanged when
 /// it already fits. `max_chars` below the marker length returns a head slice.
@@ -193,15 +219,14 @@ fn render_tool_output_as(
     truncate_middle(&json(&out.output), max_chars)
 }
 
+/// A user message that starts a turn. Timing notices, runtime notes
+/// (context-size notes included) and hook context are not prompts.
 pub(crate) fn is_turn_prompt(message: &Message) -> bool {
-    if !message.role.is_user() {
-        return false;
-    }
-    let text = match &message.content {
-        MessageContent::Text(text) => std::borrow::Cow::Borrowed(text.as_str()),
-        _ => std::borrow::Cow::Owned(message.content.to_text()),
-    };
-    !harnx_core::timing_identity::is_timing_notice(&text)
+    harnx_core::runtime_note::is_executable_user_prompt(
+        message.id.as_deref(),
+        &message.role,
+        &message.content,
+    )
 }
 
 /// ToolCalls stores the assistant invocation and all results in one message.
@@ -603,6 +628,7 @@ compaction_tool_output_max_chars: 50\n\
                 sequence: false,
                 rounds: Vec::new(),
                 tool_results: vec![ToolResult {
+                    agent_compact: None,
                     user_surfaces: Vec::new(),
                     call: ToolCall::new("read".into(), json!({}), Some(id.into()), None),
                     output: json!({"text": "word ".repeat(words)}),
@@ -702,6 +728,35 @@ compaction_tool_output_max_chars: 50\n\
                 tail_from: 4
             }
         );
+    }
+
+    #[test]
+    fn context_size_notes_are_not_turn_prompts_but_lookalike_prompts_are() {
+        use MessageRole::{Assistant, User};
+        let text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.";
+        let note = msg(User, text).with_id(harnx_core::runtime_note::context_size_note_id("0", 1));
+        let lookalike = msg(User, text);
+        assert!(!is_turn_prompt(&note));
+        assert!(is_turn_prompt(&lookalike));
+        // A note after the latest prompt doesn't move the turn boundary: the
+        // tail still starts at the prompt, and the note isn't kept as one.
+        let messages = vec![
+            msg(User, "u1"),
+            msg(Assistant, "a1"),
+            msg(User, "u2"),
+            note.clone(),
+            msg(Assistant, "a2"),
+        ];
+        assert_eq!(plan(&messages, 1, 100_000).tail_from, 2);
+        let with_lookalike = vec![
+            msg(User, "u1"),
+            msg(Assistant, "a1"),
+            msg(User, "u2"),
+            lookalike,
+            msg(Assistant, "a2"),
+        ];
+        assert_eq!(plan(&with_lookalike, 1, 100_000).tail_from, 3);
     }
 
     #[test]
@@ -942,6 +997,7 @@ compaction_tool_output_max_chars: 50\n\
                     sequence: false,
                     rounds: Vec::new(),
                     tool_results: vec![ToolResult {
+                        agent_compact: None,
                         user_surfaces: Vec::new(),
                         call: ToolCall::new(
                             "bash".into(),

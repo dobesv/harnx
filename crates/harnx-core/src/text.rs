@@ -107,10 +107,37 @@ pub fn estimate_context_token_length(text: &str) -> usize {
     text.len().saturating_mul(10).div_ceil(33)
 }
 
+/// Decimal digits grouped in threes with commas: `1234567` → `1,234,567`.
+pub fn group_digits(value: u64) -> String {
+    const GROUP: usize = 3;
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / GROUP);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(GROUP) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::ThinkSegment::{Text, Thought};
     use super::{split_think_blocks, strip_think_tag, THINK_TAG_PAIRS};
+
+    #[test]
+    fn group_digits_inserts_commas_every_three_digits() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (190_000, "190,000"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(super::group_digits(value), expected);
+        }
+    }
 
     #[test]
     fn context_token_estimate_counts_code_punctuation_signatures_and_utf8_bytes() {

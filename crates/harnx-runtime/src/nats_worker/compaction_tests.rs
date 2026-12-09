@@ -447,3 +447,53 @@ fn detect_already_compacted_returns_none_when_new_user_content_after_compaction(
         outcome
     );
 }
+
+/// A context-size note the worker appended after a coalesced automatic
+/// compaction is runtime context, not new work: the manual request still
+/// counts as already compacted. A user prompt that merely looks like a note
+/// (no reserved id) is new work.
+#[test]
+fn detect_already_compacted_ignores_context_size_notes_but_not_lookalike_prompts() {
+    use harnx_core::message::{MessageContent, MessageRole};
+    use harnx_core::session::{CompactOutcome, SessionLogEntry, UnchangedReason};
+
+    let text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.";
+    let entries_with = |id: Option<String>| -> Vec<(u64, SessionLogEntry)> {
+        vec![
+            (
+                1,
+                SessionLogEntry::compact_request("manual".to_string(), Some("user".into())),
+            ),
+            (
+                2,
+                SessionLogEntry::Compress {
+                    prompt: "summary".into(),
+                },
+            ),
+            (
+                3,
+                SessionLogEntry::compact_result("auto".to_string(), CompactOutcome::Compacted),
+            ),
+            (
+                4,
+                SessionLogEntry::Message {
+                    id,
+                    role: MessageRole::User,
+                    content: MessageContent::Text(text.into()),
+                    timestamp: None,
+                    fence_token: None,
+                },
+            ),
+        ]
+    };
+    let note_id = harnx_core::runtime_note::context_size_note_id("1", 1);
+    assert!(matches!(
+        super::session_turn::detect_already_compacted(&entries_with(Some(note_id)), "manual"),
+        Some(CompactOutcome::Unchanged(UnchangedReason::AlreadyCompacted))
+    ));
+    assert!(
+        super::session_turn::detect_already_compacted(&entries_with(None), "manual").is_none(),
+        "a lookalike prompt without a reserved id is new user content"
+    );
+}

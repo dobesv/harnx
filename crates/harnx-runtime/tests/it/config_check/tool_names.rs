@@ -386,6 +386,24 @@ async fn remote_server_is_unverified_without_spawning() {
     assert_eq!(report.summary.tools_unverified, 1, "{report:#?}");
 }
 
+/// The compact tool and the history read it requires are built-ins: listing
+/// them needs no tool server. A misspelling still fails, so the check isn't
+/// passing everything.
+#[tokio::test]
+async fn session_compact_tool_is_known() {
+    let a = agent("\"harnx_agent_session_compact,harnx_agent_session_history_read\"");
+    let report = check_tools(&[("agents/a.md", &a)]).await;
+    assert!(tool_findings(&report).is_empty(), "{report:#?}");
+
+    let a = agent("harnx_agent_session_compactt");
+    let report = check_tools(&[("agents/a.md", &a)]).await;
+    assert_eq!(
+        with_code(&report, Code::UnknownTool).len(),
+        1,
+        "{report:#?}"
+    );
+}
+
 #[tokio::test]
 async fn subagent_and_handoff_tools_are_known() {
     let a = agent("\"b_session_prompt,b_session_handoff\"");

@@ -730,13 +730,18 @@ impl CompactionScanState {
             SessionLogEntry::TurnEnd { .. } => {
                 self.found_turn_end_after_compress |= self.found_compress;
             }
-            SessionLogEntry::Message { role, content, .. } => self.note_user_content(role, content),
+            SessionLogEntry::Message {
+                id, role, content, ..
+            } => self.note_user_content(id.as_deref(), role, content),
             _ => {}
         }
     }
 
+    /// Only a real prompt after the compaction makes it stale; runtime
+    /// context (timing and context-size notes) appended meanwhile doesn't.
     fn note_user_content(
         &mut self,
+        id: Option<&str>,
         role: &harnx_core::message::MessageRole,
         content: &harnx_core::message::MessageContent,
     ) {
@@ -746,7 +751,7 @@ impl CompactionScanState {
             return;
         }
         self.has_new_user_content |=
-            role.is_user() && !harnx_core::timing_identity::is_timing_notice(&content.to_text());
+            harnx_core::runtime_note::is_executable_user_prompt(id, role, content);
     }
 
     fn is_already_compacted(&self) -> bool {

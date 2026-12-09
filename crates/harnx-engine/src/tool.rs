@@ -527,6 +527,7 @@ async fn materialize_successful_tool_call(
         lossless,
         ..
     } = *evaluation;
+    let agent_compact = provider_output.agent_compact.clone();
     let (mut value, execution_context) = provider_output.into_parts();
     work_boundary(ctx, &approved.call, abort, WorkBoundary::Accept).await?;
     let lossless_media = lossless;
@@ -549,17 +550,16 @@ async fn materialize_successful_tool_call(
     if was_null && !lossless {
         value = json!("DONE");
     }
-    Ok((
-        completed_tool_result(
-            approved.call.clone(),
-            value,
-            images,
-            surfaces,
-            execution_context,
-        ),
-        was_null,
-        image_error_wrapped,
-    ))
+    let mut result = completed_tool_result(
+        approved.call.clone(),
+        value,
+        images,
+        surfaces,
+        execution_context,
+    );
+    // Carried as a typed field from the provider, never read from `value`.
+    result.agent_compact = agent_compact;
+    Ok((result, was_null, image_error_wrapped))
 }
 
 /// Publish only the effective outer result. Handoff selection/activation is a
@@ -936,19 +936,36 @@ fn normalize_outer_result(
     // Normalize before checkpointing as well as publication: durable results
     // must never retain a middleware-denied handoff or a rewritten call ID.
     completed.result.call = call.clone();
-    if evaluation.ctx.middleware_fn.is_some()
-        && (completed.result.output["is_error"] == true
-            || completed.result.output["isError"] == true
-            || completed.result.output["blocked_by_hook"] == true
-            || completed.status != InnerToolCallStatus::Ok)
-    {
+    let rejected = is_rejected_result(completed);
+    // A compact request stands only for the call the provider accepted: an
+    // error or blocked effective result (e.g. rewritten by middleware) or a
+    // mismatched call id drops it.
+    let compact_call_mismatch = completed
+        .result
+        .agent_compact
+        .as_ref()
+        .is_some_and(|request| call.id.as_deref() != Some(request.tool_call_id.as_str()));
+    if rejected || compact_call_mismatch {
+        completed.result.agent_compact = None;
+    }
+    if evaluation.ctx.middleware_fn.is_some() && rejected {
         completed.result.switch_agent = None;
     }
+}
+
+/// Whether the effective result is an error, a hook block or a non-Ok call.
+fn is_rejected_result(completed: &MaterializedToolResult) -> bool {
+    let output = &completed.result.output;
+    output["is_error"] == true
+        || output["isError"] == true
+        || output["blocked_by_hook"] == true
+        || completed.status != InnerToolCallStatus::Ok
 }
 
 #[cfg(test)]
 mod tests {
     mod a2ui;
+    mod agent_compact;
     mod content_capture;
     mod inner_call;
     mod inner_context;
@@ -1133,6 +1150,7 @@ mod tests {
                     value: json!({"content": [{"type": "text", "text": "visible"}]}),
                     execution_context: Some(self.observation.clone()),
                     input_required: None,
+                    agent_compact: None,
                 })
             })
         }

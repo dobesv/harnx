@@ -24,7 +24,7 @@ pub use runtime_note::RUNTIME_NOTE_PREFIX;
 
 pub(super) const LOST_TOOL_RESPONSE_ERROR: &str =
     "tool response lost (session was interrupted before results were persisted)";
-pub(super) const PENDING_TOOL_RESPONSE_ERROR: &str =
+pub(crate) const PENDING_TOOL_RESPONSE_ERROR: &str =
     "tool response pending (results not yet persisted)";
 /// Public only so integration tests can name the placeholder a wind-up
 /// writes instead of repeating its text; not part of the crate's API.
@@ -256,6 +256,7 @@ impl<'a> ReplayState<'a> {
                     session.context_tokens = None;
                     session.compressed_messages.append(&mut session.messages);
                     session.compaction_summary = Some(prompt);
+                    session.compaction_count += 1;
                 }
                 Action::Clear => {
                     session.context_tokens = None;
@@ -263,6 +264,7 @@ impl<'a> ReplayState<'a> {
                     session.compressed_messages.clear();
                     session.data_urls.clear();
                     session.compaction_summary = None;
+                    session.compaction_count = 0;
                 }
                 Action::DataUrls((_, SessionLogEntry::DataUrls { urls })) => {
                     session.data_urls.extend(urls)
@@ -391,6 +393,7 @@ fn assemble_tool_message(
                     user_surfaces: out.user_surfaces,
                     switch_agent: out.switch_agent,
                     execution_context: None,
+                    agent_compact: None,
                 },
                 None => ToolResult::new(
                     call,

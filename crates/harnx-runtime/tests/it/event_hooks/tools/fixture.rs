@@ -116,6 +116,7 @@ impl ToolProvider for Probe {
                     summary: "Approve hook?".into(),
                     request_state: json!({}),
                 }),
+                agent_compact: None,
             });
         }
         Ok(ToolProviderOutput::new(json!({

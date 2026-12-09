@@ -87,6 +87,16 @@ async fn agent_front_matter_unknown_key() {
 }
 
 #[tokio::test]
+async fn agent_compact_notice_tokens_is_a_known_key() {
+    let report = check_holding(&[(
+        "agents/a.md",
+        "---\ndescription: helper\ncompact_notice_tokens: 180000\ncompress_threshold: 600000\n---\nYou help.\n",
+    )])
+    .await;
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[tokio::test]
 async fn agent_front_matter_parse_error_line_counts_from_the_file_start() {
     assert_parse_error_at(
         &[(

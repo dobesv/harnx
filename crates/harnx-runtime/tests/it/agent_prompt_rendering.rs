@@ -995,6 +995,81 @@ fn coverage_policy_renders_once_for_coordinator_and_testing_specialist() {
     }
 }
 
+/// What an agent's config and rendered prompt say about self-compaction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SelfCompactionSetup {
+    notice_tokens: Option<usize>,
+    hard_threshold: Option<usize>,
+    compact_tool: bool,
+    history_tool: bool,
+    rubric_count: usize,
+}
+
+impl SelfCompactionSetup {
+    /// Iris and Hephaestus need every piece. Other agents must not have the
+    /// notice, the compact tool or the rubric; their hard threshold and
+    /// history tool are their own business, so those are copied through.
+    fn expected_for(&self, stem: &str) -> Self {
+        if matches!(stem, "iris" | "hephaestus") {
+            return Self {
+                notice_tokens: Some(180_000),
+                hard_threshold: Some(600_000),
+                compact_tool: true,
+                history_tool: true,
+                rubric_count: 1,
+            };
+        }
+        Self {
+            notice_tokens: None,
+            compact_tool: false,
+            rubric_count: 0,
+            ..*self
+        }
+    }
+}
+
+/// Iris and Hephaestus opt in to agent-driven compaction: the soft notice
+/// threshold, the raised hard threshold, both tools, and the shared rubric
+/// rendered exactly once. No other Pantheon agent changes.
+#[test]
+fn self_compaction_rollout_covers_only_iris_and_hephaestus() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let agents_dir = workspace_root.join("packages/pantheon/agents");
+    let rubric = fs::read_to_string(agents_dir.join("shared/self-compaction.md"))
+        .expect("read self-compaction rubric");
+    let mut failures = Vec::new();
+
+    for stem in agent_stems(&agents_dir, &mut failures) {
+        let qualified_name = format!("pantheon/{stem}");
+        let agent_path = Config::agent_file(&qualified_name);
+        let agent = load_with_qualified_name(&agent_path, &qualified_name)
+            .unwrap_or_else(|error| panic!("failed to load {qualified_name}: {error}"));
+        let tools = agent.use_tools().unwrap_or_default();
+        let has_tool = |name: &str| tools.iter().any(|tool| tool == name);
+        let prompt = render_agent_prompt(&qualified_name, &[])
+            .unwrap_or_else(|error| panic!("failed to render {qualified_name}: {error}"));
+        let observed = SelfCompactionSetup {
+            notice_tokens: agent.compact_notice_tokens(),
+            hard_threshold: agent.compress_threshold(),
+            compact_tool: has_tool("harnx_agent_session_compact"),
+            history_tool: has_tool("harnx_agent_session_history_read"),
+            rubric_count: prompt.matches(rubric.trim()).count(),
+        };
+        let expected = observed.expected_for(&stem);
+        if observed != expected {
+            failures.push(format!(
+                "{qualified_name}: got {observed:?}, expected {expected:?}"
+            ));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Argus is the between-task check; Aristarchus is the final review. The
 /// assembled coordinator prompts must not ask for Argus right before or
 /// alongside the review (#2728), but must keep it for review-exempt changes.

@@ -44,6 +44,9 @@ async fn recover(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
     compaction::compact_preserving(ctx, Some(prepared.protected_from)).await?;
     ctx.check_generation("overflow-compacted")?;
     prepared.rebase(&ctx.config, input)?;
+    // The note measured the request that overflowed; sent again it would
+    // report the pre-compaction size. The next round measures afresh.
+    input.context_size_note = None;
     enforce_token_budget(ctx)
 }
 

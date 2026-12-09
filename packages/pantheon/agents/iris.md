@@ -7,7 +7,8 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
-compress_threshold: 200000
+compact_notice_tokens: 180000
+compress_threshold: 600000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -42,6 +43,7 @@ use_tools:
 - pytheas_session_load
 
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Visual engineering, frontend, and UI/UX specialist — bridges the gap between the invisible code and the visible UI. Named after Iris (EYE-ris), Goddess of the Rainbow.\n"
@@ -74,11 +76,16 @@ variables:
 - name: natural_writing
   description: Natural writing style rules for prose (comments, docs, commits, PRs)
   path: shared/natural-writing.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{iris_core}}
 
 {{async_delegation}}
+
+{{self_compaction}}
 
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}

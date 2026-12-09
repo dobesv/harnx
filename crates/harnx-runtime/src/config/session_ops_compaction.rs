@@ -6,12 +6,56 @@ use crate::utils::AbortSignal;
 
 /// Rendered transcript of the messages to compact, plus the kept set, the
 /// covered log-seq range `(from, to, count)`, and the session id.
+#[cfg(test)]
 type CompactionTranscript = (
     crate::config::compaction::Transcript,
     crate::config::compaction::KeepPlan,
     (Option<usize>, Option<usize>, usize),
     String,
 );
+
+/// The kept set, the covered log-seq range `(from, to, count)` and the session
+/// id, plus the dropped messages rendered for the summarizer when it will run.
+type CompactionSnapshot = (
+    Option<crate::config::compaction::Transcript>,
+    crate::config::compaction::KeepPlan,
+    (Option<usize>, Option<usize>, usize),
+    String,
+);
+
+/// Where a compaction's summary comes from. Everything else (planning the
+/// kept set, the recovery note, the `Compress` entry and the re-logged kept
+/// messages) is the same for every source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SummarySource {
+    /// Ask the compaction agent to summarize the dropped messages, then append
+    /// `trailer` after its summary when set.
+    Summarizer { trailer: Option<String> },
+    /// Use this text as the summary without any model request.
+    Fixed(String),
+}
+
+impl SummarySource {
+    /// The threshold, overflow and manual paths: the summarizer alone.
+    pub(crate) const SUMMARIZER: Self = Self::Summarizer { trailer: None };
+
+    /// An agent's own compaction request, made by the compact call with
+    /// `tool_call_id`. Notes mode writes only a pointer to that call; summarize
+    /// mode appends the same pointer after the compaction agent's summary.
+    pub(crate) fn agent_request(
+        mode: harnx_core::session::AgentCompactMode,
+        tool_call_id: &str,
+    ) -> Self {
+        use crate::config::compaction::{agent_notes_pointer, agent_notes_summary};
+        use harnx_core::session::AgentCompactMode;
+        match mode {
+            AgentCompactMode::Notes => Self::Fixed(agent_notes_summary(tool_call_id)),
+            AgentCompactMode::Summarize => Self::Summarizer {
+                trailer: Some(agent_notes_pointer(tool_call_id)),
+            },
+        }
+    }
+}
 
 enum CompactionClaim {
     Claimed,
@@ -270,18 +314,28 @@ impl Config {
         config: &GlobalConfig,
         protected_from: Option<usize>,
     ) -> Result<()> {
+        Self::compact_session_with(config, SummarySource::SUMMARIZER, protected_from).await
+    }
+
+    /// The one compaction pipeline. `protected_from` keeps every message from
+    /// that index on verbatim (overflow recovery's prepared input, or an agent's
+    /// compact round); `summary` picks between the compaction agent and fixed
+    /// text. The compaction agent's config still sets the keep budget either way,
+    /// so both sources drop the same messages.
+    // qual:allow(iosp) — the pipeline reads as snapshot, recheck the session, summarize, apply; the two session-id guards bracket the summarizer await, and moving them into helpers would only relocate the early returns.
+    pub(crate) async fn compact_session_with(
+        config: &GlobalConfig,
+        summary: SummarySource,
+        protected_from: Option<usize>,
+    ) -> Result<()> {
         Self::ensure_compactable(config)?;
 
-        let summarizer_agent = match Self::resolve_compaction_agent(config) {
-            Some(agent) => agent.into_config(),
-            None => harnx_core::agent_config::AgentConfig::from_prompt(
-                crate::config::compaction::DEFAULT_COMPACT_SYSTEM_PROMPT,
-            ),
-        };
+        let summarizer_agent = Self::summarizer_agent(config);
         let params = crate::config::compaction::compaction_params(&summarizer_agent);
 
+        let summarize = matches!(summary, SummarySource::Summarizer { .. });
         let (transcript, keep_plan, covered, session_id) =
-            Self::build_compaction_transcript_preserving(config, &params, protected_from)?;
+            Self::build_compaction_snapshot(config, &params, protected_from, summarize)?;
 
         {
             let guard = config.read();
@@ -293,8 +347,7 @@ impl Config {
             }
         }
 
-        let summary =
-            crate::config::compaction::fetch_summary(transcript, summarizer_agent, config).await?;
+        let summary = Self::resolve_summary(config, summary, transcript, summarizer_agent).await?;
 
         let summary_with_note = append_recovery_note(summary, covered);
 
@@ -303,6 +356,80 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// The summary text: fixed, or the summarizer's answer for `transcript`
+    /// with any trailer appended.
+    async fn resolve_summary(
+        config: &GlobalConfig,
+        summary: SummarySource,
+        transcript: Option<crate::config::compaction::Transcript>,
+        summarizer_agent: harnx_core::agent_config::AgentConfig,
+    ) -> Result<String> {
+        let trailer = match summary {
+            SummarySource::Fixed(text) => return Ok(text),
+            SummarySource::Summarizer { trailer } => trailer,
+        };
+        let transcript = transcript.context("compaction transcript was not rendered")?;
+        let summary =
+            crate::config::compaction::fetch_summary(transcript, summarizer_agent, config).await?;
+        Ok(match trailer {
+            Some(trailer) => format!("{summary}\n\n{trailer}"),
+            None => summary,
+        })
+    }
+
+    /// The compaction agent's config, or the default summarizer's. Its
+    /// settings fix the keep budget for every compaction.
+    fn summarizer_agent(config: &GlobalConfig) -> harnx_core::agent_config::AgentConfig {
+        match Self::resolve_compaction_agent(config) {
+            Some(agent) => agent.into_config(),
+            None => harnx_core::agent_config::AgentConfig::from_prompt(
+                crate::config::compaction::DEFAULT_COMPACT_SYSTEM_PROMPT,
+            ),
+        }
+    }
+
+    /// What compacting now while keeping every message from `protected_from`
+    /// on would free: the number of messages dropped, and the estimated
+    /// tokens freed. Plans exactly as [`Self::compact_session_with`] does, so
+    /// an agent's compact call can be refused when it would free little.
+    /// `notes_call_id` is set for a notes-mode agent request: its summary,
+    /// a short pointer to that compact call, is known up front, so the tokens
+    /// it saves over the current summary count as freed too.
+    pub(crate) fn compaction_reclaim(
+        config: &GlobalConfig,
+        protected_from: usize,
+        notes_call_id: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let new_summary = notes_call_id.map(crate::config::compaction::agent_notes_summary);
+        let params = crate::config::compaction::compaction_params(&Self::summarizer_agent(config));
+        let guard = config.read();
+        let session = guard.session.as_ref().context("No session")?;
+        let model = session.model().clone();
+        let threshold = harnx_core::session::effective_compress_threshold(
+            &model,
+            session.compress_threshold,
+            guard.default_compress_threshold(),
+        );
+        let keep_plan = crate::config::compaction::plan_compaction(
+            &session.messages,
+            &model,
+            &params,
+            threshold,
+        )
+        .protect_suffix(Some(protected_from));
+        let dropped = (0..session.messages.len())
+            .filter(|i| !keep_plan.contains(*i))
+            .count();
+        let freed = freed_tokens(
+            &model,
+            &session.messages,
+            |i| keep_plan.contains(i),
+            new_summary.as_deref(),
+            session.compaction_summary.as_deref(),
+        );
+        Ok((dropped, freed))
     }
 
     /// Validate that the current session exists and has user messages to compact.
@@ -382,11 +509,27 @@ impl Config {
 
     /// Plan the kept set and render its dropped complement, along with the
     /// covered log-seq range and session id.
+    #[cfg(test)]
     fn build_compaction_transcript_preserving(
         config: &GlobalConfig,
         params: &crate::config::compaction::CompactionParams,
         protected_from: Option<usize>,
     ) -> Result<CompactionTranscript> {
+        let (transcript, keep_plan, covered, session_id) =
+            Self::build_compaction_snapshot(config, params, protected_from, true)?;
+        let transcript = transcript.context("transcript rendered on request")?;
+        Ok((transcript, keep_plan, covered, session_id))
+    }
+
+    /// Plan the kept set from one session snapshot, with the covered log-seq
+    /// range and session id. Renders the dropped complement for the summarizer
+    /// only when `render` is set; fixed-text summaries skip that work.
+    fn build_compaction_snapshot(
+        config: &GlobalConfig,
+        params: &crate::config::compaction::CompactionParams,
+        protected_from: Option<usize>,
+        render: bool,
+    ) -> Result<CompactionSnapshot> {
         let guard = config.read();
         let session = guard.session.as_ref().context("No session")?;
         let session_id = session.id.clone();
@@ -421,17 +564,19 @@ impl Config {
             .filter(|(i, _)| !keep_plan.contains(*i))
             .map(|(_, message)| message);
         // Keep prior context in the same snapshot and budget as the dropped messages.
-        let transcript = crate::config::compaction::Transcript::new(
-            compacted_msgs.clone(),
-            params.tool_output_max_chars,
-            session.compaction_summary.as_deref(),
-        )
-        .with_kept(
-            keep_plan
-                .kept_indices(session.messages.len())
-                .into_iter()
-                .map(|index| &session.messages[index]),
-        );
+        let transcript = render.then(|| {
+            crate::config::compaction::Transcript::new(
+                compacted_msgs.clone(),
+                params.tool_output_max_chars,
+                session.compaction_summary.as_deref(),
+            )
+            .with_kept(
+                keep_plan
+                    .kept_indices(session.messages.len())
+                    .into_iter()
+                    .map(|index| &session.messages[index]),
+            )
+        });
         let from = compacted_msgs.clone().filter_map(|m| m.log_seq).min();
         let to = compacted_msgs.filter_map(|m| m.log_seq).max();
         Ok((
@@ -458,6 +603,51 @@ impl Config {
             result = future => result,
         }
     }
+}
+
+/// Tokens a compaction frees: what the history's share of the request
+/// estimate loses when only the messages `keep` accepts remain, plus the
+/// `current` summary, less the `new` summary that replaces it. A replacement
+/// that isn't known yet (summarize mode) is left out, along with the summary
+/// it replaces. Clamped at zero only once, so a replacement larger than what
+/// it frees isn't hidden.
+///
+/// Measuring the history before and after (rather than the dropped messages
+/// alone) keeps each message's tail status and the model's image handling the
+/// same as the request estimate's.
+fn freed_tokens(
+    model: &harnx_core::model::Model,
+    messages: &[harnx_core::message::Message],
+    keep: impl Fn(usize) -> bool,
+    new: Option<&str>,
+    current: Option<&str>,
+) -> usize {
+    let kept: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keep(*i))
+        .map(|(_, message)| message.clone())
+        .collect();
+    let dropped = request_messages_tokens(model, messages.to_vec())
+        .saturating_sub(request_messages_tokens(model, kept));
+    let Some(new) = new else {
+        return dropped;
+    };
+    let current = current.map_or(0, harnx_core::text::estimate_context_token_length);
+    dropped
+        .saturating_add(current)
+        .saturating_sub(harnx_core::text::estimate_context_token_length(new))
+}
+
+/// The tokens `messages` add to a request estimate: patched for `model` as a
+/// request is (so a non-vision model's images are stripped), then counted as
+/// [`harnx_core::model::Model::estimate_request_tokens`] counts messages.
+fn request_messages_tokens(
+    model: &harnx_core::model::Model,
+    mut messages: Vec<harnx_core::message::Message>,
+) -> usize {
+    crate::client::message::patch_messages_quietly(&mut messages, model);
+    model.messages_tokens_with_images(&messages)
 }
 
 #[cfg(test)]
@@ -617,5 +807,120 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    fn image() -> harnx_core::message::MessageContentPart {
+        harnx_core::message::MessageContentPart::ImageUrl {
+            image_url: harnx_core::message::ImageUrl {
+                url: "data:image/png;base64,AAAA".into(),
+            },
+        }
+    }
+
+    /// A dropped screenshot frees what the request estimate charged for it,
+    /// not just its (empty) text.
+    #[test]
+    fn freed_tokens_counts_dropped_images() {
+        use harnx_core::message::{Message, MessageContent, MessageRole};
+        let mut model = harnx_core::model::Model::default();
+        model.data_mut().supports_vision = true;
+        let history = [
+            Message::new(
+                MessageRole::User,
+                MessageContent::Array(vec![image(), image()]),
+            ),
+            Message::new(MessageRole::User, MessageContent::Text("next".into())),
+        ];
+        // Two images at the request estimate's 1,500 tokens each.
+        assert_eq!(
+            freed_tokens(&model, &history, |i| i == 1, None, None),
+            3_000
+        );
+    }
+
+    /// A model without vision never sends images (the request strips them),
+    /// so dropping them frees nothing.
+    #[test]
+    fn freed_tokens_ignores_images_a_non_vision_model_never_sends() {
+        use harnx_core::message::{Message, MessageContent, MessageContentPart, MessageRole};
+        let model = harnx_core::model::Model::default();
+        assert!(!model.supports_vision());
+        let text = "word ".repeat(40);
+        let history = [
+            Message::new(
+                MessageRole::User,
+                MessageContent::Array(vec![
+                    image(),
+                    MessageContentPart::Text { text: text.clone() },
+                    image(),
+                ]),
+            ),
+            Message::new(MessageRole::User, MessageContent::Text("next".into())),
+        ];
+        assert_eq!(
+            freed_tokens(&model, &history, |i| i == 1, None, None),
+            harnx_core::text::estimate_context_token_length(&text)
+        );
+    }
+
+    /// A dropped assistant message that wasn't the tail of the history frees
+    /// only what the request estimate charged for it: its reply without the
+    /// leading reasoning, even when it ends the dropped range.
+    #[test]
+    fn freed_tokens_keeps_each_dropped_message_tail_status() {
+        use harnx_core::message::{Message, MessageContent, MessageRole};
+        use harnx_core::text::estimate_context_token_length as tokens;
+        let model = harnx_core::model::Model::default();
+        let question = "question ".repeat(20);
+        let answer = "answer ".repeat(20);
+        let reasoning = "reasoning ".repeat(400);
+        let history = [
+            Message::new(MessageRole::User, MessageContent::Text(question.clone())),
+            Message::new(
+                MessageRole::Assistant,
+                MessageContent::Text(format!("<think>{reasoning}</think>{answer}")),
+            ),
+            Message::new(MessageRole::User, MessageContent::Text("next".into())),
+        ];
+        assert_eq!(
+            freed_tokens(&model, &history, |i| i == 2, None, None),
+            tokens(&question) + tokens(&answer)
+        );
+    }
+
+    /// The replacement summary is charged against everything compaction
+    /// frees, so one larger than the summary it replaces (or with no summary
+    /// to replace) shrinks the total instead of counting as zero.
+    #[test]
+    fn freed_tokens_charges_the_replacement_summary() {
+        use harnx_core::message::{Message, MessageContent, MessageRole};
+        use harnx_core::text::estimate_context_token_length as tokens;
+        let model = harnx_core::model::Model::default();
+        let history = [
+            Message::new(MessageRole::User, MessageContent::Text("word ".repeat(400))),
+            Message::new(MessageRole::User, MessageContent::Text("next".into())),
+        ];
+        let dropped_tokens = model.messages_tokens(&history[..1]);
+        let freed_tokens = |new, current| freed_tokens(&model, &history, |i| i == 1, new, current);
+        let pointer = "a pointer to the compact call ".repeat(10);
+        let old = "old";
+        assert_eq!(
+            freed_tokens(Some(&pointer), Some(old)),
+            dropped_tokens + tokens(old) - tokens(&pointer)
+        );
+        let oversized = "replacement summary ".repeat(500);
+        assert!(dropped_tokens + tokens(old) < tokens(&oversized));
+        assert_eq!(freed_tokens(Some(&oversized), Some(old)), 0);
+        assert_eq!(
+            freed_tokens(Some(&pointer), None),
+            dropped_tokens - tokens(&pointer)
+        );
+        let large = "earlier work ".repeat(500);
+        assert_eq!(
+            freed_tokens(Some(&pointer), Some(&large)),
+            dropped_tokens + tokens(&large) - tokens(&pointer)
+        );
+        // Summarize mode: the replacement isn't known, so only drops count.
+        assert_eq!(freed_tokens(None, Some(&large)), dropped_tokens);
     }
 }

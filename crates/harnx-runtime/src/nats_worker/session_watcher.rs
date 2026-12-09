@@ -197,9 +197,15 @@ async fn handle_watcher_entry(ctx: &SessionWatcherCtx, seq: u64, entry: SessionL
         SessionLogEntry::CompactResult { compaction_id, .. } => {
             handle_compact_result(ctx, compaction_id);
         }
-        SessionLogEntry::Message { role, content, .. }
-            if role.is_user()
-                && !harnx_core::timing_identity::is_timing_notice(&content.to_text()) =>
+        // Runtime context (timing and context-size notes, hook context)
+        // isn't input waiting for the model.
+        SessionLogEntry::Message {
+            id, role, content, ..
+        } if harnx_core::runtime_note::is_executable_user_prompt(
+            id.as_deref(),
+            &role,
+            &content,
+        ) =>
         {
             ctx.pending_input.store(true, Ordering::Relaxed);
         }

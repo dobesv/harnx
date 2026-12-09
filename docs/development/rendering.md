@@ -94,8 +94,9 @@ carries only content) fall back to content matching.
 Adding a runtime-note kind requires two changes: a `compact_display` arm in
 `harnx-core/src/runtime_note.rs` and a producer contract test in `harnx-runtime`
 that runs the producer's exact output through `compact_display` (see
-`config/session/replay/runtime_note.rs`, `timing_notice.rs`, and the compaction
-summary test in `config/session.rs`). Without the contract test, producer wording
+`config/session/replay/runtime_note.rs`, `timing_notice.rs`, the compaction
+summary test in `config/session.rs`, and the context-size note test in
+`config/context_size_notice_tests.rs`). Without the contract test, producer wording
 drift silently degrades the note to the truncated-first-line fallback.
 
 ### TUI browse actions never silently no-op
