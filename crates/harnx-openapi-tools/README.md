@@ -254,6 +254,40 @@ Defaults are sized for a stock `1 MiB` NATS broker (allowing `16 KiB` for invoca
 
 Because serialized bytes include JSON escaping, base64 expansion, and MCP text + `structuredContent` duplication, a request or response can hit `limit_exceeded` before reaching the `256 KiB` raw body ceiling. Over-limit calls fail cleanly with `limit_exceeded` instead of silently truncating payloads. Pass `--host-payload-limit <BYTES>` (or `DispatchLimits::with_host_payload_limit` in Rust) to tighten request and reply budgets for brokers or journal caps below `1 MiB`.
 
+## Display templates (`x-harnx-call-template`, `x-harnx-result-template`)
+
+Without templates, harnx shows an OpenAPI tool call as its bare name or a raw YAML dump of its arguments. An operation can declare MiniJinja templates that render a one-line summary of the call and of its result instead. They're used wherever harnx renders tool calls: the TUI and CLI, and the AG-UI `tool_summary` event and `TOOL_CALL_RESULT.content` in `harnx-serve`.
+
+```json
+"/search.messages": {
+  "get": {
+    "operationId": "searchMessages",
+    "x-harnx-call-template": "Searched Slack for \"{{ args.query.query }}\"",
+    "x-harnx-result-template": "{% if result.is_error %}Slack search failed{% else %}{{ result.body.messages.total }} matches (HTTP {{ result.status }}){% endif %}",
+    "parameters": [{"name": "query", "in": "query", "required": true, "schema": {"type": "string"}}]
+  }
+}
+```
+
+A call with `{"query": {"query": "deploy"}}` renders as `Searched Slack for "deploy"`. Over native NATS, a successful result whose JSON body has `messages.total: 3` renders as `3 matches (HTTP 200)`; this result template is written for the native shape (MCP results are shaped differently, see the result-template bullet below).
+
+- Both extensions are optional string values on the operation object (path-item-level and document-level defaults aren't supported). They become the tool's `call_template` / `result_template` metadata, so they appear in MCP `_meta`, the NATS registration and `--list-tools --format json`. Operations without either extension publish no `meta`.
+- The call template's context is `args`, the tool input in its groups (see [Tool input groups](#tool-input-groups-and-media-encoding)): a query parameter `query` is `args.query.query`, a path parameter is `args.path.<name>`, a header is `args.headers.<name>` using the key shown in the input schema, and a JSON body field is `args.body.<field>`. `raw()` returns the default YAML rendering of the arguments.
+- The result template's context is `result`, and its shape depends on how the tool is reached.
+  - **Native NATS** (the default): on success `result` is the four-field object `{"status", "headers", "body_encoding", "body"}` (see [Success and error payloads](#success-and-error-payloads)); on a recoverable error it is `{"is_error": true, "error": "<the JSON error payload as a string>"}`. Branch on `result.is_error`.
+  - **Through MCP** (`--mcp-stdio` / `--mcp-http`, reached via `harnx-mcp-bridge` or `harnx-mcp-remote`): `result` is the MCP tool result, not the four-field object. On success it is `{"content": [{"type": "text", "text": "<the four-field object as JSON text>"}], "isError": false}`. A harnx caller that asks for a structured result (scripts, `-o json`) also gets the object in `structuredContent`, but the agent loop doesn't ask, so don't rely on it. On a recoverable error it is `{"content": [{"type": "text", "text": "<the JSON error payload>"}], "isError": true}`. Branch on `result.isError` (camelCase); `result.is_error` is always undefined here. Templates can't parse JSON text, so fields like `result.body.messages.total` aren't reachable. Use `result.content[0].text` (for example `| truncate(80)`) instead.
+  - Missing fields evaluate as undefined rather than failing, so use `| default(...)`. A template is a single string shared by every transport. To cover both, test for the MCP wrapper: `{% if result.content is defined %}…MCP form…{% else %}…native form…{% endif %}`. `raw()` returns the default rendering of the result.
+- The tool name isn't in the context. Write the action into the template ("Searched Slack for …"), not just the arguments.
+- Templates are compiled when the catalog is built. A value that isn't a string, or doesn't compile, is dropped for that key only; the operation stays listed, a valid sibling template is kept, and startup logs a warning such as `template: API tool searchMessages (GET /search.messages): dropped x-harnx-call-template because it does not compile as a MiniJinja template; the tool keeps its default display`. The warning never includes the template text. When `--spec-patch` is in use, the warning carries only `template_diagnostic_count`, like the other catalog diagnostics.
+
+To add templates to a spec you don't control, patch them in with [`--spec-patch`](#ordered-jaq-source-patches---spec-patch):
+
+```sh
+harnx-openapi-tools --spec ./slack.json --list-tools --format json \
+  --spec-patch '.paths["/search.messages"].get["x-harnx-call-template"] = "Searched Slack for \"{{ args.query.query }}\""' \
+  --spec-patch '.paths["/search.messages"].get["x-harnx-result-template"] = "{{ result.body.messages.total | default(\"no\") }} matches"'
+```
+
 ## Transport, OAuth, and destination policy
 
 - **Service-account OAuth (`client_credentials`)**: Configure `--oauth-token-url <URL>`, `--oauth-client-id <ID>`, `--oauth-client-secret-file <FILE>` (file-only, trailing CR/LF stripped, never an env var), and repeatable `--oauth-scope <SCOPE>`. Tokens stay in memory only, `refresh_token` is ignored, and concurrent callers share single-flight acquisition and `60s` pre-expiry renewal (`expires_in: 0` renews on the next request; missing `expires_in` refreshes on `401`). OAuth conflicts with `--bearer-token`, `HARNX_OPENAPI_BEARER_TOKEN`, and fixed `Authorization` headers.

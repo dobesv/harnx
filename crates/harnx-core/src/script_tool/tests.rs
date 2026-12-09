@@ -170,3 +170,66 @@ fn script_tool_rejects_bad_result_declarations() {
         assert!(error.contains(expected), "{fields}: {error}");
     }
 }
+
+#[test]
+fn script_tool_parses_call_and_result_templates_from_yaml() {
+    let yaml = r#"
+name: jira_issue_search
+description: Search Jira.
+parameters: {type: object}
+bash: echo ok
+call_template: 'Searched Jira: {{ args.jql }}'
+result_template: '{{ result.issues | length }} issues'
+"#;
+    let tool: ScriptToolDefinition = serde_yaml::from_str(yaml).unwrap();
+    assert_eq!(
+        tool.call_template.as_deref(),
+        Some("Searched Jira: {{ args.jql }}")
+    );
+    assert_eq!(
+        tool.result_template.as_deref(),
+        Some("{{ result.issues | length }} issues")
+    );
+    let round_trip: ScriptToolDefinition =
+        serde_yaml::from_str(&serde_yaml::to_string(&tool).unwrap()).unwrap();
+    assert_eq!(tool, round_trip);
+}
+
+#[test]
+fn script_tool_templates_default_to_none_and_are_not_serialized() {
+    let tool: ScriptToolDefinition = serde_json::from_value(definition()).unwrap();
+    assert_eq!(tool.call_template, None);
+    assert_eq!(tool.result_template, None);
+    let serialized = serde_json::to_value(&tool).unwrap();
+    assert!(serialized.get("call_template").is_none());
+    assert!(serialized.get("result_template").is_none());
+}
+
+#[test]
+fn script_tool_rejects_invalid_templates_with_name_and_key() {
+    for key in ["call_template", "result_template"] {
+        let mut value = definition();
+        value[key] = json!("{{ args.query");
+        let error = serde_json::from_value::<ScriptToolDefinition>(value)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("script tool 'issue_brief': {key}: ")),
+            "{key}: {error}"
+        );
+    }
+    let mut value = definition();
+    value["call_template"] = json!(7);
+    let error = serde_json::from_value::<ScriptToolDefinition>(value)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("issue_brief"), "{error}");
+}
+
+#[test]
+fn script_tool_accepts_templates_referencing_undefined_variables() {
+    let mut value = definition();
+    value["call_template"] = json!("{{ args.missing.deeper | default('none') }}");
+    value["result_template"] = json!("{{ result.content[0].text | default('') }}");
+    assert!(serde_json::from_value::<ScriptToolDefinition>(value).is_ok());
+}

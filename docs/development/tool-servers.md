@@ -232,6 +232,38 @@ When writing result templates:
   need showing. The script `bash` call template
   (`crates/harnx-runtime/src/config/bash_declaration.rs`) does this.
 
+### Tool display template sources and validation
+
+Compile-only validation uses `harnx_core::tool::validate_tool_template`
+(`crates/harnx-core/src/tool.rs`), which compiles with `make_template_env()`
+so undefined variables pass under `UndefinedBehavior::Chainable`. Load-time
+handling differs by source:
+
+- **Script tools** (`crates/harnx-core/src/script_tool.rs` `parse_definition`
+  → `script_tool_declaration` in
+  `crates/harnx-runtime/src/config/script_tools/view.rs`): config is
+  operator-owned, so non-string or uncompilable `call_template` /
+  `result_template` values hard-fail config loading and `harnx validate`
+  (`script tool '<name>': <key>: ...`).
+- **OpenAPI tools** (`crates/harnx-openapi-tools/src/normalize/templates.rs` →
+  `Catalog::tool_specs`): reads operation-level `x-harnx-call-template` /
+  `x-harnx-result-template` from `site.operation` after `--spec-patch`
+  (`SchemaCompactor` strips `x-*` only from schemas, not operation objects).
+  Non-string or uncompilable keys are dropped independently without dropping
+  the operation or a valid sibling key, and recorded in
+  `NormalizeDiagnostics::template` → `CatalogDiagnostics`
+  (`crates/harnx-openapi-tools/src/cli/diagnostics.rs`). Never `log::warn!` from
+  normalization or include MiniJinja error text (which can quote template
+  fragments): unpatched diagnostics name only the tool and key, and
+  `--spec-patch` collapses `CatalogDiagnostics` to counts because patches may
+  contain secrets.
+- **MCP `_meta` / NATS tools**
+  (`crates/harnx-runtime/src/nats_tool_provider.rs` `registered_tool`):
+  `ToolSpec.meta` `"call_template"` / `"result_template"` strings are not
+  compiled at load or registration time; non-string values are ignored, and
+  compile or render errors warn and fall back to raw at render time
+  (`render_call` / `render_result` in `crates/harnx-runtime/src/tool.rs`).
+
 ### Native toolset error mapping
 
 Native `Toolset` implementations' `map_result` must map **all** `ErrorData` from handlers (both
