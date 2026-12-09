@@ -1672,13 +1672,14 @@ describe('MyMessage attachment rendering', () => {
     );
   });
 
-  it('renders image attachment alongside text on user message', () => {
+  it('renders image attachments keyed by the wire message ID', () => {
     vi.mocked(aui.useAuiState).mockImplementation((selector: any) =>
       selector({
         message: {
-          id: 'user-msg-2',
+          id: 'local-user-row',
           role: 'user',
           content: [{ type: 'text', text: 'Check this image' }],
+          metadata: { custom: { agui: { messageId: 'user-msg-2' } } },
         },
       }),
     );
@@ -1716,12 +1717,13 @@ describe('MyMessage compaction marker rendering', () => {
     kept_count: 0,
   };
 
-  it('renders synthetic assistant message as a compaction marker when message.id === compaction.message_id', () => {
+  it('matches the compaction marker to the wire message ID', () => {
     vi.mocked(aui.useAuiState).mockImplementation((selector: any) =>
       selector({
         message: {
-          id: 'a0b1fe9f-c77c-568a-8ffc-7272dd4a5cc3',
+          id: 'local-summary-row',
           role: 'assistant',
+          metadata: { custom: { agui: { messageId: compaction.message_id } } },
           content: [
             {
               type: 'text',

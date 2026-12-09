@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { HttpAgent, type AgentSubscriber, type RunAgentResult } from '@ag-ui/client';
 import { useAgUiRuntime } from '@assistant-ui/react-ag-ui';
 import { HarnxHttpAgent } from '../ChatProvider';
+import { agUiMessageId } from '../agUiMessageId';
 
 const summary = { id: 'summary', role: 'assistant', content: 'Earlier work archived.' };
 const prompt = { id: 'prompt', role: 'user', content: 'Continue working.' };
@@ -80,11 +81,13 @@ it('snapshot replacement during an active text stream keeps the streaming messag
   const stream = await streamHarness();
   await text(stream, 'live', 'before ');
   await stream.send({ type: 'MESSAGES_SNAPSHOT', messages: [summary, prompt] });
-  expect(stream.messages().find((m) => m.id === 'live')?.content).toMatchObject([{ type: 'text', text: 'before ' }]);
+  const live = stream.messages().find((message) => agUiMessageId(message) === 'live');
+  expect(live?.content).toMatchObject([{ type: 'text', text: 'before ' }]);
   await stream.send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'live', delta: 'after' });
   await stream.send({ type: 'TEXT_MESSAGE_END', messageId: 'live' });
   await stream.done();
-  expect(stream.messages().map((m) => m.id)).toEqual(['summary', 'prompt', 'live']);
+  expect(stream.messages().map(agUiMessageId)).toEqual(['summary', 'prompt', 'live']);
+  expect(stream.messages().at(-1)?.id).toBe(live?.id);
   expect(stream.messages().at(-1)?.content).toMatchObject([{ type: 'text', text: 'before after' }]);
 });
 
@@ -107,7 +110,7 @@ it.each([
   await text(stream, 'resumed', 'Finished.');
   await stream.send({ type: 'TEXT_MESSAGE_END', messageId: 'resumed' });
   await stream.done();
-  expect(stream.messages().map((m) => m.id)).toEqual(kept ? ['summary', 'prompt', 'kept', 'resumed'] : ['summary', 'resumed']);
+  expect(stream.messages().map(agUiMessageId)).toEqual(kept ? ['summary', 'prompt', 'kept', 'resumed'] : ['summary', 'resumed']);
   expect(stream.messages().at(-1)?.content).toEqual([{ type: 'text', text: 'Finished.' }]);
   expect(stream.messages().flatMap((m) => m.role === 'assistant' ? m.content.filter((part) => part.type === 'tool-call') : [])).toHaveLength(kept ? 1 : 0);
 });
@@ -116,7 +119,7 @@ it('zero-kept compaction followed by turn end leaves only the summary', async ()
   const stream = await streamHarness();
   await compact(stream, false);
   await stream.done();
-  expect(stream.messages().map((m) => m.id)).toEqual(['summary']);
+  expect(stream.messages().map(agUiMessageId)).toEqual(['summary']);
 });
 
 it('hydrates history_reasoning into assistant reasoning parts and clears on empty map', async () => {
@@ -180,6 +183,6 @@ it('drops live-streamed reasoning when compaction snapshot emits history_reasoni
   });
   await stream.done();
 
-  expect(stream.messages().map((m) => m.id)).toEqual(['summary']);
+  expect(stream.messages().map(agUiMessageId)).toEqual(['summary']);
   expect(stream.messages().flatMap((m) => [...m.content]).some((p) => p.type === 'reasoning')).toBe(false);
 });
