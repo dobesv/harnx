@@ -109,7 +109,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 
 | Server | Namespace | Requires | Notes |
 |--------|-----------|----------|-------|
-| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection. |
+| `bash.yaml` | `bash_*` | None (bundled binary) | Shell execution. Opts into common system, development-tool, and repository allow batches plus explicit app paths. Uses in-process tool middleware with `proxy_auth` for GitHub/Atlassian credential injection. Also declares the `github-attribution` middleware, which matches the Pantheon `bash_gh_*` comment tools and does nothing here because this package ships none; see [GitHub comment attribution footer](../../docs/middleware/github-attribution.md). |
 | `proxy_auth.yaml` | `proxy_auth_*` | None (bundled binary) | Long-lived GitHub/Atlassian auth proxy tool service. Provides `proxy_auth_environment` used by bash middleware. |
 | `fs.yaml` | `fs_*` | None (bundled binary) | Filesystem read/write. Opts into repository and development-tool allow batches. |
 | `plans.yaml` | `plans_*` | None (bundled binary) | NATS-backed plan/task tracking using canonical `cid:plan:` URLs. |

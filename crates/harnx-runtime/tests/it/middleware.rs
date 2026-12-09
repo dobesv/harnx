@@ -8,6 +8,8 @@ mod diagnostics;
 mod documentation;
 mod fetch;
 mod fixture;
+mod github_attribution;
+mod github_mcp_attribution;
 mod interact;
 mod interaction_harness;
 mod model;
@@ -19,6 +21,7 @@ mod shipped;
 mod timing;
 
 use fixture::*;
+use harnx_core::model::Model;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -51,6 +54,42 @@ respond(r)
     let result = fixture.eval(json!({"value": "original"})).await.unwrap();
     assert_eq!(result.output["value"], "changed-wrapped");
     assert_eq!(fixture.calls()[0].1["value"], "changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn middleware_tool_input_exposes_model_in_both_languages() {
+    let scripts = [
+        bash(
+            r#"respond "$(tool_input | jq '{is_error: false, output: {model: .model, has_model: has("model")}}')""#,
+        ),
+        python(
+            r#"
+i = tool_input()
+respond({"is_error": False, "output": {"model": i["model"], "has_model": "model" in i}})
+"#,
+        ),
+    ];
+    for entry in scripts {
+        // Configured model: `client:model` ID.
+        let config = config(vec![entry.clone()]);
+        config
+            .write()
+            .agent
+            .as_mut()
+            .unwrap()
+            .set_model(Model::new("test", "model-a"));
+        let fixture = Fixture::with_config(config).await;
+        let result = fixture.eval(json!({})).await.unwrap();
+        assert_eq!(result.output["model"], "test:model-a");
+        assert_eq!(result.output["has_model"], true);
+        assert!(fixture.calls().is_empty());
+
+        // No model configured: key is present and null.
+        let fixture = Fixture::new(vec![entry]).await;
+        let result = fixture.eval(json!({})).await.unwrap();
+        assert!(result.output["model"].is_null());
+        assert_eq!(result.output["has_model"], true);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -31,7 +31,9 @@ pub use agents::LoadedAgent;
 pub use layout::{discover, discover_sources, ConfigLayout, ConfigSources, PackageLayout};
 pub use report::{Code, Finding, Report, Severity, Summary};
 pub use settings::{AllowRule, CheckSettings};
-pub use tool_listing::{list_servers, server_key, ServerListing, KNOWN_TOOLSET_NAMES};
+pub use tool_listing::{
+    configured_names, list_servers, server_key, ServerListing, KNOWN_TOOLSET_NAMES,
+};
 pub use tool_refs::{collect_tool_refs, ToolRef};
 pub use unknown_keys::{check_files, parse_client, parse_yaml, unknown_key_findings};
 

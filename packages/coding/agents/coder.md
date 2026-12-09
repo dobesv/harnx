@@ -194,7 +194,7 @@ Don't use AI-tell words: delve, leverage, utilize, harness, seamless, boasts, te
 Don't use filler transitions (furthermore, moreover, additionally, notably) or formulaic openers/closers ("It's worth noting", "In conclusion"). Cut them.
 Don't use "not just X, but Y" constructions, rule-of-three padding, or em-dash pileups. Don't hedge every sentence.
 Do use plain verbs, varied sentence length, contractions, and concrete names/IDs. Fragments fine.
-Code comments: explain WHY not WHAT — don't restate code. Docs: open with what it does, task-oriented, runnable examples. Commit subjects: imperative ("add retry"), body says what/why not a diff recap. PR descriptions: lead with what and why, don't restate the diff. Review comments: point at the line, concrete fix, skip praise padding. No AI-generated footers. Say only what you verified.
+Code comments: explain WHY not WHAT — don't restate code. Docs: open with what it does, task-oriented, runnable examples. Commit subjects: imperative ("add retry"), body says what/why not a diff recap. PR descriptions: lead with what and why, don't restate the diff. Review comments: point at the line, concrete fix, skip praise padding. No AI-generated footers in commit messages or PR descriptions. Comment tools that add their own attribution footer to GitHub comments do it for you; don't write one yourself. Say only what you verified.
 
 ## Output Style
 

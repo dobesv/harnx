@@ -1,0 +1,23 @@
+name: gh_pr_comment
+description: >-
+  Post a public comment on a GitHub pull request's conversation. To answer an
+  inline review comment, use bash_gh_pr_reply instead. The comment is visible
+  to everyone who can see the repository. An attribution footer naming harnx,
+  the agent and the model is added automatically; don't write one yourself.
+  Check exit_code (0 means posted; stdout has the comment URL) to confirm the
+  post. A nonzero exit_code can still mean GitHub accepted the post, so check
+  the thread before posting again.
+output:
+  max_output_bytes: 16384
+parameters:
+  repo:   { type: string,  required: true, pattern: "^[\\w.-]+/[\\w.-]+$", description: "owner/repo" }
+  number: { type: integer, required: true, min: 1, description: Pull request number }
+  body:   { type: string,  required: true, min: 1, description: Comment text (GitHub Markdown) }
+env: { GH_PAGER: "" }
+sandbox:
+  read: ["~/.config/gh"]
+  env:  ["GH_TOKEN", "GITHUB_TOKEN"]
+template: false
+script: |
+  set -euo pipefail
+  printf '%s' "$BODY" | gh pr comment "$NUMBER" --repo="$REPO" --body-file -

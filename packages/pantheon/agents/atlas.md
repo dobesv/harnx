@@ -19,6 +19,9 @@ use_tools:
 - sandbox_status
 - sandbox_release
 - bash_wait_for_pr_stable
+- bash_gh_issue_comment
+- bash_gh_pr_comment
+- bash_gh_pr_reply
 - fs_read
 - fs_ls
 - fs_grep

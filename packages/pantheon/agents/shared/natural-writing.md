@@ -18,3 +18,5 @@ explaining to a colleague: plain, direct and specific.
   file-by-file recap, with no AI attribution footers. Pull request descriptions lead with what
   and why and state only the testing actually done. Review comments name the line, the problem
   and a fix or question, without praise padding.
+- GitHub comments posted through the provided comment tools (such as `bash_gh_pr_comment`)
+  get an attribution footer added automatically. Never write one yourself.

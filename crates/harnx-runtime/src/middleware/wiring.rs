@@ -44,6 +44,7 @@ fn resolve(config: &Config, package: Option<&str>) -> Result<Chain> {
             .session
             .as_ref()
             .map(|session| session.id().to_string()),
+        model: config.current_model_id(),
         session_storage_key: config
             .session
             .as_ref()

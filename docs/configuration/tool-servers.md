@@ -21,6 +21,12 @@ for setup; ready-made server configs are in
 [`example_config/tool_servers/jira-oauth.yaml`](../../example_config/tool_servers/jira-oauth.yaml),
 [`github-token.yaml`](../../example_config/tool_servers/github-token.yaml) and
 [`pendo-token.yaml`](../../example_config/tool_servers/pendo-token.yaml).
+`github-token.yaml` also carries a `github-mcp-attribution` middleware (script
+in `example_config/tool_servers/middleware/`) that appends an attribution footer
+to GitHub comment, reply and review bodies posted through the server; see
+[GitHub comment attribution footer](../middleware/github-attribution.md). Copy
+the script along with the YAML: it's read when tool servers load, even while the
+server is disabled.
 
 ### Remote MCP Servers (`harnx-mcp-remote`)
 

@@ -252,6 +252,15 @@ suggesting `--oauth-client-id` or `--auth-methods token`.
 
 See [`example_config/tool_servers/github-token.yaml`](../example_config/tool_servers/github-token.yaml).
 
+The example also declares a `github-mcp-attribution` middleware that appends an
+attribution footer to comments, replies and review bodies posted through the
+`github_*` comment tools; see
+[GitHub comment attribution footer](middleware/github-attribution.md). Its
+script, `example_config/tool_servers/middleware/github-mcp-attribution.py`, is
+read when tool servers load, even while the server is disabled. Copy it to
+`tool_servers/middleware/` next to your copy of `github-token.yaml`, or the
+tool-server configuration fails to load. Delete the entry to opt out.
+
 ### Pendo-style API keys — a custom header with no scheme
 
 Integration keys that go in a custom header with no scheme:

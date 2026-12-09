@@ -155,13 +155,13 @@ be configured, so each `next` dispatch fires middleware only.
 ## Example tests and timing
 
 `crates/harnx-runtime/tests/it/middleware/documentation.rs` reads the fenced
-examples across the [Tool Middleware](../middleware-guide.md) topic pages
-(`docs/middleware/*.md`) verbatim and executes every Bash/Python script, including the YAML script.
-It also uncomments and executes the middleware example in
-`example_config/config.yaml`, which must match the first example in
+examples across the [Tool Middleware](../middleware-guide.md) chapters listed
+in its `GUIDE` constant (all `docs/middleware/*.md` pages except
+`github-attribution.md`) verbatim and executes every Bash/Python script,
+including the YAML script. It also uncomments and executes the middleware
+example in `example_config/config.yaml`, which must match the first example in
 `docs/middleware/configuration.md`. `documentation.rs` indexes the fenced
-blocks across `docs/middleware/*.md` by position in fixed chapter order. The
-tests use echo tools instead of launching a shell on the host. Existing
+blocks across `GUIDE` by position in fixed chapter order. The tests use echo tools instead of launching a shell on the host. Existing
 middleware integration tests cover nesting, refs, helper allowlists and both
 error policies.
 

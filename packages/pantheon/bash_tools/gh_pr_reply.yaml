@@ -1,0 +1,37 @@
+name: gh_pr_reply
+description: >-
+  Post a public reply to an inline review comment on a GitHub pull request.
+  comment_id is the numeric REST ID of the review comment being answered (the
+  number in a discussion_r<id> link), not a GraphQL thread ID; any comment in
+  the thread works, and the reply goes to the end of that thread. The reply is
+  visible to everyone who can see the repository. An attribution footer naming
+  harnx, the agent and the model is added automatically; don't write one
+  yourself. Check exit_code (0 means posted; stdout has the created comment as
+  JSON) to confirm the post. A nonzero exit_code can still mean GitHub
+  accepted the post, so check the thread before posting again.
+output:
+  max_output_bytes: 16384
+parameters:
+  repo:       { type: string,  required: true, pattern: "^[\\w.-]+/[\\w.-]+$", description: "owner/repo" }
+  number:     { type: integer, required: true, min: 1, description: Pull request number }
+  comment_id: { type: integer, required: true, min: 1, description: Numeric ID of the inline review comment to reply to }
+  body:       { type: string,  required: true, min: 1, description: Reply text (GitHub Markdown) }
+env: { GH_PAGER: "" }
+sandbox:
+  read: ["~/.config/gh"]
+  env:  ["GH_TOKEN", "GITHUB_TOKEN"]
+template: false
+script: |
+  set -euo pipefail
+  # GitHub only accepts replies to the first comment of a review thread, so
+  # resolve a reply's ID to its thread root first (gh's built-in --jq; no
+  # host jq needed).
+  root=$(gh api "repos/$REPO/pulls/comments/$COMMENT_ID" --jq '.in_reply_to_id // .id')
+  if ! [[ "$root" =~ ^[0-9]+$ ]]; then
+    echo "could not resolve review comment $COMMENT_ID to its thread (got '$root')" >&2
+    exit 1
+  fi
+  # Keep the body out of gh's arguments by passing it through stdin.
+  # `-F key=@-` sends those bytes as a JSON string, unchanged: no trimming and no
+  # number/boolean coercion.
+  printf '%s' "$BODY" | gh api --method POST "repos/$REPO/pulls/$NUMBER/comments/$root/replies" -F body=@-

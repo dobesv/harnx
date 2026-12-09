@@ -83,7 +83,13 @@ fn shipped_config(root: &Path, package: &str) -> Result<Config> {
             ]);
         }
     }
-    assert_eq!(config.resolved_middleware()?.entries.len(), 1);
+    let names: Vec<_> = config
+        .resolved_middleware()?
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["proxy-auth", "github-attribution"]);
     Ok(config)
 }
 
