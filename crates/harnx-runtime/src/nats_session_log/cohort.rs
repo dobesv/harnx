@@ -7,7 +7,7 @@
 //! session's tail.
 
 use super::location::LogLocation;
-use super::{deserialize_entry, is_stream_not_found, READ_TIMEOUT};
+use super::{deserialize_entry, is_stream_not_found, LogEnded, LogEndedError, READ_TIMEOUT};
 use crate::nats_admin::stream_missing;
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, Context as _, Result};
@@ -31,7 +31,11 @@ mod append;
 /// Reading entries by number: one entry, a range, or everything after one.
 mod read;
 
+/// Deleting a session's entries from the shared stream.
+mod purge;
+
 pub(super) use append::append;
+pub(crate) use purge::purge_cohort_log;
 #[cfg(test)]
 pub(super) use read::{entries, latest_through};
 pub(super) use read::{entries_after, entry, latest, wait_for_entry, walk, Latest, Walked};
@@ -314,7 +318,10 @@ pub(super) fn of_another_incarnation(ours: &str, message_id: Option<&str>) -> bo
     message_id.is_some_and(|id| !id.starts_with(ours))
 }
 
-/// What every read and append of a closed location answers.
+/// What every read and append of a deleted session answers.
 pub(super) fn deleted(storage_key: &str) -> anyhow::Error {
-    anyhow!("The transcript of session '{storage_key}' was deleted")
+    anyhow::Error::new(LogEndedError {
+        storage_key: storage_key.to_owned(),
+        ended: LogEnded::Deleted,
+    })
 }

@@ -14,7 +14,7 @@ use harnx_runtime::{
 const AGENT: &str = "agent";
 
 struct Cohort {
-    _server: NatsServerHandle,
+    server: NatsServerHandle,
     client: async_nats::Client,
     js: async_nats::jetstream::Context,
     store: SessionMetadataStore,
@@ -74,7 +74,7 @@ impl Cohort {
         store.create(&metadata).await?;
         let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
         Ok(Self {
-            _server: server,
+            server,
             client,
             js,
             store,
@@ -451,6 +451,75 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
         Err(error) => error,
     };
     assert!(identity_lost(&error), "{error:#}");
+    Ok(())
+}
+
+/// Deleting a cohort session closes its record's location, purges its prefix
+/// and then purges the record. A cut captured before the deletion loses its
+/// identity at the close and stays lost once the record is gone: a read never
+/// answers with an empty log as if the session were still there.
+#[tokio::test]
+async fn nats_observer_cohort_loses_identity_when_the_session_is_deleted() -> Result<()> {
+    let fixture = Cohort::new().await?;
+    fixture.append("one").await?;
+    let mut reader = fixture.reader();
+    let cut = reader.capture_cut().await?;
+    assert_eq!(cut.upper_sequence(), 1);
+
+    async fn assert_identity_lost(
+        reader: &DurableObserver,
+        cut: &ObserverCut,
+        when: &str,
+    ) -> Result<()> {
+        let errors = [
+            ("capture_cut", reader.clone().capture_cut().await.err()),
+            ("read_window", cut.read_window(0).await.err()),
+            ("read_entry", cut.read_entry(1).await.err()),
+            ("validate", cut.validate().await.err()),
+            (
+                "refresh_identity",
+                reader.clone().refresh_identity().await.err(),
+            ),
+        ];
+        for (call, error) in errors {
+            let error = error.with_context(|| format!("{call} succeeded {when}"))?;
+            assert!(identity_lost(&error), "{call} {when}: {error:#}");
+        }
+        Ok(())
+    }
+
+    let mut closed = fixture.location.clone();
+    closed.closed = true;
+    fixture.put_location(&closed).await?;
+    assert_identity_lost(&reader, &cut, "with the record's location closed").await?;
+    fixture.put_location(&fixture.location).await?;
+    cut.validate()
+        .await
+        .context("the cut is valid again once the location reopens")?;
+
+    let config = crate::worker::local_nats_config(crate::worker::NatsServerSpec {
+        name: "local",
+        url: fixture.server.url(),
+        token: None,
+    });
+    let deleted = harnx_runtime::nats_admin::delete_remote_session(
+        &config,
+        "local",
+        AGENT,
+        &fixture.metadata.session_id,
+    )
+    .await?;
+    assert!(deleted.stream_deleted, "the prefix's entry was purged");
+    assert_eq!(
+        deleted.canonical_metadata,
+        harnx_runtime::nats_admin::CanonicalMetadataPurge::Purged
+    );
+    assert!(fixture
+        .store
+        .get(&fixture.metadata.storage_key())
+        .await?
+        .is_none());
+    assert_identity_lost(&reader, &cut, "after the session was deleted").await?;
     Ok(())
 }
 

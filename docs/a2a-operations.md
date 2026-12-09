@@ -148,8 +148,11 @@ projection or outbox work. An expired A2A lease alone isn't proof of safe deleti
 Periodic GC skips such work even when the worker execution lease has disappeared.
 
 After fencing (capturing the canonical metadata revision and purging `sessions/<key>/a2a/context`),
-deletion removes the transcript stream (first on normal deletion and retention GC; last on orphan-stream GC),
-worker lease, invocation journal, non-canonical session-prefix keys, private interaction checkpoints,
+deletion closes a cohort session's log location in its record. The close waits for the fence, so a
+refused deletion leaves the session usable. Deletion then removes the transcript (first on normal
+deletion and retention GC; last on orphan-stream GC): the session's `SESSION_` stream, or a cohort
+session's entries under its prefix of the shared stream. It also removes the worker lease,
+invocation journal, non-canonical session-prefix keys, private interaction checkpoints,
 media/plan blobs, task event subject, first-message winner, recovery registry, and scoped lease,
 then purges the canonical `sessions/<key>/meta` record last. Registry goes last among A2A keys (and
 canonical metadata last overall) so partial cleanup keeps the session owner and

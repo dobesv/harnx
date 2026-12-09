@@ -141,17 +141,37 @@ sequence it delivered, or from the start of the filter when it has delivered
 nothing, whatever start it was configured with. The error is not typed, and
 the caller decides where to follow from next.
 
-A follower that is already open does not end when its session is deleted and
-created again: its prefix goes quiet and it delivers nothing until its
-consumer ends for another reason. The worker's session watcher
-(`nats_worker/session_watcher.rs`) opens a new follower from its cursor 250 ms
-after any end. A follower opened from an entry number alone opens on whatever
-prefix the record names by then, so a follower opened after a re-creation
-lands on the new incarnation's prefix. The watcher's attempts fail until the
-new log reaches its cursor, and it then resumes inside the new log and misses
-that log's earlier entries. A watcher that must survive a session being
-deleted and created again during its turn needs the incarnation carried with
-its cursor. Nothing deletes a cohort log yet.
+A follower that is already open does not end when its cohort session is
+deleted, or deleted and created again. The deletion purges the session's
+prefix but leaves the shared stream, so the consumer stays alive; it just
+delivers nothing more until it ends for another reason, such as a broker
+hiccup or a missed heartbeat. A legacy session's follower does end, because
+deleting its stream deletes the consumer.
+
+An entry number means nothing in another log, so `follow_after` takes
+`same_as`, the `FollowedLog` an earlier follower of the same cursor was on
+(`Follower::log`): the session's own stream, or one cohort incarnation. With
+it, the follower opens only that log. If the session was deleted it fails with
+`LogEndedError` and `LogEnded::Deleted`; if it was deleted and created again,
+in another incarnation or the other layout, with `LogEnded::CreatedAgain`.
+When `same_as` is a cohort log, the record is read fresh whatever the cache
+says, since a cache that lost the session would answer legacy and turn the
+deletion into a stream-not-found error. A legacy session whose stream is
+missing fails with stream-not-found, as it does without `same_as`: its record
+can't tell a deleted session from one whose stream is not there yet. Without
+`same_as`, the follower opens whatever log the session has now, and fails with
+`LogEnded::Deleted` when the session is gone and this process knew it as a
+cohort one (see [sessions](sessions.md#deleting-a-cohort-session)).
+
+The worker's session watcher (`nats_worker/session_watcher.rs`) opens a new
+follower from its cursor 250 ms after any end, passing the log its first
+follower was on. When its first open, or a reopen, fails with `LogEndedError`,
+the watcher logs one info line and ends. So a deleted cohort session's watcher
+ends at its first open or reopen after the deletion, not at the deletion itself;
+until then it sees nothing more. A legacy session's watcher, or one in a process
+that never knew the session as cohort, keeps retrying stream-not-found every 250
+ms. Either way the turn ends through lease loss, since the cascade deletes the
+session's lease, and the watcher is stopped with the turn's other tasks.
 
 An ordered push consumer still needs a deliver subject of its own: one built
 from `OrderedConfig::default()` has none, and the server refuses it for

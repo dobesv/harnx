@@ -8,7 +8,7 @@ pub struct DeleteArgs {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum DeleteSubcommands {
-    /// Delete a remote NATS session log stream + lease key
+    /// Delete a remote NATS session: its log, lease, metadata and attachments
     Session(DeleteSessionArgs),
     /// Delete remote NATS sessions whose stream has no session metadata and
     /// has not been written for the grace period, after re-checking every

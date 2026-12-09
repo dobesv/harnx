@@ -55,6 +55,7 @@ pub use run_limits::{
     ParentInvocationLink, RunIdentity, RunLimitsError, RunLimitsPolicySource, RunLimitsRecord,
 };
 pub(crate) use session_log::recorded_session_log_location;
+pub(crate) use session_log::{recorded_log_to_close, RecordedLog};
 pub use session_log::{session_log_location, SESSION_LOG_NAMESPACE};
 pub use session_properties::{
     property_definition, session_properties, user_principals, Inheritance, PropertyAssignment,

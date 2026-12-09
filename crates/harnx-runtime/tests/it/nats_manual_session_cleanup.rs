@@ -5,26 +5,30 @@
 //! never sleeps.
 use crate::common::spawn_nats_server;
 
+mod entry_after_fence;
 mod guarded_entry;
 mod lease_loss;
 
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::stream;
 use chrono::{TimeZone, Utc};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryStreamExt};
+use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::require_nextest;
+use harnx_core::session::SessionLogEntry;
 use harnx_runtime::config::{Config, NatsServerConfig};
 use harnx_runtime::manual_session_cleanup::{
-    run_manual_cleanup_with, CleanupTestHook, ManualCleanupOptions, ManualCleanupOverrides,
-    SessionCleanupStatus,
+    run_manual_cleanup_with, run_manual_expired_session_cleanup, CleanupTestHook,
+    ManualCleanupOptions, ManualCleanupOverrides, SessionCleanupStatus,
 };
 use harnx_runtime::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
-use harnx_runtime::nats_session_log::stream_name_for_session;
+use harnx_runtime::nats_session_log::{stream_name_for_session, NatsSessionLog};
 use harnx_runtime::nats_session_metadata::{
-    activity_key, metadata_key, SessionActivity, SessionAgentSource, SessionInitializer,
-    SessionMetadata, SessionMetadataStore,
+    activity_key, metadata_key, session_log_location, SessionActivity, SessionAgentSource,
+    SessionInitializer, SessionMetadata, SessionMetadataStore,
 };
 use harnx_runtime::remote_session_cleanup::{acquire_session_gc_lease, GC_LAST_RUN_EPOCH_HOUR_KEY};
+use harnx_runtime::session_log_layout::SessionLogLayout;
 use std::sync::Arc;
 
 /// A seeded stale session: metadata, a stale activity record and (optionally)
@@ -327,6 +331,72 @@ async fn deletes_stale_keeps_fresh_and_leases_and_leaves_orphans_and_marker_alon
     assert!(stream_exists(&jetstream, &orphan_stream).await);
     assert!(!marker_present(&config).await?);
     lease.release().await?;
+    Ok(())
+}
+
+/// A stale cohort session goes the way a legacy one does: deleted and
+/// counted, its entries purged from the cohort stream, which stays, and no
+/// stream of its own made on the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletes_a_stale_cohort_session_like_a_legacy_one() -> Result<()> {
+    let Some((_server, config, jetstream)) = local_broker().await? else {
+        return Ok(());
+    };
+    let metadata = SessionMetadata::new(
+        "manual-cohort",
+        SessionInitializer::named("gc-agent", Default::default())
+            .with_log_layout(SessionLogLayout::Cohort)?,
+    );
+    let location = session_log_location(&metadata)?.context("a cohort location")?;
+    let stale = seed_session_record(&jetstream, metadata, 1, false).await?;
+    jetstream
+        .get_or_create_stream(location.stream_config(1)?)
+        .await?;
+    NatsSessionLog::new(jetstream.clone(), &stale.storage_key)
+        .append_event_async(&SessionLogEntry::Message {
+            id: None,
+            role: MessageRole::User,
+            content: MessageContent::Text("stale".to_string()),
+            timestamp: None,
+            fence_token: None,
+        })
+        .await?;
+    // The entry is under the cohort prefix and in no stream of the session's
+    // own, so the deletion below can only have purged it from there.
+    let cohort = jetstream.get_stream(&location.stream).await?;
+    let held = cohort
+        .info_with_subjects(location.entries_filter())
+        .await?
+        .try_fold(0, |total, (_, count)| async move { Ok(total + count) })
+        .await?;
+    assert_eq!(held, 1, "the entry is under the cohort prefix");
+    assert!(!stream_exists(&jetstream, &stale.stream_name).await);
+
+    let outcome =
+        run_manual_expired_session_cleanup(&config, "local", cleanup_options(1, 100, false))
+            .await?;
+
+    assert!(!outcome.failed, "clean pass: {outcome:?}");
+    let report = &outcome.report;
+    assert_eq!(
+        (
+            report.scanned,
+            report.attempted,
+            report.deleted,
+            report.errors
+        ),
+        (1, 1, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(report.sessions[0].status, SessionCleanupStatus::Deleted);
+    assert!(stale
+        .metadata_store
+        .get(&stale.storage_key)
+        .await?
+        .is_none());
+    let mut subjects = cohort.info_with_subjects(location.entries_filter()).await?;
+    assert!(subjects.try_next().await?.is_none(), "the prefix is empty");
+    assert!(!stream_exists(&jetstream, &stale.stream_name).await);
     Ok(())
 }
 

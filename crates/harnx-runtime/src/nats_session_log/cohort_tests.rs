@@ -278,10 +278,11 @@ async fn open_existing_handle_writes_a_first_entry_into_an_existing_stream() {
 
 /// A session deleted without being created again: its prefix is purged and
 /// its record removed. A handle that only opens logs, appending after an
-/// entry the cached location no longer holds, re-reads the record, finds a
-/// legacy session with no stream and must not make one.
+/// entry the cached location no longer holds, re-reads the record and finds
+/// none. This process knew the session as cohort, so the append fails as
+/// deleted, and no stream is made for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fenced_append_to_a_deleted_session_finds_no_stream() {
+async fn a_fenced_append_to_a_deleted_session_fails_as_deleted() {
     let Some((_server, js)) = broker().await else {
         return;
     };
@@ -302,7 +303,7 @@ async fn a_fenced_append_to_a_deleted_session_finds_no_stream() {
         }
         Err(error) => error,
     };
-    assert!(is_stream_not_found(&error), "{error:?}");
+    assert!(log_ended(&error), "{error:?}");
     assert!(js.get_stream(stream_name_for_session(&key)).await.is_err());
 }
 
@@ -494,7 +495,7 @@ async fn two_incarnations_of_a_session_do_not_see_each_other() {
     let page = log.load_window_async(None, None).await.unwrap();
     assert_eq!(page.entries, vec![(1, user("new 1"))]);
     assert_eq!(log.load_entry_async(2).await.unwrap(), None);
-    let mut follower = log.follow_after(&js.client(), 0).await.unwrap();
+    let mut follower = log.follow_after(&js.client(), 0, None).await.unwrap();
     assert_eq!(next_entry(&mut follower).await, (1, user("new 1")));
     let next = tokio::time::timeout(NOTHING_WITHIN, follower.next()).await;
     assert!(
@@ -579,4 +580,57 @@ async fn concurrent_writers_on_a_replicated_stream_produce_dense_numbers() {
     assert_eq!(numbers, (2..=total).collect::<Vec<u64>>());
     let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id);
     assert_eq!(log.load_events_async().await.unwrap().len() as u64, total);
+}
+
+/// Deleting one session's log removes only the entries under its prefix:
+/// another session's in the same stream and another incarnation of the same
+/// session stay, and so does the stream they share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purging_a_log_removes_only_its_prefix() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (a, b) = two_sessions(&js).await;
+    for text in ["1", "2", "3"] {
+        a.append_event_async(&user(text)).await.unwrap();
+        b.append_event_async(&user(text)).await.unwrap();
+    }
+    let purged = location_of(&js, &a).await;
+    let again = another_incarnation(&purged);
+    store_entries(&js, &again, 1, 3).await;
+
+    assert_eq!(purge_cohort_log(&js, &purged).await.unwrap(), 3);
+
+    assert!(raw_tail(&js, &purged).await.is_none());
+    assert_eq!(b.load_events_async().await.unwrap().len(), 3);
+    let kept = cohort::entries_after(&js, &again, 0)
+        .await
+        .unwrap()
+        .expect("the other incarnation keeps its entries");
+    assert_eq!(kept.len(), 3);
+    assert_eq!(stream_messages(&js, &purged).await, 6);
+}
+
+/// A purge is safe to repeat, and a log whose stream was never created has
+/// nothing to remove: the stream is not created for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purging_a_log_twice_or_in_a_missing_stream_removes_nothing() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let location = log_with_entries(&js, 3).await;
+    assert_eq!(purge_cohort_log(&js, &location).await.unwrap(), 3);
+    assert_eq!(purge_cohort_log(&js, &location).await.unwrap(), 0);
+
+    let never_created =
+        CohortLocation::mint(Some("never/created"), &new_id(), chrono::Utc::now()).unwrap();
+    assert_eq!(purge_cohort_log(&js, &never_created).await.unwrap(), 0);
+    let error = js
+        .get_stream(&never_created.stream)
+        .await
+        .expect_err("a purge creates no stream");
+    assert!(
+        crate::nats_admin::stream_missing(&error.kind()),
+        "{error:?}"
+    );
 }

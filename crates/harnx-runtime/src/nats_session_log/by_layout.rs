@@ -213,7 +213,7 @@ impl NatsSessionLog {
         }
         match resolve(&self.jetstream, &self.session_id, Freshness::Fresh).await? {
             LogLocation::Legacy => {
-                let stream = self.jetstream.get_stream(&self.stream_name).await?;
+                let stream = self.required_own_stream().await?;
                 self.legacy_latest_required(stream).await
             }
             LogLocation::Cohort(fresh) => off_stack(|| self.required_cohort_read(&fresh)).await,
@@ -222,7 +222,8 @@ impl NatsSessionLog {
 
     /// A required read of the session's own stream. A missing stream is
     /// checked against a fresh read of the metadata; while the record still
-    /// says legacy, it is the error it always was.
+    /// says legacy, it is the error it always was, unless this process knew
+    /// the session as cohort: then its transcript was deleted.
     async fn required_legacy_read(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
         match self.jetstream.get_stream(&self.stream_name).await {
             Ok(stream) => self.legacy_latest_required(stream).await,
@@ -231,7 +232,7 @@ impl NatsSessionLog {
                     LogLocation::Cohort(fresh) => {
                         off_stack(|| self.required_cohort_read(&fresh)).await
                     }
-                    LogLocation::Legacy => Err(error.into()),
+                    LogLocation::Legacy => Err(self.missing_own_stream(error)),
                 }
             }
             Err(error) => Err(error.into()),
@@ -299,7 +300,7 @@ impl NatsSessionLog {
             };
             match recorded {
                 LogLocation::Legacy => {
-                    let stream = self.jetstream.get_stream(&self.stream_name).await?;
+                    let stream = self.required_own_stream().await?;
                     return self.legacy_latest_required(stream).await;
                 }
                 LogLocation::Cohort(now) => at = now,

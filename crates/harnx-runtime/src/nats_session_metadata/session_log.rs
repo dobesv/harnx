@@ -8,6 +8,7 @@
 use super::{SessionAgentSource, SessionMetadata};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +43,66 @@ pub(crate) fn recorded_session_log_location(
     record: &[u8],
     storage_key: &str,
 ) -> Result<Option<CohortLocation>> {
+    location_in_record(&parse_record(record)?, storage_key)
+}
+
+/// The location a stored record names, and the record with that location
+/// closed, to write in its place.
+pub(crate) struct RecordedLog {
+    /// The location as stored, `closed` included.
+    pub location: CohortLocation,
+    /// The stored record with the location marked closed; `None` when it
+    /// already was.
+    pub closed_record: Option<Bytes>,
+}
+
+/// The location [`recorded_session_log_location`] reads from `record`, and
+/// the record with only that location's `closed` set: fields this release
+/// does not know, inside the location or out, are written back as they
+/// were, so closing a location never drops what a newer release stored.
+/// `Ok(None)` for a legacy record; errors as
+/// [`recorded_session_log_location`] does.
+pub(crate) fn recorded_log_to_close(
+    record: &[u8],
+    storage_key: &str,
+) -> Result<Option<RecordedLog>> {
+    let mut stored = parse_record(record)?;
+    let Some(location) = location_in_record(&stored, storage_key)? else {
+        return Ok(None);
+    };
+    if location.closed {
+        return Ok(Some(RecordedLog {
+            location,
+            closed_record: None,
+        }));
+    }
+    // `decode_location` has already refused a location that is not an
+    // object; the check stays so a change there can't make this panic.
+    let recorded = stored
+        .get_mut("extensions")
+        .and_then(|extensions| extensions.get_mut(SESSION_LOG_NAMESPACE))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow!("the recorded session log location is not a JSON object"))?;
+    recorded.insert("closed".into(), Value::Bool(true));
+    let closed_record = serde_json::to_vec(&stored).context("encode the closed session record")?;
+    Ok(Some(RecordedLog {
+        location,
+        closed_record: Some(closed_record.into()),
+    }))
+}
+
+/// A stored record, which must be a JSON object: a derived struct decoder
+/// also accepts a JSON array, field by position.
+fn parse_record(record: &[u8]) -> Result<Value> {
+    let record: Value = serde_json::from_slice(record).context(DECODE_RECORD)?;
+    if !record.is_object() {
+        return Err(anyhow!("a session metadata record is a JSON object")).context(DECODE_RECORD);
+    }
+    Ok(record)
+}
+
+/// [`recorded_session_log_location`] of a record already parsed.
+fn location_in_record(record: &Value, storage_key: &str) -> Result<Option<CohortLocation>> {
     /// The parts of a [`SessionMetadata`] record a location is checked
     /// against; every other field is ignored.
     #[derive(Deserialize)]
@@ -52,11 +113,6 @@ pub(crate) fn recorded_session_log_location(
         agent: Value,
         #[serde(default)]
         created_at: Value,
-    }
-    // A derived struct decoder also accepts a JSON array, field by position.
-    let record: Value = serde_json::from_slice(record).context(DECODE_RECORD)?;
-    if !record.is_object() {
-        return Err(anyhow!("a session metadata record is a JSON object")).context(DECODE_RECORD);
     }
     let stored = StoredRecord::deserialize(record).context(DECODE_RECORD)?;
     let Some(location) = decode_location(stored.extensions.get(SESSION_LOG_NAMESPACE))? else {
@@ -70,11 +126,21 @@ pub(crate) fn recorded_session_log_location(
     Ok(Some(location))
 }
 
+/// The location stored in the namespace, which must be a JSON object: a
+/// derived struct decoder also accepts a JSON array, field by position,
+/// which has no place for a field a later release adds, nor for the flag
+/// that closes the location. Every reader and the deletion cascade decode
+/// it here, so they agree on which locations can be read.
 fn decode_location(value: Option<&Value>) -> Result<Option<CohortLocation>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    CohortLocation::deserialize(value)
+    let decoded = if value.is_object() {
+        CohortLocation::deserialize(value).map_err(anyhow::Error::from)
+    } else {
+        Err(anyhow!("a session log location is a JSON object"))
+    };
+    decoded
         .map(Some)
         .context("decode dev.harnx.session_log extension")
 }
@@ -214,6 +280,130 @@ mod tests {
             recorded_session_log_location(&stored, &m.storage_key()).unwrap(),
             session_log_location(&m).unwrap()
         );
+    }
+
+    /// `m` as stored, with a top-level field and a location field this
+    /// release does not know.
+    fn stored_with_unknown_fields(m: &SessionMetadata) -> Value {
+        let mut stored = serde_json::to_value(m).unwrap();
+        stored["future"] = serde_json::json!({"a": 1});
+        stored["extensions"][SESSION_LOG_NAMESPACE]["later"] = "x".into();
+        stored
+    }
+
+    #[test]
+    fn a_recorded_location_is_closed_and_nothing_else_changes() {
+        let m = cohort_metadata();
+        let key = m.storage_key();
+        let stored = stored_with_unknown_fields(&m);
+        let record = serde_json::to_vec(&stored).unwrap();
+
+        let recorded = recorded_log_to_close(&record, &key).unwrap().unwrap();
+        assert!(!recorded.location.closed);
+        assert_eq!(
+            recorded.location,
+            session_log_location(&m).unwrap().unwrap()
+        );
+
+        let closed = recorded.closed_record.expect("an open location is closed");
+        let mut expected = stored.clone();
+        expected["extensions"][SESSION_LOG_NAMESPACE]["closed"] = true.into();
+        let written: Value = serde_json::from_slice(&closed).unwrap();
+        assert_eq!(written, expected);
+        // Map equality ignores order; the serialized text does not.
+        assert_eq!(written.to_string(), expected.to_string());
+
+        let reread = recorded_session_log_location(&closed, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reread,
+            CohortLocation {
+                closed: true,
+                ..recorded.location
+            }
+        );
+    }
+
+    #[test]
+    fn a_closed_record_is_not_written_again() {
+        let m = cohort_metadata();
+        let key = m.storage_key();
+        let record = serde_json::to_vec(&stored_with_unknown_fields(&m)).unwrap();
+        let closed = recorded_log_to_close(&record, &key)
+            .unwrap()
+            .unwrap()
+            .closed_record
+            .unwrap();
+
+        let again = recorded_log_to_close(&closed, &key).unwrap().unwrap();
+        assert!(again.closed_record.is_none());
+        assert!(again.location.closed);
+    }
+
+    #[test]
+    fn a_legacy_record_has_no_log_to_close() {
+        let legacy =
+            SessionMetadata::new("s1", SessionInitializer::named("alpha", Default::default()));
+        let record = serde_json::to_vec(&legacy).unwrap();
+        assert!(recorded_log_to_close(&record, &legacy.storage_key())
+            .unwrap()
+            .is_none());
+        assert!(recorded_log_to_close(b"{}", "k").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_location_that_cannot_be_read_is_an_error() {
+        let m = cohort_metadata();
+        let key = m.storage_key();
+        assert!(recorded_log_to_close(b"[]", &key).is_err());
+
+        let mut string_location = m.clone();
+        string_location
+            .extensions
+            .insert(SESSION_LOG_NAMESPACE.into(), serde_json::json!("x"));
+        let record = serde_json::to_vec(&string_location).unwrap();
+        assert!(recorded_log_to_close(&record, &key).is_err());
+
+        let other =
+            SessionMetadata::new("s2", SessionInitializer::named("alpha", Default::default()));
+        assert_ne!(other.storage_key(), key);
+        let record = serde_json::to_vec(&m).unwrap();
+        assert!(recorded_log_to_close(&record, &other.storage_key()).is_err());
+    }
+
+    /// `m`'s stored record with its location written as a JSON array, field
+    /// by position, which a derived struct decoder would accept.
+    fn stored_with_array_location(m: &SessionMetadata, closed: bool) -> Vec<u8> {
+        let location = session_log_location(m).unwrap().unwrap();
+        let mut stored = serde_json::to_value(m).unwrap();
+        stored["extensions"][SESSION_LOG_NAMESPACE] = serde_json::json!([
+            location.stream,
+            location.prefix,
+            location.incarnation,
+            closed
+        ]);
+        serde_json::to_vec(&stored).unwrap()
+    }
+
+    #[test]
+    fn a_location_written_as_an_array_cannot_be_read() {
+        let m = cohort_metadata();
+        let key = m.storage_key();
+        for closed in [false, true] {
+            let record = stored_with_array_location(&m, closed);
+            let decoded: SessionMetadata = serde_json::from_slice(&record).unwrap();
+            for error in [
+                session_log_location(&decoded).unwrap_err(),
+                recorded_session_log_location(&record, &key).unwrap_err(),
+                recorded_log_to_close(&record, &key).err().unwrap(),
+            ] {
+                assert!(
+                    format!("{error:#}").contains("decode dev.harnx.session_log extension"),
+                    "closed={closed}: {error:#}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::by_layout::off_stack;
 use super::cohort;
 use super::existing::Existing;
 use super::location::{resolve, Freshness, LogLocation};
-use super::NatsSessionLog;
+use super::{LogEnded, LogEndedError, NatsSessionLog};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, Result};
 use async_nats::jetstream::consumer::{
@@ -40,6 +40,26 @@ pub(crate) struct Follower {
     /// Set by a message the follower couldn't number, after which it
     /// delivers nothing more.
     ended: bool,
+}
+
+/// The log a follower is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FollowedLog {
+    /// A legacy session's own stream.
+    Legacy,
+    /// One incarnation of a cohort session's log. The incarnation alone
+    /// identifies it: every location is minted with a fresh one, so two
+    /// locations of a session never share an incarnation, whatever stream
+    /// or prefix they name.
+    Cohort { incarnation: String },
+}
+
+impl FollowedLog {
+    pub(super) fn cohort(location: &CohortLocation) -> Self {
+        Self::Cohort {
+            incarnation: location.incarnation.clone(),
+        }
+    }
 }
 
 /// How a follower numbers the messages its consumer delivers.
@@ -73,34 +93,37 @@ impl NatsSessionLog {
     /// stream sequence it delivered, or from the start of the filter when it
     /// has delivered nothing, whatever start it was configured with.
     ///
-    /// A follower opened again from an entry number follows whatever
-    /// location the record names by then. After the session is created
-    /// again that is the new incarnation's prefix: opening fails while the
-    /// new log is shorter than that number, and once it is not, the
-    /// follower resumes inside the new log and misses its earlier entries.
-    /// A watcher that must survive a re-creation needs the incarnation
-    /// carried with its cursor; nothing deletes a cohort log yet.
+    /// `same_as` is the log an earlier follower of this cursor was on. An
+    /// entry number means nothing in another log, so a follower opened again
+    /// with it opens only that log: where the session was deleted and
+    /// created again since, in another incarnation or the other layout,
+    /// opening fails with [`LogEnded::CreatedAgain`], and where it was
+    /// deleted, with [`LogEnded::Deleted`]. A legacy session whose stream
+    /// is missing fails as it does without `same_as`: its record can't tell
+    /// a deleted session from one whose stream is not there yet. Without
+    /// `same_as`, the follower opens whatever log the session has now.
     pub(crate) async fn follow_after(
         &self,
         client: &async_nats::Client,
         after: u64,
+        same_as: Option<&FollowedLog>,
     ) -> Result<Follower> {
-        off_stack(|| self.follow_where_cached(client, after)).await
+        off_stack(|| self.follow_existing(client, after, same_as)).await
     }
 
-    /// [`Self::follow_after`], from the layout the cache names. A cached
-    /// cohort location is only a hint that the record has one: a follower
-    /// waits on its location for as long as it runs, and a cache entry never
-    /// expires, so the record is read again before the follower opens.
-    async fn follow_where_cached(
+    async fn follow_existing(
         &self,
         client: &async_nats::Client,
         after: u64,
+        same_as: Option<&FollowedLog>,
     ) -> Result<Follower> {
-        let existing = match resolve(&self.jetstream, &self.session_id, Freshness::Cached).await? {
-            LogLocation::Legacy => self.own_stream_or_fresh().await?,
-            LogLocation::Cohort(_) => self.existing_after_fresh_read().await?,
-        };
+        let existing = self.existing_to_follow(same_as).await?;
+        if same_as.is_some_and(|followed| *followed != existing.log()) {
+            return Err(anyhow::Error::new(LogEndedError {
+                storage_key: self.session_id.clone(),
+                ended: LogEnded::CreatedAgain,
+            }));
+        }
         match existing {
             Existing::Legacy(stream) => {
                 let deliver_policy = DeliverPolicy::ByStartSequence {
@@ -118,6 +141,23 @@ impl NatsSessionLog {
             Existing::Cohort(location) => {
                 off_stack(|| self.follow_cohort(client, location, after)).await
             }
+        }
+    }
+
+    /// The log to follow, from the layout the cache names. A cached cohort
+    /// location is only a hint that the record has one: a follower waits on
+    /// its location for as long as it runs, and a cache entry never expires,
+    /// so the record is read again before the follower opens. A follower
+    /// that was on a cohort log reads the record whatever the cache says: a
+    /// cache that lost the session answers legacy, and a missing stream
+    /// would then be a stream-not-found error, not the deletion it is.
+    async fn existing_to_follow(&self, same_as: Option<&FollowedLog>) -> Result<Existing> {
+        if let Some(FollowedLog::Cohort { .. }) = same_as {
+            return self.existing_after_fresh_read().await;
+        }
+        match resolve(&self.jetstream, &self.session_id, Freshness::Cached).await? {
+            LogLocation::Legacy => self.own_stream_or_fresh().await,
+            LogLocation::Cohort(_) => self.existing_after_fresh_read().await,
         }
     }
 
@@ -178,6 +218,14 @@ async fn follow_on<I>(
 }
 
 impl Follower {
+    /// The log this follower is on.
+    pub(crate) fn log(&self) -> FollowedLog {
+        match &self.numbering {
+            Numbering::StreamSequence => FollowedLog::Legacy,
+            Numbering::Subject(location) => FollowedLog::cohort(location),
+        }
+    }
+
     /// The next entry, waiting for one to be appended. An error from the
     /// consumer is passed on; the caller decides whether to follow again.
     /// A message the follower can't take, such as an entry numbered no

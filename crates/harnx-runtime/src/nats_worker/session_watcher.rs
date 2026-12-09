@@ -20,7 +20,10 @@
 //! essentially never does on its own), so a broker hiccup resumes just past
 //! the last entry actually delivered instead of replaying the whole turn's
 //! history. An entry that fails to deserialize is skipped and logged, not
-//! treated as a reason to reconnect.
+//! treated as a reason to reconnect. The log the cursor numbers entries of
+//! is carried with it: a session deleted, or deleted and created again,
+//! while the watcher reconnects ends the watcher, as no entry of another
+//! log can interrupt this turn.
 //!
 //! The Cancel path awaits only the in-flight snapshot before firing the
 //! abort signal; the actual publish fan-out runs on its own detached task so
@@ -32,7 +35,7 @@
 //! triggers execution at the post-turn safe boundary. This mirrors the Cancel
 //! detection but without firing the abort signal.
 
-use crate::nats_session_log::{Followed, NatsSessionLog};
+use crate::nats_session_log::{log_ended, Followed, FollowedLog, NatsSessionLog};
 use crate::nats_tool_provider::{publish_tool_cancel, NatsInFlightCalls};
 use harnx_core::session::SessionLogEntry;
 use parking_lot::Mutex;
@@ -76,7 +79,8 @@ pub(super) struct InterruptNotice {
 
 /// Spawn the per-session watcher task. Runs until aborted by the caller
 /// alongside the session's other per-execution tasks (lease-loss watch,
-/// control listener).
+/// control listener), or until reopening its log finds the session deleted
+/// or created again.
 pub(super) fn spawn_session_watcher(ctx: SessionWatcherCtx) -> tokio::task::JoinHandle<()> {
     // Created before the task starts, so even a watcher aborted before its
     // first poll forgets the session's message marks.
@@ -84,8 +88,16 @@ pub(super) fn spawn_session_watcher(ctx: SessionWatcherCtx) -> tokio::task::Join
     tokio::spawn(async move {
         let _messages = messages;
         let mut cursor = ctx.start_after;
+        let mut followed_log: Option<FollowedLog> = None;
         loop {
-            match watch_from(&ctx, &mut cursor).await {
+            match watch_from(&ctx, &mut cursor, &mut followed_log).await {
+                Err(error) if log_ended(&error) => {
+                    log::info!(
+                        "session watcher stopped: session_id={} error={error:#}",
+                        ctx.session_id
+                    );
+                    return;
+                }
                 Err(error) => log::debug!(
                     "session watcher reconnecting: session_id={} error={error:#}",
                     ctx.session_id
@@ -111,17 +123,25 @@ const WATCH_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis
 
 /// Follow the log from just after entry `*cursor` until the follower errors
 /// (broker hiccup, missed heartbeat, connection loss, an entry numbered no
-/// higher than the last one delivered). A cohort session deleted and created
-/// again does not end it: the follower stays on the old prefix.
+/// higher than the last one delivered). `*followed_log` is the log the cursor
+/// numbers entries of, set by the first follower opened; every later one
+/// opens only that log.
 /// `*cursor` advances as every entry is seen, independent of the `Result`
 /// this returns — a stack local that only escaped via a successful return
 /// would be lost on every real exit here, since those are all `?`, and the
 /// caller would then reconnect from the start of this call and replay
 /// everything already processed (re-snapshotting and re-cancelling a
 /// possibly different in-flight set for a `Cancel` seen twice).
-async fn watch_from(ctx: &SessionWatcherCtx, cursor: &mut u64) -> anyhow::Result<()> {
+async fn watch_from(
+    ctx: &SessionWatcherCtx,
+    cursor: &mut u64,
+    followed_log: &mut Option<FollowedLog>,
+) -> anyhow::Result<()> {
     let log = NatsSessionLog::new(ctx.jetstream.clone(), &ctx.session_id);
-    let mut follower = log.follow_after(&ctx.client, *cursor).await?;
+    let mut follower = log
+        .follow_after(&ctx.client, *cursor, followed_log.as_ref())
+        .await?;
+    followed_log.get_or_insert_with(|| follower.log());
     while let Some(followed) = follower.next().await {
         let Followed { number, payload } = followed?;
         *cursor = number;

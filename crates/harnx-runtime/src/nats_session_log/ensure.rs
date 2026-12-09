@@ -7,8 +7,9 @@
 //! looks before it creates: the session's own stream first, then a fresh
 //! read of the record, so a cohort session never gets a `SESSION_<hash>`
 //! stream and a closed location is refused. Once a deleted session's record
-//! is gone, the record reads as legacy, and the session's own stream is
-//! created as for any legacy session.
+//! is gone, the record reads as legacy. A process that knew the session as
+//! cohort refuses it as deleted; one that never read its record creates the
+//! session's own stream, as for any legacy session.
 
 use super::by_layout::off_stack;
 use super::cohort;

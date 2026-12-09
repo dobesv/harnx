@@ -3,6 +3,7 @@ use crate::{
     nats_lease::NatsLeaseConfig,
     nats_session_log::stream_name_for_session,
     nats_session_metadata::{metadata_key, SessionMetadataStore, SESSION_METADATA_BUCKET},
+    session_log_layout::CohortLocation,
 };
 use anyhow::{Context, Result};
 use async_nats::jetstream::{
@@ -14,9 +15,13 @@ use std::error::Error as _;
 #[cfg(test)]
 mod canonical_deletion_tests;
 #[cfg(test)]
+mod cohort_deletion_tests;
+#[cfg(test)]
 mod deletion_tests;
 
 pub(crate) mod a2a;
+mod transcript;
+use transcript::{ChangedDuringClose, OnChangedRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanonicalMetadataPurge {
@@ -29,6 +34,8 @@ pub enum CanonicalMetadataPurge {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionDeleteResult {
+    /// The session's own stream was deleted, or entries were purged from its
+    /// prefix of a cohort stream.
     pub stream_deleted: bool,
     pub lease_deleted: bool,
     pub metadata_keys_deleted: usize,
@@ -70,10 +77,15 @@ pub(crate) async fn delete_remote_session_by_key(
     delete_session_state(&jetstream, lease_bucket, session_id, StreamDeletion::First).await
 }
 
-/// When a session deletion removes the session's stream.
+/// When a session deletion removes the session's transcript: its own stream,
+/// or its entries in a cohort stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamDeletion {
-    /// Before the rest, so nothing can append to the session meanwhile.
+    /// Before the rest. Deleting a legacy session's stream stops appends to
+    /// it meanwhile. A cohort session's closed location already stops every
+    /// append that reads the record; purging its prefix here stops a writer
+    /// still on a cached open location, whose next append finds the prefix
+    /// empty and reads the record again.
     First,
     /// After the rest, for an orphan that only its stream lets the GC find
     /// again: a step that fails part way leaves the stream, and with it the
@@ -83,6 +95,12 @@ pub(crate) enum StreamDeletion {
 
 /// Everything [`delete_remote_session_by_key`] removes, through handles the
 /// caller already holds.
+///
+/// A cohort session found deleted and created again before its location
+/// was closed, or before a location found closed already was read again,
+/// keeps everything but the prefix the cascade first read, and
+/// the result reports its record as changed
+/// ([`SessionMetadataDeletion::finish_superseded`]).
 pub(crate) async fn delete_session_state(
     jetstream: &async_nats::jetstream::Context,
     lease_bucket: Option<async_nats::jetstream::kv::Store>,
@@ -90,12 +108,15 @@ pub(crate) async fn delete_session_state(
     stream: StreamDeletion,
 ) -> Result<SessionDeleteResult> {
     let mut metadata = SessionMetadataDeletion::begin(jetstream, session_id).await?;
-    let mut stream_deleted =
-        stream == StreamDeletion::First && delete_session_stream(jetstream, session_id).await?;
+    if metadata.superseded {
+        return metadata.finish_superseded(jetstream).await;
+    }
+    let mut stream_deleted = stream == StreamDeletion::First
+        && metadata.delete_transcript(jetstream, session_id).await?;
     let mut result = delete_session_leftovers(jetstream, lease_bucket, session_id).await?;
     metadata.finish_a2a(session_id).await?;
     if stream == StreamDeletion::Last {
-        stream_deleted = delete_session_stream(jetstream, session_id).await?;
+        stream_deleted = metadata.delete_transcript(jetstream, session_id).await?;
     }
     result.stream_deleted = stream_deleted;
     result.canonical_metadata = metadata.purge_canonical(session_id).await?;
@@ -105,20 +126,50 @@ pub(crate) async fn delete_session_state(
 }
 
 /// Holds the A2A fence during cleanup and remembers which canonical record can
-/// be purged once cleanup succeeds. Carried by [`GuardedSessionDeletion`] to
-/// the manual cleanup pass, which finishes the cascade it started.
+/// be purged once cleanup succeeds, and the cohort log location the cascade
+/// read from that record, whose prefix it purges. Carried by
+/// [`GuardedSessionDeletion`] to the manual cleanup pass, which finishes the
+/// cascade it started.
 pub(crate) struct SessionMetadataDeletion {
     metadata: Option<SessionMetadataStore>,
     canonical_revision: Option<u64>,
+    cohort_log: Option<CohortLocation>,
     fence: Option<a2a::DeletionFence>,
+    /// The session was deleted and created again before the cascade closed
+    /// `cohort_log`, so the rest of its state is the new session's.
+    superseded: bool,
+}
+
+/// The guarded cascade's entry failed when it may already have changed the
+/// session: the A2A fence had purged the session's A2A context, or the
+/// close of its cohort log failed without saying whether it was written.
+/// The error it wraps says why the entry failed.
+#[derive(Debug)]
+pub(crate) struct EntryFailedPartway(anyhow::Error);
+
+// qual:allow(dry, boilerplate) reason: "The marker rides the anyhow boundary and needs Display; derive_more is not a workspace dependency and a macro for one impl is more boilerplate than the impl."
+impl std::fmt::Display for EntryFailedPartway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the cleanup may have removed part of the session before it stopped")
+    }
+}
+
+impl std::error::Error for EntryFailedPartway {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
 }
 
 /// Guarded entry into the deletion cascade for the manual expired-session
 /// cleanup pass: the freshly read canonical revision must match the listed
 /// revision the caller selected the candidate by. `RevisionChanged` means
 /// nothing was mutated and no attempt is charged; `Started` means the
-/// revision matched and the A2A fence is held, so the cascade is committed
-/// from here ([`GuardedSessionDeletion::finish`] must run).
+/// revision matched, the A2A fence is held and any cohort location the
+/// record names is closed, so the cascade is committed from here
+/// ([`GuardedSessionDeletion::finish`] must run). A record that changes
+/// between the revision check and the close fails the entry instead, after
+/// the fence and before anything else; when the fence had something to
+/// purge, the error is an [`EntryFailedPartway`].
 pub(crate) enum GuardedSessionDeletion {
     RevisionChanged { missing: bool },
     Started(Box<SessionMetadataDeletion>),
@@ -129,18 +180,28 @@ impl SessionMetadataDeletion {
         let mut deletion = Self {
             metadata: a2a::metadata(jetstream).await?,
             canonical_revision: None,
+            cohort_log: None,
             fence: None,
+            superseded: false,
         };
         if let Some(store) = &deletion.metadata {
-            // No payload decoding: an operator can still delete malformed metadata.
+            // Nothing but the log location is decoded, and a location that
+            // can't be read is only logged: an operator can still delete
+            // malformed metadata.
             let key = metadata_key(session_id);
-            deletion.canonical_revision = store
+            let entry = store
                 .leader_entry(&key)
                 .await
                 .with_context(|| format!("Failed to inspect session metadata key '{key}'"))?
-                .filter(|entry| entry.operation == Operation::Put)
-                .map(|entry| entry.revision);
+                .filter(|entry| entry.operation == Operation::Put);
+            deletion.canonical_revision = entry.as_ref().map(|entry| entry.revision);
             deletion.fence = a2a::fence(store, session_id).await?;
+            if let Err(error) = deletion
+                .close_recorded_log(session_id, entry, OnChangedRecord::Retry)
+                .await
+            {
+                return Err(deletion.release_fence(error).await);
+            }
         }
         Ok(deletion)
     }
@@ -151,6 +212,17 @@ impl SessionMetadataDeletion {
     /// own revision read. Existing callers keep [`begin`]'s behavior.
     /// A missing metadata store is a revision change: the bucket the
     /// candidate was listed from is gone, so there is nothing to guard.
+    ///
+    /// The close does not retry: a record written after the revision check
+    /// may be a session that became active again, which the cleanup must
+    /// not close at its newer revision. The entry fails with an error, which
+    /// the caller charges as an attempt, and the session is picked up again
+    /// on a later pass. So a guarded cascade is never superseded. A close
+    /// that fails after the fence took the session's A2A state, or that may
+    /// have been written, fails as an [`EntryFailedPartway`]; a close
+    /// refused for a changed record with no A2A state changed nothing.
+    /// Either way, a fence taken is released before the error is returned,
+    /// so the later pass is not refused for it.
     async fn begin_guarded(
         jetstream: &async_nats::jetstream::Context,
         session_id: &str,
@@ -159,12 +231,15 @@ impl SessionMetadataDeletion {
         let mut deletion = Self {
             metadata: a2a::metadata(jetstream).await?,
             canonical_revision: None,
+            cohort_log: None,
             fence: None,
+            superseded: false,
         };
         let Some(store) = &deletion.metadata else {
             return Ok(GuardedSessionDeletion::RevisionChanged { missing: true });
         };
-        // No payload decoding: an operator can still delete malformed metadata.
+        // Only the log location is decoded, after the fence: an operator can
+        // still delete malformed metadata.
         let key = metadata_key(session_id);
         let entry = store
             .leader_entry(&key)
@@ -178,6 +253,18 @@ impl SessionMetadataDeletion {
         }
         deletion.canonical_revision = Some(entry.revision);
         deletion.fence = a2a::fence(store, session_id).await?;
+        if let Err(error) = deletion
+            .close_recorded_log(session_id, Some(entry), OnChangedRecord::Fail)
+            .await
+        {
+            let refused = error.chain().any(|cause| cause.is::<ChangedDuringClose>());
+            let fenced = deletion.fence.is_some();
+            let error = deletion.release_fence(error).await;
+            if !fenced && refused {
+                return Err(error);
+            }
+            return Err(EntryFailedPartway(error).into());
+        }
         Ok(GuardedSessionDeletion::Started(Box::new(deletion)))
     }
 
@@ -186,6 +273,24 @@ impl SessionMetadataDeletion {
             fence.finish(metadata, session_id).await?;
         }
         Ok(())
+    }
+
+    /// Let A2A workers in again, without finishing the fence, after the
+    /// entry failed with `error`, and return that error. A fence that is
+    /// only dropped releases its lease from a task it spawns, so a retry
+    /// started at once could find the fence still held and be refused. A
+    /// release that fails too is added to `error` as context, so the entry's
+    /// own failure is still the one reported and classified.
+    async fn release_fence(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let Some(fence) = self.fence.take() else {
+            return error;
+        };
+        match fence.release().await {
+            Ok(()) => error,
+            Err(release_error) => error.context(format!(
+                "the A2A fence release also failed: {release_error:#}"
+            )),
+        }
     }
 
     async fn purge_canonical(self, session_id: &str) -> Result<CanonicalMetadataPurge> {
@@ -211,11 +316,15 @@ impl SessionMetadataDeletion {
 
 impl GuardedSessionDeletion {
     /// Run the rest of the deletion cascade after [`begin_guarded`] accepted
-    /// the candidate: stream first, then lease/journal/metadata/checkpoint/
-    /// plans/media leftovers, A2A fence release, and the final canonical CAS.
+    /// the candidate and closed any cohort log location its record names:
+    /// the transcript first (the session's stream, or its cohort prefix),
+    /// then lease/journal/metadata/checkpoint/plans/media leftovers, A2A
+    /// fence release, and the final canonical CAS.
     /// The same order and final CAS as [`delete_session_state`]; a failure
     /// part way leaves the session discoverable and retryable, exactly as the
-    /// existing cascade does.
+    /// existing cascade does. Unlike it, there is no superseded cascade to
+    /// finish here: [`SessionMetadataDeletion::begin_guarded`] fails on any
+    /// change to the record before the close lands.
     pub(crate) async fn finish(
         self,
         jetstream: &async_nats::jetstream::Context,
@@ -225,7 +334,7 @@ impl GuardedSessionDeletion {
         let GuardedSessionDeletion::Started(mut metadata) = self else {
             anyhow::bail!("guarded deletion cascade finished before it started");
         };
-        let stream_deleted = delete_session_stream(jetstream, session_id).await?;
+        let stream_deleted = metadata.delete_transcript(jetstream, session_id).await?;
         let mut result = delete_session_leftovers(jetstream, lease_bucket, session_id).await?;
         metadata.finish_a2a(session_id).await?;
         result.stream_deleted = stream_deleted;
@@ -347,9 +456,11 @@ async fn load_optional_lease_bucket(
     }
 }
 
-/// Delete one session's JetStream stream by its storage key. Orphan-stream
-/// reconciliation calls this directly once it has verified no other session
-/// state (metadata, leases, A2A tasks) exists.
+/// Delete one session's own JetStream stream by its storage key; only a
+/// legacy session has one. The deletion cascade reaches it through
+/// `delete_transcript`, which also purges a cohort session's log, and so
+/// does orphan-stream reconciliation, through [`delete_session_state`] with
+/// [`StreamDeletion::Last`].
 pub(crate) async fn delete_session_stream(
     jetstream: &async_nats::jetstream::Context,
     storage_key: &str,

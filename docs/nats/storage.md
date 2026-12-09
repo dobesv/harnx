@@ -108,7 +108,11 @@ Harnx automatically manages the following JetStream resources:
   session would be given (that session's storage key, agent label and
   creation date, with the prefix ending in the location's own incarnation,
   which must be 32 lowercase hex characters as minted); any other is an
-  error, never a fall back to the legacy stream. No released configuration
+  error, never a fall back to the legacy stream. Deleting a cohort session
+  marks its location closed in the record, purges the entries under its prefix
+  and then the record; the stream stays, even once it holds no sessions, and
+  nothing removes empty cohort streams yet (see
+  [cleanup](retention.md#cleanup)). No released configuration
   creates cohort sessions yet. The layout needs nats-server 2.15 or newer:
   appends are fenced with
   `Nats-Expected-Last-Subject-Sequence-Subject` set to the wildcard

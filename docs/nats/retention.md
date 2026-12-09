@@ -56,15 +56,15 @@ Session logs, leases, canonical metadata, attachment blobs, and plan documents
 persist in JetStream until explicitly deleted or collected. Manual deletion
 and worker retention GC run the same cascade (where `<owner>` is
 `session_key(agent, id)`):
-1. Capture the canonical metadata KV revision (`sessions/<owner>/meta`, if present) and acquire the A2A deletion fence if A2A state exists (purging `sessions/<owner>/a2a/context`).
-2. Delete the transcript stream: `SESSION_<sha256(owner)>` (first for `harnx delete session` and retention GC; last for orphan-stream GC so an interrupted orphan cleanup still leaves the stream discoverable).
+1. Capture the canonical metadata KV revision (`sessions/<owner>/meta`, if present) and acquire the A2A deletion fence if A2A state exists (purging `sessions/<owner>/a2a/context`). If the record names a cohort log location, mark it closed in the record with a revision-conditioned update; the final purge in step 9 is then conditioned on the revision that update wrote. A record that changed since it was read is handled as described after these steps.
+2. Delete the transcript (first for `harnx delete session` and retention GC; last for orphan-stream GC so an interrupted orphan cleanup still leaves the stream discoverable): delete the session's own stream `SESSION_<sha256(owner)>` if it exists, then, for a cohort session, purge the entries under its prefix of the shared `SESSIONS_<yyyymmdd>_<label>` stream.
 3. Delete the worker lease in `harnx_leases`.
 4. Purge invocation journal entries in `harnx_tool_invocations` (leaving a 1-hour deletion tombstone).
 5. Purge non-canonical metadata keys (`sessions/<owner>/*` in `harnx_sessions`, including activity, read/unread tracking, tasks, and remaining A2A keys), keeping `sessions/<owner>/meta`.
 6. Purge private interaction checkpoints in `harnx_interaction_checkpoints`.
 7. Delete media objects (`media/<owner>/` in `harnx_attachments`) and plans (`plan/<owner>/` in `harnx_plans`).
 8. Finish A2A cleanup (`a2a.tasks.<owner>.*`, `a2a/first-messages/<hash>`, `a2a.registry.<hash>`, and release the A2A scoped lease).
-9. Purge the canonical metadata key `sessions/<owner>/meta` last, conditioned on the revision captured at start (a no-op if no live canonical record existed at start).
+9. Purge the canonical metadata key `sessions/<owner>/meta` last, conditioned on the revision captured at start, or on the one the close in step 1 wrote (a no-op if no live canonical record existed at start).
 
 ```bash
 harnx delete session <session_id> --agent <agent> --cluster local
@@ -81,6 +81,65 @@ removing the newer record: `harnx delete session` prints the error
 including `metadata_keys_deleted` to stderr and exits `1`, while retention GC increments `skipped_metadata_changed`
 instead of `deleted`. Once the canonical record is gone, anyone with `prompt`
 scope can reuse the ID.
+
+A cohort session's log shares its stream with other sessions, so deleting the
+session never deletes the stream. Two steps stop writers instead. The close in
+step 1 stops every append that reads the record: it fails with
+`The transcript of session '<owner>' was deleted`. A writer whose cached
+location is still the open one keeps appending without reading the record
+until the prefix purge in step 2 empties the prefix; its next append then finds
+the prefix empty, reads the record again and fails. One race is left: the
+first entry of a session that has no entries yet, written by a writer that read
+the record before the close, can land after the purge, and later appends from
+any writer whose cached location is the open one then land after it. Nothing
+removes such entries yet.
+
+Once the location is closed, reads that load entries through a handle that
+only opens logs answer an empty log, as they do for a missing `SESSION_`
+stream; every other read, tail query and follower fails as deleted (the full
+list is in
+[sessions](../development/sessions.md#deleting-a-cohort-session)). A read
+through a cached location still returns the entries until the purge removes
+them.
+
+A deletion that fails after the close leaves the record in place and closed:
+the session stays listed, and re-running the deletion finishes it without
+writing the record again. The exception is a failure of the last step, removing
+the record, when the broker applied it and only its reply was lost: the session
+is then gone and no longer listed. The cohort stream stays after its last
+session is deleted, and nothing removes empty cohort streams yet. If the
+record's log location can't be read, the deletion logs a warning, skips the
+close and the prefix purge, and deletes everything else, the record included;
+entries under that prefix stay behind. `stream_deleted=true` in `harnx delete
+session` output means the session's own stream was deleted or at least one
+entry was purged from its cohort prefix.
+
+When the close finds the record changed since it was read, `harnx delete
+session` and the retention and orphan-stream GC passes read it again. While it
+still names the same log location (a metadata patch), the close is retried, 3
+attempts in all, after which the deletion fails with the record in place, open
+unless another deletion closed it meanwhile. When the record is gone, removed
+by another deletion, the cascade goes on and reports the canonical purge as
+skipped. When a live record names another location, none, or one that can't be
+read, the session was deleted and created again meanwhile: the deletion purges
+only the prefix it first read, skips steps 2 to 8 for the session's own stream,
+lease, journal, metadata, checkpoints, media, plans and A2A rows, which now
+belong to the new session, and reports the canonical purge as skipped, as for
+any changed record. The fence in step 1 runs before the close, so if the new
+session already had A2A state by then, its `sessions/<owner>/a2a/context` key
+is purged like after any deletion that fails past the fence. A record that an
+earlier, interrupted deletion left closed has no close to write, so these
+passes read it again after the fence and act on it in the same three ways.
+
+`harnx delete expired-sessions` does not retry. It chose the session by the
+record revision it listed, and a record written since may be a session that
+became active again, so the session's cleanup fails with `changed while the
+cleanup was closing its log`, leaving the record as written and the entries in
+place, and a later run picks the session up again. A record that an earlier,
+interrupted deletion already closed is read again after the fence, and fails
+the same way when it changed. When the fence had already purged the session's
+`sessions/<owner>/a2a/context` key, the report marks the failure as possibly
+partial.
 
 There is no separate control-plane state to reap: interruption leaves nothing
 behind but log entries, which the same deletion removes.
@@ -107,12 +166,12 @@ with zero workers deployed, no automatic garbage collection runs for that
 cluster until at least one worker joins.
 
 Automatic collection uses the exact same deletion cascade as manual cleanup,
-deleting the transcript stream first and purging canonical `sessions/<owner>/meta`
-last. Because canonical metadata stays present until every earlier step
-succeeds, a session whose deletion failed partway remains selectable by the
-next eligible retention pass. Workers also verify that candidate sessions are
-inactive before deletion, skipping any session with an active or reactivated
-lease.
+deleting the transcript first (the session's own stream, or its entries in a
+cohort stream) and purging canonical `sessions/<owner>/meta` last. Because
+canonical metadata stays present until every earlier step succeeds, a session
+whose deletion failed partway remains selectable by the next eligible
+retention pass. Workers also verify that candidate sessions are inactive
+before deletion, skipping any session with an active or reactivated lease.
 
 Retention is controlled by `cleanup_remote_sessions_days` in `config.yaml` or
 the `HARNX_CLEANUP_REMOTE_SESSIONS_DAYS` environment variable. Configure the
@@ -134,16 +193,22 @@ write/hour. Reads don't, so a session whose plans and media are only read
 expires on schedule: a `cid:` link outlives its session's last write by at
 most the retention window.
 
-The same hourly sweep collects `SESSION_` streams that have no session
-metadata, which the activity scan can't see: a stream whose canonical metadata
-was never written (for example after a crash between stream creation and the
-metadata write) or was lost with a recreated `harnx_sessions` bucket. Such an
-orphan is judged by its own last write, or its creation if it holds no
-messages, and deleted with whatever else its session left behind once that is
-older than the retention window, unless a session or A2A lease or an
-unresolved A2A task holds it. The guards, the metadata and the stream's age
-are read again immediately before each delete, and one pass deletes at most
-100 orphans (`session_stream_gc.rs`). `harnx list orphan-streams --cluster
+The same hourly sweep collects `SESSION_` streams that have no session metadata,
+which the activity scan can't see: a stream whose canonical metadata was never
+written (for example after a crash between stream creation and the metadata
+write) or was lost with a recreated `harnx_sessions` bucket. It also collects
+the stream a process can create for a cohort session after that session was
+deleted, when the process never read the session's record and so takes it for a
+legacy session. That stream is not always empty: an append through such a
+process lands in it and is reported stored. While it exists, the ID can't be
+created again as a cohort session; besides this sweep, running `harnx delete
+session` again removes it, since the cascade always deletes the session's own
+stream. Such an orphan is judged by its own last write, or its creation if it
+holds no messages, and deleted with whatever else its session left behind once
+that is older than the retention window, unless a session or A2A lease or an
+unresolved A2A task holds it. The guards, the metadata and the stream's age are
+read again immediately before each delete, and one pass deletes at most 100
+orphans (`session_stream_gc.rs`). `harnx list orphan-streams --cluster
 <cluster>` reports the orphans as a dry run.
 
 ### Stream Retention Decision (`max_age`)

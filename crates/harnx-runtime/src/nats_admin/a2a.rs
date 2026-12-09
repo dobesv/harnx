@@ -125,6 +125,13 @@ pub(crate) async fn fence(
 }
 
 impl DeletionFence {
+    /// Let A2A workers in again without removing anything: the deletion
+    /// found the session created again, so the A2A rows are the new
+    /// session's.
+    pub(crate) async fn release(self) -> Result<()> {
+        self.lease.release().await
+    }
+
     pub(crate) async fn finish(self, metadata: &SessionMetadataStore, storage: &str) -> Result<()> {
         let js = metadata.jetstream();
         match js.get_stream(crate::a2a_events::STREAM).await {

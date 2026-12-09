@@ -7,7 +7,9 @@ use super::{
     ManualCleanupOptions, ManualCleanupOverrides, SessionCleanupResult, SessionCleanupStatus,
 };
 use crate::nats_admin::a2a;
-use crate::nats_admin::{CanonicalMetadataPurge, GuardedSessionDeletion, SessionDeleteResult};
+use crate::nats_admin::{
+    CanonicalMetadataPurge, EntryFailedPartway, GuardedSessionDeletion, SessionDeleteResult,
+};
 use crate::nats_lease::NatsSessionLease;
 use crate::nats_session_metadata::{metadata_key, SessionMetadataStore};
 use crate::remote_session_cleanup::{
@@ -128,8 +130,10 @@ impl CandidateProcessor<'_> {
     /// The guarded deletion cascade for one admitted candidate. The attempt
     /// is charged before the cascade entry (an A2A fence refusal consumes
     /// it); a cascade-entry revision change refunds it because nothing was
-    /// mutated. A stream-probe failure here is pre-mutation and pre-charge:
-    /// an error result, not a deletion attempt.
+    /// mutated. An entry that fails once it may have changed the session
+    /// ([`EntryFailedPartway`]) is reported with partial effects possible.
+    /// A stream-probe failure here is pre-mutation and pre-charge: an error
+    /// result, not a deletion attempt.
     async fn guarded_deletion(
         &self,
         run: &mut CandidateRun,
@@ -179,6 +183,7 @@ impl CandidateProcessor<'_> {
                 let mut failed =
                     SessionCleanupResult::new(storage_key, SessionCleanupStatus::Failed);
                 failed.stream_bytes = stream_bytes;
+                failed.partial_possible = entry_failed_partway(&error);
                 failed.detail = SessionCleanupResult::error_detail(&error);
                 failed
             }
@@ -284,6 +289,12 @@ fn fence_refused(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.downcast_ref::<a2a::FenceRefused>().is_some())
+}
+
+/// Whether the cascade entry failed when it may already have changed the
+/// session, such as after the A2A fence purged its A2A context.
+fn entry_failed_partway(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<EntryFailedPartway>())
 }
 
 fn skip_active(candidate: &CleanupCandidate, late: bool, detail: &str) -> SessionCleanupResult {
