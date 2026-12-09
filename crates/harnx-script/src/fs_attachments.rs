@@ -11,7 +11,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bashkit::{DirEntry, FileSystem, FileSystemExt, FileType, FsLimits, FsUsage, Metadata};
+use bashkit::{
+    DirEntry, FileSystem, FileSystemExt, FileType, FsLimits, FsUsage, Metadata, ReadCharge,
+};
 use tokio::sync::Mutex;
 
 use crate::FsMount;
@@ -90,8 +92,16 @@ impl AttachmentFs {
         }
     }
 
-    async fn cached(&self, cid: &str) -> Option<Arc<[u8]>> {
-        self.cache.lock().await.get(cid).cloned()
+    async fn cached(
+        &self,
+        cid: &str,
+        charge: ReadCharge<'_>,
+    ) -> bashkit::Result<Option<Arc<[u8]>>> {
+        let bytes = self.cache.lock().await.get(cid).cloned();
+        if let (Some(charge), Some(bytes)) = (charge, &bytes) {
+            charge(bytes.len())?;
+        }
+        Ok(bytes)
     }
 
     /// Atomically claim the metadata size, capped by the file limit and remaining
@@ -117,8 +127,8 @@ impl AttachmentFs {
         }
     }
 
-    async fn blob(&self, cid: &str) -> io::Result<Arc<[u8]>> {
-        if let Some(bytes) = self.cached(cid).await {
+    async fn blob(&self, cid: &str, charge: ReadCharge<'_>) -> bashkit::Result<Arc<[u8]>> {
+        if let Some(bytes) = self.cached(cid, charge).await? {
             return Ok(bytes);
         }
         // A cache miss takes a per-CID download lock, not the cache lock: cache
@@ -127,7 +137,7 @@ impl AttachmentFs {
         // no one else holds it (Flight's Drop). Dropping this future (backend
         // cancellation) releases the lock, letting a queued reader retry.
         let _flight = Flight::acquire(self, cid).await;
-        if let Some(bytes) = self.cached(cid).await {
+        if let Some(bytes) = self.cached(cid, charge).await? {
             return Ok(bytes); // Another reader already downloaded this CID.
         }
         let size = self.fetcher.size(cid).await?.ok_or_else(|| missing(cid))?;
@@ -146,11 +156,18 @@ impl AttachmentFs {
             fs: self,
             amount: Some(reserve),
         };
+        // The guest read budget must admit the allocation before a cold fetch.
+        if let Some(charge) = charge {
+            let bytes = usize::try_from(reserve)
+                .map_err(|_| io::Error::other("attachment is too large to read"))?;
+            charge(bytes)?;
+        }
         let bytes = self.fetcher.fetch(cid, reserve).await?;
         if bytes.len() as u64 > reserve {
             return Err(io::Error::other(format!(
                 "attachment {cid} exceeds reserved size of {reserve} bytes"
-            )));
+            ))
+            .into());
         }
         let mut cache = self.cache.lock().await;
         self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -358,6 +375,7 @@ fn metadata(file_type: FileType, size: u64) -> Metadata {
         mode: if file_type.is_dir() { 0o555 } else { 0o444 },
         modified: std::time::SystemTime::UNIX_EPOCH,
         created: std::time::SystemTime::UNIX_EPOCH,
+        ..Metadata::default()
     }
 }
 
@@ -387,9 +405,17 @@ impl FileSystemExt for AttachmentFs {
 #[async_trait]
 impl FileSystem for AttachmentFs {
     async fn read_file(&self, path: &Path) -> bashkit::Result<Vec<u8>> {
+        self.read_file_bounded(path, None).await
+    }
+
+    async fn read_file_bounded(
+        &self,
+        path: &Path,
+        charge: ReadCharge<'_>,
+    ) -> bashkit::Result<Vec<u8>> {
         match entry(path, &self.limits)? {
             Entry::Directory => Err(io::Error::other("is a directory").into()),
-            Entry::Blob(cid) => Ok(self.blob(cid).await?.to_vec()),
+            Entry::Blob(cid) => Ok(self.blob(cid, charge).await?.to_vec()),
         }
     }
 
@@ -410,6 +436,14 @@ impl FileSystem for AttachmentFs {
             Entry::Directory => Ok(Vec::new()),
             Entry::Blob(_) => Err(io::Error::other("not a directory").into()),
         }
+    }
+
+    async fn read_dir_bounded(
+        &self,
+        path: &Path,
+        _charge: ReadCharge<'_>,
+    ) -> bashkit::Result<Vec<DirEntry>> {
+        self.read_dir(path).await
     }
 
     async fn exists(&self, path: &Path) -> bashkit::Result<bool> {

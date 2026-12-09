@@ -356,7 +356,7 @@ async fn a_frame_in_the_prelude_is_named() {
     let result = prelude_run(prelude, script).await;
     assert_eq!(result.status, ScriptStatus::Error, "{result:?}");
     assert!(
-        result.stderr.contains("File \"<harnx tools>\", line 2"),
+        result.stderr.contains("File \"<bashkit prelude>\", line 2"),
         "{result:?}"
     );
     assert!(result.stderr.contains("line 2, in <module>"), "{result:?}");
@@ -403,7 +403,7 @@ async fn an_exec_frame_under_a_heredoc_keeps_its_own_line() {
             result.stderr.contains("File \"<string>\", line 2"),
             "{result:?}"
         );
-        assert!(!result.stderr.contains("<harnx tools>"), "{result:?}");
+        assert!(!result.stderr.contains("<bashkit prelude>"), "{result:?}");
         assert!(
             result.stderr.contains(", line 4, in <module>"),
             "{result:?}"
@@ -413,19 +413,14 @@ async fn an_exec_frame_under_a_heredoc_keeps_its_own_line() {
 
 const FUTURE_SCRIPT: &str =
     "python3 - <<'EOF'\nfrom __future__ import annotations\nprint('ran')\nEOF";
-const FUTURE_HINT: &str =
-    "python: a script that can call tools cannot use \"from __future__\" imports; remove that line";
 
 #[tokio::test]
-async fn a_future_import_fails_with_a_hint_when_a_prelude_is_set() {
-    let result = prelude_run(THREE_LINE_PRELUDE, FUTURE_SCRIPT).await;
-    assert_eq!(result.status, ScriptStatus::Error, "{result:?}");
-    assert_eq!(result.stdout, "", "{result:?}");
-    assert!(
-        result.stderr.contains("File \"<stdin>\", line 1"),
-        "{result:?}"
-    );
-    assert!(result.stderr.contains(FUTURE_HINT), "{result:?}");
+async fn a_future_import_runs_with_a_prelude() {
+    let script = FUTURE_SCRIPT.replace("print('ran')", "print(a + b + c)");
+    let result = prelude_run(THREE_LINE_PRELUDE, &script).await;
+    assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
+    assert_eq!(result.stdout, "6\n");
+    assert!(result.stderr.is_empty(), "{result:?}");
 }
 
 #[tokio::test]
@@ -433,13 +428,6 @@ async fn a_future_import_runs_without_a_prelude() {
     let result = host_run(FUTURE_SCRIPT, Arc::new(Host::default())).await;
     assert_eq!(result.status, ScriptStatus::Ok, "{result:?}");
     assert_eq!(result.stdout, "ran\n");
-}
-
-#[tokio::test]
-async fn another_failure_gets_no_future_hint() {
-    let result = prelude_run(THREE_LINE_PRELUDE, "python3 -c 'raise ValueError(1)'").await;
-    assert_eq!(result.status, ScriptStatus::Error, "{result:?}");
-    assert!(!result.stderr.contains(FUTURE_HINT), "{result:?}");
 }
 
 /// Records the tool name of every `_harnx_call` it receives.
