@@ -659,3 +659,185 @@ async fn identity_header_client_owned_name_fails_startup() {
         assert!(stderr.contains("HTTP client"), "{stderr}");
     }
 }
+
+fn listed_tool<'a>(listing: &'a Value, name: &str) -> &'a Value {
+    listing["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("tool {name} is not listed: {listing}"))
+}
+
+/// Operation display templates appear in the JSON listing's `meta`; operations
+/// without them carry no `meta` at all.
+#[tokio::test]
+async fn listing_publishes_operation_display_templates() {
+    let spec = common::fixture_path("display-templates.json")
+        .to_string_lossy()
+        .into_owned();
+    let (status, stdout, stderr) =
+        run(&["--spec", &spec, "--list-tools", "--format", "json"]).await;
+    assert!(status.success(), "status {status}; stderr: {stderr}");
+    assert!(
+        !stderr.contains("template_diagnostic_count"),
+        "valid templates must not be reported: {stderr}"
+    );
+    let listing = json_listing(&stdout);
+    let search = listed_tool(&listing, "searchMessages");
+    assert_eq!(
+        search["meta"]["call_template"],
+        "Searched Slack for \"{{ args.query.query }}\""
+    );
+    assert_eq!(
+        search["meta"]["result_template"],
+        "{% if result.is_error %}Slack search failed{% else %}{{ result.body.messages.total }} \
+         matches (HTTP {{ result.status }}){% endif %}"
+    );
+    for name in ["postMessage", "getUser"] {
+        assert!(
+            listed_tool(&listing, name).get("meta").is_none(),
+            "{name} declares no templates: {listing}"
+        );
+    }
+}
+
+/// `--spec-patch` can add both extensions to an operation of a spec the
+/// operator does not control; other operations stay unchanged.
+#[tokio::test]
+async fn spec_patch_injects_display_templates() {
+    let spec = common::fixture_path("display-templates.json")
+        .to_string_lossy()
+        .into_owned();
+    let (status, stdout, stderr) = run(&[
+        "--spec",
+        &spec,
+        "--list-tools",
+        "--format",
+        "json",
+        "--spec-patch",
+        r#".paths["/chat.postMessage"].post["x-harnx-call-template"] = "Posted to {{ args.body.channel }}""#,
+        "--spec-patch",
+        r#".paths["/chat.postMessage"].post["x-harnx-result-template"] = "HTTP {{ result.status }}""#,
+    ])
+    .await;
+    assert!(status.success(), "status {status}; stderr: {stderr}");
+    assert!(
+        !stderr.contains("OpenAPI catalog"),
+        "valid patched templates must not be reported: {stderr}"
+    );
+    let listing = json_listing(&stdout);
+    assert_eq!(
+        listed_tool(&listing, "postMessage")["meta"],
+        serde_json::json!({
+            "call_template": "Posted to {{ args.body.channel }}",
+            "result_template": "HTTP {{ result.status }}"
+        })
+    );
+    assert_eq!(
+        listed_tool(&listing, "searchMessages")["meta"]["call_template"],
+        "Searched Slack for \"{{ args.query.query }}\""
+    );
+    assert!(listed_tool(&listing, "getUser").get("meta").is_none());
+}
+
+/// Write a one-operation spec whose call template does not compile and
+/// whose result template is valid.
+fn malformed_template_spec(directory: &tempfile::TempDir, call_template: &str) -> String {
+    let spec = directory.path().join("templates.json");
+    let document = serde_json::json!({
+        "openapi": "3.0.1",
+        "info": {"title": "template diagnostics", "version": "1"},
+        "paths": {"/search": {"get": {
+            "operationId": "templatedSearch",
+            "x-harnx-call-template": call_template,
+            "x-harnx-result-template": "HTTP {{ result.status }}",
+            "responses": {"200": {"description": "ok"}}
+        }}}
+    });
+    std::fs::write(
+        &spec,
+        serde_json::to_vec(&document).expect("serialize spec"),
+    )
+    .expect("write temporary spec");
+    spec.to_string_lossy().into_owned()
+}
+
+/// An unpatched spec with a malformed template keeps the operation, drops
+/// only the bad key, and warns with the tool name and key but never the
+/// template text.
+#[tokio::test]
+async fn malformed_template_is_dropped_with_a_named_warning() {
+    const SENTINEL: &str = "template-text-sentinel";
+    let directory = tempfile::tempdir().expect("temporary spec directory");
+    let spec = malformed_template_spec(&directory, &format!("{{{{ {SENTINEL}"));
+    let (status, stdout, stderr) =
+        run(&["--spec", &spec, "--list-tools", "--format", "json"]).await;
+    assert!(status.success(), "status {status}; stderr: {stderr}");
+    let listing = json_listing(&stdout);
+    assert_eq!(
+        listed_tool(&listing, "templatedSearch")["meta"],
+        serde_json::json!({"result_template": "HTTP {{ result.status }}"})
+    );
+    assert_eq!(stderr.matches("OpenAPI catalog has diagnostics").count(), 1);
+    assert!(stderr.contains("template_diagnostic_count=1"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "template: API tool templatedSearch (GET /search): dropped x-harnx-call-template \
+             because it does not compile"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(SENTINEL),
+        "template text leaked to stderr: {stderr}"
+    );
+}
+
+/// With `--spec-patch`, a malformed template is still dropped, but stderr
+/// carries only the count: neither the template text nor the patched
+/// operation's identity.
+#[tokio::test]
+async fn patched_malformed_template_reports_count_only() {
+    const TEMPLATE_SENTINEL: &str = "patched-template-sentinel";
+    const NAME_SENTINEL: &str = "patchedOperationSentinel";
+    let directory = tempfile::tempdir().expect("temporary spec directory");
+    let spec = malformed_template_spec(&directory, "Searched {{ args.query.q }}");
+    let (status, stdout, stderr) = run(&[
+        "--spec",
+        &spec,
+        "--list-tools",
+        "--format",
+        "json",
+        "--spec-patch",
+        &format!(".paths[\"/search\"].get.operationId = \"{NAME_SENTINEL}\""),
+        "--spec-patch",
+        &format!(
+            ".paths[\"/search\"].get[\"x-harnx-call-template\"] = \"{{{{ {TEMPLATE_SENTINEL}\""
+        ),
+    ])
+    .await;
+    assert!(status.success(), "status {status}; stderr: {stderr}");
+    let listing = json_listing(&stdout);
+    assert_eq!(
+        listed_tool(&listing, NAME_SENTINEL)["meta"],
+        serde_json::json!({"result_template": "HTTP {{ result.status }}"}),
+        "the operation stays listed without the bad key"
+    );
+    assert!(
+        stderr.contains("OpenAPI catalog diagnostics withheld"),
+        "the dropped template must be reported: {stderr}"
+    );
+    assert!(stderr.contains("template_diagnostic_count=1"), "{stderr}");
+    for leaked in [
+        TEMPLATE_SENTINEL,
+        NAME_SENTINEL,
+        "/search",
+        "x-harnx-call-template",
+    ] {
+        assert!(
+            !stderr.contains(leaked),
+            "patched diagnostic leaked {leaked}: {stderr}"
+        );
+    }
+}

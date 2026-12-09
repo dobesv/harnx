@@ -598,6 +598,15 @@ fn make_template_env<'a>() -> Environment<'a> {
     env
 }
 
+/// Compile a MiniJinja tool template without rendering it.
+///
+/// Undefined variables are accepted because the shared environment uses
+/// `UndefinedBehavior::Chainable`.
+pub fn validate_tool_template(template: &str) -> anyhow::Result<()> {
+    make_template_env().template_from_str(template)?;
+    Ok(())
+}
+
 /// Render a MiniJinja call template.
 /// `raw_fallback` is default display string (YAML of args) — available as `raw()` in template.
 /// Returns `Err(minijinja::Error)` on failure so callers can log error.
@@ -1020,6 +1029,17 @@ mod tests {
             extract_user_display_text(&result),
             Some("has annotations but no audience".to_string())
         );
+    }
+
+    #[test]
+    fn test_validate_tool_template_accepts_undefined_variables() {
+        assert!(validate_tool_template("{{ args.missing.deep }}").is_ok());
+    }
+
+    #[test]
+    fn test_validate_tool_template_returns_error_on_bad_syntax() {
+        let error = validate_tool_template("{{ args.query").unwrap_err();
+        assert!(error.to_string().contains("unexpected end of input"));
     }
 
     #[test]

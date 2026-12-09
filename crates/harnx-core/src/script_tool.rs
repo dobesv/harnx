@@ -34,6 +34,12 @@ pub struct ScriptToolDefinition {
     /// stderr and uses as its exit status, as a native tool's mapping does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_output: Option<ScriptOutput>,
+    /// MiniJinja template for the call's display text; context is `args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_template: Option<String>,
+    /// MiniJinja template for the result's display text; context is `result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,6 +83,8 @@ struct RawScriptToolDefinition {
     output: ScriptToolOutput,
     output_schema: Option<serde_json::Value>,
     script_output: Option<serde_json::Value>,
+    call_template: Option<String>,
+    result_template: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for ScriptToolDefinition {
@@ -113,6 +121,8 @@ fn parse_definition(value: &serde_json::Value) -> Result<ScriptToolDefinition, S
         return Err("output_schema must be a JSON Schema object".into());
     }
     let script_output = raw.script_output.map(parse_script_output).transpose()?;
+    validate_template("call_template", raw.call_template.as_deref())?;
+    validate_template("result_template", raw.result_template.as_deref())?;
     Ok(ScriptToolDefinition {
         name: raw.name,
         description: raw.description,
@@ -123,7 +133,18 @@ fn parse_definition(value: &serde_json::Value) -> Result<ScriptToolDefinition, S
         output: raw.output,
         output_schema,
         script_output,
+        call_template: raw.call_template,
+        result_template: raw.result_template,
     })
+}
+
+/// Templates compile at load so a typo is an error naming the key, not a
+/// log line at render time that silently falls back to the raw display.
+fn validate_template(key: &str, template: Option<&str>) -> Result<(), String> {
+    let Some(template) = template else {
+        return Ok(());
+    };
+    crate::tool::validate_tool_template(template).map_err(|error| format!("{key}: {error}"))
 }
 
 /// A text result has no fields to describe or map.
