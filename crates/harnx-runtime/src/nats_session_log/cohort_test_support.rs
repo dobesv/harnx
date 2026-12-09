@@ -13,7 +13,7 @@ use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::Context;
 use harnx_core::agent_config::AgentVariables;
 
-pub(super) const AGENT: &str = "agent/a";
+pub(crate) const AGENT: &str = "agent/a";
 
 pub(crate) async fn broker() -> Option<(NatsServerHandle, Context)> {
     let server = spawn_nats_server().await.unwrap()?;
@@ -48,6 +48,16 @@ pub(crate) async fn put_record(js: &Context, metadata: &SessionMetadata) {
             metadata_key(&metadata.storage_key()),
             serde_json::to_vec(metadata).unwrap().into(),
         )
+        .await
+        .unwrap();
+}
+
+/// Purge the session's record, as the deletion cascade's last step does.
+pub(crate) async fn purge_record(js: &Context, storage_key: &str) {
+    let store = SessionMetadataStore::ensure(js, 1).await.unwrap();
+    store
+        .kv_store()
+        .purge(metadata_key(storage_key))
         .await
         .unwrap();
 }
@@ -218,17 +228,11 @@ pub(crate) async fn re_create_at(js: &Context, metadata: &SessionMetadata, new: 
 /// Remove every entry under `location`'s prefix, as deleting the session
 /// does.
 pub(crate) async fn purge(js: &Context, location: &CohortLocation) {
-    js.get_stream(&location.stream)
-        .await
-        .unwrap()
-        .purge()
-        .filter(location.entries_filter())
-        .await
-        .unwrap();
+    purge_cohort_log(js, location).await.unwrap();
 }
 
 /// Store entries `first..=last` straight to the broker, acked together.
-pub(super) async fn store_entries(js: &Context, location: &CohortLocation, first: u64, last: u64) {
+pub(crate) async fn store_entries(js: &Context, location: &CohortLocation, first: u64, last: u64) {
     let mut acks = Vec::new();
     for number in first..=last {
         let payload = serialize_entry(&user(&number.to_string())).unwrap();

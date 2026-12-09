@@ -10,6 +10,13 @@
 //! is legacy, and a release that creates cohort sessions must refuse to
 //! while a legacy stream exists for the storage key.
 //!
+//! Once a deleted cohort session's record is purged, a fresh read says
+//! legacy too. A process that knew the session as cohort remembers that
+//! beside the absent answer, and creates no stream of its own for it while
+//! it does, nor while the cache names a cohort location, which makes a
+//! caller's legacy answer stale ([`known_cohort`]). A process that never
+//! read the record, or whose cache has evicted it, can't tell.
+//!
 //! Only fresh answers are cached. A record's location only changes when the
 //! session is deleted and created again, and callers read it fresh at the
 //! points where acting on a stale answer would do harm.
@@ -103,6 +110,28 @@ pub(crate) fn forget(storage_key: &str) {
     lock_cache().entries.shift_remove(storage_key);
 }
 
+/// What this process knows of `storage_key` as a cohort session, which a
+/// caller holding a legacy answer must not give a stream of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KnownCohort {
+    /// The cache holds an absent answer that followed a cohort one: the
+    /// session's record is gone, and its transcript was deleted.
+    Deleted,
+    /// The cache names a cohort location, so a caller's legacy answer is
+    /// stale: the session was created again as a cohort one meanwhile.
+    Located,
+}
+
+/// What the cache knows of `storage_key` as a cohort session, `None` when
+/// nothing. A caller's fresh read can say legacy for such a session: after
+/// its record was purged, or before another read in the process saw it
+/// created again as a cohort one. Either way it never had a stream of its
+/// own and must not be given one. Makes no request, and is forgotten with
+/// the rest of the session's entry when the cache evicts it.
+pub(super) fn known_cohort(storage_key: &str) -> Option<KnownCohort> {
+    lock_cache().known_cohort(storage_key)
+}
+
 fn lock_cache() -> std::sync::MutexGuard<'static, LocationCache> {
     // Every change to the cache is a single insert, removal or counter bump,
     // so a panic elsewhere while the lock was held can't leave it half-updated.
@@ -119,6 +148,11 @@ struct Observation {
     message: Option<MessageVersion>,
     /// `None` when there is no record.
     location: Option<LogLocation>,
+    /// Set only on an absent answer, by [`LocationCache::remember`], when
+    /// the answer it replaced was a cohort location or was itself absent
+    /// with this set: the session's record is gone, and this process knew
+    /// the session as a cohort one.
+    after_cohort: bool,
 }
 
 /// Where a message sits in the bucket's history.
@@ -151,6 +185,7 @@ async fn read(
         ticket,
         message,
         location: None,
+        after_cohort: false,
     };
     // Open, never create: a process that only reads logs must not make the
     // bucket, and a missing bucket means no session has a record.
@@ -275,17 +310,39 @@ impl LocationCache {
         self.entries.get(storage_key)?.location.clone()
     }
 
+    /// See [`known_cohort`].
+    fn known_cohort(&self, storage_key: &str) -> Option<KnownCohort> {
+        let held = self.entries.get(storage_key)?;
+        match held.location {
+            Some(LogLocation::Cohort(_)) => Some(KnownCohort::Located),
+            _ => held.after_cohort.then_some(KnownCohort::Deleted),
+        }
+    }
+
     /// Keep `observed` if it saw a later state than the answer held for its
     /// key. Absent answers are kept too, so a slower read of the record they
-    /// replaced can't bring it back.
-    fn remember(&mut self, storage_key: &str, observed: Observation) {
-        let newer = match self.entries.get(storage_key) {
+    /// replaced can't bring it back, and an absent answer that replaces a
+    /// cohort one carries that forward in `after_cohort`. An answer with a
+    /// record replaces the entry, which clears it.
+    ///
+    /// A cohort answer that loses to an absent one still sets the absent
+    /// one's `after_cohort`: the read's caller acts on the location it saw,
+    /// and when it finds the prefix purged and reads the record again, the
+    /// session must not pass for legacy.
+    fn remember(&mut self, storage_key: &str, mut observed: Observation) {
+        let held = self.entries.get_mut(storage_key);
+        let newer = match &held {
             Some(held) => observed.supersedes(held),
             None => observed.ticket > self.evicted_up_to,
         };
         if !newer {
+            if let Some(held) = held.filter(|held| held.location.is_none()) {
+                held.after_cohort |= matches!(observed.location, Some(LogLocation::Cohort(_)));
+            }
             return;
         }
+        let held = held.as_deref();
+        observed.after_cohort = observed.location.is_none() && held.is_some_and(was_cohort);
         self.entries.insert(storage_key.to_owned(), observed);
         if self.entries.len() > self.capacity {
             if let Some((_, evicted)) = self.entries.shift_remove_index(0) {
@@ -293,6 +350,12 @@ impl LocationCache {
             }
         }
     }
+}
+
+/// Whether `held` names a cohort location, or is an absent answer that
+/// followed one.
+fn was_cohort(held: &Observation) -> bool {
+    held.after_cohort || matches!(held.location, Some(LogLocation::Cohort(_)))
 }
 
 #[cfg(test)]
@@ -322,6 +385,14 @@ mod tests {
             ticket,
             message: version(BUCKET, revision),
             location: Some(location(stream)),
+            after_cohort: false,
+        }
+    }
+
+    fn legacy_record(ticket: u64, revision: u64) -> Observation {
+        Observation {
+            location: Some(LogLocation::Legacy),
+            ..deleted(ticket, revision)
         }
     }
 
@@ -330,6 +401,7 @@ mod tests {
             ticket,
             message: version(BUCKET, revision),
             location: None,
+            after_cohort: false,
         }
     }
 
@@ -338,6 +410,7 @@ mod tests {
             ticket,
             message: None,
             location: None,
+            after_cohort: false,
         }
     }
 
@@ -394,6 +467,7 @@ mod tests {
                 ticket: 2,
                 message: version(BUCKET + 1, 3),
                 location: Some(location("b")),
+                after_cohort: false,
             },
         );
         assert_eq!(cache.answer("k"), Some(location("b")));
@@ -461,5 +535,126 @@ mod tests {
 
         cache.remember("a", record(4, 8, "b"));
         assert_eq!(cache.answer("a"), Some(location("b")));
+    }
+
+    #[test]
+    fn an_absent_answer_after_a_cohort_one_remembers_the_session_was_cohort() {
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        assert_eq!(Some(KnownCohort::Located), cache.known_cohort("k"));
+        cache.remember("k", deleted(2, 6));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+        // Absence is still not an answer.
+        assert_eq!(cache.answer("k"), None);
+
+        // The same when the deletion marker had expired, or the bucket was
+        // gone, by the time the later read was answered.
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", no_message(2));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+    }
+
+    #[test]
+    fn it_stays_remembered_across_later_absent_reads() {
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", deleted(2, 6));
+        cache.remember("k", no_message(3));
+        cache.remember("k", deleted(4, 7));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+    }
+
+    #[test]
+    fn a_later_record_forgets_it() {
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", deleted(2, 6));
+        cache.remember("k", legacy_record(3, 7));
+        assert_eq!(None, cache.known_cohort("k"));
+        // Deleted again, this time as the legacy session it became.
+        cache.remember("k", deleted(4, 8));
+        assert_eq!(None, cache.known_cohort("k"));
+
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", deleted(2, 6));
+        cache.remember("k", record(3, 7, "b"));
+        // The deletion is forgotten; the session is a cohort one again.
+        assert_eq!(Some(KnownCohort::Located), cache.known_cohort("k"));
+        assert_eq!(cache.answer("k"), Some(location("b")));
+    }
+
+    #[test]
+    fn a_cached_cohort_location_makes_a_legacy_answer_stale() {
+        // A caller's read saw the deleted session's record gone and answered
+        // legacy; before it acts on that, another read in the process sees
+        // the session created again as a cohort one.
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", deleted(2, 6));
+        cache.remember("k", record(3, 7, "b"));
+        assert_eq!(Some(KnownCohort::Located), cache.known_cohort("k"));
+
+        // The same when the read of the new record finished first, so the
+        // caller's absent answer was never kept.
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", record(3, 7, "b"));
+        cache.remember("k", deleted(2, 6));
+        assert_eq!(Some(KnownCohort::Located), cache.known_cohort("k"));
+        assert_eq!(cache.answer("k"), Some(location("b")));
+    }
+
+    #[test]
+    fn an_absent_answer_for_a_session_never_seen_as_cohort_is_just_legacy() {
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", deleted(1, 6));
+        assert_eq!(None, cache.known_cohort("k"));
+        cache.remember("l", legacy_record(2, 3));
+        cache.remember("l", deleted(3, 4));
+        assert_eq!(None, cache.known_cohort("l"));
+        assert_eq!(None, cache.known_cohort("never read"));
+
+        // A legacy record that loses to the absent answer leaves it as it is.
+        let mut cache = LocationCache::new(4);
+        cache.remember("l", deleted(2, 6));
+        cache.remember("l", legacy_record(1, 5));
+        assert_eq!(None, cache.known_cohort("l"));
+    }
+
+    #[test]
+    fn a_cohort_read_that_loses_to_an_absent_answer_still_counts() {
+        // The read that saw the record was answered before the deletion and
+        // stored after it. Its caller acts on the cohort location, finds the
+        // prefix purged and reads the record again: that read must not take
+        // the session for legacy.
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", deleted(2, 6));
+        cache.remember("k", record(1, 5, "a"));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+        // The absent answer is still the one held.
+        assert_eq!(cache.answer("k"), None);
+        cache.remember("k", no_message(3));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+
+        // The same when the bucket was gone by the time the later read was
+        // answered.
+        let mut cache = LocationCache::new(4);
+        cache.remember("k", no_message(2));
+        cache.remember("k", record(1, 5, "a"));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+    }
+
+    #[test]
+    fn an_evicted_session_is_forgotten() {
+        let mut cache = LocationCache::new(1);
+        cache.remember("k", record(1, 5, "a"));
+        cache.remember("k", deleted(2, 6));
+        assert_eq!(Some(KnownCohort::Deleted), cache.known_cohort("k"));
+        cache.remember("x", record(3, 7, "x"));
+        assert_eq!(None, cache.known_cohort("k"));
+        cache.remember("k", deleted(4, 8));
+        assert_eq!(None, cache.known_cohort("k"));
     }
 }

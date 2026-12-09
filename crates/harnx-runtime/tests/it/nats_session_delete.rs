@@ -3,6 +3,7 @@ use crate::common;
 use anyhow::{Context, Result};
 use async_nats::jetstream::{kv, Context as JetStream};
 use common::{spawn_nats_server, NatsServerHandle};
+use futures_util::TryStreamExt;
 use harnx_core::{
     message::{ImageUrl, MessageContent, MessageContentPart, MessageRole},
     require_nextest,
@@ -15,8 +16,11 @@ use harnx_runtime::{
     nats_lease::NatsLeaseConfig,
     nats_session_log::{stream_name_for_session, NatsSessionLog},
     nats_session_metadata::{
-        SessionInitializer, SessionMetadata, SessionMetadataStore, SESSION_METADATA_BUCKET,
+        session_log_location, SessionInitializer, SessionMetadata, SessionMetadataStore,
+        SESSION_METADATA_BUCKET,
     },
+    session_log_layout::{CohortLocation, SessionLogLayout},
+    NatsSession, NatsSessionConfig, SessionActivationRoute,
 };
 
 struct TestSessionSetup {
@@ -35,6 +39,23 @@ impl TestSessionSetup {
         let log = NatsSessionLog::new_with_replicas(jetstream.clone(), storage_key, 1);
         append_user_message(&log).await?;
 
+        let setup = Self::hold_lease(jetstream, storage_key).await?;
+        setup
+            .metadata_store
+            .create(&SessionMetadata::new(
+                session_id,
+                SessionInitializer::named("oracle", Default::default()),
+            ))
+            .await?;
+        Ok(setup)
+    }
+
+    /// Take the session's lease and stop renewing it, so a deletion finds a
+    /// live lease to remove.
+    async fn hold_lease(
+        jetstream: &async_nats::jetstream::Context,
+        storage_key: &str,
+    ) -> Result<Self> {
         let lease = harnx_runtime::nats_lease::NatsSessionLease::acquire(
             harnx_runtime::nats_lease::NatsLeaseAcquireParams {
                 jetstream: jetstream.clone(),
@@ -50,18 +71,10 @@ impl TestSessionSetup {
         let lease_key = NatsLeaseConfig::default().key_for_session(storage_key);
         lease.stop_renewal_for_test().await;
 
-        let metadata_store = SessionMetadataStore::ensure(jetstream, 1).await?;
-        metadata_store
-            .create(&SessionMetadata::new(
-                session_id,
-                SessionInitializer::named("oracle", Default::default()),
-            ))
-            .await?;
-
         Ok(Self {
             _lease: lease,
             lease_key,
-            metadata_store,
+            metadata_store: SessionMetadataStore::ensure(jetstream, 1).await?,
         })
     }
 
@@ -130,6 +143,90 @@ async fn session_delete_removes_stream_and_lease_and_is_idempotent() -> Result<(
     assert!(!deleted_again.lease_deleted);
 
     Ok(())
+}
+
+/// A cohort session's log is entries in a stream it shares with other
+/// sessions: deleting the session purges its entries and leaves the stream,
+/// and never creates a stream of the session's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_session_delete_removes_log_lease_and_record_and_is_idempotent() -> Result<()> {
+    require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let config = local_nats_config(server.url());
+    let jetstream = config.nats_jetstream("local").await?;
+    let session_id = "delete-cohort";
+    let storage_key = harnx_core::session_identity::session_key(Some("oracle"), session_id);
+    let location = open_cohort_session(&jetstream, session_id, &storage_key).await?;
+    append_user_message(&NatsSessionLog::new(jetstream.clone(), &storage_key)).await?;
+    let setup = TestSessionSetup::hold_lease(&jetstream, &storage_key).await?;
+    // The entry is under the cohort prefix and in no stream of the session's
+    // own, so `stream_deleted` below can only come from the purge.
+    assert_eq!(entries_under(&jetstream, &location).await?, 1);
+    assert!(jetstream
+        .get_stream(stream_name_for_session(&storage_key))
+        .await
+        .is_err());
+
+    let deleted = delete_remote_session(&config, "local", "oracle", session_id).await?;
+    assert!(deleted.stream_deleted, "the log's entries were purged");
+    assert!(deleted.lease_deleted);
+
+    setup
+        .assert_deleted(&config, &jetstream, &storage_key)
+        .await?;
+    assert!(jetstream.get_stream(&location.stream).await.is_ok());
+    assert_eq!(entries_under(&jetstream, &location).await?, 0);
+
+    let deleted_again = delete_remote_session(&config, "local", "oracle", session_id).await?;
+    assert!(!deleted_again.stream_deleted);
+    assert!(!deleted_again.lease_deleted);
+    assert!(jetstream
+        .get_stream(stream_name_for_session(&storage_key))
+        .await
+        .is_err());
+    Ok(())
+}
+
+/// Open a cohort session by an explicit id, as a frontend does, and return
+/// where its log lives.
+async fn open_cohort_session(
+    jetstream: &JetStream,
+    session_id: &str,
+    storage_key: &str,
+) -> Result<CohortLocation> {
+    let client = jetstream.client();
+    NatsSession::new(
+        NatsSessionConfig {
+            cluster: "local".to_string(),
+            initializer: SessionInitializer::named("oracle", Default::default())
+                .with_log_layout(SessionLogLayout::Cohort)?,
+            session_id: Some(session_id.to_string()),
+            activation_route: SessionActivationRoute::ClusterShared,
+        },
+        client,
+        jetstream.clone(),
+        harnx_runtime::utils::create_abort_signal(),
+    )
+    .await?;
+    let metadata = SessionMetadataStore::ensure(jetstream, 1)
+        .await?
+        .get(storage_key)
+        .await?
+        .context("the session's record was created")?
+        .metadata;
+    session_log_location(&metadata)?.context("the record names a cohort log")
+}
+
+async fn entries_under(jetstream: &JetStream, location: &CohortLocation) -> Result<usize> {
+    Ok(jetstream
+        .get_stream(&location.stream)
+        .await?
+        .info_with_subjects(location.entries_filter())
+        .await?
+        .try_fold(0, |total, (_, count)| async move { Ok(total + count) })
+        .await?)
 }
 
 #[tokio::test]

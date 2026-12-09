@@ -1,9 +1,11 @@
 //! Opening a legacy session's own `SESSION_<hash>` stream.
 
 use super::by_layout::off_stack;
+use super::cohort;
+use super::location::{known_cohort, KnownCohort};
 use super::{NatsSessionLog, DUPLICATE_WINDOW};
 use crate::nats_admin::stream_missing;
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use async_nats::jetstream::{
     context::{
         CreateStreamError, CreateStreamErrorKind, GetStreamError, GetStreamErrorKind, RequestError,
@@ -16,13 +18,31 @@ use std::error::Error as _;
 impl NatsSessionLog {
     /// Open the stream, creating it when missing if this handle has a
     /// creation replica count.
+    ///
+    /// Every path that creates a session's own stream comes through here.
+    /// A session this process knows as cohort never gets one: its stream is
+    /// opened, in case the session was made again as legacy elsewhere, and
+    /// never created. A missing one is reported by what the process knows
+    /// ([`Self::missing_known_cohort`]), on every handle. A handle without a
+    /// replica count only opens, and for any other session reports a
+    /// missing stream as the lookup's stream-not-found error.
     pub(super) async fn ensure_stream(&self) -> Result<Stream> {
-        let Some(replicas) = self.creation_replicas else {
-            return self
-                .jetstream
-                .get_stream(&self.stream_name)
-                .await
-                .with_context(|| self.open_failure());
+        let known = known_cohort(&self.session_id);
+        let replicas = match (self.creation_replicas, known) {
+            (Some(replicas), None) => replicas,
+            (None, None) => {
+                return self
+                    .jetstream
+                    .get_stream(&self.stream_name)
+                    .await
+                    .with_context(|| self.open_failure())
+            }
+            (_, Some(known)) => {
+                return match self.look_up_stream().await? {
+                    Ok(stream) => Ok(stream),
+                    Err(_missing) => Err(self.missing_known_cohort(known)),
+                }
+            }
         };
 
         self.jetstream
@@ -36,6 +56,44 @@ impl NatsSessionLog {
             })
             .await
             .with_context(|| self.create_failure(replicas))
+    }
+
+    /// Why the own stream of a session this process knows as cohort is
+    /// missing. When its record is gone, it reads as legacy but was deleted.
+    /// When the cache names a cohort location, the caller's legacy answer is
+    /// stale, and the error says so without saying the session ended, so an
+    /// append's layout retry reads the record again.
+    fn missing_known_cohort(&self, known: KnownCohort) -> anyhow::Error {
+        match known {
+            KnownCohort::Deleted => cohort::deleted(&self.session_id),
+            KnownCohort::Located => anyhow!(
+                "Session '{}' was taken for legacy, but its log is in a cohort stream: read its record again",
+                self.session_id
+            ),
+        }
+    }
+
+    /// The session's own stream for a read that needs it and never creates
+    /// it, once a fresh read of the record said legacy. A missing stream is
+    /// the lookup's stream-not-found error, unless this process knows the
+    /// session as cohort, as [`Self::ensure_stream`] reports it.
+    pub(super) async fn required_own_stream(&self) -> Result<Stream> {
+        match self.jetstream.get_stream(&self.stream_name).await {
+            Ok(stream) => Ok(stream),
+            Err(missing) if stream_missing(&missing.kind()) => {
+                Err(self.missing_own_stream(missing))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// [`Self::required_own_stream`]'s error for a missing stream, from the
+    /// lookup's error `missing`.
+    pub(super) fn missing_own_stream(&self, missing: GetStreamError) -> anyhow::Error {
+        match known_cohort(&self.session_id) {
+            Some(known) => self.missing_known_cohort(known),
+            None => missing.into(),
+        }
     }
 
     /// [`Self::ensure_stream`]'s first request and nothing more: the stream,

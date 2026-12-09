@@ -166,20 +166,115 @@ of per-key KV purge: a per-key PURGE marker leaves the subject listed forever,
 which "keys gone" checks and listings then misreport.
 
 `delete_session_leftovers` never touches the canonical record: the final
-revision-conditional purge of `sessions/<key>/meta` runs in `delete_session_state`
-(`harnx-runtime/src/nats_admin.rs`), after the leftovers cascade and the A2A
-cleanup, conditioned on the KV revision captured when deletion started (#2855).
-While the canonical record remains — any earlier failure leaves it in place,
-with the session still owned by its old owner — other prompt-scope callers
-cannot claim a partially deleted ID, and re-running `harnx delete session` or
-retention GC can finish the job. A deletion that saw no canonical record at
-start skips the final purge, so it never removes a record a later creator
-wrote. The reorder protects the canonical key only while the owner record
-remains; it does not fence later incarnations of a reused ID in storage —
-media, plans, raw transcript streams, in-flight workers, deferred creates,
-key-only RPCs, and live NATS advisories before an open stream's next durable cut
-check are not incarnation-fenced (actors, observers, and guarded `session/get`
-/ AG-UI SSE runs are, as noted above).
+revision-conditional purge of `sessions/<key>/meta` runs in
+`delete_session_state` (`harnx-runtime/src/nats_admin.rs`), after the leftovers
+cascade and the A2A cleanup, conditioned on the KV revision captured when
+deletion started (#2855). While the canonical record remains — any earlier
+failure leaves it in place, with the session still owned by its old owner —
+other prompt-scope callers cannot claim a partially deleted ID, and re-running
+`harnx delete session` or retention GC can finish the job. A deletion that saw
+no canonical record at start skips the final purge, so it never removes a
+record a later creator wrote. The reorder protects the canonical key only while
+the owner record remains; it does not fence later incarnations of a reused ID
+in storage — media, plans, raw transcript streams, in-flight workers, deferred
+creates, key-only RPCs, and live NATS advisories before an open stream's next
+durable cut check are not incarnation-fenced (actors, observers, and guarded
+`session/get` / AG-UI SSE runs are, as noted above). One case is caught: a
+cohort session deleted and created again between a deletion's record read and
+its close, or its second read of a record it found already closed, is left
+alone by that deletion, apart from the old prefix (see below).
+
+### Deleting a cohort session's transcript
+
+A cohort session's transcript is its prefix of a shared stream, so the cascade
+can't stop writers by deleting a stream. `SessionMetadataDeletion::begin` (and
+`begin_guarded`, for `harnx delete expired-sessions`) reads the canonical
+record from the leader, takes the A2A fence, and only then closes the location
+the record names (`nats_admin/transcript.rs`): `recorded_log_to_close` decodes
+the location alone and sets its `closed` flag in the record's JSON, leaving
+every other field as stored, and a CAS on the revision read writes it. The
+close comes after the fence because a deletion the fence refuses must leave the
+session usable.
+
+When the close's CAS finds the record changed, `harnx delete session` and the
+GC passes (`begin`) read it again and act on what it holds now:
+
+- A live record naming the same stream, prefix and incarnation (a metadata
+  patch): the close is retried at its revision, at most 3 times in all; a
+  third conflict fails the deletion without reading the record again. The
+  record is in place as its last writer left it: open after a metadata patch,
+  closed if another deletion closed it.
+- No live record (another deletion removed it): the cascade goes on, since
+  every step is safe to repeat, and the final purge reports `RevisionChanged`.
+- A live record naming another location, none, or one that can't be read: the
+  session was deleted and created again meanwhile. The deletion that let it be
+  created again already removed everything of the old incarnation except, at
+  most, the prefix this cascade read. Everything else the cascade removes is
+  keyed by the session ID and now belongs to the new session, so the cascade
+  purges only that prefix, releases the A2A fence without finishing it, skips
+  the session's own stream, lease, journal, metadata keys, checkpoints, plans,
+  media and A2A rows, and reports `RevisionChanged`, with `stream_deleted` true
+  only if the purge removed entries. The fence ran before the close, so a new
+  session that already had A2A state by then has lost its A2A context key, as
+  after any deletion that fails past the fence.
+
+A record `begin` finds already closed, left by an interrupted deletion, has no
+close to write, so no CAS would notice a record removed or written while the
+fence was taken. `begin` reads it once more after the fence and acts on what it
+holds by the same three cases; a record that still names the location closed is
+taken as it is, with no write.
+
+`harnx delete expired-sessions` (`begin_guarded`) does not retry: it chose the
+session by the revision it listed, and a record written since may be a session
+that became active again. Its first conflict fails the cascade entry with
+`changed while the cleanup was closing its log`; the pass counts a failed
+attempt and picks the session up again on a later run. So the guarded cascade
+never reaches the "created again" branch. For a record an interrupted deletion
+already closed, `begin_guarded` makes the same read after the fence, and fails
+the same way unless the record is still live at the listed revision. A legacy
+record gets no such read in either entry. An entry that fails after the fence
+took the session's A2A state, or whose close failed without saying whether it
+was written, fails as `EntryFailedPartway`, and the pass reports the session
+failed with `partial_possible` set; a refused close of a session with no A2A
+state changed nothing and is reported without it.
+
+A failed close leaves what any failure after the fence leaves, for a legacy
+session too: the fence has already purged the session's A2A context, if it had
+one. The entry releases the fence's scoped A2A lease before it returns the
+error, so a retry started at once is not refused for it; a later step that
+fails leaves the lease to the task the dropped fence spawns, or to expire.
+After a close, the final purge is conditioned on the revision the close wrote,
+so a record changed after the close survives, closed, and the deletion reports
+`RevisionChanged`. A failure after the close leaves the record in place and
+closed, and a second run finishes the deletion without writing the record
+again. The final purge is the exception: when the broker applied it and its
+reply was lost, the deletion fails with the record already gone, and a second
+run finds nothing left to remove. A location that can't be read (not a JSON
+object, malformed, or minted for another session) is logged as a warning; the
+close and the prefix purge are skipped and everything else, the record
+included, is deleted.
+
+`delete_transcript` then always deletes the session's own `SESSION_<hash>`
+stream if it exists, whatever the record said, and for a cohort session purges
+`<prefix>.*` with `purge_cohort_log` (`nats_session_log/cohort/purge.rs`), a
+filtered purge with no sequence. The cohort stream itself is never deleted, and
+a missing one is not created. `SessionDeleteResult::stream_deleted` is true when
+the own stream was deleted or the purge removed at least one entry.
+
+The close stops every append that reads the record. An append from a cached
+open location doesn't read it while the prefix holds entries, so such a writer
+keeps appending until the purge; its next append then finds the prefix empty,
+reads the record and fails. The one gap is entry 1 of a session with no
+entries: an append that read the record before the close publishes it with
+nothing to conflict with, so it can land after the purge, and appends from a
+cached open location follow it. Nothing removes those entries yet. Which reads
+of a closed location fail is set out in
+[sessions](sessions.md#deleting-a-cohort-session).
+
+Once the record is purged, a fresh read takes the session for legacy, and
+nothing in the broker says it was cohort. What stops a `SESSION_<hash>` stream
+being created for it is per-process: see
+[sessions](sessions.md#deleting-a-cohort-session).
 
 ### Canonical `cid:` URL scheme
 

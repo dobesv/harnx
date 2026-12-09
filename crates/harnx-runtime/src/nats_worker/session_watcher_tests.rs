@@ -1,8 +1,10 @@
 use super::session_watcher::{spawn_session_watcher, InterruptNotice, SessionWatcherCtx};
 use crate::nats_session_log::{cohort_test_support, NatsSessionLog};
+use crate::nats_session_metadata::SessionMetadata;
 use crate::nats_test_common::spawn_nats_server;
 use crate::nats_tool_provider::{InFlightRegistration, NatsInFlightCalls};
-use futures_util::StreamExt;
+use crate::session_log_layout::SessionLogLayout;
+use futures_util::{StreamExt, TryStreamExt};
 use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::session::SessionLogEntry;
 use harnx_toolset::{CancelAcceptance, ControlKind, ControlMessage};
@@ -420,5 +422,141 @@ async fn a_cohort_session_s_cancel_interrupts_only_that_session() {
     let notice = watched.interrupted.lock().clone().unwrap();
     assert_eq!(notice.cancel_seq, cancel_number);
     assert_eq!(notice.cancellation_id.as_deref(), Some("cancel-first"));
+    watched.watcher.abort();
+}
+
+/// How long a test waits for a watcher whose consumer was deleted to open a
+/// new one. The consumer notices it is gone only after two of its 5 s idle
+/// heartbeats go missing, and the watcher waits a little before reopening.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A cohort session of `agent`, watched from its first entry, and its
+/// record. The watcher has seen an entry, so its consumer is in place.
+async fn watched_cohort_session(
+    js: &async_nats::jetstream::Context,
+    agent: &str,
+) -> (WatchedSession, NatsSessionLog, SessionMetadata) {
+    let metadata = cohort_test_support::record(
+        agent,
+        &cohort_test_support::new_id(),
+        SessionLogLayout::Cohort,
+    );
+    cohort_test_support::create_record(js, &metadata).await;
+    let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
+    let start_after = log.append_event_async(&user("hi")).await.unwrap();
+    let watched = WatchedSession::watch(js.clone(), metadata.storage_key(), start_after).await;
+    log.append_event_async(&user("steer")).await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    assert!(
+        wait_until(deadline, || watched.pending_input.load(Ordering::Relaxed)).await,
+        "the watcher follows the session"
+    );
+    (watched, log, metadata)
+}
+
+/// Delete every consumer on the stream that holds `metadata`'s log, as a
+/// broker that lost them would.
+async fn break_consumers(js: &async_nats::jetstream::Context, metadata: &SessionMetadata) {
+    let stream = js
+        .get_stream(cohort_test_support::location_in(metadata).stream)
+        .await
+        .unwrap();
+    let names: Vec<String> = stream.consumer_names().try_collect().await.unwrap();
+    assert!(!names.is_empty(), "the watcher's consumer is on the stream");
+    for name in names {
+        stream.delete_consumer(&name).await.unwrap();
+    }
+}
+
+/// The watcher's task finishes within [`WAIT`].
+async fn assert_finishes(watched: &mut WatchedSession, why: &str) {
+    tokio::time::timeout(WAIT, &mut watched.watcher)
+        .await
+        .unwrap_or_else(|_| panic!("the watcher still runs after {why}"))
+        .unwrap();
+}
+
+/// The two sessions belong to different agents, so each is alone in its
+/// cohort stream and breaking one's consumer leaves the other's alone. Both
+/// wait out the same missed heartbeats at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_watcher_ends_when_its_session_is_deleted_or_created_again() {
+    let Some((_server, js)) = cohort_test_support::broker().await else {
+        return;
+    };
+    let deleted = async {
+        let (mut watched, log, metadata) = watched_cohort_session(&js, "agent/deleted").await;
+        cohort_test_support::purge(&js, &cohort_test_support::location_in(&metadata)).await;
+        cohort_test_support::purge_record(&js, log.storage_key()).await;
+        break_consumers(&js, &metadata).await;
+        assert_finishes(&mut watched, "its session was deleted").await;
+    };
+    let created_again = async {
+        let (mut watched, _log, metadata) = watched_cohort_session(&js, "agent/again").await;
+        let new =
+            cohort_test_support::another_incarnation(&cohort_test_support::location_in(&metadata));
+        cohort_test_support::re_create_at(&js, &metadata, &new).await;
+        cohort_test_support::store_entries(&js, &new, 1, 5).await;
+        break_consumers(&js, &metadata).await;
+        assert_finishes(&mut watched, "its session was created again").await;
+    };
+    tokio::join!(deleted, created_again);
+}
+
+/// A worker reads the session's tail before it starts the watcher. When
+/// that read already found the session deleted, this process remembers it
+/// in the absent answer it cached, and the watcher's first open, which has
+/// no log to stay on yet, starts from that answer: it must end the watcher
+/// rather than fail as a missing stream every time it reopens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watcher_started_on_a_deleted_session_ends() {
+    let Some((_server, js)) = cohort_test_support::broker().await else {
+        return;
+    };
+    let metadata = cohort_test_support::record(
+        cohort_test_support::AGENT,
+        &cohort_test_support::new_id(),
+        SessionLogLayout::Cohort,
+    );
+    cohort_test_support::create_record(&js, &metadata).await;
+    let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
+    let start_after = log.append_event_async(&user("hi")).await.unwrap();
+    cohort_test_support::purge(&js, &cohort_test_support::location_in(&metadata)).await;
+    cohort_test_support::purge_record(&js, log.storage_key()).await;
+    assert!(
+        log.tail_number_async().await.is_err(),
+        "the session is gone"
+    );
+
+    let mut watched = WatchedSession::watch(js.clone(), metadata.storage_key(), start_after).await;
+    assert_finishes(&mut watched, "its session was deleted").await;
+}
+
+/// A consumer the broker lost is opened again on the same log, from the
+/// entry the watcher saw last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broker_hiccup_still_reconnects() {
+    let Some((_server, js)) = cohort_test_support::broker().await else {
+        return;
+    };
+    let (watched, log, metadata) = watched_cohort_session(&js, cohort_test_support::AGENT).await;
+    break_consumers(&js, &metadata).await;
+    let cancel_number = log
+        .append_event_async(&SessionLogEntry::cancel_request(
+            "cancel-after-hiccup".to_string(),
+            "frontend".to_string(),
+        ))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    assert!(
+        wait_until(deadline, || watched.abort_signal.aborted()).await,
+        "the watcher reconnects and sees the Cancel"
+    );
+    assert_eq!(
+        watched.interrupted.lock().clone().unwrap().cancel_seq,
+        cancel_number
+    );
+    assert!(!watched.watcher.is_finished());
     watched.watcher.abort();
 }

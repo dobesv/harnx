@@ -133,8 +133,9 @@ cohort session must purge first.
 A cohort entry's message id starts with `<storage key>:<incarnation>:`. Each
 incarnation of a session has a prefix of its own, ending in its incarnation, so
 a session deleted and created again on the same day never reads an earlier
-incarnation's entries as its own. Entries left under an earlier prefix belong
-to no record: they are orphans, and nothing removes them yet. A process whose
+incarnation's entries as its own. The deletion cascade purges the prefix the
+record names; entries it leaves under a prefix no record names (when it could
+not read the location) are orphans, and nothing removes them yet. A process whose
 cached location names an earlier incarnation keeps reading and appending there
 until that prefix is purged, and then finds it empty. A fenced append that
 finds its prefix empty where it expected entries, or another incarnation's
@@ -155,10 +156,12 @@ stream, though they may write a cohort session's entry 1 once its cohort stream
 exists. `ensure_log_async` looks before it creates: the session's own stream
 first, then a fresh read of the record. So a cohort session never gets a
 `SESSION_<hash>` stream, and a closed location is refused. Once a deleted
-session's record is gone, though, the record reads as legacy and
-`ensure_log_async` creates the session's own stream, as for any legacy
-session. Don't bootstrap a log with a read instead: a read with a
-replica count creates a missing legacy stream, but never a cohort stream.
+cohort session's record is gone, the record reads as legacy: a process that
+knew the session as cohort refuses it as deleted, and one that never read its
+record creates the session's own stream, as for any legacy session (see
+[deleting a cohort session](#deleting-a-cohort-session)). Don't bootstrap a
+log with a read instead: a read with a replica count creates a missing legacy
+stream, but never a cohort stream.
 
 Read the tail with `tail_number_async`, which answers the newest entry's
 number (0 for none) without reading the entry, and follow a log with
@@ -178,8 +181,12 @@ delivered; the caller decides where to follow from next (see
 [NATS](nats.md#following-a-sessions-log)).
 
 A required read (`load_events_latest_required_async`) of a cohort log fails
-when the record names a closed location or is gone, when the cohort stream is
-missing, and when the log changes under the read three times in a row (each
+when the record names a closed location, when the record is gone, the session
+has no stream of its own and this process knew it as cohort (see
+[Deleting a cohort session](#deleting-a-cohort-session); a process that didn't
+gets the stream-not-found error of a legacy session with no stream, and a
+`SESSION_<hash>` stream that exists is read as the legacy log it is), when the
+cohort stream is missing, and when the log changes under the read three times in a row (each
 time it reads the record again and starts over where it now points). An open
 location whose prefix holds no entries is an empty transcript when a second
 read of the record still names it and its stream exists; a location the record
@@ -258,6 +265,94 @@ released or expired lease leaves, it retries with a plain `update` and drops
 the TTL, so a holder that dies before its first renewal keeps the session
 forever. `nats_lease/slot.rs` publishes the create itself, expecting the
 marker's revision.
+
+### Deleting a cohort session
+
+The deletion cascade closes the location the record names, purges the entries
+under its prefix, and purges the record last (see
+[identity and storage](identity-and-storage.md#deleting-a-cohort-sessions-transcript)
+for the order and what a failure at each step leaves). The cohort stream stays,
+even after its last session is deleted; nothing removes empty cohort streams
+yet.
+
+An append that finds the location closed fails with `LogEndedError`
+(`nats_session_log/ended.rs`), `LogEnded::Deleted`, whose text is
+`The transcript of session '<key>' was deleted`, and doesn't retry it: waiting
+won't bring the record back. An append from a cached open location reads the
+record only when the prefix is empty where it expected entries, so it keeps
+appending until the purge and fails at its next append after it. Entry 1 of a
+session with no entries can still land after the purge when its append read
+the record before the close, and appends from a cached open location then
+follow it; nothing removes those entries yet.
+
+Reads that load entries through a handle from `NatsSessionLog::new`, which
+only opens logs, answer an empty log once the location is closed, as they do
+for a missing legacy stream: `load_events_async`, `load_events_after_async`
+and `replay_from_async`, `load_events_at_least_async`,
+`load_events_latest_async`, `load_window_async` and `load_entry_async`. Every
+other read fails with the same `LogEndedError`: those reads through a handle
+with a replica count, `last_entry_async`, `tail_number_async` and
+`follow_after` on any handle, the required read
+(`load_events_latest_required_async`) and `ensure_log_async`. Once the record
+is purged, these answers hold only in a process that knew the session as
+cohort, and only while the session has no `SESSION_<hash>` stream: one that a
+process which took the deleted session for legacy created is opened and read
+like any legacy log (see below). A read through a cached location reads the record again
+only when the location is closed or its prefix empty (see above), so it sees
+the deletion once this process has seen the close or the prefix has been
+purged. An observer cut captured before the
+deletion fails with `ObserverIdentityLost` once the location is closed, and
+still does once the record is gone.
+
+Once the record is purged, nothing in the broker says the session was cohort,
+and a fresh read answers legacy. The location cache
+(`nats_session_log/location.rs`) keeps that knowledge per process: an absent
+answer that replaces a cohort location, or another absent answer that did,
+remembers the session was cohort, and a later record of either layout clears
+it. A read that saw the cohort location but lost to the absent answer, having
+started before the deletion and finished after it, sets it too, since its
+caller goes on to act on that location. `known_cohort` reads it without a
+request and answers `Deleted` for such an absent answer and `Located` while
+the cache names a cohort location.
+`ensure_stream` (`nats_session_log/legacy_stream.rs`), the one path that
+creates a session's own stream, checks it on every handle. A known cohort
+session's own stream is opened if it exists, because the session may have
+been created again as legacy, and is never created. When it is missing,
+`Deleted` fails with `LogEndedError`; `Located` means the caller's legacy
+answer raced a re-creation of the session as cohort, and fails with a plain
+error, which an append's layout retry answers by reading the record again. So
+an append through a handle from `NatsSessionLog::new` answers the same as one
+through a handle with a replica count, and reads that load entries through it
+answer an empty log for a deleted session, as for a missing legacy stream.
+`tail_number_async`, `follow_after` and the required read, which never create
+a stream, check `Deleted` too when the session's own stream is missing and a
+fresh read says legacy, so they keep answering `LogEndedError` after the
+first call has left the absent answer in the cache, instead of a
+stream-not-found error. For any other session a missing stream gives the
+error it always did, after the same requests.
+
+This covers only processes that read the record while it named a cohort
+location. A process that never read it, a restarted one, or one whose
+4096-entry cache evicted the key takes the session for legacy, and a handle
+with a replica count there creates a `SESSION_<hash>` stream for it. That
+stream has no record, and it is not always empty: an append through such a
+handle lands in it and is reported stored. While it exists, the ID can't be
+created again as a cohort session, since a cohort claim refuses a key with a
+stream of its own (`nats_session/metadata.rs`). When session retention
+(`cleanup_remote_sessions_days`) is set, the orphan-stream sweep
+(`session_stream_gc.rs`) deletes it once it has gone unwritten for the
+retention window; otherwise `harnx delete orphan-streams` does, and so does
+running `harnx delete session` again, since the cascade always deletes the
+session's own stream. Nothing prevents it from being created.
+
+A worker's session watcher on a deleted cohort session does not end when the
+session is deleted: the purge leaves the shared stream and the watcher's
+consumer in place, so the consumer just goes quiet. The watcher ends only when
+its follower errors for some other reason and the reopen finds the session
+deleted. A watcher first opened after the deletion ends at that open, as long as
+this process knew the session as cohort. The turn itself ends through lease
+loss, and the watcher is stopped with it (see
+[NATS](nats.md#following-a-sessions-log)).
 
 ### Adding per-session data
 

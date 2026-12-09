@@ -59,7 +59,7 @@ fn a_caller_holds_an_operation_by_pointer() {
         ),
         (
             "follow_after",
-            size_with_client(|log, client| log.follow_after(client, 0)),
+            size_with_client(|log, client| log.follow_after(client, 0, None)),
         ),
         (
             "append_event",

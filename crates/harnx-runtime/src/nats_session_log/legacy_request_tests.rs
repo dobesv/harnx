@@ -4,6 +4,7 @@
 
 use super::cohort_test_support::*;
 use super::fenced_tests::user;
+use super::location::{resolve, Freshness, LogLocation};
 use super::*;
 use crate::nats_admin::stream_missing;
 use crate::session_log_layout::SessionLogLayout;
@@ -70,6 +71,8 @@ fn expected(requests: &[&str]) -> Vec<String> {
 
 const INFO: &str = "STREAM.INFO.S";
 const GET: &str = "STREAM.MSG.GET.S";
+const KV_INFO: &str = "STREAM.INFO.KV_harnx_sessions";
+const KV_GET: &str = "STREAM.MSG.GET.KV_harnx_sessions";
 
 /// The requests main makes for every public operation, for one handle on a
 /// log holding entries 1 and 2. Appends leave entries behind, so they come
@@ -136,10 +139,21 @@ async fn assert_main_requests(observer: &mut Observer, log: &NatsSessionLog) {
     let client = observer.calls.clone();
     assert_eq!(
         observer
-            .requests_of(log, log.follow_after(&client, 2))
+            .requests_of(log, log.follow_after(&client, 2, None))
             .await,
         expected(&[INFO, "CONSUMER.CREATE.S"]),
         "follow_after"
+    );
+    // Reopened on the log an earlier follower was on: the same requests.
+    assert_eq!(
+        observer
+            .requests_of(
+                log,
+                log.follow_after(&client, 2, Some(&FollowedLog::Legacy))
+            )
+            .await,
+        expected(&[INFO, "CONSUMER.CREATE.S"]),
+        "follow_after on the same log"
     );
     // Open, check for a retention gap, then as load_events_latest.
     assert_eq!(
@@ -238,6 +252,100 @@ async fn legacy_logs_make_the_requests_they_always_made() {
             "ensure_log"
         );
     }
+}
+
+/// A legacy session deleted after this process read its record: its stream
+/// is gone and its record purged. The purge marker follows a legacy answer,
+/// not a cohort one, so a handle with a replica count makes the session's
+/// stream again with the requests it always made: from `ensure_log_async`,
+/// or from a first append that finds the stream missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_session_whose_record_was_purged_is_created_again_as_before() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let mut observer = Observer::start(server.url(), js.client()).await;
+
+    let ensured = deleted_legacy_log(&js, &mut observer).await;
+    assert_eq!(
+        observer
+            .requests_of(&ensured, ensured.ensure_log_async())
+            .await,
+        expected(&[INFO, KV_INFO, KV_GET, INFO, "STREAM.CREATE.S"]),
+        "ensure_log"
+    );
+
+    let appended = deleted_legacy_log(&js, &mut observer).await;
+    assert_eq!(
+        observer
+            .requests_of(&appended, appended.append_event_async(&user("again")))
+            .await,
+        expected(&[INFO, KV_INFO, KV_GET, INFO, "STREAM.CREATE.S", PUB]),
+        "a first append"
+    );
+}
+
+/// The same deleted legacy session through a handle from
+/// `NatsSessionLog::new`, which creates nothing: an append and a required
+/// read fail with the stream-not-found error they always did, after the
+/// requests they always made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_legacy_session_keeps_its_stream_not_found_errors() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let mut observer = Observer::start(server.url(), js.client()).await;
+
+    let deleted = deleted_legacy_log(&js, &mut observer)
+        .await
+        .storage_key()
+        .to_owned();
+    let open_only = NatsSessionLog::new(js.clone(), deleted);
+    assert_eq!(
+        observer
+            .requests_of(&open_only, async {
+                let error = open_only.append_event_async(&user("again")).await;
+                assert!(is_stream_not_found(&error.unwrap_err()));
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO, KV_INFO, KV_GET, INFO]),
+        "an append"
+    );
+    assert_eq!(
+        observer
+            .requests_of(&open_only, async {
+                let error = open_only.load_events_latest_required_async().await;
+                assert!(is_stream_not_found(&error.unwrap_err()));
+                anyhow::Ok(())
+            })
+            .await,
+        expected(&[INFO, KV_INFO, KV_GET]),
+        "a required read"
+    );
+}
+
+/// A legacy log with a record, whose record this process has read, then
+/// deleted as the cascade deletes a legacy session: its stream, then its
+/// record. The setup's own requests are measured and dropped.
+async fn deleted_legacy_log(
+    js: &async_nats::jetstream::Context,
+    observer: &mut Observer,
+) -> NatsSessionLog {
+    let (_, creating) = legacy_log(js, observer, true).await;
+    let key = creating.storage_key().to_owned();
+    observer
+        .requests_of(&creating, async {
+            assert_eq!(
+                resolve(js, &key, Freshness::Fresh).await?,
+                LogLocation::Legacy
+            );
+            js.delete_stream(stream_name_for_session(&key)).await?;
+            purge_record(js, &key).await;
+            anyhow::Ok(())
+        })
+        .await;
+    creating
 }
 
 /// A claim asks whether the session's own stream exists with one lookup,

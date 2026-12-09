@@ -53,10 +53,15 @@ mod tail_number;
 /// Following a session's entries as they are appended.
 mod follow;
 
+/// Why a session's log can no longer be used.
+mod ended;
+
 use by_layout::IfDeleted;
+pub(crate) use cohort::purge_cohort_log;
 use cohort::Appended;
 pub(crate) use conflict::{is_sequence_conflict, TailConflict};
-pub(crate) use follow::Followed;
+pub(crate) use ended::{log_ended, LogEnded, LogEndedError};
+pub(crate) use follow::{Followed, FollowedLog};
 use location::{resolve, Freshness, LogLocation};
 
 pub use window::{LogWindow, SCAN_BYTE_LIMIT, SCAN_RECORD_LIMIT};
@@ -270,11 +275,14 @@ impl NatsSessionLog {
         // (`creation_replicas == None`) that's a policy error, not a blip, so
         // retrying it just burns the recovery window before the same failure.
         // A creation-capable handle never sees not-found here (`get_or_create`
-        // makes it), so this only changes the None path.
+        // makes it), so this only changes the None path. A deleted session
+        // is refused at once too: its record won't come back by waiting.
         harnx_nats_common::recovery::retry_until(
             tokio::time::Instant::now() + harnx_nats_common::recovery::RECOVERY_TIMEOUT,
             || self.target(location.clone()),
-            |error| !is_stream_not_found(error) && !names_a_foreign_location(error),
+            |error| {
+                !is_stream_not_found(error) && !names_a_foreign_location(error) && !log_ended(error)
+            },
         )
         .await
     }
@@ -427,8 +435,9 @@ impl NatsSessionLog {
     ///
     /// A cohort session's tail is the newest entry under its prefix, and a
     /// missing cohort stream holds none. A closed cohort location is an
-    /// error, as it is for every read. A legacy session's read goes through
-    /// `ensure_stream`: a creation-capable handle (with a
+    /// error on any handle, where a read that loads entries through a handle
+    /// that only opens logs answers an empty log. A legacy session's read
+    /// goes through `ensure_stream`: a creation-capable handle (with a
     /// configured replica count) creates the stream when missing, and a
     /// read-only handle errors with stream-not-found instead of reporting
     /// absence — either way wrong for a read-only probe of a session that may
@@ -549,7 +558,12 @@ impl NatsSessionLog {
     async fn open_stream_for_read(&self) -> Result<Option<jetstream::stream::Stream>> {
         match self.ensure_stream().await {
             Ok(stream) => Ok(Some(stream)),
-            Err(error) if self.creation_replicas.is_none() && is_stream_not_found(&error) => {
+            // A deleted transcript reads as empty to a handle that only
+            // opens logs, as a missing legacy stream does.
+            Err(error)
+                if self.creation_replicas.is_none()
+                    && (is_stream_not_found(&error) || log_ended(&error)) =>
+            {
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -869,3 +883,7 @@ mod ensure_tests;
 #[cfg(test)]
 #[path = "nats_session_log/required_read_tests.rs"]
 mod required_read_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/deleted_session_tests.rs"]
+mod deleted_session_tests;
