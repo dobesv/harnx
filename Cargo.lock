@@ -2692,6 +2692,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fast-srgb8"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4266,7 +4277,7 @@ dependencies = [
  "crossterm",
  "dirs 7.0.0",
  "duct",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures-util",
  "fuzzy-matcher",
  "globset",
@@ -4416,7 +4427,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "base64 0.23.1",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "globset",
  "harnx-blob-store",
  "harnx-core",
@@ -4465,7 +4476,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "gix",
  "harnx-core",
  "harnx-git-history",
@@ -4583,7 +4594,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs 7.0.0",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures-util",
  "globset",
  "harnx-toolset",
@@ -4666,7 +4677,7 @@ version = "0.36.2"
 dependencies = [
  "anyhow",
  "async-trait",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "harnx-core",
  "harnx-metrics",
  "harnx-toolset",
@@ -4686,7 +4697,7 @@ name = "harnx-fetch"
 version = "0.36.2"
 dependencies = [
  "anyhow",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures-util",
  "harnx-core",
  "html_to_markdown",
@@ -4737,7 +4748,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "base64 0.23.1",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "gix",
  "glob",
  "harnx-blob-store",
@@ -4779,7 +4790,7 @@ version = "0.36.2"
 dependencies = [
  "anyhow",
  "async-trait",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "harnx-core",
  "harnx-metrics",
  "harnx-toolset",
@@ -5262,7 +5273,7 @@ dependencies = [
  "crossterm",
  "dirs 7.0.0",
  "duct",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures-util",
  "fuzzy-matcher",
  "globset",
@@ -5605,7 +5616,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "crossterm",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures-util",
  "harnx-blob-store",
  "harnx-core",
@@ -9881,7 +9892,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
