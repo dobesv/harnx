@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{ScriptCommand, ScriptEnv, ScriptLimits, ScriptPythonFunctions};
 
-use super::{python_lines::PreludePython, resolver, BashKitBackend, CommandAdapter, RunControl};
+use super::{resolver, BashKitBackend, CommandAdapter, RunControl};
 
 pub(super) fn build_shell(
     limits: &ScriptLimits,
@@ -58,6 +58,6 @@ fn with_python(
         .fold(builder, |builder, name| {
             let python = bashkit::Python::with_limits(python_limits.clone())
                 .with_external_handler_and_prelude(names.clone(), handler.clone(), prelude.clone());
-            builder.builtin(name, Box::new(PreludePython::new(python, &prelude)))
+            builder.builtin(name, Box::new(python))
         })
 }

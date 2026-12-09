@@ -1,5 +1,34 @@
 use super::*;
 
+#[tokio::test]
+async fn bounded_attachment_reads_charge_cold_and_cached_bytes() {
+    let fetcher = FakeFetcher::png();
+    let fs = AttachmentFs::new(fetcher.clone());
+    let path = PathBuf::from(format!("/{}", cid('a')));
+    let reject = |bytes| {
+        assert_eq!(bytes, PNG.len());
+        Err(io::Error::other("read budget exhausted").into())
+    };
+
+    assert!(fs.read_file_bounded(&path, Some(&reject)).await.is_err());
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+    assert_usage(&fs, 0, 0);
+    assert_settled_budget(&fs);
+    assert_no_download_locks(&fs, "a rejected read must release its download lock");
+
+    let allow = |bytes| {
+        assert_eq!(bytes, PNG.len());
+        Ok(())
+    };
+    assert_eq!(
+        fs.read_file_bounded(&path, Some(&allow)).await.unwrap(),
+        PNG
+    );
+    assert!(fs.read_file_bounded(&path, Some(&reject)).await.is_err());
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+    assert_usage(&fs, PNG.len() as u64, 1);
+}
+
 /// Returns bytes even when they exceed the fetch limit, so the filesystem's
 /// post-fetch checks must protect against stale metadata and broken fetchers.
 struct MetadataFetcher {

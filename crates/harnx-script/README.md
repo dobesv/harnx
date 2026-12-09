@@ -52,7 +52,7 @@ async fn example() {
 - The `bash` tool's result carries the status, exit code and an inner call trace;
   `harnx info script-usage` aggregates them across stored sessions (see the
   [command-line guide](../../docs/command-line-guide.md)).
-- BashKit is pinned to `=0.21.1`, with `jq` and `python` enabled. HTTP, SSH,
+- BashKit is pinned to `=0.23.0`, with `jq` and `python` enabled. HTTP, SSH,
   git and host filesystems aren't enabled. `http`/`curl`/`wget` are also filtered out at
   construction. Builtins operate on virtual files, including BashKit's synthetic
   `/etc` and `/proc`, not host files.
@@ -113,23 +113,14 @@ re-runs `python3`.
 ### Python host functions
 
 Set `ScriptRequest.python_functions` to `Some(ScriptPythonFunctions { names,
-handler, prelude })`. Both `python` and `python3` then use BashKit 0.21.1's
-`python_with_external_handler` with the same Python resource limits. Names are an
-allowlist; an unregistered name raises `NameError` without calling the handler.
-The adapter also checks dispatch names so returned callable values can't bypass
-that allowlist.
+handler, prelude })`. Both `python` and `python3` register the same host
+functions and use the same Python resource limits. Names form an allowlist.
+An unregistered name raises `NameError` without calling the handler. Dispatch
+checks the name again before invoking the host.
 
-`prelude: Some(source)` runs that Python before the script's own, in the same
-interpreter. Tracebacks and syntax errors still show the script's own line
-numbers, and a frame inside the prelude is shown as `File "<harnx tools>"`.
-Only frames of the main script are rewritten; with `python3 -c` an `exec` snippet
-shares the name `<string>` and is rewritten too. BashKit parses the prelude and
-the script as one module, so a script cannot start with a `from __future__`
-import while a prelude is set; its failure carries a one-line hint saying so.
-`prelude: None` registers the builtins exactly as above. BashKit 0.21.1 strips a
-leading `#!` line only when no prelude is prepended, so callers passing shebang
-Python without a prelude must rewrite `#!` to `#` to keep line 1 counted in
-tracebacks.
+BashKit compiles the optional prelude and the script as separate modules in one
+interpreter. Both keep their original line numbers and can start with
+`from __future__` imports. Tracebacks label prelude frames `<bashkit prelude>`.
 
 A prelude is how a host gives Python an object built on one host function.
 `harnx-runtime` registers the hidden function `_harnx_call` and a prelude from
