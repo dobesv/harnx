@@ -350,14 +350,28 @@ fn assemble_synthetic_tool_message(pending: PendingToolCalls, error: &str) -> Me
     message
 }
 
+/// Whether a reconstructed tool result is a placeholder replay made up for
+/// a call with no persisted result (lost or still pending). The log holds
+/// no result for it, so nothing can be read back by its call id.
+pub fn is_synthetic_tool_result(result: &crate::tool::ToolResult) -> bool {
+    placeholder_error(result).is_some_and(|error| {
+        error == LOST_TOOL_RESPONSE_ERROR || error == PENDING_TOOL_RESPONSE_ERROR
+    })
+}
+
 /// Whether a reconstructed tool result is only the placeholder for a call
 /// that an active lease holder has not finished yet.
 pub fn is_pending_tool_result(result: &crate::tool::ToolResult) -> bool {
-    result.output.as_object().is_some_and(|output| {
-        output.len() == 1
-            && output.get("error").and_then(serde_json::Value::as_str)
-                == Some(PENDING_TOOL_RESPONSE_ERROR)
-    })
+    placeholder_error(result) == Some(PENDING_TOOL_RESPONSE_ERROR)
+}
+
+/// The error of a result whose whole output is `{"error": <text>}`, the
+/// shape replay's placeholders take.
+fn placeholder_error(result: &crate::tool::ToolResult) -> Option<&str> {
+    let output = result.output.as_object()?;
+    (output.len() == 1)
+        .then(|| output.get("error").and_then(serde_json::Value::as_str))
+        .flatten()
 }
 
 fn assemble_tool_message(
@@ -410,4 +424,42 @@ fn assemble_tool_message(
         MessageRole::Tool,
         MessageContent::ToolCalls(MessageContentToolCalls::new(tool_results, text, thought)),
     )
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+    use crate::tool::{ToolCall, ToolResult};
+    use serde_json::{json, Value};
+
+    fn result(output: Value) -> ToolResult {
+        ToolResult::new(
+            ToolCall::new("bash".into(), json!({}), Some("c1".into()), None),
+            output,
+        )
+    }
+
+    #[test]
+    fn only_a_bare_lost_or_pending_error_is_a_placeholder() {
+        let lost = result(json!({"error": LOST_TOOL_RESPONSE_ERROR}));
+        let pending = result(json!({"error": PENDING_TOOL_RESPONSE_ERROR}));
+        assert!(is_synthetic_tool_result(&lost));
+        assert!(!is_pending_tool_result(&lost));
+        assert!(is_synthetic_tool_result(&pending));
+        assert!(is_pending_tool_result(&pending));
+        // A real result that happens to carry the same error text has
+        // something else in it, and other errors aren't placeholders.
+        for output in [
+            json!({"error": PENDING_TOOL_RESPONSE_ERROR, "detail": "x"}),
+            json!({"error": LOST_TOOL_RESPONSE_ERROR, "detail": "x"}),
+            json!({"error": "tool failed"}),
+            json!({"error": 1}),
+            json!({}),
+            json!(PENDING_TOOL_RESPONSE_ERROR),
+        ] {
+            let real = result(output.clone());
+            assert!(!is_synthetic_tool_result(&real), "{output}");
+            assert!(!is_pending_tool_result(&real), "{output}");
+        }
+    }
 }

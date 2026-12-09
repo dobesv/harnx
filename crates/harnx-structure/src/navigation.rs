@@ -4,6 +4,11 @@ use serde_json::Value;
 mod outline;
 mod selection;
 pub const OUTPUT_CAP: usize = 120 * 1024;
+/// The error an outline page returns when its first row alone exceeds
+/// `max_output_bytes`. Callers that cap the budget themselves match it to
+/// give their own advice.
+pub const OUTLINE_ENTRY_TOO_LARGE: &str =
+    "One outline entry exceeds max_output_bytes; increase the byte budget (up to 122880).";
 
 #[derive(Debug, Default)]
 pub struct NavigationOptions {

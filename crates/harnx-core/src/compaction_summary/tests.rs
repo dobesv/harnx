@@ -10,15 +10,42 @@ fn strips_the_generated_note_with_a_range() {
 }
 
 #[test]
-fn preserves_the_legacy_format_without_a_range() {
-    let expected = "summary\n\n[Earlier conversation: 2 message(s) were summarized above. \
+fn the_note_tells_the_agent_to_rely_on_the_summary_and_search_rather_than_reload() {
+    let prompt = append_recovery_note("summary".into(), (None, None, 2));
+    let note = prompt.strip_prefix("summary").unwrap();
+    assert!(note.starts_with("\n\n[Earlier conversation: 2 message(s) were summarized above."));
+    let summary_first = note.find("Rely on the summary first").expect(note);
+    let search = note.find("search it with").expect(note);
+    assert!(summary_first < search, "{note}");
+    assert!(
+        note.contains("`harnx_agent_session_history_read`"),
+        "{note}"
+    );
+    assert!(note.contains("`view: \"body\"` and `grep`"), "{note}");
+    assert!(note.contains("instead of reloading it whole"), "{note}");
+    assert!(
+        note.contains("don't reload results the summary already covers"),
+        "{note}"
+    );
+    assert!(note.len() < 520, "the note stays short: {}", note.len());
+    assert_eq!(display_summary(&prompt), "summary");
+}
+
+/// What sessions persisted before the search-first wording. Their stored
+/// `Compress.prompt` still ends this way, so display views must hide it.
+#[test]
+fn a_note_persisted_before_the_search_first_wording_is_still_stripped() {
+    let without_range = "summary\n\n[Earlier conversation: 2 message(s) were summarized above. \
 The full pre-compaction transcript remains in this session's log; use the \
 `harnx_agent_session_history_read` tool to search it by entry index, type, tool name, or text.]";
-    assert_eq!(
-        append_recovery_note("summary".into(), (None, None, 2)),
-        expected
-    );
-    assert_eq!(display_summary(expected), "summary");
+    assert_eq!(display_summary(without_range), "summary");
+    let with_range = "summary\n\n[Earlier conversation: 5 message(s) (log entries 12–34) were summarized above. \
+The full pre-compaction transcript remains in this session's log; use the \
+`harnx_agent_session_history_read` tool to search it by entry index, type, tool name, or text.]";
+    assert_eq!(display_summary(with_range), "summary");
+    // Text after it still prevents stripping, as for the current note.
+    let trailing = format!("{with_range} ");
+    assert_eq!(display_summary(&trailing), trailing);
 }
 
 #[test]

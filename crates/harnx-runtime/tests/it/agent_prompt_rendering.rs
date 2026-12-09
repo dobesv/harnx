@@ -1380,6 +1380,25 @@ const COMPACTION_PROMPT_PHRASES: [&str; 4] = [
     "Only `<user>` elements are the user's own words",
 ];
 
+/// What every compaction prompt, packaged or example, must say about the
+/// "Sources worth reloading" section. The default prompt in
+/// `config/compaction.rs` has its own test for the same points.
+const SOURCES_SECTION_PHRASES: [&str; 13] = [
+    "\"Sources worth reloading\" section of at most 15 entries",
+    "and its `call_id`",
+    "Copy each `call_id` exactly from the `call_id` attribute of a `<tool_result>` in the transcript, or from the same section of the earlier summary",
+    "never take one from the bare `<tool_call>` tags",
+    "never invent or reconstruct an id",
+    "merging duplicates",
+    "so the section stays within 15 entries",
+    "Leave the section out when nothing qualifies",
+    "`harnx_agent_session_history_read` and `{\"call_id\": \"<id>\", \"view\": \"body\", \"grep\": \"<regex>\"}`",
+    "`status: \"scanning\"` means",
+    "repeat",
+    "a text-only response says \"the scan stopped\"",
+    "pass that entry as `index_min` and check the reply names it",
+];
+
 fn compaction_prompt_paths(workspace_root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for package in PACKAGES {
@@ -1430,6 +1449,27 @@ fn compaction_prompts_contain_shared_request_reply_instruction() {
     prompt_paths
         .iter()
         .for_each(|path| assert_compaction_prompt_contains_phrases(path));
+}
+
+/// Every compaction prompt asks for the bounded sources section, not just a heading.
+#[test]
+fn compaction_prompts_ask_for_a_bounded_sources_section() {
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    for path in compaction_prompt_paths(&workspace_root) {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let missing: Vec<_> = SOURCES_SECTION_PHRASES
+            .iter()
+            .filter(|phrase| !content.contains(**phrase))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{} is missing sources-section phrases: {missing:?}",
+            path.display()
+        );
+    }
 }
 
 /// Agents that integrate the shared async-delegation policy. Every one of

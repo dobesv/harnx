@@ -5,8 +5,9 @@ use crate::nats_session_metadata::{SessionInitializer, SessionMetadata, SessionM
 use crate::nats_test_common::NatsServerHandle;
 use anyhow::Context;
 use harnx_core::abort::create_abort_signal;
-use harnx_core::message::{MessageContent, MessageRole};
-use harnx_core::session::{Session, SessionLogEntry, ToolOutput};
+
+use harnx_core::message::{Message, MessageContent, MessageRole};
+use harnx_core::session::{ContextTokens, Session, SessionLogEntry, ToolOutput};
 mod navigation;
 
 fn seeded_message() -> SessionLogEntry {
@@ -24,12 +25,21 @@ fn seeded_message() -> SessionLogEntry {
 async fn provider_with_history(
     entries: &[SessionLogEntry],
 ) -> anyhow::Result<(NatsServerHandle, SessionHistoryProvider)> {
+    provider_with_session(entries, Session::default()).await
+}
+
+/// Like `provider_with_history`, with `session` (its id replaced) as the
+/// active session, so a test can set its threshold and context usage.
+async fn provider_with_session(
+    entries: &[SessionLogEntry],
+    session: Session,
+) -> anyhow::Result<(NatsServerHandle, SessionHistoryProvider)> {
     let broker = crate::nats_test_common::spawn_nats_server()
         .await?
         .context("nats-server required")?;
     let session = Session {
         id: "hist01".into(),
-        ..Default::default()
+        ..session
     };
     let config = Config {
         nats_routing: NatsRouting::Cluster("history-test".into()),
@@ -108,6 +118,31 @@ fn declaration_lists_the_readers_parameters_flat() {
                 .as_str()
                 .unwrap()
                 .contains("select"));
+            if name == "byte_offset" {
+                let description = properties[name]["description"].as_str().unwrap();
+                assert!(description.contains("view=body"), "{description}");
+            }
+        } else if name == "limit" {
+            // The schema advertises the reader's 1-500 bound, which every
+            // view accepts; only the description names the body's larger cap.
+            assert_eq!(properties[name]["type"], property["type"]);
+            assert_eq!(properties[name]["minimum"], property["minimum"]);
+            assert_eq!(properties[name]["maximum"], 500);
+            let description = properties[name]["description"].as_str().unwrap();
+            assert!(description.contains("1-500, default 100"), "{description}");
+            assert!(description.contains("view=body"), "{description}");
+            assert!(description.contains("up to 100000 lines"), "{description}");
+        } else if name == "max_output_bytes" {
+            // Same range; only the default and the headroom clamp differ.
+            assert_eq!(properties[name]["type"], property["type"]);
+            assert_eq!(properties[name]["minimum"], property["minimum"]);
+            assert_eq!(properties[name]["maximum"], property["maximum"]);
+            let description = properties[name]["description"].as_str().unwrap();
+            assert!(description.contains("Default 32768"), "{description}");
+            assert!(
+                description.contains("compaction threshold"),
+                "{description}"
+            );
         } else {
             assert_eq!(properties.get(name), Some(property), "{name}");
         }
@@ -136,7 +171,15 @@ fn declaration_lists_the_readers_parameters_flat() {
             "language",
             "offset",
             "max_depth",
+            "grep",
+            "context",
+            "byte_limit",
+            "open_round",
         ]
+    );
+    assert_eq!(
+        properties["view"]["enum"],
+        json!(["content", "outline", "body"])
     );
     assert_eq!(schema["additionalProperties"], false);
     // Strict mode and script flags both need scalars or arrays of scalars.
@@ -146,6 +189,55 @@ fn declaration_lists_the_readers_parameters_flat() {
             || (property["type"] == "array" && scalar(&property["items"]["type"]));
         assert!(plain, "{name} is not a scalar or an array of scalars");
     }
+}
+
+/// `session_load` shares the reader's properties and keeps its own budget:
+/// only the history tool's default changed.
+#[test]
+fn the_shared_reader_schema_and_default_are_unchanged() {
+    let shared = session_read::read_properties();
+    assert_eq!(
+        shared["max_output_bytes"],
+        json!({
+            "type": "integer",
+            "minimum": 1_024,
+            "maximum": 307_200,
+            "description": "Serialized budget of the whole read result, metadata included. Default 131072.",
+        })
+    );
+    // The body view's overrides stay in the history tool's own schema.
+    assert_eq!(
+        shared["limit"],
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Maximum number of matched events per page. Default 100.",
+        })
+    );
+    assert_eq!(
+        shared["byte_offset"]["description"],
+        "Zero-based UTF-8 byte offset into the selected event's canonical rendered text. \
+         Off-range or mid-character offsets are rejected."
+    );
+    for history_only in [
+        "grep",
+        "context",
+        "byte_limit",
+        "open_round",
+        "view",
+        "offset",
+    ] {
+        assert!(shared.get(history_only).is_none(), "{history_only}");
+    }
+    assert_eq!(
+        session_read::read_object_schema()["properties"],
+        Value::Object(shared)
+    );
+    let resolved = session_read::ReadOptions::default()
+        .resolve()
+        .expect("default read");
+    assert_eq!(resolved.max_output_bytes, 131_072);
 }
 
 #[tokio::test]
@@ -242,7 +334,12 @@ async fn nats_history_provider_bounds_a_large_log_and_reads_one_result_by_call_i
     let (_broker, provider) = provider_with_history(&entries).await?;
 
     let whole = page(&provider, json!({})).await?;
-    assert!(whole.to_string().len() <= 131_072);
+    for structured in [false, true] {
+        let output = call(&provider, json!({}), structured)
+            .await
+            .map_err(|_| anyhow::anyhow!("default read failed"))?;
+        assert!(output.value.to_string().len() <= 32_768);
+    }
     assert_eq!(whole["truncated"], true);
     assert_eq!(whole["omitted_ranges"][0]["entry_index"], 2);
 
@@ -266,5 +363,262 @@ async fn nats_history_provider_bounds_a_large_log_and_reads_one_result_by_call_i
     assert!(!text.is_empty());
     assert_eq!(text, &projected[start..start + text.len()]);
     assert_eq!(rest["total_bytes"], projected.len());
+    Ok(())
+}
+
+/// The provider reads the active session's threshold and usage: a session
+/// past its threshold, by the provider's count for its model or by the
+/// message estimate, gets the 4 KiB floor; a count from another model is
+/// ignored and threshold 0 disables the clamp.
+#[tokio::test]
+async fn nats_history_provider_clamps_reads_to_the_sessions_headroom() -> anyhow::Result<()> {
+    let dense = "\"\\\u{1}\né漢😀\t<>".repeat(20_000);
+    let entries = [
+        seeded_message(),
+        SessionLogEntry::ToolResults {
+            handoff_selection: None,
+            results: vec![ToolOutput {
+                id: Some("d1".into()),
+                name: "bash".into(),
+                output: json!(dense),
+                markdown: None,
+                content: Vec::new(),
+                user_surfaces: Vec::new(),
+                switch_agent: None,
+            }],
+            timestamp: None,
+        },
+    ];
+    let with = |threshold: usize, messages: &[String], counted: Option<(&str, usize)>| {
+        let mut session = Session {
+            compress_threshold: Some(threshold),
+            ..Default::default()
+        };
+        session.messages = messages
+            .iter()
+            .map(|text| Message::new(MessageRole::User, MessageContent::Text(text.clone())))
+            .collect();
+        session.context_tokens = counted.map(|(model, tokens)| ContextTokens {
+            model: if model.is_empty() {
+                session.model().id()
+            } else {
+                model.to_string()
+            },
+            session_model: session.model().id(),
+            tokens,
+            message_estimate: session.model().total_tokens(&session.messages),
+            request_estimate: 0,
+        });
+        session
+    };
+    let short = vec!["hello".to_string()];
+    let long = vec!["word ".repeat(20_000)];
+    let cases = [
+        (
+            "message estimate past threshold",
+            with(1_000, &long, None),
+            Some(4_096),
+        ),
+        (
+            "provider count for the session model",
+            with(150_000, &short, Some(("", 149_000))),
+            Some(4_096),
+        ),
+        // Compaction keeps a count a fallback model made for this session
+        // model, so the clamp does too.
+        (
+            "provider count from a fallback model",
+            with(150_000, &short, Some(("other:model", 149_000))),
+            Some(4_096),
+        ),
+        // A count made while the session ran another model is stale.
+        (
+            "provider count for another session model",
+            {
+                let mut session = with(150_000, &short, Some(("", 149_000)));
+                if let Some(count) = session.context_tokens.as_mut() {
+                    count.session_model = "other:model".into();
+                }
+                session
+            },
+            None,
+        ),
+        ("threshold 0", with(0, &long, Some(("", 10_000_000))), None),
+    ];
+    for (case, session, clamp) in cases {
+        let (_broker, provider) = provider_with_session(&entries, session).await?;
+        for structured in [false, true] {
+            let output = call(&provider, json!({"max_output_bytes": 65_536}), structured)
+                .await
+                .map_err(|_| anyhow::anyhow!("{case}: read failed"))?;
+            let size = output.value.to_string().len();
+            let text = output.value["content"][0]["text"]
+                .as_str()
+                .context("text")?;
+            let page: Value = serde_json::from_str(text)?;
+            match clamp {
+                Some(applied) => {
+                    assert!(size <= applied, "{case}: {size}");
+                    assert_eq!(
+                        page["budget"],
+                        json!({"requested": 65_536, "applied": applied, "reason": "context_headroom"}),
+                        "{case}"
+                    );
+                }
+                None => {
+                    assert!(size <= 65_536, "{case}: {size}");
+                    assert!(size > 8_192, "{case}: {size}");
+                    assert!(page.get("budget").is_none(), "{case}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A legacy round whose id-less result for `a` comes after a system
+/// message, so whether it pairs depends on the session's agent instructions.
+fn round_split_by_a_system_message() -> Vec<SessionLogEntry> {
+    vec![
+        seeded_message(),
+        SessionLogEntry::ToolCalls {
+            text: String::new(),
+            thought: None,
+            calls: vec![harnx_core::tool::ToolCall::new(
+                "bash".into(),
+                json!({}),
+                Some("a".into()),
+                None,
+            )],
+            timestamp: None,
+            fence_token: None,
+        },
+        SessionLogEntry::Message {
+            id: None,
+            role: MessageRole::System,
+            content: MessageContent::Text("runtime note".into()),
+            timestamp: None,
+            fence_token: None,
+        },
+        SessionLogEntry::ToolResults {
+            handoff_selection: None,
+            results: vec![ToolOutput {
+                id: None,
+                name: "bash".into(),
+                output: json!("a output"),
+                markdown: None,
+                content: Vec::new(),
+                user_surfaces: Vec::new(),
+                switch_agent: None,
+            }],
+            timestamp: None,
+        },
+    ]
+}
+
+/// The provider tells a body read whether the active session has agent
+/// instructions, since replay then skips system messages and a legacy round
+/// stays open across one.
+#[tokio::test]
+async fn nats_body_reads_pair_across_a_system_message_only_with_agent_instructions(
+) -> anyhow::Result<()> {
+    let entries = round_split_by_a_system_message();
+    for instructions in ["", "You are a test agent."] {
+        let session = Session {
+            agent_instructions: instructions.into(),
+            ..Session::default()
+        };
+        let (_broker, provider) = provider_with_session(&entries, session).await?;
+        let read = call(&provider, json!({"call_id": "a", "view": "body"}), false)
+            .await
+            .map_err(|error| match error {
+                ToolError::Recoverable(error) | ToolError::Fatal(error) => error.to_string(),
+            });
+        if instructions.is_empty() {
+            let Err(error) = read else {
+                anyhow::bail!("paired across a system message without agent instructions");
+            };
+            assert!(error.contains("has no recorded result"), "{error}");
+        } else {
+            let output = read.map_err(anyhow::Error::msg)?;
+            let text = output.value["content"][0]["text"]
+                .as_str()
+                .context("text block")?;
+            assert!(text.contains("1: a output"), "{text}");
+        }
+    }
+    Ok(())
+}
+
+/// The log target and agent-instructions pairing come from the session the
+/// read was bound to: switching the active session after that changes neither.
+#[tokio::test]
+async fn nats_read_keeps_the_session_it_was_bound_to() -> anyhow::Result<()> {
+    let session = Session {
+        agent_instructions: "You are a test agent.".into(),
+        ..Session::default()
+    };
+    let (_broker, provider) =
+        provider_with_session(&round_split_by_a_system_message(), session).await?;
+    let mut request =
+        HistoryRead::parse(json!({"call_id": "a", "view": "body"})).map_err(anyhow::Error::msg)?;
+    let active = provider
+        .bind_active_session(&mut request)
+        .map_err(|_| anyhow::anyhow!("bind"))?;
+    // Another session, without agent instructions, becomes active mid-call.
+    provider.config.write().session = Some(Session {
+        id: "other1".into(),
+        ..Session::default()
+    });
+    let abort = create_abort_signal();
+    let (session, window, _) =
+        SessionHistoryProvider::load_window(active, request.resolved(), None, &abort)
+            .await
+            .map_err(|_| anyhow::anyhow!("load"))?;
+    let output = request
+        .respond(window, &session, false)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let text = output.value["content"][0]["text"]
+        .as_str()
+        .context("text block")?;
+    assert!(text.contains("1: a output"), "{text}");
+    Ok(())
+}
+
+/// The provider checks an `open_round` against the calls entry logged at its
+/// index before pairing with it: the one a continuation would write pairs,
+/// a hand-made one naming a message entry is refused.
+#[tokio::test]
+async fn nats_body_reads_check_open_round_against_the_log() -> anyhow::Result<()> {
+    let session = Session {
+        agent_instructions: "You are a test agent.".into(),
+        ..Session::default()
+    };
+    let (_broker, provider) =
+        provider_with_session(&round_split_by_a_system_message(), session).await?;
+    let read = |entry: u64| {
+        json!({
+            "call_id": "a",
+            "view": "body",
+            "index_min": 3,
+            "open_round": json!({"entry": entry, "calls": ["a"]}).to_string(),
+        })
+    };
+    let output = call(&provider, read(2), false)
+        .await
+        .map_err(|_| anyhow::anyhow!("the logged round was refused"))?;
+    let text = output.value["content"][0]["text"]
+        .as_str()
+        .context("text block")?;
+    assert!(text.contains("1: a output"), "{text}");
+    let Err(ToolError::Recoverable(error)) = call(&provider, read(1), false).await else {
+        anyhow::bail!("a round naming a message entry was accepted");
+    };
+    let error = error.to_string();
+    assert!(
+        error.starts_with("open_round does not match the tool calls logged at entry 1"),
+        "{error}"
+    );
     Ok(())
 }

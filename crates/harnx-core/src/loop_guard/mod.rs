@@ -19,8 +19,9 @@ pub use output_repeat::{
     OUTPUT_REPEAT_MIN_COVER,
 };
 pub use result_repeat::{
-    pointer_note, read_arguments, EarlierResult, ResultRepeatGuard, ResultVerdict, HISTORY_TOOL,
-    POINTER_MARK, POINTER_ROUNDS_BEFORE_STOP, RESULT_REPEAT_MAX_TRACKED, RESULT_REPEAT_MIN_BYTES,
+    pointer_note, read_arguments, search_arguments, EarlierResult, ResultRepeatGuard,
+    ResultVerdict, HISTORY_TOOL, POINTER_MARK, POINTER_ROUNDS_BEFORE_STOP,
+    RESULT_REPEAT_MAX_TRACKED, RESULT_REPEAT_MIN_BYTES, SEARCH_PLACEHOLDER,
 };
 pub use tool_repeat::{
     append_note, strip_note, GuardModes, Refusal, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict,

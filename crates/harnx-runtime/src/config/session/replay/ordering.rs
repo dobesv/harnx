@@ -26,6 +26,8 @@ pub(crate) enum Action<T> {
         duplicate: bool,
     },
     Compress(T),
+    /// Emitted when `RowKind::Clear` drops any pending round without closing
+    /// it as `Round`; callers tracking an open round must reset here too.
     Clear,
     DataUrls(T),
 }
@@ -40,6 +42,8 @@ pub(crate) struct Ordering<T> {
 }
 
 impl<T> Ordering<T> {
+    /// Pass `ignore_system` from `!session.agent_instructions.is_empty()` so
+    /// system rows keep a pending round open exactly when replay skips them.
     pub(crate) fn new(ignore_system: bool) -> Self {
         Self {
             pending: None,

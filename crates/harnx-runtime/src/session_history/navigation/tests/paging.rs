@@ -133,9 +133,12 @@ async fn navigation_measures_bytes_and_calls_against_legacy_recovery() {
         )
         .unwrap();
         let page = request
-            .page(LoadedWindow::Continuation {
-                entries: vec![(1, entries[0].clone())],
-            })
+            .page(
+                LoadedWindow::Continuation {
+                    entries: vec![(1, entries[0].clone())],
+                },
+                false,
+            )
             .unwrap();
         legacy_bytes += crate::tool::session_json_output(page.clone(), false)
             .value
@@ -156,4 +159,105 @@ async fn navigation_measures_bytes_and_calls_against_legacy_recovery() {
     assert_eq!(selected["text"], "\"target\":{\"answer\":42}");
     assert!(nav_bytes < legacy_bytes);
     assert!(calls > 3);
+}
+
+/// Selected content followed through its continuations while the session is
+/// past its compaction threshold: every response fits the 4 KiB floor and
+/// says so, each step advances, and the continuations repeat the caller's
+/// own max_output_bytes rather than the clamped value.
+#[tokio::test]
+async fn selected_content_makes_progress_under_the_4_kib_clamp() {
+    let source = "\"\\\u{1}\né漢😀\t<>".repeat(3_000);
+    let entries = vec![message(&source)];
+    let past = Some(crate::session_history::budget::ContextHeadroom {
+        threshold_tokens: 150_000,
+        used_tokens: 400_000,
+    });
+    let id = discovered_id(&entries, None).await;
+    for structured in [false, true] {
+        let mut args = json!({"select":id,"content_pointer":"/content","max_output_bytes":65_536});
+        let mut rebuilt = String::new();
+        let mut calls = 0;
+        loop {
+            let mut request = HistoryRead::parse(args.clone()).unwrap();
+            request.limit_to_headroom(past);
+            let loaded = vec![(1, entries[0].clone())];
+            let window = match request.resolved().mode {
+                ReadMode::Sequential(_) => LoadedWindow::Sequential {
+                    entries: loaded,
+                    capped: false,
+                    scanned_through: Some(1),
+                },
+                ReadMode::Continuation { .. } => LoadedWindow::Continuation { entries: loaded },
+            };
+            let page = request.render(window, "own", structured).await.unwrap();
+            let size = crate::session_history::budget::response_len(&page, structured);
+            assert!(size <= 4_096, "{size}");
+            assert_eq!(
+                page["budget"],
+                json!({"requested":65_536,"applied":4_096,"reason":"context_headroom"})
+            );
+            let text = page["text"].as_str().unwrap();
+            assert!(!text.is_empty());
+            rebuilt.push_str(text);
+            calls += 1;
+            assert!(calls < 1_000);
+            if page["continuation"].is_null() {
+                break;
+            }
+            assert_eq!(page["continuation"]["max_output_bytes"], 65_536);
+            assert!(
+                page["continuation"]["byte_offset"].as_u64().unwrap()
+                    > page["byte_offset"].as_u64().unwrap()
+            );
+            args = page["continuation"].clone();
+        }
+        assert_eq!(rebuilt, source);
+    }
+}
+
+#[tokio::test]
+async fn clamped_navigation_too_small_suggests_only_navigation_arguments() {
+    // A pointer this long can't fit its own metadata in the 4 KiB a read
+    // past the compaction threshold gets.
+    let key = "k".repeat(5_000);
+    let entry = SessionLogEntry::ToolResults {
+        handoff_selection: None,
+        results: vec![ToolOutput {
+            id: Some("a".into()),
+            name: "fetch".into(),
+            output: json!({ key.clone(): "value" }),
+            markdown: None,
+            content: Vec::new(),
+            user_surfaces: Vec::new(),
+            switch_agent: None,
+        }],
+        timestamp: None,
+    };
+    let entries = vec![entry];
+    let past = Some(crate::session_history::budget::ContextHeadroom {
+        threshold_tokens: 150_000,
+        used_tokens: 400_000,
+    });
+    let id = discovered_id(&entries, None).await;
+    for structured in [false, true] {
+        let args = json!({"select": id, "content_pointer": format!("/results/0/output/{key}")});
+        let mut request = HistoryRead::parse(args).unwrap();
+        request.limit_to_headroom(past);
+        let loaded = vec![(1, entries[0].clone())];
+        let window = match request.resolved().mode {
+            ReadMode::Sequential(_) => LoadedWindow::Sequential {
+                entries: loaded,
+                capped: false,
+                scanned_through: Some(1),
+            },
+            ReadMode::Continuation { .. } => LoadedWindow::Continuation { entries: loaded },
+        };
+        let error = request.render(window, "own", structured).await.unwrap_err();
+        assert!(error.contains("compaction threshold"), "{error}");
+        assert!(error.contains("content_pointer"), "{error}");
+        for rejected in ["text_regex", "head_lines", "tool_name"] {
+            assert!(!error.contains(rejected), "{rejected}: {error}");
+        }
+    }
 }

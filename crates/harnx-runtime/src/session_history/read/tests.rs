@@ -8,6 +8,9 @@ use harnx_core::session::ToolOutput;
 use harnx_core::tool::ToolCall;
 use serde_json::json;
 
+mod body;
+mod budget;
+
 fn message(role: MessageRole, text: &str) -> SessionLogEntry {
     SessionLogEntry::Message {
         id: None,
@@ -88,7 +91,7 @@ fn window(entries: &[SessionLogEntry], request: &HistoryRead) -> LoadedWindow {
 
 fn read(entries: &[SessionLogEntry], arguments: Value) -> Result<Value, String> {
     let request = HistoryRead::parse(arguments)?;
-    request.page(window(entries, &request))
+    request.page(window(entries, &request), false)
 }
 
 fn build_round() -> Vec<SessionLogEntry> {
@@ -414,7 +417,18 @@ fn null_arguments_read_as_omitted() {
     let entries = build_round();
     let page = read(
         &entries,
-        json!({"call_id": null, "jaq": null, "types": null, "limit": null, "entry_index": null}),
+        json!({
+            "call_id": null,
+            "jaq": null,
+            "types": null,
+            "limit": null,
+            "entry_index": null,
+            "view": null,
+            "grep": null,
+            "context": null,
+            "byte_limit": null,
+            "byte_offset": null,
+        }),
     )
     .expect("page");
     assert_eq!(indexes(&page), [1, 2, 3, 4]);

@@ -341,6 +341,24 @@ exact.
 entries from before compaction. Ordinary reads retain their existing filters,
 `jaq`, head/tail previews, `omitted_ranges` and canonical-YAML byte continuation.
 
+Every read, whatever its view, fits `max_output_bytes`, which defaults to 32 KiB
+for this tool (`<agent>_session_load` keeps 128 KiB). The budget covers the
+whole response: the text block plus, when a script calls the tool,
+`structuredContent`. For ordinary and outline reads the text block is the page
+as JSON and `structuredContent` is the same page; for `view: "body"` the text
+block is plain text and `structuredContent` holds the fields listed under
+[Reading one result's text](#reading-one-results-text). Near the session's
+compaction threshold the budget is also held to 25% of the room left before
+compaction, but never below 4 KiB. An ordinary or outline read held that way
+carries `budget: {requested, applied, reason: "context_headroom"}` in its page;
+a `view: "body"` read says so in its header note, and gives scripts the same
+`budget` field in `structuredContent`. Continuations that are complete argument
+objects (`select` navigation and every `view: "body"` continuation) repeat the
+`max_output_bytes` you passed, so the next read gets its own limit; the legacy
+`{entry_index, byte_offset}` continuation carries no budget, so pass yours
+again. When even the smallest page doesn't fit a held budget, raising
+`max_output_bytes` won't help; the error says how to narrow the read.
+
 For discovery, add `view: "outline"` to an archived result's existing
 `index_min` and `call_id` arguments. The bounded `events` rows contain durable
 entry indexes, session-bound `id`s, roles, short literal labels, tool/call IDs,
@@ -406,12 +424,48 @@ these byte spaces. Selected text is unnumbered and retains its exact formatting.
 
 Navigation fits the entire serialized model/script envelope, including escaped
 text, metadata and recovery arguments, to `max_output_bytes` (1,024–307,200).
-If no complete row or source character fits, it reports an error asking for a
-larger budget. Navigation cannot combine `jaq` or head/tail controls; ordinary
-history reads continue to support them. Scripts receive the page directly as a
+If no complete row or source character fits, it reports an error: raise
+`max_output_bytes`, or, when the headroom clamp set the limit, narrow the read
+with a lower `limit` or `max_depth`, a narrower `content_pointer` or section, or
+`view: "body"` with `grep`. Navigation cannot combine `jaq` or head/tail
+controls; ordinary history reads continue to support them. Scripts receive the page directly as a
 dictionary, with chronological `events` at its root; model calls receive its JSON
 text. Outline reads preserve the compaction repetition guard: recover a relevant
 block rather than bulk reading every archived result again.
+
+### Reading one result's text
+
+`view: "body"` with `call_id` returns that tool result's text as numbered lines
+instead of log YAML. Use it to search a large earlier result rather than paging
+through it:
+
+```json
+{"call_id":"call-abc","view":"body","grep":"ERROR|panicked","context":2}
+```
+
+`grep` is a regex matched against each line; matches show as `n: text`,
+context lines as `n- text`, and `--` separates blocks. `offset` and `limit`
+page by line (and bound the lines `grep` searches). `byte_offset` and
+`byte_limit` page by byte instead, and can't combine with `offset`, `limit`,
+`grep` or `context`. When line paging meets a line too long for one page, it
+continues by byte offset; `grep` instead shows a window of a long matching
+line. Every page ends with a note; when there is more, it gives the complete
+arguments of the next page, which a script also gets as `next` (null at the
+end). Send those arguments back unchanged: a continuation can carry
+`open_round`, which lets a result logged without a call id (older sessions)
+still be paired with its call after a scan moved past the call.
+
+Scripts get the fields directly. Every found page has `status`, `call_id`,
+`tool`, `entry_index`, `total_lines`, `total_bytes`, `mode`, `truncated` and
+`next`; the rest depend on `mode`:
+
+- `lines`: `rows` (`n`, `kind`, `text`).
+- `grep`: `rows`, plus `breaks_before`, `matches` and `context_truncated`.
+- `bytes`: `text` (the byte slice), `byte_offset`, `byte_end` and
+  `start_line`, with `rows` empty.
+
+A result past the first scanned window comes back as
+`{status: "scanning", next}`: call again with `next` until it's found.
 
 ## Output modes and error handling
 

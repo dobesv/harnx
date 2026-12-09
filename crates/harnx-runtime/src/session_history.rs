@@ -8,6 +8,8 @@
 
 use harnx_core::session::SessionLogEntry;
 
+pub(crate) mod body;
+mod budget;
 mod navigation;
 mod provider;
 mod read;

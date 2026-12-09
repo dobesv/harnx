@@ -124,7 +124,8 @@ fetched with a different length limit still matches. It has three parts.
 
 - **A list after the summary.** Each request after a compaction lists the
   large results the compaction removed, with the tool, its arguments, the size
-  and the arguments that read that result back with
+  and the arguments to search inside that result (`view: "body"` with `grep` when
+  a `call_id` is present) or read the log entry back with
   `harnx_agent_session_history_read`. The list holds at most 40 results and
   6 KiB, the most recent ones, and is built from the archived messages for each
   request, so nothing is added to the session log.
@@ -132,7 +133,8 @@ fetched with a different length limit still matches. It has three parts.
   result the agent already had before a compaction, the result comes back in
   full with a `[harnx]` note. After that, the same content comes back as a
   short pointer to the earlier result in the session log, with the arguments
-  that read it. An agent without `harnx_agent_session_history_read` in its
+  to search inside it first when a `call_id` is available, or read the bounded
+  entry. An agent without `harnx_agent_session_history_read` in its
   `use_tools` could not follow a pointer, so it always gets the body and the
   note.
 - **A stop.** The first pointer to a result tells the agent where it is. If
