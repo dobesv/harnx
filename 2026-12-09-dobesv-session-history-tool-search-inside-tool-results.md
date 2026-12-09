@@ -1,4 +1,4 @@
-# Session history: search inside tool results, and compaction index of results worth reloading
+# Session history: search earlier tool results and index compaction sources
 
 **Summary:** Add body view (plain text, grep+context, line paging) to `harnx_agent_session_history_read` `call_id` mode; add `call_id`/`bytes` to compaction transcript tool results and a "sources worth reloading" section in compaction prompts.
 
@@ -40,7 +40,7 @@ Non-goals:
 **D1 Explicit `view: "body"`.** `view` switches modes and `offset` changes meaning under `view=outline`, so under `view=body`, `offset`/`limit` mean body lines. Body mode is never implied: `grep` or `context` without `view=body` is an error, so `{index_min, limit:2, call_id}` keeps meaning "two events, YAML".
 
 **D2 Parameters and validation.**
-- New on the history tool only: `grep` (regex string), `context` (integer 0–100, default 0), and `"body"` in the `view` enum. Under `view=body`: `offset` (body line >= 1, default 1), `limit` (lines, 1–100,000 enforced in body parsing while the shared JSON schema keeps `maximum: 500` for non-body reads), `byte_offset` (body byte position), `byte_limit` (bytes), and `open_round` (carried positional pairing context across capped scans, verified against the logged entry at its index).
+- New on the history tool only: `grep` (regex string), `context` (integer 0–100, default 0), and `"body"` in the `view` enum. Under `view=body`: `offset` (body line >= 1, default 1), `limit` (lines, 1–100,000 enforced in body parsing while the shared JSON schema keeps `maximum: 500` for non-body reads), `byte_offset` (body byte position), `byte_limit` (bytes), and `open_round` (carried positional pairing context across capped scans, verified against the logged entry at its index and replayed forward to `index_min - 1`).
 - Shared `session_read::read_properties()`, `ReadOptions` and `read_object_schema()` stay unchanged.
 - Body view is dispatched before navigation and legacy continuation validation. It requires `call_id`. `index_min`/`index_max` are allowed. Rejected with an error naming the conflicting field: `jaq`, `select`, `content_pointer`, `section`, `language`, `max_depth`, `entry_index`, `text_regex`, `types`, `tool_name`, `head_lines`, `tail_lines`. Line selectors (`offset`, `limit`, `grep`, `context`) and byte selectors (`byte_offset`, `byte_limit`) are mutually exclusive.
 
@@ -63,7 +63,7 @@ Non-goals:
 Every `next` is a complete argument object that can be submitted unchanged.
 - *Line mode*: `n: text` rows, budget cuts at a line boundary; if the first requested line doesn't fit, switches to `byte_offset`.
 - *Byte mode*: raw text slice `[byte_offset, byte_offset+byte_limit)` on UTF-8 boundaries, mirroring `BytePage::new`.
-- *Grep mode*: `n: text` for matches, `n- text` for context, `--` between non-adjacent blocks; overlapping/adjacent ranges merge. Long lines clip to 500 chars with elision markers. Always emits at least one match row; never skips or repeats a match.
+- *Grep mode*: `n: text` for matches, `n- text` for context, `--` between non-adjacent blocks; overlapping/adjacent ranges merge. Long lines clip to 500 chars with elision markers. Always emits at least one match row; never skips or repeats a match, and sets `context_truncated` when the cut begins after leading context.
 
 **D6 Implementation locality.** Implemented locally in `harnx-runtime` (`session_history/body.rs` and submodules); `harnx-fs-tools` stays untouched.
 
@@ -71,13 +71,13 @@ Every `next` is a complete argument object that can be submitted unchanged.
 
 **D8 Compaction handles.** Typed `<tool_result>` (full and stub) gets `bytes="N"` and `call_id="..."` (when matching `^[A-Za-z0-9_.:@-]{1,200}$` and non-synthetic). `<tool_call>` gets `call_id`. Generic tool-role `<tool_result>` gets no handles.
 
-**D9 Sources section.** `DEFAULT_COMPACT_SYSTEM_PROMPT` and all 10 compaction prompt files ask for a bounded "Sources worth reloading" section (<= 15 entries, `call_id` copied from `<tool_result>` attributes or carried summary, merged/pruned, no invented ids, reread guidance).
+**D9 Sources section.** `DEFAULT_COMPACT_SYSTEM_PROMPT` and all 10 compaction prompt files ask for a bounded "Sources worth reloading" section (<= 15 entries, `call_id` copied from `<tool_result>` attributes or carried summary, optional entry index/`index_min` when obtained from an earlier summary or history read, merged/pruned, no invented ids, and text-mode continuation guidance).
 
 **D10 Delivery.** Changesets added for `harnx`, `pantheon`, and `coding`.
 
 **D11 Whole-response budget.** Budget checked against the final serialized provider output (`session_json_output` / `ToolProviderOutput`). Sequential/continuation pages refit from the unannotated page size until the annotated response fits.
 
-**D12 Default budget and headroom clamp.** History tool default `max_output_bytes` is 32 KiB (`32_768`); shared `session_load` stays 128 KiB. Effective budget is `min(requested or default, max(4 KiB, 25% * headroom_bytes))`. Stays a per-read heuristic (no cross-call ledger). Errors when clamped advise narrowing the read.
+**D12 Default budget and headroom clamp.** History tool default `max_output_bytes` is 32 KiB (`32_768`); shared `session_load` stays 128 KiB. Effective budget is `min(requested or default, max(4 KiB, 25% * headroom_bytes))`, matching `count.session_model == model.id()` in usage counts. Stays a per-read heuristic (no cross-call ledger). Errors when clamped advise narrowing the read.
 
 **D13 Recovery note.** `compaction_summary::append_recovery_note` advises summary-first, search-not-reload. `display_summary` strips both the current and legacy note endings.
 
@@ -91,9 +91,10 @@ Every `next` is a complete argument object that can be submitted unchanged.
 
 ## Decisions and learnings
 
-- **Budget & clamped refit:** `HistoryRead::fit` shrinks from the unannotated page size because `HistoryBudget::annotate` adds a ~72 B `budget` object that the shared reader does not account for. Continuations preserve the caller's original `supplied` `max_output_bytes`, not the clamped value.
+- **Budget & clamped refit:** `HistoryRead::fit` shrinks from the unannotated page size because `HistoryBudget::annotate` adds a ~72 B `budget` object that the shared reader does not account for. Continuations preserve the caller's original `supplied` `max_output_bytes`, not the clamped value. Headroom count lookup filters `count.session_model == model.id()` to match `Session::update_tokens`.
 - **Strict-mode null handling & provider binding:** `HistoryRead::parse` drops `null` arguments before dispatching so body-only schema fields sent as `null` do not trigger `deny_unknown_fields` in `ReadOptions`. `SessionHistoryProvider::bind_active_session` takes one config read guard for headroom clamp, `agent_instructions`, and active log target (`ActiveLog`).
-- **Legacy positional pairing & replay parity:** `body.rs::Lookup` shares `config/session/replay/ordering.rs` (`Ordering` + `classify`), resets open rounds on `Action::Clear`, and sets `ignore_system` from `!session.agent_instructions.is_empty()`. Capped scans carry pending open rounds in `open_round` JSON text and verify the logged calls entry at `open_round.entry` via `load_entry_async` + `confirm_open_round` (`body/round.rs`). Synthetic replay placeholders omit `call_id` in compaction transcripts.
-- **Regex safety, blocking execution & grep fitting:** Body extraction, grep, and fitting run inside `spawn_blocking`. Body grep uses `fancy_regex::RegexBuilder` with a 100k backtrack limit, 2 MiB size/DFA limits, and a 10s search deadline. `Found::largest` probes the final step starts and binary-searches the remainder while checking actual serialized output size.
-- **Per-read headroom clamp:** Kept per-read without a cross-call ledger so script-mode sequential calls are not over-clamped and round identity plumbing is avoided.
-- **Documentation & PR review follow-up:** `docs/script-tools.md`, `docs/development/runtime.md`, `docs/development/sessions.md`, `docs/configuration/behavior.md`, and `docs/agents/prompts.md` were updated. PR review fixes ensured non-array `content` values fall back to JSON minus `_meta`, tightened changeset formatting, documented `limit` / `byte_limit` / earliest-match `call_id` semantics, and verified `open_round` against the log.
+- **Legacy positional pairing & replay parity:** `body.rs::Lookup` shares `config/session/replay/ordering.rs` (`Ordering` + `classify`), resets open rounds on `Action::Clear`, and sets `ignore_system` from `!session.agent_instructions.is_empty()`. Capped scans carry pending open rounds only when paired by position with a calls entry before the window, and `RoundCheck` replays `Ordering` page-by-page via `replay_round` from the calls entry through `index_min - 1` to reject closed rounds.
+- **Regex safety, blocking execution & grep fitting:** Body extraction, grep, and fitting run inside `spawn_blocking`. Body grep uses `fancy_regex::RegexBuilder` with a 100k backtrack limit, 2 MiB size/DFA limits, and a deadline checked after each regex call and per row while building rows (`search_by`). `Found::largest` probes the final step starts and binary-searches the remainder while checking actual serialized output size.
+- **Navigation error handling:** `harnx-structure` `OUTLINE_ENTRY_TOO_LARGE` routes through `context.too_small` so headroom-clamped reads receive narrowing advice.
+- **Test grouping:** `.config/nextest.toml` places `bash_script_mode::(attachments|session_tools)::` in the broker-e2e groups for both default and ci profiles.
+- **Documentation & PR review follow-up:** `docs/script-tools.md`, `docs/development/runtime.md`, `docs/development/sessions.md`, `docs/configuration/behavior.md`, and `docs/agents/prompts.md` were updated; CodeRabbit findings on `d2a7e5403` resolved.
