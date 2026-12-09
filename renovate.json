@@ -14,6 +14,12 @@
       "groupName": "assistant-ui"
     },
     {
+      "description": "Keep the Prometheus exporter and debugging recorder on the same metrics Recorder trait as Harnx",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["metrics", "metrics-exporter-prometheus", "metrics-util"],
+      "groupName": "Rust metrics"
+    },
+    {
       "description": "Queue non-major updates for Mergify, except the locally patched AG-UI adapter",
       "matchUpdateTypes": ["minor", "patch", "digest", "pin"],
       "excludePackageNames": ["@assistant-ui/react-ag-ui"],
