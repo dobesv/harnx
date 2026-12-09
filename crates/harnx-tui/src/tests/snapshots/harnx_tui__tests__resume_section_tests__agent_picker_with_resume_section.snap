@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/resume_section_tests.rs
+expression: rendered
+---
+Welcome to harnx [VERSION]  •  Type .help for commands, Tab to complete.
+
+   ┌Select Agent─────────────────────────────────────────────────────────────────────┐
+   │🔍  █                                                                             │
+   │                                                                                 │
+   │Resume session:                                                                  │
+   │  ◆ ● s-newest  coder work  ·  github.com/acme/harnx @ feat-x  (coder)           │
+   │  ◆ s-review  reviewer work  ·  github.com/acme/harnx @ feat-x  (reviewer)       │
+   │  ◆ s-other  coder work  ·  github.com/acme/harnx @ feat-x  (coder@other)        │
+   │Or pick an agent                                                                 │
+   │  coder                                                                          │
+   │                                                                                 │
+   │type to filter  ↑↓ navigate  Enter select  Esc cancel                            │
+• I└─────────────────────────────────────────────────────────────────────────────────┘

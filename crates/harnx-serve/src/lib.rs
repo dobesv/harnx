@@ -33,6 +33,14 @@ mod session_claim_reservation;
 mod session_history;
 pub(crate) mod session_pagination;
 pub mod session_routes;
+// T3 introduces these sources before T4/T5 migrate actor and remote callers.
+mod ag_ui_local;
+mod local_events;
+mod local_observer;
+#[cfg_attr(not(test), allow(dead_code))]
+mod snapshot_source;
+#[cfg_attr(not(test), allow(dead_code))]
+mod sse_output;
 mod stalled_turn;
 mod transcript_snapshot;
 mod upload_storage;
@@ -66,8 +74,11 @@ use session_access::list_target_sessions;
 pub(crate) use agent_resolve::{is_safe_agent_path, is_safe_path_segment, resolve_agent_target};
 pub(crate) use nats_access::{
     nats_cluster_unavailable, sanitize_nats_cluster_error, sanitize_nats_session_error,
-    serve_nats_client, serve_nats_jetstream,
+    serve_nats_jetstream,
 };
+
+#[cfg(test)]
+pub(crate) use nats_access::serve_nats_client;
 
 use crate::ag_ui::AgUiError;
 use crate::ag_ui_rpc::{handle_ag_ui_rpc, PersistenceKind, RpcContext};
@@ -107,7 +118,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
-    convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -128,7 +138,13 @@ static LOCAL_NATS_HANDLES: LazyLock<
 /// Enforced during streaming to prevent OOM from oversized payloads.
 pub const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
-type AppResponse = Response<BoxBody<Bytes, Infallible>>;
+// Fallible bodies let observers abort after response commitment without a
+// successful-looking EOF. Ordinary finite responses remain infallible.
+type AppResponse = Response<BoxBody<Bytes, std::io::Error>>;
+
+fn full_body(bytes: Bytes) -> BoxBody<Bytes, std::io::Error> {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
 
 /// Log a redacted snapshot of the process environment relevant to credential
 /// and config-path resolution for child processes.
@@ -403,6 +419,11 @@ pub struct Server {
     /// arms it, so creation races can be forced deterministically. Unarmed
     /// it is a no-op; production never arms it.
     session_claim_gate: parking_gate::ParkingGate,
+    /// G1 test seam: parks a request the session guard has just authorized
+    /// against an existing record, so a test can delete and recreate the
+    /// session between authorization and the route's actor attach.
+    /// Unarmed it is a no-op; production never arms it.
+    session_guard_gate: parking_gate::ParkingGate,
     /// How long a cached bucket serves before the next upload re-ensures it,
     /// bounding the retry rate of a failed best-effort replica raise.
     upload_bucket_recheck: Duration,
@@ -556,6 +577,7 @@ impl Server {
             upload_storage: upload_storage::UploadStorage::default(),
             upload_recheck_gate: parking_gate::ParkingGate::default(),
             session_claim_gate: parking_gate::ParkingGate::default(),
+            session_guard_gate: parking_gate::ParkingGate::default(),
             upload_bucket_recheck: upload_storage::DEFAULT_BUCKET_RECHECK_INTERVAL,
             shutdown: serve_shutdown::ServeShutdown::new(stream_drain),
         })
@@ -747,7 +769,7 @@ impl Server {
         let data = json!({ "data": self.models });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -922,7 +944,7 @@ impl Server {
         let response = Response::builder()
             .header("Content-Type", content_type)
             .header(http::header::CONTENT_LENGTH, metadata.len())
-            .body(Full::new(body).boxed())?;
+            .body(crate::full_body(body))?;
         Ok(Some(response))
     }
 
@@ -946,6 +968,7 @@ impl Server {
                     identity: RequestIdentity::of(&req),
                 }
             }),
+            authorized_incarnation: session_access::AuthorizedIncarnation::of(&req),
         };
         handle_ag_ui_rpc(req, target, session, context).await
     }
@@ -1076,7 +1099,7 @@ impl Server {
         let html = format!("<h1>agent: {}</h1>", escape_html_text(agent));
         let res = Response::builder()
             .header("Content-Type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(html)).boxed())?;
+            .body(crate::full_body(Bytes::from(html)))?;
         Ok(res)
     }
 
@@ -1084,7 +1107,7 @@ impl Server {
         let html = format!("<h1>session: {}</h1>", escape_html_text(session));
         let res = Response::builder()
             .header("Content-Type", "text/html; charset=utf-8")
-            .body(Full::new(Bytes::from(html)).boxed())?;
+            .body(crate::full_body(Bytes::from(html)))?;
         Ok(res)
     }
 
@@ -1176,7 +1199,7 @@ impl Server {
             .header(http::header::CONTENT_TYPE, mime_type)
             .header("X-Content-Type-Options", "nosniff")
             .header(http::header::CACHE_CONTROL, "private, max-age=86400")
-            .body(Full::new(Bytes::from(bytes)).boxed())?;
+            .body(crate::full_body(Bytes::from(bytes)))?;
         Ok(response)
     }
 
@@ -1603,6 +1626,7 @@ impl Server {
         let user_principals = RequestIdentity::of(&req).stampable_principals();
         let web_base_url = web_url::inferred_base_url(req.headers(), req.uri());
         let snapshot_features = transcript_snapshot::SnapshotFeatures::from_headers(req.headers());
+        let authorized_incarnation = session_access::AuthorizedIncarnation::of(&req);
         let body = req.collect().await?.to_bytes();
         let request = ag_ui::AgUiRunRequest {
             target,
@@ -1612,6 +1636,7 @@ impl Server {
             web_base_url,
             user_id,
             user_principals,
+            authorized_incarnation,
         };
         ag_ui::ag_ui_run_for_target(
             &self.config,
@@ -1627,7 +1652,7 @@ impl Server {
         let data = json!({ "data": self.rags });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -1652,7 +1677,7 @@ impl Server {
         let data = json!({ "data": rag_result });
         let res = Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(data.to_string())))?;
         Ok(res)
     }
 
@@ -1722,7 +1747,7 @@ impl Server {
         });
         let res = Response::builder()
             .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(output.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(output.to_string())))?;
         Ok(res)
     }
 
@@ -1788,7 +1813,7 @@ impl Server {
         });
         let res = Response::builder()
             .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(output.to_string())).boxed())?;
+            .body(crate::full_body(Bytes::from(output.to_string())))?;
         Ok(res)
     }
 }
@@ -1990,7 +2015,7 @@ fn error_body(message: &str, code: Option<&str>) -> AppResponse {
     }
     Response::builder()
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())
+        .body(crate::full_body(Bytes::from(data.to_string())))
         .unwrap()
 }
 
@@ -2375,16 +2400,16 @@ pub(crate) struct LoadedNatsSession {
     pub(crate) session: harnx_core::session::Session,
     pub(crate) entries: Vec<(u64, harnx_core::session::SessionLogEntry)>,
     pub(crate) base_session: harnx_core::session::Session,
+    #[cfg(test)]
     pub(crate) worker_active: bool,
     /// When the log's unanswered prompt was admitted, when that can be
     /// established. Stall detection ages the prompt from it; `None` on paths
     /// that had no admission to read or when the record is unavailable.
+    #[cfg(test)]
     pub(crate) pending_prompt_admitted_at: Option<DateTime<Utc>>,
-    /// The read's `pending_prompt_seq` answer, resolved once so state
-    /// derivation and the admission lookup share it.
-    pub(crate) pending_prompt_seq: Option<u64>,
 }
 
+// qual:allow(complexity, max_function_lines=68) reason: "On-demand compatibility materializer preserves existing lease, attention and session reconstruction order; observers use LocalObserver instead."
 pub(crate) async fn load_nats_session_state(
     config: &Config,
     target: &ResolvedAgentTarget,
@@ -2427,7 +2452,7 @@ pub(crate) async fn load_nats_session_state(
     // Pending/Idle/Interrupted on leased sessions too. This is that
     // derivation's one replay of the log's mutations, not an extra one.
     let prompt_seq = harnx_core::session_reconstruct::pending_prompt_seq(&entries);
-    let pending_prompt_admitted_at = if worker_active {
+    let _pending_prompt_admitted_at = if worker_active {
         None
     } else {
         pending_prompt_admitted_at(&metadata_store, &storage_key, prompt_seq, &entries).await
@@ -2451,9 +2476,10 @@ pub(crate) async fn load_nats_session_state(
         session: loaded,
         entries,
         base_session,
+        #[cfg(test)]
         worker_active,
-        pending_prompt_admitted_at,
-        pending_prompt_seq: prompt_seq,
+        #[cfg(test)]
+        pending_prompt_admitted_at: _pending_prompt_admitted_at,
     })
 }
 
@@ -2708,7 +2734,7 @@ fn content_type_is_json(headers: &http::HeaderMap) -> bool {
 fn json_response(data: Value) -> Result<AppResponse> {
     let res = Response::builder()
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(data.to_string())))?;
     Ok(res)
 }
 
@@ -2716,7 +2742,7 @@ fn json_response_with_status(status: StatusCode, data: Value) -> Result<AppRespo
     let res = Response::builder()
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(data.to_string())))?;
     Ok(res)
 }
 
@@ -2726,7 +2752,9 @@ fn attachment_error_response(status: StatusCode, message: &str) -> Result<AppRes
         .header("Content-Type", "application/json; charset=utf-8")
         .header("X-Content-Type-Options", "nosniff")
         .header(http::header::CACHE_CONTROL, "private, no-store")
-        .body(Full::new(Bytes::from(json!({ "error": message }).to_string())).boxed())?;
+        .body(crate::full_body(Bytes::from(
+            json!({ "error": message }).to_string(),
+        )))?;
     Ok(response)
 }
 

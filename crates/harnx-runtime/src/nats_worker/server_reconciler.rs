@@ -8,8 +8,8 @@
 //! sessions, and let a server linger after its count hits zero before it is
 //! actually stopped.
 
-use super::daemon::{install_session_metadata_agent, WorkerDaemonConfig};
-use super::daemon_background::{configured_worker_services, should_start_tool_servers};
+use super::daemon::WorkerDaemonConfig;
+use super::daemon_background::should_start_tool_servers;
 use super::tool_supervisor::{ToolServerStartConfig, ToolServerSupervisor};
 use crate::config::{resolve_local_nats_server_config, GlobalConfig, ToolServerConfig};
 use anyhow::Context;
@@ -417,7 +417,7 @@ impl ServerLauncher for SupervisorLauncher {
 ///
 /// The gate for building a [`ServerReconciler`] at all: a superset here is
 /// safe (a session only ever asks the reconciler to start the subset its own
-/// agent uses; see [`tool_servers_for_activation`]), but an empty result must
+/// agent uses; see `PreparedActivationAgent::tool_servers`), but an empty result must
 /// stop this worker from resolving a broker address for nothing, same as
 /// [`should_start_tool_servers`].
 pub(super) fn all_enabled_tool_servers(config: &GlobalConfig) -> Vec<ToolServerConfig> {
@@ -448,6 +448,12 @@ pub(super) async fn build_server_reconciler(
     if !should_start_tool_servers(daemon.manage_servers, all_servers) {
         return None;
     }
+    if let Some(launcher) = daemon.server_launcher() {
+        return Some(Arc::new(ServerReconciler::new(
+            launcher,
+            daemon.tool_server_linger,
+        )));
+    }
     let result = async {
         let server = resolve_local_nats_server_config().await?;
         let token = server
@@ -470,24 +476,4 @@ pub(super) async fn build_server_reconciler(
             None
         }
     }
-}
-
-/// Tool servers the session's own agent needs, resolved the same way
-/// [`install_activation_agent`] resolves the agent for real execution: loaded
-/// from the worker's config by name, falling back to the worker's own
-/// configuration when the named agent is missing or fails to load. Runs
-/// against a throwaway clone of the worker's config — discarded once the
-/// server list is read off it — so it has no effect on the shared config or
-/// on the real per-session config `execute_session` builds separately once
-/// the turn actually runs.
-pub(super) fn tool_servers_for_activation(
-    config: &GlobalConfig,
-    metadata: &crate::nats_session_metadata::SessionMetadata,
-) -> Vec<ToolServerConfig> {
-    let scratch: GlobalConfig = Arc::new(crate::config::ConfigLock::new(config.read().clone()));
-    if let Err(error) = install_session_metadata_agent(&scratch, metadata) {
-        log::warn!("could not resolve session agent for tool-server selection: {error:#}");
-        return Vec::new();
-    }
-    configured_worker_services(&scratch)
 }

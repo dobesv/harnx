@@ -615,12 +615,17 @@ fn update_rejects_unknown_parameters_and_tolerates_nulls() {
 }
 
 #[test]
-fn metadata_round_trip_drops_an_empty_namespace() {
+fn metadata_round_trip_keeps_experiment_and_drops_a_legacy_empty_namespace() {
     let mut metadata = SessionMetadata::new(
         "session-1",
         super::super::SessionInitializer::named("metis", Default::default()),
     );
-    assert!(session_properties(&metadata).unwrap().is_empty());
+    assert!(session_properties(&metadata)
+        .unwrap()
+        .get(EXPERIMENT_PROPERTY)
+        .is_some());
+    // A legacy record with no owned state can still have no namespace.
+    metadata.extensions.remove(SESSION_PROPERTIES_NAMESPACE);
 
     let mut properties = SessionProperties::default();
     applied(&mut properties, json!({"add_labels": ["bug"]})).unwrap();

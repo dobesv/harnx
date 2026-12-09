@@ -85,6 +85,7 @@ Identity, on both `llm_call` and every `chat {model}` span inside it, so a backe
 - `harnx.llm.call.id`: UUID of the logical call.
 - `harnx.llm.call.purpose`: `turn`, `title` or `compaction`.
 - `harnx.session.id`, `harnx.agent.name`: The session's local ID and the agent that made the call, when there is one.
+- `harnx.experiment.label`, `harnx.experiment.arm`, `harnx.experiment.applied`: Experiment assignment and whether a matching variant ran (present on `llm_call` and every `chat {model}` attempt for assigned sessions, including retries, fallbacks, and `title`/`compaction` helper requests; see [Experiment attributes](#experiment-attributes)).
 
 On `chat {model}`:
 
@@ -124,6 +125,7 @@ On `invoke_agent {agent}`:
 - `gen_ai.agent.name`: Resolved agent name, when known.
 - `gen_ai.conversation.id`: Harnx session ID, when running in a session.
 - `harnx.session.id`, `harnx.agent.name`: Legacy harnx identity attributes (kept for compatibility).
+- `harnx.experiment.label`, `harnx.experiment.arm`, `harnx.experiment.applied`: Experiment assignment and whether a matching variant ran, when the session is assigned (see [Experiment attributes](#experiment-attributes)).
 
 On `execute_tool {tool}`:
 
@@ -135,6 +137,18 @@ On `execute_tool {tool}`:
 - `otel.status_code`: `ERROR` if the tool provider dispatch returned an error.
 
 When tool content capture is enabled, `execute_tool {tool}` also carries `gen_ai.tool.call.arguments` and (for completed dispatches) `gen_ai.tool.call.result` with their `harnx.<attr>.*` companion attributes. See [Opt-In Content Capture](#opt-in-content-capture).
+
+### Experiment attributes
+
+Sessions assigned to an [agent A/B experiment](agents/experiments.md) export three attributes on `invoke_agent {agent}`, `llm_call`, and every `chat {model}` attempt span (including retries, fallback models, and `title` or `compaction` helper calls):
+
+- `harnx.experiment.label`: Assigned experiment `label` (string).
+- `harnx.experiment.arm`: Assigned arm (`baseline` or `variant`).
+- `harnx.experiment.applied`: Boolean — `true` only when `experiment.patches` for a matching `label` ran on this activation; `false` for `baseline` sessions and when an assigned session ran ordinary configuration because `experiment` was removed or its `label` changed.
+
+Sessions in `pending`, `none`, or legacy state omit all three `harnx.experiment.*` attributes. Helper calls (`title`, `compaction`) inherit the active session's experiment context while keeping their own `harnx.agent.name` and `harnx.llm.call.purpose` accounting identities.
+
+> **Label privacy and trace retention warning:** When tracing is enabled, `harnx.experiment.label` exports the session's assigned `label` verbatim alongside linkable session IDs (`harnx.session.id` and `gen_ai.conversation.id`), even when content capture is off. That stored original label continues exporting on already-assigned sessions even if `experiment` is later renamed or removed from agent configuration. Use non-sensitive label names only, with no PII, secrets, or user/tenant identifiers. Your trace collector's access controls, retention, and erasure policies are separate from Harnx: deleting a session in Harnx removes NATS session storage only and does not erase spans already exported to a collector.
 
 ## Opt-In Content Capture
 

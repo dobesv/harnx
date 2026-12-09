@@ -1,4 +1,5 @@
 use super::{store::validate_extensions, SessionInitializer, SESSION_METADATA_SCHEMA_VERSION};
+use crate::session_log_layout::SessionLogLayout;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Utc};
 use harnx_core::agent_config::AgentVariables;
@@ -154,8 +155,22 @@ pub struct SessionMetadata {
 }
 
 impl SessionMetadata {
-    pub fn new(session_id: impl Into<String>, initializer: SessionInitializer) -> Self {
+    pub fn new(session_id: impl Into<String>, mut initializer: SessionInitializer) -> Self {
+        // Eligibility belongs in the first canonical record. A trusted child
+        // initializer can supply terminal state before this root default runs.
+        if initializer
+            .properties
+            .get(super::EXPERIMENT_PROPERTY)
+            .is_none()
+        {
+            initializer.properties.put(
+                super::EXPERIMENT_PROPERTY,
+                serde_json::json!({"state": "pending"}),
+                Some(false),
+            );
+        }
         let mut extensions = BTreeMap::new();
+        let log_layout = initializer.log_layout();
         if !initializer.tool_context.is_empty() {
             extensions.insert(
                 super::TOOL_CONTEXT_NAMESPACE.to_string(),
@@ -186,6 +201,9 @@ impl SessionMetadata {
             worker_fence_token: 0,
             worker_projection: None,
         };
+        if log_layout == SessionLogLayout::Cohort {
+            super::session_log::record_cohort_location(&mut metadata);
+        }
         // The creation patch shares the PATCH field semantics and lands in the
         // first persisted record, never as a follow-up mutation after the
         // reservation's KV create.
@@ -223,6 +241,7 @@ impl SessionMetadata {
         self.agent.validate()?;
         validate_extensions(&self.extensions)?;
         super::tool_context(self)?;
+        super::experiment_state(self)?;
         Ok(())
     }
 

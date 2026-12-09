@@ -1,12 +1,9 @@
 use std::time::Duration;
 
-use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::Response;
 use serde_json::Value;
 
-pub(crate) type AppResponse =
-    Response<http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>>;
+pub(crate) type AppResponse = harnx_serve::ag_ui::AppResponse;
 
 #[derive(Debug, Default)]
 pub(crate) struct SseRead {

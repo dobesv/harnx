@@ -1,8 +1,9 @@
+use crate::session_log_layout::CohortLocation;
 use anyhow::{bail, Context, Result};
 use async_nats::jetstream::{
     self,
     message::{PublishMessage, StreamMessage},
-    stream::{Config as StreamConfig, LastRawMessageErrorKind, RetentionPolicy},
+    stream::LastRawMessageErrorKind,
 };
 use bytes::Bytes;
 use harnx_core::{session::SessionLogEntry, session_log::SessionLog};
@@ -13,13 +14,59 @@ use tokio::time::timeout;
 pub(crate) const STREAM_NAME_PREFIX: &str = "SESSION_";
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a read that waits for an entry looks at the log again.
+const READ_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Bounded physical inspection reads (plan #1550 Task 4): one-page scans with
 /// record/byte caps, purged-range-safe progress, and continuation lookup.
+mod observer;
+pub use observer::{
+    DurableObserver, ObservedLog, ObserverCursor, ObserverCut, ObserverIdentity,
+    ObserverIdentityLost,
+};
 mod window;
+
+/// Which layout a session's log uses, read from its metadata record.
+mod location;
+
+/// Appends to a session log kept in a shared cohort stream.
+mod cohort;
+
+/// Sending a read to the session's layout.
+mod by_layout;
+
+/// Opening a legacy session's own stream.
+mod legacy_stream;
+
+/// Telling a refused append apart from a failed one.
+mod conflict;
+
+/// Finding where a session's log already is, without creating anything.
+mod existing;
+
+/// Making a session's log exist, for handles that only open logs.
+mod ensure;
+
+/// The number of a session's newest entry.
+mod tail_number;
+
+/// Following a session's entries as they are appended.
+mod follow;
+
+use by_layout::IfDeleted;
+use cohort::Appended;
+pub(crate) use conflict::{is_sequence_conflict, TailConflict};
+pub(crate) use follow::Followed;
+use location::{resolve, Freshness, LogLocation};
 
 pub use window::{LogWindow, SCAN_BYTE_LIMIT, SCAN_RECORD_LIMIT};
 
+/// One session's durable log.
+///
+/// Entries are numbered from 1 in the order they were appended, and reads
+/// and appends speak in these numbers. A cohort session's entry number is
+/// the last token of the entry's subject; a legacy session's is the entry's
+/// sequence in the session's own stream, which counts the same way.
 #[derive(Clone)]
 pub struct NatsSessionLog {
     jetstream: jetstream::Context,
@@ -27,6 +74,14 @@ pub struct NatsSessionLog {
     stream_name: String,
     subject: String,
     creation_replicas: Option<usize>,
+    held_tail: cohort::HeldTail,
+}
+
+/// Where a call goes once the session's layout is known.
+enum Target {
+    /// The session's own stream, which exists.
+    Legacy,
+    Cohort(CohortLocation),
 }
 
 impl NatsSessionLog {
@@ -61,6 +116,7 @@ impl NatsSessionLog {
             subject: subject_for_session(&session_id),
             session_id,
             creation_replicas: None,
+            held_tail: cohort::HeldTail::default(),
         }
     }
 
@@ -92,11 +148,7 @@ impl NatsSessionLog {
         entry: &SessionLogEntry,
         message_id: impl Into<String>,
     ) -> Result<u64> {
-        self.append_event_with_publish_message_async(
-            entry,
-            PublishMessage::build().message_id(message_id.into()),
-        )
-        .await
+        self.append_entry(entry, message_id.into(), None).await
     }
 
     pub async fn append_event_with_expected_last_sequence_async(
@@ -118,13 +170,8 @@ impl NatsSessionLog {
         expected_last_sequence: u64,
         message_id: impl Into<String>,
     ) -> Result<u64> {
-        self.append_event_with_publish_message_async(
-            entry,
-            PublishMessage::build()
-                .message_id(message_id.into())
-                .expected_last_sequence(expected_last_sequence),
-        )
-        .await
+        self.append_entry(entry, message_id.into(), Some(expected_last_sequence))
+            .await
     }
 
     /// Append with `Nats-Expected-Last-Sequence = expected_tail`. On a tail
@@ -137,6 +184,25 @@ impl NatsSessionLog {
         message_id: &str,
     ) -> Result<FencedAppend> {
         match self
+            .try_append_fenced(entry, expected_tail, message_id)
+            .await?
+        {
+            Some(seq) => Ok(FencedAppend::Appended(seq)),
+            None => Ok(FencedAppend::Conflict {
+                entries: self.load_events_after_async(expected_tail).await?,
+            }),
+        }
+    }
+
+    /// Same tail CAS without materializing a conflict suffix. Observer callers
+    /// must validate their pinned bounded view before deciding whether to retry.
+    pub(crate) async fn try_append_fenced(
+        &self,
+        entry: &SessionLogEntry,
+        expected_tail: u64,
+        message_id: &str,
+    ) -> Result<Option<u64>> {
+        match self
             .append_event_with_expected_last_sequence_and_message_id_async(
                 entry,
                 expected_tail,
@@ -144,19 +210,61 @@ impl NatsSessionLog {
             )
             .await
         {
-            Ok(seq) => Ok(FencedAppend::Appended(seq)),
-            Err(error) if is_sequence_conflict(&error) => Ok(FencedAppend::Conflict {
-                entries: self.load_events_after_async(expected_tail).await?,
-            }),
+            Ok(seq) => Ok(Some(seq)),
+            Err(error) if is_sequence_conflict(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    async fn append_event_with_publish_message_async(
+    /// Append to wherever the session's metadata says its log lives.
+    async fn append_entry(
         &self,
         entry: &SessionLogEntry,
-        publish_message: PublishMessage,
+        message_id: String,
+        expected_tail: Option<u64>,
     ) -> Result<u64> {
+        by_layout::off_stack(|| self.append_where_cached(entry, message_id, expected_tail)).await
+    }
+
+    /// [`Self::append_entry`], starting from the layout the cache names.
+    async fn append_where_cached(
+        &self,
+        entry: &SessionLogEntry,
+        message_id: String,
+        expected_tail: Option<u64>,
+    ) -> Result<u64> {
+        let cached = resolve(&self.jetstream, &self.session_id, Freshness::Cached).await?;
+        let mut target = self.append_target(cached).await?;
+        loop {
+            let loc = match target {
+                Target::Legacy => {
+                    return self.publish_legacy(entry, message_id, expected_tail).await
+                }
+                Target::Cohort(loc) => loc,
+            };
+            let payload = Bytes::from(serialize_entry(entry)?);
+            let writer = self.cohort_writer();
+            let appending = by_layout::off_stack(|| {
+                cohort::append(&writer, &loc, payload, expected_tail, &message_id)
+            });
+            match appending.await? {
+                Appended::Entry(number) => return Ok(number),
+                Appended::Conflict => return Err(TailConflict.into()),
+                Appended::Moved(moved) => target = self.append_target(moved).await?,
+            }
+        }
+    }
+
+    fn cohort_writer(&self) -> cohort::Writer<'_> {
+        cohort::Writer {
+            js: &self.jetstream,
+            storage_key: &self.session_id,
+            creating: self.creation_replicas,
+            held: &self.held_tail,
+        }
+    }
+
+    async fn append_target(&self, location: LogLocation) -> Result<Target> {
         // Retry transient broker failures while opening the stream, but stop
         // immediately on a "stream not found": for an open-existing-only handle
         // (`creation_replicas == None`) that's a policy error, not a blip, so
@@ -165,10 +273,48 @@ impl NatsSessionLog {
         // makes it), so this only changes the None path.
         harnx_nats_common::recovery::retry_until(
             tokio::time::Instant::now() + harnx_nats_common::recovery::RECOVERY_TIMEOUT,
-            || self.ensure_stream(),
-            |error| !is_stream_not_found(error),
+            || self.target(location.clone()),
+            |error| !is_stream_not_found(error) && !names_a_foreign_location(error),
         )
-        .await?;
+        .await
+    }
+
+    async fn target(&self, location: LogLocation) -> Result<Target> {
+        match location {
+            LogLocation::Cohort(loc) => Ok(Target::Cohort(loc)),
+            LogLocation::Legacy => self.legacy_target().await,
+        }
+    }
+
+    /// `ensure_stream`, except that a missing stream is first checked against
+    /// a fresh read of the metadata: the session may be a cohort one, which
+    /// a process that never read its record takes for legacy. A failed
+    /// lookup goes back to `append_target`'s retry, so no stream is created
+    /// before that check.
+    async fn legacy_target(&self) -> Result<Target> {
+        if self.find_stream().await?.is_some() {
+            return Ok(Target::Legacy);
+        }
+        match resolve(&self.jetstream, &self.session_id, Freshness::Fresh).await? {
+            LogLocation::Cohort(loc) => Ok(Target::Cohort(loc)),
+            LogLocation::Legacy => {
+                self.ensure_stream().await?;
+                Ok(Target::Legacy)
+            }
+        }
+    }
+
+    async fn publish_legacy(
+        &self,
+        entry: &SessionLogEntry,
+        message_id: String,
+        expected_tail: Option<u64>,
+    ) -> Result<u64> {
+        let publish_message = PublishMessage::build().message_id(message_id);
+        let publish_message = match expected_tail {
+            Some(expected) => publish_message.expected_last_sequence(expected),
+            None => publish_message,
+        };
         let payload = serialize_entry(entry)?;
         // The same message ID and CAS expectation survive a lost publish ack.
         // A conflict is authoritative and is never retried as a new append.
@@ -194,32 +340,59 @@ impl NatsSessionLog {
     }
 
     pub async fn load_events_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
-        self.read_all_from(1).await
+        self.read_by_layout(
+            self.optional_read(),
+            |stream| self.read_all_from(stream, 1),
+            move |loc| async move { cohort::entries_after(&self.jetstream, &loc, 0).await },
+        )
+        .await
     }
 
-    /// Load durable entries appended after `seq`, retaining their stream
-    /// sequence numbers so an attached client can advance its replay cursor.
+    /// Load the entries numbered after `seq`, each with its entry number, so
+    /// an attached client can advance its replay cursor.
     pub async fn load_events_after_async(&self, seq: u64) -> Result<Vec<(u64, SessionLogEntry)>> {
         let Some(start_sequence) = seq.checked_add(1) else {
             return Ok(Vec::new());
         };
-        self.read_all_from(start_sequence).await
+        self.read_by_layout(
+            self.optional_read(),
+            |stream| self.read_all_from(stream, start_sequence),
+            move |loc| async move { cohort::entries_after(&self.jetstream, &loc, seq).await },
+        )
+        .await
     }
 
-    /// Like [`load_events_async`], but first waits (bounded) until the stream's
-    /// `last_sequence` reaches `min_seq`, providing read-your-writes consistency.
+    /// Like [`load_events_async`], but first waits (bounded) until the log
+    /// holds entry `min_seq`, providing read-your-writes consistency.
     ///
-    /// A publish ack returns the durable sequence, but a subsequent `stream.info()`
-    /// round-trip can momentarily report a lower `last_sequence`. A worker that
-    /// re-reads the log immediately after persisting its own turn output (e.g. the
-    /// end-of-turn drain re-read) must observe its own writes, otherwise it
-    /// re-folds already-answered messages. Pass the max sequence the worker has
+    /// An append returns the entry's number, but a read straight after can
+    /// momentarily see a shorter log (for a legacy session, `stream.info()`
+    /// can report a lower `last_sequence`). A worker that re-reads the log
+    /// immediately after persisting its own turn output (e.g. the end-of-turn
+    /// drain re-read) must observe its own writes, otherwise it re-folds
+    /// already-answered messages. Pass the highest entry number the worker has
     /// appended to ensure the read reflects it. `min_seq == 0` is a plain load.
     pub async fn load_events_at_least_async(
         &self,
         min_seq: u64,
     ) -> Result<Vec<(u64, SessionLogEntry)>> {
-        let Some(mut stream) = self.open_stream_for_read().await? else {
+        self.read_by_layout(
+            self.optional_read(),
+            |stream| self.legacy_load_at_least(stream, min_seq),
+            move |loc| async move {
+                cohort::wait_for_entry(&self.jetstream, &loc, min_seq).await?;
+                cohort::entries_after(&self.jetstream, &loc, 0).await
+            },
+        )
+        .await
+    }
+
+    async fn legacy_load_at_least(
+        &self,
+        stream: Option<jetstream::stream::Stream>,
+        min_seq: u64,
+    ) -> Result<Vec<(u64, SessionLogEntry)>> {
+        let Some(mut stream) = stream else {
             return Ok(Vec::new());
         };
         if min_seq > 0 {
@@ -233,10 +406,13 @@ impl NatsSessionLog {
                 if last_sequence >= min_seq || tokio::time::Instant::now() >= deadline {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(READ_POLL_INTERVAL).await;
             }
         }
-        self.read_all_from(1).await
+        // Opened again, as it always was, so a legacy read's requests stay
+        // what they were.
+        self.read_all_from(self.open_stream_for_read().await?, 1)
+            .await
     }
 
     pub async fn replay_from_async(&self, seq: u64) -> Result<Vec<SessionLogEntry>> {
@@ -249,7 +425,10 @@ impl NatsSessionLog {
     /// is all a fenced append needs, and all an interrupt request looks at
     /// before deciding, so neither pays for the transcript above it.
     ///
-    /// Goes through `ensure_stream`: a creation-capable handle (with a
+    /// A cohort session's tail is the newest entry under its prefix, and a
+    /// missing cohort stream holds none. A closed cohort location is an
+    /// error, as it is for every read. A legacy session's read goes through
+    /// `ensure_stream`: a creation-capable handle (with a
     /// configured replica count) creates the stream when missing, and a
     /// read-only handle errors with stream-not-found instead of reporting
     /// absence — either way wrong for a read-only probe of a session that may
@@ -258,8 +437,34 @@ impl NatsSessionLog {
     /// retention GC that enumerates KV metadata (`remote_session_cleanup.rs`)
     /// (GH #2650).
     pub async fn last_entry_async(&self) -> Result<Option<(u64, SessionLogEntry)>> {
-        let stream = self.ensure_stream().await?;
-        let Some(raw) = self.last_raw_message(&stream).await? else {
+        self.read_by_layout(
+            IfDeleted::Fail,
+            |stream| async move {
+                // A read-only handle errors on a missing stream here, the
+                // stream-not-found `ensure_stream` reports.
+                let stream = match stream {
+                    Some(stream) => stream,
+                    None => self.ensure_stream().await?,
+                };
+                self.legacy_last_entry(&stream).await
+            },
+            move |loc| async move { Ok(self.cohort_last_entry(&loc).await?.map(Some)) },
+        )
+        .await
+    }
+
+    async fn cohort_last_entry(
+        &self,
+        loc: &CohortLocation,
+    ) -> Result<Option<(u64, SessionLogEntry)>> {
+        cohort::last_entry(&self.jetstream, loc, &self.held_tail, &self.session_id).await
+    }
+
+    async fn legacy_last_entry(
+        &self,
+        stream: &jetstream::stream::Stream,
+    ) -> Result<Option<(u64, SessionLogEntry)>> {
+        let Some(raw) = self.last_raw_message(stream).await? else {
             return Ok(None);
         };
         let entry = deserialize_entry(&raw.payload).with_context(|| {
@@ -287,10 +492,10 @@ impl NatsSessionLog {
         }
     }
 
-    /// Read a retained admission transcript, refusing a deleted stream or an
-    /// empty retention gap instead of treating it as a new session.
-    pub async fn load_events_latest_required_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
-        let mut stream = self.jetstream.get_stream(&self.stream_name).await?;
+    async fn legacy_latest_required(
+        &self,
+        mut stream: jetstream::stream::Stream,
+    ) -> Result<Vec<(u64, SessionLogEntry)>> {
         let info = stream.info().await?;
         anyhow::ensure!(
             info.state.messages > 0 || info.state.last_sequence == 0,
@@ -300,7 +505,19 @@ impl NatsSessionLog {
     }
 
     pub async fn load_events_latest_async(&self) -> Result<Vec<(u64, SessionLogEntry)>> {
-        let Some(stream) = self.open_stream_for_read().await? else {
+        self.read_by_layout(
+            self.optional_read(),
+            |stream| self.legacy_latest(stream),
+            move |loc| async move { cohort::entries_after(&self.jetstream, &loc, 0).await },
+        )
+        .await
+    }
+
+    async fn legacy_latest(
+        &self,
+        stream: Option<jetstream::stream::Stream>,
+    ) -> Result<Vec<(u64, SessionLogEntry)>> {
+        let Some(stream) = stream else {
             return Ok(Vec::new());
         };
         self.load_latest_from_stream(stream).await
@@ -329,38 +546,6 @@ impl NatsSessionLog {
         self.read_range(&stream, start, latest.sequence).await
     }
 
-    async fn ensure_stream(&self) -> Result<jetstream::stream::Stream> {
-        let Some(replicas) = self.creation_replicas else {
-            return self
-                .jetstream
-                .get_stream(&self.stream_name)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to open existing JetStream log stream '{}' for session '{}' without a configured creation replica count",
-                        self.stream_name, self.session_id
-                    )
-                });
-        };
-
-        self.jetstream
-            .get_or_create_stream(StreamConfig {
-                name: self.stream_name.clone(),
-                subjects: vec![self.subject.clone()],
-                retention: RetentionPolicy::Limits,
-                duplicate_window: DUPLICATE_WINDOW,
-                num_replicas: replicas,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to create or open JetStream log stream '{}' for session '{}' with {} replicas",
-                    self.stream_name, self.session_id, replicas
-                )
-            })
-    }
-
     async fn open_stream_for_read(&self) -> Result<Option<jetstream::stream::Stream>> {
         match self.ensure_stream().await {
             Ok(stream) => Ok(Some(stream)),
@@ -380,8 +565,12 @@ impl NatsSessionLog {
     /// proved flaky here (partial/short batches under a current-thread Tokio
     /// runtime). Direct get works regardless of runtime flavor and never blocks
     /// on future messages. Each lookup is bounded by `READ_TIMEOUT`.
-    async fn read_all_from(&self, start_sequence: u64) -> Result<Vec<(u64, SessionLogEntry)>> {
-        let Some(mut stream) = self.open_stream_for_read().await? else {
+    async fn read_all_from(
+        &self,
+        stream: Option<jetstream::stream::Stream>,
+        start_sequence: u64,
+    ) -> Result<Vec<(u64, SessionLogEntry)>> {
+        let Some(mut stream) = stream else {
             return Ok(Vec::new());
         };
         let stream_info = stream.info().await.with_context(|| {
@@ -452,6 +641,14 @@ impl NatsSessionLog {
     }
 }
 
+/// A record naming a log that isn't the session's: refused at once, as
+/// asking again gets the same record.
+fn names_a_foreign_location(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<crate::session_log_layout::ForeignLocation>())
+}
+
 fn is_stream_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -472,16 +669,6 @@ pub enum FencedAppend {
     Conflict {
         entries: Vec<(u64, SessionLogEntry)>,
     },
-}
-
-pub(crate) fn is_sequence_conflict(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<jetstream::context::PublishError>()
-            .is_some_and(|error| {
-                error.kind() == jetstream::context::PublishErrorKind::WrongLastSequence
-            })
-    })
 }
 
 impl SessionLog for NatsSessionLog {
@@ -618,3 +805,67 @@ mod fenced_tests;
 #[cfg(test)]
 #[path = "nats_session_log/window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/location_tests.rs"]
+mod location_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/cohort_test_support.rs"]
+pub(crate) mod cohort_test_support;
+
+#[cfg(test)]
+#[path = "nats_session_log/cohort_tests.rs"]
+mod cohort_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/cohort_read_tests.rs"]
+mod cohort_read_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/layout_change_tests.rs"]
+mod layout_change_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/legacy_request_tests.rs"]
+mod legacy_request_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/cold_cohort_tests.rs"]
+mod cold_cohort_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/foreign_location_tests.rs"]
+mod foreign_location_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/append_recovery_tests.rs"]
+mod append_recovery_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/re_creation_tests.rs"]
+mod re_creation_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/stale_window_tests.rs"]
+mod stale_window_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/future_size_tests.rs"]
+mod future_size_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/tail_number_tests.rs"]
+mod tail_number_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/follow_tests.rs"]
+mod follow_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/ensure_tests.rs"]
+mod ensure_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/required_read_tests.rs"]
+mod required_read_tests;

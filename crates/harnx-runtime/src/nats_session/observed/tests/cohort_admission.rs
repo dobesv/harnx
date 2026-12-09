@@ -1,0 +1,160 @@
+//! Observed prompt admission on a cohort-layout session, over real NATS. The
+//! prompt's fence and receipt are entry numbers of the session's own prefix;
+//! rows another session writes to the shared stream are not part of it.
+
+use super::*;
+use crate::nats_session::cohort_layout_support::{
+    cohort_fixture, location_of_session, re_create, Injection, TailGate,
+};
+
+fn texts(entries: &[(u64, SessionLogEntry)]) -> Vec<(u64, String)> {
+    entries
+        .iter()
+        .filter_map(|(seq, entry)| match entry {
+            SessionLogEntry::Message { content, .. } => Some((*seq, content.to_text())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A finished turn, so the next admission starts a new one.
+async fn seed_idle(log: &NatsSessionLog) {
+    log.append_event_async(&message("old", MessageRole::User, "old"))
+        .await
+        .unwrap();
+    log.append_event_async(&terminal(1)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_admission_numbers_the_prompt_by_entry_not_stream_sequence() {
+    let (_server, session, log, neighbor) = cohort_fixture("cohort-admit-number").await;
+    seed_idle(&log).await;
+    for index in 0..5 {
+        neighbor
+            .append_event_async(&message(
+                &format!("n{index}"),
+                MessageRole::User,
+                "next door",
+            ))
+            .await
+            .unwrap();
+    }
+    let receipt = session
+        .admit_observed_input(&input("new"), None)
+        .await
+        .unwrap();
+    assert_eq!(receipt.user_msg_seq(), 3);
+    assert_eq!(receipt.initial_cut().upper_sequence(), 3);
+    let entries = log.load_events_latest_async().await.unwrap();
+    assert_eq!(
+        texts(&entries),
+        [(1, "old".into()), (3, "new".into())],
+        "own entries only, numbered without gaps"
+    );
+    assert_eq!(neighbor.load_events_latest_async().await.unwrap().len(), 5);
+
+    // A neighbor's later append leaves the receipt's cut valid.
+    neighbor
+        .append_event_async(&message("late", MessageRole::User, "later"))
+        .await
+        .unwrap();
+    receipt.initial_cut().validate().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_admission_lands_once_behind_competing_session_and_neighbor_appends() {
+    let (_server, mut session, log, neighbor) = cohort_fixture("cohort-admit-race").await;
+    seed_idle(&log).await;
+    let location = location_of_session(&session).await;
+    // Whenever the admission has read the newest entry it knows, a row lands
+    // behind it: the session's own, then a neighbor's, then the session's.
+    let gate = TailGate::start(
+        &mut session,
+        location,
+        2,
+        vec![
+            Injection {
+                log: log.clone(),
+                entry: message("c1", MessageRole::Assistant, "competitor one"),
+                advances_tail: true,
+            },
+            Injection {
+                log: neighbor.clone(),
+                entry: message("n1", MessageRole::User, "next door"),
+                advances_tail: false,
+            },
+            Injection {
+                log: log.clone(),
+                entry: message("c2", MessageRole::Assistant, "competitor two"),
+                advances_tail: true,
+            },
+        ],
+    )
+    .await;
+    let receipt = session
+        .admit_observed_input(&input("new"), None)
+        .await
+        .unwrap();
+    assert!(gate.fired() >= 1, "the admission raced a competitor");
+
+    let entries = log.load_events_latest_async().await.unwrap();
+    let numbers: Vec<u64> = entries.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(numbers, (1..=entries.len() as u64).collect::<Vec<_>>());
+    let prompts: Vec<_> = texts(&entries)
+        .into_iter()
+        .filter(|(_, text)| text == "new")
+        .collect();
+    assert_eq!(prompts.len(), 1, "one prompt row, no duplicate");
+    assert_eq!(prompts[0].0, receipt.user_msg_seq());
+    assert_eq!(
+        receipt.initial_cut().upper_sequence(),
+        receipt.user_msg_seq()
+    );
+    // Every row the gate made landed once: the session's own among its
+    // entries, the neighbor's in the neighbor's log.
+    let own_fired = [true, false, true][..gate.fired()]
+        .iter()
+        .filter(|own| **own)
+        .count();
+    assert_eq!(entries.len(), 3 + own_fired);
+    assert_eq!(
+        neighbor.load_events_latest_async().await.unwrap().len(),
+        gate.fired() - own_fired
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_admission_refuses_a_new_incarnation_for_an_explicit_pin() {
+    let (_server, session, log, _neighbor) = cohort_fixture("cohort-admit-recreated").await;
+    seed_idle(&log).await;
+    let expected = crate::nats_session_log::DurableObserver::new(
+        NatsSessionLog::new(session.jetstream.clone(), session.storage_key.clone()),
+        session.metadata_store.clone(),
+        crate::nats_session::cohort_layout_support::session_metadata(&session)
+            .await
+            .created_at,
+    )
+    .capture_cut()
+    .await
+    .unwrap();
+    let new = re_create(&session).await;
+    log.append_event_async(&message("replacement", MessageRole::User, "another life"))
+        .await
+        .unwrap();
+
+    let result = session
+        .admit_observed_input_pinned(&input("stale"), None, Some(&expected))
+        .await;
+    let error = result.expect_err("a stale incarnation must not admit");
+    assert!(
+        format!("{error:#}").contains("incarnation changed"),
+        "unexpected refusal: {error:#}"
+    );
+    let entries = log.load_events_latest_async().await.unwrap();
+    assert_eq!(
+        texts(&entries),
+        [(1, "another life".into())],
+        "the new incarnation gained nothing"
+    );
+    assert_eq!(location_of_session(&session).await, new);
+}

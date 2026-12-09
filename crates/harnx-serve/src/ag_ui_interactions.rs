@@ -14,13 +14,20 @@ pub(crate) fn pending_value(entries: &[(u64, SessionLogEntry)]) -> Option<Value>
         }
     };
     let first = pending.first()?;
+    Some(pending_value_from_first(first, pending.len() - 1))
+}
+
+pub(crate) fn pending_value_from_first(
+    first: &harnx_runtime::interactions::PendingInteraction,
+    pending_count: usize,
+) -> Value {
     let mut val = json!({
         "interaction_id": first.interaction_id,
         "request_seq": first.request_seq,
         "tool_call_id": first.tool_call_id,
         "kind": first.request.kind,
         "message": first.summary(),
-        "pending_count": pending.len() - 1,
+        "pending_count": pending_count,
     });
     if first.request.kind == "a2ui" && !first.request.payload.is_null() {
         val["payload"] = first.request.payload.clone();
@@ -31,7 +38,7 @@ pub(crate) fn pending_value(entries: &[(u64, SessionLogEntry)]) -> Option<Value>
     if first.request.kind == "url" && !first.request.payload.is_null() {
         val["payload"] = first.request.payload.clone();
     }
-    Some(val)
+    val
 }
 
 /// A null snapshot clears a previously displayed request after acceptance or cancellation.

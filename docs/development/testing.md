@@ -38,6 +38,17 @@ inline `#[cfg(test)]` modules, keep `#[cfg(test)]` and `#[cfg(unix)]` as
 separate attributes rather than `#[cfg(all(test, unix))]`; see [Code quality
 gate](quality.md).)
 
+Subprocess tests that run on Windows (`.config/ci-platform.filter`) and isolate
+the child with `Command::env_clear()` must restore inherited `SystemRoot` under
+`#[cfg(windows)]` when the child opens sockets: `env_clear()` passes an
+explicit environment block to `CreateProcessW`, and Winsock requires
+`%SystemRoot%` to load providers (`WSAEPROVIDERFAILEDINIT`). Keep ambient app,
+proxy, and telemetry variables cleared, and preserve `SystemRoot` via
+`std::env::var_os("SystemRoot")` or case-insensitive key matching on
+`std::env::vars_os()`. Precedents:
+`crates/harnx-mcp-remote/tests/it/native_observability_nats.rs` (`SystemRoot`)
+and `crates/harnx-serve/tests/it/access_agents.rs` (`FIXTURE_ENV_KEYS`).
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
@@ -64,6 +75,17 @@ Such a test says nothing about what `harnx-sandbox-exec` does to a result, and t
 A test that skips on timeout hides real failures. Guard skips with an explicit capability probe (checking `tmux -V`, verifying a sibling binary exists, or testing user namespace availability). A wait-for-X timeout is a test failure, not a skip condition.
 
 A probe must not skip on its own mistakes either. `harnx-sandbox-run`'s integration tests skipped from the day they were written, because their probe passed flags the binary never accepted. When the probe's own invocation is rejected, such as by a usage error, fail the test; skip only when the capability is missing.
+
+### Paused Tokio time and loopback HTTP
+
+A paused Tokio runtime can jump to a request deadline while the OS is still
+delivering a loopback response. In the MCP client-credentials tests, this
+showed up as a 30-second token timeout a fraction of a second into the run.
+For exact cache-expiry tests, `hold_paused_clock` in
+`crates/harnx-mcp-remote/src/client_credentials/tests.rs` keeps time fixed
+across socket I/O and lets the test advance it explicitly. For a deliberate
+timeout, wait until the request reaches the intended stage before pausing
+time, then resume it before the recovery request.
 
 ### Broker-backed tests and wall-clock margins
 
@@ -157,6 +179,23 @@ When comparing against `main` to distinguish flake from regression, use
 multiple changes may have passed earlier commits while failing on later ones,
 so a parent on the branch is not a stable baseline.
 
+### A2A fault-injection suite
+
+The A2A multi-replica, recovery and supervision tests compile only with
+`harnx-a2a-server`'s `fault-injection` feature. No CI job and no
+`cargo xtask affected` selection enables it, so CI never builds or runs them.
+After changing A2A ownership, recovery, steering or HITL resumption, run the
+suite by hand, against nats-server 2.15.3:
+
+```sh
+cargo nextest run -p harnx-a2a-server --features fault-injection -E 'test(/multi_replica/)'
+```
+
+A change elsewhere can also stop the suite from compiling, and nothing reports it.
+The same goes for `harnx-runtime`'s own tests behind its `fault-injection`
+feature, such as `nats_middleware_handoff`: after changing a type they build,
+run `cargo clippy -p harnx-runtime --all-targets --features fault-injection`.
+
 ### HTTP Test Clients and Proxy Environments
 
 Integration tests for harnx-serve that make loopback HTTP requests **must disable ambient proxy configuration** to avoid malformed `Accept` headers. HTTP proxies may aggregate repeated `Accept` fields (e.g. `Accept: text/html` followed by `Accept: text/event-stream`) into a single comma-separated value, which breaks content negotiation.
@@ -178,7 +217,21 @@ CI runs integration tests against an isolated `nats-server` per test via
 `spawn_nats_server` in `crates/harnx-runtime/tests/it/common/mod.rs`. The CI
 workflow installs `nats-server` on all platforms (`.github/workflows/ci-rust.yaml`);
 tests that skip when the binary is absent still pass, but real coverage requires
-the installed binary.
+the installed binary. Tests expect `nats-server` 2.15.3, the version that
+workflow installs and `.tool-versions` pins for asdf; keep the two in step. An
+older server fails the per-subject sequence checks the session log tests rely
+on. If the `nats-server` on your `PATH` is
+an asdf shim, set `NATS_SERVER_BIN="$(asdf which nats-server)"` for the run:
+the shim exits 126 when it runs with a `HOME` that has no `.tool-versions`,
+and the broker tests that start it that way fail without saying why.
+
+A test about replica counts above 1 needs a cluster, because a single 2.15
+server refuses them (JetStream error 10074) and answers some requests
+differently from a replicated stream (see "Expected-sequence refusals depend on
+the replica count" in [NATS](nats.md)). `harnx_test_bins::spawn_nats_cluster`
+starts three routed servers that can already place a stream on every one, and
+retries with new route ports when another process takes one. It costs about
+three brokers' startup, so keep such tests few and inside the broker groups.
 
 In-module `#[cfg(test)]` tests that gate on `HARNX_NATS_TEST_URL` (unset in CI)
 **do not run in CI** — they skip when that env var is missing. The test
@@ -205,9 +258,9 @@ the local broker in the test's harnx data directory. Under the sandbox that is
 a private one, and the test pays for starting it. In an unsandboxed run it is
 your real one: the test joins your broker, or starts it and waits for
 nats-server to recover its whole JetStream store (3s for a 4 GB store), then
-stops it on exit for the next test process to start again. That is why
-`Tui::init` skips its unread lookup under `cfg(test)` and tool rounds skip
-discovery without `HARNX_NATS_URL`. To check a test, run it with
+stops it on exit for the next test process to start again. That is why under `cfg(test)` `Tui::init` skips its unread lookup,
+`Tui::resolve_initial_modal` is skipped, `spawn_resume_load` requires
+`resume_load_override`, and tool rounds skip discovery without `HARNX_NATS_URL`. To check a test, run it with
 `HARNX_TEST_SANDBOX=off` and `HARNX_DATA_DIR` set to an empty directory, and
 see whether `nats/v1` appears there.
 

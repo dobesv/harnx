@@ -346,3 +346,49 @@ fn request_span_without_a_known_provider_omits_the_attribute() {
     assert_attribute(request, "gen_ai.system", "mock");
     assert_attribute(request, "gen_ai.operation.name", "chat");
 }
+
+#[test]
+fn experiment_request_attempts_export_typed_assignment_without_changing_identity() {
+    use harnx_core::agent_config::{ExperimentArm, ExperimentTelemetry};
+    harnx_core::require_nextest();
+    let spans = harnx_telemetry::collect_test_spans(|| {
+        block_on(async {
+            let client = MockClient::builder()
+                .model(priced_model())
+                .add_turn(MockTurnBuilder::new().add_text_chunk("first").build())
+                .add_turn(MockTurnBuilder::new().add_text_chunk("second").build())
+                .build();
+            let call = LlmCallScope::new_with_experiment(
+                LlmCallPurpose::TURN,
+                Some("session".into()),
+                Some("coder".into()),
+                Some(ExperimentTelemetry {
+                    label: "trial".into(),
+                    arm: ExperimentArm::Variant,
+                    applied: true,
+                }),
+            );
+            call.run(async {
+                stream(&client).await.unwrap();
+                stream(&client).await.unwrap();
+            })
+            .await;
+            call.finish(Some("mock:priced-model"), None, false);
+        });
+    });
+    let mut requests: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "chat priced-model")
+        .collect();
+    requests.sort_by_key(|s| s.start_time);
+    assert_eq!(requests.len(), 2);
+    for (i, request) in requests.iter().enumerate() {
+        assert_attribute(request, "harnx.experiment.label", "trial");
+        assert_attribute(request, "harnx.experiment.arm", "variant");
+        assert_attribute(request, "harnx.experiment.applied", true);
+        assert_attribute(request, "harnx.llm.attempt", i as i64 + 1);
+        assert_attribute(request, "harnx.agent.name", "coder");
+        assert_attribute(request, "harnx.session.id", "session");
+        assert_attribute(request, "harnx.gen_ai.model.id", "mock:priced-model");
+    }
+}

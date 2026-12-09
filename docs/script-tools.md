@@ -43,9 +43,12 @@ Both definition methods can be used together.
 | `output` | string | Optional output format: `text` (default), `json` or `mcp`. See [Output modes](#output-modes-and-error-handling). |
 | `output_schema` | object | Optional JSON Schema of the result's fields, listed by `help <tool>` in a `bash` script. Requires `output: json` or `output: mcp`. See [Describing the result for scripts](#describing-the-result-for-scripts). |
 | `script_output` | object | Optional mapping that makes the tool's `bash` command print a field on stdout and use another as its exit status. Requires `output: json` or `output: mcp`. |
+| `call_template` | string | Optional [MiniJinja](https://docs.rs/minijinja) template for the one-line display of a call, rendered with `args` (the call arguments). See [Call and result templates](#call-and-result-templates). |
+| `result_template` | string | Optional MiniJinja template for the display of a result, rendered with `result` (the tool result). See [Call and result templates](#call-and-result-templates). |
 
 Configuration loading is strict (`deny_unknown_fields`): unknown fields, declaring
-both `bash` and `python`, or omitting both will fail configuration loading.
+both `bash` and `python`, omitting both, or a `call_template` or `result_template`
+that doesn't compile will fail configuration loading.
 Definitions are read at startup: adding or changing them takes effect after a
 config reload or restart.
 
@@ -520,6 +523,76 @@ The error payload includes:
   diagnostics: a `trace` of retained inner calls (one row per call with its
   status, bytes and duration), `trace_dropped` when the trace retention cap
   discarded rows, and `failed_call` naming the first failed inner call.
+
+## Call and result templates
+
+By default a script tool call shows up in the CLI, the TUI and `harnx-serve`
+clients as the bare tool name or a dump of its arguments. `call_template` and
+`result_template` replace that with a line you write, the same way MCP tools do
+through `_meta`. `harnx-serve` sends the rendered call as the `tool_summary`
+event and uses the rendered result as the tool result's display text.
+
+```yaml
+script_tools:
+  - name: jira_issue_search
+    description: Search Jira issues with JQL.
+    parameters:
+      type: object
+      properties:
+        jql: {type: string}
+      required: [jql]
+    output: json
+    call_template: 'Searched Jira: {{ args.jql }}'
+    result_template: >-
+      {{ result.error if result.is_error else result.issues | length ~ ' issues' }}
+    bash: |
+      # Print {"issues": [...]} for the query in .jql.
+      tool_input | jq '{issues: []}'
+```
+
+For `{"jql": "project = X"}` the call renders as `Searched Jira: project = X`.
+A result of `{"issues": [{"key": "X-1"}, {"key": "X-2"}]}` renders as `2 issues`,
+and a failed run renders its `error` message.
+
+- The call template sees `args`, the call arguments. The result template sees
+  `result`, the tool result as the model gets it. A `raw()` function that
+  returns the unrendered fallback text is also available.
+- The tool name is not in the template context, so write the wording yourself:
+  `Searched Jira: ...`, not just `{{ args.jql }}`.
+- A template that doesn't compile fails configuration loading with the tool
+  name and the key, for example
+  `script tool 'jira_issue_search': call_template: syntax error: ...`. `harnx
+  validate` reports it too. Undefined variables are not a compile error:
+  a missing key renders as an empty string, and a lookup through a missing
+  value stays empty instead of failing.
+- A template that fails while rendering is logged and the display falls back to
+  the raw arguments or result.
+
+### What `result` contains
+
+The shape depends on `output`:
+
+| Case | `result` |
+| :--- | :--- |
+| `output: text` | `{status: "ok", exit_code, limit_hit, content: [{type: "text", text}]}`, plus `stderr` when stderr is non-empty and `stdout_truncated: true` when the output cap cut stdout. The script's stdout is `result.content[0].text`. |
+| `output: json` | The parsed JSON value the script printed, as it is: an object, array, string or number. |
+| `output: mcp` | The object the script printed, without `structuredContent`: `{content: [...]}`. |
+| Failure (any mode) | `{is_error: true, error: "<message>", partial_result: {...}}`. The message names the failure and carries bounded stderr; `partial_result` holds `status`, `exit_code`, `stdout`, `stderr`, `limit_hit` and the inner-call trace. |
+
+A failed run has none of the success fields, so a success template that reads
+`result.content[0].text` or `result.issues` renders an empty string for it. Add
+a `| default(...)` for the fields you read, or branch on `result.is_error`:
+
+```yaml
+result_template: '{{ result.error | default(result.content[0].text) | default("") }}'
+```
+
+```yaml
+# output: text
+result_template: >-
+  {{ result.error if result.is_error else
+     (result.content[0].text | default("") | truncate(80)) }}
+```
 
 ## Schema validation
 

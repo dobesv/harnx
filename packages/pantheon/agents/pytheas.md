@@ -8,7 +8,7 @@ model_fallbacks:
 compaction_agent: compact-researcher
 compress_threshold: 800000
 use_tools:
-- bash_review_snapshot
+- review_save_snapshot
 - bash_exec
 - bash_read_exec_log
 - bash_spawn

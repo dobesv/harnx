@@ -2005,6 +2005,71 @@ mod tests {
         });
     }
 
+    /// A script tool declared in YAML with both templates renders them through
+    /// the same display path as MCP tools: exact call markdown from the call
+    /// arguments and exact result markdown from a concrete result value.
+    #[test]
+    fn script_tool_yaml_templates_render_call_and_result_markdown() {
+        let yaml = r#"
+name: jira_issue_search
+description: Search Jira.
+parameters:
+  type: object
+  properties:
+    jql: {type: string}
+bash: tool_input
+output: json
+call_template: 'Searched Jira: {{ args.jql }}'
+result_template: >-
+  {{ result.error if result.is_error else result.issues | length ~ ' issues' }}
+"#;
+        let definition: harnx_core::script_tool::ScriptToolDefinition =
+            serde_yaml::from_str(yaml).unwrap();
+        let decl = crate::config::script_tools::script_tool_declaration(&definition);
+        let mut decl_map = HashMap::new();
+        decl_map.insert(decl.name.clone(), decl);
+
+        let args = json!({"jql": "project = X"});
+        let call = ToolCall::new(
+            "jira_issue_search".to_string(),
+            args.clone(),
+            Some("call-1".to_string()),
+            None,
+        );
+        let result = json!({"issues": [{"key": "X-1"}, {"key": "X-2"}]});
+
+        with_recording_sink(|sink| {
+            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_result_with_template(&call, &result, &decl_map);
+            // A failed run has no `issues`; the template shows its error.
+            let failure = json!({"is_error": true, "error": "script tool 'jira_issue_search' timed out after 5s"});
+            emit_tool_result_with_template(&call, &failure, &decl_map);
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 3);
+            match &events[0] {
+                AgentEvent::Tool(ToolEvent::Started { markdown, .. }) => {
+                    assert_eq!(markdown.as_deref(), Some("Searched Jira: project = X"));
+                }
+                other => panic!("expected Started event, got {other:?}"),
+            }
+            match &events[1] {
+                AgentEvent::Tool(ToolEvent::Completed { markdown, .. }) => {
+                    assert_eq!(markdown.as_deref(), Some("2 issues"));
+                }
+                other => panic!("expected Completed event, got {other:?}"),
+            }
+            match &events[2] {
+                AgentEvent::Tool(ToolEvent::Completed { markdown, .. }) => {
+                    assert_eq!(
+                        markdown.as_deref(),
+                        Some("script tool 'jira_issue_search' timed out after 5s")
+                    );
+                }
+                other => panic!("expected Completed event, got {other:?}"),
+            }
+        });
+    }
+
     fn script_tool_definition(name: &str) -> harnx_core::script_tool::ScriptToolDefinition {
         serde_json::from_value(json!({
             "name": name,

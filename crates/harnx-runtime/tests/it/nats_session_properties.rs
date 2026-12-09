@@ -556,3 +556,98 @@ async fn concurrent_worker_addresses_insert_exactly_once() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experiment_public_mutations_cannot_change_or_remove_internal_state() -> Result<()> {
+    use harnx_runtime::nats_session_metadata::{
+        experiment_state, ChildSessionMetadataPatch, ExperimentState,
+    };
+    require_nextest();
+    let Some(broker) = broker_with_properties(
+        json!({"_experiment": {"value": {"state": "none"}, "inherit": false}}),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let before = broker.store.get(&broker.session_id).await?.unwrap();
+    for payload in [
+        json!({"set": [{"name": "_experiment", "value": {"state": "pending"}}]}),
+        json!({"set": [{"name": "_experiment", "value": null}]}),
+        json!({"set": [{"name": "_experiment", "inherit": true}]}),
+        json!({"clear": ["_experiment"]}),
+    ] {
+        let update: SessionPropertiesUpdate = serde_json::from_value(payload.clone())?;
+        assert!(broker
+            .store
+            .update_session_properties(&broker.session_id, &update, None)
+            .await
+            .is_err());
+        let child: ChildSessionMetadataPatch =
+            serde_json::from_value(json!({"properties": payload}))?;
+        assert!(broker
+            .store
+            .apply_child_patch(&broker.session_id, &child, None)
+            .await
+            .is_err());
+        let after = broker.store.get(&broker.session_id).await?.unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.metadata, before.metadata);
+    }
+    assert!(broker
+        .store
+        .replace_extension(&broker.session_id, SESSION_PROPERTIES_NAMESPACE, json!({}))
+        .await
+        .is_err());
+    assert!(broker
+        .store
+        .delete_extension(&broker.session_id, SESSION_PROPERTIES_NAMESPACE)
+        .await
+        .is_err());
+    let updated = broker
+        .store
+        .update_session_properties(
+            &broker.session_id,
+            &update(json!({"set": [{"name": "experiment", "value": "user text"}]})),
+            None,
+        )
+        .await?;
+    assert_eq!(
+        experiment_state(&updated.metadata)?,
+        Some(ExperimentState::None)
+    );
+    assert_eq!(
+        session_properties(&updated.metadata)?.text("experiment"),
+        Some("user text")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experiment_store_rejects_malformed_owned_state_on_create_and_read() -> Result<()> {
+    require_nextest();
+    let Some(broker) = broker().await? else {
+        return Ok(());
+    };
+    let mut corrupt = SessionMetadata::new(
+        "corrupt-experiment",
+        SessionInitializer::named("metis", Default::default()),
+    );
+    corrupt.extensions.insert(SESSION_PROPERTIES_NAMESPACE.into(), json!({"_experiment": {"value": {"state": "assigned", "label": "trial", "arm": "other"}, "inherit": true}}));
+    assert!(broker.store.create(&corrupt).await.is_err());
+    // Simulate pre-existing corruption outside the public APIs. Read validation
+    // must fail rather than silently treating owned-but-invalid state as legacy.
+    let kv = broker
+        .jetstream
+        .get_key_value(harnx_runtime::nats_session_metadata::SESSION_METADATA_BUCKET)
+        .await?;
+    let key = corrupt.storage_key();
+    kv.put(
+        harnx_runtime::nats_session_metadata::metadata_key(&key),
+        serde_json::to_vec(&corrupt)?.into(),
+    )
+    .await?;
+    let error = broker.store.get(&key).await.unwrap_err();
+    assert!(format!("{error:#}").contains("_experiment"), "{error:#}");
+    Ok(())
+}

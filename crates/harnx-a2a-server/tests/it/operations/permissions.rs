@@ -1,6 +1,6 @@
 //! Restricted NATS permission verification for A2A Backend and Worker roles.
 //!
-//! Validates service permission boundaries using pinned NATS 2.11.6,
+//! Validates service permission boundaries using pinned NATS 2.15.3,
 //! exercising positive operations (provisioning, scoped leases, reservations,
 //! conditional event publishing, leader reads with consumer_count 0, and
 //! coordinated session GC/event purge) alongside negative tests for forbidden subjects.
@@ -70,15 +70,15 @@ async fn pin_nats_server_version_and_capabilities() -> Result<()> {
 
     let info = admin_client.server_info();
     assert_eq!(
-        info.version, "2.11.6",
-        "nats-server must be pinned to 2.11.6"
+        info.version, "2.15.3",
+        "nats-server must be pinned to 2.15.3"
     );
     assert_eq!(
         info.max_payload, 1_048_576,
         "standard NATS 1MiB payload ceiling expected"
     );
 
-    // Verify pinned header capabilities in async-nats 0.50.0
+    // The header names the workspace's async-nats sends.
     assert_eq!(NATS_MESSAGE_ID.to_string(), "Nats-Msg-Id");
     assert_eq!(
         NATS_EXPECTED_LAST_SUBJECT_SEQUENCE.to_string(),

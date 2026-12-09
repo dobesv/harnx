@@ -1,0 +1,84 @@
+name: review_save_plan
+description: >-
+  Plan bounded review groups from the plan's review-snapshot note and its review-group-proposals note
+  (or the groups you pass), and save the complete plan as review-plan and each group's bundle as
+  review-group-<group_id>, without the JSON passing through you. Returns the plan ID, limits, each
+  group's ID, label, size and files, and deferred files.
+parameters:
+  type: object
+  properties:
+    plan:
+      type: string
+      description: Canonical cid:plan:... URL of the review plan
+    groups:
+      type: array
+      description: >-
+        Proposals that replace the review-group-proposals note, as [{label, file_ids}]. Pass [] for
+        deterministic directory groups when the proposals are unusable
+      items:
+        type: object
+        properties:
+          label: {type: string}
+          file_ids: {type: array, items: {type: string}}
+        required: [file_ids]
+    max_files:
+      type: integer
+      description: Most files per group (default 10)
+    max_context_bytes:
+      type: integer
+      description: Most diff plus guidance bytes per group (default 64000)
+  required: [plan]
+  additionalProperties: false
+tools: [bash_review_record, plans_get_note, plans_add_note, plans_update_note, fs_write]
+output: text
+timeout: 600s
+bash: |
+  set -e
+  args=$(tool_input)
+  plan=$(printf '%s' "$args" | jq -r .plan)
+  slug=${plan##*/}
+  case "$slug" in
+    ""|.*|*[!A-Za-z0-9._-]*) echo "cannot take a file-safe slug from the plan URL: $plan" >&2; exit 2 ;;
+  esac
+
+  if ! found=$(plans_get_note --plan "$plan" --note-id review-snapshot); then
+    echo "the plan has no review-snapshot note; run review_save_snapshot first" >&2
+    exit 1
+  fi
+  snapshot=$(printf '%s' "$found" | jq -r .body)
+  proposals=""
+  if found=$(plans_get_note --plan "$plan" --note-id review-group-proposals 2>/tmp/proposals.err); then
+    proposals=$(printf '%s' "$found" | jq -r .body)
+  elif ! grep -q "note not found" /tmp/proposals.err; then
+    # Planning without proposals that exist would silently change the groups.
+    echo "cannot read review-group-proposals: $(cat /tmp/proposals.err)" >&2
+    exit 1
+  fi
+  worktree=$(printf '%s' "$snapshot" | jq -r .worktree) \
+    || { echo "the review-snapshot note is not the JSON review_save_snapshot saves" >&2; exit 1; }
+
+  request=$(jq -n --arg snapshot "$snapshot" --arg proposals "$proposals" --argjson args "$args" '{
+    notes: ({"review-snapshot": $snapshot}
+            + (if $proposals == "" then {} else {"review-group-proposals": $proposals} end)),
+    groups: $args.groups, max_files: $args.max_files, max_context_bytes: $args.max_context_bytes}')
+  # Named by content, so overlapping calls never read each other's request.
+  digest=$(printf '%s' "$request" | sha256sum | cut -c1-16)
+  input="$worktree/.agent/reviews/$slug-plan-input-$digest.json"
+  fs_write --path "$input" --content "$request" --diff none >/dev/null
+  # The cap only has to exceed the result; the jq check below catches a cut one.
+  out=$(bash_review_record --action plan --data-file "$input" --max-output-bytes 268435456)
+  printf '%s' "$out" | jq -e '.summary' >/dev/null \
+    || { echo "review planning did not return complete JSON" >&2; exit 1; }
+
+  count=$(printf '%s' "$out" | jq '.notes | length')
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    id=$(printf '%s' "$out" | jq -r ".notes[$i].id")
+    body=$(printf '%s' "$out" | jq -r ".notes[$i].body")
+    if ! plans_add_note --plan "$plan" --id "$id" --body "$body" \
+        --summary "review accounting JSON from review_save_plan" >/dev/null 2>&1; then
+      plans_update_note --plan "$plan" --note-id "$id" --replace-body "$body" >/dev/null
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$out" | jq -c '.summary'

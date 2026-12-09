@@ -259,6 +259,18 @@ pub struct Llm {
     script: Script,
 }
 
+impl Llm {
+    /// Requests from the runner agent only. An approved handoff starts the
+    /// target agent, whose own request can land at any moment afterwards.
+    pub fn runner_requests(&self) -> usize {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|request| request["messages"][0]["content"] == "Test runner agent")
+            .count()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Logs(Arc<parking_lot::Mutex<Vec<u8>>>);
 impl std::io::Write for Logs {

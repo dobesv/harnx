@@ -72,6 +72,36 @@ the 503 mappers include `crates/harnx-serve/src/attachments/upload_store.rs` and
 unavailable source reads as absent and gets the blob route's own 404
 (`cid.rs::can_access_cid`).
 
+### Expected-sequence refusals depend on the replica count
+
+A publish that loses an expected-sequence check is not answered the same way on
+every stream, and a single-server test shows only one of the answers:
+
+- A stream-wide `Nats-Expected-Last-Sequence` is refused with JetStream error
+  10071, which async-nats 0.53 types as `PublishErrorKind::WrongLastSequence`.
+- A per-subject expectation with a wildcard filter
+  (`Nats-Expected-Last-Subject-Sequence` plus
+  `Nats-Expected-Last-Subject-Sequence-Subject: <prefix>.*`) is refused with
+  10071 too, but a replicated stream answers some of the losers of a race with
+  10164 ("wrong last sequence", no number). async-nats leaves that one as
+  `PublishErrorKind::Other` with the code on its `jetstream::Error` source.
+  `is_sequence_conflict` in
+  `crates/harnx-runtime/src/nats_session_log/conflict.rs` accepts both; classify
+  through it rather than matching the kind alone.
+- A retried publish (same `Nats-Msg-Id`, same expectation) whose first copy was
+  stored is refused with 10071 on a single-replica stream, which checks the
+  expectation first, and acknowledged with `duplicate: true` and the original
+  sequence on a three-replica stream, which dedupes first. A writer that must
+  survive a lost ack therefore has to recognise its own entry by message id
+  after a refusal, as the cohort append does.
+- nats-server 2.11 accepts stale wildcard per-subject expectations often enough
+  to be useless as a fence (14 to 16 of 20 runs in one measurement); 2.15
+  enforces it.
+
+`crates/harnx-runtime/tests/it/nats_cohort_contract.rs` pins each of these
+against a real server, the replicated ones on a three-node cluster. Add to it
+before relying on another publish answer.
+
 ### Reading KV state that was just written
 
 async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`
@@ -81,6 +111,51 @@ handed it the work, has to be read through `harnx_nats_common::leader_reads`,
 inside `leader_reads::retry_transient` so a leader election isn't a failure.
 `SessionMetadataStore` reads every key that way. See
 [Recovery contract and shared implementation](../nats/recovery.md#recovery-contract-and-shared-implementation).
+
+### Following a session's log
+
+Open a consumer on one session's log only through
+`NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by
+stream name. It is an ordered push consumer. For a legacy session it sits on
+the `SESSION_<hash>` stream, filtered to `sessions.<storage key>.log`, and an
+entry's number is its stream sequence. For a cohort session it sits on the
+shared cohort stream with the session's `<prefix>.*` filter, so it sees only
+that session's entries; it starts just past the stream sequence of entry
+`after`, looked up by subject, and numbers each message by the last token of
+its subject. The cohort stream's sequences stay inside `follow.rs`. A cohort
+follower opens where a fresh read of the session's record puts the log, not
+where this process cached it, since a follower waits on its location for as
+long as it runs and cache entries never expire. So it never attaches to a
+location the session has left, and a closed location is a deleted transcript.
+That costs a cohort follower one record read each time it opens; a legacy
+follower reads no record.
+
+A session created again gets a prefix of its own (see
+[storage](../nats/storage.md#jetstream-resources)), so every subject under
+the prefix a follower opened belongs to the incarnation it opened; it doesn't
+check each message's id. It ends with an error at an entry numbered no higher
+than the last one it delivered: the prefix was emptied behind the record's
+back and written again, or the consumer replayed it, and the follower can't
+tell which. async-nats recreates an ordered push consumer from the last stream
+sequence it delivered, or from the start of the filter when it has delivered
+nothing, whatever start it was configured with. The error is not typed, and
+the caller decides where to follow from next.
+
+A follower that is already open does not end when its session is deleted and
+created again: its prefix goes quiet and it delivers nothing until its
+consumer ends for another reason. The worker's session watcher
+(`nats_worker/session_watcher.rs`) opens a new follower from its cursor 250 ms
+after any end. A follower opened from an entry number alone opens on whatever
+prefix the record names by then, so a follower opened after a re-creation
+lands on the new incarnation's prefix. The watcher's attempts fail until the
+new log reaches its cursor, and it then resumes inside the new log and misses
+that log's earlier entries. A watcher that must survive a session being
+deleted and created again during its turn needs the incarnation carried with
+its cursor. Nothing deletes a cohort log yet.
+
+An ordered push consumer still needs a deliver subject of its own: one built
+from `OrderedConfig::default()` has none, and the server refuses it for
+carrying an idle heartbeat.
 
 ### Changing a JetStream consumer's configuration
 
@@ -97,6 +172,21 @@ consumer's `backoff[0] == ack_wait`, that is exactly `delay` on the steady
 deliveries. A message that reaches `max_deliver` is never delivered again, even
 after the limit is raised, and lowering the limit below a message's delivery
 count drops it without the max-deliveries advisory. See [Delivery limits](../nats/activation.md#delivery-limits).
+
+### Acks are fire-and-forget on their own connection
+
+`Message::ack` and `ack_with` only queue a publish, and they queue it on the
+connection the consumer's `jetstream::Context` came from. On a named cluster a
+worker's `jetstream` and `client` are separate connections, so before the
+process exits, flush `jetstream.client()`: flushing `client` let the SIGTERM
+handoff NAK go unsent, and the next worker waited out the 30-second ack wait
+(`flush_shutdown_disposition` in `daemon_runtime.rs`).
+
+To see a NAK in a test, subscribe to
+`$JS.EVENT.ADVISORY.CONSUMER.MSG_NAKED.<stream>.<consumer>` before the NAK.
+Consumer info's `num_redelivered` won't show it reliably: it counts redelivered
+messages not yet acknowledged, so it falls back when one is acked, and an
+earlier message's ack can hide a later redelivery.
 
 ### `kv::Store::status()` serves cached stream info
 

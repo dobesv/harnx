@@ -129,6 +129,9 @@ impl Tui {
             | TuiEvent::TitleRenameFinished { .. }) => {
                 self.handle_history_event(event).await;
             }
+            TuiEvent::AgentPickerResumeLoaded { seq, candidates } => {
+                self.apply_resume_candidates(seq, candidates);
+            }
             event @ (TuiEvent::PickerSessionsLoaded { .. }
             | TuiEvent::NewSessionReserved { .. }
             | TuiEvent::NewSessionReservationFailed { .. }

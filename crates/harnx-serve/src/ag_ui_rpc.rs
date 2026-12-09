@@ -1,13 +1,12 @@
 use crate::ag_ui::AppResponse;
 use crate::interrupt_resume::{parse_resume_params, InterruptResumeParam};
-use crate::load_nats_session;
 use crate::session_actor::{
     PromptResult, ResolvedAgentTarget, SessionCommand, SessionHandle, SessionInfo, SessionKey,
     SessionPromptOptions, SessionRegistry, SessionState,
 };
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::{body::Incoming, Request};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -298,6 +297,10 @@ pub struct RpcContext<'a> {
     /// `cid:media` references against their source session owner. `None`
     /// when no access rules are configured: bearer-CID behavior.
     pub attachment_access: Option<RequestAccess<'a>>,
+    /// Session incarnation the access guard authorized; see
+    /// [`crate::session_access::AuthorizedIncarnation`]. `None` when the
+    /// request wasn't guarded against an existing session.
+    pub authorized_incarnation: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,6 +380,7 @@ pub async fn handle_ag_ui_rpc_bytes(
         user_id: None,
         user_principals: None,
         attachment_access: None,
+        authorized_incarnation: None,
     };
     handle_ag_ui_rpc_bytes_for_target(request, context, false).await
 }
@@ -454,11 +458,19 @@ async fn dispatch_rpc(
         config,
         registry,
         persistence,
+        authorized_incarnation,
         ..
     } = context;
 
     match rpc.method.as_str() {
-        "session/get" => handle_get(rpc.id, config, registry, key, persistence).await,
+        "session/get" => {
+            let get = SessionGet {
+                key,
+                persistence,
+                authorized_incarnation,
+            };
+            handle_get(rpc.id, config, registry, get).await
+        }
         "session/history" => {
             crate::session_history::rpc(rpc.id, rpc.params, (config, registry, key)).await
         }
@@ -500,13 +512,25 @@ async fn dispatch_rpc(
     }
 }
 
-async fn handle_get(
+/// One `session/get` request: the session, how it persists and the
+/// incarnation the access guard authorized.
+pub(crate) struct SessionGet {
+    pub(crate) key: SessionKey,
+    pub(crate) persistence: PersistenceKind,
+    pub(crate) authorized_incarnation: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) async fn handle_get(
     id: Value,
     config: &harnx_runtime::config::Config,
     registry: &SessionRegistry,
-    key: SessionKey,
-    persistence: PersistenceKind,
+    get: SessionGet,
 ) -> anyhow::Result<AppResponse> {
+    let SessionGet {
+        key,
+        persistence,
+        authorized_incarnation,
+    } = get;
     if !session_exists(config, &key).await? && !registry.has_session(&key) {
         return json_rpc_response(
             StatusCode::NOT_FOUND,
@@ -519,8 +543,25 @@ async fn handle_get(
         );
     }
 
-    let handle = registry.get_or_spawn(key);
-    let info = match get_info(&handle).await {
+    let handle = registry.get_or_spawn(key.clone());
+    let mut info = get_info(&handle).await;
+    if handle.tx.is_closed() {
+        // The actor retired while answering (its session was deleted and
+        // recreated) or stopped. Ask the registry's current actor instead of
+        // reporting the retired incarnation.
+        info = get_info(&registry.get_or_spawn(key)).await;
+    }
+    let info = info.and_then(|info| {
+        if crate::session_access::AuthorizedIncarnation::admits(
+            authorized_incarnation,
+            info.incarnation,
+        ) {
+            Ok(info)
+        } else {
+            Err(INCARNATION_CHANGED.to_string())
+        }
+    });
+    let info = match info {
         Ok(info) => info,
         Err(message) => {
             return json_rpc_response(
@@ -826,13 +867,6 @@ async fn session_exists(
     config: &harnx_runtime::config::Config,
     key: &SessionKey,
 ) -> anyhow::Result<bool> {
-    match load_nats_session(config, key.target(), &key.session).await {
-        Ok((session, _entries)) => {
-            return Ok(session.agent_name.as_deref() == Some(key.agent()));
-        }
-        Err(error) if error.to_string() == "Not Found" => {}
-        Err(error) => return Err(error),
-    }
     crate::session_routes::canonical_agent_session_exists(
         config,
         crate::session_routes::AgentSessionRef::from_key(key),
@@ -972,6 +1006,11 @@ async fn prompt(
         .map_err(|_| "session actor dropped prompt reply".to_string())
 }
 
+/// The session was deleted and recreated after the access guard authorized
+/// this request. Retrying re-runs the guard against the new owner.
+pub(crate) const INCARNATION_CHANGED: &str =
+    "session changed after the request was authorized; retry the request";
+
 async fn get_info(handle: &SessionHandle) -> Result<SessionInfo, String> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     handle
@@ -1001,7 +1040,7 @@ pub(crate) fn json_rpc_response(status: StatusCode, data: Value) -> anyhow::Resu
     Ok(Response::builder()
         .status(status)
         .header("Content-Type", "application/json; charset=utf-8")
-        .body(Full::new(Bytes::from(data.to_string())).boxed())?)
+        .body(crate::full_body(Bytes::from(data.to_string())))?)
 }
 
 #[cfg(test)]

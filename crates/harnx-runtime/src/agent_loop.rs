@@ -999,7 +999,7 @@ fn agent_turn_span(ctx: &AgentLoopContext) -> tracing::Span {
             .and_then(|session| session.agent_name.as_deref())
     });
     let exported_name = span_name(operation::INVOKE_AGENT, agent_name.unwrap_or_default());
-    tracing::info_span!(
+    let span = tracing::info_span!(
         "agent_turn",
         otel.name = exported_name.as_str(),
         otel.kind = "internal",
@@ -1008,7 +1008,18 @@ fn agent_turn_span(ctx: &AgentLoopContext) -> tracing::Span {
         gen_ai.conversation.id = session_id,
         harnx.session.id = session_id,
         harnx.agent.name = agent_name,
-    )
+        harnx.experiment.label = tracing::field::Empty,
+        harnx.experiment.arm = tracing::field::Empty,
+        harnx.experiment.applied = tracing::field::Empty,
+    );
+    harnx_engine::llm_call::record_experiment(
+        &span,
+        config
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.experiment_telemetry()),
+    );
+    span
 }
 
 fn finish_agent_loop(config: &GlobalConfig, abort_signal: &AbortSignal) -> Result<LoopResult> {

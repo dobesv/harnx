@@ -4,7 +4,6 @@
 use ag_ui_core::{event::Event, types::message::Role};
 use bytes::Bytes;
 use harnx_core::message::MessageRole;
-use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::ag_ui::{AgUiError, SharedLiveStreamGuard};
@@ -40,15 +39,15 @@ pub(crate) fn append_event_frames(initial: Option<Bytes>, events: Vec<Event>) ->
 
 pub(crate) fn live_subscription_events(
     handle: &SessionHandle,
-    events: broadcast::Receiver<Event>,
+    events: crate::local_events::LocalEventReceiver,
     features: SnapshotFeatures,
 ) -> impl tokio_stream::Stream<Item = Event> {
     let handle = handle.clone();
-    let events = tokio_stream::StreamExt::then(BroadcastStream::new(events), move |item| {
+    let events = tokio_stream::StreamExt::then(BroadcastStream::new(events.inner), move |item| {
         let handle = handle.clone();
         async move {
             match item {
-                Ok(event) => features.expand_live_event(event).collect(),
+                Ok(event) => event.legacy_events(features).await,
                 Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     handle
@@ -67,7 +66,29 @@ pub(crate) fn live_subscription_events(
             }
         }
     });
-    futures_util::StreamExt::flat_map(events, tokio_stream::iter)
+    LegacyLiveStream(std::sync::Mutex::new(Box::pin(
+        futures_util::StreamExt::flat_map(events, tokio_stream::iter),
+    )))
+}
+
+// Hyper's boxed body requires Sync, though polling a stream is exclusive.
+// The mutex protects only poll_next; no broker await holds its guard.
+struct LegacyLiveStream(
+    std::sync::Mutex<std::pin::Pin<Box<dyn futures_util::Stream<Item = Event> + Send>>>,
+);
+
+impl futures_util::Stream for LegacyLiveStream {
+    type Item = Event;
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Event>> {
+        self.0
+            .lock()
+            .expect("legacy event stream")
+            .as_mut()
+            .poll_next(cx)
+    }
 }
 
 /// Whether local run state blocks idle or remote-follow stream handling.

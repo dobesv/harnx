@@ -19,6 +19,7 @@ use crate::{access_agents::Fixture as HttpFixture, common};
 
 mod claim_matrix;
 mod exact_hitl;
+mod incarnation;
 
 const RULES: &str = "rules:\n  - agents: [allowed, blocked]\n    scopes: [prompt]\n    users: [alice, bob]\n  - agents: [allowed, blocked]\n    scopes: [admin]\n    users: [admin]\n";
 

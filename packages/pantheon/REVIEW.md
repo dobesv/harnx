@@ -1,9 +1,40 @@
 # Aristarchus review records
 
-Aristarchus retains domain specialists and independent Judges. Three bundled Bash tools
+Aristarchus retains domain specialists and independent Judges. Bundled Bash tools
 handle review accounting without calling a model or writing shared state. They need
 Git and Python 3. Plans store their JSON results; final reports live under
 `.agent/reviews/<slug>.md` and `.agent/reviews/<slug>.json`.
+
+## Saving records without copying them
+
+Agents call three script tools in `script_tools/`, not the Bash tools directly. Each reads
+its inputs from the review plan's notes, runs the Bash tools, saves the complete JSON as
+notes itself and returns a compact summary:
+
+| Script tool | Reads | Saves |
+| --- | --- | --- |
+| `review_save_snapshot` | its arguments | `review-snapshot` |
+| `review_save_plan` | `review-snapshot`, `review-group-proposals` or `groups` | `review-plan`, every `review-group-<group_id>` |
+| `review_save_validation` | `review-snapshot`, `review-plan`, `review-assignments`, `findings-<reviewer>` (and `discourse-*` when final) | `compiled-findings` or `final-validation`, `invalid-results`, and `.agent/reviews/<slug>.json` when final |
+
+Review JSON never passes through a model. Before these tools, Aristarchus had Pytheas save
+each result by re-typing it as tool arguments: tens of kilobytes per note, often more than a
+minute each, which doubled review time. Keep it that way: a step that needs review JSON
+somewhere new belongs in a script tool, not in a prompt.
+
+`bash_review_record` is the step these script tools share. It takes the note bodies in a
+file (`<worktree>/.agent/reviews/<slug>-plan-input-<digest>.json` or
+`-validation-input-<digest>.json`, named by the request's content so overlapping calls never
+share one, and excluded from the snapshot) and returns the notes and files to write, so
+`review_state.py` stays read-only. A note may hold its JSON inside one Markdown code fence.
+An assigned reviewer with no `findings-<reviewer>` note is listed in the summary's
+`missing_results`. A record that does not parse, has a malformed envelope or coverage list, or was saved
+before the current `review-snapshot` note (it reviewed an earlier snapshot) is listed in
+`invalid-results` with the reason, and the final artifact keeps its body.
+`review_save_snapshot` leaves the snapshot note alone when its `input_id` is unchanged, so capturing the same
+snapshot again doesn't make every record look stale. Either
+way the record is left out of validation and its assignment counts as missing coverage. The
+slug is the last segment of the plan URL.
 
 `bash_review_snapshot` takes an absolute `worktree`, `base` (default `origin/HEAD`),
 `head` (default `HEAD`) and `include_worktree` (default `true`). It resolves the base

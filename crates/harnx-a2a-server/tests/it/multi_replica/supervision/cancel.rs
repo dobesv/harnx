@@ -15,12 +15,30 @@ async fn remote_cancel_persists_exact_intent_and_stale_t1_cancel_cannot_stop_t2(
     assert!(canceled.get("error").is_none(), "{canceled}");
     assert_eq!(canceled["result"]["status"]["state"], "TASK_STATE_CANCELED");
     let saved = reservation(&t).await?;
-    let context =
-        t.b.backend
-            .store
-            .read_context(&saved.allocation.storage_key)
-            .await?
-            .context("authority")?;
+    // CancelTask returns once the task reads as terminal, and the outbox marks
+    // the final event published in a later write.
+    let context = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let context =
+                t.b.backend
+                    .store
+                    .read_context(&saved.allocation.storage_key)
+                    .await?
+                    .context("authority")?;
+            if context
+                .document
+                .state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.projections.final_event)
+            {
+                return Ok::<_, anyhow::Error>(context);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the canceled task's final event was never published")??;
     let active = context.document.state.active.as_ref().context("active")?;
     let intent = active.cancel.as_ref().context("persisted cancel")?;
     assert_eq!(intent.task_id, id);

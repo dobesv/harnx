@@ -107,47 +107,61 @@ impl FixedAdmissionTicket {
         &self,
         entries: &[(u64, SessionLogEntry)],
     ) -> Result<FixedAdmissionOutcome> {
+        self.outcome_view(crate::nats_session_metadata::AdmissionView::Materialized(
+            entries,
+        ))
+    }
+
+    pub(crate) fn outcome_view(
+        &self,
+        view: crate::nats_session_metadata::AdmissionView<'_>,
+    ) -> Result<FixedAdmissionOutcome> {
+        use crate::nats_session_metadata::AdmissionKind;
         self.validate()?;
+        let entries = view.raw();
         let successor = self.expected_predecessor + 1;
-        if let Some((seq, _)) = entries.iter().find(|(_, entry)| {
-            matches!(entry, SessionLogEntry::Message { id: Some(id), role, .. }
-                if role.is_user() && id == &self.prompt_id)
-        }) {
+        if let Some(row) = entries
+            .iter()
+            .find(|row| matches!(row.kind, AdmissionKind::User(Some(id)) if id == self.prompt_id))
+        {
+            let seq = row.sequence;
             ensure!(
-                *seq == successor,
+                seq == successor,
                 "fixed prompt identity at wrong predecessor"
             );
             return Ok(FixedAdmissionOutcome::Admitted {
-                prompt_sequence: *seq,
+                prompt_sequence: seq,
             });
         }
-        let Some((seq, entry)) = entries.iter().find(|(seq, _)| *seq == successor) else {
-            let tail = entries.last().map_or(0, |(seq, _)| *seq);
+        let Some(row) = entries.iter().find(|row| row.sequence == successor) else {
+            let tail = entries.last().map_or(0, |row| row.sequence);
             ensure!(
                 tail == self.expected_predecessor,
                 "fixed admission log gap or predecessor unavailable"
             );
             return Ok(FixedAdmissionOutcome::Pending);
         };
-        if let SessionLogEntry::AdmissionClosed {
-            invocation_id,
-            prompt_id,
-            closure_id,
-            expected_predecessor,
-        } = entry
+        if let AdmissionKind::Closed {
+            invocation: invocation_id,
+            prompt: prompt_id,
+            closure: closure_id,
+            predecessor: expected_predecessor,
+        } = row.kind
         {
-            if invocation_id == &self.invocation_id && prompt_id == &self.prompt_id {
+            if invocation_id == self.invocation_id && prompt_id == self.prompt_id {
                 ensure!(
-                    closure_id == &self.closure_id
-                        && *expected_predecessor == self.expected_predecessor,
+                    closure_id == self.closure_id
+                        && expected_predecessor == self.expected_predecessor,
                     "fixed admission closure identity mismatch"
                 );
                 return Ok(FixedAdmissionOutcome::Closed {
-                    closure_sequence: *seq,
+                    closure_sequence: row.sequence,
                 });
             }
         }
-        Ok(FixedAdmissionOutcome::Fenced { sequence: *seq })
+        Ok(FixedAdmissionOutcome::Fenced {
+            sequence: row.sequence,
+        })
     }
 
     pub(super) fn close_entry(&self) -> SessionLogEntry {

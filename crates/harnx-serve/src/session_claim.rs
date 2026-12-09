@@ -289,6 +289,9 @@ impl Server {
             user_id: identity.resolved_user_id().map(str::to_string),
             user_principals: identity.stampable_principals(),
             attachment_access: Some(opened.access),
+            // This request created the session; the guard had no
+            // incarnation to authorize.
+            authorized_incarnation: None,
         };
         crate::ag_ui_rpc::handle_ag_ui_rpc_bytes_for_target(
             crate::ag_ui_rpc::RpcRequest {
@@ -356,6 +359,9 @@ impl Server {
             user_id: identity.resolved_user_id().map(str::to_string),
             user_principals: identity.stampable_principals(),
             snapshot_features: crate::transcript_snapshot::SnapshotFeatures::default(),
+            // This request created the session; the guard had no
+            // incarnation to authorize.
+            authorized_incarnation: None,
         };
         crate::ag_ui::ag_ui_run_for_target(
             &self.config,

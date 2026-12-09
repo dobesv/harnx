@@ -68,6 +68,9 @@ impl NatsSession {
     /// Returns `CompactSubmit::Submitted` on success, or one of the skip variants
     /// if the tail indicates a pending or recent compaction.
     pub async fn request_compaction(&self, requested_by: Option<String>) -> Result<CompactSubmit> {
+        if self.observer_admission.is_some() {
+            return self.request_observed_compaction(requested_by).await;
+        }
         let entries = self.load_durable_entries().await?;
         if let Some(skip) = decide_compact_submit(&entries) {
             return Ok(skip);
@@ -301,6 +304,8 @@ fn announce_compaction(
         }
     });
 }
+
+mod observed;
 
 #[cfg(test)]
 mod tests {

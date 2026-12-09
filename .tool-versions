@@ -1,2 +1,4 @@
 knope 0.22.4
+nats 0.5.2
+nats-server 2.15.3
 rust 1.100.1

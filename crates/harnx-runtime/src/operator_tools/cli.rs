@@ -112,7 +112,7 @@ fn open_named_tool_session<'a>(
             session.storage_key(),
             replicas,
         )
-        .last_entry_async()
+        .ensure_log_async()
         .await
         .context("failed to create named tool caller transcript")?;
         Ok(session)

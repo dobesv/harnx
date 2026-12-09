@@ -1,0 +1,136 @@
+//! Local observer reads retain cut metadata, not reconstructed transcript payloads.
+
+mod load;
+mod state;
+
+use crate::{session_actor_types::SessionKey, snapshot_source::SnapshotSource, Config};
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use harnx_runtime::observer_replay::ReplayPlan;
+use std::sync::Arc;
+
+pub(crate) struct LocalObserver {
+    pub replay: Arc<ReplayPlan>,
+    source: Option<SnapshotSource>,
+    pub projection_error: Option<String>,
+    pub base: harnx_core::session::Session,
+    pub worker_active: bool,
+    pub pending_prompt_admitted_at: Option<DateTime<Utc>>,
+    pub pending_prompt_seq: Option<u64>,
+}
+
+impl LocalObserver {
+    pub async fn load(config: &Config, key: &SessionKey, through: Option<u64>) -> Result<Self> {
+        let (read, cut) = load::LocalRead::capture(config, key, through).await?;
+        read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
+    }
+
+    /// `created_at` of the metadata incarnation this observer reads.
+    pub(crate) fn incarnation(&self) -> DateTime<Utc> {
+        self.replay.cut().identity().metadata_created_at
+    }
+
+    /// Subscribe-before-read callers supply the immutable attachment cut.
+    pub(crate) async fn load_cut(
+        config: &Config,
+        key: &SessionKey,
+        cut: harnx_runtime::nats_session_log::ObserverCut,
+    ) -> Result<Self> {
+        let (read, current) =
+            load::LocalRead::capture(config, key, Some(cut.upper_sequence())).await?;
+        let old = cut.identity();
+        let new = current.identity();
+        anyhow::ensure!(old.admits(new), "Observer incarnation changed");
+        cut.validate().await?;
+        read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
+    }
+
+    pub(crate) async fn from_replay(
+        replay: Arc<ReplayPlan>,
+        base: harnx_core::session::Session,
+        worker_active: bool,
+        pending_prompt_admitted_at: Option<DateTime<Utc>>,
+        layout_error: Option<anyhow::Error>,
+    ) -> Result<Self> {
+        let pending_prompt_seq = replay.pending_prompt_sequence();
+        let prepared = match layout_error {
+            Some(error) => Err(error),
+            None => {
+                Box::pin(SnapshotSource::prepare(
+                    replay.clone(),
+                    worker_active,
+                    !base.agent_instructions.is_empty(),
+                ))
+                .await
+            }
+        };
+        let (source, projection_error) = match prepared {
+            Ok(source) => (Some(source), None),
+            Err(error) => (
+                None,
+                Some(format!("Failed to build session transcript: {error:#}")),
+            ),
+        };
+        Ok(Self {
+            replay,
+            source,
+            projection_error,
+            base,
+            worker_active,
+            pending_prompt_admitted_at,
+            pending_prompt_seq,
+        })
+    }
+}
+
+impl LocalObserver {
+    pub fn source(&self) -> Result<&SnapshotSource> {
+        self.source.as_ref().with_context(|| {
+            self.projection_error
+                .clone()
+                .unwrap_or_else(|| "Observer projection missing".into())
+        })
+    }
+
+    pub fn controls(&self) -> crate::snapshot_source::ControlSource<'_> {
+        crate::snapshot_source::ControlSource {
+            replay: &self.replay,
+        }
+    }
+
+    pub fn warnings(&self, session: &str) -> Vec<String> {
+        match self.source() {
+            Ok(source) => match source.projection().warning_messages(session) {
+                Ok(warnings) => warnings.collect(),
+                Err(error) => vec![format!("Failed to load session history: {error:#}")],
+            },
+            Err(error) => vec![error.to_string()],
+        }
+    }
+
+    /// Standalone session/get compatibility. Never cache this payload in an actor.
+    pub async fn materialize(&self) -> Result<crate::transcript_snapshot::HistorySnapshot> {
+        let entries = self.materialize_entries().await?;
+        crate::transcript_snapshot::HistorySnapshot::from_entries(
+            &entries,
+            &self.base,
+            self.worker_active,
+        )
+    }
+
+    /// Compatibility for standalone/remote adapters only, never local follow.
+    pub async fn materialize_entries(
+        &self,
+    ) -> Result<Vec<(u64, harnx_core::session::SessionLogEntry)>> {
+        let replay = &self.replay;
+        let mut reader = replay.reader();
+        let mut entries = Vec::with_capacity(replay.raw().len());
+        for descriptor in replay.raw() {
+            entries.push((
+                descriptor.source.sequence(),
+                reader.read_descriptor(descriptor).await?,
+            ));
+        }
+        Ok(entries)
+    }
+}

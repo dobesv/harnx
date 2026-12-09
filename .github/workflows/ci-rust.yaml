@@ -117,25 +117,25 @@ jobs:
       if: steps.affected.outputs.filter != ''
       run: |
         set -euo pipefail
-        VERSION="v2.11.6"
+        VERSION="v2.15.3"
         # Keep the digest in the workflow: a checksum fetched alongside a
         # mutable release asset cannot independently pin its contents.
         case "${RUNNER_OS}/${RUNNER_ARCH}" in
           Linux/X64)
             ASSET="nats-server-${VERSION}-linux-amd64.tar.gz"
-            SHA256="5e5272dd1bdb8da020aedc8cf883fb26c128441809a992f156e0b1ccb28ac5b7"
+            SHA256="32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
             ;;
           macOS/ARM64)
             ASSET="nats-server-${VERSION}-darwin-arm64.tar.gz"
-            SHA256="1a78170526e18a41ca2a24e6eaa00e95d39c677e1d5bfc56d3f662a114324e17"
+            SHA256="a7e25e32247024449e32dcb7129ff416dca3a2cd569fe3c205603ecf8fe5f810"
             ;;
           macOS/X64)
             ASSET="nats-server-${VERSION}-darwin-amd64.tar.gz"
-            SHA256="6c8f0cf8bc879db372ce0edca34c0178845e92286fac47db1a6a0f5eff59daef"
+            SHA256="d274cfb9d6e26ffbb04007bfe744d46a8b4f4e5d218741f8ee89aa687c658bc1"
             ;;
           Windows/X64)
             ASSET="nats-server-${VERSION}-windows-amd64.zip"
-            SHA256="947aea642cc2b7b688a11a71c36c80a030cabb109167246ca1f8fbf30dc1c83b"
+            SHA256="b202c46689a56b17e88939b6c53a25294021b000b9c7225209bcb1bbda347bad"
             ;;
           *) echo "unsupported NATS platform: ${RUNNER_OS}/${RUNNER_ARCH}" >&2; exit 1 ;;
         esac

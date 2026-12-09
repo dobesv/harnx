@@ -236,15 +236,27 @@ where
 /// Open the tracing scope for one logical model call: its provider requests
 /// are numbered within it and carry its session and agent.
 fn open_llm_call(input: &Input, config: &GlobalConfig) -> Arc<LlmCallScope> {
-    let session_id = config
-        .read()
-        .session
-        .as_ref()
-        .map(|session| session.id().to_owned());
-    LlmCallScope::new(
+    let (session_id, experiment) = {
+        let config = config.read();
+        (
+            config
+                .session
+                .as_ref()
+                .map(|session| session.id().to_owned()),
+            // Title/compaction inputs use a helper agent. Assignment still
+            // belongs to the active session, not that accounting identity.
+            config
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.experiment_telemetry())
+                .cloned(),
+        )
+    };
+    LlmCallScope::new_with_experiment(
         harnx_engine::llm_call::current_purpose(),
         session_id,
         Some(input.agent().name().to_owned()),
+        experiment,
     )
 }
 

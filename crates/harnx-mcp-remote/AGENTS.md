@@ -5,8 +5,9 @@
   no-replay session loss, single-flight reconnect, and client-credentials
   secrecy parity.
 - Read [writing and debugging tests](../../docs/development/testing.md) for
-  `tests/it/` `#[cfg(unix)]` gating (Windows CI archive) and rejecting
-  `server/discover` in mocks that need `mcp-session-id` or `initialize` hooks.
+  `tests/it/` `#[cfg(unix)]` gating (Windows CI archive), preserving
+  `SystemRoot` after `env_clear()`, and rejecting `server/discover` in mocks
+  that need `mcp-session-id` or `initialize` hooks.
 - Read [required verification](../../docs/development/verification.md) and
   [code quality gate](../../docs/development/quality.md) before committing
   (`PROTOC=/usr/bin/protoc` when vendored protoc cannot execute; `cargo xtask

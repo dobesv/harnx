@@ -4,8 +4,8 @@ Use the [server reference index](README.md) for endpoint and deployment contract
 
 - Caller identity, session claims, ownership, and deletion:
   [identity and storage](../../docs/development/identity-and-storage.md).
-- Durable state, advisory wake-ups, and state derivation:
-  [sessions](../../docs/development/sessions.md), [HTTP contracts](../../docs/development/web.md).
+- Durable state, advisory wake-ups, state derivation, and attach/follow memory bounds:
+  [sessions](../../docs/development/sessions.md), [HTTP contracts](../../docs/development/web.md), [observer memory](../../docs/development/observer-memory.md).
 - History, think tags, and compaction snapshots:
   [rendering](../../docs/development/rendering.md).
 - Tool and sub-agent progress projection:

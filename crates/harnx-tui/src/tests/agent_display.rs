@@ -53,6 +53,7 @@ fn assert_agent_display_picker(modal: &Option<crate::types::ModalState>, expecte
         agents,
         selected,
         query,
+        ..
     }) = modal
     else {
         panic!("expected AgentPicker, got {modal:?}");
@@ -154,6 +155,7 @@ async fn assert_escape_reopens_picker(routing: NatsRouting, expected: &[&str]) {
         origin_agent: None,
         origin_session: None,
         error: None,
+        match_context: None,
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -290,6 +292,7 @@ async fn agent_picker_enter_activates_agent_immediately() {
         agents: vec!["hermes".into()],
         selected: 0,
         query: String::new(),
+        resume: Default::default(),
     });
 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))

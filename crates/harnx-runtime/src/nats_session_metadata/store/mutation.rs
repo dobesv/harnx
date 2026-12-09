@@ -163,7 +163,27 @@ impl SessionMetadataStore {
     where
         F: FnMut(&mut SessionMetadata) -> Result<bool>,
     {
-        for attempt in 0..CAS_RETRY_LIMIT {
+        self.patch_guarded_if_changed_checked(session_id, guard, &mut patch, || async { Ok(()) })
+            .await
+    }
+
+    /// Recheck external write authority immediately before every publish: each
+    /// CAS attempt and each same-revision transport resend inside `cas::update_checked`.
+    /// This is separate from the metadata fence and is not a cross-bucket transaction.
+    pub(in crate::nats_session_metadata) async fn patch_guarded_if_changed_checked<F, C, Fut>(
+        &self,
+        session_id: &str,
+        guard: PatchGuard<'_>,
+        mut patch: F,
+        mut check: C,
+    ) -> Result<MetadataRecord>
+    where
+        F: FnMut(&mut SessionMetadata) -> Result<bool>,
+        C: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let mut attempt = 0;
+        loop {
             let mut record = self.record_for_patch(session_id, guard).await?;
             let immutable = immutable_identity(&record.metadata);
             let changed = patch(&mut record.metadata)?;
@@ -180,7 +200,7 @@ impl SessionMetadataStore {
             guard.apply_fence(&mut record.metadata);
             record.metadata.validate_storage_key(session_id)?;
             match self
-                .update_metadata(&record.metadata, record.revision)
+                .update_metadata_checked(&record.metadata, record.revision, &mut check)
                 .await
             {
                 Ok(revision) => {
@@ -191,12 +211,12 @@ impl SessionMetadataStore {
                     });
                 }
                 Err(error) if is_wrong_last_revision(&error) && attempt + 1 < CAS_RETRY_LIMIT => {
+                    attempt += 1;
                     tokio::task::yield_now().await;
                 }
                 Err(error) => return Err(error),
             }
         }
-        unreachable!("bounded CAS loop always returns")
     }
 
     pub(in crate::nats_session_metadata) async fn record_for_patch(
@@ -219,6 +239,23 @@ impl SessionMetadataStore {
         metadata: &SessionMetadata,
         revision: u64,
     ) -> Result<u64> {
+        self.update_metadata_checked(metadata, revision, || async { Ok(()) })
+            .await
+    }
+
+    /// [`Self::update_metadata`] with `check` run before every publish,
+    /// including a resend after an ambiguous acknowledgement read back an
+    /// unchanged revision. A check failure is returned unchanged.
+    async fn update_metadata_checked<C, Fut>(
+        &self,
+        metadata: &SessionMetadata,
+        revision: u64,
+        check: C,
+    ) -> Result<u64>
+    where
+        C: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let key = metadata_key(&metadata.storage_key());
         let payload = serde_json::to_vec(metadata).with_context(|| {
             format!(
@@ -226,12 +263,21 @@ impl SessionMetadataStore {
                 metadata.session_id
             )
         })?;
-        harnx_nats_common::cas::update(&self.store, key.clone(), payload.into(), revision)
-            .await
-            .map_err(anyhow::Error::from)
-            .with_context(|| {
-                format!("Failed to CAS-update session metadata '{key}' at revision {revision}")
-            })
+        harnx_nats_common::cas::update_checked(
+            &self.store,
+            key.clone(),
+            payload.into(),
+            revision,
+            check,
+        )
+        .await
+        .map_err(|error| match error {
+            harnx_nats_common::cas::CheckedUpdateError::Check(error) => error,
+            harnx_nats_common::cas::CheckedUpdateError::Update(error) => anyhow::Error::from(error)
+                .context(format!(
+                    "Failed to CAS-update session metadata '{key}' at revision {revision}"
+                )),
+        })
     }
 
     pub(in crate::nats_session_metadata) async fn publish_invalidation(
@@ -286,4 +332,111 @@ pub fn is_cas_conflict(error: &anyhow::Error) -> bool {
             .chain()
             .find_map(|cause| cause.downcast_ref::<kv::CreateError>())
             .is_some_and(|error| error.kind() == kv::CreateErrorKind::AlreadyExists)
+}
+
+#[cfg(test)]
+mod experiment_ownership_tests {
+    use super::*;
+    use crate::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
+    use crate::nats_session_metadata::{experiment_state, ExperimentState, SessionInitializer};
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn nats_experiment_cas_retry_rechecks_live_lease_after_conflict() {
+        harnx_core::require_nextest();
+        let Some((url, _server, _dir)) = crate::nats_worker::tests::spawn_test_nats().await else {
+            return;
+        };
+        let js = async_nats::jetstream::new(async_nats::connect(url).await.unwrap());
+        let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+        let metadata = SessionMetadata::new(
+            "retry-ownership",
+            SessionInitializer::named("agent", Default::default()),
+        );
+        let key = metadata.storage_key();
+        store.create(&metadata).await.unwrap().unwrap();
+        let cfg = NatsLeaseConfig {
+            ttl: std::time::Duration::from_secs(600),
+            renew_interval: std::time::Duration::from_secs(200),
+            ..Default::default()
+        };
+        let bucket = crate::nats_lease::ensure_lease_bucket(&js, &cfg)
+            .await
+            .unwrap();
+        let lease_key = cfg.key_for_session(&key);
+        let mut watch = bucket.watch(&lease_key).await.unwrap();
+        let lease = NatsSessionLease::acquire(NatsLeaseAcquireParams {
+            jetstream: js.clone(),
+            session_id: &key,
+            worker_id: "old".into(),
+            generation: 1,
+            config: cfg.clone(),
+            session_metadata: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let acquisition = watch.next().await.unwrap().unwrap().revision;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while lease.fence_token() <= acquisition {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let attempts = AtomicUsize::new(0);
+        let error = store
+            .patch_guarded_if_changed_checked(
+                &key,
+                PatchGuard::for_worker(lease.fence_token()),
+                |metadata| {
+                    metadata
+                        .extensions
+                        .get_mut(crate::nats_session_metadata::SESSION_PROPERTIES_NAMESPACE)
+                        .unwrap()[crate::nats_session_metadata::EXPERIMENT_PROPERTY] =
+                        serde_json::json!({"value":{"state":"none"},"inherit":false});
+                    Ok(true)
+                },
+                || async {
+                    anyhow::ensure!(
+                        lease.revalidate_ownership().await?,
+                        "lease lost before retry"
+                    );
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Force an actual metadata revision conflict after this attempt's
+                        // ownership check, then revoke ownership before the retry.
+                        store
+                            .patch(&key, |metadata| {
+                                metadata.title.value = Some("concurrent edit".into());
+                                Ok(())
+                            })
+                            .await?;
+                        let revision = bucket.entry(&lease_key).await?.unwrap().revision;
+                        bucket
+                            .purge_expect_revision_with_ttl(&lease_key, revision, cfg.tombstone_ttl)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("retry must fail closed after lease loss");
+        assert!(
+            format!("{error:#}").contains("lease lost before retry"),
+            "{error:#}"
+        );
+        assert!(!lease.is_held());
+        let record = store.get(&key).await.unwrap().unwrap();
+        assert_eq!(
+            record.metadata.title.value.as_deref(),
+            Some("concurrent edit")
+        );
+        assert_eq!(
+            experiment_state(&record.metadata).unwrap(),
+            Some(ExperimentState::Pending)
+        );
+        assert_eq!(record.metadata.worker_fence_token, 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
 }

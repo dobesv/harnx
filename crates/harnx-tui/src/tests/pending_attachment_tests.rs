@@ -1,4 +1,6 @@
 use super::*;
+use ratatui_textarea::CursorMove;
+use std::sync::atomic::AtomicUsize;
 
 async fn press(tui: &mut Tui, code: KeyCode) {
     tui.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -168,6 +170,70 @@ async fn pending_attachment_list_is_above_input_and_scrolls_with_selection() {
     assert!(harness.screen_contents().contains("file-8.txt"));
 }
 
+async fn seed_queued_message(tui: &mut Tui, text: &str) {
+    let pending = crate::types::PendingMessage {
+        text: text.into(),
+        attachments: vec![],
+        attachment_dir: None,
+        paste_count: 0,
+    };
+    tui.app.pending_message = Some(pending.clone());
+    *tui.shared_pending_message.lock().await = Some(pending);
+}
+
+#[cfg(unix)]
+fn transcript_errors(tui: &Tui) -> Vec<String> {
+    tui.app
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::ErrorText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count_picker_launches(config: &GlobalConfig) -> Arc<AtomicUsize> {
+    let launches = Arc::new(AtomicUsize::new(0));
+    let counter = launches.clone();
+    config.write().set_tui_editor_hooks(
+        Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })),
+        None,
+    );
+    launches
+}
+
+#[tokio::test]
+async fn ctrl_a_moves_to_line_start_and_never_opens_the_picker() {
+    let config = test_config();
+    let launches = count_picker_launches(&config);
+    let mut tui = Tui::init(&config).await.unwrap();
+    tui.set_input_text("first line\nsecond line");
+    assert_eq!(tui.app.input.cursor(), (1, 11));
+    tui.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .await
+        .unwrap();
+    assert_eq!(tui.app.input.cursor(), (1, 0));
+    assert_eq!(tui.app.input.lines().join("\n"), "first line\nsecond line");
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    assert!(tui.app.attachments.is_empty());
+
+    // Like Home or the arrow keys, Ctrl+A takes a queued message back into the draft.
+    seed_queued_message(&mut tui, "first line\nsecond line").await;
+    tui.app.input.move_cursor(CursorMove::Jump(0, 4));
+    assert_eq!(tui.app.input.cursor(), (0, 4));
+    tui.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .await
+        .unwrap();
+    assert!(tui.app.pending_message.is_none());
+    assert!(tui.shared_pending_message.lock().await.is_none());
+    assert_eq!(tui.app.input.lines().join("\n"), "first line\nsecond line");
+    assert_eq!(tui.app.input.cursor(), (0, 0));
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn attachment_picker_hotkey_restores_terminal_hooks_and_keeps_original_file() {
@@ -186,6 +252,7 @@ async fn attachment_picker_hotkey_restores_terminal_hooks_and_keeps_original_fil
     );
     let mut tui = Tui::init(&config).await.unwrap();
     tui.set_input_text("draft before picking");
+    seed_queued_message(&mut tui, "draft before picking").await;
     pick_command(
         &mut tui,
         &format!(
@@ -199,6 +266,8 @@ async fn attachment_picker_hotkey_restores_terminal_hooks_and_keeps_original_fil
     assert_eq!(tui.app.attachments[0].display_name, "file with spaces.txt");
     assert_ne!(tui.app.attachments[0].path, source);
     assert_eq!(tui.app.input.lines().join("\n"), "draft before picking");
+    assert!(tui.app.pending_message.is_none());
+    assert!(tui.shared_pending_message.lock().await.is_none());
     tui.cleanup_attachments();
     assert_eq!(
         tokio::fs::read_to_string(source).await.unwrap(),
@@ -211,7 +280,7 @@ async fn pick_command(tui: &mut Tui, command: &str) {
     let prior = std::env::var_os("HARNX_ATTACHMENT_PICKER");
     std::env::set_var("HARNX_ATTACHMENT_PICKER", command);
     let result = tui
-        .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL))
         .await;
     match prior {
         Some(value) => std::env::set_var("HARNX_ATTACHMENT_PICKER", value),
@@ -225,17 +294,18 @@ async fn pick_command(tui: &mut Tui, command: &str) {
 async fn failed_or_cancelled_picker_preserves_a_queued_message() {
     let _lock = ENV_LOCK.lock().await;
     let config = test_config();
+    let launches = count_picker_launches(&config);
     let mut tui = Tui::init(&config).await.unwrap();
     tui.set_input_text("already queued");
-    let pending = crate::types::PendingMessage {
-        text: "already queued".into(),
-        attachments: vec![],
-        attachment_dir: None,
-        paste_count: 0,
-    };
-    tui.app.pending_message = Some(pending.clone());
-    *tui.shared_pending_message.lock().await = Some(pending);
+    seed_queued_message(&mut tui, "already queued").await;
     pick_command(&mut tui, "printf '%s\\n' /nonexistent/selected-file.txt").await;
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let errors = transcript_errors(&tui);
+    assert_eq!(
+        errors,
+        ["File not found: /nonexistent/selected-file.txt"],
+        "a picked path that does not exist must be reported, not treated as cancellation"
+    );
     assert!(tui.app.attachments.is_empty());
     assert_eq!(
         tui.app.pending_message.as_ref().unwrap().text,
@@ -259,6 +329,14 @@ async fn failed_or_cancelled_picker_preserves_a_queued_message() {
         ),
     )
     .await;
+    assert_eq!(launches.load(Ordering::SeqCst), 2);
+    let errors = transcript_errors(&tui);
+    assert_eq!(errors.len(), 2, "the directory copy must add one error");
+    assert!(
+        errors[1].starts_with("Failed to copy attachment: "),
+        "unexpected error: {}",
+        errors[1]
+    );
     assert!(
         tui.app.attachment_dir.is_none(),
         "A failed copy must roll back its new temp directory"
@@ -268,6 +346,12 @@ async fn failed_or_cancelled_picker_preserves_a_queued_message() {
         "The selected source directory is untouched"
     );
     pick_command(&mut tui, "exit 130").await;
+    assert_eq!(launches.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        transcript_errors(&tui),
+        errors,
+        "cancellation must not report an error"
+    );
     assert!(tui.app.pending_message.is_some());
     assert!(tui.shared_pending_message.lock().await.is_some());
     assert_eq!(tui.app.input.lines().join("\n"), "already queued");

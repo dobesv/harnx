@@ -111,6 +111,7 @@ pub struct MockMcpServer {
     challenge_cursor: AtomicUsize,
     request_log: Option<std::path::PathBuf>,
     audit_lock: std::sync::Mutex<()>,
+    initialized: tokio::sync::watch::Sender<bool>,
 }
 
 impl MockMcpServer {
@@ -127,6 +128,7 @@ impl MockMcpServer {
             challenge_cursor: AtomicUsize::new(0),
             request_log: None,
             audit_lock: std::sync::Mutex::new(()),
+            initialized: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -270,6 +272,7 @@ impl ServerHandler for MockMcpServer {
 
     async fn on_initialized(&self, _context: rmcp::service::NotificationContext<RoleServer>) {
         self.record("notifications/initialized", Value::Null);
+        self.initialized.send_replace(true);
     }
 
     async fn list_tools(
@@ -277,6 +280,12 @@ impl ServerHandler for MockMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        // rmcp dispatches the notification and request independently. Finish
+        // logging the legacy handshake before a list-only client can exit.
+        if self.script.legacy && self.request_log.is_some() {
+            // The channel stays open while this handler owns the sender.
+            let _ = self.initialized.subscribe().wait_for(|done| *done).await;
+        }
         self.record("tools/list", Value::Null);
         Ok(ListToolsResult::with_all_items(self.build_tools()))
     }

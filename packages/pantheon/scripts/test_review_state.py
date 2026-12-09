@@ -546,6 +546,136 @@ class ReviewStateTests(unittest.TestCase):
                                  text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(process.stdout)["state"], "complete")
 
+    def record_notes(self, data):
+        notes = {"review-snapshot": json.dumps(data["snapshot"]),
+                 "review-assignments": json.dumps(data["assignments"])}
+        if "plan" in data:
+            notes["review-plan"] = json.dumps(data["plan"])
+        for result in data["results"]:
+            notes["findings-" + result["reviewer"]] = json.dumps(result)
+        return notes
+
+    def test_record_plan_returns_the_plan_and_every_group_bundle_as_notes(self):
+        for n in range(3):
+            self.write(f"module/file{n}.py", "changed\n")
+        snapshot = self.snapshot()
+        ids = [item["file_id"] for item in snapshot["files"]]
+        proposals = [{"label": "feature", "file_ids": ids[:2]}]
+        # Models often wrap a JSON note in a code fence; the fence is not part of the record.
+        notes = {"review-snapshot": "```json\n" + json.dumps(snapshot) + "\n```",
+                 "review-group-proposals": json.dumps(proposals)}
+        recorded = review.record_plan({"notes": notes, "max_files": 1})
+        plan = self.plan(snapshot, groups=proposals, max_files=1)
+        saved = {note["id"]: json.loads(note["body"]) for note in recorded["notes"]}
+        self.assertEqual(saved.pop("review-plan"), plan)
+        self.assertEqual(set(saved), {"review-group-" + group["group_id"] for group in plan["groups"]})
+        for group in plan["groups"]:
+            expected = self.plan(snapshot, groups=proposals, max_files=1, group_id=group["group_id"])
+            self.assertEqual(saved["review-group-" + group["group_id"]], expected)
+        summary = recorded["summary"]
+        self.assertEqual(summary["plan_id"], plan["plan_id"])
+        self.assertEqual(summary["proposals_from"], "review-group-proposals note")
+        self.assertEqual(sorted(f["path"] for g in summary["groups"] for f in g["files"]),
+                         sorted(item["path"] for item in snapshot["files"]))
+        self.assertNotIn("sources", json.dumps(summary["groups"]))
+        override = review.record_plan({"notes": notes, "groups": []})
+        self.assertEqual(override["summary"]["proposals_from"], "groups argument")
+        with self.assertRaisesRegex(ValueError, "review-group-proposals is not valid JSON"):
+            review.record_plan({"notes": {**notes, "review-group-proposals": "feature: a, b"}})
+        with self.assertRaisesRegex(ValueError, "review-snapshot is missing"):
+            review.record_plan({"notes": {}})
+
+    def test_record_validate_keeps_unusable_records_visible_and_out_of_validation(self):
+        self.write("module/a.py", "changed\n")
+        self.write("other/b.py", "changed\n")
+        data = self.planned_data()
+        self.assertGreaterEqual(len(data["results"]), 2)
+        notes = self.record_notes(data)
+        broken, absent = data["results"][0]["reviewer"], data["results"][1]["reviewer"]
+        notes["findings-" + broken] = json.dumps({"reviewer": broken, "coverage": "all good"})
+        del notes["findings-" + absent]
+        recorded = review.record_validate({"notes": notes})
+        saved = {note["id"]: json.loads(note["body"]) for note in recorded["notes"]}
+        self.assertEqual(set(saved), {"compiled-findings", "invalid-results"})
+        self.assertEqual([item["reviewer"] for item in saved["invalid-results"]], [broken])
+        self.assertEqual(saved["compiled-findings"]["state"], "partial")
+        summary = recorded["summary"]
+        self.assertEqual(summary["missing_results"], [absent])
+        self.assertEqual({gap["reviewer"] for gap in summary["gaps"]}, {broken, absent})
+        self.assertIsNone(summary["artifact"])
+        final = review.record_validate({"notes": notes, "final": True, "slug": "partial"})
+        [kept] = json.loads(final["files"][0]["content"])["invalid_results"]
+        self.assertEqual(kept["body"], notes["findings-" + broken])
+        self.assertNotIn("body", final["summary"]["invalid_results"][0])
+        notes["findings-" + broken] = json.dumps({"reviewer": "nemesis", "coverage": [], "findings": []})
+        problem = review.record_validate({"notes": notes})["summary"]["invalid_results"][0]["problem"]
+        self.assertIn("expected", problem)
+        # A list where a string belongs would raise TypeError in the set lookups validation does.
+        notes["findings-" + broken] = json.dumps({"reviewer": broken, "coverage": [],
+                                                  "findings": [{"file_id": ["a"], "summary": "x"}]})
+        [invalid] = review.record_validate({"notes": notes})["summary"]["invalid_results"]
+        self.assertEqual(invalid["reviewer"], broken)
+        self.assertIn("file_id must be a string", invalid["problem"])
+        with self.assertRaisesRegex(ValueError, "reviewer name"):
+            review.validate({**data, "results": [{"coverage": [], "findings": []}]})
+
+    def test_record_validate_rejects_findings_saved_before_the_current_snapshot(self):
+        self.write("module/a.py", "changed\n")
+        self.write("other/b.py", "changed\n")
+        data = self.planned_data()
+        stale, fresh = data["results"][0]["reviewer"], data["results"][1]["reviewer"]
+        notes = self.record_notes(data)
+        # The plans server writes RFC 3339 with up to nine fractional digits.
+        written = {"review-snapshot": "2026-12-06T20:00:00.000000005+00:00",
+                   "findings-" + stale: "2026-12-06T19:59:59.999999999+00:00",
+                   "findings-" + fresh: "2026-12-06T20:00:01Z"}
+        summary = review.record_validate({"notes": notes, "written": written})["summary"]
+        [invalid] = summary["invalid_results"]
+        self.assertEqual(invalid["reviewer"], stale)
+        self.assertIn("written before the current review-snapshot", invalid["problem"])
+        self.assertEqual(summary["state"], "partial")
+        self.assertIn(stale, {gap["reviewer"] for gap in summary["gaps"]})
+        self.assertNotIn(fresh, {gap["reviewer"] for gap in summary["gaps"]})
+        written["findings-" + stale] = "2026-12-06T20:05:00+00:00"
+        self.assertEqual(review.record_validate({"notes": notes, "written": written})["summary"]["state"],
+                         "complete")
+        with self.assertRaisesRegex(ValueError, "unreadable write time"):
+            review.record_validate({"notes": notes, "written": {**written, "review-snapshot": "yesterday"}})
+
+    def test_final_record_returns_the_review_artifact_with_judge_verdicts(self):
+        self.write("code.py", "def run():\n    return 2\n")
+        data = self.data()
+        self.finding(data)
+        notes = {**self.record_notes(data), "discourse-minos": '{"verdicts": []}',
+                 "discourse-aeacus": "Markdown, not JSON"}
+        recorded = review.record_validate({"notes": notes, "final": True, "slug": "fix-run"})
+        self.assertEqual([note["id"] for note in recorded["notes"]], ["final-validation", "invalid-results"])
+        [artifact] = recorded["files"]
+        self.assertEqual(artifact["path"], str(self.repo / ".agent/reviews/fix-run.json"))
+        content = json.loads(artifact["content"])
+        self.assertEqual(content["judge_verdicts"], {"minos": {"verdicts": []}, "aeacus": "Markdown, not JSON"})
+        self.assertEqual(content["validation"], json.loads(recorded["notes"][0]["body"]))
+        [finding] = recorded["summary"]["findings"]
+        self.assertEqual(finding["location"], "code.py:2-2 (new)")
+        self.assertEqual(finding["disposition"], "blocker")
+        for slug in (None, "", "../escape", "a/b", ".hidden"):
+            with self.subTest(slug=slug), self.assertRaisesRegex(ValueError, "slug"):
+                review.record_validate({"notes": notes, "final": True, "slug": slug})
+
+    def test_record_cli_reads_note_bodies_from_a_file(self):
+        self.write("code.py", "changed\n")
+        notes = self.record_notes(self.data())
+        path = self.repo / ".agent/reviews/record.json"
+        self.write(".agent/reviews/record.json", json.dumps({"notes": notes}))
+        command = [sys.executable, str(Path(review.__file__))]
+        process = subprocess.run(command + ["record-validate-file", str(path)],
+                                 text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(process.stdout)["summary"]["state"], "complete")
+        self.write(".agent/reviews/record.json", "[]")
+        process = subprocess.run(command + ["record-plan-file", str(path)], text=True, capture_output=True)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("must be a JSON object", process.stderr)
+
     def test_binary_findings_are_retained_with_an_explicit_anchor_limit(self):
         (self.repo / "image.bin").write_bytes(b"\x00\xff")
         data = self.data()

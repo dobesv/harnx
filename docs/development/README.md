@@ -26,8 +26,9 @@ Read the topic needed for the code you are changing. Start with [required verifi
 | Change prompt-scoped send, wait, bounded reads, or progress watchers | [Async delegation implementation](delegation.md) |
 | Preserve think tags, compaction views, transcript identity, and token accounting | [Transcript rendering and usage accounting](rendering.md) |
 | Implement patch merges, progress publication, and ACP or Web projection | [Tool progress protocol](progress.md) |
-| Change terminal status, transcript links, live rows, or confirmation modals | [TUI implementation contracts](tui.md) |
+| Change terminal status, transcript links, live rows, agent/session pickers, or confirmation modals | [TUI implementation contracts](tui.md) |
 | Verify the Web UI and preserve live state, modal, and tool-update behavior | [Web and HTTP frontend contracts](web.md) |
+| Bound HTTP attach/follow memory, stream snapshots, or run observer benchmarks | [HTTP observer memory](observer-memory.md) |
 | Change OpenTelemetry spans, opt-in content capture, or binary placeholders | [Tracing and content capture](tracing.md) |
 
 ## Maintaining this documentation

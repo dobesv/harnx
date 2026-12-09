@@ -536,10 +536,9 @@ async fn broker_mcp_cancel_and_close_reach_unique_call_ids() -> Result<()> {
             Some("test cancel".to_owned()),
         ))
         .await?;
-    let cancel = recv(&mut peer.cancels).await?;
-    let wire = serde_json::to_value(cancel)?;
-    assert_eq!(wire["call_id"], request.call_id);
-    assert_eq!(wire["session_id"], request.parent_session_id.unwrap());
+    let first_cancel = recv(&mut peer.cancels).await?;
+    assert_eq!(first_cancel.call_id, request.call_id);
+    assert_eq!(first_cancel.session_id, request.parent_session_id.unwrap());
     let _ = pending.await_response().await;
 
     let pending = client
@@ -553,8 +552,23 @@ async fn broker_mcp_cancel_and_close_reach_unique_call_ids() -> Result<()> {
     let (_, next_request, _) = recv(&mut peer.calls).await?;
     assert_ne!(request.call_id, next_request.call_id);
     connection.close().await?;
-    let cancel = serde_json::to_value(recv(&mut peer.cancels).await?)?;
-    assert_eq!(cancel["call_id"], next_request.call_id);
+    // The provider resends each cancellation with the same cancellation ID.
+    // A resend of the first can arrive after the second call starts.
+    let next_cancel = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let message = peer.cancels.recv().await?;
+            if message != first_cancel {
+                return Some(message);
+            }
+        }
+    })
+    .await?
+    .context("test peer closed before the second cancellation")?;
+    assert_eq!(next_cancel.call_id, next_request.call_id);
+    assert_eq!(
+        next_cancel.session_id,
+        next_request.parent_session_id.unwrap()
+    );
     assert_eq!(
         recv(&mut peer.releases).await?.reservation_id,
         "reservation-0"

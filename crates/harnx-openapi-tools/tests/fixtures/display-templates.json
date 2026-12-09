@@ -1,0 +1,49 @@
+{
+  "openapi": "3.0.1",
+  "info": {"title": "display templates", "version": "1"},
+  "paths": {
+    "/search.messages": {
+      "get": {
+        "operationId": "searchMessages",
+        "summary": "Search messages",
+        "x-harnx-call-template": "Searched Slack for \"{{ args.query.query }}\"",
+        "x-harnx-result-template": "{% if result.is_error %}Slack search failed{% else %}{{ result.body.messages.total }} matches (HTTP {{ result.status }}){% endif %}",
+        "parameters": [
+          {"name": "query", "in": "query", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "ok"}}
+      }
+    },
+    "/chat.postMessage": {
+      "post": {
+        "operationId": "postMessage",
+        "summary": "Post a message",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "channel": {"type": "string"},
+                  "text": {"type": "string"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {"200": {"description": "ok"}}
+      }
+    },
+    "/users.info": {
+      "get": {
+        "operationId": "getUser",
+        "summary": "Get a user",
+        "parameters": [
+          {"name": "user", "in": "query", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "ok"}}
+      }
+    }
+  }
+}

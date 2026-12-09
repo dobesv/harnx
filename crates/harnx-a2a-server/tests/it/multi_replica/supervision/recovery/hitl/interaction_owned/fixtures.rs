@@ -37,6 +37,7 @@ async fn selected_results(
             output: json!({"status": "handoff"}),
             markdown: None,
             content: vec![],
+            user_surfaces: vec![],
             switch_agent: Some(SwitchAgentData {
                 agent: "target".into(),
                 prompt: "execute plan".into(),

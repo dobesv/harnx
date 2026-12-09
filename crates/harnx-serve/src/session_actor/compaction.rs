@@ -20,6 +20,7 @@ impl SessionActor {
     /// The actor is a frontend context — it must submit the durable request +
     /// activation, NOT compact locally. The worker picks this up and runs
     /// the actual compaction.
+    // qual:allow(iosp) — Local observer controls pin before submission; remote compatibility controls retain their existing reader.
     async fn submit_compaction(&self) -> Result<CompactSubmit, String> {
         // Injected test executor runs in-process: no NATS session.
         // Return a simulated response.
@@ -32,12 +33,23 @@ impl SessionActor {
         let session = self
             .control_session()
             .await
-            .map_err(|error| format!("{error:#}"))?
+            .map_err(compaction_control_error)?
             .ok_or_else(|| "session not found".to_string())?;
+        let session = session
+            .with_observer_reads_pinned(self.observer.as_ref().map(|read| read.replay.cut()))
+            .await
+            .map_err(compaction_control_error)?;
         session
             .with_external_admission()
             .request_compaction(Some("web".to_string()))
             .await
-            .map_err(|error| format!("{error:#}"))
+            .map_err(compaction_control_error)
     }
 }
+
+fn compaction_control_error(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use harnx_runtime::config::{Config, LOCAL_CLUSTER_KEY};
 
+#[cfg(test)]
 pub(crate) async fn serve_nats_client(
     config: &Config,
     cluster: &str,

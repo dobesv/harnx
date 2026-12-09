@@ -13,11 +13,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::oneshot;
 
 const CI_SAFE_TIMEOUT: Duration = Duration::from_secs(60);
 
-async fn subscribe(handle: &crate::session_actor::SessionHandle) -> broadcast::Receiver<Event> {
+async fn subscribe(
+    handle: &crate::session_actor::SessionHandle,
+) -> crate::local_events::LocalEventReceiver {
     let (reply, result) = oneshot::channel();
     handle
         .tx
@@ -121,7 +123,7 @@ async fn accepted_run_id(
 }
 
 async fn wait_for_run_finished(
-    events: &mut broadcast::Receiver<Event>,
+    events: &mut crate::local_events::LocalEventReceiver,
     run_id: &str,
     context: &str,
 ) -> Result<()> {
@@ -135,7 +137,7 @@ async fn wait_for_run_finished(
 }
 
 async fn receive_run_finished(
-    events: &mut broadcast::Receiver<Event>,
+    events: &mut crate::local_events::LocalEventReceiver,
     run_id: &str,
     context: &str,
 ) -> Result<()> {

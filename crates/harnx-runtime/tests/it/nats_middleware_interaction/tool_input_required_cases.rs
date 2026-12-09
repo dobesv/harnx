@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use harnx_core::{
     instance::ServerScope, interaction::InteractionResponse, session::SessionLogEntry,
 };
-use harnx_runtime::nats_session_log::NatsSessionLog;
+use harnx_runtime::{interactions::derive_pending_interactions, nats_session_log::NatsSessionLog};
 use harnx_toolset::server_identity_token;
 use harnx_toolset_server::{registration_key, TOOL_REGISTRY_BUCKET};
 use serde_json::{json, Value};
@@ -65,13 +65,20 @@ fn requested_of(entries: &[(u64, SessionLogEntry)]) -> Vec<Requested> {
 async fn wait_for_requests(harness: &Harness, count: usize) -> Result<Vec<Requested>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let requested = requested_of(&load_entries(harness).await?);
-        if requested.len() >= count {
+        let entries = load_entries(harness).await?;
+        let requested = requested_of(&entries);
+        // InteractionRequested precedes SuspensionReady. A response is accepted
+        // only once the manifest names this request.
+        if requested.len() >= count
+            && derive_pending_interactions(&entries)?
+                .iter()
+                .any(|pending| pending.request_seq == requested[count - 1].seq)
+        {
             return Ok(requested);
         }
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for {count} interaction requests"
+            "timed out waiting for interaction request {count} to be ready"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

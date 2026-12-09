@@ -1,7 +1,8 @@
 # TUI guidance
 
-- Terminal status, transcript links, live tool rows, confirmation modals, and
-  printable-character bindings: [TUI contracts](../../docs/development/tui.md).
+- Terminal status, transcript links, live tool rows, agent/session pickers,
+  confirmation modals, and printable-character bindings:
+  [TUI contracts](../../docs/development/tui.md).
 - Think tags, transcript identity, compaction views, and usage:
   [rendering](../../docs/development/rendering.md).
 - Progress patches and terminal-state ownership:

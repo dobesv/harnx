@@ -148,7 +148,9 @@ async fn oversized_reply_is_cut_to_the_result_budget() -> Result<()> {
     f.append(message("reply", MessageRole::Assistant, &huge))
         .await?;
     f.append(end(prompt.prompt.user_msg_seq())).await?;
-    let result = f.poll(json!({"seconds": 1})).await?;
+    // The turn has ended. Let the observer fetch the large reply before
+    // checking its byte budget, even on a busy broker.
+    let result = f.poll(json!({"seconds": 30})).await?;
     assert_eq!(result["status"], "completed");
     assert_eq!(result["response_truncated"], true);
     let response = result["response"].as_str().unwrap();

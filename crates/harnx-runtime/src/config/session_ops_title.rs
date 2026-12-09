@@ -1040,4 +1040,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn experiment_title_request_exports_active_session_cohort_not_helper_identity() {
+        harnx_core::require_nextest();
+        let spans = harnx_telemetry::collect_test_spans(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mock = Arc::new(
+                        crate::test_utils::MockClient::builder()
+                            .model(crate::client::Model::new("mock", "title-model"))
+                            .add_turn(
+                                crate::test_utils::MockTurnBuilder::new()
+                                    .add_text_chunk("Title")
+                                    .build(),
+                            )
+                            .build(),
+                    );
+                    let _guard = crate::client::TestStateGuard::new(Some(mock)).await;
+                    let config = config_with_session();
+                    let mut active = AgentConfig::from_markdown("active", "active").unwrap();
+                    active.set_experiment_telemetry(Some(
+                        harnx_core::agent_config::ExperimentTelemetry {
+                            label: "trial".into(),
+                            arm: harnx_core::agent_config::ExperimentArm::Baseline,
+                            applied: false,
+                        },
+                    ));
+                    config.write().agent = Some(crate::config::Agent::new(active));
+                    let mut helper = AgentConfig::from_markdown("titler", "title").unwrap();
+                    helper.set_model(crate::client::Model::new("mock", "title-model"));
+                    assert_eq!(
+                        fetch_title_text("history".into(), helper, &config)
+                            .await
+                            .unwrap(),
+                        "Title"
+                    );
+                });
+        });
+        crate::test_utils::assert_experiment_helper_request(
+            &spans,
+            "title-model",
+            "titler",
+            "title",
+            "baseline",
+        );
+    }
 }

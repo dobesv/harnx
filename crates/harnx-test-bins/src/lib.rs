@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tempfile::TempDir;
 
+mod cluster;
+
+pub use cluster::spawn_nats_cluster;
+
 /// Isolated JetStream-enabled `nats-server` process for an integration test.
 ///
 /// Dropping the handle kills the server process, so a fixture that hands out

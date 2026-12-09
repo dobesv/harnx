@@ -42,6 +42,7 @@ fn info(snapshot: HistorySnapshot) -> SessionInfo {
             supports_snapshot: true,
         },
         last_turn: None,
+        incarnation: None,
     }
 }
 

@@ -1,5 +1,8 @@
 //! NATS toolset for nested sub-agent sessions.
 
+#[cfg(test)]
+mod experiment_inheritance_tests;
+
 mod termination;
 
 // Child-session metadata admission: the strict `metadata` argument, the
@@ -247,8 +250,21 @@ impl SubagentToolset {
         parent_session_id: Option<&str>,
         tool_call_id: Option<&str>,
     ) -> Result<NatsSession, ToolInvokeError> {
+        let session_id = match session_id {
+            Some(id) => id,
+            None => {
+                self.reserve_child_session_id(
+                    parent_session_id,
+                    tool_call_id,
+                    None,
+                    &uuid::Uuid::now_v7().to_string(),
+                    chrono::Utc::now().timestamp_millis() as u64,
+                )
+                .await?
+            }
+        };
         Ok(self
-            .create_session_with_claim(session_id, parent_session_id, tool_call_id, None)
+            .create_session_with_claim(Some(session_id), parent_session_id, tool_call_id, None)
             .await?
             .0)
     }
@@ -264,10 +280,15 @@ impl SubagentToolset {
         tool_call_id: Option<&str>,
         creation: Option<&child_metadata::ChildCreation>,
     ) -> Result<(NatsSession, crate::nats_session::SessionMetadataClaim), ToolInvokeError> {
+        if session_id.is_none() {
+            return Err(ToolInvokeError::Fatal(
+                "child session ID must be reserved before open".into(),
+            ));
+        }
         let config = self
-            .session_config_with_creation(session_id, parent_session_id, tool_call_id, creation)
+            .session_config(session_id, parent_session_id, tool_call_id)
             .await?;
-        let (session, claim) = NatsSession::new_with_resolved_options_claim(
+        let (session, claim) = NatsSession::new_with_resolved_options_initializer(
             config,
             crate::nats_session::NatsSessionConnections {
                 replicas: self.replicas,
@@ -276,18 +297,22 @@ impl SubagentToolset {
                 abort_signal: harnx_core::abort::create_abort_signal(),
                 lease_acquisition_timeout: self.lease_acquisition_timeout,
             },
+            |initializer| async move {
+                self.prepare_child_initializer(initializer, parent_session_id, false, creation)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            },
+            |claim, session_id| {
+                if let Some(creation) = creation {
+                    child_metadata::verify_creation_claim(claim, &creation.invocation, session_id)?;
+                }
+                Ok(())
+            },
         )
         .await
         .map_err(|error| {
             ToolInvokeError::Recoverable(format!("create sub-agent session: {error:#}"))
         })?;
-        if let Some(creation) = creation {
-            child_metadata::verify_creation_claim(
-                &claim,
-                &creation.invocation,
-                session.session_id(),
-            )?;
-        }
         Ok((session, claim))
     }
 
@@ -311,57 +336,83 @@ impl SubagentToolset {
                 tool_call_id: tool_call_id.to_string(),
             });
         }
-        if session_id.is_none() {
-            if let Some(parent_session_id) = parent_session_id {
-                let parent =
-                    self.session_metadata
-                        .get(parent_session_id)
-                        .await
-                        .map_err(|error| {
-                            ToolInvokeError::Recoverable(format!(
-                                "load parent session metadata: {error:#}"
-                            ))
-                        })?;
-                // Older sessions and direct Toolset callers may have no metadata record.
-                // Treat that as an empty context so delegation remains rollout-compatible.
-                if let Some(parent) = parent {
-                    config.initializer = inherit_from_parent(config.initializer, &parent.metadata)?;
-                }
-            }
-        }
+
         config.initializer = config
             .initializer
             .with_default_user_id(self.default_user_id.clone());
         Ok(config)
     }
 
-    /// The creation variant of [`Self::session_config`]: a patch-bearing
-    /// creation folds the requested title, variables and properties into the
-    /// initializer after inheritance is resolved — so the first canonical
-    /// record carries them — and stamps the trusted creation identity.
-    async fn session_config_with_creation(
+    /// Called only inside canonical creation/reservation boundaries. One
+    /// parent snapshot supplies all inheritance; patches retain final precedence.
+    /// Explicit IDs inherit only cohort, not ordinary properties/tool context.
+    async fn prepare_child_initializer(
         &self,
-        session_id: Option<String>,
+        mut initializer: crate::SessionInitializer,
         parent_session_id: Option<&str>,
-        tool_call_id: Option<&str>,
+        generated: bool,
         creation: Option<&child_metadata::ChildCreation>,
-    ) -> Result<crate::NatsSessionConfig, ToolInvokeError> {
-        let mut config = self
-            .session_config(session_id, parent_session_id, tool_call_id)
-            .await?;
+    ) -> Result<crate::SessionInitializer, ToolInvokeError> {
+        use crate::nats_session_metadata::{experiment_state, ExperimentState};
+        let mut state = ExperimentState::None;
+        if let Some(parent_id) = parent_session_id {
+            let parent = self
+                .session_metadata
+                .get(parent_id)
+                .await
+                .map_err(|error| {
+                    ToolInvokeError::Recoverable(format!("load parent session metadata: {error:#}"))
+                })?;
+            if let Some(parent) = parent {
+                state = match experiment_state(&parent.metadata).map_err(|error| {
+                    ToolInvokeError::Recoverable(format!("load parent experiment state: {error:#}"))
+                })? {
+                    Some(assigned @ ExperimentState::Assigned { .. }) => assigned,
+                    _ => ExperimentState::None,
+                };
+                if generated {
+                    initializer = inherit_from_parent(initializer, &parent.metadata)?;
+                }
+            }
+        }
+        initializer = initializer
+            .with_default_user_id(self.default_user_id.clone())
+            .with_experiment_state(state)
+            .map_err(|error| ToolInvokeError::Recoverable(error.to_string()))?;
         if let Some(creation) = creation {
-            crate::nats_session_metadata::apply_to_initializer(
-                &mut config.initializer,
-                &creation.patch,
-            )
-            .map_err(|error| {
+            crate::nats_session_metadata::apply_to_initializer(&mut initializer, &creation.patch)
+                .map_err(|error| {
                 ToolInvokeError::Recoverable(format!("invalid child creation metadata: {error:#}"))
             })?;
-            config.initializer = config
-                .initializer
-                .with_creation_invocation(creation.invocation.clone());
+            initializer = initializer.with_creation_invocation(creation.invocation.clone());
         }
-        Ok(config)
+        Ok(initializer)
+    }
+
+    async fn reserve_child_session_id(
+        &self,
+        parent: Option<&str>,
+        tool_call_id: Option<&str>,
+        creation: Option<&child_metadata::ChildCreation>,
+        invocation: &str,
+        started_at_ms: u64,
+    ) -> Result<String, ToolInvokeError> {
+        let config = self.session_config(None, parent, tool_call_id).await?;
+        crate::utils::session_name::reserve_invocation_session_id_with_initializer(
+            &self.session_metadata,
+            &config.initializer,
+            invocation,
+            started_at_ms,
+            |initializer| async move {
+                self.prepare_child_initializer(initializer, parent, true, creation)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            },
+        )
+        .await
+        .map_err(|error| {
+            ToolInvokeError::Recoverable(format!("reserve child admission: {error:#}"))
+        })
     }
 
     async fn run_prompt(
@@ -471,6 +522,7 @@ impl SubagentToolset {
         context: ToolInvocationContext,
     ) -> Result<Value, ToolInvokeError> {
         let args: NewSessionArgs = parse_args(SUBAGENT_SESSION_NEW_TOOL, args)?;
+        let parent = checked_parent_scope(&context, args.parent_session_id.as_deref())?;
         // A patch-bearing create has no replay target to check before this
         // point; the durable plan inside `run_prompt` owns the guard. The
         // empty patch behaves exactly like an absent one.
@@ -481,7 +533,7 @@ impl SubagentToolset {
             .run_prompt(termination::PromptParams {
                 content: MessageContent::Text(SESSION_NEW_INITIAL_PROMPT.to_string()),
                 session_id: None,
-                parent_session_id: args.parent_session_id,
+                parent_session_id: parent,
                 tool_call_id: args.tool_call_id,
                 timeout_secs: None,
                 cancel,
@@ -499,6 +551,7 @@ impl SubagentToolset {
         context: ToolInvocationContext,
     ) -> Result<Value, ToolInvokeError> {
         let args = parse_prompt_args(args)?;
+        let parent = checked_parent_scope(&context, args.parent_session_id.as_deref())?;
         if args.message.trim().is_empty() {
             return Err(ToolInvokeError::Recoverable(
                 "message must not be empty".to_string(),
@@ -538,7 +591,7 @@ impl SubagentToolset {
             .run_prompt(termination::PromptParams {
                 content,
                 session_id: normalize_session_id(args.session_id),
-                parent_session_id: args.parent_session_id,
+                parent_session_id: parent,
                 tool_call_id: args.tool_call_id,
                 timeout_secs: args.timeout_secs,
                 cancel,
@@ -798,6 +851,80 @@ fn inherit_from_parent(
         .with_properties(properties))
 }
 
+/// Cohort and lineage source comes only from authenticated invocation context.
+fn optional_trusted_parent_scope(
+    context: &ToolInvocationContext,
+) -> Result<Option<String>, ToolInvokeError> {
+    let from_identity = context.invoking_session.as_ref().map(|session| {
+        harnx_core::session_identity::session_key(session.agent.as_deref(), &session.session_id)
+    });
+    let from_transport = context
+        .invoking_session_id
+        .as_ref()
+        .filter(|key| !key.trim().is_empty());
+    if let (Some(identity), Some(transport)) = (&from_identity, from_transport) {
+        if identity != transport {
+            return Err(ToolInvokeError::Fatal(
+                "trusted parent session identity disagrees with storage scope".into(),
+            ));
+        }
+    }
+    Ok(from_identity
+        .or_else(|| from_transport.cloned())
+        .filter(|key| !key.trim().is_empty()))
+}
+
+fn checked_parent_scope(
+    context: &ToolInvocationContext,
+    supplied: Option<&str>,
+) -> Result<Option<String>, ToolInvokeError> {
+    let trusted = optional_trusted_parent_scope(context)?;
+    if supplied.is_some_and(|supplied| Some(supplied) != trusted.as_deref()) {
+        return Err(ToolInvokeError::Recoverable(
+            "parent session argument disagrees with trusted storage scope".into(),
+        ));
+    }
+    Ok(trusted)
+}
+
+fn normalize_invocation_parent(invocation: &mut ToolInvocation) -> Result<(), ToolInvokeError> {
+    if matches!(
+        invocation.tool.as_str(),
+        SUBAGENT_SESSION_NEW_TOOL
+            | SUBAGENT_SESSION_PROMPT_TOOL
+            | SUBAGENT_SESSION_SEND_TOOL
+            | SUBAGENT_SESSION_WAIT_TOOL
+    ) {
+        if invocation.tool != SUBAGENT_SESSION_WAIT_TOOL {
+            // Validate the original input before transport normalization can
+            // erase a conflicting hidden parent on this public route.
+            checked_parent_scope(
+                &invocation.context,
+                invocation
+                    .args
+                    .get("__harnx_parent_session_id")
+                    .and_then(Value::as_str),
+            )?;
+        }
+        // A blank transport scope means "absent"; inserting it would make the
+        // handler's own parent check reject the trusted parent.
+        if let (Some(parent), Some(object)) = (
+            invocation
+                .context
+                .invoking_session_id
+                .clone()
+                .filter(|parent| !parent.trim().is_empty()),
+            invocation.args.as_object_mut(),
+        ) {
+            object.insert(
+                "__harnx_parent_session_id".to_string(),
+                Value::String(parent),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn normalize_session_id(session_id: Option<String>) -> Option<String> {
     session_id.filter(|session_id| !session_id.trim().is_empty())
 }
@@ -985,23 +1112,7 @@ impl Toolset for SubagentToolset {
         &self,
         mut invocation: ToolInvocation,
     ) -> Result<Value, ToolInvokeError> {
-        if matches!(
-            invocation.tool.as_str(),
-            SUBAGENT_SESSION_NEW_TOOL
-                | SUBAGENT_SESSION_PROMPT_TOOL
-                | SUBAGENT_SESSION_SEND_TOOL
-                | SUBAGENT_SESSION_WAIT_TOOL
-        ) {
-            if let (Some(parent), Some(object)) = (
-                invocation.context.invoking_session_id.clone(),
-                invocation.args.as_object_mut(),
-            ) {
-                object.insert(
-                    "__harnx_parent_session_id".to_string(),
-                    Value::String(parent),
-                );
-            }
-        }
+        normalize_invocation_parent(&mut invocation)?;
         match invocation.tool.as_str() {
             SUBAGENT_SESSION_NEW_TOOL => {
                 self.session_new(invocation.args, invocation.cancel, invocation.context)
@@ -1448,6 +1559,43 @@ fn standalone_context() -> ToolInvocationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_transport_scope_is_not_reinserted_as_parent_argument() {
+        let context = ToolInvocationContext {
+            call_id: "blank-scope".into(),
+            invoking_session_id: Some("  ".into()),
+            invoking_session: Some(harnx_toolset::SessionRef {
+                agent: Some("parent-agent".into()),
+                session_id: "parent".into(),
+            }),
+            ..Default::default()
+        };
+        let trusted = harnx_core::session_identity::session_key(Some("parent-agent"), "parent");
+        for tool in [SUBAGENT_SESSION_NEW_TOOL, SUBAGENT_SESSION_PROMPT_TOOL] {
+            let mut invocation = ToolInvocation {
+                tool: tool.into(),
+                args: json!({}),
+                context: context.clone(),
+                cancel: CancellationToken::new(),
+            };
+            normalize_invocation_parent(&mut invocation).unwrap();
+            assert!(
+                invocation.args.get("__harnx_parent_session_id").is_none(),
+                "{tool}: blank scope must not be inserted: {}",
+                invocation.args
+            );
+            let supplied = invocation
+                .args
+                .get("__harnx_parent_session_id")
+                .and_then(Value::as_str);
+            assert_eq!(
+                checked_parent_scope(&invocation.context, supplied).unwrap(),
+                Some(trusted.clone()),
+                "{tool}: handler resolves the trusted parent"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn child_without_parent_identity_uses_worker_route_default() {

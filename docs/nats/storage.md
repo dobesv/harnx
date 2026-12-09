@@ -44,9 +44,10 @@ Harnx automatically manages the following JetStream resources:
   single-active-worker ownership via lease-key revision CAS on acquisitions,
   renewals, releases, and reclaims: durable log writes check the worker's
   local held state (`is_held()`) and publish with session-log tail CAS
-  (`append_fenced` / `Nats-Expected-Last-Sequence`), not an atomic broker-side
-  lease check, and a worker aborts once local renewal or revalidation detects
-  lease loss (see [Leases & Fencing](failover.md#leases--fencing)). If this bucket can't
+  (`append_fenced`: `Nats-Expected-Last-Sequence` on a `SESSION_*` stream, a
+  per-subject expectation on the session's prefix for a cohort session), not
+  an atomic broker-side lease check, and a worker aborts once local renewal or
+  revalidation detects lease loss (see [Leases & Fencing](failover.md#leases--fencing)). If this bucket can't
   survive a node loss, neither can a session mid-turn on that node.
 - **KV Bucket**: `harnx_sessions` — canonical session state. Each session uses
   `sessions/{storage_key}/meta` for immutable identity plus CAS-updated title,
@@ -89,6 +90,29 @@ Harnx automatically manages the following JetStream resources:
   local IDs remain unchanged. Honours the cluster's configured `replicas` count
   at creation.
   Earlier stream names are not migrated; start fresh sessions after upgrading.
+- **Cohort streams (present, not yet used)**: `SESSIONS_<yyyymmdd>_<label>`
+  (Subjects: `slog.<yyyymmdd>.<label>.*.*.*`) holds the logs of one agent's
+  sessions created on one UTC day. `<label>` is the agent name lowercased with
+  `/` replaced by `__`, or `inline` for a session with no agent. A session's
+  prefix is `slog.<yyyymmdd>.<label>.<storage key>.<incarnation>`, where
+  `<incarnation>` is a 32-character lowercase hex token minted with the
+  session's log location; a session deleted and created again gets a new
+  incarnation and so a new prefix. Each entry is its own subject,
+  `<prefix>.<n>`, and its number `n` is that last token, counting from 1
+  within the session. A session uses this layout only when its metadata record
+  carries the `dev.harnx.session_log` extension naming the stream and prefix;
+  a record without it is a `SESSION_<sha256(id)>` session. Generic extension
+  APIs cannot replace or delete this namespace, and redacted HTTP session
+  metadata omits it. Earlier releases let clients write any namespace, so a
+  stored location is used only when it names the stream and prefix its own
+  session would be given (that session's storage key, agent label and
+  creation date, with the prefix ending in the location's own incarnation,
+  which must be 32 lowercase hex characters as minted); any other is an
+  error, never a fall back to the legacy stream. No released configuration
+  creates cohort sessions yet. The layout needs nats-server 2.15 or newer:
+  appends are fenced with
+  `Nats-Expected-Last-Subject-Sequence-Subject` set to the wildcard
+  `<prefix>.*`, which nats-server 2.11 doesn't enforce reliably.
 - **A2A event stream**: `HARNX_A2A_TASK_EVENTS` (`a2a.tasks.>`) uses finite 128 MiB Limits/DiscardNew storage, configured replicas, checkpoint cleanup and coordinated session GC. No event TTL or silent eviction. See [A2A replica operations](../a2a-operations.md) for supported versions, budgets, permissions and rollout.
 - **Object Store**: `harnx_attachments` stores binary attachment payloads under
   session-scoped object names. Conversation entries contain only `cid:`
@@ -236,6 +260,18 @@ descriptions are one table, `PROPERTY_DEFINITIONS` in
 `crates/harnx-runtime/src/nats_session_metadata/session_properties.rs`; a new
 row there is all a new property needs.
 
+Internal experiment lifecycle state uses the reserved key `_experiment` inside
+`dev.harnx.session_properties`, deliberately outside `PROPERTY_DEFINITIONS` and
+outside the public custom-property name grammar (which requires a leading
+lowercase ASCII letter). Public writes, clears, inheritance toggles, and raw
+extension replacements cannot set or alter `_experiment`; generic `inherited()`
+and `inherited_identity()` skip it so trusted child creation handles cohort
+inheritance explicitly, and upgraded writers exclude it from the
+32-custom-property limit. User-written custom `properties.experiment` text and
+arbitrary `dev.harnx.experiment` extension values remain separate user data and
+are never treated as enrollment state. See
+[Agent A/B experiments](../agents/experiments.md).
+
 Writes go through the same compare-and-swap loop as other mutable metadata. A
 worker writes under its lease fence, so a worker that lost its session can't
 overwrite the properties its replacement recorded. Generic extension APIs
@@ -257,6 +293,15 @@ the unpatched configuration). Once all workers are upgraded, update frontends
 to capture caller principals at session creation, and enable agent `patches`
 last. When rolling back, remove `patches` from agent definitions before
 rolling back workers.
+
+For agent `experiment` declarations, upgrade session-creation writers
+(`harnx-serve`, `harnx-a2a-server`, frontends) and workers **before** enabling
+`experiment` in agent definitions. Old workers preserve `_experiment` as an
+unknown extension entry, ignore `experiment` front matter (running baseline
+without enforcing treatments), and count `_experiment` as one custom property
+against the 32-custom-property limit because only upgraded writers exclude it
+from custom-property quota accounting. Upgrade all property writers before
+filling custom properties near 32 on new sessions.
 
 harnx-serve records `web_session_url` when it sends a session a prompt. It
 builds the address from `serve_public_url` (`HARNX_SERVE_PUBLIC_URL`, or

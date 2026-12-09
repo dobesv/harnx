@@ -1,0 +1,105 @@
+use crate::nats_session::NatsSession;
+use crate::nats_session_log::NatsSessionLog;
+use crate::nats_session_metadata::AdmissionView;
+use anyhow::Result;
+use harnx_core::session::SessionLogEntry;
+use std::sync::Arc;
+
+impl NatsSession {
+    /// Retry attachment recovery using descriptor replay under the actor's pin.
+    // qual:allow(iosp) — Recovery checks raw root evidence before selecting either wake-up or bind-before-append repair.
+    // qual:allow(complexity, max_cognitive=16) reason: "Raw-root recovery prevents duplicate append while effective membership controls activation."
+    // qual:allow(complexity, max_function_lines=89) reason: "Recovery transaction preserves fixed-ticket ownership and bind-before-append sequencing."
+    pub async fn republish_observed_activation(
+        &self,
+        expected: &crate::nats_session_log::ObserverCut,
+    ) -> Result<bool> {
+        expected.validate().await?;
+        anyhow::ensure!(
+            expected.identity().storage_key == self.storage_key,
+            "observer belongs to another session"
+        );
+        let mut session = self.clone();
+        session.observer_admission = Some(Arc::new(tokio::sync::Mutex::new(
+            expected.durable_observer(),
+        )));
+        let plan = session.observer_plan().await?;
+        let (windup, resumable) = plan.activation_state();
+        let requested = if let Some(cancel) = windup {
+            cancel
+        } else if resumable {
+            plan.pending_prompt_sequence()
+                .or_else(|| plan.latest_prompt_sequence())
+                .unwrap_or(0)
+        } else {
+            let Some(intent) = session
+                .metadata_store
+                .active_admission_view(&session.storage_key, AdmissionView::Observer(&plan))
+                .await?
+            else {
+                return Ok(false);
+            };
+            let id = intent.invocation_id.as_str();
+            if let Some(sequence) = AdmissionView::Observer(&plan).root(
+                id,
+                intent
+                    .fixed_ticket
+                    .as_ref()
+                    .map(|ticket| ticket.prompt_id()),
+            ) {
+                // Raw root evidence prevents a duplicate append, but cannot
+                // authorize a prompt removed from the effective history.
+                if !plan
+                    .effective()
+                    .iter()
+                    .any(|row| row.source.sequence() == sequence)
+                {
+                    return Ok(false);
+                }
+                session
+                    .publish_control_activation(sequence, None, intent.token_budget)
+                    .await?;
+                return Ok(true);
+            }
+            // An unappended fixed ticket must be recovered by its ticket owner.
+            if intent.fixed_ticket.is_some() {
+                return Ok(false);
+            }
+            session
+                .metadata_store
+                .bind_prompt_admission(&session.storage_key, id, id)
+                .await?;
+            let prompt = match intent.prompt_content.clone() {
+                Some(content) => {
+                    session
+                        .append_user_content_unchecked(content, id.to_owned())
+                        .await?
+                        .user_msg_seq
+                }
+                None => {
+                    let log = NatsSessionLog::new_with_replicas(
+                        session.jetstream.clone(),
+                        &session.storage_key,
+                        session.attachment_replicas,
+                    );
+                    log.append_event_with_message_id_async(
+                        &SessionLogEntry::compact_request(
+                            id.to_owned(),
+                            Some("admission recovery".into()),
+                        ),
+                        id,
+                    )
+                    .await?
+                }
+            };
+            session
+                .publish_control_activation(prompt, None, intent.token_budget)
+                .await?;
+            return Ok(true);
+        };
+        session
+            .publish_control_activation(requested, None, None)
+            .await?;
+        Ok(true)
+    }
+}

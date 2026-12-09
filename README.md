@@ -52,6 +52,24 @@ asdf install harnx latest
 asdf set -u harnx latest
 ```
 
+Run these commands from a Harnx checkout to install the NATS CLI and server
+versions pinned in `.tool-versions` for development.
+
+```sh
+asdf plugin add nats https://github.com/dobesv/asdf-plugins.git
+asdf plugin add nats-server https://github.com/dobesv/asdf-plugins.git
+asdf install nats
+asdf install nats-server
+```
+
+Before running integration tests, put the pinned server binary on the test
+shell's `PATH`. Some tests launch it from temporary directories where asdf
+cannot see this checkout's `.tool-versions`.
+
+```sh
+export PATH="$(asdf where nats-server)/bin:$PATH"
+```
+
 ### Install from Git (Rust developers)
 
 ```sh

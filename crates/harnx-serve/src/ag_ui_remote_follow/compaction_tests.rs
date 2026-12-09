@@ -148,4 +148,5 @@ fn assert_refreshed_remote_events(rx: &mut tokio::sync::mpsc::Receiver<QueuedEve
     }
 }
 
+#[path = "compaction_tests/refresh_failure.rs"]
 mod refresh_failure;

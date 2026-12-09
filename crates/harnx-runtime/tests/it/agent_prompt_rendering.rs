@@ -925,9 +925,10 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
         assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
     }
     for (qualified, tool) in [
-        ("pantheon/aristarchus", "bash_review_plan"),
-        ("pantheon/aristarchus", "bash_review_validate"),
-        ("pantheon/pytheas", "bash_review_snapshot"),
+        ("pantheon/aristarchus", "review_save_snapshot"),
+        ("pantheon/aristarchus", "review_save_plan"),
+        ("pantheon/aristarchus", "review_save_validation"),
+        ("pantheon/pytheas", "review_save_snapshot"),
     ] {
         let path = Config::agent_file(qualified);
         let agent = load_with_qualified_name(&path, qualified).expect("agent");
@@ -936,6 +937,41 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
             .expect("tools")
             .iter()
             .any(|name| name == tool));
+    }
+}
+
+/// The review script tools save accounting JSON so no agent copies it. They
+/// must load from the package, and the Bash templates they call must ship.
+#[test]
+fn review_save_script_tools_load_and_call_shipped_templates() {
+    harnx_core::require_nextest();
+    let workspace = workspace_root().expect("workspace root");
+    let (temp, _guard) = install_packages(&workspace);
+    let config = Config::load_from_file(&temp.path().join("config.yaml")).expect("load config");
+    let accepted = config.accepted_script_tools();
+    for name in [
+        "review_save_snapshot",
+        "review_save_plan",
+        "review_save_validation",
+    ] {
+        let tool = accepted
+            .iter()
+            .find(|tool| tool.definition().name == name)
+            .unwrap_or_else(|| panic!("{name} is not an accepted script tool"));
+        for inner in &tool.definition().tools {
+            if let Some(template) = inner.strip_prefix("bash_") {
+                let path = workspace.join(format!("packages/pantheon/bash_tools/{template}.yaml"));
+                assert!(
+                    path.is_file(),
+                    "{name} calls {inner}, which no template defines"
+                );
+            } else {
+                assert!(
+                    inner.starts_with("plans_") || inner == "fs_write",
+                    "{name} calls unexpected tool {inner}"
+                );
+            }
+        }
     }
 }
 

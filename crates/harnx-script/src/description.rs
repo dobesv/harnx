@@ -27,7 +27,7 @@ const ARGUMENTS_HEAD: &str = "Tool arguments/discovery:\n\
 const ARGUMENTS_TAIL: &str = "\
 - tools [quoted-glob] lists synopses; help <tool> [tool ...] or <tool> --help shows full schema-derived help without dispatch.\n\
 - Tool exits: 0 success, 1 tool error, 2 usage error or a tool's own error status, 126 needs approval (call directly instead), blocked or rejected, 127 unknown command. Run timeout: 124; cancellation: 130. A command's own timeout is 124 and one that could not start 125.\n\
-- An image from a tool command prints as an [attachment: ...] line; if that exact line reaches the script's stdout and the script exits 0, you are shown the image. Redirect or capture the line (> /dev/null, $(...), -o json) and the image is not shown.\n\n";
+- To see a tool's image, print its exact [attachment: ...] line to stdout and exit 0. Redirecting or capturing the line (> /dev/null, $(...), -o json) hides the image.\n\n";
 
 const QUOTING: &str = "Passing text:\n\
 - Long or quote-heavy text (a prompt, file content): put it in the bash tool's env parameter and use \"$NAME\", double-quoted; Python reads os.getenv(\"NAME\").\n\
