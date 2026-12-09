@@ -14,6 +14,9 @@ pub use mock_client::*;
 pub use sync::*;
 
 #[cfg(test)]
+pub(crate) mod session_replay;
+
+#[cfg(test)]
 pub(crate) fn assert_experiment_helper_request(
     spans: &[opentelemetry_sdk::trace::SpanData],
     model: &str,

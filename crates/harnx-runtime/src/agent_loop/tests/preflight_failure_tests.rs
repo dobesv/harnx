@@ -99,17 +99,7 @@ fn assert_contains_history(request: &[Message], original: &[Message]) {
 }
 
 fn assert_compactions(sink: &CollectingSink, expected: &[&str]) {
-    let events = sink.events.lock().unwrap();
-    let lifecycle: Vec<_> = events
-        .iter()
-        .filter_map(|(event, _)| match event {
-            AgentEvent::Session(SessionEvent::CompactingStarted { .. }) => Some("started"),
-            AgentEvent::Session(SessionEvent::CompactingCompleted { .. }) => Some("completed"),
-            AgentEvent::Session(SessionEvent::CompactingFailed { .. }) => Some("failed"),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(lifecycle, expected);
+    assert_eq!(sink.compaction_lifecycle(), expected);
 }
 
 #[tokio::test]

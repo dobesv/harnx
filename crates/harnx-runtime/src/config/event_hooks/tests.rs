@@ -678,10 +678,12 @@ fn event_hook_allowed_tool_names_exclude_control_tools_even_when_matched() {
                 "{name} must match before exclusions"
             );
         }
-        // `*` also selects ordinary builtins, which scripts may still call.
+        // `*` also selects ordinary builtins, which scripts may still call;
+        // the compact tool is a control tool and drops out like the others.
         let expected = selected
             .into_iter()
             .filter(|name| !blocked.contains(&name.as_str()))
+            .filter(|name| name != crate::session_compact_tool::TOOL_NAME)
             .collect();
         let names = hook.allowed_tool_names(&config, Some("pkg"));
         assert!(names.contains("fs_read"));

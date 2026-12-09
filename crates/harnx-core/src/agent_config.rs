@@ -219,6 +219,8 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compress_threshold: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_notice_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -328,6 +330,7 @@ impl AgentConfig {
             hooks: frontmatter.hooks.map(Box::new),
             middleware: frontmatter.middleware,
             compress_threshold: frontmatter.compress_threshold,
+            compact_notice_tokens: frontmatter.compact_notice_tokens,
             compaction_agent: frontmatter.compaction_agent,
             compaction_keep_recent_turns: frontmatter.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: frontmatter.compaction_keep_recent_tokens,
@@ -705,6 +708,13 @@ impl AgentConfig {
         self.compress_threshold
     }
 
+    /// Soft context-size threshold for this agent, in tokens: runtime notes
+    /// fire each time the request context crosses a new multiple of it.
+    /// `None` when unset or `0`; both mean the notes are off.
+    pub fn compact_notice_tokens(&self) -> Option<usize> {
+        self.compact_notice_tokens.filter(|tokens| *tokens > 0)
+    }
+
     pub fn title_agent(&self) -> Option<&str> {
         self.title_agent.as_deref()
     }
@@ -937,6 +947,8 @@ pub struct AgentFrontMatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compress_threshold: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_notice_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -982,6 +994,7 @@ impl AgentFrontMatter {
             hooks: config.hooks.as_deref().cloned(),
             middleware: config.middleware.clone(),
             compress_threshold: config.compress_threshold,
+            compact_notice_tokens: config.compact_notice_tokens,
             compaction_agent: config.compaction_agent.clone(),
             compaction_keep_recent_turns: config.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: config.compaction_keep_recent_tokens,
@@ -1024,6 +1037,7 @@ impl AgentFrontMatter {
 
     fn compaction_is_empty(&self) -> bool {
         self.compress_threshold.is_none()
+            && self.compact_notice_tokens.is_none()
             && self.compaction_agent.is_none()
             && self.compaction_keep_recent_turns.is_none()
             && self.compaction_keep_recent_tokens.is_none()
@@ -1161,6 +1175,45 @@ You are a compaction agent.\n";
         assert_eq!(reparsed.compaction_keep_recent_tokens(), Some(12000));
         assert_eq!(reparsed.compaction_tool_output_max_chars(), Some(500));
         assert_eq!(reparsed.compress_threshold(), Some(800_000));
+    }
+
+    #[test]
+    fn compact_notice_tokens_parses_from_frontmatter() {
+        let md = "---\n\
+model: openai:gpt-4o\n\
+compact_notice_tokens: 180000\n\
+compress_threshold: 600000\n\
+---\n\
+You are an agent.\n";
+        let agent = AgentConfig::from_markdown("noisy", md).unwrap();
+        assert_eq!(agent.compact_notice_tokens(), Some(180_000));
+        assert_eq!(agent.compress_threshold(), Some(600_000));
+
+        // Absent → None, and existing front matter parses unchanged.
+        let bare =
+            AgentConfig::from_markdown("plain", "---\nmodel: openai:gpt-4o\n---\nhi\n").unwrap();
+        assert_eq!(bare.compact_notice_tokens(), None);
+
+        // Round trip through export, including a front matter that sets
+        // only this key (so `compaction_is_empty` must see it).
+        let exported = agent.export().unwrap();
+        let reparsed = AgentConfig::from_markdown("noisy", &exported).unwrap();
+        assert_eq!(reparsed.compact_notice_tokens(), Some(180_000));
+        let only =
+            AgentConfig::from_markdown("only", "---\ncompact_notice_tokens: 5000\n---\nhi\n")
+                .unwrap();
+        let reparsed = AgentConfig::from_markdown("only", &only.export().unwrap()).unwrap();
+        assert_eq!(reparsed.compact_notice_tokens(), Some(5000));
+    }
+
+    #[test]
+    fn compact_notice_tokens_zero_is_unset() {
+        let agent = AgentConfig::from_markdown(
+            "zero",
+            "---\nmodel: openai:gpt-4o\ncompact_notice_tokens: 0\n---\nhi\n",
+        )
+        .unwrap();
+        assert_eq!(agent.compact_notice_tokens(), None);
     }
 
     #[test]

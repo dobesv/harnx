@@ -81,7 +81,7 @@ When `bash_tools` is configured and resolves to a non-empty set of tools, Harnx 
 
 - **Selector syntax**: Uses the same list, comma-separated string, glob, brace expansion, and toolset syntax as `use_tools`.
 - **Independent tool sets**: `bash_tools` is independent of `use_tools`. A tool can be exposed directly in `use_tools`, inside `bash_tools`, or in both.
-- **Excluded tools**: Control-flow tools (`switch_agent`, `*_session_handoff`, `ask_user`) and `bash` itself cannot be placed inside `bash_tools`; they remain at the direct conversation boundary.
+- **Excluded tools**: Control-flow tools (`switch_agent`, `*_session_handoff`, `ask_user`, `harnx_agent_session_compact`) and `bash` itself cannot be placed inside `bash_tools`; they remain at the direct conversation boundary.
 - **Script tools**: [Script tools](../script-tools.md) are selectable in `bash_tools` like any other tool; a script-mode script then calls them as commands. They still cannot call `bash` or each other.
 - **Reserved name and migration**: While `bash_tools` resolves to tools, the bare name `bash` belongs to script mode. If a tool server registers a native bare `bash` tool, it is replaced while script mode is active. Qualified names like `<server>_bash` continue to work normally.
 - **No glob shadowing**: `use_tools` wildcard globs like `*` or `bash*` never match or synthesize the script-mode `bash` tool.
@@ -260,6 +260,34 @@ Harnx also stores internal experiment assignment state under `_experiment` insid
 ```
 
 A blank value, `0` for a number, or an empty list removes a property. When `inherit` is omitted an existing property keeps its flag and a new one takes the default above; asking to copy `web_session_url` is an error. Writing a property only records it: it doesn't check out a branch, change directory or contact GitHub.
+
+### Session Compaction Tool
+
+`harnx_agent_session_compact` lets an agent compact its own context when it reaches a natural break, instead of waiting for the hard `compress_threshold`. Like the session metadata tools, Harnx answers it itself and an agent gets it only by listing it in `use_tools` (or `*`). It needs `harnx_agent_session_history_read` too, since that's how the agent reads its notes back if a reload loses the kept round:
+
+```yaml
+compact_notice_tokens: 180000
+use_tools:
+  - harnx_agent_session_compact
+  - harnx_agent_session_history_read
+```
+
+- **`harnx_agent_session_compact(notes, mode)`**: `notes` (required, at most 32,000 characters) is what the agent needs to continue: the goal, decisions, files and the next step. `mode` is `notes` (the default, also when omitted or `null`) or `summarize`. In `notes` mode the notes replace the summary of the dropped history; in `summarize` the compaction agent summarizes that history first and the notes follow it.
+
+A successful call doesn't compact anything yet. It returns a result saying compaction is scheduled before the next request, and the runtime compacts once, right before that request. The compaction always keeps the compact call's own round verbatim, so the notes stay in context. Anything else it keeps depends on the compaction agent's keep plan: recent turns that fit `compaction_keep_recent_turns` and `compaction_keep_recent_tokens`, and usually the latest user prompt. With `compaction_keep_recent_turns: 0`, or a latest prompt too large to keep, that prompt is archived too, so put anything from it the agent still needs in the notes. The rest of the history before the call is archived (dropped from context but kept in the session log), so the context may still hold some of the work the notes describe. The compaction summary names the call ID so `harnx_agent_session_history_read` with `call_id` finds the notes after a reload. If that compaction fails (for example, the summarizer errors in `summarize` mode), Harnx reports a warning and the turn continues with the uncompacted history; it doesn't retry.
+
+The call is refused with an error result, and nothing is scheduled, when:
+
+- there's no session, or the session is already compacting;
+- `notes` is empty or over the cap, or `mode` isn't `notes` or `summarize`;
+- the call shares its tool round with other calls (it must be the only call in its round), or isn't part of the round being executed now;
+- the context is under half of `compact_notice_tokens`, or of the effective hard threshold when `compact_notice_tokens` is unset;
+- compaction would free nothing, or less than 20% of the current request (in `notes` mode, replacing an earlier compaction summary with the short pointer counts as freed);
+- a tool middleware changed `notes` or `mode` before the call reached the tool, since the session keeps the call as the model sent it;
+- the agent's `use_tools` doesn't select `harnx_agent_session_compact` itself (a model that guesses the name still can't compact);
+- `harnx_agent_session_history_read` isn't enabled for the agent.
+
+When a single preflight finds both an agent request and the hard threshold exceeded, the agent's request runs and the threshold compaction doesn't run as well. The tool isn't available inside `bash` script mode.
 
 ## Creating attachments
 

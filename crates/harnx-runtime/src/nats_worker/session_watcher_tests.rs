@@ -360,20 +360,31 @@ async fn new_message_ignores_own_appends_copies_timing_notices_and_runtime_notes
         timestamp: None,
         fence_token: Some(1),
     };
+    let size_text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.";
+    let context_size_note = SessionLogEntry::Message {
+        id: Some(harnx_core::runtime_note::context_size_note_id("0", 1)),
+        role: MessageRole::User,
+        content: MessageContent::Text(size_text.into()),
+        timestamp: None,
+        fence_token: None,
+    };
     let entries = [
         user("own"),
         user(&notice),
         runtime_note,
+        context_size_note,
         own_copy,
-        user("steer"),
+        // A prompt that only looks like a note (no reserved id) is input.
+        user(size_text),
     ];
-    watched.frontend_appends(server.url(), &entries).await; // seq 2..=6
+    watched.frontend_appends(server.url(), &entries).await; // seq 2..=7
 
-    // Only seq 6 signals: anything earlier would arrive first and show up as
+    // Only seq 7 signals: anything earlier would arrive first and show up as
     // a second signal here.
     watched.answer_new_message(CancelAcceptance::Accepted).await;
     watched
-        .assert_quiet("own appends and copies, timing notices and runtime notes signal nothing")
+        .assert_quiet("own appends and copies, timing notices, runtime notes and context-size notes signal nothing")
         .await;
     watched.watcher.abort();
 }
@@ -558,5 +569,50 @@ async fn a_broker_hiccup_still_reconnects() {
         cancel_number
     );
     assert!(!watched.watcher.is_finished());
+    watched.watcher.abort();
+}
+
+/// A context-size note is runtime context, not input waiting for the model,
+/// so it must not set `pending_input`; a user prompt that only looks like one
+/// (no reserved id) must.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_size_notes_do_not_set_pending_input_but_lookalike_prompts_do() {
+    let Some(server) = spawn_nats_server().await.unwrap() else {
+        return;
+    };
+    let watched = WatchedSession::spawn(server.url()).await;
+    let size_text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.";
+    let note = SessionLogEntry::Message {
+        id: Some(harnx_core::runtime_note::context_size_note_id("0", 1)),
+        role: MessageRole::User,
+        content: MessageContent::Text(size_text.into()),
+        timestamp: None,
+        fence_token: None,
+    };
+    // The watcher handles entries in order, so once it has acted on the
+    // Cancel after the note, it has already seen the note.
+    let cancel = SessionLogEntry::cancel_request("cancel-1".to_string(), "frontend".to_string());
+    watched
+        .frontend_appends(server.url(), &[note, cancel])
+        .await; // seq 2..=3
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert!(
+        wait_until(deadline, || watched.abort_signal.aborted()).await,
+        "the watcher reaches the Cancel after the note"
+    );
+    assert!(
+        !watched.pending_input.load(Ordering::Relaxed),
+        "a context-size note must not set pending_input"
+    );
+
+    watched
+        .frontend_appends(server.url(), &[user(size_text)])
+        .await; // seq 4
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert!(
+        wait_until(deadline, || watched.pending_input.load(Ordering::Relaxed)).await,
+        "a lookalike prompt without a reserved id is input"
+    );
     watched.watcher.abort();
 }

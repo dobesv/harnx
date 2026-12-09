@@ -407,6 +407,7 @@ mod tests {
                 ("harnx_agent_session_history_read".to_string(), None),
                 ("harnx_read_session_meta".to_string(), None),
                 ("harnx_write_session_meta".to_string(), None),
+                ("harnx_agent_session_compact".to_string(), None),
                 ("handoffs".to_string(), None),
                 ("mixed".to_string(), None),
                 ("docs".to_string(), None),

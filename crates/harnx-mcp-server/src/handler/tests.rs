@@ -41,6 +41,7 @@ fn input_required_fails_closed_with_the_compatibility_error() {
             summary: String::new(),
             request_state: serde_json::Value::Null,
         }),
+        agent_compact: None,
     };
     let result = tool_result(Ok(output));
     assert_eq!(result.is_error, Some(true));

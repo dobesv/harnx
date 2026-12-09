@@ -309,6 +309,9 @@ pub(crate) fn selector_matcher(selector: &str) -> impl Fn(&str) -> bool {
 pub(crate) fn is_bash_inner_tool_allowed(name: &str) -> bool {
     name != BASH_TOOL_NAME
         && name != "switch_agent"
+        // Compaction is scheduled for the agent loop's next request; a script
+        // has no next request of its own.
+        && name != crate::session_compact_tool::TOOL_NAME
         && name != "ask_user"
         && !name.ends_with("_session_handoff")
 }

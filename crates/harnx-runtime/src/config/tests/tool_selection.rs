@@ -342,6 +342,7 @@ fn builtin_tool_declarations_are_gated_by_use_tools() {
         crate::session_history::TOOL_NAME,
         crate::session_meta_tool::READ_TOOL_NAME,
         crate::session_meta_tool::WRITE_TOOL_NAME,
+        crate::session_compact_tool::TOOL_NAME,
     ];
     let declared = |selectors: &str| -> Vec<String> {
         config

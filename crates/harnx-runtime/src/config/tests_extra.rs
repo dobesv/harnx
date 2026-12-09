@@ -27,6 +27,7 @@ fn expand_use_tools_wildcard_returns_concrete_names() {
             crate::session_history::TOOL_NAME,
             crate::session_meta_tool::READ_TOOL_NAME,
             crate::session_meta_tool::WRITE_TOOL_NAME,
+            crate::session_compact_tool::TOOL_NAME,
         ]
     );
 }

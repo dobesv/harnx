@@ -38,6 +38,7 @@ pub(super) fn record(
     carried.injected_user_messages.clear();
     carried.hook_context = None;
     carried.timing_context = None;
+    carried.context_size_note = None;
     carried.transient_note = None;
     let mut messages = crate::config::input::build_messages(&carried, config)?;
     let tools =

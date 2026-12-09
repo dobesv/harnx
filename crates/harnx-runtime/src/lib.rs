@@ -59,6 +59,7 @@ pub mod script_usage;
 pub use script_shape::ScriptShape;
 mod script_tools;
 pub mod server_identity;
+pub mod session_compact_tool;
 pub mod session_history;
 pub mod session_log_layout;
 pub mod session_meta_tool;

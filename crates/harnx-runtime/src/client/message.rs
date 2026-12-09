@@ -84,8 +84,21 @@ fn strip_content_part_images(parts: &mut Vec<MessageContentPart>) -> usize {
 }
 
 pub fn patch_messages(messages: &mut Vec<Message>, model: &Model) {
+    let stripped_images = patch_messages_quietly(messages, model);
+    if stripped_images > 0 {
+        log::warn!(
+            "model '{}' lacks vision support; stripped {} image(s)",
+            model.id(),
+            stripped_images
+        );
+    }
+}
+
+/// [`patch_messages`] without the warning, for estimates that patch a copy of
+/// the history. Returns how many images were stripped for a non-vision model.
+pub fn patch_messages_quietly(messages: &mut Vec<Message>, model: &Model) -> usize {
     if messages.is_empty() {
-        return;
+        return 0;
     }
     if let Some(prefix) = model.system_prompt_prefix() {
         let prefix_content = MessageContent::Array(
@@ -117,15 +130,10 @@ pub fn patch_messages(messages: &mut Vec<Message>, model: &Model) {
             message.merge_system(system);
         }
     }
-    if !model.supports_vision() {
-        let stripped_images = strip_image_parts(messages);
-        if stripped_images > 0 {
-            log::warn!(
-                "model '{}' lacks vision support; stripped {} image(s)",
-                model.id(),
-                stripped_images
-            );
-        }
+    if model.supports_vision() {
+        0
+    } else {
+        strip_image_parts(messages)
     }
 }
 
@@ -139,6 +147,7 @@ mod tests {
 
     fn tool_result_with_content(content: Vec<MessageContentPart>) -> ToolResult {
         ToolResult {
+            agent_compact: None,
             user_surfaces: Vec::new(),
             call: ToolCall::new(
                 "read_media".to_string(),

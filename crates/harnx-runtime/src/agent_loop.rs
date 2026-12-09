@@ -203,23 +203,7 @@ pub async fn continue_agent_loop_from_tool_round(
             tool_call_id: tool_call_id.clone(),
         });
     }
-    let denied = round
-        .calls
-        .iter()
-        .filter_map(|call| {
-            let decision = decisions.iter().find(|decision| {
-                call.id.as_deref() == Some(&decision.tool_call_id) && !decision.approved
-            })?;
-            Some(ToolResult::new(
-                call.clone(),
-                serde_json::json!({
-                    "error": decision.reason.as_deref().unwrap_or("Denied by user"),
-                    "blocked_by_hook": true,
-                    "is_error": true,
-                }),
-            ))
-        })
-        .collect();
+    let denied = denied_results(&round.calls, &decisions);
     let tool_round = Box::pin(crate::tool::execute_tool_round_with_persistence(
         ctx.tool_round_params(
             config,
@@ -244,6 +228,7 @@ pub async fn continue_agent_loop_from_tool_round(
     // Merge tool results into input for the next round
     if !tool_results.is_empty() {
         let switch_agent = crate::handoff_result::select(&tool_results);
+        let agent_compaction = select_agent_compaction(&tool_results);
         let mut merged_input =
             input.merge_tool_results(round.output, round.thought, tool_results.clone());
 
@@ -251,6 +236,7 @@ pub async fn continue_agent_loop_from_tool_round(
         if let Some(ref cb) = ctx.on_tool_round {
             cb(&mut merged_input, &tool_results).await?;
         }
+        merged_input.agent_compaction = agent_compaction;
 
         if let Some(switch) = switch_agent {
             emit_handoff_request(ctx, &switch);
@@ -267,6 +253,26 @@ pub async fn continue_agent_loop_from_tool_round(
 
     // Continue the canonical loop from post-tool state
     run_agent_loop(ctx, input).await
+}
+
+/// Results standing in for the calls a saved legacy decision denied.
+fn denied_results(calls: &[ToolCall], decisions: &[ToolApprovalDecision]) -> Vec<ToolResult> {
+    calls
+        .iter()
+        .filter_map(|call| {
+            let decision = decisions.iter().find(|decision| {
+                call.id.as_deref() == Some(&decision.tool_call_id) && !decision.approved
+            })?;
+            Some(ToolResult::new(
+                call.clone(),
+                serde_json::json!({
+                    "error": decision.reason.as_deref().unwrap_or("Denied by user"),
+                    "blocked_by_hook": true,
+                    "is_error": true,
+                }),
+            ))
+        })
+        .collect()
 }
 
 /// A tool round the session log holds without its results: the sequence of
@@ -891,11 +897,14 @@ async fn advance_tool_round(
 ) -> Result<ToolRoundAdvance> {
     ctx.check_generation("tool-round-reducer")?;
     let switch_agent = crate::handoff_result::select(&round.tool_results);
+    let agent_compaction = select_agent_compaction(&round.tool_results);
     let mut merged_input =
         input.merge_tool_results(round.output, round.thought, round.tool_results.clone());
     if let Some(callback) = &ctx.on_tool_round {
         callback(&mut merged_input, &round.tool_results).await?;
     }
+    // Set after the merge, which clears it: only this round's batch counts.
+    merged_input.agent_compaction = agent_compaction;
     if let Some(switch) = switch_agent {
         emit_handoff_request(ctx, &switch);
         return Ok(ToolRoundAdvance::Handoff(LoopResult::HandoffRequested {
@@ -909,6 +918,21 @@ async fn advance_tool_round(
     // Kept out of run_agent_loop_inner to avoid adding LoC to that already-complex method.
     Config::maybe_generate_title_mid_loop(Arc::clone(&ctx.config));
     Ok(ToolRoundAdvance::Continue(Box::new(merged_input)))
+}
+
+/// The compact request of a round whose only call was a successful
+/// `harnx_agent_session_compact`. Only the built-in provider sets the typed
+/// request, and it is never parsed from output; the name check keeps any
+/// other in-process provider that set it by mistake from compacting.
+fn select_agent_compaction(
+    results: &[harnx_core::tool::ToolResult],
+) -> Option<harnx_core::tool::AgentCompactRequest> {
+    match results {
+        [result] if result.call.name == crate::session_compact_tool::TOOL_NAME => {
+            result.agent_compact.clone()
+        }
+        _ => None,
+    }
 }
 
 fn emit_handoff_request(ctx: &AgentLoopContext, switch: &harnx_core::tool::SwitchAgentData) {
@@ -1051,7 +1075,7 @@ fn enforce_token_budget(ctx: &AgentLoopContext) -> Result<()> {
     Ok(())
 }
 
-mod compaction;
+pub(crate) mod compaction;
 mod context_tokens;
 mod overflow;
 
@@ -1068,12 +1092,17 @@ async fn prepare_round_input(
     ctx.check_generation("before-model")?;
     ctx.config.write().before_chat_completion(input)?;
     crate::config::session_timing::prepare_notice(&ctx.config, input, chrono::Utc::now())?;
-    ctx.check_generation("timing-persisted")
+    ctx.check_generation("timing-persisted")?;
+    // After the timing note, so it lands last, and after preflight, so it
+    // measures the request as sent (compacted, if this round compacted).
+    crate::config::context_size_notice::prepare_notice(&ctx.config, input)?;
+    ctx.check_generation("context-size-persisted")
 }
 
 fn begin_agent_loop(ctx: &AgentLoopContext, mut input: Input) -> Input {
     // A logical loop entry must not replay a saved request-only suffix.
     input.timing_context = None;
+    input.context_size_note = None;
     crate::config::session_timing::start_run(&ctx.config, chrono::Utc::now());
     input
 }
@@ -1085,6 +1114,7 @@ fn clear_persisted_round_context(input: &mut Input) {
     input.injected_user_messages.clear();
     input.hook_context = None;
     input.timing_context = None;
+    input.context_size_note = None;
 }
 
 /// One durable turn inside its `agent_turn` span. Every entry point (fresh
@@ -1231,7 +1261,42 @@ async fn run_agent_loop_inner(ctx: &AgentLoopContext, initial_input: Input) -> R
 }
 
 #[cfg(test)]
+mod select_agent_compaction_tests {
+    use harnx_core::session::AgentCompactMode;
+    use harnx_core::tool::{AgentCompactRequest, ToolCall, ToolResult};
+
+    fn result(name: &str) -> ToolResult {
+        let mut result = ToolResult::new(
+            ToolCall::new(
+                name.into(),
+                serde_json::json!({}),
+                Some("call-1".into()),
+                None,
+            ),
+            serde_json::json!({"ok": true}),
+        );
+        result.agent_compact = Some(AgentCompactRequest {
+            mode: AgentCompactMode::Notes,
+            tool_call_id: "call-1".into(),
+        });
+        result
+    }
+
+    #[test]
+    fn only_the_compact_tool_can_request_a_compaction() {
+        let compact = result(crate::session_compact_tool::TOOL_NAME);
+        assert_eq!(
+            super::select_agent_compaction(std::slice::from_ref(&compact)),
+            compact.agent_compact
+        );
+        assert_eq!(super::select_agent_compaction(&[result("fs_read")]), None);
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    mod agent_compact_tool_tests;
+    mod agent_compaction_tests;
     mod compaction_tests;
     mod event_hook_loop_tests;
     mod future_size_tests;
@@ -1321,6 +1386,27 @@ mod tests {
                 event => (event, None),
             };
             self.events.lock().unwrap().push((event, source));
+        }
+    }
+
+    impl CollectingSink {
+        /// The compaction lifecycle events in order: `started`, `completed`
+        /// or `failed`.
+        fn compaction_lifecycle(&self) -> Vec<&'static str> {
+            use harnx_core::event::SessionEvent;
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(event, _)| match event {
+                    AgentEvent::Session(SessionEvent::CompactingStarted { .. }) => Some("started"),
+                    AgentEvent::Session(SessionEvent::CompactingCompleted { .. }) => {
+                        Some("completed")
+                    }
+                    AgentEvent::Session(SessionEvent::CompactingFailed { .. }) => Some("failed"),
+                    _ => None,
+                })
+                .collect()
         }
     }
 

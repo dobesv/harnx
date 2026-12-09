@@ -4,7 +4,7 @@ pub(crate) use replay::interrupted_tool_outputs;
 pub(crate) use replay::load_from_log_for_test;
 #[cfg(test)]
 use replay::LOST_TOOL_RESPONSE_ERROR;
-use replay::PENDING_TOOL_RESPONSE_ERROR;
+pub(crate) use replay::PENDING_TOOL_RESPONSE_ERROR;
 pub use replay::{
     is_pending_tool_result, replay_log_entries_for_external, replay_nats_entries_into_session,
     INTERRUPTED_TOOL_RESPONSE_ERROR, RUNTIME_NOTE_PREFIX,
@@ -170,8 +170,14 @@ pub fn compress(session: &mut Session, prompt: String) {
     session.context_tokens = None;
     session.compressed_messages.append(&mut session.messages);
     session.compaction_summary = Some(prompt.clone());
+    let marker = append_event_status(session, &SessionLogEntry::Compress { prompt });
+    // Replay counts `Compress` entries, so the epoch only advances once the
+    // marker is durable (or there is no log to disagree with).
+    if marker.is_complete() || super::session_persistence::detached_sink(session).is_none() {
+        session.compaction_count += 1;
+    }
     session.update_tokens();
-    if !append_event(session, &SessionLogEntry::Compress { prompt }) {
+    if !marker.is_complete() {
         session.dirty = true;
     }
 }
@@ -219,6 +225,9 @@ pub(crate) struct AppendedCompaction {
     entry_seqs: Vec<usize>,
     log_entry_count: usize,
     all_appended: bool,
+    /// Whether the `Compress` marker is in the log, or there's no log at
+    /// all. Replay counts markers, so only then does the epoch advance.
+    marker_durable: bool,
 }
 
 impl CompactionLog {
@@ -248,12 +257,14 @@ impl CompactionLog {
     /// transcript from the fresh entries without any stored indices.
     pub(crate) fn append(self) -> AppendedCompaction {
         let mut log_entry_count = self.log_entry_count;
-        let mut all_appended = self.append_one(
+        let marker_appended = self.append_one(
             &SessionLogEntry::Compress {
                 prompt: self.summary.clone(),
             },
             &mut log_entry_count,
         );
+        let marker_durable = marker_appended || self.sink.is_none();
+        let mut all_appended = marker_appended;
         let mut entry_seqs = Vec::with_capacity(self.entries.len());
         for entries in &self.entries {
             entry_seqs.push(log_entry_count);
@@ -268,6 +279,7 @@ impl CompactionLog {
             entry_seqs,
             log_entry_count,
             all_appended,
+            marker_durable,
         }
     }
 
@@ -310,6 +322,9 @@ impl AppendedCompaction {
             }
         }
         session.compaction_summary = Some(self.summary);
+        if self.marker_durable {
+            session.compaction_count += 1;
+        }
         session.context_tokens = None;
         for (message, seq) in session.messages.iter_mut().zip(self.entry_seqs) {
             message.log_seq = Some(seq);
@@ -530,6 +545,7 @@ fn clear_messages_in_memory(session: &mut Session) {
     // The compaction summary describes archived rows that no longer exist;
     // keep it around and build_messages would inject stale context.
     session.compaction_summary = None;
+    session.compaction_count = 0;
     session.completion_usage = CompletionTokenUsage::default();
     session.update_tokens();
 }
@@ -2379,6 +2395,7 @@ replacements:
             entry_seqs: vec![20, 21],
             log_entry_count: 22,
             all_appended: true,
+            marker_durable: true,
         }
         .apply(&mut session);
         let active: Vec<_> = session
@@ -2400,6 +2417,67 @@ replacements:
             .map(|m| m.content.to_text())
             .collect();
         assert_eq!(archived, vec!["dropped"]);
+    }
+
+    /// Accepts every entry except the `Compress` marker.
+    struct RejectsCompressMarker(std::sync::Mutex<u64>);
+
+    impl SessionAppendSink for RejectsCompressMarker {
+        fn append(&self, entry: &SessionLogEntry) -> Result<u64> {
+            if matches!(entry, SessionLogEntry::Compress { .. }) {
+                anyhow::bail!("simulated Compress append failure")
+            }
+            let mut seq = self.0.lock().unwrap();
+            *seq += 1;
+            Ok(*seq)
+        }
+    }
+
+    /// Replay counts `Compress` entries to rebuild the epoch, so a compaction
+    /// whose marker never reached the log mustn't advance it in memory, even
+    /// when the kept rows after it were appended.
+    #[test]
+    fn compaction_epoch_advances_only_with_a_durable_marker() {
+        use harnx_core::message::{Message, MessageContent, MessageRole};
+        let messages = || {
+            vec![
+                Message::new(MessageRole::User, MessageContent::Text("old u".into())),
+                Message::new(MessageRole::Assistant, MessageContent::Text("old a".into())),
+                Message::new(MessageRole::User, MessageContent::Text("recent u".into())),
+            ]
+        };
+        let rejecting = || {
+            let mut session = new(&Config::default(), "marker-failure", None).unwrap();
+            session.runtime = Some(Arc::new(
+                Arc::new(RejectsCompressMarker(std::sync::Mutex::new(0)))
+                    as Arc<dyn SessionAppendSink>,
+            ));
+            session.messages = messages();
+            session
+        };
+
+        let mut planned = rejecting();
+        super::compress_keeping_recent(&mut planned, "SUMMARY".into(), 2);
+        assert_eq!(planned.compaction_count, 0, "kept row appended, marker not");
+        assert!(planned.dirty);
+
+        let mut direct = rejecting();
+        super::compress(&mut direct, "SUMMARY".into());
+        assert_eq!(direct.compaction_count, 0);
+        assert!(direct.dirty);
+
+        // A durable marker, or no log at all, advances it.
+        let mut logged = test_session();
+        logged.messages = messages();
+        super::compress_keeping_recent(&mut logged, "SUMMARY".into(), 2);
+        super::compress(&mut logged, "SUMMARY 2".into());
+        assert_eq!(logged.compaction_count, 2);
+
+        let mut unlogged = new(&Config::default(), "no-log", None).unwrap();
+        unlogged.messages = messages();
+        super::compress_keeping_recent(&mut unlogged, "SUMMARY".into(), 2);
+        super::compress(&mut unlogged, "SUMMARY 2".into());
+        assert_eq!(unlogged.compaction_count, 2);
     }
 
     #[test]

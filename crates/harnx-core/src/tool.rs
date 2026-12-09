@@ -79,6 +79,20 @@ pub struct ToolResult {
     /// before hooks, rendering, model input, or transcript persistence.
     #[serde(skip)]
     pub execution_context: Option<ExecutionContextObservation>,
+    /// Set only by the built-in `harnx_agent_session_compact` provider on a
+    /// call it accepted. It is in-memory only: never parsed from the output,
+    /// never persisted, so no other tool can produce it.
+    #[serde(skip)]
+    pub agent_compact: Option<AgentCompactRequest>,
+}
+
+/// An agent's accepted request to compact its context before the next model
+/// request, carried from the built-in compact tool to the agent loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCompactRequest {
+    pub mode: crate::session::AgentCompactMode,
+    /// The compact call's id; the loop keeps that call's round verbatim.
+    pub tool_call_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +117,7 @@ impl ToolResult {
             user_surfaces: Vec::new(),
             switch_agent: None,
             execution_context: None,
+            agent_compact: None,
         }
     }
 
@@ -182,6 +197,9 @@ pub struct ToolProviderOutput {
     /// The tool suspended waiting for user input. When set, `value` carries
     /// no result and must be ignored.
     pub input_required: Option<ToolInputRequired>,
+    /// Only the built-in compact tool sets this; see
+    /// [`ToolResult::agent_compact`].
+    pub agent_compact: Option<AgentCompactRequest>,
 }
 
 impl ToolProviderOutput {
@@ -190,6 +208,7 @@ impl ToolProviderOutput {
             value,
             execution_context: None,
             input_required: None,
+            agent_compact: None,
         }
     }
 

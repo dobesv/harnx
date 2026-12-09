@@ -4,6 +4,7 @@ mod attachments;
 mod bash_declaration;
 mod compaction;
 mod completion_split;
+pub(crate) mod context_size_notice;
 mod env_identity;
 mod env_split;
 mod event_hooks;
@@ -210,7 +211,7 @@ type BuiltinTool = (&'static str, fn() -> ToolDeclaration);
 
 /// The built-in tools the runtime answers itself, which an agent gets only by
 /// naming them in `use_tools` or selecting everything with `*`.
-const BUILTIN_TOOLS: [BuiltinTool; 3] = [
+const BUILTIN_TOOLS: [BuiltinTool; 4] = [
     (
         crate::session_history::TOOL_NAME,
         crate::session_history::tool_declaration,
@@ -222,6 +223,10 @@ const BUILTIN_TOOLS: [BuiltinTool; 3] = [
     (
         crate::session_meta_tool::WRITE_TOOL_NAME,
         crate::session_meta_tool::write_tool_declaration,
+    ),
+    (
+        crate::session_compact_tool::TOOL_NAME,
+        crate::session_compact_tool::tool_declaration,
     ),
 ];
 

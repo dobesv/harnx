@@ -37,6 +37,7 @@ impl ToolProvider for ChallengeProvider {
                 value: Value::Null,
                 execution_context: None,
                 input_required: Some(self.challenge.clone()),
+                agent_compact: None,
             })
         })
     }

@@ -216,8 +216,10 @@ Tests inherit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars from the test runn
 CI runs integration tests against an isolated `nats-server` per test via
 `spawn_nats_server` in `crates/harnx-runtime/tests/it/common/mod.rs`. The CI
 workflow installs `nats-server` on all platforms (`.github/workflows/ci-rust.yaml`);
-tests that skip when the binary is absent still pass, but real coverage requires
-the installed binary. Tests expect `nats-server` 2.15.3, the version that
+older helpers skip when `spawn_nats_server` returns `Ok(None)`, while tests that
+assert broker persistence (such as `nats_attachments` and the
+`agent_compaction_*` tests in `tests/it/nats_tool_provider/tool_round/compaction.rs`)
+fail without `nats-server`. Real coverage requires the installed binary. Tests expect `nats-server` 2.15.3, the version that
 workflow installs and `.tool-versions` pins for asdf; keep the two in step. An
 older server fails the per-subject sequence checks the session log tests rely
 on. If the `nats-server` on your `PATH` is
@@ -260,7 +262,12 @@ your real one: the test joins your broker, or starts it and waits for
 nats-server to recover its whole JetStream store (3s for a 4 GB store), then
 stops it on exit for the next test process to start again. That is why under `cfg(test)` `Tui::init` skips its unread lookup,
 `Tui::resolve_initial_modal` is skipped, `spawn_resume_load` requires
-`resume_load_override`, and tool rounds skip discovery without `HARNX_NATS_URL`. To check a test, run it with
+`resume_load_override`, and tool rounds skip discovery without `HARNX_NATS_URL`.
+`SessionHistoryProvider::load_window` (`crates/harnx-runtime/src/session_history/provider.rs`)
+has no `cfg(test)` skip and calls `Config::nats_jetstream` directly, so
+in-memory agent-loop tests without a broker fixture should use an unregistered
+dummy tool (as `agent_compact_tool_tests.rs` does with `test_ordinary_tool`)
+rather than `harnx_agent_session_history_read`. To check a test, run it with
 `HARNX_TEST_SANDBOX=off` and `HARNX_DATA_DIR` set to an empty directory, and
 see whether `nats/v1` appears there.
 

@@ -305,6 +305,21 @@ pub enum UnchangedReason {
     AlreadyCompacted,
 }
 
+/// How an agent-requested compaction (`harnx_agent_session_compact`) writes
+/// the summary that replaces the dropped history. In both modes the agent's
+/// own notes stay in the kept compact call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCompactMode {
+    /// No compaction-agent request: the summary is a short pointer to the
+    /// agent's notes.
+    #[default]
+    Notes,
+    /// Run the compaction agent over the dropped history, then point to the
+    /// agent's notes after its summary.
+    Summarize,
+}
+
 impl SessionLogEntry {
     /// Build a lease-free cancellation request: `fence_token: 0`, timestamped now.
     /// Used by writers that hold no lease (a frontend or a parent session).
@@ -428,6 +443,13 @@ pub struct ToolOutput {
     pub switch_agent: Option<SwitchAgentData>,
 }
 
+/// See [`Session::executing_tool_round`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutingToolRound {
+    pub seq: u64,
+    pub call_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
     #[serde(rename(serialize = "model", deserialize = "model"))]
@@ -473,6 +495,11 @@ pub struct Session {
     pub compaction_agent: Option<String>,
     #[serde(skip)]
     pub compaction_summary: Option<String>,
+    /// How many compactions the active window has been through since the
+    /// last clear. Replay counts the `Compress` entries in the log, so a
+    /// reloaded session gets the same number the live one had.
+    #[serde(skip)]
+    pub compaction_count: u64,
 
     /// Archived messages, which can be a non-contiguous dropped set when
     /// compaction keeps a prompt plus a tail. Replay archives the whole old
@@ -506,6 +533,12 @@ pub struct Session {
     pub title_last_updated_at: Option<std::time::Instant>,
     #[serde(skip)]
     pub log_entry_count: usize,
+    /// The tool round being executed now: the durable sequence of its
+    /// `ToolCalls` entry and the ids of the calls it dispatched. A message's
+    /// `log_seq` doesn't hold that sequence, so a tool that needs to know
+    /// its own round (the compact tool) checks its call's origin here.
+    #[serde(skip)]
+    pub executing_tool_round: Option<ExecutingToolRound>,
     #[serde(skip)]
     pub tokens: usize,
     #[serde(skip)]
@@ -517,6 +550,10 @@ pub struct Session {
     /// transcript.
     #[serde(skip)]
     pub replay_warnings: Vec<String>,
+    /// Runtime-private handle (`harnx-runtime` downcasts to
+    /// `Arc<dyn SessionAppendSink>` in `config/session_persistence.rs`). Storing
+    /// a concrete sink without wrapping `Arc<dyn SessionAppendSink>` silently
+    /// drops appends; tests should use `replayed_session` or `attach_memory_log`.
     #[serde(skip)]
     pub runtime: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }

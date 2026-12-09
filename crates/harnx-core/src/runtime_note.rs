@@ -109,6 +109,43 @@ pub fn is_reserved_message_id(id: &str) -> bool {
         || id.starts_with(crate::timing_identity::TIMING_MESSAGE_ID_PREFIX)
 }
 
+/// Id prefix of a context-size note, a subtype of the runtime-note namespace
+/// so every reader that skips runtime context skips these too.
+pub const CONTEXT_SIZE_NOTE_ID_PREFIX: &str = "runtime-note-v1-context-size-";
+
+/// First words of a context-size note's text after [`RUNTIME_NOTE_PREFIX`].
+pub const CONTEXT_SIZE_NOTE_HEADER: &str = "Context size: about ";
+
+/// Deterministic id of the context-size note for `multiple` of the notice
+/// threshold in compaction `epoch`. `epoch` must not contain `-`.
+pub fn context_size_note_id(epoch: &str, multiple: u64) -> String {
+    format!("{CONTEXT_SIZE_NOTE_ID_PREFIX}{epoch}-{multiple}")
+}
+
+/// The `(epoch, multiple)` a context-size note id names.
+pub fn parse_context_size_note_id(id: &str) -> Option<(&str, u64)> {
+    let (epoch, multiple) = id
+        .strip_prefix(CONTEXT_SIZE_NOTE_ID_PREFIX)?
+        .rsplit_once('-')?;
+    Some((epoch, multiple.parse().ok()?))
+}
+
+/// Whether a user-role row is a prompt someone submitted, as opposed to
+/// runtime context: a valid timing notice or a row with a runtime-note or
+/// hook-context id. Decisions that react to new user input (pending-input
+/// signals, activation coverage, compaction coalescing, turn boundaries)
+/// share this so a new kind of runtime context is excluded everywhere at
+/// once. The `[Runtime note]` text alone never classifies a row.
+pub fn is_executable_user_prompt(
+    id: Option<&str>,
+    role: &crate::message::MessageRole,
+    content: &crate::message::MessageContent,
+) -> bool {
+    role.is_user()
+        && !is_runtime_context_id(id)
+        && !crate::timing_identity::is_timing_notice(&content.to_text())
+}
+
 /// Compact one-line display form of a runtime note, for UI rendering.
 /// Returns `None` for text that is not a runtime note.
 ///
@@ -148,10 +185,27 @@ fn compact_prose(body: &str) -> String {
     if body.starts_with("The user interrupted this turn") {
         return "Turn interrupted; incomplete tool calls cancelled".to_string();
     }
+    if let Some(compact) = compact_context_size(body) {
+        return compact;
+    }
     if body.strip_prefix("Earlier conversation summary:").is_some() {
         return "Earlier conversation summary".to_string();
     }
     truncated_first_line(body)
+}
+
+/// `Context size: about 190,000 tokens in use, past 1× the 180,000-token
+/// notice threshold.` becomes `Context ~190,000 tokens · 1× notice threshold`.
+fn compact_context_size(body: &str) -> Option<String> {
+    let rest = body
+        .lines()
+        .next()?
+        .strip_prefix(CONTEXT_SIZE_NOTE_HEADER)?;
+    let (tokens, rest) = rest.split_once(" tokens in use, past ")?;
+    let (multiple, _) = rest.split_once("× the ")?;
+    Some(format!(
+        "Context ~{tokens} tokens · {multiple}× notice threshold"
+    ))
 }
 
 /// First line of an unrecognized note, cut to a display-friendly length.
@@ -298,6 +352,64 @@ deadline: 2026-11-14T06:00:00Z, remaining: 720m, budget: 1440m"
         assert_eq!(
             compact_display(text).as_deref(),
             Some("Earlier conversation summary")
+        );
+    }
+
+    #[test]
+    fn context_size_note_ids_round_trip_and_classify_as_runtime_context() {
+        let id = context_size_note_id("0123abcd", 3);
+        assert_eq!(id, "runtime-note-v1-context-size-0123abcd-3");
+        assert_eq!(parse_context_size_note_id(&id), Some(("0123abcd", 3)));
+        assert!(is_runtime_context_id(Some(&id)));
+        assert!(is_reserved_message_id(&id));
+        assert_eq!(
+            parse_context_size_note_id(&new_runtime_note_message_id()),
+            None
+        );
+        assert_eq!(
+            parse_context_size_note_id("runtime-note-v1-context-size-0-x"),
+            None
+        );
+    }
+
+    #[test]
+    fn executable_prompt_classifier_uses_ids_not_note_text() {
+        use crate::message::{MessageContent, MessageRole};
+        let lookalike = MessageContent::Text(
+            "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold."
+                .into(),
+        );
+        let note_id = context_size_note_id("0", 1);
+        assert!(!is_executable_user_prompt(
+            Some(&note_id),
+            &MessageRole::User,
+            &lookalike
+        ));
+        assert!(is_executable_user_prompt(
+            Some("admitted"),
+            &MessageRole::User,
+            &lookalike
+        ));
+        assert!(is_executable_user_prompt(
+            None,
+            &MessageRole::User,
+            &lookalike
+        ));
+        assert!(!is_executable_user_prompt(
+            None,
+            &MessageRole::Assistant,
+            &lookalike
+        ));
+    }
+
+    #[test]
+    fn context_size_note_compacts_to_tokens_and_multiple() {
+        let text = "[Runtime note] Context size: about 190,000 tokens in use, past 1× the \
+180,000-token notice threshold.\nThresholds: ...";
+        assert_eq!(
+            compact_display(text).as_deref(),
+            Some("Context ~190,000 tokens · 1× notice threshold")
         );
     }
 

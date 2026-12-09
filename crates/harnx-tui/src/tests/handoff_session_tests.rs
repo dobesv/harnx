@@ -169,6 +169,7 @@ async fn handoff_session_row_in_history_matches_live() {
     }));
     let live_items = crate::tool_transcript::tool_completed_to_transcript_items(&output, None);
     let result = ToolResult {
+        agent_compact: None,
         call: ToolCall {
             name: "atlas_session_handoff".into(),
             arguments: serde_json::json!({"prompt": "Continue"}),

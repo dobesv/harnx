@@ -111,6 +111,8 @@ pub(crate) fn attach_memory_log(session: &mut Session) {
     ));
 }
 
+/// Expects the outer `Arc<dyn Any>` to wrap `Arc<dyn SessionAppendSink>`;
+/// storing a concrete `Arc<T>` makes `downcast_ref` return `None`.
 fn sink(session: &Session) -> Option<&Arc<dyn SessionAppendSink>> {
     session
         .runtime
