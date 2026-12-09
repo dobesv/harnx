@@ -4307,7 +4307,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "path-absolutize",
  "pretty_assertions",
- "process-wrap 10.0.2",
+ "process-wrap",
  "rand 0.10.4",
  "ratatui",
  "ratatui-textarea",
@@ -4367,7 +4367,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "parking_lot 0.13.0",
- "process-wrap 10.0.2",
+ "process-wrap",
  "reqwest",
  "serde",
  "serde_json",
@@ -4397,7 +4397,7 @@ dependencies = [
  "harnx-toolset",
  "harnx-toolset-server",
  "parking_lot 0.13.0",
- "process-wrap 10.0.2",
+ "process-wrap",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4477,7 +4477,7 @@ dependencies = [
  "libc",
  "log",
  "minijinja",
- "process-wrap 10.0.2",
+ "process-wrap",
  "regex",
  "reqwest",
  "rmcp",
@@ -8536,20 +8536,6 @@ dependencies = [
 
 [[package]]
 name = "process-wrap"
-version = "10.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
-dependencies = [
- "futures",
- "indexmap 2.14.2",
- "nix 0.31.3",
- "tokio",
- "tracing",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "process-wrap"
 version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
@@ -9406,7 +9392,7 @@ dependencies = [
  "pastey",
  "percent-encoding",
  "pin-project-lite",
- "process-wrap 11.0.0",
+ "process-wrap",
  "rand 0.10.4",
  "reqwest",
  "rmcp-macros",
