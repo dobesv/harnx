@@ -54,8 +54,8 @@ impl NatsSession {
                 let entry = SessionLogEntry::cancel_request(
                     request.cancellation_id.clone(), request.requested_by.clone(),
                 );
-                let accepted = match log.try_append_fenced(&entry, tail, &request.cancellation_id).await? {
-                    Some(sequence) => Some(sequence),
+                let accepted = match cut.try_append(&log, &entry, Some(tail), &request.cancellation_id).await? {
+                    appended @ Some(_) => appended,
                     None => {
                         let newer = cut.durable_observer().capture_cut().await?;
                         let own_receipt = window.advance(&newer, tail, &request.cancellation_id).await?;

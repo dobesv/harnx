@@ -202,9 +202,11 @@ impl NatsSessionLog {
         }
     }
 
-    /// Same tail CAS without materializing a conflict suffix. Observer callers
-    /// must validate their pinned bounded view before deciding whether to retry.
-    pub(crate) async fn try_append_fenced(
+    /// [`Self::append_fenced`] without loading the entries after
+    /// `expected_tail` on a conflict: `Ok(None)` instead. It appends wherever
+    /// the session's record points now; a writer that decides from an
+    /// observer cut uses [`ObserverCut::try_append`].
+    async fn try_append_fenced(
         &self,
         entry: &SessionLogEntry,
         expected_tail: u64,

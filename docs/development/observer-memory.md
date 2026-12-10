@@ -1,8 +1,11 @@
 # HTTP observer memory
 
 Attach and follow stream the existing snapshot protocol without retaining a
-second full transcript in each observer. Wake-up `/events` subscriptions read
-metadata and advisories without fetching transcript payloads. Standalone
+second full transcript in each observer. A wake-up `/events` subscription
+reads advisories and the session's metadata record. Attaching to a cohort
+session reads its newest entry once, to bound the cut; the identity checks on
+the subscription's ticker and on advisory intake read only the record, plus
+one stream info request for a legacy session. Standalone
 `session/get`, `session/history`, legacy history GET and attachment endpoints
 remain on-demand materialized APIs outside this resource claim. Worker execution
 Sessions, CLI and TUI loading are unchanged.
@@ -64,8 +67,10 @@ layouts (`cohort_window_admitting` for cohort pages), so descriptor and payload
 bounds above are unchanged. Every cut re-reads the metadata record before and
 after it reads the log; a different incarnation, a closed or moved location,
 or a switch between layouts fails as `ObserverIdentityLost`, and a cohort
-entry carrying another incarnation's message ID fails the read. Advisory
-intake refreshes identity from the record only; it doesn't read a cohort tail.
+entry carrying another incarnation's message ID fails the read. The identity
+checks on advisory intake and on the `/events` ticker read only the record,
+never a cohort tail, so an `/events` subscription reads a cohort session's
+newest entry once, when it attaches.
 
 The paired measurements below were taken on legacy-layout sessions before the
 cohort layout landed. Cohort sessions haven't been measured separately.

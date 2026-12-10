@@ -120,7 +120,7 @@ async fn stop_through_gate(
 async fn cohort_session_stop_retries_behind_a_new_user_row() {
     let (outcome, entries, fired, _neighbor, _server) =
         stop_through_gate("cohort-stop-queued", |log, _| {
-            vec![Injection {
+            vec![Injection::Append {
                 log: log.clone(),
                 entry: message("queued", MessageRole::User, "queued input"),
                 advances_tail: true,
@@ -137,7 +137,7 @@ async fn cohort_session_stop_retries_behind_a_new_user_row() {
 async fn cohort_session_stop_folds_a_terminal_that_lands_behind_it_as_idle() {
     let (outcome, entries, fired, _neighbor, _server) =
         stop_through_gate("cohort-stop-landed-terminal", |log, _| {
-            vec![Injection {
+            vec![Injection::Append {
                 log: log.clone(),
                 entry: terminal(1),
                 advances_tail: true,
@@ -153,7 +153,7 @@ async fn cohort_session_stop_folds_a_terminal_that_lands_behind_it_as_idle() {
 async fn cohort_session_stop_recognizes_a_cancel_that_landed_behind_it() {
     let (outcome, entries, _fired, _neighbor, _server) =
         stop_through_gate("cohort-stop-landed-cancel", |log, _| {
-            vec![Injection {
+            vec![Injection::Append {
                 log: log.clone(),
                 entry: SessionLogEntry::cancel_request(
                     "other-stop".into(),
@@ -174,7 +174,7 @@ async fn cohort_session_stop_recognizes_a_cancel_that_landed_behind_it() {
 async fn cohort_session_stop_is_not_delayed_by_a_neighbor_append() {
     let (outcome, entries, fired, neighbor, _server) =
         stop_through_gate("cohort-stop-neighbor-race", |_, neighbor| {
-            vec![Injection {
+            vec![Injection::Append {
                 log: neighbor.clone(),
                 entry: message("n", MessageRole::User, "next door"),
                 advances_tail: false,
@@ -263,7 +263,7 @@ async fn cohort_prompt_stop_recognizes_its_own_lost_acknowledgement() {
         location,
         1,
         vec![
-            Injection {
+            Injection::Append {
                 log: log.clone(),
                 entry: SessionLogEntry::cancel_request(
                     format!("prompt-stop:{prompt}"),
@@ -271,7 +271,7 @@ async fn cohort_prompt_stop_recognizes_its_own_lost_acknowledgement() {
                 ),
                 advances_tail: true,
             },
-            Injection {
+            Injection::Append {
                 log: neighbor.clone(),
                 entry: message("n", MessageRole::User, "next door"),
                 advances_tail: false,
