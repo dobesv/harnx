@@ -129,9 +129,11 @@ fn assert_compacted_request(suffix: Vec<SessionLogEntry>, prompt: &str) {
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        entries.len(),
         "completed prior work".into(),
         keep_plan
-    ));
+    )
+    .unwrap());
     let client = MockClient::builder().build();
     let mut expected = vec![];
     if !prompt.is_empty() {
@@ -205,9 +207,11 @@ fn prepare_completion_data_keeps_logged_user_once_with_queued_and_transient_inpu
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        entries.len(),
         "done work".into(),
         keep_plan
-    ));
+    )
+    .unwrap());
     let client = MockClient::builder().build();
     for reloaded in [false, true] {
         if reloaded {
@@ -392,7 +396,7 @@ fn session_with_middle_output(output: Value) -> (GlobalConfig, Arc<CaptureLog>) 
 
 fn split_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
     let (config, log) = session_with_large_middle();
-    let (id, plan, expected) = {
+    let (id, expected_tail, plan, expected) = {
         let guard = config.read();
         let sess = guard.session.as_ref().unwrap();
         let budget = sess.model().messages_tokens(&sess.messages[4..])
@@ -414,14 +418,16 @@ fn split_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
             sess.messages[4].clone(),
             sess.messages[5].clone(),
         ];
-        (sess.id.clone(), plan, expected)
+        (sess.id.clone(), sess.next_seq(), plan, expected)
     };
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        expected_tail,
         "completed prior work".into(),
         plan
-    ));
+    )
+    .unwrap());
     assert_eq!(
         view(&config.read().session.as_ref().unwrap().messages),
         view(&expected)
@@ -648,7 +654,7 @@ async fn compaction_summarizer_receives_only_complement_of_prompt_and_tail() {
 
 fn reply_only_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
     let (config, log) = setup(&tool_suffix(), "");
-    let (id, plan) = {
+    let (id, expected_tail, plan) = {
         let guard = config.read();
         let sess = guard.session.as_ref().unwrap();
         let budget = sess.model().messages_tokens(&sess.messages[..1])
@@ -664,14 +670,16 @@ fn reply_only_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
             180_000,
         );
         assert_eq!(plan.kept_indices(sess.messages.len()), vec![0, 2]);
-        (sess.id.clone(), plan)
+        (sess.id.clone(), sess.next_seq(), plan)
     };
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        expected_tail,
         "middle summarized".into(),
         plan
-    ));
+    )
+    .unwrap());
     (config, log)
 }
 
@@ -739,6 +747,7 @@ fn injected_durable_messages_survive_compaction_with_identity() {
         .expect("injection pushed into memory");
     assert_eq!(pushed.id.as_deref(), Some("late-1"));
     assert_eq!(pushed.log_seq, Some(3));
+    assert_eq!(session.next_seq(), 3, "snapshot includes the injected row");
 
     let relogged = compact_before_second_message(&mut session, &log);
     let late_rows: Vec<&SessionLogEntry> = relogged

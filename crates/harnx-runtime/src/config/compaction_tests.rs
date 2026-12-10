@@ -359,8 +359,14 @@ async fn test_apply_compaction_summary_skips_swapped_session() {
     swapped_session.id = "swapped-session".to_string();
     config.write().session = Some(swapped_session);
 
-    let applied =
-        Config::apply_compaction_summary(&config, &original_id, "summary".to_string(), keep_plan);
+    let applied = Config::apply_compaction_summary(
+        &config,
+        &original_id,
+        original_session.next_seq(),
+        "summary".to_string(),
+        keep_plan,
+    )
+    .unwrap();
 
     let guard = config.read();
     let active = guard.session.as_ref().unwrap();

@@ -303,6 +303,59 @@ fn holds_call(entry: &SessionLogEntry, id: &str) -> bool {
     }
 }
 
+const INJECTED_PROMPT: &str = "queued-after-compact-call";
+
+fn inject_prompt_after_compact(log: NatsSessionLog) -> harnx_runtime::agent_loop::OnToolRoundFn {
+    Arc::new(move |input, results| {
+        let log = log.clone();
+        Box::pin(async move {
+            if results
+                .iter()
+                .any(|result| result.call.id.as_deref() == Some("compact-1"))
+            {
+                let content = MessageContent::Text("One more thing to time".into());
+                let seq = log
+                    .append_event_async(&SessionLogEntry::Message {
+                        id: Some(INJECTED_PROMPT.into()),
+                        role: MessageRole::User,
+                        content: content.clone(),
+                        timestamp: None,
+                        fence_token: None,
+                    })
+                    .await?;
+                input.skip_user_log_append = true;
+                input.set_injected_user_messages(vec![Message::new(MessageRole::User, content)
+                    .with_id(INJECTED_PROMPT)
+                    .with_log_seq(usize::try_from(seq)?)]);
+            }
+            Ok(())
+        })
+    })
+}
+
+fn assert_agent_compaction_request(requests: &Requests) {
+    // The request after compaction carries the compact round followed by the
+    // prompt that arrived after the round's results were logged.
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let next = &requests[3];
+    let text: Vec<String> = next.iter().map(|m| m.content.to_text()).collect();
+    assert!(!text.iter().any(|t| t.contains("round ")), "{text:#?}");
+    assert_eq!(next.last().unwrap().id.as_deref(), Some(INJECTED_PROMPT));
+    assert_eq!(
+        next.iter()
+            .filter(|m| m.id.as_deref() == Some(INJECTED_PROMPT))
+            .count(),
+        1
+    );
+    let Some(MessageContent::ToolCalls(last)) = next.iter().rev().nth(1).map(|m| &m.content) else {
+        panic!("the compact round precedes the injected prompt: {next:#?}");
+    };
+    assert_eq!(last.tool_results.len(), 1);
+    assert_eq!(last.tool_results[0].call.id.as_deref(), Some("compact-1"));
+    assert_eq!(last.tool_results[0].call.arguments["notes"], COMPACT_NOTES);
+}
+
 /// The compact tool through the real provider stack on a broker log: the
 /// call's results are durable before `Compress`, the compact round is
 /// re-logged after it, and replaying the log rebuilds the session the turn
@@ -318,6 +371,7 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
     let requests = Requests::default();
     let mut ctx = harness.loop_context();
     ctx.call_fn = Some(compacting_model(&requests));
+    ctx.on_tool_round = Some(inject_prompt_after_compact(harness.log()));
     let events = Arc::new(Events::default());
     let result = harnx_core::sink::with_agent_event_sink(
         events.clone(),
@@ -327,19 +381,7 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
     assert!(matches!(result, LoopResult::Completed));
     assert_single_compaction(&events);
 
-    // The request after the compaction: the archived reads are gone and the
-    // compact round closes it.
-    let requests = requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    let next = &requests[3];
-    let text: Vec<String> = next.iter().map(|m| m.content.to_text()).collect();
-    assert!(!text.iter().any(|t| t.contains("round ")), "{text:#?}");
-    let MessageContent::ToolCalls(last) = &next.last().unwrap().content else {
-        panic!("the request ends with the compact round: {next:#?}");
-    };
-    assert_eq!(last.tool_results.len(), 1);
-    assert_eq!(last.tool_results[0].call.id.as_deref(), Some("compact-1"));
-    assert_eq!(last.tool_results[0].call.arguments["notes"], COMPACT_NOTES);
+    assert_agent_compaction_request(&requests);
 
     // Durable order: ToolResults → Compress → re-logged prompt and round.
     let entries = harness.log().load_events_async().await?;
@@ -385,6 +427,14 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
 
     // Replay rebuilds the transcript the turn ended with.
     let replayed = harnx_runtime::nats_session_log::load_session_from_entries(&entries, "replay")?;
+    assert_eq!(
+        replayed
+            .messages
+            .iter()
+            .filter(|m| m.id.as_deref() == Some(INJECTED_PROMPT))
+            .count(),
+        1
+    );
     let shape = |messages: &[Message]| -> Vec<(MessageRole, serde_json::Value)> {
         messages
             .iter()

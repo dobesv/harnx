@@ -71,8 +71,6 @@ pub(super) struct SessionTurn {
     /// Pending manual compaction request detected on activation or mid-turn.
     /// Stores the compaction_id from the CompactRequest that needs resolution.
     pub pending_compaction: Arc<Mutex<Option<String>>>,
-    /// Cached entries from prepare_turn() for reuse in execute_manual_compaction().
-    pub(super) prepare_turn_entries: Option<Vec<(u64, harnx_core::session::SessionLogEntry)>>,
     pub agent_setup: Result<()>,
 }
 
@@ -316,17 +314,12 @@ impl SessionTurn {
     }
 
     async fn prepare_turn(&mut self) -> Result<bool> {
-        // Store entries for reuse in execute_manual_compaction() to avoid duplicate leader read.
-        self.prepare_turn_entries = Some(self.backend.load_events_latest_async().await?);
-        let entries = self
-            .prepare_turn_entries
-            .as_ref()
-            .expect("entries just stored");
+        let entries = self.backend.load_events_latest_async().await?;
         // Repair attention bumps lost after their durable transcript append.
-        self.backend.reconcile_attention_from_log(entries).await?;
+        self.backend.reconcile_attention_from_log(&entries).await?;
 
         // Check for pending manual compaction and record it for execution.
-        if let Some(compaction_id) = super::agent_loop::derive_pending_compaction(entries) {
+        if let Some(compaction_id) = super::agent_loop::derive_pending_compaction(&entries) {
             log::info!(
                 "prepare_turn detected pending compaction: session_id={} compaction_id={compaction_id}",
                 self.activation.session_id
@@ -334,7 +327,7 @@ impl SessionTurn {
             *self.pending_compaction.lock() = Some(compaction_id);
         }
 
-        let pending_hitl = super::agent_loop::derive_pending_hitl_approvals(entries)?;
+        let pending_hitl = super::agent_loop::derive_pending_hitl_approvals(&entries)?;
         if pending_hitl.is_empty() {
             return Ok(true);
         }
@@ -551,7 +544,7 @@ impl SessionTurn {
                 return Ok(());
             }
 
-            self.execute_manual_compaction().await?;
+            self.execute_manual_compaction(&entries).await?;
         }
         Ok(())
     }
@@ -587,7 +580,10 @@ impl SessionTurn {
     /// SAFETY: This is only called after `record_turn_end` completes (turn boundary)
     /// or when `next_turn_input` returns None (idle session with no orphan tool calls
     /// or pending HITL approvals). Both cases guarantee no pending tool round state.
-    async fn execute_manual_compaction(&self) -> Result<()> {
+    async fn execute_manual_compaction(
+        &self,
+        entries: &[(u64, harnx_core::session::SessionLogEntry)],
+    ) -> Result<()> {
         let compaction_id = match self.pending_compaction.lock().take() {
             Some(id) => id,
             None => return Ok(()),
@@ -606,16 +602,10 @@ impl SessionTurn {
             self.activation.session_id
         );
 
-        if let Some(outcome) = self.cached_compaction_outcome(&compaction_id) {
+        if let Some(outcome) = detect_already_compacted(entries, &compaction_id) {
             self.emit_and_record_result(&compaction_id, outcome).await?;
             return Ok(());
         }
-
-        let entries = match &self.prepare_turn_entries {
-            Some(entries) => entries.clone(),
-            None => self.backend.load_events_latest_async().await?,
-        };
-        self.hydrate_session_from_entries(&entries).await?;
 
         if self.session_is_compacting() {
             return self.resolve_coalesced_compaction(&compaction_id).await;
@@ -627,15 +617,6 @@ impl SessionTurn {
             self.activation.session_id
         );
         Ok(())
-    }
-
-    fn cached_compaction_outcome(
-        &self,
-        compaction_id: &str,
-    ) -> Option<harnx_core::session::CompactOutcome> {
-        self.prepare_turn_entries
-            .as_deref()
-            .and_then(|entries| detect_already_compacted(entries, compaction_id))
     }
 
     fn session_is_compacting(&self) -> bool {
@@ -663,7 +644,7 @@ impl SessionTurn {
             "manual compaction: auto compaction finished but no Compress found, running manually: session_id={}",
             self.activation.session_id
         );
-        self.run_compaction_with_id(compaction_id, entries).await
+        self.run_compaction_with_id(compaction_id, &entries).await
     }
 
     async fn prepare_compaction_run(
@@ -692,9 +673,9 @@ impl SessionTurn {
     async fn run_compaction_with_id(
         &self,
         compaction_id: &str,
-        entries: Vec<(u64, harnx_core::session::SessionLogEntry)>,
+        entries: &[(u64, harnx_core::session::SessionLogEntry)],
     ) -> Result<()> {
-        self.prepare_compaction_run(compaction_id, &entries).await?;
+        self.prepare_compaction_run(compaction_id, entries).await?;
         let result = crate::config::Config::compact_session(&self.per_session).await;
         self.clear_compacting();
 
@@ -785,19 +766,12 @@ pub(crate) fn detect_already_compacted(
 }
 
 impl SessionTurn {
-    /// Hydrate per_session.session from log entries if not already set.
+    /// Load the transcript and tail together for manual compaction. The
+    /// previous turn's session can be missing queued prompts and control rows.
     async fn hydrate_session_from_entries(
         &self,
         entries: &[(u64, harnx_core::session::SessionLogEntry)],
     ) -> Result<()> {
-        // Check if session is already hydrated
-        {
-            let guard = self.per_session.read();
-            if guard.session.is_some() {
-                return Ok(());
-            }
-        }
-
         // Get metadata store from backend - use public accessor
         let store = self
             .backend
@@ -828,12 +802,9 @@ impl SessionTurn {
             metadata.metadata.title.last_updated_tokens
         };
 
-        // Replay entries into session - entries are already (u64, SessionLogEntry)
-        let entries_vec: Vec<(u64, harnx_core::session::SessionLogEntry)> = entries.to_vec();
-
         let session =
             crate::nats_session_log::load_session_from_entries_with_metadata_preserving_pending(
-                &entries_vec,
+                entries,
                 &self.activation.session_id,
                 session,
             )?;

@@ -184,9 +184,11 @@ fn compaction_appends_without_the_config_lock() {
     assert!(Config::apply_compaction_summary(
         &config,
         &session_id,
+        0,
         "summary".to_string(),
         keep_plan
-    ));
+    )
+    .unwrap());
 
     sink.assert_called_without_lock("append");
     let entries = sink.entries.lock().unwrap().clone();

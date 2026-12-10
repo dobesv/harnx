@@ -20,6 +20,16 @@ pub trait SessionAppendSink: Send + Sync + Any {
     /// Append an entry and return its one-based durable sequence number.
     fn append(&self, entry: &SessionLogEntry) -> Result<u64>;
 
+    /// Append a compaction marker at the tail captured with its snapshot.
+    /// Sinks with independent writers must reject a stale tail atomically.
+    fn append_compaction_marker(
+        &self,
+        entry: &SessionLogEntry,
+        _expected_tail: u64,
+    ) -> Result<u64> {
+        self.append(entry)
+    }
+
     /// Durable middleware support is available only from a lease-owning NATS sink.
     fn interaction_session(
         &self,

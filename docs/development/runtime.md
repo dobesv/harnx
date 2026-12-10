@@ -349,7 +349,7 @@ for the precedent (PR #1448).
 
 ### Compaction snapshots during streaming
 
-Mid-turn compaction fires once per tool round, before preparing the next model request (`agent_loop/compaction.rs`). It never fires for fresh user input or sessionless inputs. The timing matters: compacting after input preparation would invalidate `session_input_start`, which the next request's cursor depends on.
+Mid-turn compaction fires once per tool round (`agent_loop/compaction.rs`). It skips fresh user input and sessionless inputs. The runtime normally compacts before preparing the next model request. It prepares already-durable injected prompts first so the compaction snapshot covers those rows, then preserves the prepared suffix and rebases `session_input_start` before building the request.
 
 Preflight compaction is best-effort: after a summarizer failure, keep the failed lifecycle event and attempt the uncompacted request. `check_generation("compaction-failed")` checks both the abort signal and the run-context deadline before continuing; retain the after-compaction check too. Failed summary generation leaves history unchanged, and `CompactionFlight::drop` clears the single-flight flag. Provider-overflow recovery remains strict, even after a failed preflight attempt.
 

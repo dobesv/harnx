@@ -1094,13 +1094,22 @@ impl Config {
     }
 
     pub fn before_chat_completion(&mut self, input: &mut Input) -> Result<()> {
+        self.prepare_session_input(input)?;
+        self.record_model_input(input);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_session_input(&mut self, input: &mut Input) -> Result<()> {
         if !self.dry_run && input.with_session() {
             if let Some(session) = self.session.as_mut() {
                 session::prepare_input(session, input)?;
             }
         }
-        self.last_message = Some(LastMessage::new(input.clone(), String::new()));
         Ok(())
+    }
+
+    pub(crate) fn record_model_input(&mut self, input: &Input) {
+        self.last_message = Some(LastMessage::new(input.clone(), String::new()));
     }
 
     /// Record token usage without saving any new message — the

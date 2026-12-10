@@ -315,9 +315,34 @@ pub struct NatsSessionLogBackend {
     metadata_store: Option<crate::nats_session_metadata::SessionMetadataStore>,
 }
 
+fn append_compaction_marker_blocking(
+    backend: &NatsSessionLogBackend,
+    entry: &harnx_core::session::SessionLogEntry,
+    expected_tail: u64,
+    lease: Option<&Arc<NatsSessionLease>>,
+) -> Result<u64> {
+    let backend = backend.clone();
+    let entry = entry.clone();
+    let lease = lease.cloned();
+    block_on_io(async move {
+        backend
+            .append_event_at_tail(&entry, expected_tail, lease.as_deref())
+            .await?
+            .context("session log changed while preparing compaction")
+    })
+}
+
 impl crate::config::session::SessionAppendSink for NatsSessionLogBackend {
     fn append(&self, entry: &harnx_core::session::SessionLogEntry) -> Result<u64> {
         self.append_event_blocking(entry)
+    }
+
+    fn append_compaction_marker(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        expected_tail: u64,
+    ) -> Result<u64> {
+        append_compaction_marker_blocking(self, entry, expected_tail, None)
     }
 
     fn failure_is_fatal(&self) -> bool {
@@ -422,11 +447,7 @@ impl FencedSessionLogSink {
     ) -> Result<Option<u64>> {
         let fenced = self.fenced_entry(entry);
         self.backend
-            .append_event_with_expected_last_sequence_and_lease(
-                &fenced,
-                expected_last_sequence,
-                &self.lease,
-            )
+            .append_event_at_tail(&fenced, expected_last_sequence, Some(&self.lease))
             .await
     }
 
@@ -464,6 +485,14 @@ impl crate::config::session::SessionAppendSink for FencedSessionLogSink {
         let fenced = self.fenced_entry(entry);
         self.backend
             .append_event_blocking_with_lease(&fenced, Some(&self.lease))
+    }
+
+    fn append_compaction_marker(
+        &self,
+        entry: &harnx_core::session::SessionLogEntry,
+        expected_tail: u64,
+    ) -> Result<u64> {
+        append_compaction_marker_blocking(&self.backend, entry, expected_tail, Some(&self.lease))
     }
 
     fn failure_is_fatal(&self) -> bool {
@@ -787,11 +816,12 @@ impl NatsSessionLogBackend {
         self.append_unfenced_entry(&log, entry).await
     }
 
-    pub(crate) async fn append_event_with_expected_last_sequence_and_lease(
+    /// Append against a fixed tail. `None` means another writer was first.
+    pub(crate) async fn append_event_at_tail(
         &self,
         entry: &harnx_core::session::SessionLogEntry,
-        expected_last_sequence: u64,
-        lease: &NatsSessionLease,
+        expected_tail: u64,
+        lease: Option<&NatsSessionLease>,
     ) -> Result<Option<u64>> {
         let entry = self.bounded_entry(entry).await?;
         let log = crate::nats_session_log::NatsSessionLog::new_with_replicas(
@@ -799,18 +829,12 @@ impl NatsSessionLogBackend {
             self.session_id.clone(),
             self.replicas,
         );
-        self.ensure_lease_held(lease, &entry)?;
-        let seq = match log
-            .append_fenced(
-                &entry,
-                expected_last_sequence,
-                &uuid::Uuid::new_v4().to_string(),
-            )
-            .await?
-        {
-            crate::nats_session_log::FencedAppend::Appended(seq) => Some(seq),
-            crate::nats_session_log::FencedAppend::Conflict { .. } => None,
-        };
+        if let Some(lease) = lease {
+            self.ensure_lease_held(lease, &entry)?;
+        }
+        let seq = log
+            .try_append_fenced(&entry, expected_tail, &uuid::Uuid::new_v4().to_string())
+            .await?;
         if let Some(seq) = seq {
             self.observe_append(seq);
         }
