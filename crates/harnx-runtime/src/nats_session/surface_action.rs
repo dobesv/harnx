@@ -286,28 +286,29 @@ impl NatsSession {
                 self.storage_key.clone(),
                 self.attachment_replicas,
             );
-            if let Some(cut) = &read.cut {
-                cut.validate().await?;
-            }
-            let expected_tail = read.tail;
-            match log
-                .append_fenced(&entry, expected_tail, &uuid::Uuid::new_v4().to_string())
-                .await?
-            {
-                FencedAppend::Appended(_) => {
-                    if declaration.visibility == SurfaceVisibility::Turn {
-                        self.deliver_turn_text_once(&text).await?;
-                    }
-                    return Ok(SurfaceActionOutcome::Applied);
+            let id = uuid::Uuid::new_v4().to_string();
+            let appended = match &read.cut {
+                Some(cut) => {
+                    cut.validate().await?;
+                    cut.try_append(&log, &entry, Some(read.tail), &id)
+                        .await?
+                        .is_some()
                 }
-                // The tail moved: reload and revalidate — a racing client
-                // may have recorded this action first. The tool never
-                // re-runs; its summary survives the loop.
-                FencedAppend::Conflict { .. } => {
-                    tokio::time::sleep(surfaces::APPEND_CONFLICT_RETRY_DELAY).await;
-                    continue;
+                None => matches!(
+                    log.append_fenced(&entry, read.tail, &id).await?,
+                    FencedAppend::Appended(_)
+                ),
+            };
+            if appended {
+                if declaration.visibility == SurfaceVisibility::Turn {
+                    self.deliver_turn_text_once(&text).await?;
                 }
+                return Ok(SurfaceActionOutcome::Applied);
             }
+            // The tail moved: reload and revalidate — a racing client may
+            // have recorded this action first. The tool never re-runs; its
+            // summary survives the loop.
+            tokio::time::sleep(surfaces::APPEND_CONFLICT_RETRY_DELAY).await;
         }
         anyhow::bail!("surface action append lost every CAS race; nothing was recorded");
     }

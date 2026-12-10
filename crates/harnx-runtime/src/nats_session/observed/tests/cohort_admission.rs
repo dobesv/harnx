@@ -73,17 +73,17 @@ async fn cohort_admission_lands_once_behind_competing_session_and_neighbor_appen
         location,
         2,
         vec![
-            Injection {
+            Injection::Append {
                 log: log.clone(),
                 entry: message("c1", MessageRole::Assistant, "competitor one"),
                 advances_tail: true,
             },
-            Injection {
+            Injection::Append {
                 log: neighbor.clone(),
                 entry: message("n1", MessageRole::User, "next door"),
                 advances_tail: false,
             },
-            Injection {
+            Injection::Append {
                 log: log.clone(),
                 entry: message("c2", MessageRole::Assistant, "competitor two"),
                 advances_tail: true,

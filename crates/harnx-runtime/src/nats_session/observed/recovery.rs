@@ -1,7 +1,7 @@
 use crate::nats_session::NatsSession;
 use crate::nats_session_log::NatsSessionLog;
 use crate::nats_session_metadata::AdmissionView;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use harnx_core::session::SessionLogEntry;
 use std::sync::Arc;
 
@@ -82,14 +82,14 @@ impl NatsSession {
                         &session.storage_key,
                         session.attachment_replicas,
                     );
-                    log.append_event_with_message_id_async(
-                        &SessionLogEntry::compact_request(
-                            id.to_owned(),
-                            Some("admission recovery".into()),
-                        ),
-                        id,
-                    )
-                    .await?
+                    let entry = SessionLogEntry::compact_request(
+                        id.to_owned(),
+                        Some("admission recovery".into()),
+                    );
+                    plan.cut()
+                        .try_append(&log, &entry, None, id)
+                        .await?
+                        .context("unfenced compaction request reported a tail conflict")?
                 }
             };
             session

@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::nats_session::cohort_layout_support::{
-    cohort_session_with_log, location_of_session, neighbor_of, re_create,
+    cohort_session_with_log, location_of_session, neighbor_of, re_create, session_metadata,
+    Injection, TailGate,
 };
 
 async fn cohort_fixture(
@@ -290,6 +291,50 @@ async fn cohort_observed_compaction_refuses_a_new_incarnation() {
             .await
             .is_err(),
         "nothing was written to the new incarnation"
+    );
+    announcements.assert_quiet(&session).await;
+}
+
+/// The session is deleted and created again, with as many entries as the
+/// old one had, after the writer's last validation and before its publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_observed_compaction_refuses_a_session_created_again_mid_append() {
+    let (_server, mut session, log, _neighbor) =
+        cohort_fixture("cohort-compact-recreated-mid-append").await;
+    let tail = log.load_events_latest_async().await.unwrap().len() as u64;
+    let mut announcements = Announcements::subscribe(&session).await;
+    let old = location_of_session(&session).await;
+    // The gate fires on the append's own read of entry `tail`: the
+    // session's pinned reads go to the broker without it.
+    let re_creation = Injection::ReCreate {
+        metadata: session_metadata(&session).await,
+        entries: tail,
+    };
+    let gate = TailGate::start(&mut session, old.clone(), tail, vec![re_creation]).await;
+
+    let result = session.request_compaction(Some("web".into())).await;
+    assert_eq!(gate.fired(), 1, "the session was created again mid-append");
+    assert_incarnation_refused(result);
+
+    let new = location_of_session(&session).await;
+    assert_ne!(new.incarnation, old.incarnation);
+    let stream = session.jetstream.get_stream(&new.stream).await.unwrap();
+    let last = stream
+        .get_last_raw_message_by_subject(&new.entries_filter())
+        .await
+        .unwrap();
+    assert_eq!(
+        last.subject.as_str(),
+        new.entry_subject(tail),
+        "the new incarnation holds only the entries its creator stored"
+    );
+    let old_stream = session.jetstream.get_stream(&old.stream).await.unwrap();
+    assert!(
+        old_stream
+            .get_last_raw_message_by_subject(&old.entries_filter())
+            .await
+            .is_err(),
+        "nothing was written to the purged old prefix"
     );
     announcements.assert_quiet(&session).await;
 }

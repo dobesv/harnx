@@ -475,6 +475,20 @@ Missed durable controls recover at existing attach/Finished-with-base hydration
 points, or on reattach after a nonhydrated error. Historical text never becomes
 ordinary live deltas.
 
+A writer that decides from an observer cut (admission, interrupts, surface
+actions, compaction requests) appends with `ObserverCut::try_append`, which
+fails with `ObserverIdentityLost` once the log the cut pinned is no longer the
+session's. For a cohort session it writes only to the log the cut pinned. For
+a legacy session it refuses a stream that was deleted or created again, and
+creates no stream for a session already deleted. Its checks and its publish
+are separate requests, so a legacy session deleted, or deleted and created
+again, between them still receives the entry; `try_append`'s identity check
+after the append reports that as a refusal, so the writer does not act on it.
+The refusal is any `ObserverIdentityLost` variant, so match on the type.
+`NatsSessionLog`'s own appends go wherever the session's record points now, so
+after the session is deleted and created again they would put a decision made
+from the old log into the new one.
+
 See [observer memory](observer-memory.md) for measured costs, queue ownership,
 remaining count-bounded transport exposure and reproduction commands. The
 materialized CLI/TUI recipe above and standalone history API contracts remain

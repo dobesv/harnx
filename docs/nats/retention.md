@@ -301,14 +301,22 @@ so while any `SESSIONS_` stream:
 - has a cohort's name and subjects but other settings;
 - is not a cohort's by name or subjects, yet has a subject that reaches the
   session logs' (one that starts with `slog`, `*` or `>`);
-- holds messages under no entry 1; or
+- lists no prefix's entry 1 but holds messages;
+- lists no prefix's entry 1 and can't be read again to see whether it holds
+  messages; or
 - lists a first-entry subject that is counted as unmapped.
 
-While any such stream exists, the pass keeps every prefix whose key has no
-record, in every stream. It counts each one as `kept_unlisted` and logs one
-warning; created-again prefixes are still purged. A `SESSIONS_` stream whose
-subjects are all elsewhere, such as `handmade.>`, holds no session log and
-keeps nothing back.
+The pass does not look for entries under no entry 1 in a stream that lists
+other prefixes: that would take a listing of every entry.
+
+While any such stream exists, the pass purges no prefix whose key has no
+record, in any stream, and logs one warning; created-again prefixes are still
+purged. `kept_unlisted` counts the idle candidates the pass reached and kept
+for this reason. A prefix written within the window is not a candidate, and
+one past the batch limit is counted as `deferred`, so the counter is not a
+count of every prefix with no record. A `SESSIONS_` stream whose subjects are
+all elsewhere, such as `handmade.>`, holds no session log and keeps nothing
+back.
 
 The cohort sweep works on the `SESSIONS_` streams that the `SESSION_` sweep's
 stream listing returned, so a cluster with no `SESSIONS_` stream gets the

@@ -54,11 +54,16 @@ impl NatsSession {
                 return Ok(skip);
             }
             plan.cut().validate().await?;
-            if let Some(sequence) = log
-                .try_append_fenced(&entry, plan.cut().upper_sequence(), &request.compaction_id)
+            if let Some(sequence) = plan
+                .cut()
+                .try_append(
+                    &log,
+                    &entry,
+                    Some(plan.cut().upper_sequence()),
+                    &request.compaction_id,
+                )
                 .await?
             {
-                plan.cut().validate().await?;
                 announce_compaction(
                     &self.jetstream,
                     &self.client,

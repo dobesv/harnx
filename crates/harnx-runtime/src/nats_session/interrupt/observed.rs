@@ -50,7 +50,7 @@ impl NatsSession {
                 let tail = plan.cut().upper_sequence().max(prompt_seq);
                 plan.cut().validate().await?;
                 let entry = SessionLogEntry::cancel_request(request.cancellation_id.clone(), request.requested_by.clone());
-                if let Some(cancel_seq) = log.try_append_fenced(&entry, tail, &request.cancellation_id).await? {
+                if let Some(cancel_seq) = plan.cut().try_append(&log, &entry, Some(tail), &request.cancellation_id).await? {
                     announce(&self.jetstream, &self.client, &self.config.activation_route, Accepted::new(&request, cancel_seq), false);
                     return Ok(InterruptOutcome::Accepted { cancel_seq });
                 }

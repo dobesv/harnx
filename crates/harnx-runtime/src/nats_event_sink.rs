@@ -1154,6 +1154,10 @@ mod tests {
 #[path = "nats_event_sink/isolation_tests.rs"]
 mod isolation_tests;
 
+#[cfg(test)]
+#[path = "nats_event_sink/observer_tests.rs"]
+mod observer_tests;
+
 fn try_buffered_advisory(
     pending: &mut Option<AdvisoryEnvelope>,
     subscriber: &mut async_nats::Subscriber,

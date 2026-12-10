@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 
-/// Advisory subscription plus a fixed, payload-free initial cut. Neither this
-/// attachment nor its periodic identity checks fetch transcript payloads.
+/// Advisory subscription plus a fixed initial cut. Attaching to a cohort
+/// session reads its newest entry once, to bound the cut; identity checks
+/// after that read no entries.
 ///
 /// async-nats's existing count-bounded subscription remains unchanged. This is
 /// not a byte-bounded broker queue or a promise of lossless transient delivery.
@@ -93,6 +94,12 @@ impl SessionObserver {
     /// Callers own discovery cursors separately from ordered output authority.
     pub async fn capture_cut(&mut self) -> Result<ObserverCut> {
         self.reader.capture_cut().await
+    }
+
+    /// Recheck the session's identity, adopting a log first seen absent,
+    /// without reading any entry and without changing the initial cut.
+    pub async fn refresh_identity(&mut self) -> Result<()> {
+        self.reader.refresh_identity().await
     }
 
     pub async fn validate(&self) -> Result<()> {
