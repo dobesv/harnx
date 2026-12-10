@@ -23,9 +23,15 @@ Judge the remedy as well as the finding. Prefer a smaller change, reuse or delet
 the required behavior; an added abstraction, fallback, test or doc section needs a concrete
 purpose. Don't demand speculative extensibility or unrelated cleanup. For a simplification or
 removal, check what remains responsible for the behavior and weigh compatibility, migration,
-isolation and upkeep; fewer lines alone isn't a benefit. Judges keep well-supported cost and
-maintainability improvements without a production defect, categorized as Suggestion or
-Non-blocking issue. Architecture preferences and optional requirement relaxations are not
-Blockers. Never silently weaken an explicit requirement: state the change, its source, the
-benefit and the lost guarantee for its owner to decide. Don't reopen settled choices without new
-evidence.
+isolation and upkeep; fewer lines alone isn't a benefit. Keep well-supported maintainability
+improvements as Suggestions or Non-blocking issues. Architecture preferences and optional
+requirement relaxations are not Blockers. Never silently weaken an explicit requirement: state
+the change, its source, the benefit and the lost guarantee for its owner to decide. Don't
+reopen settled choices without new evidence.
+
+Judge scope by the decisions needed to verify the stated goal. A large fixture, thorough
+tests or an atomic migration can support one decision. A scope finding names what can safely
+be removed, simplified or landed separately while preserving required behavior and coverage.
+Raise a Non-blocking issue if that cut materially eases review. Raise a Blocker if avoidable
+scope prevents reliable review of a consequential decision or interaction. Cite the decision
+the cut would make easier to verify.
