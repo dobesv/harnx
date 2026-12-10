@@ -200,6 +200,9 @@ The following scenarios are evaluation cases, not results of a live model trial:
 
 | Scenario input | Expected behavior |
 |---|---|
+| One format change includes thousands of reference rows, boundary tests and the consumers that must migrate together | No size finding. Splitting the producer from its consumers would break compatibility. |
+| A bug fix includes a rename across unrelated modules, but the fix and its tests are still easy to trace | Non-blocking issue. Identify the independently landable rename and the noise it adds to review. |
+| A permissions fix mixes a policy change with a rewrite of the policy engine so reviewers cannot tell which access decisions changed | Blocker and REQUEST_CHANGES when the rewrite can land first with parity tests. Cite a decision obscured by the combined diff. |
 | A plan introduces a plugin framework for one fixed operation already supported by a helper | Metis/Momus identify the existing path and a smaller implementation, with evidence and preserved behavior. |
 | A correct plan uses synchronization where the value can be derived cheaply on read | Momus can return OKAY with an approach opportunity; Urania compares operational and read-cost trade-offs without inventing a defect. |
 | A user requires immediate consistency, while a delayed update would remove a coordinator | Propose the exact relaxation and lost guarantee as an option; retain the current requirement until authorized. A previously settled constraint is not reopened without new evidence. |
