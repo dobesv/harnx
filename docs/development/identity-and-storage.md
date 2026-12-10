@@ -145,7 +145,9 @@ an existing stream. Leftover orphans are collected by the periodic GC pass and
 `session_stream_orphans.rs`): an orphan goes once its last write is older than
 the retention window, empty or not, through the full session cascade, with
 metadata, leases, A2A and the stream's age re-read immediately before each
-delete, at most 100 deletions per pass. The same pass and commands sweep
+delete, at most 100 deletions per pass. The sweeps enter the cascade through
+`delete_orphan_session_state`, which reads the record from the leader itself
+and changes nothing for a key that has one. The same pass and commands sweep
 cohort logs that no record names, by prefix rather than by stream, and delete
 old, empty cohort streams, each with its own batch limit
 (`cohort_stream_gc.rs`; listing in `cohort_stream_orphans.rs`; rules in

@@ -1,6 +1,9 @@
 //! Session deletion must purge the no-TTL interaction checkpoint bucket: a
 //! deleted session cannot leave private result snapshots or tool args behind,
 //! while other sessions' records survive the purge.
+//!
+//! The orphan sweeps' entry into the cascade leaves a key that has a live
+//! record untouched.
 use super::*;
 use crate::interaction_checkpoint::{
     records::{self, AttemptStart, DispatchIntent, DispatchKind},
@@ -8,8 +11,10 @@ use crate::interaction_checkpoint::{
     store::CheckpointStore,
     RoundStart, ROUND_START_BUCKET,
 };
+use crate::nats_session_metadata::{SessionInitializer, SessionMetadata};
 use crate::nats_worker::tests::{spawn_test_nats, TestNatsServer};
 use anyhow::{Context, Result};
+use async_nats::jetstream::{kv, stream};
 use harnx_core::tool::ToolCall;
 use serde_json::json;
 
@@ -207,5 +212,164 @@ async fn session_delete_completes_and_retries_after_partial_checkpoint_purge() -
     // A fully purged deletion stays a succeeding no-op.
     delete_session_state(&js, None, "oracle/half-purged", StreamDeletion::First).await?;
     assert!(session_keys(&store, "oracle/half-purged").await?.is_empty());
+    Ok(())
+}
+
+/// A session key with its own `SESSION_` stream holding one message and a
+/// session lease, on a broker the fixture keeps alive until it is dropped.
+struct OrphanFixture {
+    js: async_nats::jetstream::Context,
+    store: SessionMetadataStore,
+    leases: kv::Store,
+    metadata: SessionMetadata,
+    key: String,
+    stream_name: String,
+    _server: TestNatsServer,
+    _directory: tempfile::TempDir,
+}
+
+impl OrphanFixture {
+    // qual:test_helper
+    async fn start() -> Result<Option<Self>> {
+        let Some((url, server, directory)) = spawn_test_nats().await else {
+            return Ok(None);
+        };
+        let js = async_nats::jetstream::new(async_nats::connect(url).await?);
+        let metadata = SessionMetadata::new(
+            "orphan-cascade",
+            SessionInitializer::named("oracle", Default::default()),
+        );
+        let key = metadata.storage_key();
+        let stream_name = stream_name_for_session(&key);
+        js.create_stream(stream::Config {
+            name: stream_name.clone(),
+            subjects: vec![format!("sessions.{key}.>")],
+            ..Default::default()
+        })
+        .await?;
+        js.publish(format!("sessions.{key}.1"), "entry".into())
+            .await?
+            .await?;
+        let store = SessionMetadataStore::ensure(&js, 1).await?;
+        let leases =
+            crate::nats_lease::ensure_lease_bucket(&js, &NatsLeaseConfig::default()).await?;
+        leases.put(Self::lease_key(&key), "held".into()).await?;
+        Ok(Some(Self {
+            js,
+            store,
+            leases,
+            metadata,
+            key,
+            stream_name,
+            _server: server,
+            _directory: directory,
+        }))
+    }
+
+    fn lease_key(key: &str) -> String {
+        NatsLeaseConfig::default().key_for_session(key)
+    }
+
+    // qual:test_helper
+    async fn create_record(&self) -> Result<u64> {
+        self.store
+            .create(&self.metadata)
+            .await?
+            .context("the record is new")
+    }
+
+    /// The revision of the session's live record, `None` when it has none.
+    // qual:test_helper
+    async fn record_revision(&self) -> Result<Option<u64>> {
+        Ok(self
+            .store
+            .get(&self.key)
+            .await?
+            .map(|record| record.revision))
+    }
+
+    // qual:test_helper
+    async fn delete(&self) -> Result<Option<SessionDeleteResult>> {
+        delete_orphan_session_state(&self.js, Some(self.leases.clone()), &self.key).await
+    }
+
+    /// The messages in the session's own stream, `None` when it is gone.
+    // qual:test_helper
+    async fn stream_messages(&self) -> Result<Option<u64>> {
+        match self.js.get_stream(&self.stream_name).await {
+            Ok(mut stream) => Ok(Some(stream.info().await?.state.messages)),
+            Err(error) if stream_missing(&error.kind()) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // qual:test_helper
+    async fn lease_live(&self) -> Result<bool> {
+        let entry = self.leases.entry(Self::lease_key(&self.key)).await?;
+        Ok(entry.is_some_and(|entry| entry.operation == Operation::Put))
+    }
+}
+
+#[tokio::test]
+async fn the_orphan_cascade_leaves_a_session_that_has_a_record() -> Result<()> {
+    let Some(fixture) = OrphanFixture::start().await? else {
+        return Ok(());
+    };
+    let revision = fixture.create_record().await?;
+
+    assert_eq!(fixture.delete().await?, None);
+
+    assert_eq!(fixture.record_revision().await?, Some(revision));
+    assert_eq!(fixture.stream_messages().await?, Some(1));
+    assert!(fixture.lease_live().await?, "the session lease is kept");
+    Ok(())
+}
+
+/// The A2A fence would refuse this session for its unresolved context; the
+/// entry stops at the record before it asks.
+#[tokio::test]
+async fn the_orphan_cascade_takes_no_fence_for_a_session_that_has_a_record() -> Result<()> {
+    let Some(fixture) = OrphanFixture::start().await? else {
+        return Ok(());
+    };
+    fixture.create_record().await?;
+    let context_key = format!("sessions/{}/a2a/context", fixture.key);
+    let context_revision = fixture
+        .store
+        .kv_store()
+        .put(
+            &context_key,
+            serde_json::to_vec(&json!({"state": {"active": {"stop_confirmed": false}}}))?.into(),
+        )
+        .await?;
+
+    assert_eq!(fixture.delete().await?, None);
+
+    let context = fixture
+        .store
+        .leader_entry(&context_key)
+        .await?
+        .context("context")?;
+    assert_eq!(context.revision, context_revision);
+    assert_eq!(context.operation, Operation::Put);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_orphan_cascade_deletes_a_session_with_no_record() -> Result<()> {
+    let Some(fixture) = OrphanFixture::start().await? else {
+        return Ok(());
+    };
+
+    let deleted = fixture
+        .delete()
+        .await?
+        .context("a key with no record is deleted")?;
+
+    assert!(deleted.stream_deleted);
+    assert!(deleted.lease_deleted);
+    assert_eq!(deleted.canonical_metadata, CanonicalMetadataPurge::Absent);
+    assert_eq!(fixture.stream_messages().await?, None);
+    assert!(!fixture.lease_live().await?);
     Ok(())
 }

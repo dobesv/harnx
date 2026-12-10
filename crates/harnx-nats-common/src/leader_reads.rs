@@ -16,7 +16,7 @@
 //! from its own store while the stream has no leader, naming none in the
 //! answer. [`subjects`] refuses such a page rather than take it as the list,
 //! and [`answered_by_leader`] tells any other `STREAM.INFO` answer apart.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_nats::jetstream::{
     self, kv,
     message::StreamMessage,
@@ -158,35 +158,109 @@ pub fn answered_by_leader(cluster: Option<&ClusterInfo>) -> bool {
 /// exist fails with the server's refusal; a page that names no leader fails
 /// as well, so a lagging replica's list is never taken as the answer.
 ///
-/// Pages are sorted by subject and requested by offset. A subject created
-/// between two page requests shifts the next page and lists one subject
-/// twice; one removed between them shifts a later subject behind the offset,
-/// and that subject is not listed at all. Either needs more than one page,
-/// 100,000 subjects. A caller deciding a delete must therefore not take the
-/// listing as proof that a subject it did not return does not exist.
+/// Pages are sorted by subject and requested by offset, so a subject created
+/// or removed between two page requests shifts the later pages: one subject
+/// is listed twice, or one is skipped. To see a shift, each page after the
+/// first is requested one subject early, at the number of subjects listed so
+/// far less one, and must repeat exactly one subject already listed: none
+/// means a subject before the offset was removed and the page may have
+/// skipped one, two or more mean one was created there. A page that adds no
+/// subject before the listing reaches its total, a page whose total differs
+/// from the first page's, and a listing that does not end with that total
+/// are changes too. A changed listing is listed again, up to
+/// [`SUBJECT_LISTING_ATTEMPTS`] times in all, and then fails. A listing of
+/// one page, 100,000 subjects, makes one request and cannot change.
+///
+/// A subject that existed for the whole listing is in the result. One created
+/// after the listing started may still be missing, so a caller deciding a
+/// delete must not take the listing as proof that such a subject does not
+/// exist.
 pub async fn subjects(
     js: &jetstream::Context,
     stream: &str,
     filter: &str,
 ) -> Result<BTreeMap<String, u64>> {
+    subjects_from(stream, filter, |offset| {
+        subject_page(js, stream, filter, offset)
+    })
+    .await
+}
+
+/// How many times [`subjects`] lists a stream whose pages disagree before it
+/// gives up. A listing only disagrees when subjects come and go during it, so
+/// a few attempts settle anything short of a stream that changes constantly.
+const SUBJECT_LISTING_ATTEMPTS: usize = 3;
+
+/// [`subjects`], with `fetch(offset)` requesting the page at `offset`.
+async fn subjects_from<F, Fut>(
+    stream: &str,
+    filter: &str,
+    mut fetch: F,
+) -> Result<BTreeMap<String, u64>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = Result<SubjectPage>>,
+{
+    for _ in 0..SUBJECT_LISTING_ATTEMPTS {
+        if let Some(listed) = subject_listing(stream, filter, &mut fetch).await? {
+            return Ok(listed);
+        }
+    }
+    bail!(
+        "the subjects of stream {stream} matching {filter} changed while they were listed, \
+         {SUBJECT_LISTING_ATTEMPTS} times in a row"
+    )
+}
+
+/// One pass over the pages, or `None` when the listing changed while it
+/// was paged.
+async fn subject_listing<F, Fut>(
+    stream: &str,
+    filter: &str,
+    fetch: &mut F,
+) -> Result<Option<BTreeMap<String, u64>>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = Result<SubjectPage>>,
+{
     let mut listed = BTreeMap::new();
-    let mut offset = 0;
+    let mut total = None;
     loop {
-        let page = subject_page(js, stream, filter, offset)
+        let offset = listed.len().saturating_sub(1);
+        let page = fetch(offset)
             .await
             .with_context(|| format!("list the subjects of stream {stream} matching {filter}"))?;
         ensure!(
             answered_by_leader(page.cluster.as_ref()),
             "stream {stream} has no leader"
         );
+        if *total.get_or_insert(page.total) != page.total {
+            return Ok(None);
+        }
         let subjects = page.state.subjects.unwrap_or_default();
-        offset += subjects.len();
-        let listed_all = subjects.is_empty() || offset >= page.total;
+        let first_page = listed.is_empty();
+        if !first_page && !overlaps_by_one(&listed, &subjects) {
+            return Ok(None);
+        }
+        let before = listed.len();
         listed.extend(subjects);
-        if listed_all {
-            return Ok(listed);
+        let added = listed.len() - before;
+        if listed.len() >= page.total || (first_page && added == 0) {
+            return Ok((listed.len() == page.total).then_some(listed));
+        }
+        if added == 0 {
+            return Ok(None);
         }
     }
+}
+
+/// Whether `page`, requested one subject before the end of `listed`, repeats
+/// exactly one subject already listed, as it does when nothing changed.
+fn overlaps_by_one(listed: &BTreeMap<String, u64>, page: &HashMap<String, u64>) -> bool {
+    page.keys()
+        .filter(|subject| listed.contains_key(*subject))
+        .count()
+        == 1
 }
 
 async fn subject_page(
@@ -327,6 +401,136 @@ mod tests {
         assert!(page_is_leaders(
             serde_json::json!({"cluster": {"leader": "n1"}})
         ));
+    }
+
+    /// A page reporting `total` subjects in all and holding `subjects`, one
+    /// message each, with no cluster: a server running the stream on its own.
+    fn page(total: usize, subjects: &[&str]) -> SubjectPage {
+        let subjects: HashMap<&str, u64> = subjects.iter().map(|subject| (*subject, 1)).collect();
+        serde_json::from_value(serde_json::json!({
+            "total": total,
+            "state": {"subjects": subjects},
+        }))
+        .unwrap()
+    }
+
+    /// Lists through `subjects_from`, answering each page request with the
+    /// next of `pages`. Returns the listing and the offset of every request.
+    async fn list_pages(pages: Vec<SubjectPage>) -> (Result<BTreeMap<String, u64>>, Vec<usize>) {
+        let mut pages = pages.into_iter();
+        let mut offsets = Vec::new();
+        let listed = subjects_from("S", "f.>", |offset| {
+            offsets.push(offset);
+            let page = pages.next().context("no page left in the script");
+            std::future::ready(page)
+        })
+        .await;
+        (listed, offsets)
+    }
+
+    fn names(listed: &BTreeMap<String, u64>) -> Vec<&str> {
+        listed.keys().map(String::as_str).collect()
+    }
+
+    #[tokio::test]
+    async fn pages_that_agree_are_returned_from_one_listing() {
+        let (listed, offsets) = list_pages(vec![page(3, &["a", "b"]), page(3, &["b", "c"])]).await;
+        assert_eq!(names(&listed.unwrap()), ["a", "b", "c"]);
+        assert_eq!(offsets, [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_one_page_listing_makes_one_request_at_offset_zero() {
+        let (listed, offsets) = list_pages(vec![page(2, &["a", "b"])]).await;
+        assert_eq!(names(&listed.unwrap()), ["a", "b"]);
+        assert_eq!(offsets, [0]);
+    }
+
+    #[tokio::test]
+    async fn a_subject_removed_between_pages_is_listed_again() {
+        let (listed, offsets) = list_pages(vec![
+            page(3, &["a", "b"]),
+            page(2, &["c"]),
+            page(2, &["a", "c"]),
+        ])
+        .await;
+        assert_eq!(names(&listed.unwrap()), ["a", "c"]);
+        assert_eq!(offsets, [0, 1, 0]);
+    }
+
+    /// Page size two over a, b, c, d: the first page is [a, b]. Then `a` is
+    /// removed and `e` created, so the next page starts at `c` and holds
+    /// nothing already listed. Without the overlap the page at offset 2
+    /// would hold [d, e] and the listing would agree with the total while
+    /// lacking `c`.
+    #[tokio::test]
+    async fn a_removal_and_a_creation_between_pages_are_listed_again() {
+        let (listed, offsets) = list_pages(vec![
+            page(4, &["a", "b"]),
+            page(4, &["c", "d"]),
+            page(4, &["b", "c"]),
+            page(4, &["c", "d"]),
+            page(4, &["d", "e"]),
+        ])
+        .await;
+        assert_eq!(names(&listed.unwrap()), ["b", "c", "d", "e"]);
+        assert_eq!(offsets, [0, 1, 0, 1, 2]);
+    }
+
+    /// A subject created before the offset, with another removed after it,
+    /// shifts the page right: it repeats both subjects of the first page.
+    #[tokio::test]
+    async fn a_page_that_overlaps_by_two_subjects_is_listed_again() {
+        let (listed, offsets) = list_pages(vec![
+            page(3, &["b", "c"]),
+            page(3, &["b", "c"]),
+            page(3, &["a", "b"]),
+            page(3, &["b", "c"]),
+        ])
+        .await;
+        assert_eq!(names(&listed.unwrap()), ["a", "b", "c"]);
+        assert_eq!(offsets, [0, 1, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_adds_no_subject_is_listed_again() {
+        let (listed, offsets) = list_pages(vec![
+            page(3, &["a", "b"]),
+            page(3, &["b"]),
+            page(3, &["a", "b", "c"]),
+        ])
+        .await;
+        assert_eq!(names(&listed.unwrap()), ["a", "b", "c"]);
+        assert_eq!(offsets, [0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_never_settles_fails() {
+        let unsettled = (0..SUBJECT_LISTING_ATTEMPTS)
+            .flat_map(|_| [page(3, &["a", "b"]), page(2, &["c"])])
+            .collect();
+        let (listed, offsets) = list_pages(unsettled).await;
+        let error = format!("{:#}", listed.unwrap_err());
+        assert!(
+            error.contains("changed while they were listed"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(offsets, [0, 1].repeat(SUBJECT_LISTING_ATTEMPTS));
+        assert_eq!(SUBJECT_LISTING_ATTEMPTS, 3);
+    }
+
+    #[tokio::test]
+    async fn a_page_that_names_no_leader_fails_without_a_retry() {
+        let leaderless: SubjectPage = serde_json::from_value(serde_json::json!({
+            "total": 1,
+            "cluster": {},
+            "state": {"subjects": {"a": 1}},
+        }))
+        .unwrap();
+        let (listed, offsets) = list_pages(vec![leaderless, page(1, &["a"])]).await;
+        let error = format!("{:#}", listed.unwrap_err());
+        assert!(error.contains("has no leader"), "unexpected error: {error}");
+        assert_eq!(offsets, [0]);
     }
 
     #[test]

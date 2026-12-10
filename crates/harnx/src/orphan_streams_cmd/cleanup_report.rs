@@ -61,13 +61,19 @@ fn render_stream_cleanup(
 }
 
 /// The cohort prefix sweep's counters, with the same notes as the stream
-/// sweep's for what it left unmapped or deferred.
+/// sweep's for what it left unmapped or deferred, and one for what an
+/// incomplete listing kept. That counter is printed only when there is one,
+/// so the line reads as it always has otherwise.
 fn render_cohort_cleanup(out: &mut String, stats: &CohortCleanupStats, cluster: &str) {
+    let kept_unlisted = match stats.kept_unlisted {
+        0 => String::new(),
+        count => format!(" kept_unlisted={count}"),
+    };
     out.push_str(&format!(
         "Cohort session log cleanup on cluster '{cluster}': streams={} prefixes={} \
          idle_orphans={} purged={} entries_purged={} sessions_deleted={} streams_deleted={} \
-         skipped_recent={} skipped_active={} skipped_metadata={} deferred={} unmapped={} \
-         errors={}\n",
+         skipped_recent={} skipped_active={} skipped_metadata={} deferred={}{kept_unlisted} \
+         unmapped={} errors={}\n",
         stats.streams,
         stats.prefixes,
         stats.idle_orphans,
@@ -93,6 +99,14 @@ fn render_cohort_cleanup(out: &mut String, stats: &CohortCleanupStats, cluster: 
             "{} cohort prefixes were beyond this run's batch limit and are deferred to the \
              next pass.\n",
             stats.deferred
+        ));
+    }
+    if stats.kept_unlisted > 0 {
+        out.push_str(&format!(
+            "{} cohort prefixes whose session has no record are kept: a SESSIONS_ stream could \
+             not be read as a cohort stream or listed, so they wait until it can be; see \
+             'harnx list orphan-streams --cluster {cluster}'.\n",
+            stats.kept_unlisted
         ));
     }
 }

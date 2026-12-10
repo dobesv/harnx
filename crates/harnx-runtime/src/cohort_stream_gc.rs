@@ -19,11 +19,12 @@
 //! first, so one that fails part way leaves the prefixes, and with them the
 //! key, for the next pass to find.
 //!
-//! Only streams whose name parses and whose subjects are exactly a cohort's
-//! are listed, and only prefixes the listing parsed are purged, so nothing is
-//! purged that could hold a subject outside one session's log. Every guard is
-//! read again from live state, the record from the stream leader, just before
-//! the purge.
+//! Only streams whose name parses, whose subjects are exactly a cohort's and
+//! whose limits, retention, rollup and message TTL settings are the ones a
+//! cohort stream is created with are listed, and only prefixes the listing
+//! parsed are purged, so nothing is purged that could hold a subject outside
+//! one session's log. Every guard is read again from live state, the record
+//! from the stream leader, just before the purge.
 
 use crate::cohort_stream_orphans::{prefix_owner, storage_key_of, PrefixOwner};
 use crate::nats_admin;
@@ -51,7 +52,8 @@ pub struct CohortCleanupStats {
     /// Prefixes with entries in the streams whose prefixes were listed.
     pub prefixes: usize,
     /// Orphan prefixes past the window: the candidates. Those the batch
-    /// limit left for a later pass are counted in `deferred`.
+    /// limit left for a later pass are counted in `deferred`, and those an
+    /// incomplete listing kept in `kept_unlisted`.
     pub idle_orphans: usize,
     /// Prefixes purged, the siblings purged with a session's cascade
     /// included.
@@ -67,11 +69,15 @@ pub struct CohortCleanupStats {
     /// Written to between the listing and the purge, or another log of the
     /// key was.
     pub skipped_recent: usize,
-    /// Left for a later pass by the batch limit, or kept because the key
-    /// has no record and a stream's prefixes could not be listed.
+    /// Left for a later pass by the batch limit.
     pub deferred: usize,
-    /// Cohort streams whose subjects are not a cohort's, and subjects that
-    /// are not a prefix's first entry. Reported and never purged.
+    /// Kept because the key has no record and a stream's prefixes could
+    /// not all be listed this pass, so another log of the key may be recent.
+    /// They wait until every stream can be listed.
+    pub kept_unlisted: usize,
+    /// Cohort streams whose subjects or settings are not a cohort's,
+    /// subjects that are not a prefix's first entry, and streams that hold
+    /// messages but no prefix's first entry. Reported and never purged.
     pub unmapped: usize,
     /// Cohort streams deleted once old, empty and named by no record.
     pub streams_deleted: usize,
@@ -81,7 +87,11 @@ pub struct CohortCleanupStats {
 impl CohortCleanupStats {
     /// Idle orphan prefixes the pass found and deliberately kept.
     pub fn kept(&self) -> usize {
-        self.skipped_active + self.skipped_metadata + self.skipped_recent + self.deferred
+        self.skipped_active
+            + self.skipped_metadata
+            + self.skipped_recent
+            + self.deferred
+            + self.kept_unlisted
     }
 }
 
@@ -96,9 +106,9 @@ pub enum GuardedPrefixPurge {
     Active,
     /// The prefix, or another log of the key, was written within the window.
     Recent,
-    /// The key has no record, and a stream's prefixes could not be listed
-    /// this pass, so another of its logs may be recent: kept for a later
-    /// pass.
+    /// The key has no record, and a stream's prefixes could not all be
+    /// listed this pass, so another of its logs may be recent: kept for a
+    /// later pass.
     ListingIncomplete,
     /// The prefix was purged, and with `session_deleted` the key's session
     /// cascade ran and every prefix of the key was purged.
@@ -111,8 +121,9 @@ pub enum GuardedPrefixPurge {
 pub(crate) enum Siblings<'a> {
     /// Every mapped stream's prefixes were listed, so these are all of them.
     Listed(&'a [CohortLocation]),
-    /// A stream's prefixes could not be listed: the key may have logs the
-    /// pass did not see.
+    /// A stream's prefixes could not be listed, were left out for its
+    /// settings, or include entries under no entry 1: the key may have logs
+    /// the pass did not see.
     Unknown,
 }
 
@@ -148,7 +159,7 @@ pub(crate) async fn cohort_cleanup_pass(
     if listed.incomplete {
         log::warn!(
             "cohort session log cleanup keeps every prefix whose key has no record this pass: \
-             a stream's prefixes could not be listed, so another log of the key may be recent"
+             a stream's prefixes were not listed, so another log of the key may be recent"
         );
     }
     let mut sweep = Sweep {
@@ -208,7 +219,8 @@ pub(crate) async fn purge_orphan_prefix_guarded(
 /// again changes soonest are the freshest at the cascade: whether another
 /// log of the key is recent (its own `SESSION_` stream, then one tail per
 /// sibling, a threshold of days), then whether a lease or an unresolved A2A
-/// task holds the key, then the record, read again from the leader.
+/// task holds the key, then the record, which the cascade's entry reads
+/// from the leader itself.
 async fn purge_orphan_session(
     ctx: &StreamGcContext,
     location: &CohortLocation,
@@ -222,22 +234,20 @@ async fn purge_orphan_session(
     if ctx.is_active(storage_key).await? {
         return Ok(GuardedPrefixPurge::Active);
     }
-    // The record was read first, several requests ago, and a session created
-    // for the key since then would be deleted by the cascade below with its
-    // new log. Reading it again here leaves only the gap between this read
-    // and the cascade's own.
-    if ctx.metadata_present(storage_key).await? {
-        return Ok(GuardedPrefixPurge::Named);
-    }
+    // The record was read first, several requests ago. A session created
+    // for the key since then is found by the cascade's own read, which
+    // leaves it, its new log included.
     // Boxed: the cascade's future is large, and the sweep's own frames sit
     // above it on a worker thread's stack.
-    Box::pin(nats_admin::delete_session_state(
+    let deleted = Box::pin(nats_admin::delete_orphan_session_state(
         &ctx.jetstream,
         ctx.lease_store.clone(),
         storage_key,
-        nats_admin::StreamDeletion::Last,
     ))
     .await?;
+    if deleted.is_none() {
+        return Ok(GuardedPrefixPurge::Named);
+    }
     let mut entries = 0;
     for prefix in std::iter::once(location).chain(siblings) {
         entries += purge_cohort_log(&ctx.jetstream, prefix).await?;
@@ -275,7 +285,7 @@ async fn another_log_is_recent(
 struct Sweep<'a> {
     ctx: &'a StreamGcContext,
     by_key: HashMap<String, Vec<CohortLocation>>,
-    /// A stream's prefixes could not be listed: `by_key` may miss some.
+    /// A stream's prefixes were not listed: `by_key` may miss some.
     listing_incomplete: bool,
     window: OrphanStreamCleanupWindow,
     max_deletions: usize,
@@ -294,15 +304,15 @@ impl Sweep<'_> {
                 continue;
             }
             if stats.purged >= self.max_deletions {
-                stats.deferred += idle[index..]
+                let left = idle[index..]
                     .iter()
                     .filter(|left| !self.purged.contains(&left.prefix))
                     .count();
+                stats.deferred += left;
                 log::info!(
-                    "cohort session log cleanup reached the batch limit of {}; {} idle orphan \
-                     prefixes wait for the next pass",
+                    "cohort session log cleanup reached the batch limit of {}; {left} idle \
+                     orphan prefixes wait for the next pass",
                     self.max_deletions,
-                    stats.deferred
                 );
                 break;
             }
@@ -363,7 +373,7 @@ impl Sweep<'_> {
             Ok(GuardedPrefixPurge::Named) => stats.skipped_metadata += 1,
             Ok(GuardedPrefixPurge::Active) => stats.skipped_active += 1,
             Ok(GuardedPrefixPurge::Recent) => stats.skipped_recent += 1,
-            Ok(GuardedPrefixPurge::ListingIncomplete) => stats.deferred += 1,
+            Ok(GuardedPrefixPurge::ListingIncomplete) => stats.kept_unlisted += 1,
             Ok(GuardedPrefixPurge::AlreadyGone) => {}
             Err(error) => {
                 log::warn!(

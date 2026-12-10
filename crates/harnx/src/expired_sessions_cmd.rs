@@ -109,10 +109,7 @@ pub fn render_cleanup_report(report: &ManualCleanupReport, cluster: &str) -> Str
             report.would_delete
         ));
     }
-    out.push_str(&format!(
-        "  session-stream bytes deleted: {}\n",
-        report.stream_bytes_deleted
-    ));
+    out.push_str(&deleted_size_lines(report));
     out.push_str(&format!(
         "  bound reached: {}, GC lease lost: {}\n",
         if report.bound_reached { "yes" } else { "no" },
@@ -141,6 +138,23 @@ pub fn render_cleanup_report(report: &ManualCleanupReport, cluster: &str) -> Str
     out
 }
 
+/// What the successful cascades removed. The cohort line prints only when
+/// a deleted session had a cohort log, so a pass over `SESSION_` streams
+/// alone prints what it always did.
+fn deleted_size_lines(report: &ManualCleanupReport) -> String {
+    let mut out = format!(
+        "  session-stream bytes deleted: {}\n",
+        report.stream_bytes_deleted
+    );
+    if report.log_entries_deleted > 0 {
+        out.push_str(&format!(
+            "  cohort log entries deleted: {}\n",
+            report.log_entries_deleted
+        ));
+    }
+    out
+}
+
 fn render_session_result(session: &SessionCleanupResult) -> String {
     let mut line = format!("  {}: ", session.storage_key);
     line.push_str(match session.status {
@@ -159,6 +173,9 @@ fn render_session_result(session: &SessionCleanupResult) -> String {
     });
     if session.stream_bytes > 0 {
         line.push_str(&format!(" ({} B session stream)", session.stream_bytes));
+    }
+    if session.log_entries > 0 {
+        line.push_str(&format!(" ({} log entries)", session.log_entries));
     }
     if session.late {
         line.push_str(" [late: raced a live change after admission]");
@@ -234,12 +251,14 @@ mod tests {
             bound_reached: false,
             would_delete: 0,
             stream_bytes_deleted: 2048,
+            log_entries_deleted: 0,
             lease_lost: false,
             sessions: vec![
                 SessionCleanupResult {
                     storage_key: "k-deleted".to_string(),
                     status: SessionCleanupStatus::Deleted,
                     stream_bytes: 2048,
+                    log_entries: 0,
                     late: false,
                     partial_possible: false,
                     missing_metadata: false,
@@ -249,6 +268,7 @@ mod tests {
                     storage_key: "k-active".to_string(),
                     status: SessionCleanupStatus::SkippedActive,
                     stream_bytes: 0,
+                    log_entries: 0,
                     late: false,
                     partial_possible: false,
                     missing_metadata: false,
@@ -340,6 +360,34 @@ mod tests {
         assert!(out.contains("GC lease lost: yes"), "{out}");
         assert!(
             out.contains("no new candidate was admitted after that"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_cohort_session_is_listed_with_its_entries() {
+        let mut report = cleanup_report(ManualCleanupMode::DryRun);
+        report.sessions[0] = SessionCleanupResult {
+            storage_key: "k-cohort".to_string(),
+            status: SessionCleanupStatus::WouldDelete,
+            stream_bytes: 0,
+            log_entries: 4,
+            late: false,
+            partial_possible: false,
+            missing_metadata: false,
+            detail: None,
+        };
+        let out = render_cleanup_report(&report, "stats");
+        assert!(
+            out.contains("  k-cohort: would delete (4 log entries)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("cohort log entries"), "{out}");
+
+        report.log_entries_deleted = 4;
+        let out = render_cleanup_report(&report, "stats");
+        assert!(
+            out.contains("  session-stream bytes deleted: 2048\n  cohort log entries deleted: 4\n"),
             "{out}"
         );
     }

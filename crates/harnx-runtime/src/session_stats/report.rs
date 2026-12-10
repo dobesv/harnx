@@ -28,7 +28,7 @@ pub struct ActivitySummary {
     pub newest_effective_activity: Option<DateTime<Utc>>,
 }
 
-/// Bytes and messages of one group of `SESSION_` streams.
+/// Bytes and messages of one group of `SESSION_` or cohort streams.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamBreakdown {
     pub count: u64,
@@ -48,13 +48,42 @@ impl StreamBreakdown {
 /// metadata: `total` is the sum of the three breakdowns, so the parts
 /// reconcile with the whole. Metadata-only sessions (canonical metadata, no
 /// stream) are counted separately: they hold no stream bytes or messages.
+/// Cohort streams are counted in `cohort`, outside `total`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStreamTotals {
     pub total: StreamBreakdown,
     pub matched: StreamBreakdown,
     pub orphan_mapped: StreamBreakdown,
     pub orphan_unmapped: StreamBreakdown,
+    /// Sessions with neither a matched `SESSION_` stream nor a record that
+    /// names a cohort location.
     pub metadata_only_sessions: u64,
+    #[serde(default)]
+    pub cohort: CohortStreamTotals,
+}
+
+/// The cluster's cohort streams and the sessions whose records name one.
+/// NATS reports bytes per stream, not per subject, so cohort sessions have
+/// no bytes of their own here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortStreamTotals {
+    /// Streams that read as cohort streams.
+    pub streams: StreamBreakdown,
+    /// `SESSIONS_` streams that do not.
+    pub unmapped: StreamBreakdown,
+    /// Sessions whose record names a cohort location.
+    pub sessions: u64,
+}
+
+/// One cohort stream of an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortStreamEntry {
+    pub name: String,
+    pub date: chrono::NaiveDate,
+    pub bytes: u64,
+    pub messages: u64,
+    /// How many of the agent's records name this stream.
+    pub sessions: u64,
 }
 
 /// One shared bucket named by the storage-visibility issue. Sizes are the
@@ -115,14 +144,21 @@ impl StatsAgentSource {
     }
 }
 
-/// Per-agent totals for the cluster view, sorted by descending stream bytes
-/// with agent identity as tie-breaker.
+/// Per-agent totals for the cluster view, sorted by descending session and
+/// cohort stream bytes together, with agent identity as tie-breaker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTotals {
     pub agent: StatsAgentSource,
     pub session_count: u64,
     pub streams: StreamBreakdown,
     pub age_counts: AgeCounts,
+    /// The cohort streams whose name carries the agent's label. Agents
+    /// whose names share a label each count the same streams.
+    #[serde(default)]
+    pub cohort: StreamBreakdown,
+    /// The agent's sessions whose record names a cohort location.
+    #[serde(default)]
+    pub cohort_sessions: u64,
 }
 
 /// A session's stream footprint, for largest-session lists.
@@ -174,9 +210,19 @@ pub struct AgentStatsReport {
     pub activity: ActivitySummary,
     pub retention: RetentionReport,
     /// Up to [`AGENT_TOP_LIST_LIMIT`] sessions by descending stream bytes.
+    /// Cohort sessions have no size of their own and are left out.
     pub largest_sessions: Vec<SessionSizeEntry>,
     /// Up to [`AGENT_TOP_LIST_LIMIT`] sessions by ascending effective activity.
     pub oldest_sessions: Vec<SessionAgeEntry>,
+    /// The cohort streams whose name carries the agent's label.
+    #[serde(default)]
+    pub cohort: StreamBreakdown,
+    /// The agent's sessions whose record names a cohort location.
+    #[serde(default)]
+    pub cohort_sessions: u64,
+    /// The agent's cohort streams, newest date first, then by name.
+    #[serde(default)]
+    pub cohort_streams: Vec<CohortStreamEntry>,
 }
 
 /// How many entries the agent view's largest/oldest lists hold.
@@ -221,8 +267,13 @@ pub struct SessionStatsDetail {
     /// creation timestamp below.
     pub metadata_created_at: DateTime<Utc>,
     pub activity: Option<super::SessionActivity>,
+    /// Whether the session has a `SESSION_` stream of its own.
     pub stream_present: bool,
     pub stream: Option<SessionStreamSummary>,
+    /// The log in a shared cohort stream that the session's record names;
+    /// `None` for a session whose log is a `SESSION_` stream.
+    #[serde(default)]
+    pub cohort_log: Option<CohortLogSummary>,
     pub holds: SessionHolds,
     pub journal_rows: OwnedCount,
     pub checkpoints: OwnedCount,
@@ -244,6 +295,24 @@ pub struct SessionStreamSummary {
     pub last_message_time: Option<DateTime<Utc>>,
 }
 
+/// A cohort session's log, from its record's location and the log's tail.
+/// NATS reports bytes per stream, not per subject, so the log has an entry
+/// count and no byte size of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortLogSummary {
+    pub stream: String,
+    pub prefix: String,
+    /// The location is closed: a deletion of the session has started.
+    pub closed: bool,
+    /// The newest entry's number; 0 when the log holds none.
+    pub entries: u64,
+    pub last_write: Option<DateTime<Utc>>,
+    /// The shared stream's size, every session's entries included; `None`
+    /// while the stream does not exist.
+    pub stream_bytes: Option<u64>,
+    pub stream_messages: Option<u64>,
+}
+
 /// Holds split by kind, from read-only snapshots and leader reads. A real
 /// fence remains authoritative over these flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,12 +324,14 @@ pub struct SessionHolds {
 }
 
 /// The agent view's largest sessions, by descending stream bytes with the
-/// storage key as tie-breaker, truncated to [`AGENT_TOP_LIST_LIMIT`].
+/// storage key as tie-breaker, truncated to [`AGENT_TOP_LIST_LIMIT`]. A
+/// cohort session is left out: NATS reports no bytes per subject.
 pub(super) fn largest_sessions(
     scoped: &[super::aggregate::ScopedSession],
 ) -> Vec<SessionSizeEntry> {
     let mut entries: Vec<SessionSizeEntry> = scoped
         .iter()
+        .filter(|session| session.session.cohort_stream.is_none())
         .map(|session| SessionSizeEntry {
             session_id: session.session.session_id.clone(),
             storage_key: session.session.storage_key.clone(),

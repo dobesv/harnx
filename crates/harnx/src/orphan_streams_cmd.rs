@@ -730,6 +730,7 @@ mod tests {
                 skipped_active: 1,
                 skipped_metadata: 1,
                 deferred: 1,
+                kept_unlisted: 0,
                 unmapped: 2,
                 streams_deleted: 1,
                 errors: 0,
@@ -755,6 +756,39 @@ mod tests {
             text.starts_with("Orphan session stream cleanup on cluster 'prod'"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn prefixes_an_incomplete_cohort_listing_kept_are_not_blamed_on_the_batch_limit() {
+        let report = OrphanCleanupReport {
+            streams: OrphanStreamCleanupStats::default(),
+            cohort: CohortCleanupStats {
+                streams: 2,
+                prefixes: 3,
+                idle_orphans: 2,
+                kept_unlisted: 2,
+                unmapped: 1,
+                ..Default::default()
+            },
+        };
+
+        let text = render_cleanup_report(report, "prod", SECONDS_PER_DAY, 3);
+
+        assert!(
+            text.ends_with(
+                "Cohort session log cleanup on cluster 'prod': streams=2 prefixes=3 \
+                 idle_orphans=2 purged=0 entries_purged=0 sessions_deleted=0 \
+                 streams_deleted=0 skipped_recent=0 skipped_active=0 skipped_metadata=0 \
+                 deferred=0 kept_unlisted=2 unmapped=1 errors=0\n\
+                 Unmappable cohort streams and subjects are reported and never purged; see \
+                 'harnx list orphan-streams --cluster prod'.\n\
+                 2 cohort prefixes whose session has no record are kept: a SESSIONS_ stream \
+                 could not be read as a cohort stream or listed, so they wait until it can \
+                 be; see 'harnx list orphan-streams --cluster prod'.\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("batch limit"), "{text}");
     }
 
     #[test]

@@ -345,9 +345,11 @@ impl CohortLocation {
 }
 
 /// The configuration of stream `name`, holding the logs of `cohort` under
-/// `subjects`. No age, count, size or per-subject limit: listing a stream's
-/// prefixes by their entry 1 relies on nothing removing one entry of a
-/// prefix on its own.
+/// `subjects`. Limits retention and no age, count, size or per-subject
+/// limit, rollup, per-message TTL or subject delete marker TTL: listing a
+/// stream's prefixes by their entry 1 relies on nothing removing one entry
+/// of a prefix on its own, and the sweep leaves out a stream whose settings
+/// differ from these.
 fn cohort_stream_config(name: String, cohort: &str, subjects: String, replicas: usize) -> Config {
     Config {
         name,

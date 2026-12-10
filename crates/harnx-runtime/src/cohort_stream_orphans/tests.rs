@@ -4,7 +4,7 @@ use super::*;
 use crate::nats_lease::NatsLeaseConfig;
 use crate::nats_session_log::cohort_test_support::*;
 use crate::nats_session_metadata::{SessionMetadata, SessionMetadataStore, SESSION_LOG_NAMESPACE};
-use crate::session_log_layout::SessionLogLayout;
+use crate::session_log_layout::{CohortStream, SessionLogLayout};
 use async_nats::jetstream::{self, Context};
 use futures_util::TryStreamExt;
 
@@ -409,8 +409,177 @@ fn a_stream_with_limits_that_remove_entries_is_unmapped() {
     ] {
         assert_eq!(
             mapped_stream(&limited),
-            Err("its limits can remove entries individually".to_string())
+            Err(Unmapped::Settings(
+                "its limits can remove entries individually".to_string()
+            ))
         );
+    }
+}
+
+/// The configuration a cohort stream is created with.
+fn cohort_config() -> StreamConfig {
+    CohortStream::parse("SESSIONS_20261203_agent__a")
+        .unwrap()
+        .stream_config(1)
+}
+
+/// Whether `config` is unmapped for its settings, with the reason a
+/// retention, rollup or message TTL setting gives.
+fn is_unmapped_for_entry_removing_settings(config: &StreamConfig) -> bool {
+    mapped_stream(config)
+        == Err(Unmapped::Settings(
+            "its retention, rollup or message TTL settings can remove entries individually"
+                .to_string(),
+        ))
+}
+
+#[test]
+fn a_stream_with_work_queue_retention_is_unmapped_for_its_settings() {
+    for retention in [
+        jetstream::stream::RetentionPolicy::WorkQueue,
+        jetstream::stream::RetentionPolicy::Interest,
+    ] {
+        let config = StreamConfig {
+            retention,
+            ..cohort_config()
+        };
+        assert!(
+            is_unmapped_for_entry_removing_settings(&config),
+            "{retention:?}: {:?}",
+            mapped_stream(&config)
+        );
+    }
+}
+
+#[test]
+fn a_stream_that_allows_rollup_is_unmapped_for_its_settings() {
+    let config = StreamConfig {
+        allow_rollup: true,
+        ..cohort_config()
+    };
+    assert!(
+        is_unmapped_for_entry_removing_settings(&config),
+        "{:?}",
+        mapped_stream(&config)
+    );
+}
+
+#[test]
+fn a_stream_that_allows_message_ttl_is_unmapped_for_its_settings() {
+    for config in [
+        StreamConfig {
+            allow_message_ttl: true,
+            ..cohort_config()
+        },
+        StreamConfig {
+            subject_delete_marker_ttl: Some(std::time::Duration::from_secs(60)),
+            ..cohort_config()
+        },
+    ] {
+        assert!(
+            is_unmapped_for_entry_removing_settings(&config),
+            "{:?}",
+            mapped_stream(&config)
+        );
+    }
+}
+
+#[test]
+fn a_stream_with_an_age_limit_is_unmapped_for_its_settings() {
+    let config = StreamConfig {
+        max_age: std::time::Duration::from_secs(60),
+        ..cohort_config()
+    };
+    assert_eq!(
+        mapped_stream(&config),
+        Err(Unmapped::Settings(
+            "its limits can remove entries individually".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_stream_with_other_subjects_is_not_a_cohort_stream() {
+    let config = StreamConfig {
+        subjects: vec!["slog.>".into()],
+        ..cohort_config()
+    };
+    let Err(Unmapped::NotCohort(reason)) = mapped_stream(&config) else {
+        panic!("not a cohort stream expected: {:?}", mapped_stream(&config));
+    };
+    assert!(reason.contains("slog.>"), "{reason}");
+    let misnamed = StreamConfig {
+        name: "SESSIONS_handmade".into(),
+        ..cohort_config()
+    };
+    assert!(matches!(
+        mapped_stream(&misnamed),
+        Err(Unmapped::NotCohort(_))
+    ));
+}
+
+#[test]
+fn a_stream_created_with_the_cohort_config_maps() {
+    assert_eq!(
+        mapped_stream(&cohort_config()),
+        Ok(CohortStream::parse("SESSIONS_20261203_agent__a").unwrap())
+    );
+}
+
+/// A cohort stream holding only entry 2 of a prefix: nothing lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_with_messages_but_no_first_entry_is_reported() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let location = stream_without_a_first_entry(&js, chrono::Utc::now()).await;
+
+    let found = inventory(&context(&js, None).await).await;
+
+    let unmapped = the_unmapped(&found);
+    assert_eq!(
+        (unmapped.stream_name.as_str(), unmapped.subject.as_deref()),
+        (location.stream.as_str(), None)
+    );
+    assert!(
+        unmapped
+            .reason
+            .contains("holds messages but no session log's first entry"),
+        "{}",
+        unmapped.reason
+    );
+    assert!(found.orphans.is_empty(), "{:?}", found.orphans);
+    assert_eq!(
+        (the_stream(&found).messages, the_stream(&found).prefixes),
+        (1, 0)
+    );
+}
+
+/// The stream listing saw entry 2 of a prefix, and the stream was emptied
+/// before its subjects were listed: it holds nothing to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_emptied_after_the_stream_listing_is_not_reported() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let listed_before = listed_then_emptied(&js, chrono::Utc::now()).await;
+
+    let found = cohort_inventory(
+        &context(&js, None).await,
+        &[listed_before],
+        chrono::Utc::now().timestamp().unsigned_abs(),
+    )
+    .await
+    .unwrap();
+
+    assert!(found.unmapped.is_empty(), "{:?}", found.unmapped);
+    assert_eq!(the_stream(&found).prefixes, 0);
+}
+
+fn the_unmapped(inventory: &CohortOrphanInventory) -> &UnmappedCohortReport {
+    match inventory.unmapped.as_slice() {
+        [unmapped] => unmapped,
+        unmapped => panic!("one unmapped report expected: {unmapped:?}"),
     }
 }
 

@@ -2,7 +2,10 @@
 //! the pure parts of candidate selection the pass shares with the worker
 //! cleanup's age semantics. The `harnx delete expired-sessions` CLI (T3)
 //! serializes these; the runtime pass in the module root fills them in.
-use crate::nats_session_metadata::{ListedSession, SessionAgentSource};
+use crate::nats_session_metadata::{
+    session_log_location, ListedSession, SessionAgentSource, SessionMetadata,
+};
+use crate::session_log_layout::CohortLocation;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -90,6 +93,10 @@ pub struct SessionCleanupResult {
     /// selections and successful real deletions carry it; for real runs it
     /// is the size the cascade was about to reclaim, not all reclaimed disk.
     pub stream_bytes: u64,
+    /// Pre-delete entry count of a cohort session's log, read from its tail
+    /// where `stream_bytes` is read for a `SESSION_` stream; zero for a
+    /// legacy session. NATS reports no bytes for one session's subjects.
+    pub log_entries: u64,
     pub late: bool,
     pub partial_possible: bool,
     pub missing_metadata: bool,
@@ -105,6 +112,7 @@ impl SessionCleanupResult {
             storage_key,
             status,
             stream_bytes: 0,
+            log_entries: 0,
             late: false,
             partial_possible: false,
             missing_metadata: false,
@@ -142,6 +150,8 @@ pub struct ManualCleanupReport {
     pub would_delete: usize,
     /// Session-stream bytes reclaimed by successful cascades only.
     pub stream_bytes_deleted: u64,
+    /// Cohort log entries removed by successful cascades only.
+    pub log_entries_deleted: u64,
     /// The GC lease was lost (or could not be revalidated) mid-pass; no new
     /// candidate was admitted after that point.
     pub lease_lost: bool,
@@ -204,6 +214,10 @@ pub(crate) struct CleanupCandidate {
     /// Effective activity the worker's age semantics use: the activity
     /// record's `last_activity_at`, else the metadata `created_at`.
     pub effective_activity: DateTime<Utc>,
+    /// The cohort log the record names. A location that can't be read is
+    /// logged and treated as none: the size probe then reads the `SESSION_`
+    /// stream.
+    pub cohort_log: Option<CohortLocation>,
 }
 
 /// Select this pass's candidates: the agent scope first (a named filter
@@ -224,14 +238,18 @@ pub(crate) fn select_candidates(
             })
         })
         .filter(|record| crate::remote_session_cleanup::is_cleanup_candidate(record, threshold))
-        .map(|record| CleanupCandidate {
-            storage_key: record.metadata.storage_key(),
-            metadata_revision: record.metadata_revision,
-            effective_activity: record
-                .activity
-                .as_ref()
-                .map(|activity| activity.last_activity_at)
-                .unwrap_or(record.metadata.created_at),
+        .map(|record| {
+            let storage_key = record.metadata.storage_key();
+            CleanupCandidate {
+                cohort_log: recorded_cohort_log(&record.metadata, &storage_key),
+                storage_key,
+                metadata_revision: record.metadata_revision,
+                effective_activity: record
+                    .activity
+                    .as_ref()
+                    .map(|activity| activity.last_activity_at)
+                    .unwrap_or(record.metadata.created_at),
+            }
         })
         .collect();
     candidates.sort_by(|left, right| {
@@ -240,6 +258,18 @@ pub(crate) fn select_candidates(
             .then_with(|| left.storage_key.cmp(&right.storage_key))
     });
     candidates
+}
+
+/// The cohort log the record names. A location that can't be read is
+/// logged and taken as none, so the size probe reads the `SESSION_` stream.
+fn recorded_cohort_log(metadata: &SessionMetadata, storage_key: &str) -> Option<CohortLocation> {
+    session_log_location(metadata).unwrap_or_else(|error| {
+        log::warn!(
+            "could not read the session log location; probing the session's own stream \
+             instead: session_id={storage_key} error={error:#}"
+        );
+        None
+    })
 }
 
 /// Summary counters derived from the per-session results, so the report and
@@ -251,6 +281,7 @@ pub(crate) struct CleanupCounters {
     pub errors: usize,
     pub would_delete: usize,
     pub stream_bytes_deleted: u64,
+    pub log_entries_deleted: u64,
 }
 
 pub(crate) fn summarize(results: &[SessionCleanupResult]) -> CleanupCounters {
@@ -261,12 +292,14 @@ pub(crate) fn summarize(results: &[SessionCleanupResult]) -> CleanupCounters {
         errors: 0,
         would_delete: 0,
         stream_bytes_deleted: 0,
+        log_entries_deleted: 0,
     };
     for result in results {
         match result.status {
             SessionCleanupStatus::Deleted => {
                 counters.deleted += 1;
                 counters.stream_bytes_deleted += result.stream_bytes;
+                counters.log_entries_deleted += result.log_entries;
             }
             SessionCleanupStatus::WouldDelete => counters.would_delete += 1,
             SessionCleanupStatus::SkippedActive => counters.skipped_active += 1,
@@ -300,6 +333,7 @@ impl ManualCleanupReport {
             bound_reached: run.bound_reached,
             would_delete: counters.would_delete,
             stream_bytes_deleted: counters.stream_bytes_deleted,
+            log_entries_deleted: counters.log_entries_deleted,
             lease_lost: run.lease_lost,
             sessions: run.results,
         }
@@ -439,6 +473,7 @@ mod tests {
             storage_key: storage_key("athena", "s"),
             status,
             stream_bytes,
+            log_entries: 0,
             late: false,
             partial_possible: false,
             missing_metadata: false,
@@ -448,7 +483,7 @@ mod tests {
 
     #[test]
     fn counters_match_worker_meaning() {
-        let results = vec![
+        let mut results = vec![
             result(SessionCleanupStatus::Deleted, 10),
             result(SessionCleanupStatus::WouldDelete, 5),
             result(SessionCleanupStatus::SkippedActive, 0),
@@ -456,6 +491,8 @@ mod tests {
             result(SessionCleanupStatus::Failed, 7),
             result(SessionCleanupStatus::Error, 0),
         ];
+        results[0].log_entries = 4;
+        results[1].log_entries = 3;
         let counters = summarize(&results);
         assert_eq!(counters.deleted, 1);
         assert_eq!(counters.would_delete, 1);
@@ -464,6 +501,7 @@ mod tests {
         assert_eq!(counters.errors, 2);
         // Only successful cascades count reclaimed bytes.
         assert_eq!(counters.stream_bytes_deleted, 10);
+        assert_eq!(counters.log_entries_deleted, 4);
     }
 
     #[test]

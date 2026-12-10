@@ -486,6 +486,10 @@ fn assert_detail_facts(detail: &SessionStatsDetail, storage_key: &str) {
     assert!(stream.last_message_time.is_some());
     assert!(stream.first_sequence.is_some());
     assert!(
+        detail.cohort_log.is_none(),
+        "a legacy session has no cohort log"
+    );
+    assert!(
         detail.holds.session_lease,
         "live session lease is reported: {}",
         serde_json::to_string(&detail.holds).unwrap_or_default()
@@ -973,5 +977,110 @@ async fn nats_lease_stats_snapshot_decodes_server_expiry_marker_leases() -> Resu
         "a lease whose marker the server expired is not live: {keys:?}"
     );
     drop(server);
+    Ok(())
+}
+
+/// A cohort session next to a legacy one: the cluster view counts the
+/// cohort stream from the same listing and the session from the same record
+/// snapshot, and the agent view lists the stream its label names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_cluster_and_agent_stats_report_cohort_streams() -> Result<()> {
+    use crate::nats_session_log::cohort_test_support::{session_with_entries, AGENT};
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let config = stats_config(server.url());
+    let client = async_nats::connect(server.url()).await?;
+    let js = jetstream::new(client.clone());
+    let store = SessionMetadataStore::ensure(&js, 1).await?;
+    seed_session(&js, &store, "alpha", "legacy", true).await?;
+    let entries = 3;
+    let (_, location) = session_with_entries(&js, entries).await;
+
+    let cluster = super::collect_cluster_stats(&config, "stats").await?;
+    let cohort = &cluster.streams.cohort;
+    assert_eq!(cohort.streams.count, 1);
+    assert_eq!(cohort.streams.messages, entries);
+    assert!(cohort.streams.bytes > 0);
+    assert_eq!(cohort.unmapped.count, 0);
+    assert_eq!(cohort.sessions, 1);
+    assert_eq!(cluster.streams.metadata_only_sessions, 0);
+    assert_eq!(cluster.streams.total.count, 1, "the legacy stream only");
+    let owner = cluster
+        .agents
+        .iter()
+        .find(|agent| agent.agent == StatsAgentSource::Named { name: AGENT.into() })
+        .expect("the cohort session's agent has totals");
+    assert_eq!(owner.cohort.count, 1);
+    assert_eq!(owner.cohort_sessions, 1);
+
+    let agent = super::collect_agent_stats(&config, "stats", AGENT).await?;
+    assert_eq!(agent.cohort_sessions, 1);
+    assert_eq!(agent.cohort_streams.len(), 1);
+    assert_eq!(agent.cohort_streams[0].name, location.stream);
+    assert_eq!(agent.cohort_streams[0].sessions, 1);
+    assert_eq!(agent.cohort_streams[0].messages, entries);
+    assert!(agent.largest_sessions.is_empty());
+    Ok(())
+}
+
+/// A cohort session's view reports its log from the record's location and
+/// the log's tail, and the shared stream's size labelled as shared; it has
+/// no `SESSION_` stream of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_session_stats_detail_reports_a_cohort_log() -> Result<()> {
+    use crate::nats_session_log::cohort_test_support::{session_with_entries, AGENT};
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let js = jetstream::new(async_nats::connect(server.url()).await?);
+    let (metadata, location) = session_with_entries(&js, 3).await;
+
+    let detail =
+        super::detail::collect_session_detail("test", &js, AGENT, &metadata.session_id).await?;
+
+    let log = detail.cohort_log.as_ref().expect("a cohort log");
+    assert_eq!(log.stream, location.stream);
+    assert_eq!(log.prefix, location.prefix);
+    assert!(!log.closed);
+    assert_eq!(log.entries, 3);
+    assert!(log.last_write.is_some());
+    assert_eq!(log.stream_messages, Some(3));
+    assert!(log.stream_bytes.is_some_and(|bytes| bytes > 0));
+    assert!(detail.stream.is_none());
+    assert!(!detail.stream_present);
+    Ok(())
+}
+
+/// A record naming a location whose stream was never created: no entries,
+/// no last write, and no shared stream to size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_session_stats_detail_reports_a_cohort_log_with_no_stream() -> Result<()> {
+    use crate::nats_session_log::cohort_test_support::{create_record, new_id, record, AGENT};
+    use crate::session_log_layout::SessionLogLayout;
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let js = jetstream::new(async_nats::connect(server.url()).await?);
+    let metadata = record(AGENT, &new_id(), SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+
+    let detail =
+        super::detail::collect_session_detail("test", &js, AGENT, &metadata.session_id).await?;
+
+    let log = detail.cohort_log.as_ref().expect("a cohort log");
+    assert_eq!(
+        (
+            log.entries,
+            log.last_write,
+            log.stream_bytes,
+            log.stream_messages
+        ),
+        (0, None, None, None)
+    );
+    assert!(detail.stream.is_none());
     Ok(())
 }
