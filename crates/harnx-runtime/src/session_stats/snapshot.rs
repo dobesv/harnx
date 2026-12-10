@@ -1,14 +1,16 @@
 //! Bulk snapshot inputs: turn one metadata snapshot, one live-lease snapshot
 //! and one stream listing into the aggregated inputs the pure builders take.
 use super::report::{SharedBucketReport, StatsAgentSource};
+use crate::cohort_stream_orphans::mapped_stream;
 use crate::nats_admin::a2a::{
     archive_key_when_inspected, context_key, evaluate_a2a_holds, registry_key,
     reservation_key_from_registry, A2aHoldInputs, A2aHoldSummary, RecordFact,
 };
 use crate::nats_session_metadata::{
-    activity_key, SessionActivity, SessionMetadata, SessionMetadataStore, SessionSnapshot,
-    SESSION_METADATA_BUCKET,
+    activity_key, session_log_location, SessionActivity, SessionMetadata, SessionMetadataStore,
+    SessionSnapshot, SESSION_METADATA_BUCKET,
 };
+use crate::session_log_layout::{CohortStream, COHORT_STREAM_PREFIX};
 use crate::session_stream_orphans::{is_session_stream, storage_key_from_stream};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::kv;
@@ -27,6 +29,9 @@ pub(crate) struct SessionInput {
     /// cleanup's tolerant read).
     pub effective_activity: chrono::DateTime<chrono::Utc>,
     pub a2a_holds: A2aHoldSummary,
+    /// The cohort stream the record's location names; `None` for a legacy
+    /// session and for a location that can't be read.
+    pub cohort_stream: Option<String>,
 }
 
 /// One `SESSION_` stream from the listing, already classified.
@@ -39,12 +44,22 @@ pub(crate) struct StreamInput {
     pub messages: u64,
 }
 
+/// One `SESSIONS_` stream from the listing.
+#[derive(Debug, Clone)]
+pub(crate) struct CohortStreamInput {
+    /// `None` when the stream does not read as a cohort stream.
+    pub stream: Option<CohortStream>,
+    pub bytes: u64,
+    pub messages: u64,
+}
+
 /// Everything a cluster- or agent-view report needs, collected with requests
 /// that scale with listing pages, never with sessions.
 #[derive(Debug, Default)]
 pub(crate) struct ClusterInputs {
     pub sessions: Vec<SessionInput>,
     pub streams: Vec<StreamInput>,
+    pub cohort_streams: Vec<CohortStreamInput>,
     pub live_lease_keys: HashSet<String>,
     pub shared_buckets: Vec<SharedBucketReport>,
 }
@@ -81,6 +96,7 @@ pub(crate) async fn read_cluster_inputs(
         live_lease_keys: lease_keys,
         shared_buckets: Vec::new(),
         streams: Vec::new(),
+        cohort_streams: Vec::new(),
     };
     read_streams(jetstream, &mut inputs).await?;
     Ok(inputs)
@@ -123,6 +139,7 @@ pub(crate) fn snapshot_sessions(snapshot: &SessionSnapshot) -> Result<Vec<Sessio
             agent: StatsAgentSource::from_metadata(&metadata.agent),
             effective_activity: effective_activity(snapshot, &metadata),
             a2a_holds,
+            cohort_stream: recorded_cohort_stream(&metadata, &key),
         });
     }
     Ok(sessions)
@@ -171,6 +188,20 @@ fn effective_activity(
     }
 }
 
+/// The cohort stream the record's location names. A location that can't be
+/// read leaves the session without one rather than failing the report.
+fn recorded_cohort_stream(metadata: &SessionMetadata, key: &str) -> Option<String> {
+    match session_log_location(metadata) {
+        Ok(location) => location.map(|location| location.stream),
+        Err(error) => {
+            log::warn!(
+                "could not read the session log location; counting no cohort stream for the session: bucket={SESSION_METADATA_BUCKET} key={key} error={error:#}"
+            );
+            None
+        }
+    }
+}
+
 /// A session's read-only A2A hold decision from snapshot facts. The snapshot
 /// retains marker states for the context; registry, reservation and archive
 /// markers count as absent, matching the fence's leader reads.
@@ -210,8 +241,8 @@ fn snapshot_fact(snapshot: &SessionSnapshot, key: &str) -> RecordFact {
     }
 }
 
-/// One paginated stream listing: classify every `SESSION_` stream and collect
-/// the shared bucket streams' sizes from the same infos.
+/// One paginated stream listing: classify every `SESSION_` and `SESSIONS_`
+/// stream and collect the shared bucket streams' sizes from the same infos.
 async fn read_streams(
     jetstream: &async_nats::jetstream::Context,
     inputs: &mut ClusterInputs,
@@ -234,6 +265,12 @@ async fn read_streams(
         }
         if is_session_stream(&info.config) {
             inputs.streams.push(classify_session_stream(info));
+        } else if info.name.starts_with(COHORT_STREAM_PREFIX) {
+            inputs.cohort_streams.push(CohortStreamInput {
+                stream: mapped_stream(&info.config).ok(),
+                bytes: info.bytes,
+                messages: info.messages,
+            });
         }
     }
     inputs.shared_buckets = shared

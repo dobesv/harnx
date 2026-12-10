@@ -209,7 +209,11 @@ holds no messages, and deleted with whatever else its session left behind once
 that is older than the retention window, unless a session or A2A lease or an
 unresolved A2A task holds it. The guards, the metadata and the stream's age are
 read again immediately before each delete, and one pass deletes at most 100
-orphans (`session_stream_gc.rs`). `harnx list orphan-streams --cluster
+orphans (`session_stream_gc.rs`). The deletion's first step reads the metadata
+from the stream leader once more and leaves a session that has it, changing
+nothing. Metadata written after that read survives, as the deletion purges
+only the record it read, but the session's stream and its other state are
+deleted with the orphan's. `harnx list orphan-streams --cluster
 <cluster>` reports the orphans as a dry run, and `harnx delete orphan-streams
 --cluster <cluster>` runs the same cleanup on demand; both also cover cohort
 streams (see [Orphan Stream Commands](#orphan-stream-commands)).
@@ -238,44 +242,73 @@ is removed according to its kind:
   are read in this order, slowest first: it is kept while the key's own
   `SESSION_` stream or another of its prefixes that the pass listed was
   written within the window; then while a session lease, a scoped A2A lease or
-  an unresolved A2A task holds the key; then, the record read once more, if
-  one has appeared. If none holds, the whole session cascade runs, as for an
-  orphan `SESSION_` stream, and then every prefix of the key that the pass
-  listed is purged. A cascade that fails part way leaves the prefixes, and
-  with them the key, for the next pass.
+  an unresolved A2A task holds the key. If neither holds, the whole session
+  cascade starts, as for an orphan `SESSION_` stream. Its first step reads the
+  record from the stream leader and keeps the prefix, changing nothing, if one
+  has appeared; otherwise the cascade runs, and then every prefix of the key
+  that the pass listed is purged. A cascade that fails part way leaves the
+  prefixes, and with them the key, for the next pass.
 
 Every guard, the record and the newest entry included, is read again just
-before the purge. A record created for the key in the few requests between the
-sweep's last read and the cascade's own read is deleted with the rest, and so
-is a lease taken in the one request between its read and the record's.
+before the purge. For a key with no record, the record is read last, by the
+cascade itself. A record created for the key after that read survives, since
+the cascade purges only a record it read, but the key's other state and the
+prefixes the pass listed go with the rest, and so does a lease taken in the
+few requests between its read and the record's. A created-again prefix runs
+no cascade: its record is read before its newest entry, and the prefix is
+purged right after.
 
 After the purges, the pass deletes each cohort stream whose date is at least
 two days before the pass's UTC date and that no live record names, open or
 closed, if a `STREAM.INFO` made just before the delete shows it holds no
-messages and still has a cohort's subjects. An answer that names no leader is
-an error, not the stream's state: while a replicated stream has no leader, any
-replica answers that request from its own store. The `SESSION_` sweep refuses
-such an answer the same way. A session's location is minted
-when its record is created, so by then every record that will name the stream
-is more than a day old. The pass lists the session records once for this; if
-the listing fails or a record's location can't be read, it counts one error
-and deletes no stream that pass.
+messages and still reads as a cohort stream, its subjects and the settings
+listed below both. An answer that names no leader is an error, not the
+stream's state: while a replicated stream has no leader, any replica answers
+that request from its own store. The `SESSION_` sweep refuses such an answer
+the same way. A session's location is minted when its record is created, so
+by then every record that will name the stream is more than a day old. The
+pass lists the session records once for this; if the listing fails or a
+record's location can't be read, it counts one error and deletes no stream
+that pass.
 
 One pass purges at most 100 prefixes and deletes at most 100 cohort streams.
 Each limit is counted on its own and apart from the `SESSION_` sweep's. A
-key's prefixes are purged together, even past the limit. Prefixes left over
-are counted as deferred; streams left over are not counted, and a later pass
-deletes them.
+key's prefixes are purged together, even past the limit. Prefixes the limit
+left over are counted as `deferred`; streams left over are not counted, and a
+later pass deletes them.
 
-A `SESSIONS_` stream whose name or subjects are not a cohort's, or that has an
-age, message, byte or per-subject limit that could remove one entry on its
-own, is counted as unmapped, logged and never touched, and so is a subject
-that is not a prefix's entry 1. A stream whose prefixes can't be listed, a
-listing that names no leader included, counts an error and is neither swept
-nor removed that pass. Because the pass can't then tell whether a key has a
-recent log in that stream, it keeps every prefix whose key has no record,
-counts each as deferred and logs one warning; superseded prefixes are still
-purged.
+The sweep lists a `SESSIONS_` stream only when its name and subjects are a
+cohort's and its settings are the ones a cohort stream is created with: limits
+retention, and no age, message, byte or per-subject limit, rollup, per-message
+TTL or subject delete marker TTL. Under any other setting one entry of a prefix
+could leave on its own, and a prefix is found by its entry 1. A stream that
+fails these checks is counted as unmapped, logged and never touched, and so is
+a first-entry subject whose storage key or incarnation is not shaped like the
+ones harnx gives a prefix. A stream whose prefixes can't be listed, a listing
+that names no leader included, counts an error and is neither swept nor
+removed that pass.
+
+A stream that lists no prefix's entry 1 but held messages in the stream
+listing is read again from its leader. If it still holds messages, it is
+counted as unmapped: those entries are under no entry 1, so nothing would
+find them. A stream emptied or deleted since the stream listing is not
+counted, and a failed read counts an error.
+
+The pass can't tell whether a key has a recent log it did not list. That is
+so while any `SESSIONS_` stream:
+
+- can't be listed;
+- has a cohort's name and subjects but other settings;
+- is not a cohort's by name or subjects, yet has a subject that reaches the
+  session logs' (one that starts with `slog`, `*` or `>`);
+- holds messages under no entry 1; or
+- lists a first-entry subject that is counted as unmapped.
+
+While any such stream exists, the pass keeps every prefix whose key has no
+record, in every stream. It counts each one as `kept_unlisted` and logs one
+warning; created-again prefixes are still purged. A `SESSIONS_` stream whose
+subjects are all elsewhere, such as `handmade.>`, holds no session log and
+keeps nothing back.
 
 The cohort sweep works on the `SESSIONS_` streams that the `SESSION_` sweep's
 stream listing returned, so a cluster with no `SESSIONS_` stream gets the
@@ -285,6 +318,8 @@ every listed prefix and the newest entry of every orphan. When a cohort
 counter is not zero, the `session GC completed` log line, at info or debug
 level, adds `cohort_orphans`, `cohort_purged`, `cohort_kept`, `cohort_unmapped`
 and `cohort_streams_deleted` before `errors`; otherwise the line is as before.
+`cohort_kept` includes the prefixes kept for an incomplete listing, and
+`cohort_kept_unlisted`, after it, names them when there are any.
 
 ### Orphan Stream Commands
 
@@ -307,10 +342,13 @@ three batch limits. When the cluster has any `SESSIONS_` stream, a second line,
 `Cohort session log cleanup on cluster '<cluster>': ...`, reports `streams`,
 `prefixes`, `idle_orphans`, `purged`, `entries_purged`, `sessions_deleted`,
 `streams_deleted`, `skipped_recent`, `skipped_active`, `skipped_metadata`,
-`deferred`, `unmapped` and `errors`, with a note when any were unmapped or
-deferred. Both sweeps work from one stream listing. The command fails only
-when that listing fails, before anything is deleted; any later failure is
-counted in `errors` and the report is printed.
+`deferred`, `kept_unlisted` when it is not zero, `unmapped` and `errors`. A
+note follows for each of: unmapped streams or subjects, prefixes beyond the
+batch limit, and prefixes kept because a `SESSIONS_` stream may hold session
+logs the run could not list. The first and the last point at
+`harnx list orphan-streams`. Both sweeps work from one stream listing. The
+command fails only when that listing fails, before anything is deleted; any
+later failure is counted in `errors` and the report is printed.
 
 ### Stream Retention Decision (`max_age`)
 

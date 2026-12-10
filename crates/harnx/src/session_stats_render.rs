@@ -4,9 +4,12 @@
 
 use chrono::{DateTime, Utc};
 use harnx_runtime::session_stats::{
-    AgeCounts, AgentStatsReport, ClusterStatsReport, RetentionReport, SessionStatsDetail,
-    StatsAgentSource,
+    AgeCounts, AgentStatsReport, AgentTotals, ClusterStatsReport, RetentionReport,
+    SessionStatsDetail, StatsAgentSource,
 };
+
+mod cohort;
+use cohort::{agent_cohort_lines, agent_cohort_suffix, cohort_log_lines, cohort_totals_lines};
 
 const KIB: f64 = 1024.0;
 
@@ -98,6 +101,7 @@ fn session_stream_lines(streams: &harnx_runtime::session_stats::SessionStreamTot
         format_bytes(streams.orphan_unmapped.bytes),
         streams.orphan_unmapped.messages
     ));
+    out.push_str(&cohort_totals_lines(&streams.cohort));
     out
 }
 
@@ -119,18 +123,19 @@ fn shared_bucket_lines(buckets: &[harnx_runtime::session_stats::SharedBucketRepo
     out
 }
 
-fn agent_lines(agents: &[harnx_runtime::session_stats::AgentTotals]) -> String {
-    let mut out = String::from("agents by session-stream bytes:\n");
+fn agent_lines(agents: &[AgentTotals]) -> String {
+    let mut out = String::from(cohort::agents_heading(agents));
     if agents.is_empty() {
         out.push_str("  none\n");
     }
     for agent in agents {
         out.push_str(&format!(
-            "  {}: {} sessions, {}, {} msgs\n",
+            "  {}: {} sessions, {}, {} msgs{}\n",
             agent_label(&agent.agent),
             agent.session_count,
             format_bytes(agent.streams.bytes),
-            agent.streams.messages
+            agent.streams.messages,
+            agent_cohort_suffix(agent)
         ));
     }
     out
@@ -175,6 +180,7 @@ pub fn render_agent_text(report: &AgentStatsReport) -> String {
         format_bytes(report.streams.bytes),
         report.streams.messages
     ));
+    out.push_str(&agent_cohort_lines(report));
     out.push_str(&activity_line(
         &report.activity.age_counts,
         report.activity.oldest_effective_activity,
@@ -233,27 +239,7 @@ pub fn render_session_text(report: &SessionStatsDetail) -> String {
         )),
         None => out.push_str("activity: (no activity record)\n"),
     }
-    match &report.stream {
-        Some(stream) => {
-            out.push_str(&format!(
-                "stream: {} present, {}, {} msgs\n",
-                stream.name,
-                format_bytes(stream.bytes),
-                stream.messages
-            ));
-            out.push_str(&format!(
-                "  created {}, last message {}\n",
-                rfc3339(stream.created_at),
-                optional_rfc3339(stream.last_message_time)
-            ));
-            out.push_str(&format!(
-                "  first seq {}, last seq {}\n",
-                optional_seq(stream.first_sequence),
-                optional_seq(stream.last_sequence)
-            ));
-        }
-        None => out.push_str("stream: (no session stream)\n"),
-    }
+    out.push_str(&session_log_lines(report));
     let holds = &report.holds;
     out.push_str(&format!(
         "holds: session lease {}, a2a lease {}, a2a unresolved context {}, a2a unsettled first reservation {}\n",
@@ -284,6 +270,37 @@ pub fn render_session_text(report: &SessionStatsDetail) -> String {
         format_bytes(report.attachments.logical_bytes),
         bucket_presence(report.attachments.present)
     ));
+    out
+}
+
+/// The session's log: its own `SESSION_` stream, the cohort log its record
+/// names, or a line saying it has neither.
+fn session_log_lines(report: &SessionStatsDetail) -> String {
+    let mut out = String::new();
+    if let Some(stream) = &report.stream {
+        out.push_str(&format!(
+            "stream: {} present, {}, {} msgs\n",
+            stream.name,
+            format_bytes(stream.bytes),
+            stream.messages
+        ));
+        out.push_str(&format!(
+            "  created {}, last message {}\n",
+            rfc3339(stream.created_at),
+            optional_rfc3339(stream.last_message_time)
+        ));
+        out.push_str(&format!(
+            "  first seq {}, last seq {}\n",
+            optional_seq(stream.first_sequence),
+            optional_seq(stream.last_sequence)
+        ));
+    }
+    if let Some(log) = &report.cohort_log {
+        out.push_str(&cohort_log_lines(log));
+    }
+    if report.stream.is_none() && report.cohort_log.is_none() {
+        out.push_str("stream: (no session stream)\n");
+    }
     out
 }
 
@@ -331,6 +348,7 @@ mod tests {
                 orphan_mapped: breakdown(1, 2048, 1),
                 orphan_unmapped: breakdown(0, 0, 0),
                 metadata_only_sessions: 1,
+                cohort: Default::default(),
             },
             activity: harnx_runtime::session_stats::report::ActivitySummary {
                 age_counts: AgeCounts {
@@ -356,6 +374,8 @@ mod tests {
                 session_count: 2,
                 streams: breakdown(2, 4096, 2),
                 age_counts: AgeCounts::default(),
+                cohort: breakdown(0, 0, 0),
+                cohort_sessions: 0,
             }],
             retention: RetentionReport {
                 configured_days: Some(30),
@@ -415,9 +435,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn agent_text_lists_largest_and_oldest_sessions() {
-        let report = AgentStatsReport {
+    fn agent_report() -> AgentStatsReport {
+        AgentStatsReport {
             view: "agent",
             cluster: "prod".to_string(),
             collected_at: time(0),
@@ -444,8 +463,15 @@ mod tests {
                 storage_key: "k".to_string(),
                 effective_activity: time(40),
             }],
-        };
-        let out = render_agent_text(&report);
+            cohort: breakdown(0, 0, 0),
+            cohort_sessions: 0,
+            cohort_streams: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_text_lists_largest_and_oldest_sessions() {
+        let out = render_agent_text(&agent_report());
         assert!(
             out.contains("Session storage for agent 'alpha' on cluster 'prod'"),
             "{out}"
@@ -459,6 +485,71 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("retention: unset (disabled)"), "{out}");
+    }
+
+    #[test]
+    fn cluster_text_adds_cohort_lines_only_when_there_are_cohort_streams() {
+        let out = render_cluster_text(&cluster_report());
+        assert!(!out.contains("cohort"), "{out}");
+        assert!(out.contains("\nagents by session-stream bytes:\n"), "{out}");
+
+        let mut report = cluster_report();
+        report.streams.cohort = harnx_runtime::session_stats::CohortStreamTotals {
+            streams: breakdown(2, 2048, 5),
+            unmapped: breakdown(1, 1024, 1),
+            sessions: 3,
+        };
+        report.agents[0].cohort = breakdown(1, 1024, 4);
+        report.agents[0].cohort_sessions = 2;
+        let out = render_cluster_text(&report);
+        assert!(
+            out.contains(
+                "  orphan (unmappable): 0 streams, 0 B, 0 msgs\n\
+                 cohort streams: 2, 2.0 KiB, 5 msgs, named by 3 sessions\n\
+                 \x20 not readable as cohort streams: 1 streams, 1.0 KiB, 1 msgs\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "agents by session and cohort stream bytes:\n\
+                 \x20 alpha: 2 sessions, 4.0 KiB, 2 msgs; 1 cohort streams, 1.0 KiB, 4 msgs, 2 sessions\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("session-stream bytes"), "{out}");
+
+        // Every cohort stream reads as one: no unreadable line.
+        report.streams.cohort.unmapped = breakdown(0, 0, 0);
+        let out = render_cluster_text(&report);
+        assert!(out.contains("cohort streams: 2, 2.0 KiB"), "{out}");
+        assert!(!out.contains("not readable"), "{out}");
+    }
+
+    #[test]
+    fn agent_text_lists_each_cohort_stream() {
+        let out = render_agent_text(&agent_report());
+        assert!(!out.contains("cohort"), "{out}");
+
+        let mut report = agent_report();
+        report.cohort = breakdown(1, 1024, 4);
+        report.cohort_sessions = 2;
+        report.cohort_streams = vec![harnx_runtime::session_stats::CohortStreamEntry {
+            name: "SESSIONS_20261203_alpha".to_string(),
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("date"),
+            bytes: 1024,
+            messages: 4,
+            sessions: 2,
+        }];
+        let out = render_agent_text(&report);
+        assert!(
+            out.contains(
+                "session streams: 2, 4.0 KiB, 2 msgs\n\
+                 cohort streams: 1, 1.0 KiB, 4 msgs, named by 2 sessions\n\
+                 \x20 SESSIONS_20261203_alpha: 1.0 KiB, 4 msgs, 2 sessions\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -488,6 +579,7 @@ mod tests {
                 created_at: time(2),
                 last_message_time: Some(time(1)),
             }),
+            cohort_log: None,
             holds: harnx_runtime::session_stats::SessionHolds {
                 session_lease: true,
                 a2a_lease: false,
@@ -554,6 +646,7 @@ mod tests {
             activity: None,
             stream_present: false,
             stream: None,
+            cohort_log: None,
             holds: harnx_runtime::session_stats::SessionHolds::default(),
             journal_rows: harnx_runtime::session_stats::OwnedCount {
                 present: false,
@@ -570,6 +663,96 @@ mod tests {
         assert!(out.contains("(agent '<inline>')"), "{out}");
         assert!(out.contains("activity: (no activity record)"), "{out}");
         assert!(out.contains("stream: (no session stream)"), "{out}");
+    }
+
+    fn cohort_session_report(
+        log: harnx_runtime::session_stats::CohortLogSummary,
+    ) -> SessionStatsDetail {
+        SessionStatsDetail {
+            view: "session",
+            cluster: "prod".to_string(),
+            collected_at: time(0),
+            agent: StatsAgentSource::Named {
+                name: "alpha".to_string(),
+            },
+            session_id: "s-3".to_string(),
+            storage_key: "k".to_string(),
+            metadata_revision: 1,
+            metadata_created_at: time(0),
+            activity: None,
+            stream_present: false,
+            stream: None,
+            cohort_log: Some(log),
+            holds: harnx_runtime::session_stats::SessionHolds::default(),
+            journal_rows: harnx_runtime::session_stats::OwnedCount {
+                present: false,
+                count: 0,
+            },
+            checkpoints: harnx_runtime::session_stats::OwnedCount {
+                present: false,
+                count: 0,
+            },
+            plans: harnx_runtime::session_stats::OwnedPlans::default(),
+            attachments: harnx_runtime::session_stats::OwnedAttachments::default(),
+        }
+    }
+
+    fn cohort_log() -> harnx_runtime::session_stats::CohortLogSummary {
+        harnx_runtime::session_stats::CohortLogSummary {
+            stream: "SESSIONS_20261203_alpha".to_string(),
+            prefix: "slog.20261203.alpha.k.0123".to_string(),
+            closed: false,
+            entries: 3,
+            last_write: Some(
+                Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0)
+                    .single()
+                    .expect("time"),
+            ),
+            stream_bytes: Some(1024),
+            stream_messages: Some(9),
+        }
+    }
+
+    #[test]
+    fn session_text_describes_a_cohort_log() {
+        let out = render_session_text(&cohort_session_report(cohort_log()));
+        assert!(
+            out.contains(
+                "log: 3 entries in cohort stream SESSIONS_20261203_alpha, last write 2026-12-03T"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n  prefix slog.20261203.alpha.k.0123\n"),
+            "{out}"
+        );
+        assert!(out.contains("  shared stream: 1.0 KiB, 9 msgs\n"), "{out}");
+        assert!(!out.contains("stream: (no session stream)"), "{out}");
+    }
+
+    #[test]
+    fn session_text_marks_a_closed_cohort_log_and_a_missing_stream() {
+        let out = render_session_text(&cohort_session_report(
+            harnx_runtime::session_stats::CohortLogSummary {
+                closed: true,
+                entries: 0,
+                last_write: None,
+                stream_bytes: None,
+                stream_messages: None,
+                ..cohort_log()
+            },
+        ));
+        assert!(
+            out.contains(
+                "log: 0 entries in cohort stream SESSIONS_20261203_alpha, last write (none)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("  prefix slog.20261203.alpha.k.0123, closed\n"),
+            "{out}"
+        );
+        assert!(out.contains("  shared stream: (not created)\n"), "{out}");
     }
 
     #[test]

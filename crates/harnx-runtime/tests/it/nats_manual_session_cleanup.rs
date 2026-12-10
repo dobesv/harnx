@@ -5,6 +5,7 @@
 //! never sleeps.
 use crate::common::spawn_nats_server;
 
+mod cohort_log;
 mod entry_after_fence;
 mod guarded_entry;
 mod lease_loss;

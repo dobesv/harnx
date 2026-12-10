@@ -170,11 +170,16 @@ prefixes by listing only entry-1 subjects, one per prefix, from the stream
 leader (`nats_session_log/cohort/prefixes.rs`). That rests on another
 invariant: **a prefix that holds entries holds entry 1.** Numbering starts at
 1, an append is accepted only while the entry it follows is the newest under
-the prefix, the cohort stream has no age, size or per-subject limit that could
-remove an entry on its own, and a purge removes a whole prefix. A change that
-numbers from 0, skips a number, deletes single entries, purges part of a prefix
-or gives the stream such a limit would leave entries the listing can't see:
-the sweep would never remove them, nor the stream that holds them.
+the prefix, the cohort stream has no age, message-count, byte or per-subject
+limit, rollup, per-message TTL, subject delete marker TTL or retention other
+than limits that could remove an entry on its own, and a purge removes a whole
+prefix. A change that numbers from 0, skips a number, deletes single entries,
+purges part of a prefix or gives the stream such a setting would leave entries
+the listing can't see: the sweep would never remove them, nor the stream that
+holds them. The sweep and the inventory list a stream only while its settings
+match the ones it is created with (`mapped_stream` in
+`cohort_stream_orphans/mapping.rs`), and report a stream that the stream
+leader says still holds messages but that lists no prefix.
 
 A cohort log exists once its metadata record names an open location. Nothing
 else marks it as started: no per-session stream is made and no entry is

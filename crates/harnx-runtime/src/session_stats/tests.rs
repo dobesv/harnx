@@ -2,10 +2,11 @@
 //! no-write tests live with the other real-NATS tests; these exercise the
 //! production joins without a broker.
 use super::aggregate;
-use super::report::{StatsAgentSource, AGENT_TOP_LIST_LIMIT};
+use super::report::{CohortStreamEntry, StatsAgentSource, StreamBreakdown, AGENT_TOP_LIST_LIMIT};
 use super::retention;
-use super::snapshot::{self, SessionInput, StreamInput};
+use super::snapshot::{self, CohortStreamInput, SessionInput, StreamInput};
 use crate::nats_session_metadata::{SessionMetadata, SessionSnapshot, SnapshotEntry};
+use crate::session_log_layout::CohortStream;
 use async_nats::jetstream::kv;
 use chrono::{DateTime, Duration, Utc};
 use harnx_core::agent_config::AgentVariables;
@@ -24,6 +25,33 @@ fn input(now: DateTime<Utc>, agent: &str, session: &str, activity: Duration) -> 
         },
         effective_activity: now - activity,
         a2a_holds: Default::default(),
+        cohort_stream: None,
+    }
+}
+
+/// `input` whose record names a location in the cohort stream `stream`.
+fn cohort_input(now: DateTime<Utc>, agent: &str, session: &str, stream: &str) -> SessionInput {
+    SessionInput {
+        cohort_stream: Some(stream.to_string()),
+        ..input(now, agent, session, Duration::days(0))
+    }
+}
+
+/// A listed `SESSIONS_` stream that reads as the cohort stream `name`.
+fn cohort_stream(name: &str, bytes: u64, messages: u64) -> CohortStreamInput {
+    CohortStreamInput {
+        stream: Some(CohortStream::parse(name).expect("a cohort stream name")),
+        bytes,
+        messages,
+    }
+}
+
+/// A listed `SESSIONS_` stream that does not read as a cohort stream.
+fn unmapped_cohort_stream(bytes: u64, messages: u64) -> CohortStreamInput {
+    CohortStreamInput {
+        stream: None,
+        bytes,
+        messages,
     }
 }
 
@@ -698,4 +726,301 @@ fn snapshot_hold_facts_follow_the_fence_short_circuit_order() {
     let sessions = join(vec![meta, marker_context, registry, malformed_reservation])
         .expect("a marker context skips the reservation");
     assert!(!sessions[0].a2a_holds.any());
+}
+
+/// A session whose record names a cohort location has a log, so it is not
+/// metadata-only, even though no `SESSION_` stream matches it.
+#[test]
+fn a_cohort_session_is_not_metadata_only() {
+    let now = Utc::now();
+    let sessions = vec![
+        input(now, "alpha", "legacy", Duration::days(0)),
+        cohort_input(now, "alpha", "cohort", "SESSIONS_20261201_alpha"),
+        input(now, "alpha", "neither", Duration::days(0)),
+    ];
+    let streams = vec![stream(Some("alpha/legacy"), 100, 2)];
+    let report = aggregate::build_cluster_report(
+        "c",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &HashSet::new(), None),
+        Vec::new(),
+    );
+    assert_eq!(report.streams.metadata_only_sessions, 1);
+    assert_eq!(report.streams.cohort.sessions, 1);
+    assert_eq!(report.streams.total.count, 1);
+    let agent = aggregate::build_agent_report(
+        "c",
+        "alpha",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &HashSet::new(), None),
+    );
+    assert_eq!(agent.metadata_only_sessions, 1);
+    assert_eq!(agent.cohort_sessions, 1);
+}
+
+/// Cohort streams have their own totals: the `SESSION_` classification is
+/// the same with or without them.
+#[test]
+fn cohort_streams_are_totalled_apart_from_session_streams() {
+    let now = Utc::now();
+    let sessions = vec![input(now, "alpha", "s1", Duration::days(0))];
+    let streams = vec![
+        stream(Some("alpha/s1"), 100, 2),
+        stream(Some("ghost/s9"), 50, 1),
+        stream(None, 10, 1),
+    ];
+    let cohort_streams = vec![
+        cohort_stream("SESSIONS_20261201_alpha", 100, 3),
+        cohort_stream("SESSIONS_20261202_alpha", 50, 1),
+        unmapped_cohort_stream(7, 1),
+    ];
+    let live_lease_keys = HashSet::new();
+    let without = aggregate::build_cluster_report(
+        "c",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &live_lease_keys, None),
+        Vec::new(),
+    );
+    let with = aggregate::build_cluster_report(
+        "c",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &live_lease_keys, None)
+            .with_cohort_streams(&cohort_streams),
+        Vec::new(),
+    );
+    assert_eq!(
+        with.streams.cohort.streams,
+        StreamBreakdown {
+            count: 2,
+            bytes: 150,
+            messages: 4
+        }
+    );
+    assert_eq!(
+        with.streams.cohort.unmapped,
+        StreamBreakdown {
+            count: 1,
+            bytes: 7,
+            messages: 1
+        }
+    );
+    assert_eq!(with.streams.total, without.streams.total);
+    assert_eq!(with.streams.matched, without.streams.matched);
+    assert_eq!(with.streams.orphan_mapped, without.streams.orphan_mapped);
+    assert_eq!(
+        with.streams.orphan_unmapped,
+        without.streams.orphan_unmapped
+    );
+    assert_eq!(
+        with.streams.metadata_only_sessions,
+        without.streams.metadata_only_sessions
+    );
+}
+
+/// A cohort stream's name carries the label of the agent whose sessions it
+/// holds; inline sessions' streams carry `inline`.
+#[test]
+fn a_cohort_stream_is_attributed_to_the_agent_its_label_names() {
+    let now = Utc::now();
+    let sessions = vec![
+        input(now, "alpha", "s1", Duration::days(0)),
+        input(now, "beta", "s2", Duration::days(0)),
+        input(now, "<inline>", "s3", Duration::days(0)),
+    ];
+    let cohort_streams = vec![
+        cohort_stream("SESSIONS_20261201_alpha", 100, 3),
+        cohort_stream("SESSIONS_20261201_inline", 40, 2),
+    ];
+    let live_lease_keys = HashSet::new();
+    let report = aggregate::build_cluster_report(
+        "c",
+        &aggregate::ReportScope::new(now, &sessions, &[], &live_lease_keys, None)
+            .with_cohort_streams(&cohort_streams),
+        Vec::new(),
+    );
+    let agent = |source: StatsAgentSource| {
+        report
+            .agents
+            .iter()
+            .find(|agent| agent.agent == source)
+            .expect("the agent has totals")
+            .clone()
+    };
+    let named = |name: &str| StatsAgentSource::Named { name: name.into() };
+    assert_eq!(
+        agent(named("alpha")).cohort,
+        StreamBreakdown {
+            count: 1,
+            bytes: 100,
+            messages: 3
+        }
+    );
+    assert_eq!(agent(named("beta")).cohort, StreamBreakdown::default());
+    assert_eq!(
+        agent(StatsAgentSource::Inline).cohort,
+        StreamBreakdown {
+            count: 1,
+            bytes: 40,
+            messages: 2
+        }
+    );
+}
+
+/// An agent's cohort bytes count toward its place in the ranking.
+#[test]
+fn agents_are_ranked_by_session_and_cohort_bytes_together() {
+    let now = Utc::now();
+    let sessions = vec![
+        input(now, "alpha", "s1", Duration::days(0)),
+        input(now, "beta", "s2", Duration::days(0)),
+    ];
+    let streams = vec![
+        stream(Some("alpha/s1"), 10, 1),
+        stream(Some("beta/s2"), 300, 1),
+    ];
+    let cohort_streams = vec![cohort_stream("SESSIONS_20261201_alpha", 500, 5)];
+    let live_lease_keys = HashSet::new();
+    let report = aggregate::build_cluster_report(
+        "c",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &live_lease_keys, None)
+            .with_cohort_streams(&cohort_streams),
+        Vec::new(),
+    );
+    assert_eq!(
+        report.agents[0].agent,
+        StatsAgentSource::Named {
+            name: "alpha".into()
+        }
+    );
+    assert_eq!(
+        report.agents[1].agent,
+        StatsAgentSource::Named {
+            name: "beta".into()
+        }
+    );
+}
+
+/// The agent view lists the streams its label names, newest date first,
+/// with how many of the agent's records name each.
+#[test]
+fn the_agent_view_lists_its_cohort_streams_newest_first() {
+    let now = Utc::now();
+    let later = "SESSIONS_20261203_team__alpha";
+    let earlier = "SESSIONS_20261201_team__alpha";
+    let sessions = vec![
+        cohort_input(now, "team/alpha", "s1", later),
+        cohort_input(now, "team/alpha", "s2", later),
+        cohort_input(now, "beta", "s3", "SESSIONS_20261203_beta"),
+    ];
+    let cohort_streams = vec![
+        cohort_stream(earlier, 10, 1),
+        cohort_stream(later, 200, 6),
+        cohort_stream("SESSIONS_20261203_beta", 999, 9),
+    ];
+    let live_lease_keys = HashSet::new();
+    let report = aggregate::build_agent_report(
+        "c",
+        "team/alpha",
+        &aggregate::ReportScope::new(now, &sessions, &[], &live_lease_keys, None)
+            .with_cohort_streams(&cohort_streams),
+    );
+    let date = |day: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, day).expect("a date");
+    assert_eq!(
+        report.cohort_streams,
+        vec![
+            CohortStreamEntry {
+                name: later.to_string(),
+                date: date(3),
+                bytes: 200,
+                messages: 6,
+                sessions: 2,
+            },
+            CohortStreamEntry {
+                name: earlier.to_string(),
+                date: date(1),
+                bytes: 10,
+                messages: 1,
+                sessions: 0,
+            },
+        ]
+    );
+    assert_eq!(
+        report.cohort,
+        StreamBreakdown {
+            count: 2,
+            bytes: 210,
+            messages: 7
+        }
+    );
+    assert_eq!(report.cohort_sessions, 2);
+    assert_eq!(report.metadata_only_sessions, 0);
+}
+
+/// A cohort session has no size of its own: NATS reports bytes per stream,
+/// not per subject. It is left out of the largest-sessions list rather than
+/// listed at zero bytes.
+#[test]
+fn the_largest_sessions_list_leaves_cohort_sessions_out() {
+    let now = Utc::now();
+    let sessions = vec![
+        input(now, "alpha", "legacy", Duration::days(0)),
+        cohort_input(now, "alpha", "cohort", "SESSIONS_20261201_alpha"),
+    ];
+    let streams = vec![stream(Some("alpha/legacy"), 10, 1)];
+    let report = aggregate::build_agent_report(
+        "c",
+        "alpha",
+        &aggregate::ReportScope::new(now, &sessions, &streams, &HashSet::new(), None),
+    );
+    assert_eq!(report.largest_sessions.len(), 1);
+    assert_eq!(report.largest_sessions[0].session_id, "legacy");
+    assert_eq!(report.oldest_sessions.len(), 2);
+}
+
+/// The snapshot join reads the stream a record's location names; a location
+/// that can't be read leaves the session without one instead of failing the
+/// whole report.
+#[test]
+fn snapshot_joins_read_the_cohort_stream_a_record_names() {
+    let cohort = SessionMetadata::new(
+        "cohort",
+        crate::nats_session_metadata::SessionInitializer::named("alpha", AgentVariables::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Cohort)
+            .expect("a cohort initializer"),
+    );
+    let expected = crate::nats_session_metadata::session_log_location(&cohort)
+        .expect("a readable location")
+        .expect("a cohort session")
+        .stream;
+    let mut unreadable = SessionMetadata::new(
+        "unreadable",
+        crate::nats_session_metadata::SessionInitializer::named("alpha", AgentVariables::default()),
+    );
+    unreadable.extensions.insert(
+        crate::nats_session_metadata::SESSION_LOG_NAMESPACE.into(),
+        serde_json::json!("not a location"),
+    );
+    let legacy = SessionMetadata::new(
+        "legacy",
+        crate::nats_session_metadata::SessionInitializer::named("alpha", AgentVariables::default()),
+    );
+    let meta_entry = |metadata: &SessionMetadata| {
+        (
+            format!("sessions/{}/meta", metadata.storage_key()),
+            snapshot_entry(&serde_json::to_vec(metadata).unwrap(), kv::Operation::Put),
+        )
+    };
+    let snapshot = SessionSnapshot::from_entries(vec![
+        meta_entry(&cohort),
+        meta_entry(&unreadable),
+        meta_entry(&legacy),
+    ]);
+    let sessions = snapshot::snapshot_sessions(&snapshot).expect("joins the snapshot");
+    let stream_of = |id: &str| {
+        sessions
+            .iter()
+            .find(|session| session.session_id == id)
+            .expect("the session is in the snapshot")
+            .cohort_stream
+            .clone()
+    };
+    assert_eq!(stream_of("cohort"), Some(expected));
+    assert_eq!(stream_of("unreadable"), None);
+    assert_eq!(stream_of("legacy"), None);
 }

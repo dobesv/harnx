@@ -9,16 +9,17 @@
 //! write, or its creation if it holds no messages, is older than the window,
 //! and an idle one is deleted unless a session lease, a scoped A2A lease or an
 //! unresolved A2A task holds the session. Deletion runs the whole session
-//! cascade ([`nats_admin::delete_session_state`]), so any journal rows,
+//! cascade ([`nats_admin::delete_orphan_session_state`]), so any journal rows,
 //! metadata keys, attachments and plans left under the session go with it.
 //! The stream goes last, so a cascade that fails part way leaves the orphan
 //! for the next pass.
 //!
 //! Every guard is read again immediately before the delete, the stream's age
-//! last. JetStream has no conditional stream delete, so a write that lands
-//! between that read and the delete is lost with the stream. The window is a
-//! few requests wide, and the stream had gone unwritten for the whole
-//! retention period before it.
+//! last, and the cascade reads the metadata once more itself and leaves a
+//! session that has it. JetStream has no conditional stream delete, so a
+//! write that lands between the stream-age read and the delete is lost with
+//! the stream. The window is a few requests wide, and the stream had gone
+//! unwritten for the whole retention period before it.
 
 use crate::cohort_stream_gc::{cohort_cleanup_pass, CohortCleanupStats};
 use crate::cohort_stream_orphans::is_cohort_stream;
@@ -251,10 +252,11 @@ impl StreamGcContext {
         Ok(Some(info.clone()))
     }
 
-    /// Every guard, re-derived from live state, then the session cascade. The
-    /// leader KV reads run first and the stream's own age last, right before
-    /// the delete, which keeps the unguarded window as narrow as the API
-    /// allows.
+    /// Every guard, re-derived from live state, then the session cascade,
+    /// whose entry reads the metadata again and refuses a session that has
+    /// it. The leader KV reads run first and the stream's own age last, right
+    /// before the delete, which keeps the unguarded window as narrow as the
+    /// API allows.
     async fn delete_guarded(
         &self,
         storage_key: &str,
@@ -275,14 +277,16 @@ impl StreamGcContext {
         if last_write_unix_secs(&info) >= window.cutoff() {
             return Ok(GuardedOrphanDelete::Recent);
         }
-        nats_admin::delete_session_state(
+        let deleted = nats_admin::delete_orphan_session_state(
             &self.jetstream,
             self.lease_store.clone(),
             storage_key,
-            nats_admin::StreamDeletion::Last,
         )
         .await?;
-        Ok(GuardedOrphanDelete::Deleted)
+        Ok(match deleted {
+            Some(_) => GuardedOrphanDelete::Deleted,
+            None => GuardedOrphanDelete::MetadataPresent,
+        })
     }
 }
 
@@ -500,6 +504,12 @@ fn lease_bucket_missing(error: &anyhow::Error) -> bool {
         .find_map(|cause| cause.downcast_ref::<jetstream::context::KeyValueError>())
         .is_some_and(nats_admin::kv_bucket_missing)
 }
+
+#[cfg(test)]
+pub(crate) mod paused_stream_info;
+
+#[cfg(test)]
+mod record_race_tests;
 
 #[cfg(test)]
 mod tests {

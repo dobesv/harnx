@@ -95,6 +95,8 @@ fn log_cleanup_stats(stats: &RemoteCleanupStats, cluster: &str) {
 
 /// The cohort sweep's counters for the log line, or nothing when they are
 /// all zero, so a cluster without cohort streams logs what it always has.
+/// The prefixes an incomplete listing kept are part of `cohort_kept` and
+/// named apart only when there are any.
 fn cohort_fields(stats: &RemoteCleanupStats) -> String {
     let counts = [
         stats.cohort_orphans,
@@ -106,8 +108,12 @@ fn cohort_fields(stats: &RemoteCleanupStats) -> String {
     if counts.iter().all(|count| *count == 0) {
         return String::new();
     }
+    let kept_unlisted = match stats.cohort_kept_unlisted {
+        0 => String::new(),
+        count => format!(" cohort_kept_unlisted={count}"),
+    };
     format!(
-        " cohort_orphans={} cohort_purged={} cohort_kept={} cohort_unmapped={} \
+        " cohort_orphans={} cohort_purged={} cohort_kept={}{kept_unlisted} cohort_unmapped={} \
          cohort_streams_deleted={}",
         stats.cohort_orphans,
         stats.cohort_purged,
@@ -119,7 +125,7 @@ fn cohort_fields(stats: &RemoteCleanupStats) -> String {
 
 /// A pass that deleted or purged something, hit a revision conflict or
 /// error, or kept an idle orphan (including those deferred by the batch
-/// limit) logs at info.
+/// limit or kept for an incomplete listing) logs at info.
 fn cleanup_has_activity(stats: &RemoteCleanupStats) -> bool {
     [
         stats.deleted,
@@ -205,6 +211,23 @@ mod tests {
             cohort_fields(&stats),
             " cohort_orphans=3 cohort_purged=2 cohort_kept=1 cohort_unmapped=0 \
              cohort_streams_deleted=0"
+        );
+    }
+
+    #[test]
+    fn prefixes_kept_for_an_incomplete_listing_are_logged_apart() {
+        let stats = RemoteCleanupStats {
+            cohort_orphans: 2,
+            cohort_kept: 2,
+            cohort_kept_unlisted: 2,
+            cohort_unmapped: 1,
+            ..Default::default()
+        };
+        assert!(cleanup_has_activity(&stats), "expected info log: {stats:?}");
+        assert_eq!(
+            cohort_fields(&stats),
+            " cohort_orphans=2 cohort_purged=0 cohort_kept=2 cohort_kept_unlisted=2 \
+             cohort_unmapped=1 cohort_streams_deleted=0"
         );
     }
 

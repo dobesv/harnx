@@ -193,7 +193,8 @@ Tool-specific subjects and arbitrary installed hook/tool profiles need their own
 permission tests; this fixture covers the text-turn backend/worker lifecycle.
 
 Backend additions include task-event STREAM CREATE/INFO/MSG.GET/PURGE,
-`a2a.tasks.>`, metadata/lease KV APIs and watches, transcript APIs,
+`a2a.tasks.>`, metadata/lease KV APIs and watches, transcript APIs (`sessions.*.log`
+for legacy session logs, `slog.>` for cohort session logs),
 `cluster.*.sessions.notify`, and metadata/read-state invalidations. Worker GC needs
 event-stream INFO/PURGE, scoped-lease KV access and global registry/reservation
 purges in addition to its existing transcript/journal/blob permissions. Backend

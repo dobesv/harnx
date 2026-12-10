@@ -12,19 +12,24 @@
 //! A stream or subject that does not have the shape a cohort session's log is
 //! given is reported and never touched, and so is a prefix whose record names
 //! a location that cannot be read: purging a prefix it names could remove
-//! another session's log.
+//! another session's log. A stream with a cohort's shape is listed only while
+//! its settings let no entry of a prefix leave on its own, and one that holds
+//! messages but lists no prefix is reported too: its entries are under no
+//! entry 1, so nothing would ever find them.
 
 use crate::cohort_stream_gc::{old_enough, streams_named_by_records};
 use crate::nats_session_log::{list_cohort_prefixes, prefix_tail};
 use crate::nats_session_metadata::{metadata_key, recorded_session_log_location};
-use crate::session_log_layout::{CohortLocation, CohortStream, COHORT_STREAM_PREFIX};
+use crate::session_log_layout::{CohortLocation, COHORT_STREAM_PREFIX};
 use crate::session_stream_gc::StreamGcContext;
 use anyhow::{anyhow, Result};
 use async_nats::jetstream::{
     kv::Operation,
     stream::{Config as StreamConfig, Info as StreamInfo},
 };
-use std::time::Duration;
+pub(crate) use mapping::{mapped_stream, Unmapped};
+
+mod mapping;
 
 /// Why a prefix is an orphan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +142,21 @@ pub(crate) fn is_cohort_stream(config: &StreamConfig) -> bool {
     config.name.starts_with(COHORT_STREAM_PREFIX)
 }
 
+/// Whether a mapped stream whose subject listing found no session log still
+/// holds messages. `info` is from the stream listing, made before the subject
+/// listing, so a count above zero is read again from the stream leader: a
+/// stream emptied or deleted since then holds nothing to report.
+pub(crate) async fn holds_unlisted_messages(
+    ctx: &StreamGcContext,
+    info: &StreamInfo,
+) -> Result<bool> {
+    if info.state.messages == 0 {
+        return Ok(false);
+    }
+    let fresh = ctx.fresh_stream_info(&info.config.name).await?;
+    Ok(fresh.is_some_and(|fresh| fresh.state.messages > 0))
+}
+
 /// The orphan prefixes of `streams`, each a `SESSIONS_` stream as a stream
 /// listing returned it, and which empty streams are old enough to remove at
 /// `now_unix_secs`. The caller lists the streams so one listing can feed the
@@ -240,12 +260,22 @@ async fn inventory_stream(
 ) -> Result<()> {
     let stream = match mapped_stream(&info.config) {
         Ok(stream) => stream,
-        Err(reason) => {
-            inventory.report_unmapped(&info.config.name, None, reason);
+        Err(unmapped) => {
+            inventory.report_unmapped(&info.config.name, None, unmapped.reason());
             return Ok(());
         }
     };
     let listed = list_cohort_prefixes(&ctx.jetstream, &stream).await?;
+    if listed.locations.is_empty()
+        && listed.unparsed.is_empty()
+        && holds_unlisted_messages(ctx, info).await?
+    {
+        inventory.report_unmapped(
+            &stream.name,
+            None,
+            "the stream holds messages but no session log's first entry",
+        );
+    }
     inventory.streams.push(CohortStreamReport {
         stream_name: stream.name.clone(),
         date: stream.date,
@@ -267,43 +297,6 @@ async fn inventory_stream(
         inventory_prefix(ctx, inventory, location).await?;
     }
     Ok(())
-}
-
-/// The cohort stream `config` describes, when its name parses, its
-/// subjects are exactly the ones a cohort stream is created with, and it
-/// has the limits one is created with. `Err` carries the reason it can't be
-/// read as one.
-pub(crate) fn mapped_stream(config: &StreamConfig) -> std::result::Result<CohortStream, String> {
-    let stream = CohortStream::parse(&config.name)
-        .ok_or_else(|| "the name is not one a cohort session's log is given".to_string())?;
-    let expected = stream.subjects();
-    if config.subjects != [expected.as_str()] {
-        return Err(format!(
-            "the stream's subjects are {:?}, not [\"{expected}\"]",
-            config.subjects
-        ));
-    }
-    // A prefix is listed by its entry 1, which is sound only while nothing
-    // removes one entry on its own.
-    if entry_removing_limits(config) != entry_removing_limits(&stream.stream_config(1)) {
-        return Err("its limits can remove entries individually".to_string());
-    }
-    Ok(stream)
-}
-
-/// The age, message count, byte size and per-subject count limits of
-/// `config`, any of which could remove one entry of a prefix. Zero or less
-/// is no limit: the server reports a count or size it was not given as -1.
-fn entry_removing_limits(config: &StreamConfig) -> (Option<Duration>, [Option<i64>; 3]) {
-    let limit = |value: i64| (value > 0).then_some(value);
-    (
-        (!config.max_age.is_zero()).then_some(config.max_age),
-        [
-            limit(config.max_messages),
-            limit(config.max_bytes),
-            limit(config.max_messages_per_subject),
-        ],
-    )
 }
 
 async fn inventory_prefix(

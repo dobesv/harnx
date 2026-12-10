@@ -336,3 +336,36 @@ pub(crate) async fn subscribe_registered(
         .expect("the connection stays open");
     subscription
 }
+
+/// A cohort stream of `created_at`'s date holding entry 2 of a prefix and
+/// nothing else: messages under no prefix's entry 1, of a key no record
+/// names.
+// qual:test_helper
+pub(crate) async fn stream_without_a_first_entry(
+    js: &Context,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> CohortLocation {
+    let key = record(AGENT, &new_id(), SessionLogLayout::Cohort).storage_key();
+    let location = CohortLocation::mint(Some(AGENT), &key, created_at).unwrap();
+    js.get_or_create_stream(location.stream_config(1).unwrap())
+        .await
+        .unwrap();
+    store_entries(js, &location, 2, 2).await;
+    location
+}
+
+/// The info of a [`stream_without_a_first_entry`] as a stream listing
+/// reports it, holding one message, taken before the stream is emptied: a
+/// listing that is stale by the time a pass reads the stream.
+// qual:test_helper
+pub(crate) async fn listed_then_emptied(
+    js: &Context,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> jetstream::stream::Info {
+    let location = stream_without_a_first_entry(js, created_at).await;
+    let mut stream = js.get_stream(&location.stream).await.unwrap();
+    let listed = stream.info().await.unwrap().clone();
+    assert_eq!(listed.state.messages, 1);
+    stream.purge().await.unwrap();
+    listed
+}

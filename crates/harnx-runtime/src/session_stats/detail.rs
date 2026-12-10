@@ -1,13 +1,13 @@
 //! One session's storage report, from targeted leader reads. The session
 //! view may spend per-session requests; the aggregate views may not.
 use super::report::{
-    OwnedAttachments, OwnedCount, OwnedPlans, SessionHolds, SessionStatsDetail,
+    CohortLogSummary, OwnedAttachments, OwnedCount, OwnedPlans, SessionHolds, SessionStatsDetail,
     SessionStreamSummary, StatsAgentSource,
 };
 use crate::nats_admin::a2a::{evaluate_a2a_holds, A2aHoldInputs};
 use crate::nats_lease::NatsLeaseConfig;
-use crate::nats_session_log::stream_name_for_session;
-use crate::nats_session_metadata::MetadataRecord;
+use crate::nats_session_log::{prefix_tail, stream_name_for_session};
+use crate::nats_session_metadata::{session_log_location, MetadataRecord, SessionMetadata};
 use anyhow::{Context as _, Result};
 use async_nats::jetstream::stream::Info as StreamInfo;
 use chrono::{DateTime, Utc};
@@ -28,6 +28,7 @@ pub(super) async fn collect_session_detail(
         None => None,
     };
     let stream = read_stream_summary(jetstream, &storage_key).await?;
+    let cohort_log = read_cohort_log(jetstream, &record.metadata).await?;
     let lease_store = open_lease_store(jetstream).await?;
     let holds = read_holds(store.as_ref(), lease_store.as_ref(), &storage_key).await?;
     Ok(SessionStatsDetail {
@@ -42,6 +43,7 @@ pub(super) async fn collect_session_detail(
         activity,
         stream_present: stream.is_some(),
         stream,
+        cohort_log,
         holds,
         journal_rows: journal_rows(jetstream, &storage_key).await?,
         checkpoints: checkpoints(jetstream, &storage_key).await?,
@@ -112,11 +114,58 @@ async fn read_stream_summary(
     storage_key: &str,
 ) -> Result<Option<SessionStreamSummary>> {
     let name = stream_name_for_session(storage_key);
-    match jetstream.get_stream(&name).await {
-        Ok(stream) => Ok(Some(stream_summary(stream.cached_info()))),
+    let info = stream_info(jetstream, &name, "session stream").await?;
+    Ok(info.as_ref().map(stream_summary))
+}
+
+/// The cohort log the session's record names, or `None` for a session whose
+/// log is a `SESSION_` stream. The entry count and last write come from the
+/// tail entry, so the log is never walked; the bytes are the whole shared
+/// stream's, since NATS does not report them per subject. A location that
+/// can't be read leaves the view without a cohort log rather than failing
+/// it, as the cluster and agent views count no cohort stream for the session.
+async fn read_cohort_log(
+    jetstream: &async_nats::jetstream::Context,
+    metadata: &SessionMetadata,
+) -> Result<Option<CohortLogSummary>> {
+    let location = match session_log_location(metadata) {
+        Ok(Some(location)) => location,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            log::warn!(
+                "could not read the session log location; reporting no cohort log for the \
+                 session: session_id={} error={error:#}",
+                metadata.session_id
+            );
+            return Ok(None);
+        }
+    };
+    let tail = prefix_tail(jetstream, &location).await?;
+    let shared = stream_info(jetstream, &location.stream, "cohort stream").await?;
+    Ok(Some(CohortLogSummary {
+        entries: tail.map_or(0, |tail| tail.entries),
+        last_write: tail.and_then(|tail| {
+            DateTime::from_timestamp(i64::try_from(tail.last_write_unix_secs).ok()?, 0)
+        }),
+        stream_bytes: shared.as_ref().map(|info| info.state.bytes),
+        stream_messages: shared.as_ref().map(|info| info.state.messages),
+        stream: location.stream,
+        prefix: location.prefix,
+        closed: location.closed,
+    }))
+}
+
+/// A stream's info, or `None` when the stream does not exist.
+async fn stream_info(
+    jetstream: &async_nats::jetstream::Context,
+    name: &str,
+    kind: &str,
+) -> Result<Option<StreamInfo>> {
+    match jetstream.get_stream(name).await {
+        Ok(stream) => Ok(Some(stream.cached_info().clone())),
         Err(error) if crate::nats_admin::stream_missing(&error.kind()) => Ok(None),
         Err(error) => Err(anyhow::Error::from(error))
-            .with_context(|| format!("Failed to inspect session stream '{name}'")),
+            .with_context(|| format!("Failed to inspect {kind} '{name}'")),
     }
 }
 

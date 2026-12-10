@@ -127,6 +127,13 @@ fn is_minted_incarnation(incarnation: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether a stream with `subject` among its subjects could hold entries of
+/// a cohort session log: the subject's first token is the session logs' root
+/// or a wildcard.
+pub(crate) fn reaches_session_log_subjects(subject: &str) -> bool {
+    matches!(subject.split('.').next(), Some(SUBJECT_ROOT | "*" | ">"))
+}
+
 /// The entry number a subject's last token names: digits only, from 1.
 fn entry_number_token(token: &str) -> Option<u64> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
@@ -345,9 +352,11 @@ impl CohortLocation {
 }
 
 /// The configuration of stream `name`, holding the logs of `cohort` under
-/// `subjects`. No age, count, size or per-subject limit: listing a stream's
-/// prefixes by their entry 1 relies on nothing removing one entry of a
-/// prefix on its own.
+/// `subjects`. Limits retention and no age, count, size or per-subject
+/// limit, rollup, per-message TTL or subject delete marker TTL: listing a
+/// stream's prefixes by their entry 1 relies on nothing removing one entry
+/// of a prefix on its own, and the sweep leaves out a stream whose settings
+/// differ from these.
 fn cohort_stream_config(name: String, cohort: &str, subjects: String, replicas: usize) -> Config {
     Config {
         name,
