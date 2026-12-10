@@ -121,9 +121,9 @@ pub enum GuardedPrefixPurge {
 pub(crate) enum Siblings<'a> {
     /// Every mapped stream's prefixes were listed, so these are all of them.
     Listed(&'a [CohortLocation]),
-    /// A stream's prefixes could not be listed, were left out for its
-    /// settings, or include entries under no entry 1: the key may have logs
-    /// the pass did not see.
+    /// A stream's prefixes could not be listed, were left out because it is
+    /// not read as a cohort stream, or include entries under no listed
+    /// prefix: the key may have logs the pass did not see.
     Unknown,
 }
 
@@ -159,7 +159,7 @@ pub(crate) async fn cohort_cleanup_pass(
     if listed.incomplete {
         log::warn!(
             "cohort session log cleanup keeps every prefix whose key has no record this pass: \
-             a stream's prefixes were not listed, so another log of the key may be recent"
+             a stream's prefixes were not all listed, so another log of the key may be recent"
         );
     }
     let mut sweep = Sweep {
@@ -285,7 +285,7 @@ async fn another_log_is_recent(
 struct Sweep<'a> {
     ctx: &'a StreamGcContext,
     by_key: HashMap<String, Vec<CohortLocation>>,
-    /// A stream's prefixes were not listed: `by_key` may miss some.
+    /// A stream's prefixes were not all listed: `by_key` may miss some.
     listing_incomplete: bool,
     window: OrphanStreamCleanupWindow,
     max_deletions: usize,

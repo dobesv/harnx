@@ -498,14 +498,16 @@ fn a_stream_with_an_age_limit_is_unmapped_for_its_settings() {
     );
 }
 
+/// A stream whose subjects reach the session logs' could hold some, whatever
+/// its name; one with other subjects could not.
 #[test]
 fn a_stream_with_other_subjects_is_not_a_cohort_stream() {
-    let config = StreamConfig {
+    let wider = StreamConfig {
         subjects: vec!["slog.>".into()],
         ..cohort_config()
     };
-    let Err(Unmapped::NotCohort(reason)) = mapped_stream(&config) else {
-        panic!("not a cohort stream expected: {:?}", mapped_stream(&config));
+    let Err(Unmapped::LogSubjects(reason)) = mapped_stream(&wider) else {
+        panic!("log subjects expected: {:?}", mapped_stream(&wider));
     };
     assert!(reason.contains("slog.>"), "{reason}");
     let misnamed = StreamConfig {
@@ -514,8 +516,26 @@ fn a_stream_with_other_subjects_is_not_a_cohort_stream() {
     };
     assert!(matches!(
         mapped_stream(&misnamed),
-        Err(Unmapped::NotCohort(_))
+        Err(Unmapped::LogSubjects(_))
     ));
+    for wildcard in ["*.20261203.agent__a.>", ">"] {
+        let config = StreamConfig {
+            subjects: vec![wildcard.into()],
+            ..cohort_config()
+        };
+        let unmapped = mapped_stream(&config).unwrap_err();
+        assert!(unmapped.may_hold_session_logs(), "{wildcard}: {unmapped:?}");
+    }
+    for name in ["SESSIONS_handmade", "SESSIONS_20261203_agent__a"] {
+        let foreign = StreamConfig {
+            name: name.into(),
+            subjects: vec!["handmade.>".into(), "slogs.>".into()],
+            ..cohort_config()
+        };
+        let unmapped = mapped_stream(&foreign).unwrap_err();
+        assert!(matches!(unmapped, Unmapped::NotCohort(_)), "{unmapped:?}");
+        assert!(!unmapped.may_hold_session_logs());
+    }
 }
 
 #[test]

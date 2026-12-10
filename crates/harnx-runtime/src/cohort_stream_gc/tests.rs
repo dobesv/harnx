@@ -529,6 +529,68 @@ async fn a_cohort_stream_with_changed_settings_defers_no_record_cascades() {
     assert_eq!(entries_under(&js, &changed).await, 3);
 }
 
+/// A `SESSIONS_` stream whose subjects are wider than a cohort's is not
+/// listed, and could hold a recent log of any key: the idle prefix of a key
+/// with no record, in a cohort stream beside it, is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_with_wider_log_subjects_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    js.create_stream(jetstream::stream::Config {
+        name: "SESSIONS_20200101_handmade".into(),
+        subjects: vec!["slog.20200101.handmade.>".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (_, orphan) = orphan_with_entries(&js, 2).await;
+
+    let stats = sweep(&js, idle_clock(), 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 2,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+}
+
+/// A first-entry subject under a prefix `mint` does not give is no listed
+/// prefix, and could be a recent log of the orphan's key: the orphan's idle
+/// prefix is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_entry_of_no_minted_prefix_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (_, orphan) = orphan_with_entries(&js, 2).await;
+    let (session, incarnation) = orphan.prefix.rsplit_once('.').unwrap();
+    let stray = format!("{session}.{}.1", &incarnation[..31]);
+    js.publish(stray, "x".into()).await.unwrap().await.unwrap();
+
+    let stats = sweep(&js, idle_clock(), 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 1,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+}
+
 /// An old cohort stream holding only entry 2 of a prefix lists no session
 /// log: it is counted as unmapped and, holding messages, is not removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

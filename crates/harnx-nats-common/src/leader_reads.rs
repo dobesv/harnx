@@ -162,12 +162,13 @@ pub fn answered_by_leader(cluster: Option<&ClusterInfo>) -> bool {
 /// or removed between two page requests shifts the later pages: one subject
 /// is listed twice, or one is skipped. To see a shift, each page after the
 /// first is requested one subject early, at the number of subjects listed so
-/// far less one, and must repeat exactly one subject already listed: none
-/// means a subject before the offset was removed and the page may have
-/// skipped one, two or more mean one was created there. A page that adds no
-/// subject before the listing reaches its total, a page whose total differs
-/// from the first page's, and a listing that does not end with that total
-/// are changes too. A changed listing is listed again, up to
+/// far less one, and must begin at the last subject listed: a page that
+/// begins after it means a subject before the offset was removed and the
+/// page may have skipped one, and a page that begins before it means one was
+/// created there. A page that adds no subject before the listing reaches its
+/// total, a page whose total differs from the first page's, and a listing
+/// that does not end with that total are changes too. A changed listing is
+/// listed again, up to
 /// [`SUBJECT_LISTING_ATTEMPTS`] times in all, and then fails. A listing of
 /// one page, 100,000 subjects, makes one request and cannot change.
 ///
@@ -239,7 +240,7 @@ where
         }
         let subjects = page.state.subjects.unwrap_or_default();
         let first_page = listed.is_empty();
-        if !first_page && !overlaps_by_one(&listed, &subjects) {
+        if !first_page && !begins_at_last_listed(&listed, &subjects) {
             return Ok(None);
         }
         let before = listed.len();
@@ -254,13 +255,14 @@ where
     }
 }
 
-/// Whether `page`, requested one subject before the end of `listed`, repeats
-/// exactly one subject already listed, as it does when nothing changed.
-fn overlaps_by_one(listed: &BTreeMap<String, u64>, page: &HashMap<String, u64>) -> bool {
-    page.keys()
-        .filter(|subject| listed.contains_key(*subject))
-        .count()
-        == 1
+/// Whether `page`, requested one subject before the end of `listed`, begins
+/// at the last subject listed, as it does when nothing changed: the server
+/// sorts the subjects by their bytes before it cuts a page, which is the
+/// order `listed` keeps them in. Every other subject of such a page sorts
+/// after everything listed, so it repeats that one subject and no other.
+fn begins_at_last_listed(listed: &BTreeMap<String, u64>, page: &HashMap<String, u64>) -> bool {
+    let last_listed = listed.keys().next_back();
+    last_listed.is_some() && page.keys().min() == last_listed
 }
 
 async fn subject_page(
@@ -490,6 +492,24 @@ mod tests {
         .await;
         assert_eq!(names(&listed.unwrap()), ["a", "b", "c"]);
         assert_eq!(offsets, [0, 1, 0, 1]);
+    }
+
+    /// Page size three over a to f: the first page is [a, b, c]. Then `c` is
+    /// removed and `a0` created, so the page at offset 2 is [b, d, e]. It
+    /// repeats one listed subject, but not the last one, and taking it would
+    /// keep `c` and leave out `a0` while agreeing with the total.
+    #[tokio::test]
+    async fn a_page_that_begins_before_the_last_listed_subject_is_listed_again() {
+        let (listed, offsets) = list_pages(vec![
+            page(6, &["a", "b", "c"]),
+            page(6, &["b", "d", "e"]),
+            page(6, &["a", "a0", "b"]),
+            page(6, &["b", "d", "e"]),
+            page(6, &["e", "f"]),
+        ])
+        .await;
+        assert_eq!(names(&listed.unwrap()), ["a", "a0", "b", "d", "e", "f"]);
+        assert_eq!(offsets, [0, 2, 0, 2, 4]);
     }
 
     #[tokio::test]

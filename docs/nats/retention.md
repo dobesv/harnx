@@ -283,9 +283,10 @@ retention, and no age, message, byte or per-subject limit, rollup, per-message
 TTL or subject delete marker TTL. Under any other setting one entry of a prefix
 could leave on its own, and a prefix is found by its entry 1. A stream that
 fails these checks is counted as unmapped, logged and never touched, and so is
-a subject that is not a prefix's entry 1. A stream whose prefixes can't be
-listed, a listing that names no leader included, counts an error and is
-neither swept nor removed that pass.
+a first-entry subject whose storage key or incarnation is not shaped like the
+ones harnx gives a prefix. A stream whose prefixes can't be listed, a listing
+that names no leader included, counts an error and is neither swept nor
+removed that pass.
 
 A stream that lists no prefix's entry 1 but held messages in the stream
 listing is read again from its leader. If it still holds messages, it is
@@ -293,12 +294,21 @@ counted as unmapped: those entries are under no entry 1, so nothing would
 find them. A stream emptied or deleted since the stream listing is not
 counted, and a failed read counts an error.
 
-The pass can't tell whether a key has a recent log in a stream it did not
-list: one that can't be listed, one with a cohort's name and subjects but
-other settings, or one that holds messages under no entry 1. While any such
-stream exists, the pass keeps every prefix whose key has no record, in every
-stream, until the stream can be listed. It counts each one as `kept_unlisted`
-and logs one warning; created-again prefixes are still purged.
+The pass can't tell whether a key has a recent log it did not list. That is
+so while any `SESSIONS_` stream:
+
+- can't be listed;
+- has a cohort's name and subjects but other settings;
+- is not a cohort's by name or subjects, yet has a subject that reaches the
+  session logs' (one that starts with `slog`, `*` or `>`);
+- holds messages under no entry 1; or
+- lists a first-entry subject that is counted as unmapped.
+
+While any such stream exists, the pass keeps every prefix whose key has no
+record, in every stream. It counts each one as `kept_unlisted` and logs one
+warning; created-again prefixes are still purged. A `SESSIONS_` stream whose
+subjects are all elsewhere, such as `handmade.>`, holds no session log and
+keeps nothing back.
 
 The cohort sweep works on the `SESSIONS_` streams that the `SESSION_` sweep's
 stream listing returned, so a cluster with no `SESSIONS_` stream gets the
@@ -334,8 +344,8 @@ three batch limits. When the cluster has any `SESSIONS_` stream, a second line,
 `streams_deleted`, `skipped_recent`, `skipped_active`, `skipped_metadata`,
 `deferred`, `kept_unlisted` when it is not zero, `unmapped` and `errors`. A
 note follows for each of: unmapped streams or subjects, prefixes beyond the
-batch limit, and prefixes kept because a `SESSIONS_` stream could not be read
-as a cohort stream or listed. The first and the last point at
+batch limit, and prefixes kept because a `SESSIONS_` stream may hold session
+logs the run could not list. The first and the last point at
 `harnx list orphan-streams`. Both sweeps work from one stream listing. The
 command fails only when that listing fails, before anything is deleted; any
 later failure is counted in `errors` and the report is printed.

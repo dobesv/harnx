@@ -127,6 +127,13 @@ fn is_minted_incarnation(incarnation: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether a stream with `subject` among its subjects could hold entries of
+/// a cohort session log: the subject's first token is the session logs' root
+/// or a wildcard.
+pub(crate) fn reaches_session_log_subjects(subject: &str) -> bool {
+    matches!(subject.split('.').next(), Some(SUBJECT_ROOT | "*" | ">"))
+}
+
 /// The entry number a subject's last token names: digits only, from 1.
 fn entry_number_token(token: &str) -> Option<u64> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {

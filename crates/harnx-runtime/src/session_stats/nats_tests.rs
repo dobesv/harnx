@@ -997,12 +997,13 @@ async fn nats_cluster_and_agent_stats_report_cohort_streams() -> Result<()> {
     seed_session(&js, &store, "alpha", "legacy", true).await?;
     let entries = 3;
     let (_, location) = session_with_entries(&js, entries).await;
+    let stream_bytes = stream_bytes(&js, &location.stream).await?;
 
     let cluster = super::collect_cluster_stats(&config, "stats").await?;
     let cohort = &cluster.streams.cohort;
     assert_eq!(cohort.streams.count, 1);
     assert_eq!(cohort.streams.messages, entries);
-    assert!(cohort.streams.bytes > 0);
+    assert_eq!(cohort.streams.bytes, stream_bytes);
     assert_eq!(cohort.unmapped.count, 0);
     assert_eq!(cohort.sessions, 1);
     assert_eq!(cluster.streams.metadata_only_sessions, 0);
@@ -1013,6 +1014,7 @@ async fn nats_cluster_and_agent_stats_report_cohort_streams() -> Result<()> {
         .find(|agent| agent.agent == StatsAgentSource::Named { name: AGENT.into() })
         .expect("the cohort session's agent has totals");
     assert_eq!(owner.cohort.count, 1);
+    assert_eq!(owner.cohort.bytes, stream_bytes);
     assert_eq!(owner.cohort_sessions, 1);
 
     let agent = super::collect_agent_stats(&config, "stats", AGENT).await?;
@@ -1021,8 +1023,15 @@ async fn nats_cluster_and_agent_stats_report_cohort_streams() -> Result<()> {
     assert_eq!(agent.cohort_streams[0].name, location.stream);
     assert_eq!(agent.cohort_streams[0].sessions, 1);
     assert_eq!(agent.cohort_streams[0].messages, entries);
+    assert_eq!(agent.cohort_streams[0].bytes, stream_bytes);
+    assert_eq!(agent.cohort.bytes, stream_bytes);
     assert!(agent.largest_sessions.is_empty());
     Ok(())
+}
+
+/// How many bytes the broker reports `stream` holds, read fresh.
+async fn stream_bytes(js: &jetstream::Context, stream: &str) -> Result<u64> {
+    Ok(js.get_stream(stream).await?.info().await?.state.bytes)
 }
 
 /// A cohort session's view reports its log from the record's location and
@@ -1037,6 +1046,7 @@ async fn nats_session_stats_detail_reports_a_cohort_log() -> Result<()> {
     };
     let js = jetstream::new(async_nats::connect(server.url()).await?);
     let (metadata, location) = session_with_entries(&js, 3).await;
+    let stream_bytes = stream_bytes(&js, &location.stream).await?;
 
     let detail =
         super::detail::collect_session_detail("test", &js, AGENT, &metadata.session_id).await?;
@@ -1048,9 +1058,35 @@ async fn nats_session_stats_detail_reports_a_cohort_log() -> Result<()> {
     assert_eq!(log.entries, 3);
     assert!(log.last_write.is_some());
     assert_eq!(log.stream_messages, Some(3));
-    assert!(log.stream_bytes.is_some_and(|bytes| bytes > 0));
+    assert_eq!(log.stream_bytes, Some(stream_bytes));
     assert!(detail.stream.is_none());
     assert!(!detail.stream_present);
+    Ok(())
+}
+
+/// A record whose log location can't be read still gets its view, with no
+/// cohort log in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nats_session_stats_detail_survives_an_unreadable_log_location() -> Result<()> {
+    use crate::nats_session_log::cohort_test_support::{new_id, put_record, record, AGENT};
+    use crate::session_log_layout::SessionLogLayout;
+    harnx_core::require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let js = jetstream::new(async_nats::connect(server.url()).await?);
+    let mut metadata = record(AGENT, &new_id(), SessionLogLayout::Cohort);
+    metadata.extensions.insert(
+        crate::nats_session_metadata::SESSION_LOG_NAMESPACE.into(),
+        serde_json::json!("x"),
+    );
+    put_record(&js, &metadata).await;
+
+    let detail =
+        super::detail::collect_session_detail("test", &js, AGENT, &metadata.session_id).await?;
+
+    assert!(detail.cohort_log.is_none());
+    assert!(detail.stream.is_none());
     Ok(())
 }
 

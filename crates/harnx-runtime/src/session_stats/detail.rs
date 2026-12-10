@@ -121,15 +121,24 @@ async fn read_stream_summary(
 /// The cohort log the session's record names, or `None` for a session whose
 /// log is a `SESSION_` stream. The entry count and last write come from the
 /// tail entry, so the log is never walked; the bytes are the whole shared
-/// stream's, since NATS does not report them per subject.
+/// stream's, since NATS does not report them per subject. A location that
+/// can't be read leaves the view without a cohort log rather than failing
+/// it, as the cluster and agent views count no cohort stream for the session.
 async fn read_cohort_log(
     jetstream: &async_nats::jetstream::Context,
     metadata: &SessionMetadata,
 ) -> Result<Option<CohortLogSummary>> {
-    let Some(location) =
-        session_log_location(metadata).context("Failed to read the session's log location")?
-    else {
-        return Ok(None);
+    let location = match session_log_location(metadata) {
+        Ok(Some(location)) => location,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            log::warn!(
+                "could not read the session log location; reporting no cohort log for the \
+                 session: session_id={} error={error:#}",
+                metadata.session_id
+            );
+            return Ok(None);
+        }
     };
     let tail = prefix_tail(jetstream, &location).await?;
     let shared = stream_info(jetstream, &location.stream, "cohort stream").await?;

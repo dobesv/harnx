@@ -783,8 +783,8 @@ mod tests {
                  Unmappable cohort streams and subjects are reported and never purged; see \
                  'harnx list orphan-streams --cluster prod'.\n\
                  2 cohort prefixes whose session has no record are kept: a SESSIONS_ stream \
-                 could not be read as a cohort stream or listed, so they wait until it can \
-                 be; see 'harnx list orphan-streams --cluster prod'.\n"
+                 may hold session logs this run could not list, so they wait until it can; \
+                 see 'harnx list orphan-streams --cluster prod'.\n"
             ),
             "{text}"
         );

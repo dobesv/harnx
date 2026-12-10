@@ -103,8 +103,8 @@ fn render_cohort_cleanup(out: &mut String, stats: &CohortCleanupStats, cluster: 
     }
     if stats.kept_unlisted > 0 {
         out.push_str(&format!(
-            "{} cohort prefixes whose session has no record are kept: a SESSIONS_ stream could \
-             not be read as a cohort stream or listed, so they wait until it can be; see \
+            "{} cohort prefixes whose session has no record are kept: a SESSIONS_ stream may \
+             hold session logs this run could not list, so they wait until it can; see \
              'harnx list orphan-streams --cluster {cluster}'.\n",
             stats.kept_unlisted
         ));

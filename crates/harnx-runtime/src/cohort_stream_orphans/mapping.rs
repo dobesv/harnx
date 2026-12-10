@@ -3,15 +3,19 @@
 //! of a prefix on its own, so a stream is read as one only with the settings
 //! a cohort stream is created with.
 
-use crate::session_log_layout::CohortStream;
+use crate::session_log_layout::{reaches_session_log_subjects, CohortStream};
 use async_nats::jetstream::stream::{Config as StreamConfig, RetentionPolicy};
 use std::time::Duration;
 
 /// Why a `SESSIONS_` stream is not read as a cohort stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Unmapped {
-    /// Its name or its subjects are not a cohort stream's.
+    /// Its name or its subjects are not a cohort stream's, and none of its
+    /// subjects reaches the session logs'.
     NotCohort(String),
+    /// Its name or its subjects are not a cohort stream's, and a subject of
+    /// its own reaches the session logs', so it could hold some.
+    LogSubjects(String),
     /// It has a cohort stream's name and subjects, and settings under which
     /// one entry of a prefix can leave on its own.
     Settings(String),
@@ -20,8 +24,16 @@ pub(crate) enum Unmapped {
 impl Unmapped {
     pub(crate) fn reason(&self) -> &str {
         match self {
-            Unmapped::NotCohort(reason) | Unmapped::Settings(reason) => reason,
+            Unmapped::NotCohort(reason)
+            | Unmapped::LogSubjects(reason)
+            | Unmapped::Settings(reason) => reason,
         }
+    }
+
+    /// Whether the stream could hold session logs that nothing lists while
+    /// it is not read as a cohort stream.
+    pub(crate) fn may_hold_session_logs(&self) -> bool {
+        !matches!(self, Unmapped::NotCohort(_))
     }
 }
 
@@ -31,14 +43,20 @@ impl Unmapped {
 /// created with. `Err` says why it can't be read as one.
 pub(crate) fn mapped_stream(config: &StreamConfig) -> std::result::Result<CohortStream, Unmapped> {
     let stream = CohortStream::parse(&config.name).ok_or_else(|| {
-        Unmapped::NotCohort("the name is not one a cohort session's log is given".to_string())
+        not_cohort(
+            config,
+            "the name is not one a cohort session's log is given".to_string(),
+        )
     })?;
     let expected = stream.subjects();
     if config.subjects != [expected.as_str()] {
-        return Err(Unmapped::NotCohort(format!(
-            "the stream's subjects are {:?}, not [\"{expected}\"]",
-            config.subjects
-        )));
+        return Err(not_cohort(
+            config,
+            format!(
+                "the stream's subjects are {:?}, not [\"{expected}\"]",
+                config.subjects
+            ),
+        ));
     }
     // A prefix is listed by its entry 1, which is sound only while nothing
     // removes one entry on its own.
@@ -55,6 +73,20 @@ pub(crate) fn mapped_stream(config: &StreamConfig) -> std::result::Result<Cohort
         ));
     }
     Ok(stream)
+}
+
+/// Why a stream whose name or subjects are not a cohort stream's is not read
+/// as one, by whether its subjects could still hold session logs.
+fn not_cohort(config: &StreamConfig, reason: String) -> Unmapped {
+    let reaches_logs = config
+        .subjects
+        .iter()
+        .any(|subject| reaches_session_log_subjects(subject));
+    if reaches_logs {
+        Unmapped::LogSubjects(reason)
+    } else {
+        Unmapped::NotCohort(reason)
+    }
 }
 
 /// The settings of `config` other than its limits under which one entry of
