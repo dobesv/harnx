@@ -568,8 +568,8 @@ Fixes to the sweep, found in review of the previous pull request and of this one
    it finds a live one. This replaces the sweep's own second record read. It changes the
    `SESSION_` sweep too, so it has a changeset.
 9. **A subject listing that changed while it was paged is listed again,** up to three times, then
-   fails. Each page after the first starts one subject before the offset and must repeat exactly
-   one subject already listed, so a shift in either direction is seen, as is a page total that
+   fails. Each page after the first starts one subject before the offset and must begin at the
+   last subject already listed, so a shift in either direction is seen, as is a page total that
    changes. A failed listing already keeps the stream out of the sweep and defers no-record
    cascades.
 10. **A cohort stream must also keep the retention policy, rollup and per-message TTL settings it
@@ -582,6 +582,13 @@ Fixes to the sweep, found in review of the previous pull request and of this one
     are not checked one by one: that is one subject per entry.
 12. **Prefixes kept because the listing was incomplete are counted apart from prefixes left by the
     batch limit,** and `delete orphan-streams` prints a note for each cause.
+13. **Anything in a `SESSIONS_` stream that could be a session log the pass did not list marks
+    the listing incomplete.** Besides 10 and 11, that is a stream that is not a cohort's by name
+    or subjects but has a subject reaching the session logs' (first token `slog`, `*` or `>`),
+    and a first-entry subject whose storage key or incarnation is not shaped like a minted one. A
+    `SESSIONS_` stream whose subjects are all elsewhere keeps nothing back.
+14. **The session view reports no cohort log when the record's location can't be read,** and logs
+    it, as the cluster and agent views count no cohort stream for such a session.
 
 ## Decided with Dobes
 

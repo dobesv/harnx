@@ -486,7 +486,7 @@ Run: `PROTOC=/usr/bin/protoc NATS_SERVER_BIN="$(asdf which nats-server)" cargo n
 
 ## Decisions and learnings
 
-Written from the session that planned and ran this work: the conversation, the subagent reports and reviews, the branch's commits, and the review comments on the previous pull request (#3343).
+Written from the session that planned and ran this work: the conversation, the subagent reports and reviews, the branch's commits, and the review comments on the previous pull request (#3343) and on this one (#3365).
 
 ### Decisions
 
@@ -504,26 +504,33 @@ Written from the session that planned and ran this work: the conversation, the s
 - **Declined: the manual cleanup's `log_entries_deleted` counting what the purge removed.** It stays the tail number read before the cascade, as `stream_bytes_deleted` is the size read before it. The agent decided.
 - **Declined: a leader check on the session view's shared-stream size.** Read-only display; the legacy view reads the same way. The agent decided.
 - **No changeset for the new fields of `harnx info sessions --json`.** They are additive and zero without cohort streams. The one changeset is for the orphan sweep leaving a session created again.
+- **Six findings from the automated reviews of this pull request were fixed in a second commit on the branch; six were deferred or declined.** The agent proposed the split and the developer approved it. Fixed:
+  - a page of the subject listing must begin at the last subject listed, not just repeat one listed subject. The looser check accepted a page taken after the last listed subject was removed and another created before it, keeping the removed subject and leaving out the new one;
+  - a `SESSIONS_` stream that is not a cohort's by name or subjects, but has a subject that reaches the session logs' (first token `slog`, `*` or `>`), marks the listing incomplete, and so does a first-entry subject of no minted prefix. A stream whose subjects are all elsewhere still keeps nothing back;
+  - the session view reports no cohort log, and logs a warning, when the record's location can't be read, as the cluster and agent views do;
+  - the stats tests compare the reported bytes with the stream's;
+  - the sweep's broker tests are in both nextest broker groups.
+- **Deferred from that review to the creation-switch work:** a session created after the orphan cascade's own record read losing its key's other state, which needs the creator to refuse a key that is being deleted; creating cohort streams with single-message deletion denied, since comparing that setting changes nothing while streams are created allowing it, and it may not be changeable on an existing stream; an explicit unreadable-location state in the manual cleanup's report; reading only the tail's number in the manual cleanup's probe.
+- **Declined from that review:** counting a stray `SESSION_` stream into a cohort session's size, which only a stream the orphan sweep removes can cause; and finding a prefix that lost its entry 1 beside listed prefixes, which would take a listing of every entry.
 - **Deferred to the creation-switch work:**
   - a settings-changed stream missing from the agent view;
   - re-validating a stream's configuration from the listing response;
   - a malformed tail subject failing the manual cleanup's probe;
   - an unreadable location shown as legacy in the cleanup report (it is now logged);
   - "named by N sessions" printed with zero streams;
-  - a stream with a cohort's name and wider subjects not marking the listing incomplete;
-  - a stream with some listed prefixes plus a prefix that lost its entry 1, and unparsed first-entry subjects, not marking it incomplete;
-  - the incomplete-listing note not naming the "entries under no entry 1" cause;
+  - a stream with some listed prefixes plus a prefix that lost its entry 1 not marking the listing incomplete;
   - rights for backend consumers on `SESSIONS_` streams, and worker delete and purge-by-filter on them, which the permission test does not exercise;
   - the invocation journal's own paging loop, which has the gap the subject listing had;
   - handing the periodic pass's records to the cohort pass, typed transient errors for the subject listing, and a counter for streams left by the stream batch limit, as planned.
 
 ### Learnings
 
-- Equal page totals and a matching count of distinct subjects do not show that a paged listing is complete: one removal and one creation between two pages cancel out. Overlapping pages by one subject does, because any net shift before the offset changes the overlap from exactly one.
+- Equal page totals and a matching count of distinct subjects do not show that a paged listing is complete: one removal and one creation between two pages cancel out. Requesting each page one subject early and requiring it to begin at the last subject listed does, because any net shift before the offset moves where the page begins. Requiring only that the page repeat exactly one listed subject is not enough: when the last listed subject is removed and another created before it, the page begins at the subject before and still repeats just one.
 - The session deletion cascade never purged a record it had not read, so a record written after the cascade's own read survives. What the sweep could delete was the record that existed at that read; refusing there, before the A2A fence, closes it. A session created after that read still loses its `SESSION_` stream, lease and other key-scoped state.
 - A test of "the record appeared, so the sweep stopped" can pass on the sweep's early check and never reach the late one. The legacy sweep's new outcome needed a test that creates the record after the first check, by pausing the sweep at a broker request through a `mappings` rule.
 - A count taken from the stream listing at the start of a pass is stale by the time a later listing is compared with it. A check that mixes the two flags a stream another deletion emptied in between.
 - A counter that two causes feed makes the operator's message wrong as soon as one cause can occur without an error.
+- nats-server sorts a stream's subjects by their bytes before it cuts a page of them (`jetstream_api.go`, 2.15.3), and only when the listing is paged; a `BTreeMap<String, _>` keeps the same order.
 - `SESSIONS_` does not start with `SESSION_` (the eighth character differs), so the two stream-name prefixes never match the same stream.
 - Rustqual's limits (300 lines of non-test code per file, 60 per function) moved code into new sibling modules in four of six tasks; plans for files near the limit should name the module to split into.
 - Under load, two tests this branch does not touch failed once: `nats_worker::subagent_toolset::async_session::observation` reported `"unknown"` where it expects `"pending"`. They pass alone. Filed as #3358.
