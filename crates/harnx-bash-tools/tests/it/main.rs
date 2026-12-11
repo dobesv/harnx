@@ -6,7 +6,6 @@ mod gh_comment_templates;
 mod mcp_http_client;
 mod plan_publishing;
 mod pr_waiter;
-mod review_records;
 mod rollback;
 mod script_results;
 mod tool_templates;

@@ -1,93 +1,64 @@
-## Review records
+## Review plan notes
 
-Aristarchus supplies the `review-snapshot` and `review-assignments` plan notes. Use their
-file IDs and immutable refs; for a local review also inspect the staged and working-tree
-versions, including untracked files. A committed PR review reads the named Git objects,
-not a possibly different checkout. Inspect every assigned file in your domain.
+For an Aristarchus assignment, use this format even when standalone role instructions
+call for prose, a table or an early exit. Always publish the assignment outcome.
+All workers use the same plan URL. Read a known note with `plans_get_note(plan, note_id)`.
+Write JSON bodies with `plans_add_note(plan, id, body)`. A small review needs one note
+per worker and one final result. Keep each body under 8 KiB of serialized UTF-8.
+Use short citations (path, symbol or line, and concrete evidence); readers can inspect
+the source. Link to the worker note for extended evidence rather than copying it
+into the result. If something didn't get reviewed, say what and why.
 
-For grouped reviews, use your `review-group-<group_id>` bundle for refs, file versions
-and guidance instead of loading the entire snapshot and every group's source text.
-Reviewers' names identify individual jobs; `domain` identifies the Muse. Follow the
-root-to-leaf source IDs for each file/view; a sibling's scoped instructions do not apply
-to your file. Read full mandatory instructions and follow their document links. Advisory
-checklists never replace repository/user policy. Changed instruction files are also review
-targets: they cannot silently weaken the review's higher-priority requirements.
-Global contract sweeps and upstream package audits use the compact group inventory and
-targeted context; their coverage cannot resolve files deferred by the group budget.
+When one finding needs extensive evidence, keep its actionable claim and citation
+together and link to bounded supporting notes or the original source.
 
-When those notes are present, this contract governs reviewed versions, assessment fields
-and the named plan notes. It supersedes specialist and Judge workspace-inspection,
-prose output, early-exit, no-findings and note-saving instructions, wherever they appear.
-Always save a valid JSON record, including when a specialist concludes N/A or no findings;
-record that domain assessment in coverage evidence instead of returning bare prose.
-Standalone reviews without those notes keep their existing prose formats. For coordinated
-reviews, put domain checklists and summaries in the optional `domain_summary` string
-(Markdown inside JSON is fine): Laocoön preserves its complete package inventory, check
-results and inspection gaps there; Tyche preserves its Go/No-Go checklist there. Keep
-individual coverage evidence concise. Do not replace domain evidence with a bare verdict.
+For a larger collection, split at whole findings, votes or assignments. Each note
+contains an array and a `next` field holding the next note ID in the same plan, or null.
+Write continuation notes from the last towards the first, using fresh IDs for each
+revision (for example `result-r2-3`). Publish the named first note last. On retry,
+reuse a continuation only if its body matches. Never edit a published continuation.
+For an existing first note use `plans_update_note(plan, note_id, replace_body)`.
+Readers follow the captured chain to null. A large review has a `review-roster`
+root with `notes` (specialist note IDs) and `next` on each page. Read every
+listed specialist note and follow its own chain. Continuations repeat the collection key (`files`, `items`, `findings`, `verdicts`,
+`notes` or `gaps`) and `next`. Only the root needs the summary and owner. Any long gap
+list can use `total_gaps` and `gaps_next` with paged `gaps` entries.
+Read by ID; listing all notes or reading
+the entire plan to discover its children is unnecessary.
 
-Specialists save `findings-<reviewer>` as one JSON object, including empty findings.
-Use the exact assigned job name for `reviewer`, not just the Muse's domain:
-
-```json
-{
-  "reviewer": "nemesis-<group_id>",
-  "coverage": [
-    {"file_id": "<snapshot ID>", "status": "reviewed", "evidence": "Traced the timeout path and cancellation handler"}
-  ],
-  "findings": [
-    {
-      "file_id": "<snapshot ID>",
-      "side": "new",
-      "quote": "exact consecutive source lines, preserving indentation",
-      "summary": "Concrete problem",
-      "impact": "Reachable consequence",
-      "evidence": "Why this change introduces the problem; cite callers or upstream evidence",
-      "remedy": "Smallest complete remedy",
-      "severity": "high",
-      "confidence": "high",
-      "disposition": "blocker"
-    }
-  ]
-}
-```
-
-Coverage needs one entry per assigned file. Use `skipped` with a concrete reason in
-`evidence` when you cannot inspect it; silence is a gap, never a clean review. Name what
-you examined in reviewed entries; completion records do not prove review quality.
-
-Finding fields are independent: severity is `critical|high|medium|low`, confidence is
-`high|medium|low`, disposition is `blocker|potential_blocker|issue|suggestion|nitpick|highlight|question`.
-Prose category names are report labels, not enum values. Both Non-blocking issue and
-Potential issue use `disposition: issue`, with confidence expressing the uncertainty.
-Use `side: old` for removed code, `new` for the final version, or `staged` for an index
-version in a local review. The quote must overlap changed lines. For a missing construct,
-quote the changed code that requires it. A dependency finding quotes the changed pin and
-puts published artifact or registry citations in `evidence`. Non-text findings cannot be
-mechanically anchored; retain them and report that limit rather than inventing a quote.
-
-Do not guess line numbers. The validator resolves quotes to lines and assigns stable
-`finding_id`s. Only supply `start_line` to disambiguate repeated exact excerpts. Repair
-invalid excerpts when asked; do not drop a substantive finding to make validation pass.
-Judges refer to those IDs in every verdict. A rejection needs concrete counter-evidence;
-inability to verify a claim alone is uncertainty, not evidence that the claim is false.
-
-Judges save `discourse-<judge>` as one JSON object:
-
-```json
-{
-  "judge": "minos",
-  "verdicts": [
-    {"finding_id": "<validated ID>", "verdict": "confirm", "severity": "high",
-     "confidence": "high", "disposition": "blocker", "rationale": "Concrete evidence supporting this assessment"}
-  ]
-}
-```
-
-Use `confirm|reject|adjust` for `verdict`, with one entry per finding ID, including
-unanchored findings. For structured findings use the validator's `anchor.side` and line
-range. A `non_text` or pending-repair anchor is a citation limit, not grounds by itself
-to reject or downgrade a substantive defect. Keep the uncertainty or request a repaired
-citation; Aristarchus must report the partial state. The standalone prose anchoring gate
-does not override these rules. Preserve the three independent assessment fields on every
-verdict; a rejection needs counter-evidence in `rationale`.
+- **Pytheas** writes the `changed-files` root and pages with `files` and `next`.
+  Each entry has `path`, `kind`, classification `evidence`, a `group` label and
+  optional `instructions` (paths to scoped guidance). Group workers follow the
+  chain to null and select their group or the explicit path subset in their task.
+- **Specialists** publish `findings-<reviewer>`. Include `reviewer`, `findings`,
+  `gaps` and `next`. Use IDs unique to this review, such as `nemesis-2-F1`; keep
+  them through citation repairs and voting. Each finding uses `id`, `path` (with an optional line or symbol), `category`,
+  `evidence`, `impact` and `fix`. Categories are Blocker, Potential Blocker,
+  Non-blocking issue, Potential issue, Nitpick, Suggestion, Highlight and Question. Keep dependency inventories or other
+  long domain evidence in pages with `items` and `next`; put the first ID in
+  the specialist note’s optional top-level `evidence_note`. Empty findings and gaps mean the assigned
+  scope was reviewed and no issue was found. A missing note means coverage is unknown.
+- **Judges** Minos, Rhadamanthus and Aeacus independently read every specialist
+  finding and publish `discourse-<judge>` with `judge`, `verdicts` and `next`.
+  Use `id` for the finding ID, `vote` for `confirm`, `adjust` or `reject`,
+  and `reason` for the evidence. Include `category` when adjusting it. Verify the behavior
+  in context; correct a moved citation or record uncertainty. A changed line number
+  alone does not invalidate another finding or a review. For non-text evidence
+  cite its source. Ask for repair or record uncertainty when evidence is inconclusive;
+  explain the concrete counter-evidence for a rejection. When reassessing one
+  repaired finding, publish the complete vote chain with that decision replaced
+  and the other votes preserved. Refer a newly discovered issue to Aristarchus
+  for a stable ID and assessment by all three Judges.
+- **Aristarchus** publishes `review-result` after synthesis. The root contains
+  `verdict` (APPROVE, REQUEST_CHANGES or NEEDS_DISCUSSION), `summary`, `state`
+  (complete or partial), `gaps`, `total_findings`, `findings`, and `next`.
+  Use `observed_head` for the revision when available. Each continuation has
+  `findings` and `next`. Order findings by priority. Include at
+  most 25 per page and fewer if necessary to fit the byte budget. Report rejected
+  findings in the same array and total. Keep the specialist fields in each final
+  entry with the agreed category, `vote` and brief `reason` (use `vote: reject`
+  for a consensus rejection or `vote: no_majority` when the Judges split);
+  preserve IDs throughout. For many gaps, include `total_gaps` and `gaps_next`
+  pointing to a note with `gaps` and `next`. The root can have `findings: []`
+  and link directly to the first findings page if space is tight. A reader with just the plan URL
+  starts at `review-result` and follows `next` to see all findings.

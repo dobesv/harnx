@@ -51,10 +51,8 @@ orchestrators pick the lowest one that fits the task and default to `hephaestus`
 - **12 Muse specialists**: Calliope (quality), Euterpe (conventions), Thalia (testing), Melpomene (security), Polyhymnia (privacy), Erato (UI/a11y), Terpsichore (refactoring, docs and mechanical conformance), Urania (architecture), Nemesis (reliability), Opis (performance), Tyche (deployment), Laocoön (upstream dependency changes)
 - Selects reviewers by changed file kind: code and tests get the core Muses plus applicable specialists, with a proportionate Urania approach review for code, architectural test changes, and docs that change system contracts or structure; docs get Euterpe and Terpsichore; mechanical changes get Terpsichore; dependency-only updates get Laocoön, which inspects published artifacts without executing package code. Mixed changes combine the applicable reviewers. Agent prompts and instructions count as code.
 - Reviews look for simpler approaches, unnecessary scope, vacuous or costly tests, and safe removal of obsolete code, tests, and docs. Requirement adjustments are explicit options with benefits and lost guarantees; they never silently change the acceptance criteria. Useful improvements can remain non-blocking.
-- **3 Judges**: Minos, Rhadamanthus, Aeacus — independently assess findings with consensus voting; skipped when completed Muse reviews report only Highlights or no findings
-- Captures immutable Git refs and content hashes with `review_save_snapshot`; checks per-file/domain coverage and exact finding excerpts with `review_save_validation`. Missing coverage and invalid anchors remain visible and prevent approval. These script tools save their JSON to plan notes themselves, so no agent copies it.
-- Builds bounded file groups with `review_save_plan`, carrying complete scoped instructions and advisory checklists with provenance. Global contract sweeps follow the group reviews; oversized files remain visible as deferred coverage.
-- Produces Markdown reports plus JSON review records under `.agent/reviews/`; returns them to the caller without posting to GitHub. See [review records](REVIEW.md) for the helper contract and limits.
+- **3 Judges**: Minos, Rhadamanthus, Aeacus — independently assess findings with consensus voting; skipped when completed Muse reviews report no findings
+- Stores specialist findings, independent Judge votes and the final verdict in ordinary bounded plan notes. Read `review-result` and follow its continuation links. See [review records](REVIEW.md).
 
 ### Compaction Agents
 

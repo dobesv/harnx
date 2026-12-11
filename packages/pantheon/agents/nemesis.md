@@ -34,7 +34,7 @@ description: "Reliability specialist \u2014 reviews error handling, retry logic,
 version: '0.5.2'
 variables:
 - name: review_records
-  description: Structured coverage and finding records for deterministic review validation
+  description: Plan notes for findings, Judge assessments and the final verdict
   path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
