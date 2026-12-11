@@ -9,7 +9,8 @@ Reads don't consume feedback. A second wait on the same SHA can return the same 
 
 First unattended ingress recipe: private reverse proxy with client mTLS, plus a service
 machine bearer scoped to immutable GitHub repository ids and `reviews:read`,
-`reviews:reply`, `reviews:resolve` as needed. Browser OAuth sessions are separate.
+`reviews:reply`, `reviews:resolve` as needed (see [Deploying harnx-review](../../docs/deployment/review.md)
+for the service side). Browser OAuth sessions are separate.
 The client doesn't copy cookies, follow login redirects or use the bash `proxy_auth`
 middleware. It connects directly with curl (`--noproxy '*'`), so its host/container must
 have a real permitted route to the private listener. Edge OAuth instead requires an

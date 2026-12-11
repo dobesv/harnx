@@ -6,7 +6,9 @@ explicitly configured local checkouts without changing their index.
 
 Browser OAuth, shared NATS annotations/readiness, viewed state and authenticated live
 invalidations are available with `--auth-config`. Scoped machine APIs return submitted
-feedback only. Browser UI remains separate frontend work. Without auth
+feedback only. See [Deploying harnx-review](../../docs/deployment/review.md) for the
+standalone two-replica deployment guide, built `review-web` UI packaging, private
+ingress/mTLS setup, and isolated local startup verification. Without auth
 configuration the binary denies repository content with `401 authentication_required`;
 there is no anonymous-content switch. Health, metrics, runtime configuration and static
 assets contain no repository data and work without application login. Every route must
@@ -348,8 +350,8 @@ NATS/OAuth/mock fixtures cover two replicas, state replay/browser binding, encry
 storage, refresh/logout races and cached-content denial. Tests use real pinned NATS and
 mock GitHub/OAuth plus actual authenticated Git transport; no production credentials/calls.
 Saved-state/SSE and machine operation routes compose these gates as described below.
-Full browser UI, ingress rollout and packaged browser/mTLS-client smoke remain separate
-frontend/client/deployment work.
+See [Deploying harnx-review](../../docs/deployment/review.md) for `review-web` asset
+packaging, two-replica NATS/ingress topology, and agent container mount prerequisites.
 
 ## Shared review state and machine API
 

@@ -1,0 +1,379 @@
+# Deploying harnx-review
+
+[Documentation](../README.md) · [Deploy Harnx on Kubernetes](../kubernetes-deployment.md) · [harnx-review README](../../crates/harnx-review/README.md) · [Review client](../../packages/pantheon/REVIEW-CLIENT.md)
+
+Deploy the standalone GitHub diff-review service (`harnx-review`), its browser UI (`review-web-assets`), independent NATS JetStream storage, private prefix-preserving ingress, and scoped agent client configuration.
+
+## Architecture and trust boundaries
+
+```text
+Browser (OAuth + Origin/CSRF) ──\
+                                 +──> [Private Reverse Proxy / mTLS Ingress (/review/)]
+Agent   (mTLS + Bearer key)   ──/             |
+                                              v
+                              +---------------+---------------+
+                              |                               |
+                              v                               v
+                     [harnx-review A]                [harnx-review B]
+                     (--cache-root A)                (--cache-root B)
+                              |                               |
+                              +---------------+---------------+
+                                              |
+                                              v
+                                     [NATS JetStream]
+                           (oauth_flows, browser_sessions,
+                            review_documents, review_viewed)
+```
+
+`harnx-review` is a standalone HTTP service. It does not require `harnx-serve`, `harnx-worker`, Harnx sessions, the runtime outbox, MCP servers, or native tool registration.
+
+- **Fail-closed content routes:** Without `--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`), every repository content route returns `401 authentication_required`. There is no anonymous-content flag.
+- **Unauthenticated operational routes:** `GET healthz`, `GET metrics`, `GET api/config`, and static UI shell/asset routes carry no repository data or secrets. Keep the service listener behind your private network and reverse proxy anyway; never expose replica ports directly.
+- **Ingress enforces mTLS, not `harnx-review`:** `harnx-review` serves plain HTTP on `--addr` and relies on the surrounding private network and reverse proxy to terminate TLS, enforce client mTLS (or authenticated edge access), strip or overwrite proxy identity headers, and prevent direct connections around the proxy.
+
+## Prerequisites and packaging
+
+Runtime prerequisites:
+
+- `git` on `PATH` (integration fixtures also require `git-http-backend`).
+- Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
+- NATS Server 2.11+ with JetStream enabled (`nats_replicas` of `1`, `3`, or `5` matching your broker cluster).
+- One writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas).
+- A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
+
+Packaging and asset resolution:
+
+- **Local checkout (`cargo xtask install`):** Builds `harnx-review` and compiles `review-web/` into `<data_dir>/review-web-assets` (`$HARNX_DATA_DIR/review-web-assets`, `$XDG_DATA_HOME/harnx/review-web-assets`, or the platform data directory). When `<data_dir>/review-web-assets/index.html` exists, `harnx-review` serves it automatically unless `--web-assets` (`HARNX_REVIEW_WEB_ASSETS`) overrides the path.
+- **Container image (`docker/harnx.Dockerfile`):** Bundles `/usr/local/bin/harnx-review`, `/usr/local/share/harnx/review-web-assets/`, `git`, and sets `ENV HARNX_REVIEW_WEB_ASSETS=/usr/local/share/harnx/review-web-assets`.
+- **GitHub Releases (`.github/workflows/release.yaml`):** Publishes `harnx-review-<version>-<target>.{tar.gz,zip}` archives alongside `harnx-review-web-assets-<version>.{tar.gz,zip}` (containing `index.html`, JS/CSS bundles, and `assets/pierreWorker-*.js`).
+
+## Credentials and authorization boundaries
+
+`harnx-review` separates four credential surfaces so compromising an agent sandbox or edge proxy does not expose GitHub backend tokens, OAuth client secrets, or user sessions:
+
+1. **Shared NATS keyring (`keyring_file`):** Encrypts stored OAuth flows and browser sessions. Generate with restrictive permissions and share the same file across all replicas:
+
+   ```sh
+   umask 077
+   harnx-credentials-keygen > /run/secrets/harnx-review/keyring.json
+   # Or from a checkout:
+   cargo run --locked -p harnx-credentials --bin harnx-credentials-keygen > /run/secrets/harnx-review/keyring.json
+   ```
+
+   Retain decrypt-only keys in the keyring during key rotation, and back up the file.
+
+2. **GitHub backend credentials (service-side Git and API access):** Configured independently of browser OAuth via either:
+   - **PAT file:** `--github-token-file <path>` (`HARNX_REVIEW_GITHUB_TOKEN_FILE`). The file is reread so operators can rotate tokens without restarting replicas.
+   - **GitHub App installation:** `--github-app-id`, `--github-installation-id`, and `--github-private-key-file` (or `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`, `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`). Mints an RS256 JWT, caches installation tokens until 60 seconds before expiry, and refreshes once on `401`.
+
+   Backend access requires repository metadata and **Contents read** (probed against the requested commit, or a published default branch ref for retained/unpublished targets). Add **Pull requests read** for PR links; PR lookup failures report `pr.unavailable` without blocking comparisons. Backend credentials never grant browser users access to any repository.
+
+3. **Browser OAuth (`--auth-config`):**
+   - `provider: "github-app"`: Uses a GitHub App's user authorization (`client_id` + `client_secret_file`) with callback `<public-base>auth/callback`. Every repository request proves the intersection of the user's permissions and the App installation's permissions.
+   - `provider: "oauth-app"`: Uses a separate GitHub OAuth App (`client_id` + `client_secret_file`) with callback `<public-base>auth/callback`. Requests `repo` scope and works with PAT-backed private repositories without installing a GitHub App (subject to organization OAuth restrictions). Tokens without refresh/expiration fields expire at the 7-day absolute session cap.
+
+   Every repository request proves canonical immutable repository ID and **Contents read** under both the browser user token and the service credential, even when serving from a warm local cache. Positive grant cache TTL is **0**.
+
+   - **Revocation and expiry caveats:** A revoked GitHub user token returns `401` and revokes the shared server session; denied Contents permission returns `403`. In-flight HTTP requests that already passed authorization may finish during a revocation race. Long-lived SSE streams recheck user and service authorization at least every 30 seconds and before grant expiry, closing the stream on failure. No GitHub webhook is required.
+   - **Cookies, Origin, and CSRF:** Cookies are opaque, `HttpOnly`, host-only, `SameSite=Lax`, and scoped to the `--public-base` path. `Secure` follows the configured `--public-base` scheme (`https` is required everywhere except loopback `http://localhost`, `127.0.0.1`, or `[::1]`), never forwarded headers. Every browser `POST`, `PUT`, `PATCH`, and `DELETE` request—including read-only `POST api/compare`, `POST api/file`, and `POST api/snapshot`—requires an `Origin` header matching `--public-base` and an `X-CSRF-Token` from `GET api/auth/session`. Changing `--public-base`, `provider`, or `client_id` isolates existing flow/session keys and requires users to log in again.
+
+4. **Machine bearer grants (`machines` in `--auth-config`):**
+   - Generate a random secret of 32 to 256 ASCII `[A-Za-z0-9_-]` bytes and hash its trimmed UTF-8 text with lowercase SHA-256:
+
+     ```sh
+     umask 077
+     openssl rand -hex 32 > /run/secrets/harnx-review/machine-key
+     sha256sum /run/secrets/harnx-review/machine-key
+     ```
+
+   - Put only the `token_sha256` digest in `auth.json`, never the plaintext key.
+   - Grants require non-zero immutable GitHub `repo_ids`, an RFC3339 `expires_at` timestamp, and explicit `scopes` from `reviews:read`, `reviews:reply`, `reviews:resolve`.
+   - Machine keys reject requests carrying browser `Cookie` headers, cannot access browser raw-content or diff routes, and cannot edit, submit, or impersonate browser reviewers. Grants are loaded at startup; update every replica's `auth.json` and restart replicas to rotate or revoke machine keys.
+
+## Configuration reference
+
+### Auth configuration JSON (`--auth-config`)
+
+`AuthConfig` is capped at 64 KiB and rejects unknown fields:
+
+```json
+{
+  "nats_url": "tls://nats.internal:4222",
+  "nats_credentials_file": "/run/secrets/harnx-review/nats.creds",
+  "nats_tls": true,
+  "nats_ignore_discovered_servers": false,
+  "nats_tls_ca": "/run/secrets/harnx-review/nats-ca.pem",
+  "nats_tls_cert": "/run/secrets/harnx-review/nats-client.pem",
+  "nats_tls_key": "/run/secrets/harnx-review/nats-client.key",
+  "nats_replicas": 3,
+  "keyring_file": "/run/secrets/harnx-review/keyring.json",
+  "provider": "github-app",
+  "client_id": "Iv1.0123456789abcdef",
+  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret",
+  "machines": [
+    {
+      "principal": "pantheon-review-bot",
+      "token_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "repo_ids": [42],
+      "scopes": ["reviews:read", "reviews:reply", "reviews:resolve"],
+      "expires_at": "2027-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `nats_url` | Yes | NATS server URL (`nats://`, `tls://`, `ws://`, or `wss://`). |
+| `nats_credentials_file` | No | Path to NATS JWT/nkey `.creds` file. |
+| `nats_tls` | No | Force TLS (`tls://` already enables TLS without a custom CA). |
+| `nats_ignore_discovered_servers` | No | Ignore broker-advertised cluster peers (useful behind load balancers). |
+| `nats_tls_ca` | No | Path to CA certificate PEM for NATS TLS. |
+| `nats_tls_cert`, `nats_tls_key` | No | Client cert/key PEM paths for NATS mTLS; provide both together. |
+| `nats_replicas` | No | JetStream bucket replicas: `1`, `3`, or `5` (default `1`). |
+| `keyring_file` | Yes | Path to shared `harnx-credentials-keygen` JSON keyring. |
+| `provider` | Yes | `"github-app"` or `"oauth-app"`. |
+| `client_id` | Yes | GitHub App or OAuth App client ID (1–256 bytes). |
+| `client_secret_file` | Yes | Path to OAuth client secret file. |
+| `machines` | No | Array of `{principal, token_sha256, repo_ids, scopes, expires_at}` (default `[]`). |
+
+### CLI flags and environment variables
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON; required for repository content and shared state. |
+| `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for HTTP listener. |
+| `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | `http://127.0.0.1:8086/` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. |
+| `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `.harnx-review-cache` | Per-replica OS-locked Git bare cache root. |
+| `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
+| `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
+| `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires installation ID and key file). |
+| `--github-installation-id` | `HARNX_REVIEW_GITHUB_INSTALLATION_ID` | None | GitHub App installation ID. |
+| `--github-private-key-file` | `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE` | None | Path to GitHub App PEM private key. |
+| `--review-retention-seconds` | `HARNX_REVIEW_RETENTION_SECONDS` | `2592000` (30d) | Inactive review/viewed retention (max 365d). Must match across replicas. |
+| `--review-stream-limit` | `HARNX_REVIEW_STREAM_LIMIT` | `128` | Max concurrent SSE streams per replica (`1..=1024`). |
+| `--source-mode` | — | `github-only` | `github-only` or `configured-local`. |
+| `--local-repo` | — | `[]` | Repeatable `owner/repo@<repo_id>=<path>` local checkout binding. |
+| `--local-root` | — | None | Root directory required for relative `--local-repo` paths. |
+| `--git-processes` | — | `4` | Max concurrent Git subprocesses per replica. |
+| `--git-timeout-seconds` | — | `120` | Git command/queue timeout. |
+| `--max-file-bytes` | — | `1048576` (1 MiB) | Max rendered text bytes per file side. |
+| `--max-files` | — | `2000` | Max changed files per comparison. |
+| `--max-repositories` | — | `128` | Max cached repositories per replica. |
+| `--max-repo-bytes` | — | `2147483648` (2 GiB) | Max per-repository cache size. |
+| `--max-cache-bytes` | — | `10737418240` (10 GiB) | Total Git cache budget per replica. |
+| `--cache-idle-seconds` | — | `604800` (7d) | Idle repository cache eviction TTL. |
+
+## Two-replica deployment behind private ingress
+
+Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `nats_replicas: 3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica its own `--cache-root`:
+
+```sh
+# Replica A
+harnx-review \
+  --addr 127.0.0.1:8086 \
+  --public-base https://reviews.internal/review/ \
+  --cache-root /var/lib/harnx-review/cache-a \
+  --web-assets /usr/local/share/harnx/review-web-assets \
+  --github-app-id 123 \
+  --github-installation-id 456 \
+  --github-private-key-file /run/secrets/harnx-review/app-key.pem \
+  --auth-config /run/secrets/harnx-review/auth.json
+
+# Replica B (separate --cache-root; same NATS, keyring, public-base, and retention)
+harnx-review \
+  --addr 127.0.0.1:8087 \
+  --public-base https://reviews.internal/review/ \
+  --cache-root /var/lib/harnx-review/cache-b \
+  --web-assets /usr/local/share/harnx/review-web-assets \
+  --github-app-id 123 \
+  --github-installation-id 456 \
+  --github-private-key-file /run/secrets/harnx-review/app-key.pem \
+  --auth-config /run/secrets/harnx-review/auth.json
+```
+
+Place both replicas behind a private reverse proxy that terminates TLS, enforces client mTLS (or an authenticated edge proxy with a separate private mTLS route for unattended machine clients), preserves the `/review/` prefix, forwards `Host` and `X-Forwarded-Proto`, and disables SSE buffering:
+
+```nginx
+upstream harnx_review_replicas {
+    server 127.0.0.1:8086;
+    server 127.0.0.1:8087;
+}
+
+server {
+    listen 443 ssl;
+    server_name reviews.internal;
+
+    ssl_certificate /etc/nginx/tls/server.crt;
+    ssl_certificate_key /etc/nginx/tls/server.key;
+    ssl_client_certificate /etc/nginx/tls/client-ca.crt;
+    ssl_verify_client on;
+
+    # Preserve the /review/ subpath matching --public-base https://reviews.internal/review/
+    location /review/ {
+        proxy_pass http://harnx_review_replicas;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        # Required for live SSE invalidations on .../events
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+If an edge OAuth proxy is used in front of browsers, do not send agents through browser OAuth redirects or share browser cookies. Expose an equivalent private mTLS route to `/review/api/machine/` and keep `127.0.0.1:8086` and `127.0.0.1:8087` unreachable except through the proxy.
+
+## Source modes and unpublished local checkouts
+
+- **`github-only` (default):** Reads pushed GitHub refs only and rejects local source requests and `WORKTREE`, even if `--local-repo` mappings remain on the CLI. Requests never accept arbitrary disk paths or Git remote URLs.
+- **`configured-local`:** Enabled with `--source-mode configured-local`, `--local-root <dir>`, and `--local-repo owner/repo@<repo_id>=<path>`. This deliberately exposes unpublished local checkout contents—including staged additions, unstaged edits, and non-ignored untracked files under `head=WORKTREE`—to **every GitHub user authorized to read that repository**. Enable it only when both the checkout files and the repository's authorized reviewers are operator-trusted.
+
+`WORKTREE` comparisons compute a content fingerprint (`mapping`, `head_sha`, and file-content/path/mode hash), stay isolated from committed `HEAD` reviews, and never appear in machine polling. Run a single configured-local replica or keep identical trusted mounts and mappings across replicas.
+
+## Review state, pinned reads, and 410 retention
+
+- **Shared saves vs. submitted readiness:** Browser routes (`api/reviews/{repo_id}/{head_sha}`) return all saved comments and drafts across repo-authorized users. An author must explicitly call `Submit` (`POST .../submit`) with an exact list of `{id, content_version}` pairs—or `[]` for explicit approval without comments—before their feedback becomes ready. Editing, deleting, or adding a comment clears only that author's readiness; replies and completion toggles never create or clear readiness.
+- **Non-consuming pinned-SHA machine reads:** Machine polls (`GET api/machine/reviews/{repo_id}/{head_sha}`) return only currently ready selections (plus replies and completion) and never return drafts. Reads are repeatable and non-consuming; there is no delivery journal, batch cursor, or consumption flag.
+- **Pinned objects and `410 snapshot_unavailable`:** Code routes reconstruct exact pinned commit, merge-base, and blob objects and never substitute moving branch or default-branch bytes. If force-pushes, Git garbage collection, and cache eviction make pinned objects unavailable, code/file reads and new comment creation return `410 snapshot_unavailable`, while saved annotations and line quotes remain readable by immutable `repo_id` via `GET api/reviews/...` and `GET api/machine/reviews/...`. The browser UI retains unsaved editor text across `401`, `409`, `410`, and SSE disconnects.
+
+## Quotas, TTLs, caches, and SSE limits
+
+| Resource | Limit / TTL | Notes |
+| --- | --- | --- |
+| `harnx_review_oauth_flows` | 10 m TTL, 32 KiB/record, 64 MiB bucket | History 1, limit markers; absolute expiry enforced on read. |
+| `harnx_review_browser_sessions` | 7 d TTL, 32 KiB/record, 64 MiB bucket | Absolute lifetime (not extended by refresh); 60 s refresh lease, 15 s OAuth timeout. |
+| `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment, 300 ready reviewers, 16 KiB body/quote. |
+| `harnx_review_viewed` | Matches `--review-retention-seconds`, 128 KiB/record, 128 MiB bucket | History 1, limit markers; 2,000 file entries per user per generation. |
+| Machine JSON response | 64 KiB max | Exceeding returns `413 review_output_too_large` with URL; never truncated or turned into `ready: false`. |
+| Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 7 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
+| SSE streams (`.../events`) | `--review-stream-limit` (default 128/replica) | Exact-key header-only NATS watches (`docs` + user `viewed`), 1-slot queue, 15 s reconcile, `<=30 s` / expiry auth recheck, no `Last-Event-ID` replay. |
+
+All replicas must share the same `nats_replicas` and `--review-retention-seconds`; incompatible JetStream bucket settings fail startup fast. Reads and SSE heartbeats do not extend review retention. Corrupt or unbound numeric cache directories count toward Git cache quotas and require stopping that replica and removing the directory manually.
+
+## Agent client and cloud workflow
+
+Agents do not use browser cookies, edge OAuth redirects, or `harnx-proxy-auth`. Configure the machine client with client mTLS plus a scoped machine bearer mounted read-only inside the agent environment (see [Pushed-commit review client](../../packages/pantheon/REVIEW-CLIENT.md) for the complete protocol and flags):
+
+```text
+/opt/harnx-review-client/wait-for-pr-stable.sh
+/opt/harnx-review-client/wait-review-channel.sh
+/opt/harnx-review-client/harnx-review-client.py
+/run/secrets/harnx-review/{token,client.pem,client.key,ca.pem}
+```
+
+- **Permissions and isolation:** Keep private key and bearer `token` files at mode `0400` or `0600`, readable only by the client UID. Mount only the machine bearer and mTLS client materials—never mount the service's GitHub PAT/App key, OAuth client secret, or NATS keyring into agent containers. These `/opt/harnx-review-client/` and `/run/secrets/harnx-review/` paths are deployment prerequisites that operators must install or mount; existing base sandbox images do not include them automatically.
+- **Environment variables:** Export `HARNX_REVIEW_BASE_URL` (e.g. `https://reviews.internal/review/`), `HARNX_REVIEW_TOKEN_FILE=/run/secrets/harnx-review/token` (or injected `HARNX_REVIEW_TOKEN`), `HARNX_REVIEW_CLIENT_CERT`, `HARNX_REVIEW_CLIENT_KEY`, `HARNX_REVIEW_CA_CERT`, and optional `HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS` (default `15`, range `>0..=180`, connect budget `<=10 s`). In `--no-sandbox` mode, forward these names on `harnx-bash-tools` via `--env`; in sandbox mode, configure `sandbox.env` and explicit read grants for the script and secret paths.
+- **Built-in cloud `bash_exec` waiter recipe:**
+
+  ```sh
+  /opt/harnx-review-client/wait-for-pr-stable.sh \
+    --max-wait-seconds 300 \
+    --repo owner/repo \
+    --branch feature/name \
+    --expected-sha "$pushed_sha" \
+    --review-base-url "$HARNX_REVIEW_BASE_URL"
+  ```
+
+  Set outer `timeout_secs` above `300` with `on_overflow: head_tail` and enough output budget to capture the full JSON result.
+- **Deadlines, retries, output caps, and cancellation limits:**
+  - Channel transport failures use **three consecutive attempts** (spaced by the normal 60-second poll interval) before returning exit `1` with `review_channel_unavailable` and the last known GitHub state.
+  - Exceeding `--max-wait-seconds` terminates any held HTTP or `gh` process groups and emits `PR_PENDING reason=max_wait_exceeded state=pending` with exit `2`.
+  - Helper wire and rendered JSON outputs are independently capped at 64 KiB (`review_output_too_large` + permalink, exit `1`).
+  - Built-in cloud `bash_exec` ignores incoming user messages and renders plain text without JSONL progress; cancel via invocation cancellation or `bash_spawn` + `bash_terminate`. (Pantheon's YAML `wait_for_pr_stable` tool retains `on_user_message: terminate` and JSONL progress.)
+
+## Safe isolated local startup verification
+
+Use a temporary directory, a pinned JetStream-enabled `nats-server`, and fixture secrets to verify two replicas sharing NATS storage without live GitHub credentials or mutating your user install:
+
+```sh
+set -euo pipefail
+export PATH="$(asdf where nats-server)/bin:$PATH"
+tmp="$(mktemp -d)"
+nats_pid=""
+rep_a=""
+rep_b=""
+cleanup() {
+  for pid in ${rep_a:+"$rep_a"} ${rep_b:+"$rep_b"} ${nats_pid:+"$nats_pid"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp/nats" "$tmp/cache-a" "$tmp/cache-b"
+nats-server -js -sd "$tmp/nats" -a 127.0.0.1 -p 14222 >"$tmp/nats.log" 2>&1 &
+nats_pid=$!
+
+umask 077
+./target/debug/harnx-credentials-keygen >"$tmp/keyring.json"
+printf 'fixture-oauth-secret\n' >"$tmp/oauth-secret"
+printf 'fixture-github-token\n' >"$tmp/github-token"
+machine_hash="$(printf 'fixture-machine-key-at-least-32-bytes' | sha256sum | awk '{print $1}')"
+
+cat >"$tmp/auth.json" <<EOF
+{
+  "nats_url": "nats://127.0.0.1:14222",
+  "nats_replicas": 1,
+  "keyring_file": "$tmp/keyring.json",
+  "provider": "oauth-app",
+  "client_id": "test-client-id",
+  "client_secret_file": "$tmp/oauth-secret",
+  "machines": [
+    {
+      "principal": "fixture-bot",
+      "token_sha256": "$machine_hash",
+      "repo_ids": [42],
+      "scopes": ["reviews:read"],
+      "expires_at": "2027-01-01T00:00:00Z"
+    }
+  ]
+}
+EOF
+
+./target/debug/harnx-review \
+  --addr 127.0.0.1:18086 \
+  --public-base http://127.0.0.1:18086/review/ \
+  --cache-root "$tmp/cache-a" \
+  --web-assets review-web/dist \
+  --github-token-file "$tmp/github-token" \
+  --auth-config "$tmp/auth.json" >"$tmp/replica-a.log" 2>&1 &
+rep_a=$!
+
+./target/debug/harnx-review \
+  --addr 127.0.0.1:18087 \
+  --public-base http://127.0.0.1:18086/review/ \
+  --cache-root "$tmp/cache-b" \
+  --web-assets review-web/dist \
+  --github-token-file "$tmp/github-token" \
+  --auth-config "$tmp/auth.json" >"$tmp/replica-b.log" 2>&1 &
+rep_b=$!
+
+for port in 18086 18087; do
+  ready=0
+  for _ in $(seq 1 50); do
+    if curl --fail -sS "http://127.0.0.1:${port}/review/healthz" >/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.2
+  done
+  test "$ready" -eq 1
+done
+
+curl --fail -sS http://127.0.0.1:18086/review/api/config
+curl -sS -i http://127.0.0.1:18086/review/api/auth/session   # Expect 401 authentication_required
+curl -sS -i http://127.0.0.1:18087/review/api/machine/reviews/42/0123456789abcdef0123456789abcdef01234567 # Expect 401
+curl -sS -i http://127.0.0.1:18086/review/auth/login         # Expect 303 to github.com + Path=/review/
+curl --fail -sS http://127.0.0.1:18086/review/owner/repo/compare/main...feature/name | grep -q '<base href="http://127.0.0.1:18086/review/">'
+```
+
+What this isolated recipe verifies and what it leaves out:
+
+- **Verified by the recipe:** Two `harnx-review` replicas connecting to shared NATS JetStream buckets with consistent `--public-base`, `--review-retention-seconds`, and `keyring_file`; fail-closed `401` responses on anonymous session and machine routes; OAuth redirect generation with `Path=/review/`; and prefixed static shell rendering with `<base href="http://127.0.0.1:18086/review/">`.
+- **Not verified by the recipe:** Live GitHub OAuth token exchange, live GitHub API/Git transport, private reverse-proxy TLS/mTLS termination, browser interactions, or live production rollout. For mocked end-to-end OAuth, Git smart-HTTP, and two-replica Playwright coverage, see `crates/harnx-review/tests/it/nats_auth/process.rs::configured_standalone_process_starts_with_nats_and_never_serves_anonymous_repo_data` and `crates/harnx-review/tests/packaged_smoke_fixture.rs`.
+- **Sandboxed client mount checks:** In capability-restricted test sandboxes, the two Pantheon sandbox namespace/secret-permission and exact cloud-mount test cases (`packages/pantheon/scripts/test_review_tool_routes.py`, class `Routes`: `test_actual_yaml_sandbox_env_and_secret_read_permissions` and `test_builtin_exec_exact_cloud_mount_paths`) skip and remain pending CI/outside-sandbox verification (while `packages/pantheon/scripts/test_harnx_review_client.py` passes all 26/26 checks).
