@@ -5403,6 +5403,7 @@ dependencies = [
  "cap-std",
  "chrono",
  "clap",
+ "dirs 7.0.0",
  "futures-util",
  "harnx-credentials",
  "harnx-nats-common",

@@ -132,47 +132,74 @@ fn install(args: InstallArgs) -> Result<()> {
     Ok(())
 }
 
-/// Build the web UI and copy the compiled assets into the directory that
-/// `harnx-serve` loads from by default (`<data_dir>/web-assets`).
-///
-/// The web project lives in `web/` at the workspace root and builds with pnpm
-/// (`pnpm install` + `pnpm build`), emitting static files into `web/dist`.
+/// Build the web UIs and copy the compiled assets into the directories that
+/// `harnx-serve` (`<data_dir>/web-assets`) and `harnx-review`
+/// (`<data_dir>/review-web-assets`) load from by default.
 fn install_web_assets(workspace_root: &Path) -> Result<()> {
-    let web_dir = workspace_root.join("web");
-    if !web_dir.join("package.json").is_file() {
-        bail!(
-            "web project not found at {} (missing package.json); pass --skip-web to skip",
-            web_dir.display()
-        );
-    }
+    install_frontend_assets(workspace_root, "web", "web-assets", "web-ui")?;
+    install_frontend_assets(
+        workspace_root,
+        "review-web",
+        "review-web-assets",
+        "review-web",
+    )?;
+    Ok(())
+}
+
+fn install_frontend_assets(
+    workspace_root: &Path,
+    project_dir_name: &str,
+    asset_dir_name: &str,
+    label: &str,
+) -> Result<()> {
+    let web_dir = validate_frontend_project_dir(workspace_root, project_dir_name, label)?;
 
     let pnpm = pnpm_command();
     install_pnpm_with_corepack(&web_dir)?;
     ensure_pnpm_available(&pnpm, &web_dir)?;
 
-    println!("==> Installing web-ui dependencies (pnpm install)");
+    println!("==> Installing {label} dependencies (pnpm install)");
     let mut install = pnpm_process(&pnpm, &web_dir);
     install.arg("install").arg("--frozen-lockfile");
     run_command(&mut install, "pnpm install")?;
 
-    println!("==> Building web-ui (pnpm build)");
+    println!("==> Building {label} (pnpm build)");
     let mut build = pnpm_process(&pnpm, &web_dir);
     build.arg("build");
     run_command(&mut build, "pnpm build")?;
 
-    let dist = web_dir.join("dist");
-    if !dist.is_dir() {
-        bail!(
-            "web build did not produce a dist directory at {}",
-            dist.display()
-        );
-    }
-
-    let destination = harnx_data_dir()?.join("web-assets");
-    println!("==> Installing web-ui assets -> {}", destination.display());
+    let dist = validate_frontend_dist_dir(&web_dir, label)?;
+    let destination = harnx_data_dir()?.join(asset_dir_name);
+    println!("==> Installing {label} assets -> {}", destination.display());
     replace_dir(&dist, &destination)?;
 
     Ok(())
+}
+
+fn validate_frontend_project_dir(
+    workspace_root: &Path,
+    project_dir_name: &str,
+    label: &str,
+) -> Result<PathBuf> {
+    let web_dir = workspace_root.join(project_dir_name);
+    if !web_dir.join("package.json").is_file() {
+        bail!(
+            "{label} project not found at {} (missing package.json); pass --skip-web to skip",
+            web_dir.display()
+        );
+    }
+    Ok(web_dir)
+}
+
+fn validate_frontend_dist_dir(web_dir: &Path, label: &str) -> Result<PathBuf> {
+    let dist = web_dir.join("dist");
+    if !dist.is_dir() {
+        bail!(
+            "{label} build did not produce a dist directory at {}",
+            dist.display()
+        );
+    }
+    Ok(dist)
 }
 
 /// Resolve the pnpm executable, honoring an override via `PNPM` for
@@ -661,7 +688,7 @@ fn help_text() -> &'static str {
 }
 
 fn install_help_text() -> &'static str {
-    "Build and copy workspace binaries into cargo bin dir\n\nAlso builds the web UI (pnpm) and copies it to the default web-assets\ndirectory that `harnx-serve` loads from (<data_dir>/web-assets).\n\nUsage: cargo xtask install [OPTIONS] [BINS]...\n\nArguments:\n  [BINS]...  Restrict install to one or more workspace binary names\n\nOptions:\n      --debug     Install debug build instead of default release build\n      --skip-web  Skip building and installing the web UI assets\n  -h, --help      Print help"
+    "Build and copy workspace binaries into cargo bin dir\n\nAlso builds the web UIs (pnpm) and copies them to the default asset\ndirectories that `harnx-serve` (<data_dir>/web-assets) and\n`harnx-review` (<data_dir>/review-web-assets) load from.\n\nUsage: cargo xtask install [OPTIONS] [BINS]...\n\nArguments:\n  [BINS]...  Restrict install to one or more workspace binary names\n\nOptions:\n      --debug     Install debug build instead of default release build\n      --skip-web  Skip building and installing the web UI assets\n  -h, --help      Print help"
 }
 
 struct Metadata {
@@ -871,11 +898,14 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let root = unique_tmp("pnpm-bootstrap");
         let web = root.join("web");
+        let review_web = root.join("review-web");
         let bin = root.join("bin");
         let data = root.join("data");
         fs::create_dir_all(&web).unwrap();
+        fs::create_dir_all(&review_web).unwrap();
         fs::create_dir_all(&bin).unwrap();
         fs::write(web.join("package.json"), "{}").unwrap();
+        fs::write(review_web.join("package.json"), "{}").unwrap();
         let scripts = [
             (
                 "corepack",
@@ -923,6 +953,10 @@ esac
 
         assert_eq!(
             fs::read(data.join("web-assets/index.html")).unwrap(),
+            b"built"
+        );
+        assert_eq!(
+            fs::read(data.join("review-web-assets/index.html")).unwrap(),
             b"built"
         );
         fs::remove_dir_all(root).unwrap();

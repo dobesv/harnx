@@ -172,6 +172,7 @@ pub struct Cli {
     pub local_repo: Vec<LocalRepo>,
     #[arg(long)]
     pub local_root: Option<PathBuf>,
+    /// Path to built review-web assets (default: <data_dir>/review-web-assets if present, XDG-aware)
     #[arg(long, env = "HARNX_REVIEW_WEB_ASSETS")]
     pub web_assets: Option<PathBuf>,
     #[command(flatten)]
@@ -196,13 +197,14 @@ pub struct Cli {
 
 impl Cli {
     pub fn service_config(self) -> anyhow::Result<ServiceConfig> {
+        let web_assets = self.web_assets.or_else(default_web_assets_dir);
         let mut config = ServiceConfig {
             public_base: self.public_base,
             cache_root: self.cache_root,
             source_mode: self.source_mode,
             local_repos: self.local_repo,
             local_root: self.local_root,
-            web_assets: self.web_assets,
+            web_assets,
             askpass: std::env::current_exe()?,
             limits: Limits {
                 git_processes: self.git_processes,
@@ -219,6 +221,18 @@ impl Cli {
         config.validate()?;
         Ok(config)
     }
+}
+
+fn default_web_assets_dir() -> Option<PathBuf> {
+    let data_dir = if let Some(v) = std::env::var_os("HARNX_DATA_DIR").filter(|v| !v.is_empty()) {
+        PathBuf::from(v)
+    } else if let Some(v) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(v).join("harnx")
+    } else {
+        dirs::data_dir()?.join("harnx")
+    };
+    let dir = data_dir.join("review-web-assets");
+    dir.join("index.html").is_file().then_some(dir)
 }
 
 pub(crate) fn validate_public_base(base: &Url) -> anyhow::Result<()> {
@@ -282,5 +296,49 @@ impl GithubArgs {
             }
             _ => anyhow::bail!("configure GitHub token file or complete GitHub App credentials"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn default_web_assets_resolves_installed_data_dir_when_present() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("HARNX_DATA_DIR", dir.path().to_str().unwrap());
+        assert_eq!(default_web_assets_dir(), None);
+
+        let assets = dir.path().join("review-web-assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("index.html"), "<html></html>").unwrap();
+        assert_eq!(default_web_assets_dir(), Some(assets));
     }
 }

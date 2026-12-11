@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { useState, type FormEvent } from 'react';
+import type {
+  BrowserActor,
+  ReviewComment,
+  ReviewDoc,
+} from '../types.ts';
+import {
+  formatAuthor,
+  isCommentSubmitted,
+  isOwnComment,
+  shortSha,
+  type CommentClassification,
+} from '../lib/reviewState.ts';
+import { extractRelativeHref } from '../lib/routes.ts';
+
+export interface FormErrorState {
+  code: string;
+  message: string;
+}
+
+interface CommentThreadProps {
+  comment: ReviewComment;
+  review: ReviewDoc | null;
+  actor: BrowserActor | null;
+  publicBase: string;
+  classification: CommentClassification;
+  selectedForSubmit: boolean;
+  onToggleSubmitSelect: (commentId: string, selected: boolean) => void;
+  editOpen: boolean;
+  editDraft: string;
+  editError: FormErrorState | null;
+  editBusy: boolean;
+  onOpenEdit: (comment: ReviewComment) => void;
+  onChangeEditDraft: (commentId: string, value: string) => void;
+  onSaveEdit: (comment: ReviewComment) => Promise<void>;
+  onCancelEdit: (commentId: string) => void;
+  onDelete: (comment: ReviewComment) => Promise<void>;
+  deleteError: FormErrorState | null;
+  deleteBusy: boolean;
+  replyOpen: boolean;
+  replyDraft: string;
+  replyError: FormErrorState | null;
+  replyBusy: boolean;
+  onOpenReply: (commentId: string) => void;
+  onChangeReplyDraft: (commentId: string, value: string) => void;
+  onSubmitReply: (comment: ReviewComment) => Promise<void>;
+  onCancelReply: (commentId: string) => void;
+  onToggleComplete: (comment: ReviewComment) => Promise<void>;
+  completeBusy: boolean;
+  completeError: FormErrorState | null;
+  onNavigateAnchorUrl?: (href: string) => void;
+  showQuote?: boolean;
+}
+
+export function CommentThread({
+  comment,
+  review,
+  actor,
+  publicBase,
+  classification,
+  selectedForSubmit,
+  onToggleSubmitSelect,
+  editOpen,
+  editDraft,
+  editError,
+  editBusy,
+  onOpenEdit,
+  onChangeEditDraft,
+  onSaveEdit,
+  onCancelEdit,
+  onDelete,
+  deleteError,
+  deleteBusy,
+  replyOpen,
+  replyDraft,
+  replyError,
+  replyBusy,
+  onOpenReply,
+  onChangeReplyDraft,
+  onSubmitReply,
+  onCancelReply,
+  onToggleComplete,
+  completeBusy,
+  completeError,
+  onNavigateAnchorUrl,
+  showQuote = true,
+}: CommentThreadProps) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const own = isOwnComment(comment, actor);
+  const submitted = isCommentSubmitted(comment, review);
+  const quote = comment.anchor.quote;
+  const anchorHref = extractRelativeHref(comment.anchor.url, publicBase);
+
+  const handleEditSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    await onSaveEdit(comment);
+  };
+
+  const handleReplySubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    await onSubmitReply(comment);
+  };
+
+  return (
+    <article
+      className={[
+        'rv-comment-card',
+        comment.completed ? 'is-completed' : '',
+        !classification.sameContext ? 'is-other-context' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      aria-label={`Comment by ${formatAuthor(comment.author)}`}
+      data-comment-id={comment.id}
+    >
+      <header className="rv-comment-header">
+        <div className="rv-comment-author-group">
+          <span
+            className={
+              comment.author.kind === 'machine'
+                ? 'rv-author-badge rv-author-machine'
+                : 'rv-author-badge'
+            }
+          >
+            {formatAuthor(comment.author)}
+          </span>
+
+          {submitted ? (
+            <span className="rv-badge rv-badge-ready">Ready for agent</span>
+          ) : (
+            <span className="rv-badge rv-badge-draft">Saved (not submitted)</span>
+          )}
+
+          {comment.completed && <span className="rv-badge rv-badge-done">Completed</span>}
+
+          {!classification.sameContext && (
+            <span className="rv-badge rv-badge-context">
+              Other context (base {shortSha(comment.anchor.snapshot.base_sha)})
+            </span>
+          )}
+
+          {classification.outdated && (
+            <span className="rv-badge rv-badge-warn">Outdated</span>
+          )}
+        </div>
+
+        <div className="rv-comment-header-actions">
+          {own && (
+            <label className="rv-checkbox-row rv-submit-check">
+              <input
+                type="checkbox"
+                checked={selectedForSubmit}
+                onChange={(event) => onToggleSubmitSelect(comment.id, event.target.checked)}
+              />
+              <span>Include in Submit</span>
+            </label>
+          )}
+
+          {!classification.sameContext && (
+            <a
+              className="rv-link-btn"
+              href={anchorHref}
+              onClick={(event) => {
+                if (onNavigateAnchorUrl) {
+                  event.preventDefault();
+                  onNavigateAnchorUrl(anchorHref);
+                }
+              }}
+            >
+              Open comparison
+            </a>
+          )}
+        </div>
+      </header>
+
+      <div className="rv-comment-anchor-meta">
+        <span>{comment.anchor.file.new_path ?? comment.anchor.file.old_path ?? '(file)'}</span>
+        {quote ? (
+          <span>
+            {quote.side === 'old' ? 'Old' : 'New'} L{quote.start}
+            {quote.end !== quote.start ? `–L${quote.end}` : ''}
+          </span>
+        ) : (
+          <span>File comment</span>
+        )}
+      </div>
+
+      {showQuote && quote && (
+        <pre className="rv-quote-block" aria-label="Quoted lines">
+          <code>{quote.text}</code>
+        </pre>
+      )}
+
+      {editOpen ? (
+        <form className="rv-inline-form" onSubmit={handleEditSubmit}>
+          <label className="rv-sr-only" htmlFor={`edit-body-${comment.id}`}>
+            Edit comment
+          </label>
+          <textarea
+            id={`edit-body-${comment.id}`}
+            className="rv-textarea"
+            rows={3}
+            value={editDraft}
+            onChange={(event) => onChangeEditDraft(comment.id, event.target.value)}
+            required
+          />
+          {editError && (
+            <p className="rv-inline-error" role="alert">
+              {editError.message}
+            </p>
+          )}
+          <div className="rv-inline-actions">
+            <button type="submit" className="rv-btn rv-btn-primary rv-btn-sm" disabled={editBusy}>
+              {editBusy ? 'Saving...' : 'Save edit'}
+            </button>
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost rv-btn-sm"
+              onClick={() => onCancelEdit(comment.id)}
+              disabled={editBusy}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="rv-comment-body">{comment.body}</div>
+      )}
+
+      {deleteError && (
+        <p className="rv-inline-error" role="alert">
+          {deleteError.message}
+        </p>
+      )}
+      {completeError && (
+        <p className="rv-inline-error" role="alert">
+          {completeError.message}
+        </p>
+      )}
+
+      <div className="rv-comment-actions">
+        <button
+          type="button"
+          className="rv-btn rv-btn-ghost rv-btn-sm"
+          onClick={() => onOpenReply(comment.id)}
+        >
+          Reply
+        </button>
+
+        <button
+          type="button"
+          className="rv-btn rv-btn-ghost rv-btn-sm"
+          disabled={completeBusy}
+          onClick={() => void onToggleComplete(comment)}
+        >
+          {completeBusy
+            ? 'Updating...'
+            : comment.completed
+              ? 'Reopen'
+              : 'Mark completed'}
+        </button>
+
+        {own && !editOpen && (
+          <button
+            type="button"
+            className="rv-btn rv-btn-ghost rv-btn-sm"
+            onClick={() => onOpenEdit(comment)}
+          >
+            Edit
+          </button>
+        )}
+
+        {own && !confirmDelete && (
+          <button
+            type="button"
+            className="rv-btn rv-btn-danger-ghost rv-btn-sm"
+            onClick={() => setConfirmDelete(true)}
+          >
+            Delete
+          </button>
+        )}
+
+        {own && confirmDelete && (
+          <span className="rv-confirm-group">
+            <button
+              type="button"
+              className="rv-btn rv-btn-danger rv-btn-sm"
+              disabled={deleteBusy}
+              onClick={async () => {
+                await onDelete(comment);
+                setConfirmDelete(false);
+              }}
+            >
+              {deleteBusy ? 'Deleting...' : 'Confirm delete'}
+            </button>
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost rv-btn-sm"
+              disabled={deleteBusy}
+              onClick={() => setConfirmDelete(false)}
+            >
+              Cancel
+            </button>
+          </span>
+        )}
+      </div>
+
+      {comment.replies.length > 0 && (
+        <ul className="rv-reply-list" aria-label="Replies">
+          {comment.replies.map((reply) => (
+            <li key={reply.id} className="rv-reply-item">
+              <div className="rv-reply-header">
+                <span
+                  className={
+                    reply.author.kind === 'machine'
+                      ? 'rv-author-badge rv-author-machine'
+                      : 'rv-author-badge'
+                  }
+                >
+                  {formatAuthor(reply.author)}
+                </span>
+                <time className="rv-timestamp" dateTime={reply.created_at}>
+                  {formatTime(reply.created_at)}
+                </time>
+              </div>
+              <div className="rv-reply-body">{reply.body}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {replyOpen && (
+        <form className="rv-inline-form rv-reply-form" onSubmit={handleReplySubmit}>
+          <label className="rv-sr-only" htmlFor={`reply-body-${comment.id}`}>
+            Write a reply
+          </label>
+          <textarea
+            id={`reply-body-${comment.id}`}
+            className="rv-textarea"
+            rows={2}
+            placeholder="Write a reply..."
+            value={replyDraft}
+            onChange={(event) => onChangeReplyDraft(comment.id, event.target.value)}
+            required
+          />
+          {replyError && (
+            <p className="rv-inline-error" role="alert">
+              {replyError.message}
+            </p>
+          )}
+          <div className="rv-inline-actions">
+            <button type="submit" className="rv-btn rv-btn-primary rv-btn-sm" disabled={replyBusy}>
+              {replyBusy ? 'Replying...' : 'Add reply'}
+            </button>
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost rv-btn-sm"
+              onClick={() => onCancelReply(comment.id)}
+              disabled={replyBusy}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+    </article>
+  );
+}
+
+function formatTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString();
+  } catch {
+    return iso;
+  }
+}

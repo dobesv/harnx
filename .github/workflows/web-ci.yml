@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       web: ${{ steps.filter.outputs.web }}
+      review_web: ${{ steps.filter.outputs.review_web }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,6 +44,9 @@ jobs:
             web:
               - 'web/**'
               - '.github/workflows/web-ci.yml'
+            review_web:
+              - 'review-web/**'
+              - '.github/workflows/web-ci.yml'
 
   web:
     name: Web Build
@@ -51,49 +55,76 @@ jobs:
 
     steps:
       - name: Skip notice
-        if: needs.changes.outputs.web != 'true'
-        run: echo "No web/** changes detected — skipping Web CI and reporting success."
+        if: needs.changes.outputs.web != 'true' && needs.changes.outputs.review_web != 'true'
+        run: echo "No web/** or review-web/** changes detected — skipping Web CI and reporting success."
 
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         with:
           persist-credentials: false
 
       - name: Set up pnpm
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         uses: pnpm/action-setup@v6
         with:
           version: 12.27.0
 
       - name: Set up Node
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '26.14.0'
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            review-web/pnpm-lock.yaml
 
-      - name: Install dependencies
+      - name: Install dependencies (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm install --frozen-lockfile
 
-      - name: Lint
+      - name: Lint (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm lint
 
-      - name: Typecheck
+      - name: Typecheck (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm exec tsc -b
 
-      - name: Test
+      - name: Test (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm exec vitest run
 
-      - name: Build
+      - name: Build (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
+        run: pnpm build
+
+      - name: Install dependencies (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm lint
+
+      - name: Typecheck (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm exec tsc -b
+
+      - name: Test (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm exec vitest run
+
+      - name: Build (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
         run: pnpm build

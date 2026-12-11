@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import type {
+  BrowserActor,
+  ReviewDoc,
+  ReviewTarget,
+} from '../types.ts';
+import {
+  formatAuthor,
+  getAuthorReadiness,
+  isOwnComment,
+  normalizeSelection,
+} from '../lib/reviewState.ts';
+import type { FormErrorState } from './CommentThread.tsx';
+
+export interface SubmitConflictState {
+  staleRevision: number;
+  refreshedRevision: number;
+  message: string;
+}
+
+interface SubmitBarProps {
+  review: ReviewDoc | null;
+  reviewRevision: number | null;
+  target: ReviewTarget | null;
+  actor: BrowserActor | null;
+  selectedIds: Set<string>;
+  onSelectAllMine: () => void;
+  onClearSelection: () => void;
+  onSubmit: (confirmConflictRevision?: number) => Promise<void>;
+  submitBusy: boolean;
+  submitError: FormErrorState | null;
+  submitConflict: SubmitConflictState | null;
+  onDismissConflict: () => void;
+}
+
+export function SubmitBar({
+  review,
+  reviewRevision,
+  target,
+  actor,
+  selectedIds,
+  onSelectAllMine,
+  onClearSelection,
+  onSubmit,
+  submitBusy,
+  submitError,
+  submitConflict,
+  onDismissConflict,
+}: SubmitBarProps) {
+  if (!review || !actor) {
+    return null;
+  }
+
+  const ownComments = review.comments.filter((comment) => isOwnComment(comment, actor));
+  const selected = normalizeSelection(review.comments, actor, selectedIds);
+  const readiness = getAuthorReadiness(review, actor, selectedIds);
+  const allReviewers = Object.values(review.reviewers);
+
+  const buttonLabel =
+    selected.length > 0
+      ? `Submit feedback (${selected.length})`
+      : 'Submit approval (0 comments)';
+
+  return (
+    <section className="rv-submit-bar" aria-label="Review submission and readiness">
+      <div className="rv-submit-main">
+        <div className="rv-submit-status">
+          <div className="rv-submit-title-row">
+            <h2 className="rv-submit-title">Agent Polling Readiness</h2>
+            {readiness.isReadyOnServer ? (
+              <span className="rv-badge rv-badge-ready">
+                {readiness.serverSelected.length > 0
+                  ? `Ready (${readiness.serverSelected.length} selected)`
+                  : 'Ready (approved, 0 comments)'}
+              </span>
+            ) : (
+              <span className="rv-badge rv-badge-draft">Not ready</span>
+            )}
+          </div>
+          <p className="rv-submit-help">
+            {target?.kind === 'worktree'
+              ? 'Local WORKTREE review is separate from pushed-commit polling.'
+              : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.'}
+          </p>
+        </div>
+
+        <div className="rv-submit-controls">
+          {ownComments.length > 0 && (
+            <div className="rv-submit-select-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost rv-btn-sm"
+                onClick={onSelectAllMine}
+              >
+                Select all mine ({ownComments.length})
+              </button>
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost rv-btn-sm"
+                onClick={onClearSelection}
+              >
+                Clear (empty approval)
+              </button>
+            </div>
+          )}
+
+          {!submitConflict && (
+            <button
+              type="button"
+              className="rv-btn rv-btn-primary"
+              disabled={submitBusy || reviewRevision === null}
+              onClick={() => void onSubmit()}
+            >
+              {submitBusy
+                ? 'Submitting...'
+                : readiness.isReadyOnServer && readiness.matchesLocalSelection
+                  ? `Already ready (${selected.length})`
+                  : buttonLabel}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {allReviewers.length > 0 && (
+        <div className="rv-reviewers-row" aria-label="Ready reviewers">
+          <span className="rv-reviewers-label">Ready reviewers:</span>
+          {allReviewers.map((entry) => (
+            <span
+              key={
+                entry.author.kind === 'github'
+                  ? `gh-${entry.author.github_user_id}`
+                  : entry.author.principal
+              }
+              className="rv-reviewer-chip"
+            >
+              {formatAuthor(entry.author)}:{' '}
+              {entry.selected.length > 0
+                ? `${entry.selected.length} comment${entry.selected.length === 1 ? '' : 's'}`
+                : 'approved (0 comments)'}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {submitConflict && (
+        <div className="rv-conflict-banner" role="alert">
+          <div className="rv-conflict-text">
+            <strong>Submit conflict detected (revision {submitConflict.staleRevision} → {submitConflict.refreshedRevision}).</strong>{' '}
+            <span>{submitConflict.message} Your local selection was preserved — review the refreshed state and reconfirm to submit.</span>
+          </div>
+          <div className="rv-conflict-actions">
+            <button
+              type="button"
+              className="rv-btn rv-btn-primary rv-btn-sm"
+              disabled={submitBusy || reviewRevision === null}
+              onClick={() => void onSubmit(submitConflict.refreshedRevision)}
+            >
+              {submitBusy ? 'Confirming...' : `Confirm ${buttonLabel}`}
+            </button>
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost rv-btn-sm"
+              disabled={submitBusy}
+              onClick={onDismissConflict}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {submitError && (
+        <p className="rv-inline-error" role="alert">
+          {submitError.message}
+        </p>
+      )}
+    </section>
+  );
+}

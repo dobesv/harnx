@@ -19,6 +19,7 @@ cap-std.workspace = true
 axum.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
+dirs.workspace = true
 futures-util.workspace = true
 jsonwebtoken.workspace = true
 libc.workspace = true
@@ -42,3 +43,8 @@ tower = { workspace = true, features = ["util"] }
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
+
+[[test]]
+name = "packaged_smoke_fixture"
+path = "tests/packaged_smoke_fixture.rs"
+harness = false

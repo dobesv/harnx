@@ -49,6 +49,7 @@ jobs:
             rust:
               - '**'
               - '!web/**'
+              - '!review-web/**'
               - '!.changeset/**'
               - '!scripts/check_changesets.py'
               - '!scripts/test_check_changesets.py'

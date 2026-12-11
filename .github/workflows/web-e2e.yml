@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       web: ${{ steps.filter.outputs.web }}
+      review_web: ${{ steps.filter.outputs.review_web }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,6 +44,12 @@ jobs:
             web:
               - 'web/**'
               - '.github/workflows/web-e2e.yml'
+            review_web:
+              - 'review-web/**'
+              - 'crates/harnx-review/**'
+              - 'packages/pantheon/scripts/harnx-review-client.py'
+              - 'packages/pantheon/scripts/wait-for-pr-stable.sh'
+              - '.github/workflows/web-e2e.yml'
 
   e2e:
     name: Playwright E2E Tests
@@ -51,49 +58,107 @@ jobs:
 
     steps:
       - name: Skip notice
-        if: needs.changes.outputs.web != 'true'
-        run: echo "No web/** changes detected — skipping Playwright E2E and reporting success."
+        if: needs.changes.outputs.web != 'true' && needs.changes.outputs.review_web != 'true'
+        run: echo "No web/** or review-web/** changes detected — skipping Playwright E2E and reporting success."
 
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         with:
           persist-credentials: false
 
       - name: Set up pnpm
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         uses: pnpm/action-setup@v6
         with:
           version: 12.27.0
 
       - name: Set up Node
-        if: needs.changes.outputs.web == 'true'
+        if: needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: '26.14.0'
           cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            review-web/pnpm-lock.yaml
 
-      - name: Install dependencies
+      - name: Install dependencies (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm install --frozen-lockfile
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium
 
-      - name: Run E2E tests
+      - name: Run E2E tests (web)
         if: needs.changes.outputs.web == 'true'
         working-directory: web
         run: pnpm test:e2e
 
+      - name: Install dependencies (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Rust Toolchain Components (review-web E2E)
+        if: needs.changes.outputs.review_web == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust cache (review-web E2E)
+        if: needs.changes.outputs.review_web == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Prepare protoc and pinned NATS (review-web E2E)
+        if: needs.changes.outputs.review_web == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v protoc >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+          VERSION="v2.15.3"
+          ASSET="nats-server-${VERSION}-linux-amd64.tar.gz"
+          SHA256="32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
+          DOWNLOAD_URL="https://github.com/nats-io/nats-server/releases/download/${VERSION}/${ASSET}"
+          mkdir -p ci-nats "${HOME}/.local/bin"
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors --retry-delay 2 \
+            --connect-timeout 15 --max-time 60 --retry-max-time 180 \
+            --location --silent --show-error --fail --output "ci-nats/${ASSET}" "${DOWNLOAD_URL}"
+          echo "${SHA256}  ci-nats/${ASSET}" | shasum -a 256 --check --status
+          tar -xzf "ci-nats/${ASSET}" -C "${HOME}/.local/bin" --strip-components=1 "${ASSET%.tar.gz}/nats-server"
+          chmod +x "${HOME}/.local/bin/nats-server"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Build packaged UI and fixture (review-web E2E)
+        if: needs.changes.outputs.review_web == 'true'
+        run: |
+          set -euo pipefail
+          (cd review-web && pnpm build)
+          cargo build --locked -p harnx-review --test packaged_smoke_fixture
+
+      - name: Run packaged E2E tests (review-web)
+        if: needs.changes.outputs.review_web == 'true'
+        working-directory: review-web
+        run: pnpm test:e2e
+
       - name: Upload Playwright report
-        if: ${{ needs.changes.outputs.web == 'true' && !cancelled() }}
+        if: ${{ (needs.changes.outputs.web == 'true' || needs.changes.outputs.review_web == 'true') && !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: |
             web/playwright-report/
             web/test-results/
+            review-web/playwright-report/
+            review-web/test-results/
           retention-days: 7
