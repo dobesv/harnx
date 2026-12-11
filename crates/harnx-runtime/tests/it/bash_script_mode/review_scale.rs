@@ -121,21 +121,40 @@ impl Worker<'_> {
     }
 }
 
-async fn specialist_findings(writer: &Worker<'_>) -> Result<Vec<Value>> {
-    let files: Vec<_> = (0..400)
-        .map(|i| json!({"path":format!("src/file-{i}.rs"),"kind":"code","evidence":"added source","group":i/20}))
-        .collect();
+fn changed_files() -> Vec<Value> {
+    (0..400)
+        .map(|i| {
+            json!({
+                "path": format!("src/file-{i}.rs"),
+                "kind": "code",
+                "evidence": "added source",
+                "group": format!("g{}", i / 20 + 1),
+                "label": format!("API / storage {}", i / 20 + 1)
+            })
+        })
+        .collect()
+}
+
+async fn specialist_findings(
+    writer: &Worker<'_>,
+    files: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>)> {
     writer
-        .write_pages("changed-files", "files", &files, json!({}), 50)
+        .write_pages("changed-files", "files", files, json!({}), 50)
         .await?;
+    let mut gaps = Vec::new();
     let mut findings = Vec::new();
-    for n in 0..300 {
-        let reviewer = format!("muse-{n}");
-        let local: Vec<_> = (0..4)
-            .map(|i| {
+    for (n, batch) in files.chunks(4).cycle().take(300).enumerate() {
+        let group = batch[0]["group"].as_str().context("group ID")?;
+        let reviewer = format!("muse-{group}-{}", n + 1);
+        let gap = json!({"reviewer":reviewer,"path":batch[0]["path"],"reason":"Platform-specific behavior was not inspected"});
+        let local: Vec<_> = batch
+            .iter()
+            .enumerate()
+            .map(|(i, file)| {
                 json!({
                     "id": format!("{reviewer}-F{i}"),
-                    "path": files[(n * 4 + i) % files.len()]["path"],
+                    "path": file["path"],
                     "category": "Blocker",
                     "evidence": "failure case ".repeat(80),
                     "impact": "incorrect result",
@@ -147,15 +166,22 @@ async fn specialist_findings(writer: &Worker<'_>) -> Result<Vec<Value>> {
         writer
             .write(
                 &name,
-                json!({"reviewer":reviewer,"findings":local,"gaps":[],"next":null}),
+                json!({"reviewer":reviewer,"findings":local,"gaps":[gap],"next":null}),
             )
             .await?;
-        findings.extend(writer.read_pages(&name, "findings").await?);
+        let note = writer.read(&name).await?;
+        assert_eq!(note["gaps"], json!([gap]));
+        gaps.push(gap);
+        findings.extend_from_slice(note["findings"].as_array().context("specialist findings")?);
     }
-    Ok(findings)
+    Ok((findings, gaps))
 }
 
-async fn publish_judged_result(writer: &Worker<'_>, findings: &mut [Value]) -> Result<()> {
+async fn publish_judged_result(
+    writer: &Worker<'_>,
+    findings: &mut [Value],
+    gaps: &[Value],
+) -> Result<()> {
     let votes: Vec<_> = findings
         .iter()
         .map(|f| json!({"id":f["id"],"vote":"confirm","reason":"verified the failure path"}))
@@ -172,12 +198,17 @@ async fn publish_judged_result(writer: &Worker<'_>, findings: &mut [Value]) -> R
         finding["reason"] = json!("All three Judges verified the failure path");
     }
     assert!(serde_json::to_vec(findings)?.len() > 1_048_576);
+    writer
+        .write_pages("result-gaps-r1", "gaps", &gaps[1..], json!({}), 30)
+        .await?;
     let header = json!({
         "summary": "Confirmed blockers",
         "verdict": "REQUEST_CHANGES",
-        "state": "complete",
+        "state": "partial",
         "total_findings": findings.len(),
-        "gaps": []
+        "gaps": &gaps[..1],
+        "total_gaps": gaps.len(),
+        "gaps_next": "result-gaps-r1"
     });
     writer
         .write_pages("review-result", "findings", findings, header, 6)
@@ -186,10 +217,20 @@ async fn publish_judged_result(writer: &Worker<'_>, findings: &mut [Value]) -> R
     Ok(())
 }
 
+async fn check_gaps(reader: &Worker<'_>, root: &Value, gaps: &[Value]) -> Result<()> {
+    assert_eq!(root["state"], "partial");
+    assert_eq!(root["total_gaps"], 300);
+    let mut reported_gaps = root["gaps"].as_array().context("root gaps")?.clone();
+    let next = root["gaps_next"].as_str().context("first gap page")?;
+    reported_gaps.extend(reader.read_pages(next, "gaps").await?);
+    assert_eq!(reported_gaps, gaps);
+    Ok(())
+}
+
 async fn check_replacement(writer: &Worker<'_>, reader: &Worker<'_>, root: Value) -> Result<()> {
     let old_next = root["next"].as_str().context("first continuation ID")?;
     let previous_page = reader.read(old_next).await?;
-    let revised = json!({"id":"muse-0-F0","category":"Highlight","path":"src/file-0.rs","evidence":"rechecked the change","impact":"handled correctly","fix":"none","vote":"adjust","reason":"repair verified"});
+    let revised = json!({"id":"muse-g1-1-F0","category":"Highlight","path":"src/file-0.rs","evidence":"rechecked the change","impact":"handled correctly","fix":"none","vote":"adjust","reason":"repair verified"});
     writer
         .write("result-r2-1", json!({"findings":[revised],"next":null}))
         .await?;
@@ -240,8 +281,9 @@ async fn nats_review_result_can_be_read_from_the_plan_alone() -> Result<()> {
         scope: &scope,
         allowed: "plans_add_note,plans_update_note,plans_get_note",
     };
-    let mut findings = specialist_findings(&writer).await?;
-    publish_judged_result(&writer, &mut findings).await?;
+    let files = changed_files();
+    let (mut findings, gaps) = specialist_findings(&writer, &files).await?;
+    publish_judged_result(&writer, &mut findings, &gaps).await?;
     let reader_config = script_mode_config(&["plans_get_note"]);
     harnx_runtime::tool_context::refresh_nats_tool_declarations(&reader_config, &scope).await;
     let reader = Worker {
@@ -250,6 +292,8 @@ async fn nats_review_result_can_be_read_from_the_plan_alone() -> Result<()> {
         ..writer
     };
     let root = reader.read("review-result").await?;
+    assert_eq!(reader.read_pages("changed-files", "files").await?, files);
+    check_gaps(&reader, &root, &gaps).await?;
     assert_eq!(root["verdict"], "REQUEST_CHANGES");
     assert_eq!(root["total_findings"], 1200);
     assert_eq!(

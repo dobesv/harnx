@@ -27,8 +27,11 @@ Read by ID; listing all notes or reading
 the entire plan to discover its children is unnecessary.
 
 - **Pytheas** writes the `changed-files` root and pages with `files` and `next`.
-  Each entry has `path`, `kind`, classification `evidence`, a `group` label and
-  optional `instructions` (paths to scoped guidance). Group workers follow the
+  Each entry has `path`, `kind`, classification `evidence`, a short `group` ID (`g1`, `g2`, …) and
+  optional `instructions` (paths to scoped guidance). Keep group IDs unique within
+  the plan and stable on resume. Use an optional `label` for descriptive text.
+  Construct task and note IDs only from lowercase ASCII letters, digits and
+  hyphens; keep each full ID, including prefixes and suffixes, within 64 characters. Group workers follow the
   chain to null and select their group or the explicit path subset in their task.
 - **Specialists** publish `findings-<reviewer>`. Include `reviewer`, `findings`,
   `gaps` and `next`. Use IDs unique to this review, such as `nemesis-2-F1`; keep
@@ -61,4 +64,6 @@ the entire plan to discover its children is unnecessary.
   preserve IDs throughout. For many gaps, include `total_gaps` and `gaps_next`
   pointing to a note with `gaps` and `next`. The root can have `findings: []`
   and link directly to the first findings page if space is tight. A reader with just the plan URL
-  starts at `review-result` and follows `next` to see all findings.
+  starts at `review-result` and follows `next` to see all findings. Read gaps
+  from that same root and, when present, follow `gaps_next`, then each gap
+  page’s `next` until null.
