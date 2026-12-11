@@ -11,6 +11,7 @@ compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_publish_plan
+- stage_plan_visual
 - bash_read_exec_log
 - bash_spawn
 - bash_wait

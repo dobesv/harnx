@@ -63,6 +63,16 @@ Read the plan (`plans_get_plan`), task statuses (`plans_list_tasks`) and every n
 and a `## Decisions and learnings` section from the notes. Leave out secrets, credentials,
 personal data and internal session IDs.
 
+When the stored plan links HTML visuals, create a fresh private staging directory with
+`mktemp -d` under the delivery worktree so the filesystem and bash tools share it. Call
+`stage_plan_visual` for each distinct visual CID. It verifies the MIME type, copies the
+exact bytes and returns the snapshot filename. In the rendered copy,
+write each visual link as `[descriptive title](visual-<sha256>.html)`, including repeated
+references to the same visual. Keep the stored plan intact. Only stage linked HTML visuals.
+Supply the directory as `visuals_dir`, then remove the temporary files after publication.
+If a required visual cannot be retrieved or fails the content scan, report publication
+failure and continue delivery without a published plan URL.
+
 Call `bash_publish_plan` with the rendered Markdown, the delivery branch and the absolute path
 of the delivery worktree. On success stdout has one JSON object; use its `plan_url`. For
 sensitive-content findings, sanitize and retry up to twice. If publication still fails, or any
