@@ -64,12 +64,16 @@ pub struct BrowserGrant {
 }
 
 impl Auth {
+    /// Share one configured NATS transport between standalone authorization and review storage.
+    pub async fn storage_connection(config: &mut AuthConfig) -> anyhow::Result<async_nats::Client> {
+        bootstrap::connect(config).await
+    }
     pub async fn configured(
         mut config: AuthConfig,
         base: Url,
         github: Arc<Github>,
     ) -> anyhow::Result<Arc<Self>> {
-        let client = bootstrap::connect(&mut config).await?;
+        let client = Self::storage_connection(&mut config).await?;
         Self::open(
             config,
             &jetstream::new(client),
@@ -135,7 +139,6 @@ impl Auth {
         }))
     }
     /// T3 SSE must reauthorize no later than this interval, and before grant/token expiry.
-    // qual:api — T3 long-lived SSE must reauthorize at this interval or sooner.
     pub fn stream_recheck_interval() -> Duration {
         Duration::from_secs(AUTH_RECHECK_SECONDS)
     }

@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::{process::ExitCode, sync::Arc};
+use std::process::ExitCode;
 
 use anyhow::Context;
 use clap::Parser;
-use harnx_review::{
-    auth::{config::AuthConfig, Auth},
-    config::Cli,
-    github::Github,
-    http::{self, AppState, DenyAccess},
-    Service,
-};
+use harnx_review::{config::Cli, github::Github, Service};
 
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
-const CACHE_SWEEP_SECONDS: u64 = 3600;
+mod startup;
 
 fn main() -> ExitCode {
     if let Some(code) = harnx_review::git::askpass() {
@@ -47,21 +41,13 @@ async fn run() -> anyhow::Result<()> {
     let mut cli = Cli::parse();
     let addr = cli.addr;
     let auth_config = cli.auth_config.take();
+    let review_policy = cli.review.policy();
     let backend = std::mem::take(&mut cli.github).into_backend()?;
     let config = cli.service_config()?;
     let github = Github::new(backend)?;
-    let auth = match auth_config {
-        Some(path) => Some(
-            Auth::configured(
-                AuthConfig::load(&path).await?,
-                config.public_base.clone(),
-                github.clone(),
-            )
-            .await?,
-        ),
-        None => None,
-    };
     let service = Service::new(config, github).await?;
+    let configured = startup::configure(auth_config, service.clone(), review_policy).await?;
+    let reviews = configured.reviews;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .context("bind review listener")?;
@@ -69,22 +55,14 @@ async fn run() -> anyhow::Result<()> {
         "harnx-review listening on {}; content routes require browser authorization",
         listener.local_addr()?
     );
-    let app = match auth {
-        Some(auth) => auth.protect(http::router(AppState::new(service.clone(), auth.clone()))),
-        None => http::router(AppState::new(service.clone(), Arc::new(DenyAccess))),
-    };
-    let sweeper = tokio::spawn(async move {
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_secs(CACHE_SWEEP_SECONDS));
-        loop {
-            interval.tick().await;
-            if service.cache.sweep().await.is_err() {
-                eprintln!("harnx-review cache cleanup failed");
+    let sweeper = startup::maintenance(service, reviews.clone());
+    axum::serve(listener, configured.router)
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            if let Some(store) = reviews {
+                store.events.stop();
             }
-        }
-    });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        })
         .await?;
     sweeper.abort();
     Ok(())

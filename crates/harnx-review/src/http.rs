@@ -20,12 +20,14 @@ use tokio::sync::Semaphore;
 
 use crate::{
     error::{Error, Result},
-    model::{CompareRequest, FileEntry, FileRequest, RepoName, ReviewTarget, Snapshot, Source},
+    model::{FileRequest, RepoName},
     Service,
 };
 
 mod assets;
+mod comparison;
 use assets::{asset, compare_page, index, runtime_config};
+use comparison::{compare_get, compare_post, snapshot_post};
 
 /// T2 supplies browser OAuth authorization here. Machine credentials must not authorize these raw-content routes.
 /// Returns canonical immutable repository id only after the user's Contents-read probe succeeds.
@@ -60,13 +62,19 @@ impl AccessControl for DenyAccess {
 pub struct AppState {
     pub service: Arc<Service>,
     pub access: Arc<dyn AccessControl>,
+    pub reviews: Option<Arc<crate::reviews::ReviewStore>>,
     requests: Arc<Semaphore>,
 }
 impl AppState {
+    pub fn with_reviews(mut self, reviews: Arc<crate::reviews::ReviewStore>) -> Self {
+        self.reviews = Some(reviews);
+        self
+    }
     pub fn new(service: Arc<Service>, access: Arc<dyn AccessControl>) -> Self {
         Self {
             service,
             access,
+            reviews: None,
             requests: Arc::new(Semaphore::new(policy::HTTP_REQUESTS)),
         }
     }
@@ -143,78 +151,6 @@ async fn bounds(
     response
 }
 
-#[derive(Deserialize)]
-struct CompareQuery {
-    owner: String,
-    repo: String,
-    repo_id: Option<u64>,
-    base: Option<String>,
-    merge_base_sha: Option<String>,
-    head: String,
-    #[serde(default)]
-    source: Source,
-    base_label: Option<String>,
-    head_label: Option<String>,
-}
-async fn compare_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<CompareQuery>,
-) -> Result<Response> {
-    compare(
-        state,
-        headers,
-        CompareRequest {
-            repo: RepoName::new(&query.owner, &query.repo)?,
-            repo_id: query.repo_id,
-            base: query.base,
-            merge_base_sha: query.merge_base_sha,
-            head: query.head,
-            source: query.source,
-            base_label: query.base_label,
-            head_label: query.head_label,
-        },
-    )
-    .await
-}
-async fn compare_post(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<CompareRequest>,
-) -> Result<Response> {
-    compare(state, headers, request).await
-}
-async fn compare(state: AppState, headers: HeaderMap, request: CompareRequest) -> Result<Response> {
-    request.validate()?;
-    let id = state
-        .access
-        .browser_repository(&headers, &request.repo, Some(&request.head))
-        .await?;
-    bounded_json(&state.service.compare(request, id).await?)
-}
-async fn snapshot_post(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(snapshot): Json<Snapshot>,
-) -> Result<Response> {
-    snapshot.validate_locator()?;
-    let id = state
-        .access
-        .browser_repository(&headers, &snapshot.repo.name, Some(&snapshot.head_sha))
-        .await?;
-    let (_handle, files) = state.service.verified_snapshot(&snapshot, id).await?;
-    #[derive(Serialize)]
-    struct Verified {
-        snapshot: Snapshot,
-        target: ReviewTarget,
-        files: Vec<FileEntry>,
-    }
-    bounded_json(&Verified {
-        target: snapshot.review_target(),
-        snapshot,
-        files,
-    })
-}
 #[derive(Deserialize)]
 struct FileQuery {
     locator: String,

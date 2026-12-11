@@ -9,6 +9,7 @@ pub mod git;
 pub mod github;
 pub mod http;
 pub mod model;
+pub mod reviews;
 
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use cache::Cache;
 use config::ServiceConfig;
 use git::Git;
 use github::Github;
+mod kv;
 mod policy;
 
 pub struct Service {

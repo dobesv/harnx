@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::{config::CAS_ATTEMPTS, ReviewEvents, ReviewPolicy};
+use super::{
+    conflict, gone,
+    model::{ReviewDoc, ReviewVersion},
+    random_id,
+    storage::{ReviewBucket, REVIEW_BYTES, VIEWED_BYTES},
+    validation::target_key,
+};
+use crate::{
+    error::{Error, Result},
+    model::{Repository, ReviewTarget},
+};
+use async_nats::jetstream::{self, kv};
+use chrono::Utc;
+use futures_util::StreamExt;
+use std::sync::Arc;
+
+pub struct ReviewStore {
+    pub(super) docs: ReviewBucket,
+    pub(super) viewed: ReviewBucket,
+    pub(super) client: async_nats::Client,
+    pub(super) policy: ReviewPolicy,
+    pub events: ReviewEvents,
+}
+impl ReviewStore {
+    pub async fn open(
+        js: &jetstream::Context,
+        replicas: usize,
+        policy: ReviewPolicy,
+    ) -> anyhow::Result<Arc<Self>> {
+        policy.validate()?;
+        let docs = ReviewBucket::open(
+            js,
+            "harnx_review_documents",
+            policy.retention,
+            REVIEW_BYTES,
+            replicas,
+        )
+        .await?;
+        let viewed = ReviewBucket::open(
+            js,
+            "harnx_review_viewed",
+            policy.retention,
+            VIEWED_BYTES,
+            replicas,
+        )
+        .await?;
+        Ok(Arc::new(Self {
+            docs,
+            viewed,
+            client: js.client(),
+            events: ReviewEvents::new(policy.max_streams),
+            policy,
+        }))
+    }
+    pub(super) fn expired(&self, doc: &ReviewDoc) -> bool {
+        (Utc::now() - doc.updated_at)
+            .to_std()
+            .is_ok_and(|age| age >= self.policy.retention)
+    }
+    pub async fn read(&self, target: &ReviewTarget) -> Result<Option<ReviewVersion>> {
+        let Some(entry) = self
+            .docs
+            .entry(&target_key(target)?)
+            .await?
+            .filter(|e| e.operation == kv::Operation::Put)
+        else {
+            return Ok(None);
+        };
+        let doc: ReviewDoc = self.docs.decode(&entry)?;
+        if doc.target != *target {
+            return Err(super::unavailable());
+        }
+        if self.expired(&doc) {
+            return Ok(None);
+        }
+        Ok(Some(ReviewVersion {
+            revision: entry.revision,
+            review: doc,
+        }))
+    }
+    /// Every first open uses absent-key CAS then rereads the leader, including after losing the create race.
+    pub async fn open_review(
+        &self,
+        target: &ReviewTarget,
+        repository: &Repository,
+        url: &str,
+    ) -> Result<ReviewVersion> {
+        let key = target_key(target)?;
+        if super::validation::target_parts(target)?.0 != repository.id {
+            return Err(Error::forbidden());
+        }
+        for _ in 0..CAS_ATTEMPTS {
+            let entry = self.docs.entry(&key).await?;
+            if let Some(entry) = entry.as_ref().filter(|e| e.operation == kv::Operation::Put) {
+                let doc: ReviewDoc = self.docs.decode(entry)?;
+                if !self.expired(&doc) {
+                    if doc.target != *target {
+                        return Err(super::unavailable());
+                    }
+                    return Ok(ReviewVersion {
+                        revision: entry.revision,
+                        review: doc,
+                    });
+                }
+                self.docs.delete(&key, entry.revision).await?;
+                continue;
+            }
+            let now = Utc::now();
+            let doc = ReviewDoc {
+                repository: repository.clone(),
+                target: target.clone(),
+                generation: random_id()?,
+                url: url.into(),
+                comments: Vec::new(),
+                reviewers: Default::default(),
+                created_at: now,
+                updated_at: now,
+            };
+            match self
+                .docs
+                .write(&key, &doc, entry.map_or(0, |e| e.revision))
+                .await
+            {
+                Ok(_) => (), // Do not return our candidate: a concurrent mutation/deletion may already have won.
+                Err(error) if error.code == "review_conflict" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(conflict())
+    }
+    pub(super) async fn require(
+        &self,
+        target: &ReviewTarget,
+        generation: &str,
+    ) -> Result<ReviewVersion> {
+        super::validation::generation_id(generation)?;
+        let version = self.read(target).await?.ok_or_else(gone)?;
+        if version.review.generation != generation {
+            return Err(gone());
+        }
+        Ok(version)
+    }
+    pub(super) async fn mutate<F>(
+        &self,
+        target: &ReviewTarget,
+        generation: &str,
+        apply: F,
+    ) -> Result<ReviewVersion>
+    where
+        F: Fn(&mut ReviewDoc, u64) -> Result<bool>,
+    {
+        let key = target_key(target)?;
+        for _ in 0..CAS_ATTEMPTS {
+            let mut version = self.require(target, generation).await?;
+            let expires = version
+                .review
+                .updated_at
+                .checked_add_signed(
+                    chrono::Duration::from_std(self.policy.retention)
+                        .map_err(|_| super::unavailable())?,
+                )
+                .ok_or_else(super::unavailable)?;
+            if !apply(&mut version.review, version.revision)? {
+                return Ok(version);
+            }
+            version.review.updated_at = Utc::now();
+            match self
+                .docs
+                .write_before(&key, &version.review, version.revision, Some(expires))
+                .await
+            {
+                Ok(revision) => {
+                    version.revision = revision;
+                    return Ok(version);
+                }
+                Err(error) if error.code == "review_conflict" => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(conflict())
+    }
+    /// Maintenance only deletes the revision it inspected; reads/heartbeats never renew retention.
+    pub async fn sweep(&self) -> Result<()> {
+        let mut keys = self
+            .docs
+            .kv
+            .keys()
+            .await
+            .map_err(|_| super::unavailable())?;
+        while let Some(key) = keys.next().await {
+            let key = key.map_err(|_| super::unavailable())?;
+            let Some(entry) = self
+                .docs
+                .entry(&key)
+                .await?
+                .filter(|e| e.operation == kv::Operation::Put)
+            else {
+                continue;
+            };
+            match self.docs.decode::<ReviewDoc>(&entry) {
+                Ok(doc) if self.expired(&doc) => {
+                    self.docs.delete(&key, entry.revision).await?;
+                }
+                Ok(_) => (),
+                Err(_) => eprintln!("harnx-review cleanup skipped invalid annotation record"),
+            }
+        }
+        Ok(())
+    }
+}

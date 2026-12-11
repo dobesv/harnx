@@ -4,8 +4,9 @@ Standalone GitHub comparison service. Resolves GitHub refs into pinned git objec
 serves bounded file/diff responses from per-replica bare caches, and optionally reads
 explicitly configured local checkouts without changing their index.
 
-Browser OAuth and scoped machine authorization are available with `--auth-config`.
-NATS annotations and the review UI remain separate follow-up tasks. Without auth
+Browser OAuth, shared NATS annotations/readiness, viewed state and authenticated live
+invalidations are available with `--auth-config`. Scoped machine APIs return submitted
+feedback only. Browser UI remains separate frontend work. Without auth
 configuration the binary denies repository content with `401 authentication_required`;
 there is no anonymous-content switch. Health, metrics, runtime configuration and static
 assets contain no repository data and work without application login. Every route must
@@ -342,5 +343,29 @@ identity. Use immutable-id variants for retained annotations, machine polls and 
 NATS/OAuth/mock fixtures cover two replicas, state replay/browser binding, encrypted
 storage, refresh/logout races and cached-content denial. Tests use real pinned NATS and
 mock GitHub/OAuth plus actual authenticated Git transport; no production credentials/calls.
-Full browser UI, saved-state/SSE handlers, machine operation routes, ingress rollout and
-packaged browser/mTLS-client smoke belong to later tasks, not this authorization layer.
+Saved-state/SSE and machine operation routes compose these gates as described below.
+Full browser UI, ingress rollout and packaged browser/mTLS-client smoke remain separate
+frontend/client/deployment work.
+
+## Shared review state and machine API
+
+With auth configured, startup also opens bounded review/viewed KV buckets on the same
+NATS transport. Compare opens one shared generation per immutable repository id/head.
+All saved comments are visible to repo-authorized browsers; Submit marks an author's
+exact selection ready. Machine polls expose only currently submitted versions and empty
+approvals. Repeat reads don't consume feedback. Authenticated SSE carries invalidations,
+not annotation bodies, and watches same-user viewed state as well as shared feedback.
+
+See [review state API](docs/state-api.md) for exact routes/types, concurrency semantics,
+limits, unavailable-code behavior and reusable two-replica fixture. `ReviewApi::protected_router`
+composes complete routes before Origin/CSRF enforcement. Extra service options:
+
+- `--review-retention-seconds` / `HARNX_REVIEW_RETENTION_SECONDS`: inactive retention,
+  default 2,592,000 seconds (30 days). All replicas must use the same bucket policy.
+- `--review-stream-limit` / `HARNX_REVIEW_STREAM_LIMIT`: live authenticated streams per
+  replica, default 128. Broker consumers and one-slot client queues are bounded separately
+  from normal request concurrency; stream permits remain held through consumer cleanup.
+
+No application batch history, submission sequence, journal, cursor or consumption state
+is stored. Readiness is current state, not proof of delivery. Replies/completion don't
+submit reviews. After editing selected text, author must explicitly resubmit.

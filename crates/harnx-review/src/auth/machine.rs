@@ -71,6 +71,28 @@ pub(super) fn validate_grants(grants: &[MachineGrant]) -> anyhow::Result<()> {
 }
 
 impl Auth {
+    /// URL lookup authenticates before metadata lookup, then checks the canonical immutable id.
+    pub async fn machine_repository_lookup(
+        &self,
+        headers: &HeaderMap,
+        name: &RepoName,
+        reference: Option<&str>,
+        scope: MachineScope,
+    ) -> Result<(MachineActor, Repository)> {
+        name.validate()?;
+        let grant = self.machine_credential(headers)?;
+        if grant.expires_at <= Utc::now() || !grant.scopes.contains(&scope) {
+            return Err(Error::forbidden());
+        }
+        let repo = self.github.authorize(name, reference).await?;
+        verify_machine_scope(grant, repo.id, scope)?;
+        Ok((
+            MachineActor {
+                principal: grant.principal.clone(),
+            },
+            repo,
+        ))
+    }
     /// T3 machine routes use this gate, never browser_repository or a caller-supplied actor.
     // qual:api — T3 machine routes require this scoped gate, never a browser actor.
     pub async fn machine_repository(
@@ -100,6 +122,11 @@ impl Auth {
         repo_id: u64,
         scope: MachineScope,
     ) -> Result<&MachineGrant> {
+        let grant = self.machine_credential(headers)?;
+        verify_machine_scope(grant, repo_id, scope)?;
+        Ok(grant)
+    }
+    fn machine_credential(&self, headers: &HeaderMap) -> Result<&MachineGrant> {
         let token = machine_bearer(headers)?;
         let hash = digest(token);
         let mut found = None;
@@ -108,15 +135,12 @@ impl Auth {
                 found = Some(candidate);
             }
         }
-        let grant = found.ok_or_else(login_required)?;
-        verify_machine_scope(grant, repo_id, scope)?;
-        Ok(grant)
+        found.ok_or_else(login_required)
     }
 }
 
 impl Auth {
     /// T3 machine review routes use immutable ids so stale owner/name labels cannot retarget feedback.
-    // qual:api — T3 submitted-read/reply/resolve handlers use this gate.
     pub async fn machine_repository_id(
         &self,
         headers: &HeaderMap,

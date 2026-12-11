@@ -5,3 +5,4 @@ mod fixtures;
 mod service;
 
 mod nats_auth;
+mod nats_reviews;

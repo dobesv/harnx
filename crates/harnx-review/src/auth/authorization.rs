@@ -43,7 +43,6 @@ impl Auth {
             .await
     }
     /// T3 retained reviews/SSE resolve by immutable id, not a stale saved owner/name.
-    // qual:api — T3 repo-id-keyed read/event handlers use this gate.
     pub async fn browser_repository_id(
         &self,
         headers: &HeaderMap,
@@ -66,7 +65,6 @@ impl Auth {
         self.browser_for_session(session, RepoSelector::Name(name), reference)
             .await
     }
-    // qual:api — T3 repo-id-keyed mutation handlers use this gate.
     pub async fn browser_mutation_id(
         &self,
         headers: &HeaderMap,

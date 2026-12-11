@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::nats_auth::fixture::{body, call, headers, mutation_headers, AuthFixture, MACHINE_KEY};
+use axum::{
+    http::{header, HeaderMap, Method, StatusCode},
+    Router,
+};
+use harnx_review::{
+    auth::{config::OAuthProvider, machine::MachineScope, Auth},
+    reviews::{api::ReviewApi, ReviewPolicy, ReviewStore},
+    Service,
+};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+pub struct ReviewFixture {
+    pub auth: AuthFixture,
+    pub a: Replica,
+    pub b: Replica,
+    pub alice: Device,
+    pub alice_b: Device,
+    pub bob: Device,
+    pub client: reqwest::Client,
+}
+pub struct Replica {
+    pub app: Router,
+    pub url: String,
+    pub store: Arc<ReviewStore>,
+    pub service: Arc<Service>,
+    pub js: async_nats::jetstream::Context,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Replica {
+    fn drop(&mut self) {
+        self.store.events.stop();
+        self.server.abort();
+    }
+}
+#[derive(Clone)]
+pub struct Device {
+    pub cookie: String,
+    pub csrf: String,
+}
+impl Device {
+    pub fn read(&self) -> HeaderMap {
+        headers(&self.cookie)
+    }
+    pub fn write(&self) -> HeaderMap {
+        mutation_headers(&self.cookie, &self.csrf)
+    }
+}
+impl ReviewFixture {
+    pub async fn new() -> Self {
+        Self::policy(ReviewPolicy::default()).await
+    }
+    pub async fn policy(policy: ReviewPolicy) -> Self {
+        Self::policies(policy, Default::default()).await
+    }
+    pub async fn policies(
+        policy: ReviewPolicy,
+        auth_policy: harnx_review::auth::config::AuthPolicy,
+    ) -> Self {
+        let auth = AuthFixture::new(OAuthProvider::OAuthApp).await;
+        let a = replica(
+            &auth,
+            "reviews-a",
+            policy.clone(),
+            auth_policy.clone(),
+            false,
+        )
+        .await;
+        let b = replica(&auth, "reviews-b", policy, auth_policy, false).await;
+        let alice = device(&auth, &a.app, 7).await;
+        let alice_b = device(&auth, &b.app, 7).await;
+        let bob = device(&auth, &b.app, 8).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        Self {
+            auth,
+            a,
+            b,
+            alice,
+            alice_b,
+            bob,
+            client,
+        }
+    }
+    pub fn path(&self) -> String {
+        format!("/review/api/reviews/42/{}", self.auth.git.feature)
+    }
+    pub fn machine_path(&self) -> String {
+        self.path()
+            .replace("/api/reviews/", "/api/machine/reviews/")
+    }
+    pub async fn request(
+        &self,
+        replica: &Replica,
+        method: Method,
+        path: &str,
+        headers: HeaderMap,
+        data: Option<Value>,
+    ) -> reqwest::Response {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", replica.url))
+            .headers(headers);
+        if let Some(data) = data {
+            request = request.json(&data);
+        }
+        request.send().await.unwrap()
+    }
+    pub async fn json(
+        &self,
+        replica: &Replica,
+        method: Method,
+        path: &str,
+        headers: HeaderMap,
+        data: Option<Value>,
+    ) -> Value {
+        let response = self.request(replica, method, path, headers, data).await;
+        let status = response.status();
+        let value: Value = response.json().await.unwrap();
+        assert!(status.is_success(), "{status}: {value}");
+        value
+    }
+    pub async fn compare(&self, replica: &Replica, device: &Device) -> Value {
+        self.json(
+            replica,
+            Method::GET,
+            "/review/api/compare?owner=owner&repo=repo&base=main&head=feature%2Fname",
+            device.read(),
+            None,
+        )
+        .await
+    }
+    pub async fn read(&self, replica: &Replica, device: &Device) -> Value {
+        self.json(replica, Method::GET, &self.path(), device.read(), None)
+            .await
+    }
+    pub async fn machine(&self) -> Value {
+        self.json(
+            &self.b,
+            Method::GET,
+            &self.machine_path(),
+            machine_headers(),
+            None,
+        )
+        .await
+    }
+    pub async fn comment(
+        &self,
+        replica: &Replica,
+        device: &Device,
+        comparison: &Value,
+        text: &str,
+    ) -> Value {
+        let file = comparison["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["new_path"] == "a.txt")
+            .unwrap_or(&comparison["files"][0]);
+        self.json(replica, Method::POST, &self.endpoint("/comments"), device.write(), Some(json!({"generation":comparison["review"]["review"]["generation"], "body":text, "locator":{"snapshot":comparison["snapshot"],"file":file}, "lines":null}))).await
+    }
+    pub async fn submit(
+        &self,
+        replica: &Replica,
+        device: &Device,
+        version: &Value,
+        selected: Value,
+    ) -> Value {
+        self.json(
+            replica,
+            Method::POST,
+            &self.endpoint("/submit"),
+            device.write(),
+            Some(submit_body(version, selected)),
+        )
+        .await
+    }
+}
+pub fn submit_body(version: &Value, selected: Value) -> Value {
+    json!({"generation":version["review"]["generation"], "expected_revision":version["revision"], "selected":selected})
+}
+pub fn selection(comments: &[Value]) -> Value {
+    Value::Array(
+        comments
+            .iter()
+            .map(|c| json!({"id":c["id"],"content_version":c["content_version"]}))
+            .collect(),
+    )
+}
+pub fn machine_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {MACHINE_KEY}").parse().unwrap(),
+    );
+    headers
+}
+async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
+    let cookie = f.login(app, user).await;
+    let response = call(
+        app,
+        Method::GET,
+        "/review/api/auth/session",
+        &headers(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    Device {
+        cookie,
+        csrf: body(response).await["csrf_token"].as_str().unwrap().into(),
+    }
+}
+async fn replica(
+    f: &AuthFixture,
+    name: &str,
+    policy: ReviewPolicy,
+    auth_policy: harnx_review::auth::config::AuthPolicy,
+    local: bool,
+) -> Replica {
+    let mut auth_config = f.config();
+    let js = async_nats::jetstream::new(async_nats::connect(&auth_config.nats_url).await.unwrap());
+    auth_config.machines[0].scopes.insert(MachineScope::Resolve);
+    let auth = Auth::open(
+        auth_config,
+        &js,
+        f.github().await,
+        f.base.clone(),
+        harnx_review::auth::AuthOptions {
+            policy: auth_policy,
+            endpoints: harnx_review::auth::config::OAuthEndpoints::loopback_fixture(
+                f.origin.clone(),
+            )
+            .unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let store = ReviewStore::open(&js, 1, policy).await.unwrap();
+    let mut config = f.git.config(name);
+    config.public_base = f.base.clone();
+    config.limits.cache_idle_ttl = Duration::from_millis(1);
+    if local {
+        config.source_mode = harnx_review::config::SourceMode::ConfiguredLocal;
+        config.local_repos = vec![harnx_review::config::LocalRepo {
+            repo: harnx_review::model::RepoName::new("owner", "repo").unwrap(),
+            expected_id: 42,
+            path: f.git.checkout.clone(),
+        }];
+    }
+    let service = Service::new(config, f.github().await).await.unwrap();
+    let api = ReviewApi {
+        service: service.clone(),
+        auth,
+        store: store.clone(),
+    };
+    let app = api.protected_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = app.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, serving).await.unwrap();
+    });
+    Replica {
+        app,
+        url,
+        store,
+        service,
+        js,
+        server,
+    }
+}
+
+impl ReviewFixture {
+    pub fn endpoint(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.path())
+    }
+    pub fn comment_path(&self, id: &str) -> String {
+        self.endpoint(&format!("/comments/{id}"))
+    }
+    pub fn reply_path(&self, id: &str) -> String {
+        self.endpoint(&format!("/comments/{id}/replies"))
+    }
+    pub fn events_path(&self, generation: &str) -> String {
+        self.endpoint(&format!("/events?generation={generation}"))
+    }
+    pub async fn two_comments(&self) -> (Value, Value) {
+        let comparison = self.compare(&self.a, &self.alice).await;
+        self.comment(&self.a, &self.alice, &comparison, "one").await;
+        let saved = self
+            .comment(&self.b, &self.alice_b, &comparison, "two")
+            .await;
+        (comparison, saved)
+    }
+    pub async fn stream(
+        &self,
+        replica: &Replica,
+        device: &Device,
+        comparison: &Value,
+    ) -> reqwest::Response {
+        let generation = comparison["review"]["review"]["generation"]
+            .as_str()
+            .unwrap();
+        let response = self
+            .request(
+                replica,
+                Method::GET,
+                &self.events_path(generation),
+                device.read(),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response
+    }
+}
+
+impl ReviewFixture {
+    pub async fn watching(policy: ReviewPolicy) -> (Self, Value, reqwest::Response) {
+        let fixture = Self::policy(policy).await;
+        let comparison = fixture.compare(&fixture.a, &fixture.alice).await;
+        let response = fixture
+            .stream(&fixture.b, &fixture.alice_b, &comparison)
+            .await;
+        (fixture, comparison, response)
+    }
+}
+
+impl ReviewFixture {
+    pub async fn open_events(&self) -> (String, reqwest::Response) {
+        let comparison = self.compare(&self.a, &self.alice).await;
+        let generation = comparison["review"]["review"]["generation"]
+            .as_str()
+            .unwrap();
+        let path = self.events_path(generation);
+        let response = self.stream(&self.b, &self.alice_b, &comparison).await;
+        (path, response)
+    }
+}
+
+pub fn viewed_file(comparison: &Value) -> Value {
+    let file = comparison["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["new_path"] == "edit.txt")
+        .unwrap();
+    json!({"base_sha":comparison["snapshot"]["base_sha"],"merge_base_sha":comparison["snapshot"]["merge_base_sha"],"path":file["new_path"],"old_id":file["old_id"],"new_id":file["new_id"],"viewed":true,"collapsed":true})
+}
+
+impl ReviewFixture {
+    pub async fn opened(&self) -> (Value, String) {
+        let comparison = self.compare(&self.a, &self.alice).await;
+        let generation = comparison["review"]["review"]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (comparison, generation)
+    }
+    pub async fn competing_submissions(&self) -> (Value, Value, Value) {
+        let (_, saved) = self.two_comments().await;
+        let comments = saved["review"]["comments"].as_array().unwrap();
+        let first = submit_body(&saved, selection(&comments[..1]));
+        let second = submit_body(&saved, selection(&comments[1..]));
+        (saved, first, second)
+    }
+}
+
+pub fn assert_comments_equal(left: &Value, right: &Value) {
+    // Submit selections are normalized by id; browser storage order reflects successful saves.
+    let mut left = left.as_array().unwrap().clone();
+    let mut right = right.as_array().unwrap().clone();
+    left.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    right.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    assert_eq!(left, right);
+}
+
+impl ReviewFixture {
+    pub async fn local_replica(&self) -> Replica {
+        replica(
+            &self.auth,
+            "reviews-local",
+            Default::default(),
+            Default::default(),
+            true,
+        )
+        .await
+    }
+}
+
+impl ReviewFixture {
+    pub async fn saved_comment(&self, text: &str) -> (Value, Value, String) {
+        let (comparison, generation) = self.opened().await;
+        let saved = self.comment(&self.a, &self.alice, &comparison, text).await;
+        (comparison, saved, generation)
+    }
+}

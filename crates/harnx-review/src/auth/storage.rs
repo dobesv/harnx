@@ -11,7 +11,6 @@ use harnx_credentials::{envelope, Keyring};
 use harnx_nats_common::{
     cas::{self, CheckedUpdateError},
     leader_reads,
-    markers::EXPIRY_MARKER_TTL,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{sync::Arc, time::Duration};
@@ -32,35 +31,17 @@ impl AuthBucket {
         replicas: usize,
         keys: Arc<Keyring>,
     ) -> anyhow::Result<Self> {
-        let config = kv::Config {
-            bucket: name.into(),
-            history: 1,
-            max_age: Duration::from_secs(ttl),
-            max_bytes: AUTH_BUCKET_BYTES,
-            max_value_size: AUTH_RECORD_BYTES as i32,
-            num_replicas: replicas,
-            limit_markers: Some(EXPIRY_MARKER_TTL),
-            ..Default::default()
-        };
-        let kv = match js.create_key_value(config).await {
-            Ok(kv) => kv,
-            Err(_) => js
-                .get_key_value(name)
-                .await
-                .map_err(|_| anyhow::anyhow!("review auth bucket unavailable"))?,
-        };
-        let mut stream = kv.stream.clone();
-        let actual = &stream.info().await?.config;
-        anyhow::ensure!(
-            actual.max_age == Duration::from_secs(ttl)
-                && actual.max_messages_per_subject == 1
-                && actual.max_bytes == AUTH_BUCKET_BYTES
-                && actual.max_message_size == AUTH_RECORD_BYTES as i32
-                && actual.num_replicas == replicas
-                && actual.allow_message_ttl
-                && actual.subject_delete_marker_ttl == Some(EXPIRY_MARKER_TTL),
-            "incompatible review auth bucket policy"
-        );
+        let kv = crate::kv::open_review_bucket(
+            js,
+            name,
+            crate::kv::ReviewKvPolicy {
+                ttl: Duration::from_secs(ttl),
+                record_bytes: AUTH_RECORD_BYTES,
+                bucket_bytes: AUTH_BUCKET_BYTES,
+                replicas,
+            },
+        )
+        .await?;
         Ok(Self { kv, keys })
     }
     pub async fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<AuthVersion<T>>> {

@@ -1,0 +1,249 @@
+# Review state API
+
+Stores shared saved feedback and each reviewer's current readiness in NATS. Use browser
+routes for all saved feedback, machine routes for currently submitted feedback. Reads don't
+consume feedback, create a review round, or imply an agent received it.
+
+All paths below are relative to `public_base` (for example `/review/`). Browser requests
+require the OAuth cookie. Every browser POST/PATCH/PUT/DELETE also requires exact `Origin`
+and `X-CSRF-Token` from `GET api/auth/session`, including read-only POSTs. Machine routes
+reject browser cookies and require their own scoped Bearer key. Repository Contents access
+is checked under both browser and service credentials; machine routes check the service
+credential plus the configured immutable repository-id grant. Positive grant cache TTL is zero.
+
+## Open and read
+
+`GET/POST api/compare` adds `review: ReviewVersion` to the existing comparison response.
+`POST api/snapshot` reopens pinned code; `POST api/reviews/open` takes a `Snapshot` and
+opens its review explicitly. First opens use absent-key CAS, followed by a leader read;
+concurrent replicas return the same generation. Existing reads never extend retention.
+
+```typescript
+type ReviewVersion = { revision: number; review: ReviewDoc };
+type ReviewDoc = {
+  repository: Repository;
+  target: ReviewTarget;
+  generation: string;
+  url: string;
+  comments: Comment[];
+  reviewers: Record<string, { author: GithubAuthor; selected: Selection[] }>;
+  created_at: string;
+  updated_at: string;
+};
+type Selection = { id: string; content_version: number };
+type GithubAuthor = { kind: 'github'; github_user_id: number; login: string };
+type Author = GithubAuthor | { kind: 'machine'; principal: string };
+```
+
+Rust definitions live in `src/reviews/model.rs`; `Snapshot`, `FileEntry`, `Repository`
+and tagged `ReviewTarget` remain in `src/model.rs`. Versions/revisions are opaque concurrency
+tokens: preserve returned values exactly, never increment a document revision locally.
+
+`GET api/reviews/{repo_id}/{head_sha}` returns the full current `ReviewVersion`, including
+unsubmitted comments from every reviewer. Absent review returns `404 review_missing`.
+Local WORKTREE targets add `mapping` and `fingerprint` query parameters to each browser
+review route. They never share the committed HEAD review or appear in machine polling.
+
+A retained review read authorizes by immutable repository id, without fetching code. Saved
+quotes remain readable when history removal/cache eviction makes pinned code return
+`410 snapshot_unavailable`. Don't discard annotations or editor text when code is unavailable.
+
+## Comments and readiness
+
+| Method and suffix after `api/reviews/{repo_id}/{head_sha}` | JSON body |
+| --- | --- |
+| POST `/comments` | `{generation, body, locator: {snapshot, file}, lines: null \| {side: 'old' \| 'new', start, end}}` |
+| PATCH `/comments/{id}` | `{generation, content_version, body}` |
+| DELETE `/comments/{id}` | `{generation, content_version}` |
+| POST `/comments/{id}/replies` | `{generation, version, body}` |
+| PUT `/comments/{id}/completed` | `{generation, version, completed}` |
+| POST `/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` |
+
+Browser mutations return a full `ReviewVersion`. Only an author can edit/delete their text
+or select it for Submit. Any repo-authorized browser user can reply or complete/reopen a
+comment. Identity comes from GitHub's immutable user id, not the device or request body.
+
+Create accepts no client quote text. Receiving replica reconstructs/verifies the exact
+pinned locator, then derives the selected inclusive line range from server bytes. Missing
+pinned objects return 410, never current-branch bytes. Binary/large/symlink/submodule
+placeholders permit file comments, not line comments. An edit changes saved text only;
+reanchoring requires a new verified comment.
+
+```typescript
+type Comment = {
+  id: string;
+  author: Author;
+  content_version: number;
+  version: number;
+  body: string;
+  anchor: {
+    snapshot: Snapshot;
+    file: FileEntry;
+    quote: null | { side: 'old' | 'new'; start: number; end: number; text: string; blob_id: string };
+    url: string;
+  };
+  replies: {id: string; author: Author; body: string; created_at: string}[];
+  completed: boolean;
+  created_at: string;
+  updated_at: string;
+};
+```
+
+`content_version` changes on text edits. `version` changes on text edits, replies and
+completion. Text edits use content versions, so unrelated replies don't overwrite editor
+text or force text conflicts. Replies/completion use the thread version and conflict if
+that thread changed. Unrelated document edits may retry CAS internally; stale same-comment
+versions return 409. Preserve local editor text and refetch instead of silently overwriting.
+
+Submit is an explicit current selection, not an immutable copied batch. Selection order
+is irrelevant; duplicate ids are rejected. An empty selection is explicit approval. If
+selection and content versions exactly match the author's already-ready state, Submit is
+a semantic no-op, even if unrelated changes advanced `expected_revision`. Every other
+Submit requires the exact current document revision. Two devices selecting different
+comments: first accepted selection wins; delayed device/refetch must reconfirm before
+changing it. Don't silently retry with a new revision.
+
+Editing/deleting any selected comment clears that author's **entire** readiness. Creating
+feedback clears their readiness too. An edit after empty approval clears that approval.
+Other authors are unaffected. Replies and completion neither create nor invalidate
+readiness. Machine output contains only currently ready authors' selected versions and
+explicit empty approvals. Repeated polls may return the same feedback; later edits can
+replace readiness. No historical reconstruction or exactly-once delivery guarantee exists.
+
+All comparisons with one immutable repository id and head commit share a document. Each
+comment keeps its own base, merge base, paths, blob ids and permalink. Group/mark comments
+from another comparison context; never relocate them silently. Whole-file outdated checks
+compare both blob ids; line annotations compare the selected side's blob id. Keep quotes
+visible even for outdated or unavailable code.
+
+## Viewed/collapse state
+
+`GET .../viewed?generation=<generation>` returns:
+
+```typescript
+type ViewedVersion = {
+  revision: number;
+  viewed: {generation: string; github_user_id: number; files: Record<string, ViewedFile>};
+};
+type ViewedFile = {
+  base_sha: string;
+  merge_base_sha: string;
+  path: string;
+  old_id: string | null;
+  new_id: string | null;
+  viewed: boolean;
+  collapsed: boolean;
+};
+```
+
+`old_id` and `new_id` accept null, full lowercase 40-hex Git blob ids, or
+`worktree:<40 lowercase hex digits>` content ids returned by local comparisons.
+`base_sha` and `merge_base_sha` always require full lowercase 40-hex Git commit ids.
+
+`PUT .../viewed` takes `{generation, expected_revision, file: ViewedFile}`. Revision zero
+means absent viewed state. Different devices for one GitHub user share a watched key and
+version; independent users don't share state. Context keys include comparison base,
+merge base and path. Apply saved viewed/collapse flags only when **both** blob ids match
+current file, otherwise expand it. Sending both flags false removes that entry and frees
+space. Old-generation rows can't attach to a recreated review; stale requests return 410.
+
+## Live invalidations
+
+`GET .../events?generation=<generation>` returns authenticated SSE, with `Cache-Control:
+no-store` and `X-Accel-Buffering: no`. Proxy must disable response buffering. Browsers
+never connect to NATS.
+
+First event bridges any GET-to-connect gap:
+
+```text
+event: invalidate
+data: {"reason":"initial","generation":"...","review_revision":123,"viewed_revision":0}
+
+```
+
+Subsequent `invalidate` events carry only a `reason`: `review`, `viewed`, `overflow`,
+`resync` or `reconcile`. No comment, quote, cookie or OAuth token appears in an event.
+Watch both review and current user's viewed state before initial leader reads. Every
+invalidation means refetch **both** authorized review and viewed state. Also do full
+rereads on error, EOF, reconnect or page resume; there is no Last-Event-ID replay contract.
+Preserve editor text during conflicts, authentication errors and reloads.
+
+Watches are exact-key header-only KV consumers. Subscription precedes consumer activation;
+one unacked notification per watch plus a one-slot SSE queue bounds buffering independently
+of document size. Overflow forces invalidation. Watch errors reopen before authoritative
+reread; 15-second reconciliation covers silent stalls/reconnect gaps. Browser session and
+both repository grants are rechecked at most 30 seconds apart, and never after grant expiry.
+An expired/revoked grant or unrecoverable error closes the stream. Reconnect authorization
+fails closed. Stream permits remain held through consumer cleanup; shutdown closes bodies.
+
+## Machine operations
+
+| Route | Scope | Body/result |
+| --- | --- | --- |
+| POST `api/machine/url` | `reviews:read` | `CompareRequest` -> `{repo: Repository, head_sha, url, generation}` |
+| GET `api/machine/reviews/{repo_id}/{head_sha}` | `reviews:read` | Current submitted projection below |
+| POST `.../comments/{id}/replies` | `reviews:reply` | `{generation, version, body}` -> `{ok: true}` |
+| PUT `.../comments/{id}/completed` | `reviews:resolve` | `{generation, version, completed}` -> `{ok: true}` |
+
+URL operation accepts `{repo: {owner, name}, base?, head}` and optional T1 pins/branch
+labels. It resolves name, checks the canonical immutable-id grant, and returns an encoded
+public URL under configured subpath. No raw code/diff data is returned. Local sources,
+WORKTREE targets and cross-repository comparisons aren't supported by machine operations.
+
+```typescript
+type SubmittedReview = {
+  repo: Repository;
+  head_sha: string;
+  review_exists: boolean;
+  ready: boolean;
+  reviewers: {author: GithubAuthor; selected: Selection[]}[];
+  comments: Comment[];
+  url: string;
+  generation: string | null;
+};
+```
+
+No document returns HTTP 200 with `review_exists: false`, `ready: false`, empty reviewers
+and comments, and null generation, **after** machine/repository authorization. Reads don't
+create reviews. Comment ordering is deterministic by reviewer/normalized selection, not
+necessarily browser save order. Reply/resolve require a currently submitted comment and
+check that predicate in the same CAS. Draft ids return `404 comment_not_submitted`.
+Success never returns a shared document containing other reviewers' unsubmitted text.
+Scopes are independent; reply-only keys don't implicitly acquire read scope.
+
+Machine JSON is capped at 64 KiB, independently of browser/storage limits. Oversized
+submitted state returns 413 `{error: 'review_output_too_large', message, url}`. It is never
+truncated, consumed, or converted into `ready: false`. Helpers must reject redirects,
+non-JSON/error responses and oversized output rather than reporting no feedback.
+
+## Limits and retention
+
+Defaults: 512 KiB serialized review, 300 comments, 100 replies per comment, 300 ready
+reviewers, 16 KiB comment/reply text and 16 KiB derived quote. Viewed records are capped
+at 128 KiB/2,000 file entries. Each history-one bucket has a 128 MiB capacity. Record/count
+limits return 413 without partially applying the mutation; remove/shorten old feedback or
+clear viewed entries before retrying. Shared NATS failures return 503 `review_unavailable`;
+write outcome may be unknown, so refetch before retrying.
+
+Inactive retention defaults to 30 days (`--review-retention-seconds` /
+`HARNX_REVIEW_RETENTION_SECONDS`). Broker expiry and revision-fenced maintenance delete
+inactive rows. Reads/heartbeats don't renew retention. Recreation always uses a new random
+generation; every mutation includes generation, and stale updates never fall back to blind
+put. Viewed keys include that generation. Replicas must use identical retention/bucket
+policy; incompatible startup fails rather than silently changing live policy.
+
+`--review-stream-limit` / `HARNX_REVIEW_STREAM_LIMIT` defaults to 128 per replica.
+Reconciliation/auth intervals are fixed in production, configurable only through Rust
+`ReviewPolicy` for tests. No submission journal, sequence, cursor, consumption file,
+runtime/session integration or native tool registration is involved.
+
+## Offline fixtures
+
+`tests/it/nats_reviews/fixture.rs::ReviewFixture` reuses the OAuth/GitHub mock in
+`nats_auth::fixture::AuthFixture`, a real pinned NATS broker and authenticated Git smart
+HTTP fixture. It runs two HTTP replicas with separate cache roots and NATS connections,
+two user-7 device sessions, user 8 and a scoped machine key. `Replica` exposes HTTP URL,
+router, service, store and JetStream context for explicit consumer/ack-floor barriers and
+fault injection. Tests assert final browser and machine projections, not only write acks.
+The fixture is suitable for extending packaged browser smoke; actual Pierre/Chromium UI
+and proxy/mTLS deployment tests belong to frontend/client packaging work.

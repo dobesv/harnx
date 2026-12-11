@@ -148,6 +148,8 @@ impl ServiceConfig {
     about = "Standalone GitHub diff review service (content disabled until auth is configured)"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub review: crate::reviews::ReviewOptions,
     #[arg(long, env = "HARNX_REVIEW_AUTH_CONFIG")]
     pub auth_config: Option<PathBuf>,
     #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
