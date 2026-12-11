@@ -418,3 +418,71 @@ async fn test_compact_session_zero_keep_recent_turns_summarizes_everything() {
         .unwrap()
         .contains("Compacted."));
 }
+
+/// A session titled at 100 tokens, holding one exchange to compact.
+fn titled_session_config() -> GlobalConfig {
+    let config = with_session(
+        Config {
+            data: ConfigData {
+                stream: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![
+            (MessageRole::User, "first prompt".to_string()),
+            (MessageRole::Assistant, "first reply".to_string()),
+        ],
+    );
+    {
+        let mut guard = config.write();
+        let session = guard.session.as_mut().unwrap();
+        session.set_title("Current title".to_string());
+        session.tokens = 100;
+        session.set_title_last_updated_tokens(100);
+    }
+    config
+}
+
+/// Compaction replaces the transcript a title was drawn from, so it marks the
+/// title for regeneration whatever the token growth.
+#[tokio::test]
+async fn test_apply_compaction_summary_marks_title_for_refresh() {
+    let config = titled_session_config();
+    let id = config.read().session.as_ref().unwrap().id.clone();
+    let keep_plan = crate::config::compaction::KeepPlan {
+        prompt_idx: None,
+        tail_from: 1,
+    };
+    assert!(Config::apply_compaction_summary(
+        &config,
+        &id,
+        "summary".to_string(),
+        keep_plan
+    ));
+    assert!(
+        config
+            .read()
+            .session
+            .as_ref()
+            .unwrap()
+            .title_refresh_pending
+    );
+}
+
+/// A completed compaction claims the pending title refresh straight away. With
+/// no title agent configured, the claim releases `titling` without a model
+/// request.
+#[tokio::test]
+async fn test_compact_session_claims_title_refresh() {
+    let (mock, _guard) = install_summarizer_mock().await;
+    let config = titled_session_config();
+
+    Config::compact_session(&config).await.unwrap();
+
+    assert_eq!(mock.conversation_history().conversation_history.len(), 1);
+    let guard = config.read();
+    let session = guard.session.as_ref().unwrap();
+    assert!(!session.title_refresh_pending);
+    assert!(!session.titling());
+}

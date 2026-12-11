@@ -353,7 +353,11 @@ impl Config {
 
         if !Self::apply_compaction_summary(config, &session_id, summary_with_note, keep_plan) {
             log::warn!("compaction skipped because the active session changed");
+            return Ok(());
         }
+        // A title still in flight leaves the refresh pending for the next
+        // tool round or turn end.
+        Self::maybe_generate_title_mid_loop(config.clone());
 
         Ok(())
     }
@@ -472,6 +476,9 @@ impl Config {
             return false;
         };
         appended.apply(session);
+        // The title was drawn from the transcript compaction just replaced,
+        // and token growth is now measured from a smaller context.
+        session.title_refresh_pending = true;
         guard.discontinuous_last_message();
         true
     }

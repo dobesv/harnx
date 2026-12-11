@@ -409,7 +409,7 @@ fn creation_manual_title_maps_to_the_loaded_worker_sentinel() {
     let session = metadata.base_session();
     assert_eq!(session.title.as_deref(), Some("Batch run"));
     assert_eq!(session.title_last_updated_tokens, usize::MAX);
-    assert!(!session.need_generate_title(1));
+    assert!(!session.need_title_at_turn_end(1));
 }
 
 #[test]
