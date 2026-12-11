@@ -3,3 +3,5 @@
 mod edges;
 mod fixtures;
 mod service;
+
+mod nats_auth;

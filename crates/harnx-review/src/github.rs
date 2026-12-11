@@ -120,6 +120,11 @@ impl Github {
             }
             return match status {
                 StatusCode::OK => serde_json::from_slice(&bytes).map_err(|_| Error::upstream()),
+                StatusCode::UNAUTHORIZED if !backend_request => Err(Error::new(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_required",
+                    "GitHub user authorization expired or revoked",
+                )),
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::forbidden()),
                 StatusCode::UNPROCESSABLE_ENTITY if missing_commit_response(&url, &bytes) => {
                     Err(Error::new(
@@ -255,3 +260,5 @@ mod pull_requests;
 
 mod transport;
 use transport::missing_commit_response;
+
+mod browser;

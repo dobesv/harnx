@@ -53,3 +53,5 @@ pub(crate) const NUMSTAT_FIELDS: usize = 3;
 // Windows FILE_FLAG_OPEN_REPARSE_POINT: inspect the link, never open its target.
 #[cfg(windows)]
 pub(crate) const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+pub const GITHUB_LOGIN_BYTES: usize = 128;

@@ -4,11 +4,12 @@ Standalone GitHub comparison service. Resolves GitHub refs into pinned git objec
 serves bounded file/diff responses from per-replica bare caches, and optionally reads
 explicitly configured local checkouts without changing their index.
 
-**Foundation status:** browser OAuth, NATS annotations and the review UI are separate
-follow-up tasks. The binary currently denies every repository-content request with
-`401 authentication_required`. There is no anonymous-content switch. Health, metrics,
-runtime configuration and static assets work without GitHub browser authentication.
-Do not expose this listener around the deployment's private ingress boundary.
+Browser OAuth and scoped machine authorization are available with `--auth-config`.
+NATS annotations and the review UI remain separate follow-up tasks. Without auth
+configuration the binary denies repository content with `401 authentication_required`;
+there is no anonymous-content switch. Health, metrics, runtime configuration and static
+assets contain no repository data and work without application login. Every route must
+still sit behind deployment's private ingress boundary; never expose this listener around it.
 
 ## Run the foundation
 
@@ -85,13 +86,14 @@ or consistent trusted mounts/mappings across replicas.
 
 ## HTTP and Rust integration contract
 
-All routes below are relative to configured public base. T2 must provide
+All routes below are relative to configured public base. `auth::Auth` implements
 `http::AccessControl::browser_repository(headers, repo, requested_ref) -> repo_id`.
-It must prove the browser user's Contents-read capability independently from backend
-access. Machine credentials must not grant access to these raw-content routes.
-`http::DenyAccess` is the binary's current default. Route inputs are validated before
-entering this gate; `Service` independently checks backend access and canonical repo id.
-T2 can merge its prefixed OAuth routes with `http::router(AppState::new(service, gate))`.
+It proves browser user's Contents-read capability independently from backend access.
+Machine credentials never grant access to raw-content routes. `http::DenyAccess` remains
+fail-closed default without auth configuration. Route inputs are validated before entering
+this gate; `Service` independently checks backend access and canonical repo id.
+Compose complete routes with `auth.protect(http::router(AppState::new(service, auth.clone())))`.
+Mount T3 routes before calling `protect`, so its Origin/CSRF checks also cover mutations.
 
 | Route | Request / response |
 | --- | --- |
@@ -186,3 +188,159 @@ cargo clippy --locked -p harnx-review --all-targets -- -D warnings
 
 Use nextest, never `cargo test`. Workspace/release verification remains governed by
 [verification.md](../../docs/development/verification.md).
+
+## Browser OAuth and machine credentials
+
+Require private mTLS ingress (recommended first deployment) or an authenticated edge
+proxy, then application GitHub OAuth. Edge login never proves repository access. Proxy
+must preserve public-base prefix, strip/replace any identity headers it uses, and prevent
+connections around it. Application ignores caller-provided user/identity headers.
+Agents need same private transport access plus their separate machine bearer; copying
+browser cookies or following edge-OAuth redirects is not an unattended-auth solution.
+Alternate edge-OAuth deployments need an equivalent private machine route.
+
+Generate shared encryption key explicitly, with restrictive permissions:
+
+```sh
+umask 077
+cargo run --locked -p harnx-credentials --bin harnx-credentials-keygen > /run/secrets/harnx-review/keyring.json
+```
+
+Save auth configuration in a private JSON file, then add
+`--auth-config /run/secrets/harnx-review/auth.json` (or `HARNX_REVIEW_AUTH_CONFIG`).
+Existing backend flags remain independent. Required fields and optional machine grant:
+
+```json
+{
+  "nats_url": "nats://127.0.0.1:4222",
+  "nats_replicas": 1,
+  "keyring_file": "/run/secrets/harnx-review/keyring.json",
+  "provider": "github-app",
+  "client_id": "REGISTERED_CLIENT_ID",
+  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret",
+  "machines": [
+    {
+      "principal": "review-bot",
+      "token_sha256": "REPLACE_WITH_LOWERCASE_SHA256_OF_MACHINE_KEY",
+      "repo_ids": [42],
+      "scopes": ["reviews:read", "reviews:reply", "reviews:resolve"],
+      "expires_at": "2027-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+Replace sample repository id, expiry and hash; invalid hashes fail startup. `machines`
+defaults to empty. Never store plaintext machine keys in this configuration. Generate
+at least 32 random bytes, encode as base64url or hex, and provision key to agent through
+mounted secret file, not argv/logs. For example, `openssl rand -hex 32 > machine-key`
+creates an accepted 64-character key. Hash trimmed key's UTF-8 bytes with SHA-256;
+service expects 64 lowercase hex digits. Credentials are fixed at startup; rotate/remove
+machine grants on every replica and restart them. Expiry is checked on every request.
+Same principal may have overlapping keys during rotation; repo ids and scopes are never
+inferred from caller input. No edit/submit/impersonation/raw-diff scope exists.
+
+Optional NATS settings: `nats_credentials_file` for standard JWT/nkey credentials,
+`nats_tls`, `nats_tls_ca`, `nats_tls_cert`, `nats_tls_key`, and
+`nats_ignore_discovered_servers`. Paths and NATS URL live only in private configuration.
+`tls://` forces TLS even without custom CA; cert/key require both. TLS setup uses shared
+`harnx_nats_common::connect::NatsEndpoint` provider selection, not runtime configuration.
+Broker must have JetStream enabled. Use 1, 3 or 5 storage replicas matching broker cluster.
+Startup rejects incompatible bucket history/TTL/size/replica policies rather than silently
+changing live authentication guarantees. NATS account/credentials remain trust boundary.
+
+### GitHub registrations
+
+- `provider: "github-app"`: register GitHub App user authorization with client id/secret.
+  Set callback to exact `<public-base>auth/callback`. Recommended backend uses same App's
+  App id/private key/installation id with Contents read (and Pull requests read for PR links).
+  User token proves app/user permission intersection; installation token alone is insufficient.
+- `provider: "oauth-app"`: register separate GitHub OAuth App, same fixed callback, and
+  use its client id/secret. Supports PAT-backed private repositories without installing App.
+  Login requests broad `repo` scope; organization OAuth approval/restrictions still apply.
+  PAT alone cannot authenticate browsers. OAuth App tokens without expiration/refresh
+  fields are accepted only until absolute browser-session expiry.
+
+No alternate production OAuth/GitHub hosts or callback supplied by request are accepted.
+HTTPS is required except explicit loopback HTTP development public base. `Secure` depends
+on configured public-base scheme, never forwarded headers/listener transport. Share full
+keyring across replicas, retain decrypt-only keys during key rotation, and back it up.
+Changing public base, provider or client id isolates old auth records and requires login.
+
+### Browser protocol and security
+
+| Route | Contract |
+| --- | --- |
+| `GET auth/login?return_to=<path>` | Same-base path only; sets short-lived flow cookie and redirects to GitHub with single-use state and S256 PKCE |
+| `GET auth/callback?state=...&code=...` | Requires initiating browser's flow cookie; consumes state before code exchange, clears flow cookie on success/failure, rotates opaque browser session |
+| `GET api/auth/session` | JSON `{actor:{github_user_id,login},csrf_token,expires_at}`; 401 when absent/expired/revoked; never redirects API requests to login |
+| `POST auth/logout` | Same-origin plus CSRF token; revokes shared server session, fences concurrent refresh, clears cookie |
+
+Cookie is opaque, HttpOnly, host-only, SameSite=Lax, Secure except loopback HTTP, scoped
+to public-base path. Server stores only hashed cookie lookup keys. Flow lasts at most
+10 minutes; absolute browser session lasts at most 7 days and is not extended by refresh.
+No access/refresh token goes to browser HTML/JSON/storage. CSRF token is intentionally
+returned only by authenticated no-store session API; keep it in UI memory.
+
+Every POST/PUT/PATCH/DELETE browser request, including read-only POST compare/file/snapshot,
+requires `Origin: <public-base origin>` and `X-CSRF-Token: <session csrf_token>`. No permissive
+credentialed CORS. Frontend first reads session API, then uses same-origin credentials and
+CSRF header. On 401 preserve editor text and start login with current same-base path. On
+403 show repository-access denial; on 502/503 show explicit retry/error, never empty content.
+Static shell may load before login but contains no repository data.
+
+Canonical repository id plus Contents-read probe run under BOTH service and user credential
+on every repository request; positive grant cache TTL is **zero**, stricter than 60-second
+maximum. PAT files are reread and App installation credentials refreshed independently.
+Revoked GitHub user token causes 401 and version-fenced session invalidation; denied Contents
+permission causes 403 even with warm clone. GitHub/NATS outages fail closed. A request already
+authorized may finish while revocation races; long-lived SSE must reauthorize every 30 seconds
+or before `BrowserGrant.expires_at`, whichever comes first. No webhook revocation dependency.
+
+Tokens and flow/session records are encrypted using public credentials envelope API with
+bucket/full-key AAD. Dedicated `harnx_review_oauth_flows` (10-minute TTL) and
+`harnx_review_browser_sessions` (7-day TTL) buckets use history 1, 32 KiB record cap,
+64 MiB bucket cap and expiring limit markers. Absolute expiry is enforced on every read,
+not delegated to broker TTL. Flow keys and session keys include deployment audience hash.
+All reads are stream-leader reads; no replica-local session authority or MCP credential store.
+
+Rotating refresh uses durable session `Active -> Refreshing{until} -> Active/Revoked` CAS.
+`Refreshing` is distributed lease and credential-version fence in same record, not an
+independent lock that could outlive its write-ahead intent. Lease lasts 60 seconds; OAuth
+request deadline is 15 seconds. Commit rechecks lease deadline before each CAS publish;
+logout/newer version defeats stale commit. Timeout, malformed/error response, wrong refreshed
+user, interrupted exchange or unconfirmed commit requires login, never blindly repeats
+possibly spent refresh token. A process dying after claim leaves unusable expired lease;
+another replica must not reacquire it. This deliberately chooses re-login over pretending
+GitHub token rotation and NATS write form one transaction.
+
+### T3 authorization interfaces
+
+`Auth` is shared as `Arc<Auth>`; these methods return verified actors, never accept caller
+identity. Use immutable-id variants for retained annotations, machine polls and SSE:
+
+- `browser_repository_id(headers, repo_id, reference) -> BrowserGrant` and
+  `browser_mutation_id(...) -> BrowserGrant`. Grant contains `actor`, canonical `repository`
+  and `expires_at`. Metadata lookup by id survives rename/transfer/old-name reuse; Contents
+  probe still required. No snapshot reconstruction is required to read saved comments.
+- `browser_repository_actor(headers, RepoName, reference)` / `browser_mutation_actor(...)`
+  support name-based compare entry. Caller retaining an existing target must compare its
+  expected repo id with returned repository id. T1 Service already enforces that binding.
+- `machine_repository_id(headers, repo_id, reference, MachineScope)` returns distinct
+  `(MachineActor, Repository)`. `machine_repository(headers, name, expected_id, reference, scope)`
+  additionally supports URL lookup by name. Both verify backend Contents permission.
+- Machine routes belong only under `api/machine/`. They authenticate exact Bearer header,
+  reject browser cookies, and never call browser gates. `Read`, `Reply`, `Resolve` are only
+  supported scopes. T3 uses machine principal only as bot author; never converts it to
+  GitHub user or permits human edits/submits. Browser saved-state and machine submitted-only
+  projections remain T3 responsibility, not a filtering choice left to client.
+- Merge T3 routes **before** `Auth::protect` wraps complete app. Mutation methods enforce
+  Origin/CSRF themselves too. SSE retains opaque request cookies server-side, rereads shared
+  session and reauthorizes by id at `Auth::stream_recheck_interval()` (30 seconds) or expiry.
+  Reconnect/refresh failure must close stream; no comment bodies in invalidations.
+
+NATS/OAuth/mock fixtures cover two replicas, state replay/browser binding, encrypted
+storage, refresh/logout races and cached-content denial. Tests use real pinned NATS and
+mock GitHub/OAuth plus actual authenticated Git transport; no production credentials/calls.
+Full browser UI, saved-state/SSE handlers, machine operation routes, ingress rollout and
+packaged browser/mTLS-client smoke belong to later tasks, not this authorization layer.

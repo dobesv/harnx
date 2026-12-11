@@ -5,6 +5,7 @@ use std::{process::ExitCode, sync::Arc};
 use anyhow::Context;
 use clap::Parser;
 use harnx_review::{
+    auth::{config::AuthConfig, Auth},
     config::Cli,
     github::Github,
     http::{self, AppState, DenyAccess},
@@ -45,9 +46,21 @@ fn main() -> ExitCode {
 async fn run() -> anyhow::Result<()> {
     let mut cli = Cli::parse();
     let addr = cli.addr;
+    let auth_config = cli.auth_config.take();
     let backend = std::mem::take(&mut cli.github).into_backend()?;
     let config = cli.service_config()?;
     let github = Github::new(backend)?;
+    let auth = match auth_config {
+        Some(path) => Some(
+            Auth::configured(
+                AuthConfig::load(&path).await?,
+                config.public_base.clone(),
+                github.clone(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let service = Service::new(config, github).await?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -56,7 +69,10 @@ async fn run() -> anyhow::Result<()> {
         "harnx-review listening on {}; content routes require browser authorization",
         listener.local_addr()?
     );
-    let app = http::router(AppState::new(service.clone(), Arc::new(DenyAccess)));
+    let app = match auth {
+        Some(auth) => auth.protect(http::router(AppState::new(service.clone(), auth.clone()))),
+        None => http::router(AppState::new(service.clone(), Arc::new(DenyAccess))),
+    };
     let sweeper = tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(CACHE_SWEEP_SECONDS));

@@ -148,6 +148,8 @@ impl ServiceConfig {
     about = "Standalone GitHub diff review service (content disabled until auth is configured)"
 )]
 pub struct Cli {
+    #[arg(long, env = "HARNX_REVIEW_AUTH_CONFIG")]
+    pub auth_config: Option<PathBuf>,
     #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
     pub addr: SocketAddr,
     #[arg(
@@ -217,7 +219,7 @@ impl Cli {
     }
 }
 
-fn validate_public_base(base: &Url) -> anyhow::Result<()> {
+pub(crate) fn validate_public_base(base: &Url) -> anyhow::Result<()> {
     let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if !(base.scheme() == "https" || base.scheme() == "http" && loopback)
         || !base.username().is_empty()
