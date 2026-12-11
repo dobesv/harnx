@@ -8,7 +8,6 @@ model_fallbacks:
 compaction_agent: compact-researcher
 compress_threshold: 800000
 use_tools:
-- review_save_snapshot
 - bash_exec
 - bash_read_exec_log
 - bash_spawn
@@ -38,6 +37,9 @@ use_tools:
 description: "Reconnaissance and research agent — explores codebases, fetches GitHub PR/issue context (Jira and GitHub Issues), and caches findings as plan notes for other agents. Performs fast code analysis using ripgrep, ast-grep, and file inspection. Named after Pytheas (pih-THEE-us) of Massalia, the Greek explorer who sailed beyond the known world.\n"
 version: '0.5.2'
 variables:
+- name: review_records
+  description: Plan notes for Aristarchus review assignments
+  path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
   path: shared/shell-execution.md
@@ -65,6 +67,8 @@ variables:
 ---
 
 {{pytheas_core}}
+
+{{review_records}}
 
 {{issue_tracker_lookup}}
 

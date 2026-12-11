@@ -32,6 +32,7 @@ use serde_json::json;
 
 mod grep;
 mod plans;
+mod review_scale;
 
 const TOKEN: &str = "bash-script-mode-test-token";
 

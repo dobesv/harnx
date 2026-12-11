@@ -35,21 +35,11 @@ staged, unstaged and untracked files. Either alone misses work, and untracked fi
 diff, so read them in full. If `origin/HEAD` isn't set (e.g. a shallow clone), run
 `git fetch origin` or `git remote set-head origin -a` first.
 
-Save a `working-tree-state` plan note listing unstaged, staged and untracked files and whether
-the changes are in the working tree or committed history, so Aristarchus and the Muses know the
-review scope.
-
-For Aristarchus, the `review-snapshot` note holds the review's frozen refs, file IDs and
-version hashes. They are authoritative for this review, including any caller-supplied
-base/head overrides; do not replace them with live refs. When Aristarchus delegates the
-capture (a PR review whose head SHA and merge base you look up), call `review_save_snapshot`
-with the plan URL: it saves the note itself and returns the file list, so never copy
-snapshot JSON into a note. Include every file in that list in `changed-files`, with its
-`file_id`, and record exclusions.
-Propose related file IDs as semantic groups in `review-group-proposals`, using relationships
-such as implementation/interface/test or a shared feature. These are hints, not exclusions:
-the planner bounds groups and fills omissions. Keep repository guidance and linked-document
-research authoritative; the planner's language checklists are only advisory.
+For Aristarchus, record the observed refs and comparison in `metadata` (local) or `pr-metadata` (PR). Group
+changed paths by feature, including relevant interfaces, tests and scoped instructions.
+Publish the inventory using the Review plan notes contract. Return the
+`changed-files` root and group labels to Aristarchus. Record exclusions and
+uncertainties as gaps in the metadata note.
 
 ## Plan Notes
 

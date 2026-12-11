@@ -152,7 +152,7 @@ The names of agents, servers, and clients are derived from their **filename stem
 - **Agents**: `agents/coder.md` becomes `coder`.
 - **Tool Servers**: `tool_servers/fs.yaml` becomes `fs`.
 - **Clients**: `clients/openai.yaml` becomes `openai`.
-- **Script Tools**: `script_tools/*.yaml` define custom in-process script tools. Unlike agents, tool servers, and clients, package script tools use their declared `name:` field directly and are not prefixed with the package name. The tools a script calls, though, resolve in the calling agent's package scope: a script tool that calls a bare `bash_review_snapshot` works for agents in its own package, but an agent outside it gets "no such command". See the [Script Tools Guide](script-tools.md).
+- **Script Tools**: `script_tools/*.yaml` define custom in-process script tools. Unlike agents, tool servers, and clients, package script tools use their declared `name:` field directly and are not prefixed with the package name. The tools a script calls, though, resolve in the calling agent's package scope: a script tool that calls a bare `bash_gh_pr_view` works for agents in its own package, but an agent outside it gets "no such command". See the [Script Tools Guide](script-tools.md).
 
 For agents, tool servers, and clients, the name is prefixed with the package name: `<package>/<stem>`. For example, `my-pkg/openai`. Any `name:` field inside those configuration files is ignored.
 
