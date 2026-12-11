@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::Github;
+use crate::{
+    error::{Error, Result},
+    policy,
+};
+use futures_util::StreamExt;
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use url::Url;
+
+impl Github {
+    pub(super) async fn send(
+        &self,
+        method: Method,
+        mut url: Url,
+        token: &str,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let mut redirects = 0;
+        let response = loop {
+            let response = self
+                .client
+                .request(method.clone(), url.clone())
+                .bearer_auth(token)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await
+                .map_err(|_| Error::upstream())?;
+            if method == Method::GET && response.status().is_redirection() {
+                url = self.follow_api_redirect(&url, &response, redirects)?;
+                redirects += 1;
+                continue;
+            }
+            break response;
+        };
+        let status = response.status();
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Error::upstream())?;
+            if body.len() + chunk.len() > policy::GITHUB_RESPONSE_BYTES {
+                return Err(Error::limit("GitHub response exceeds 1 MiB"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, body))
+    }
+
+    fn follow_api_redirect(
+        &self,
+        url: &Url,
+        response: &reqwest::Response,
+        redirects: usize,
+    ) -> Result<Url> {
+        // Repository renames/transfers redirect. Never forward credentials to another origin.
+        if redirects >= policy::GITHUB_REDIRECTS {
+            return Err(Error::upstream());
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(Error::upstream)?;
+        let target = url.join(location).map_err(|_| Error::upstream())?;
+        if target.origin() != self.endpoints.api.origin()
+            || !target.username().is_empty()
+            || target.password().is_some()
+            || target.fragment().is_some()
+        {
+            return Err(Error::upstream());
+        }
+        Ok(target)
+    }
+}
+
+pub(super) fn missing_commit_response(url: &Url, bytes: &[u8]) -> bool {
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<_> = segments.collect();
+    let ["repos", _, _, "commits", reference] = segments.as_slice() else {
+        return false;
+    };
+    let Ok(reference) = percent_encoding::percent_decode_str(reference).decode_utf8() else {
+        return false;
+    };
+    #[derive(Deserialize)]
+    struct Failure {
+        message: String,
+    }
+    serde_json::from_slice::<Failure>(bytes)
+        .is_ok_and(|failure| failure.message == format!("No commit found for SHA: {reference}"))
+}

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Serialize;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Public errors are fixed messages: git/GitHub responses may contain credentials or private URLs.
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct Error {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl Error {
+    pub const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+    pub const fn invalid(message: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+    pub const fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "repository_access_denied",
+            "repository Contents read access required",
+        )
+    }
+    pub const fn unavailable() -> Self {
+        Self::new(
+            StatusCode::GONE,
+            "snapshot_unavailable",
+            "pinned objects unavailable; saved annotations remain readable",
+        )
+    }
+    pub const fn stale() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "stale_snapshot",
+            "local contents changed; retain editor text and reload comparison",
+        )
+    }
+    pub const fn limit(message: &'static str) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "resource_limit", message)
+    }
+    pub const fn upstream() -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "github_unavailable",
+            "GitHub request failed; retry without changing snapshot",
+        )
+    }
+    pub const fn internal() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "repository storage operation failed",
+        )
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct ReviewErrorBody {
+            error: &'static str,
+            message: &'static str,
+        }
+        (
+            self.status,
+            Json(ReviewErrorBody {
+                error: self.code,
+                message: self.message,
+            }),
+        )
+            .into_response()
+    }
+}

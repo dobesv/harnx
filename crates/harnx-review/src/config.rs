@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::policy;
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use anyhow::{bail, Context};
+use clap::{Parser, ValueEnum};
+use url::Url;
+
+use crate::model::RepoName;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum SourceMode {
+    #[default]
+    GithubOnly,
+    ConfiguredLocal,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalRepo {
+    pub repo: RepoName,
+    pub expected_id: u64,
+    pub path: PathBuf,
+}
+
+impl std::str::FromStr for LocalRepo {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        let (binding, path) = value
+            .split_once('=')
+            .context("use owner/repo@repository-id=path")?;
+        let (name, id) = binding
+            .rsplit_once('@')
+            .context("local repository requires immutable GitHub id")?;
+        let (owner, repo) = name
+            .split_once('/')
+            .context("use owner/repo@repository-id=path")?;
+        let expected_id = id.parse()?;
+        if expected_id == 0 || path.is_empty() {
+            bail!("invalid local repository binding");
+        }
+        Ok(Self {
+            repo: RepoName::new(owner, repo)?,
+            expected_id,
+            path: path.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub git_timeout: Duration,
+    pub git_processes: usize,
+    pub git_output_bytes: usize,
+    pub max_file_bytes: usize,
+    pub max_files: usize,
+    pub max_tree_files: usize,
+    pub max_worktree_bytes: u64,
+    pub max_repo_bytes: u64,
+    pub max_cache_bytes: u64,
+    pub max_repositories: usize,
+    pub cache_idle_ttl: Duration,
+    pub fetch_interval: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            git_timeout: Duration::from_secs(policy::GIT_TIMEOUT_SECONDS),
+            git_processes: policy::GIT_PROCESSES,
+            git_output_bytes: policy::GIT_OUTPUT_BYTES,
+            max_file_bytes: policy::RENDER_FILE_BYTES,
+            max_files: policy::COMPARE_FILES,
+            max_tree_files: policy::TREE_FILES,
+            max_worktree_bytes: policy::WORKTREE_BYTES,
+            max_repo_bytes: policy::REPOSITORY_BYTES,
+            max_cache_bytes: policy::CACHE_BYTES,
+            max_repositories: policy::CACHE_REPOSITORIES,
+            cache_idle_ttl: Duration::from_secs(policy::CACHE_IDLE_SECONDS),
+            fetch_interval: Duration::from_secs(policy::FETCH_INTERVAL_SECONDS),
+        }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let zero_counts = [
+            self.git_processes,
+            self.git_output_bytes,
+            self.max_file_bytes,
+            self.max_files,
+            self.max_tree_files,
+            self.max_repositories,
+        ]
+        .contains(&0);
+        let zero_storage = [self.max_worktree_bytes, self.max_repo_bytes].contains(&0);
+        if zero_counts
+            || zero_storage
+            || self.max_cache_bytes < self.max_repo_bytes
+            || self.git_timeout.is_zero()
+            || self.cache_idle_ttl.is_zero()
+        {
+            bail!("resource limits must be positive; cache size must cover repository size");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceConfig {
+    pub public_base: Url,
+    pub cache_root: PathBuf,
+    pub source_mode: SourceMode,
+    pub local_repos: Vec<LocalRepo>,
+    /// A root only discovers checkouts listed by immutable-id local-repo bindings.
+    pub local_root: Option<PathBuf>,
+    pub web_assets: Option<PathBuf>,
+    pub limits: Limits,
+    pub askpass: PathBuf,
+}
+
+impl ServiceConfig {
+    pub fn validate(&mut self) -> anyhow::Result<()> {
+        validate_public_base(&self.public_base)?;
+        let path = format!("{}/", self.public_base.path().trim_end_matches('/'));
+        self.public_base.set_path(&path);
+        for (i, local) in self.local_repos.iter().enumerate() {
+            local.repo.validate()?;
+            if self.local_repos[..i]
+                .iter()
+                .any(|l| l.repo == local.repo || l.expected_id == local.expected_id)
+            {
+                bail!("duplicate local repository binding");
+            }
+        }
+        self.limits.validate()
+    }
+
+    pub fn prefix(&self) -> &str {
+        self.public_base.path().trim_end_matches('/')
+    }
+}
+
+/// Credential material is read from files, never accepted in process arguments.
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Standalone GitHub diff review service (content disabled until auth is configured)"
+)]
+pub struct Cli {
+    #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
+    pub addr: SocketAddr,
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_PUBLIC_BASE",
+        default_value = "http://127.0.0.1:8086/"
+    )]
+    pub public_base: Url,
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_CACHE_ROOT",
+        default_value = ".harnx-review-cache"
+    )]
+    pub cache_root: PathBuf,
+    #[arg(long, value_enum, default_value = "github-only")]
+    pub source_mode: SourceMode,
+    #[arg(long)]
+    pub local_repo: Vec<LocalRepo>,
+    #[arg(long)]
+    pub local_root: Option<PathBuf>,
+    #[arg(long, env = "HARNX_REVIEW_WEB_ASSETS")]
+    pub web_assets: Option<PathBuf>,
+    #[command(flatten)]
+    pub github: GithubArgs,
+    #[arg(long, default_value_t = 4)]
+    pub git_processes: usize,
+    #[arg(long, default_value_t = 120)]
+    pub git_timeout_seconds: u64,
+    #[arg(long, default_value_t = 1_048_576)]
+    pub max_file_bytes: usize,
+    #[arg(long, default_value_t = 2000)]
+    pub max_files: usize,
+    #[arg(long, default_value_t = 128)]
+    pub max_repositories: usize,
+    #[arg(long, default_value_t = 2_147_483_648)]
+    pub max_repo_bytes: u64,
+    #[arg(long, default_value_t = 10_737_418_240)]
+    pub max_cache_bytes: u64,
+    #[arg(long, default_value_t = 604800)]
+    pub cache_idle_seconds: u64,
+}
+
+impl Cli {
+    pub fn service_config(self) -> anyhow::Result<ServiceConfig> {
+        let mut config = ServiceConfig {
+            public_base: self.public_base,
+            cache_root: self.cache_root,
+            source_mode: self.source_mode,
+            local_repos: self.local_repo,
+            local_root: self.local_root,
+            web_assets: self.web_assets,
+            askpass: std::env::current_exe()?,
+            limits: Limits {
+                git_processes: self.git_processes,
+                git_timeout: Duration::from_secs(self.git_timeout_seconds),
+                max_file_bytes: self.max_file_bytes,
+                max_files: self.max_files,
+                max_repositories: self.max_repositories,
+                max_repo_bytes: self.max_repo_bytes,
+                max_cache_bytes: self.max_cache_bytes,
+                cache_idle_ttl: Duration::from_secs(self.cache_idle_seconds),
+                ..Limits::default()
+            },
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+fn validate_public_base(base: &Url) -> anyhow::Result<()> {
+    let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(base.scheme() == "https" || base.scheme() == "http" && loopback)
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || base.path().contains(['{', '}', '*', '\\'])
+        || base
+            .path_segments()
+            .is_some_and(|mut s| s.any(|p| p.contains('%')))
+    {
+        bail!(
+            "public base must be HTTPS (or loopback HTTP), without credentials, query or fragment"
+        );
+    }
+    Ok(())
+}
+
+#[derive(clap::Args, Debug, Default)]
+pub struct GithubArgs {
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_GITHUB_TOKEN_FILE",
+        conflicts_with = "github_app_id"
+    )]
+    pub github_token_file: Option<PathBuf>,
+    #[arg(long, env = "HARNX_REVIEW_GITHUB_APP_ID", requires_all = ["github_installation_id", "github_private_key_file"])]
+    pub github_app_id: Option<String>,
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_GITHUB_INSTALLATION_ID",
+        requires = "github_app_id"
+    )]
+    pub github_installation_id: Option<u64>,
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE",
+        requires = "github_app_id"
+    )]
+    pub github_private_key_file: Option<PathBuf>,
+}
+
+impl GithubArgs {
+    pub fn into_backend(mut self) -> anyhow::Result<crate::github::Backend> {
+        match (
+            self.github_token_file.take(),
+            self.github_app_id.take(),
+            self.github_installation_id.take(),
+            self.github_private_key_file.take(),
+        ) {
+            (Some(path), None, None, None) => Ok(crate::github::Backend::PatFile(path)),
+            (None, Some(app_id), Some(installation_id), Some(private_key_file)) => {
+                Ok(crate::github::Backend::App {
+                    app_id,
+                    installation_id,
+                    private_key_file,
+                })
+            }
+            _ => anyhow::bail!("configure GitHub token file or complete GitHub App credentials"),
+        }
+    }
+}

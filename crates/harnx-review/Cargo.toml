@@ -1,0 +1,39 @@
+[package]
+name = "harnx-review"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone GitHub diff review service"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+cap-std.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap = { workspace = true, features = ["env"] }
+futures-util.workspace = true
+jsonwebtoken.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+process-wrap.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "sync"] }
+url = { workspace = true }
+
+[dev-dependencies]
+base64.workspace = true
+http-body-util.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

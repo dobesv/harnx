@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+pub mod cache;
+pub mod config;
+pub mod diff;
+pub mod error;
+pub mod git;
+pub mod github;
+pub mod http;
+pub mod model;
+
+use std::sync::Arc;
+
+use cache::Cache;
+use config::ServiceConfig;
+use git::Git;
+use github::Github;
+mod policy;
+
+pub struct Service {
+    pub github: Arc<Github>,
+    pub git: Arc<Git>,
+    pub cache: Arc<Cache>,
+}
+
+impl Service {
+    pub async fn new(config: ServiceConfig, github: Arc<Github>) -> anyhow::Result<Arc<Self>> {
+        let git = Git::new(
+            config.limits.clone(),
+            config.askpass.clone(),
+            github.is_fixture(),
+        );
+        let cache = Cache::new(config, github.clone(), git.clone()).await?;
+        Ok(Arc::new(Self { github, git, cache }))
+    }
+}
+
+mod service {
+    mod comparison;
+    mod refs;
+    mod snapshot;
+}
