@@ -126,6 +126,11 @@ test = ["harnx-runtime", "harnx-mcp-bridge"]
 globs = ["packages/**"]
 test = ["harnx-runtime", "harnx-bash-tools"]
 
+# Review-service integration tests execute the standalone agent client and waiter.
+[[test-path]]
+globs = ["packages/pantheon/scripts/harnx-review-client.py", "packages/pantheon/scripts/wait-for-pr-stable.sh", "packages/pantheon/scripts/wait-review-channel.sh"]
+test = ["harnx-review"]
+
 # Frontend confirmation harnesses load Daedalus and its file-backed variables.
 [[test-path]]
 globs = ["packages/pantheon/agents/daedalus.md", "packages/pantheon/agents/shared/**"]

@@ -201,6 +201,13 @@ plain substring matches, so a line break inside a pinned phrase fails the test.
 
 ---
 
+## Pushed-commit reviews
+
+Optional standalone review service integration adds URL/comments/reply/resolve tools and
+polls submitted feedback before the PR waiter's no-PR gate. See [review client setup and
+cloud executable recipe](REVIEW-CLIENT.md) for separate machine/mTLS credentials,
+immutable SHA targeting, bounded pending waits and external deployment prerequisites.
+
 ## Plan publishing
 
 When a stored plan is used for a PR delivery, Clio renders it as public-safe

@@ -1,0 +1,22 @@
+name: review_resolve
+description: Complete or reopen a submitted comment; does not submit or consume feedback
+parameters:
+  repo_id: {type: integer, required: true, min: 1, description: Immutable GitHub repository id from review_url}
+  head_sha: {type: string, required: true, pattern: "^[0-9a-fA-F]{40}$", description: Exact pushed commit SHA}
+  comment_id: {type: string, required: true, min: 1, max: 128}
+  generation: {type: string, required: true, min: 1, max: 128}
+  version: {type: integer, required: true, min: 1, description: Current thread version from review_comments; refetch on conflict}
+  completed: {type: boolean, description: True completes; false reopens; defaults true}
+output:
+  head_lines: 250
+  tail_lines: 750
+  max_output_bytes: 131072
+sandbox:
+  read:
+    - "$HARNX_PACKAGE_DIR/scripts/harnx-review-client.py"
+    - "/run/secrets/harnx-review"
+  env: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR", "HARNX_REVIEW_BASE_URL", "HARNX_REVIEW_TOKEN", "HARNX_REVIEW_TOKEN_FILE", "HARNX_REVIEW_CLIENT_CERT", "HARNX_REVIEW_CLIENT_KEY", "HARNX_REVIEW_CA_CERT", "HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS"]
+template: false
+script: |
+  set -euo pipefail
+  exec python3 "$HARNX_PACKAGE_DIR/scripts/harnx-review-client.py" resolve

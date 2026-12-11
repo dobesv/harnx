@@ -4,6 +4,8 @@
 
 mod mcp_http_client;
 mod pr_waiter;
+#[cfg(unix)]
+mod review_client;
 mod review_records;
 mod rollback;
 mod script_results;

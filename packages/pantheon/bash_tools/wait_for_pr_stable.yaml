@@ -1,7 +1,7 @@
 name: wait_for_pr_stable
 on_user_message: terminate
 protocol: jsonl
-description: Wait for a GitHub pull request to appear and become stable without agent polling
+description: Wait for submitted review on a pinned pushed SHA or GitHub PR stability; configured review outages fail explicitly
 parameters:
   pr_url:
     type: string
@@ -27,13 +27,30 @@ parameters:
     pattern: "^[A-Za-z0-9._/-]+$"
     min: 1
     max: 255
+  expected_sha:
+    type: string
+    description: Exact pushed SHA from delivery; otherwise resolve through GitHub once and pin
+    pattern: "^[0-9a-fA-F]{40}$"
+  max_wait_seconds:
+    type: number
+    description: Overall deadline including in-flight requests; expiry returns pending (exit 2), never stable
+    min: 0.01
+output:
+  head_lines: 0
+  tail_lines: 100
+  max_output_bytes: 131072
 env: { GH_PAGER: "" }
 sandbox:
   read:
     - "~/.config/gh"
     - "$HARNX_PACKAGE_DIR/scripts/wait-for-pr-stable.sh"
-  env: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR"]
+    - "$HARNX_PACKAGE_DIR/scripts/wait-review-channel.sh"
+    - "$HARNX_PACKAGE_DIR/scripts/harnx-review-client.py"
+    - "/run/secrets/harnx-review"
+  env: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR", "HARNX_REVIEW_BASE_URL", "HARNX_REVIEW_TOKEN", "HARNX_REVIEW_TOKEN_FILE", "HARNX_REVIEW_CLIENT_CERT", "HARNX_REVIEW_CLIENT_KEY", "HARNX_REVIEW_CA_CERT", "HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS"]
 template: false
 script: |
   set -euo pipefail
-  exec bash "$HARNX_PACKAGE_DIR/scripts/wait-for-pr-stable.sh"
+  args=()
+  [[ -z "${MAX_WAIT_SECONDS:-}" ]] || args+=(--max-wait-seconds "$MAX_WAIT_SECONDS")
+  exec bash "$HARNX_PACKAGE_DIR/scripts/wait-for-pr-stable.sh" ${args[@]+"${args[@]}"}

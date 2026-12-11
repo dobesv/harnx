@@ -4,6 +4,9 @@ mod long_lines;
 mod new_message;
 mod process_eviction;
 mod process_wait;
+#[cfg(test)]
+#[cfg(unix)]
+mod review_waiter;
 #[cfg(unix)]
 mod template_new_message;
 #[cfg(unix)]

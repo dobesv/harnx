@@ -16,6 +16,10 @@ use_tools:
 - bash_status
 - bash_terminate
 - bash_wait_for_pr_stable
+- bash_review_url
+- bash_review_comments
+- bash_review_reply
+- bash_review_resolve
 - fs_read
 - fs_ls
 - fs_grep

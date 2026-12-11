@@ -157,7 +157,8 @@ head_sha: <delivered head commit SHA>
 ```
 
 The caller streams `delivery_url` to the user, then monitors an existing PR directly or passes
-`repository`, `branch`, `head_owner` and `base` to a waiter for the user to open one. Include
+`repository`, `branch`, `head_owner` and `base` to a waiter for the user to open one,
+plus `head_sha` as the waiter's `expected_sha` for commit-pinned review feedback. Include
 `base` only when the caller named the target branch, `plan_url` only when publication
 succeeded on this delivery, `head_sha` always, and a short sanitized warning if publication
 failed.

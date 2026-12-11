@@ -2,6 +2,8 @@
 
 mod anchors;
 mod boundaries;
+#[cfg(unix)]
+mod client;
 mod events;
 mod fixture;
 mod races;

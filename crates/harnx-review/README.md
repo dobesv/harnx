@@ -12,6 +12,10 @@ there is no anonymous-content switch. Health, metrics, runtime configuration and
 assets contain no repository data and work without application login. Every route must
 still sit behind deployment's private ingress boundary; never expose this listener around it.
 
+Agent setup and executable examples: [pushed-commit review client](../../packages/pantheon/REVIEW-CLIENT.md).
+The client polls by immutable repository id and pushed SHA; it needs separate machine
+bearer/ingress credentials, not browser cookies.
+
 ## Run the foundation
 
 Requires Git on `PATH`, direct HTTPS access to github.com and api.github.com, and a
