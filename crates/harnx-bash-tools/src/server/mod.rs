@@ -1,3 +1,5 @@
+mod strict_log;
+mod strict_output;
 use harnx_core::execution_context::{
     ExecutionContextObservation, ToolObservationProvenance, EXECUTION_CONTEXT_NAMESPACE,
 };

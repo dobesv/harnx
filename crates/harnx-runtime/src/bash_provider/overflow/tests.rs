@@ -98,6 +98,7 @@ fn outcome(source: &str) -> BashOutcome {
         aborted: false,
         full_payload: false,
         prepared_payload: None,
+        overflow_error: None,
         images: Default::default(),
     }
 }
@@ -271,4 +272,409 @@ async fn lossy_sibling_and_capture_fallback_do_not_claim_recoverable_bytes() {
     let text = output.payload().to_string();
     assert!(text.contains("backend capture limit"));
     assert!(!text.contains("Use max_output_bytes to increase limit"));
+}
+
+mod strict_provider_regressions {
+    use super::*;
+    use crate::bash_provider::tests::ok as unwrap_ok;
+    use crate::bash_provider::{BashEvalContextSlot, BashProvider, BashProviderConfig};
+    use crate::config::BASH_TOOL_NAME;
+    use harnx_core::abort::{create_abort_signal, AbortSignal};
+    use harnx_core::instance::ServerScope;
+    use harnx_core::partial_result::partial_result_of;
+    use harnx_core::tool::{ToolDeclaration, ToolError, ToolProvider, ToolProviderOutput};
+    use harnx_engine::tool::ToolEvalContext;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ProbeInner {
+        calls: AtomicUsize,
+        gate: Option<(
+            tokio::sync::mpsc::UnboundedSender<()>,
+            Arc<tokio::sync::Semaphore>,
+        )>,
+    }
+
+    impl ProbeInner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                gate: None,
+            })
+        }
+
+        fn gated(
+            started: tokio::sync::mpsc::UnboundedSender<()>,
+            release: Arc<tokio::sync::Semaphore>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                gate: Some((started, release)),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolProvider for ProbeInner {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn has_tool(&self, tool_name: &str) -> bool {
+            matches!(tool_name, "side_effect" | "slow")
+        }
+
+        async fn call_tool(
+            &self,
+            name: &str,
+            _args: Value,
+            _abort: &AbortSignal,
+        ) -> Result<ToolProviderOutput, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if name == "slow" {
+                if let Some((started, release)) = &self.gate {
+                    let _ = started.send(());
+                    let _ = release.acquire().await.map(|p| p.forget());
+                }
+            }
+            Ok(ToolProviderOutput::new(json!({
+                "content": [{"type": "text", "text": "ok"}],
+            })))
+        }
+    }
+
+    fn strict_harness(
+        inner: Arc<dyn ToolProvider>,
+        full_payload: bool,
+    ) -> (Arc<BashProvider>, Arc<ToolEvalContext>) {
+        let slot = Arc::new(BashEvalContextSlot::default());
+        let declarations: Vec<ToolDeclaration> = ["side_effect", "slow"]
+            .into_iter()
+            .map(|name| ToolDeclaration {
+                prompt: None,
+                name: name.to_string(),
+                description: format!("Call {name}."),
+                parameters: serde_json::from_value(json!({"type": "object", "properties": {}}))
+                    .unwrap(),
+                mcp_tool_name: None,
+                mcp_server_name: None,
+                call_template: None,
+                result_template: None,
+                idempotent_hint: None,
+                read_only_hint: None,
+                kind: None,
+            })
+            .collect();
+        let bash = Arc::new(BashProvider::new(BashProviderConfig {
+            active: true,
+            inner_declarations: declarations,
+            base_providers: vec![inner.clone()],
+            slot: Some(slot.clone()),
+            payload_limit: None,
+            script_shapes: Default::default(),
+            full_payload,
+        }));
+        let ctx = slot.install(ToolEvalContext {
+            structured_results: false,
+            on_tool_call_completed: None,
+            on_interaction: None,
+            middleware_fn: None,
+            work_boundary: None,
+            instance_id: ServerScope::new(),
+            tool_round: Some(1),
+            render: None,
+            providers: vec![bash.clone(), inner],
+            allowed_tool_names: HashSet::new(),
+            current_agent_package: None,
+            handoff_targets: HashMap::new(),
+            emit_tool_call_fn: Arc::new(|_, _| {}),
+            emit_tool_result_fn: Arc::new(|_, _| {}),
+            emit_tool_blocked_fn: Arc::new(|_, _| {}),
+            emit_tool_update_fn: Arc::new(|_, _| {}),
+            confirm_tool_use_fn: Arc::new(|_, _, _| panic!("no approval expected")),
+            prepare_handoff_fn: None,
+        });
+        (bash, ctx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strict_mode_actual_provider_checks_exact_fit_overflow_and_script_preservation() {
+        let probe = ProbeInner::new();
+        for full_payload in [false, true] {
+            let (bash, _ctx) = strict_harness(probe.clone(), full_payload);
+            let abort = create_abort_signal();
+            let baseline = unwrap_ok(
+                bash.call_tool(
+                    BASH_TOOL_NAME,
+                    json!({"script": "printf 'alpha\\nbeta\\ngamma\\n'", "on_overflow": "head_tail"}),
+                    &abort,
+                )
+                .await,
+            );
+            let exact = serde_json::to_vec(&baseline.value).unwrap().len();
+
+            let fit = unwrap_ok(
+                bash.call_tool(
+                    BASH_TOOL_NAME,
+                    json!({
+                        "script": "printf 'alpha\\nbeta\\ngamma\\n'",
+                        "on_overflow": "error",
+                        "max_output_bytes": exact
+                    }),
+                    &abort,
+                )
+                .await,
+            );
+            assert_eq!(fit.value, baseline.value);
+
+            let Err(ToolError::Recoverable(error)) = bash
+                .call_tool(
+                    BASH_TOOL_NAME,
+                    json!({
+                        "script": "printf 'alpha\\nbeta\\ngamma\\n'",
+                        "on_overflow": "error",
+                        "max_output_bytes": exact - 1
+                    }),
+                    &abort,
+                )
+                .await
+            else {
+                panic!("expected recoverable overflow for full_payload={full_payload}");
+            };
+            let msg = format!("{error:#}");
+            assert!(msg.contains("on_overflow=error"), "{msg}");
+            assert!(
+                msg.contains(&format!("effective budget={}", exact - 1)),
+                "{msg}"
+            );
+            assert!(
+                msg.contains("output delivery failed, not execution"),
+                "{msg}"
+            );
+            assert!(msg.contains("Do not blindly rerun side effects"), "{msg}");
+            let partial = partial_result_of(&error).unwrap();
+            assert_eq!(partial["status"], "ok");
+            assert_eq!(partial["exit_code"], 0);
+            assert_eq!(partial["details_omitted"], true);
+            assert_eq!(partial["stdout_truncated"], true);
+        }
+
+        // Strict mode also honors >1000 lines without silent 250/750 windowing when within budget,
+        // and rejects outline+selection pre-execution without running the script.
+        let (bash, _ctx) = strict_harness(probe.clone(), false);
+        let abort = create_abort_signal();
+        let many = unwrap_ok(
+            bash.call_tool(
+                BASH_TOOL_NAME,
+                json!({"script": "for i in $(seq 1 1200); do echo \"row-$i\"; done", "on_overflow": "error"}),
+                &abort,
+            )
+            .await,
+        );
+        let text = many.value["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("row-600\n"), "{text}");
+        assert!(!text.contains("lines removed"), "{text}");
+
+        let before = probe.calls.load(Ordering::SeqCst);
+        let Err(ToolError::Recoverable(conflict)) = bash
+            .call_tool(
+                BASH_TOOL_NAME,
+                json!({"script": "side_effect", "on_overflow": "outline", "head_lines": 1}),
+                &abort,
+            )
+            .await
+        else {
+            panic!("outline + head_lines must fail");
+        };
+        assert!(format!("{conflict:#}").contains("cannot combine"));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strict_mode_actual_provider_enforces_capture_loss_and_head_only_complete_selection() {
+        let (bash, _ctx) = strict_harness(ProbeInner::new(), false);
+        let abort = create_abort_signal();
+        let multiline_over_cap = "python3 -c 'for i in range(120000): print(\"line\", i)'";
+
+        let Err(ToolError::Recoverable(err)) = bash
+            .call_tool(
+                BASH_TOOL_NAME,
+                json!({
+                    "script": multiline_over_cap,
+                    "on_overflow": "error",
+                    "max_output_bytes": 2_000_000
+                }),
+                &abort,
+            )
+            .await
+        else {
+            panic!("capture-truncated run must fail even under large max_output_bytes");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("backend capture discarded output"), "{msg}");
+        let partial = partial_result_of(&err).unwrap();
+        assert_eq!(partial["stdout_capture_truncated"], true);
+        assert_eq!(partial["capture_limited"], true);
+
+        // Head-only selection whose requested lines are completely captured succeeds.
+        for args in [
+            json!({"script": multiline_over_cap, "on_overflow": "error", "head_lines": 3}),
+            json!({"script": multiline_over_cap, "on_overflow": "error", "head_lines": 3, "tail_lines": 0}),
+        ] {
+            let ok = unwrap_ok(bash.call_tool(BASH_TOOL_NAME, args, &abort).await);
+            let text = ok.value["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("line 0\nline 1\nline 2\n"), "{text}");
+            assert!(!text.contains("line 3"), "{text}");
+            assert!(text.contains("backend capture limit"), "{text}");
+        }
+
+        // Tail selection on capture-truncated stream must fail (tail was discarded).
+        for args in [
+            json!({"script": multiline_over_cap, "on_overflow": "error", "tail_lines": 1}),
+            json!({"script": multiline_over_cap, "on_overflow": "error", "head_lines": 1, "tail_lines": 1}),
+        ] {
+            let Err(ToolError::Recoverable(tail_err)) =
+                bash.call_tool(BASH_TOOL_NAME, args, &abort).await
+            else {
+                panic!("tail selection past capture limit must fail");
+            };
+            assert!(format!("{tail_err:#}").contains("backend capture discarded output"));
+        }
+
+        // Single line >1 MiB cut before any newline has zero complete captured lines.
+        let Err(ToolError::Recoverable(cut_head_err)) = bash
+            .call_tool(
+                BASH_TOOL_NAME,
+                json!({
+                    "script": "python3 -c 'print(\"x\" * 1100000, end=\"\")'",
+                    "on_overflow": "error",
+                    "head_lines": 1
+                }),
+                &abort,
+            )
+            .await
+        else {
+            panic!("mid-line capture cut must fail head_lines=1");
+        };
+        assert!(format!("{cut_head_err:#}").contains("backend capture discarded output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strict_mode_preserves_nonzero_status_without_misleading_execution_claim_and_allows_literal_ufffd(
+    ) {
+        let (bash, _ctx) = strict_harness(ProbeInner::new(), false);
+        let abort = create_abort_signal();
+        let Err(ToolError::Recoverable(err)) = bash
+            .call_tool(
+                BASH_TOOL_NAME,
+                json!({
+                    "script": "printf '%05000d\\n' 0; exit 7",
+                    "on_overflow": "error",
+                    "max_output_bytes": 500
+                }),
+                &abort,
+            )
+            .await
+        else {
+            panic!("nonzero overflowing script must fail");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exit code 7"), "{msg}");
+        assert!(msg.contains("status=error, exit_code=7"), "{msg}");
+        assert!(
+            msg.contains("independently of script execution status"),
+            "{msg}"
+        );
+        assert!(!msg.contains("not execution"), "{msg}");
+        let partial = partial_result_of(&err).unwrap();
+        assert_eq!(partial["status"], "error");
+        assert_eq!(partial["exit_code"], 7);
+        assert_eq!(partial["details_omitted"], true);
+
+        // Literal valid UTF-8 U+FFFD is legitimate text (not a backend decode-loss signal);
+        // presentation sanitization still strips U+FFFD while strict mode permits delivery.
+        let literal = unwrap_ok(
+            bash.call_tool(
+                BASH_TOOL_NAME,
+                json!({
+                    "script": "python3 -c 'print(\"ok-\\ufffd-done\")'",
+                    "on_overflow": "error"
+                }),
+                &abort,
+            )
+            .await,
+        );
+        assert_eq!(literal.value["status"], "ok");
+        assert_eq!(literal.value["exit_code"], 0);
+        assert!(
+            literal.value["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ok--done"),
+            "{}",
+            literal.value
+        );
+
+        let mut stderr_cut = outcome("ok\n");
+        stderr_cut.stderr_truncated = true;
+        stderr_cut.params.on_overflow = Some(OverflowMode::Error);
+        stderr_cut.prepare(None, None, &abort).await;
+        let Err(ToolError::Recoverable(cut_err)) = stderr_cut.into_provider_result() else {
+            panic!("typed stderr_truncated flag must still fail strict mode");
+        };
+        assert!(format!("{cut_err:#}").contains("backend capture discarded output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn strict_mode_cancellation_remains_fatal_and_preserves_partial_result() {
+        let abort = create_abort_signal();
+        let mut aborted_outcome = outcome(&"x\n".repeat(3000));
+        aborted_outcome.params.on_overflow = Some(OverflowMode::Error);
+        aborted_outcome.params.max_output_bytes = Some(100);
+        abort.set_ctrlc();
+        aborted_outcome.prepare(None, None, &abort).await;
+        let Err(ToolError::Fatal(fatal_err)) = aborted_outcome.into_provider_result() else {
+            panic!("aborted strict outcome must stay Fatal");
+        };
+        let partial = partial_result_of(&fatal_err).unwrap();
+        assert_eq!(partial["status"], "cancelled");
+        assert_eq!(partial["details_omitted"], true);
+        assert!(!partial.to_string().contains("not execution"));
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (bash, _ctx) = strict_harness(ProbeInner::gated(started_tx, release), false);
+        let live_abort = create_abort_signal();
+        let call = tokio::spawn({
+            let bash = bash.clone();
+            let live_abort = live_abort.clone();
+            async move {
+                bash.call_tool(
+                    BASH_TOOL_NAME,
+                    json!({
+                        "script": "echo hi; slow",
+                        "on_overflow": "error",
+                        "max_output_bytes": 1
+                    }),
+                    &live_abort,
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+            .await
+            .expect("slow inner call started")
+            .unwrap();
+        live_abort.set_ctrlc();
+        let Err(ToolError::Fatal(live_fatal)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("live aborted strict run must stay Fatal");
+        };
+        let live_partial = partial_result_of(&live_fatal).unwrap();
+        assert_eq!(live_partial["status"], "cancelled");
+    }
 }

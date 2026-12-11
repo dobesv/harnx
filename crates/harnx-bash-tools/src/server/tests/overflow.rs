@@ -70,3 +70,7 @@ fn fixture() -> (TestDir, BashServer) {
 mod background;
 
 mod presentation;
+
+mod strict;
+
+mod strict_paths;

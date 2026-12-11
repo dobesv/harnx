@@ -126,6 +126,7 @@ fn exit_summary(execution_id: &str, kind: ExitKind, exit_code: i32) -> String {
 
 struct WaitOutput {
     sources: [String; 2],
+    loss: Option<String>,
     streams_block: String,
     total_lines: usize,
     total_bytes: usize,
@@ -353,6 +354,7 @@ impl BashServer {
         let mut output =
             Self::read_wait_output(execution_id, entry, options, grep_regex.as_ref()).await;
         let sources = std::mem::take(&mut output.sources);
+        let loss = output.loss.take();
         let fallback = output.streams_block.clone();
         let marker = format!("harnx-streams-{}", uuid::Uuid::new_v4());
         output.streams_block = marker.clone();
@@ -380,15 +382,28 @@ impl BashServer {
             }
             None => Self::build_wait_running_result(execution_id, entry, waited, output),
         };
-        let opts = Self::truncate_opts_from(
-            options.head_lines,
-            options.tail_lines,
-            options.max_output_bytes,
-        );
         let mode = super::overflow::policy(
             options.on_overflow,
             options.head_lines.is_some() || options.tail_lines.is_some() || options.grep.is_some(),
         )?;
+        let opts = super::overflow::command_opts(
+            mode,
+            options.head_lines,
+            options.tail_lines,
+            options.max_output_bytes,
+        );
+        if mode == harnx_structure::overflow::OverflowMode::Error && loss.is_some() {
+            return Ok(super::overflow::enforce(
+                result,
+                opts.max_output_bytes,
+                super::overflow::DeliveryState {
+                    status,
+                    exit_code,
+                    execution_id,
+                },
+                loss.as_deref(),
+            ));
+        }
         Ok(super::overflow::present(
             result,
             super::overflow::Report {
@@ -421,12 +436,29 @@ impl BashServer {
             options.tail_lines,
             options.max_output_bytes,
         );
-        let stdout_content = tokio::fs::read_to_string(&entry.stdout_log_path)
-            .await
-            .unwrap_or_default();
-        let stderr_content = tokio::fs::read_to_string(&entry.stderr_log_path)
-            .await
-            .unwrap_or_default();
+        let stdout_read = tokio::fs::read_to_string(&entry.stdout_log_path).await;
+        let stderr_read = tokio::fs::read_to_string(&entry.stderr_log_path).await;
+        let mut loss = stdout_read
+            .as_ref()
+            .err()
+            .or(stderr_read.as_ref().err())
+            .map(|e| format!("retained log could not be read completely: {e}"));
+        let mut stdout_content = stdout_read.unwrap_or_default();
+        let mut stderr_content = stderr_read.unwrap_or_default();
+        if options.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            if let Some(regex) = grep_regex {
+                let mut select = |text| {
+                    super::script_pending::checked_matching_lines(text, Some(regex)).unwrap_or_else(
+                        |error| {
+                            loss = Some(error);
+                            String::new()
+                        },
+                    )
+                };
+                stdout_content = select(stdout_content);
+                stderr_content = select(stderr_content);
+            }
+        }
         let (streams_block, stdout_lines, stderr_lines, stdout_bytes_len, stderr_bytes_len) =
             render_streams_block(
                 &stdout_content,
@@ -441,6 +473,7 @@ impl BashServer {
             );
         WaitOutput {
             sources: [stdout_content, stderr_content],
+            loss,
             streams_block,
             total_lines: stdout_lines + stderr_lines,
             total_bytes: stdout_bytes_len + stderr_bytes_len,
@@ -521,6 +554,7 @@ impl BashServer {
 
     /// What a script reads for a tracked process: its final state like a
     /// finished `exec`, or its status as JSON while it runs.
+    // qual:allow(iosp) — Dispatch pending versus finished reports, enforcing the selected delivery policy on either branch.
     async fn script_state_result(&self, report: StateReport<'_>) -> CallToolResult {
         let StateReport {
             execution_id,
@@ -535,8 +569,15 @@ impl BashServer {
             execution_id,
             entry,
             max_output_bytes: options.max_output_bytes,
+            strict: options.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error),
+            head_lines: options.head_lines,
+            tail_lines: options.tail_lines,
             grep: grep_regex.as_ref(),
-            line_cap_notes: harnx_toolset::line_cap_notes(options.head_lines, options.tail_lines),
+            line_cap_notes: super::strict_output::line_cap_notes(
+                options.on_overflow.unwrap_or_default(),
+                options.head_lines,
+                options.tail_lines,
+            ),
             diff: diff_level(diff),
         };
         match exit {
@@ -546,7 +587,25 @@ impl BashServer {
                 })
                 .await
             }
-            None => Self::script_running_result(execution_id, entry, waited, ctx.line_cap_notes),
+            None => {
+                let result =
+                    Self::script_running_result(execution_id, entry, waited, ctx.line_cap_notes);
+                if ctx.strict {
+                    super::overflow::enforce(
+                        result,
+                        ctx.max_output_bytes
+                            .unwrap_or(TruncateOpts::default().max_output_bytes),
+                        super::overflow::DeliveryState {
+                            status: "running",
+                            exit_code: None,
+                            execution_id,
+                        },
+                        None,
+                    )
+                } else {
+                    result
+                }
+            }
         }
     }
 

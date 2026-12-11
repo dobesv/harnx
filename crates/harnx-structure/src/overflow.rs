@@ -18,6 +18,7 @@ pub enum OverflowMode {
     Auto,
     HeadTail,
     Outline,
+    Error,
 }
 
 impl OverflowMode {
@@ -30,6 +31,10 @@ impl OverflowMode {
                     .into(),
             );
         }
+        // Completeness is a contract, not a presentation preference.
+        if requested == Some(Self::Error) {
+            return Ok(Self::Error);
+        }
         if script || selected {
             return Ok(Self::HeadTail);
         }
@@ -38,12 +43,34 @@ impl OverflowMode {
 }
 
 pub fn schema() -> Value {
-    json!({"type":"string", "enum":["auto", "head_tail", "outline"],
-        "description":"Model-facing overflow policy: auto (default) discovers a bounded outline when useful; head_tail keeps ordinary truncation; outline prefers an outline with explicit fallback. Explicit selections disable auto; outline conflicts with them. Script text is unchanged."})
+    json!({"type":"string", "enum":["auto", "head_tail", "outline", "error"],
+        "description":"Overflow policy: auto (default) discovers a bounded outline when useful; head_tail keeps ordinary truncation; outline prefers an outline with explicit fallback; error fails instead of truncating the requested selection, including in scripts. Explicit selections disable auto; outline conflicts with them. Executed commands may fail output delivery after side effects; inspect status before rerunning."})
 }
 
 mod limits;
 pub use limits::{exceeds, read_exceeds};
+
+/// Diagnostic for an unsuccessful complete-or-error read. Error envelopes are
+/// not constrained by an impossibly small requested success budget.
+pub fn error_message(requested: Option<usize>, effective: usize, reason: &str) -> String {
+    format!("Output overflow (on_overflow=error): {reason}. Requested max_output_bytes={}, effective budget={effective} bytes. Increase max_output_bytes or request a smaller explicit selection; no successful preview was returned.", requested.map_or_else(|| "default".into(), |n| n.to_string()))
+}
+
+/// Apply an intentional line window without inserting truncation markers.
+/// Omitted sides select zero only when the other side was explicitly supplied.
+pub fn line_window(source: &str, head: Option<usize>, tail: Option<usize>) -> String {
+    if head.is_none() && tail.is_none() {
+        return source.into();
+    }
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let head = head.unwrap_or(0).min(lines.len());
+    let tail_start = lines.len().saturating_sub(tail.unwrap_or(0)).max(head);
+    lines[..head]
+        .iter()
+        .chain(&lines[tail_start..])
+        .copied()
+        .collect()
+}
 
 /// An explicit preference still answers when discovery cannot fit. Below the
 /// smallest envelope, preserve the caller's minimal protocol result.

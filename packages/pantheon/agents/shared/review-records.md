@@ -9,6 +9,20 @@ Use short citations (path, symbol or line, and concrete evidence); readers can i
 the source. Link to the worker note for extended evidence rather than copying it
 into the result. If something didn't get reviewed, say what and why.
 
+For complete review reads, use `plans_get_note` with an explicit sufficient
+`max_output_bytes` (start with 131072) and `on_overflow: "error"` on every page.
+This includes changed-files, roster and evidence pages, `findings-*`, Calliope's
+peer reads, all Judges' `discourse-*`, and `review-result`. Validate the returned
+note identity and string body before parsing its JSON; follow every captured
+`next` and `gaps_next` chain to null before deciding or publishing derived results.
+List bodies are first-line discovery previews, never full records; read known IDs
+with getters. Retry an output-budget error with sufficient bytes within native
+transport limits. A missing required note is a coverage gap; overflow, transport
+failure, a tagged preview or malformed document is a read failure, not absence
+or empty findings. Stop dependent processing and publication until resolved, or
+report the affected coverage as a gap in a partial result; never claim a complete
+verdict from incomplete evidence.
+
 When one finding needs extensive evidence, keep its actionable claim and citation
 together and link to bounded supporting notes or the original source.
 

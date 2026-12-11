@@ -28,6 +28,18 @@ pub(super) fn read(
         ));
     }
     let (text, entries) = collect_page(&visible[start..], params, structured)?;
+    if params.on_overflow == Some(crate::overflow::OverflowMode::Error)
+        && (!index.complete
+            || entries.len()
+                < params
+                    .limit
+                    .unwrap_or(visible.len() - start)
+                    .min(visible.len() - start))
+    {
+        return tool_error(crate::overflow::error_message(params.max_output_bytes,
+            params.max_output_bytes.unwrap_or(OUTPUT_CAP).min(OUTPUT_CAP),
+            "requested outline window exceeds byte/entry safety limits or syntax capture is incomplete"));
+    }
     if entries.is_empty() && start < visible.len() {
         return tool_error(super::OUTLINE_ENTRY_TOO_LARGE);
     }
@@ -119,6 +131,68 @@ fn encoded_len(value: &impl Serialize) -> Result<usize, NavigationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_outline_rejects_incomplete_syntax_even_when_all_indexed_rows_fit() {
+        use crate::navigation::{outline, NavigationError};
+        use crate::overflow::OverflowMode;
+        use crate::{parse, snapshot, Format};
+
+        let source = "fn recovered() {}\nfn broken( {";
+        let index = parse(Format::Rust, source, snapshot(Format::Rust, source)).unwrap();
+        assert!(!index.complete, "fixture must have incomplete syntax");
+        assert!(index.entries.iter().any(|entry| entry.name == "recovered"));
+        let options = || NavigationOptions {
+            offset: Some(1),
+            limit: Some(index.entries.len()),
+            max_depth: Some(1),
+            max_output_bytes: Some(8192),
+            ..Default::default()
+        };
+        for structured in [false, true] {
+            for mode in [
+                OverflowMode::Auto,
+                OverflowMode::HeadTail,
+                OverflowMode::Outline,
+            ] {
+                let page = outline(
+                    &index,
+                    false,
+                    &NavigationOptions {
+                        on_overflow: Some(mode),
+                        ..options()
+                    },
+                    structured,
+                )
+                .unwrap();
+                assert_eq!(page.fields["parse_complete"], false);
+                assert_eq!(
+                    page.fields["entries"].as_array().unwrap().len(),
+                    index.entries.len()
+                );
+                assert_eq!(page.fields["omitted_entries"], 0);
+                assert!(page.fields["next_offset"].is_null());
+            }
+            let strict = NavigationOptions {
+                on_overflow: Some(OverflowMode::Error),
+                ..options()
+            };
+            let error = outline(&index, false, &strict, structured).unwrap_err();
+            assert!(
+                matches!(error, NavigationError::Content(ref message)
+                if message.contains("syntax capture is incomplete")),
+                "{error:?}"
+            );
+
+            // Same explicit limits accept a complete index; syntax, not the
+            // byte/entry/depth window, must cause the strict failure above.
+            let source = "fn recovered() {}";
+            let complete = parse(Format::Rust, source, snapshot(Format::Rust, source)).unwrap();
+            let page = outline(&complete, false, &strict, structured).unwrap();
+            assert_eq!(page.fields["complete"], true);
+            assert_eq!(page.fields["entries"].as_array().unwrap().len(), 1);
+        }
+    }
 
     #[test]
     fn encoded_budget_counts_unicode_and_json_escaping() {

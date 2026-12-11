@@ -76,6 +76,7 @@ impl BashServer {
     /// stdout/stderr into the provided log files. Returns the exit status,
     /// how it ended, and the captured stdout/stderr as lossy UTF-8. Protocol
     /// stdout is logged but not captured, so its string is empty.
+    // qual:allow(complexity, max_function_lines=74) reason: "Keep child ownership, cleanup and completed pipe collection together; strict output adds only decode-loss bookkeeping."
     async fn run_to_completion(
         mut command: CommandWrap,
         settings: ForegroundSettings,
@@ -133,7 +134,7 @@ impl BashServer {
         }
 
         output.finish().await;
-        let (stdout_str, stderr_str) = output.into_strings()?;
+        let (stdout_str, stderr_str, decode_loss) = output.into_strings_with_loss()?;
         let (status, kind) = outcome.map_err(|err| internal_error(err.to_string()))?;
 
         // Sync log files to disk to ensure they're visible to other processes immediately
@@ -145,6 +146,7 @@ impl BashServer {
         }
 
         Ok(RunOutcome {
+            decode_loss,
             status,
             kind,
             stdout_str,

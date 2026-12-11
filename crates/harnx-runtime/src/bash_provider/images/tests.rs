@@ -457,6 +457,7 @@ fn outcome(stdout: &str, mode: Option<OverflowMode>, cap: usize, images: bool) -
         aborted: false,
         full_payload: false,
         prepared_payload: None,
+        overflow_error: None,
         images: StdoutImages::new(matched),
     }
 }
@@ -603,4 +604,41 @@ async fn failed_runs_never_resolve_and_carry_the_marker_note_in_every_report_sha
             assert_eq!(store.fetch_count(), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn strict_error_mode_accounts_for_image_link_bytes_and_discards_links_on_overflow() {
+    let store = MemoryStore::default();
+    let link_bytes = link_bytes().await;
+    let legacy = result(
+        outcome("small\n", Some(OverflowMode::Error), 4096, false),
+        Some(&store),
+    )
+    .await;
+    let exact = serde_json::to_vec(&legacy).unwrap().len() + link_bytes;
+
+    let with = result(
+        outcome("small\n", Some(OverflowMode::Error), exact, true),
+        Some(&store),
+    )
+    .await;
+    assert_eq!(with["content"].as_array().unwrap().len(), 3);
+    assert_eq!(with["content"][1]["type"], "resource_link");
+    assert!(serde_json::to_vec(&with).unwrap().len() <= exact);
+
+    let mut overflow = outcome("small\n", Some(OverflowMode::Error), exact - 1, true);
+    overflow
+        .prepare(
+            Some(&store),
+            None,
+            &harnx_core::abort::create_abort_signal(),
+        )
+        .await;
+    let Err(harnx_core::tool::ToolError::Recoverable(error)) = overflow.into_provider_result()
+    else {
+        panic!("strict mode must fail when image links push payload over budget");
+    };
+    let partial = harnx_core::partial_result::partial_result_of(&error).unwrap();
+    assert_eq!(partial["details_omitted"], true);
+    assert_eq!(partial["content"].as_array().unwrap().len(), 1);
 }

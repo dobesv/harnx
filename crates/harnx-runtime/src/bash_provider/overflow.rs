@@ -31,6 +31,10 @@ impl BashOutcome {
             .params
             .overflow_mode(self.full_payload)
             .unwrap_or(OverflowMode::HeadTail);
+        if mode == OverflowMode::Error {
+            self.prepare_strict();
+            return;
+        }
         if mode == OverflowMode::HeadTail {
             return;
         }
@@ -273,6 +277,8 @@ struct Fitted {
     #[serde(skip)]
     text: String,
 }
+
+mod strict;
 
 #[cfg(test)]
 mod tests;

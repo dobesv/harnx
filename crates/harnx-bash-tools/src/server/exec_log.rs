@@ -29,7 +29,7 @@ impl BashServer {
             line_matches[start..].to_vec()
         } else {
             let start = offset.unwrap_or(1).saturating_sub(1).min(total_lines);
-            let end = (start + limit).min(total_lines);
+            let end = start.saturating_add(limit).min(total_lines);
             line_matches[start..end].to_vec()
         };
 
@@ -77,6 +77,9 @@ impl BashServer {
         }
         let path = self.open_log(&params).await?;
         let raw_content = Self::read_log_content(&path).await?;
+        if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            return Self::strict_log_result(path, raw_content, params, false);
+        }
         if let Some(result) = super::structural_log::overflow_read(&raw_content, &params).await? {
             return Ok(result);
         }

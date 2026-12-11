@@ -58,10 +58,16 @@ Publish only when delivering a PR, never for local-only work, and only when the 
 stored plan URL (`cid:plan:...`); otherwise skip it and omit `Plan:`. Publish BEFORE composing
 the final commit message so the `Plan:` URL is known.
 
-Read the plan (`plans_get_plan`), task statuses (`plans_list_tasks`) and every note in full
-(`plans_list_notes`, `plans_get_note`). Render the title, summary, body, tasks with statuses,
-and a `## Decisions and learnings` section from the notes. Leave out secrets, credentials,
-personal data and internal session IDs.
+Read the plan (`plans_get_plan`), all task statuses (`plans_list_tasks`, `filter: "all"`)
+and every note in full. Page task and note lists until `next_cursor` is null. List bodies
+are first-line previews, not full records; use `plans_get_note` for every note and
+`plans_get_task` when rendering task bodies. For these publication reads, pass an explicit
+sufficient `max_output_bytes` (start with 131072) and `on_overflow: "error"` on getters
+and lists. Retry an output-budget error with the reported required size if native transport
+allows it. Reject previews or malformed documents; if a complete read still fails, omit
+`Plan:` with the sanitized warning below instead of publishing incomplete content.
+Render the title, summary, body, tasks with statuses, and a `## Decisions and learnings`
+section from the notes. Leave out secrets, credentials, personal data and internal session IDs.
 
 When the stored plan links HTML visuals, create a fresh private staging directory with
 `mktemp -d` under the delivery worktree so the filesystem and bash tools share it. Call

@@ -107,7 +107,7 @@ macro_rules! plan_tool_specs {
                 template: tool_templates::$template,
             })$(
                 .with_script_output($output())
-                .with_output_schema($schema())
+                .with_output_schema(if $name.starts_with("get_") { script_schema::getter_schema($schema()) } else { $schema() })
             )?,
         )+]
     };
@@ -126,31 +126,31 @@ impl Toolset for PlansToolset {
     fn tools(&self) -> Vec<ToolSpec> {
         plan_tool_specs![
             ListPlansParams: "list_plans", true, LIST_PLANS_CALL,
-                "List NATS-backed plans sorted by key. Defaults to the caller's session, or every session without a caller. Set owner to a session key or all_sessions: true for every session; owner and all_sessions: true conflict. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same scope until null.", script_schema::list_output, script_schema::list_plans_schema;
+                "List NATS-backed plans sorted by key. Defaults to the caller's session, or every session without a caller. Set owner to a session key or all_sessions: true for every session; owner and all_sessions: true conflict. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same scope until null. Default 131072 serialized envelope bytes. auto, head_tail and outline fit whole-record prefixes with continuation, not textual cuts or outlines; error requires the ordinary page intact. Non-null head_lines/tail_lines are rejected; use getters.", script_schema::list_output, script_schema::list_plans_schema;
             AddPlanParams: "add_plan", false, ADD_PLAN_CALL,
                 "Create a plan owned by the caller session. Returns its cid:plan URL.";
             GetPlanParams: "get_plan", true, GET_PLAN_CALL,
-                "Read a plan by full cid:plan URL.", script_schema::document_output, script_schema::plan_schema;
+                "Read a plan by full cid:plan URL. Default 131072 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::plan_schema;
             UpdatePlanParams: "update_plan", false, UPDATE_PLAN_CALL,
                 "Update a plan by full cid:plan URL. Body edits use revision CAS.";
             DeletePlanParams: "delete_plan", false, DELETE_PLAN_CALL,
                 "Delete a plan and all task/note documents by full cid:plan URL.";
             ListTasksParams: "list_tasks", true, LIST_TASKS_CALL,
-                "List tasks for a full cid:plan URL sorted by key. limit defaults to 20, clamped to 1..100 task keys per page. Status (default open; all disables) and tag filters apply within each key page, so items may be empty even with more pages. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan and filters until null.", script_schema::list_output, script_schema::list_tasks_schema;
+                "List tasks for a full cid:plan URL sorted by key. limit defaults to 20, clamped to 1..100 task keys per page. Bodies are literal first-line previews capped at 200 Unicode scalar values; use get_task for full bodies. Status (default open; all disables) and tag filters apply within each key page, so items may be empty even with more pages. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan and filters until null. Default 131072 serialized envelope bytes. auto, head_tail and outline fit whole-record prefixes with continuation, not textual cuts or outlines; error requires the ordinary page intact. Non-null head_lines/tail_lines are rejected; use getters.", script_schema::list_output, script_schema::list_tasks_schema;
             AddTaskParams: "add_task", false, ADD_TASK_CALL,
                 "Create a task in a plan. Dependencies must be task URLs.";
             GetTaskParams: "get_task", true, GET_TASK_CALL,
-                "Read a task. Plan and task ID parameters are full cid:plan URLs.", script_schema::document_output, script_schema::task_schema;
+                "Read a task. Plan and task ID parameters are full cid:plan URLs. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::task_schema;
             UpdateTaskParams: "update_task", false, UPDATE_TASK_CALL,
                 "Update a task by full item URL using revision CAS.";
             DeleteTaskParams: "delete_task", false, DELETE_TASK_CALL,
                 "Delete a task by full item URL.";
             ListNotesParams: "list_notes", true, LIST_NOTES_CALL,
-                "List notes for a full cid:plan URL sorted by key. Bodies are previews capped at 200 characters; use get_note with the note URL to read the full body. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan until null.", script_schema::list_output, script_schema::list_notes_schema;
+                "List notes for a full cid:plan URL sorted by key. Bodies are literal first-line previews capped at 200 Unicode scalar values; use get_note with the note URL to read the full body. limit defaults to 20, clamped to 1..100. Returns {items, next_cursor}; pass next_cursor as cursor with the same plan until null. Default 131072 serialized envelope bytes. auto, head_tail and outline fit whole-record prefixes with continuation, not textual cuts or outlines; error requires the ordinary page intact. Non-null head_lines/tail_lines are rejected; use getters.", script_schema::list_output, script_schema::list_notes_schema;
             AddNoteParams: "add_note", false, ADD_NOTE_CALL,
                 "Create a note in a plan using an optional bare note ID or full note URL belonging to the plan, and return its full item URL.";
             GetNoteParams: "get_note", true, GET_NOTE_CALL,
-                "Read a note using a bare note ID or full note URL belonging to the supplied plan.", script_schema::document_output, script_schema::note_schema;
+                "Read a note using a bare note ID or full note URL belonging to the supplied plan. Default 16384 serialized envelope bytes. Line controls select body only; overflow may return a tagged preview. Use on_overflow=error for complete-or-error reads.", script_schema::document_output, script_schema::note_schema;
             UpdateNoteParams: "update_note", false, UPDATE_NOTE_CALL,
                 "Update a note using a bare note ID or full note URL belonging to the supplied plan, using revision CAS.";
             DeleteNoteParams: "delete_note", false, DELETE_NOTE_CALL,
@@ -314,5 +314,75 @@ mod tests {
                 .unwrap()
                 .contains("github_owner_repo"));
         }
+    }
+}
+
+#[cfg(test)]
+mod read_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exactly_six_schemas_expose_read_controls_and_typed_script_previews() {
+        let tools = PlansToolset::new().tools();
+        let mut reads = 0;
+        let mut mutations = 0;
+        for tool in tools {
+            let read = tool.name.starts_with("get_") || tool.name.starts_with("list_");
+            let properties = &tool.input_schema["properties"];
+            for field in [
+                "max_output_bytes",
+                "head_lines",
+                "tail_lines",
+                "on_overflow",
+            ] {
+                assert_eq!(
+                    properties.get(field).is_some(),
+                    read,
+                    "{}.{field}",
+                    tool.name
+                );
+            }
+            if !read {
+                mutations += 1;
+                continue;
+            }
+            reads += 1;
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            assert_eq!(properties["max_output_bytes"]["minimum"], 1);
+            for field in ["head_lines", "tail_lines"] {
+                assert_eq!(properties[field]["minimum"], 0);
+            }
+            assert_eq!(
+                properties["on_overflow"]["enum"],
+                json!(["auto", "head_tail", "outline", "error", null])
+            );
+            let schema = tool.output_schema().unwrap();
+            if tool.name.starts_with("get_") {
+                assert_eq!(schema["oneOf"].as_array().unwrap().len(), 2);
+                assert_eq!(schema["oneOf"][0]["properties"]["body"]["type"], "string");
+                assert_eq!(
+                    schema["oneOf"][1]["required"],
+                    json!(["status", "preview", "recovery"])
+                );
+                assert_eq!(
+                    schema["oneOf"][1]["properties"]["status"]["const"],
+                    "preview"
+                );
+            } else {
+                assert!(tool.description.contains("whole-record prefixes"));
+                assert!(tool
+                    .description
+                    .contains("head_lines/tail_lines are rejected"));
+                if tool.name != "list_plans" {
+                    assert!(schema["properties"]["items"]["items"]["properties"]["body"]
+                        ["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("200 Unicode scalar values"));
+                }
+            }
+        }
+        assert_eq!((reads, mutations), (6, 9));
     }
 }

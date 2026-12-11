@@ -30,6 +30,7 @@ use_tools:
 - plans_add_note
 - plans_get_note
 - plans_get_plan
+- plans_get_task
 - plans_list_notes
 - plans_list_tasks
 - plans_update_note

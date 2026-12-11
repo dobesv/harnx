@@ -46,6 +46,20 @@ impl ForegroundOutput {
         (collected(self.stdout), collected(self.stderr))
     }
 
+    pub fn decode_loss(&self) -> bool {
+        [&self.stdout, &self.stderr].into_iter().any(|pipe| {
+            pipe.as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|bytes| std::str::from_utf8(bytes).is_err())
+        })
+    }
+
+    pub fn into_strings_with_loss(self) -> Result<(String, String, bool), ErrorData> {
+        let loss = self.decode_loss();
+        let (stdout, stderr) = self.into_strings()?;
+        Ok((stdout, stderr, loss))
+    }
+
     pub fn into_strings(self) -> Result<(String, String), ErrorData> {
         let stdout = self.stdout.expect("stdout collected")?;
         let stderr = self.stderr.expect("stderr collected")?;

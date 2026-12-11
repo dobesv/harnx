@@ -55,6 +55,7 @@ impl FsServer {
         };
         let (source, index, hit) = self.structural_index(format, source).await?;
         let options = NavigationOptions {
+            on_overflow: params.on_overflow,
             source_name: params.path.clone(),
             offset: params.offset,
             limit: params.limit,

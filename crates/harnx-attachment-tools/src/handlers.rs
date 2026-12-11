@@ -189,10 +189,22 @@ fn content_attachment_result(
     if IMAGE_MIME_TYPES.iter().any(|mime| normalized_mime == *mime) {
         let data =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &resolved.bytes);
-        return Ok(CallToolResult::success(vec![ContentBlock::image(
-            data,
-            resolved.mime_type,
-        )]));
+        let result = CallToolResult::success(vec![ContentBlock::image(data, resolved.mime_type)]);
+        if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            let cap = params
+                .max_output_bytes
+                .unwrap_or(TruncateOpts::default().max_output_bytes);
+            if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > cap) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    harnx_structure::overflow::error_message(
+                        params.max_output_bytes,
+                        cap,
+                        "selected image response exceeds byte budget",
+                    ),
+                )]));
+            }
+        }
+        return Ok(result);
     }
     if is_text_mime(&normalized_mime) {
         // Dispatch to byte paging if byte selectors present, else line-based
@@ -290,6 +302,14 @@ fn byte_text_attachment_result(
     style: ResultStyle,
 ) -> Result<CallToolResult> {
     let result = BytePage::new(&bytes, &params).and_then(|page| {
+        if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            let cap = params.max_output_bytes.unwrap_or(TruncateOpts::default().max_output_bytes);
+            let requested_end = params.byte_limit.map_or(bytes.len(), |limit| page.start.saturating_add(limit).min(bytes.len()));
+            if (params.byte_limit.is_none() && page.end < requested_end) || page.end - page.start > cap {
+                return Err(harnx_structure::overflow::error_message(params.max_output_bytes, cap,
+                    "requested attachment byte window exceeds byte budget or default byte-page limit; set byte_limit explicitly"));
+            }
+        }
         // Boundary scans don't validate stored bytes. Both normal and tiny pages
         // must decode here so malformed blobs return tool errors, not panics.
         let text = std::str::from_utf8(&bytes[page.start..page.end]).map_err(|error| {
@@ -337,6 +357,24 @@ fn text_attachment_result(
     let byte_count = bytes.len();
     let text = String::from_utf8(bytes).context("decode text content as UTF-8")?;
     let summary = format!("Read {} bytes from {}", format_size(byte_count), params.url);
+    if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error)
+        && style == ResultStyle::Model
+    {
+        let clean = harnx_core::safety::sanitize_output_text(&text);
+        let result = script_line_page(&clean, &params, &mime_type, summary.clone());
+        if result.is_error == Some(true) {
+            return Ok(result);
+        }
+        let selected = result
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["text"].as_str())
+            .unwrap_or_default();
+        return Ok(CallToolResult::success(vec![
+            ContentBlock::text(selected).with_audience(vec![Role::Assistant]),
+            ContentBlock::text(summary).with_audience(vec![Role::User]),
+        ]));
+    }
     match style {
         ResultStyle::Model => model_line_result(text, &params, summary),
         // A script gets clean text: no in-band truncation markers, no silent

@@ -1,3 +1,4 @@
+mod strict_read;
 use crate::script_result::{empty_read_result, script_read_result, ReadSelection, ResultStyle};
 use crate::script_search::{
     path_prefix, script_find, script_grep, script_ls, strip_search_root, without_verbatim_prefix,

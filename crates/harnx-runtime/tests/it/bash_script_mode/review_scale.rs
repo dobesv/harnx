@@ -1,20 +1,17 @@
 //! A review can be published and read using only the plans tool server.
 use super::{
-    script_mode_config, start_script_server, time_server_config, workspace_binary, EnvGuard, TOKEN,
+    plans_complete::{Fixture, PLAN},
+    script_mode_config,
 };
-use crate::common;
 use anyhow::{ensure, Context, Result};
-use harnx_blob_store::plans::{create_document, ensure_plans_bucket};
-use harnx_core::{cid_url::CidUrl, instance::ServerScope, tool::ToolCall};
+use harnx_core::{instance::ServerScope, tool::ToolCall};
 use harnx_runtime::{
     bash_provider::BashEvalContextSlot,
-    config::{ConfigLock, HARNX_NATS_TOKEN_ENV, HARNX_NATS_URL_ENV},
+    config::ConfigLock,
     tool::{build_tool_eval_context, BuildToolEvalContextParams},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-const PLAN: &str = "cid:plan:pantheon%2Fatlas/script/review";
 
 struct Worker<'a> {
     config: Arc<ConfigLock>,
@@ -62,10 +59,17 @@ impl Worker<'_> {
 
     async fn read(&self, name: &str) -> Result<Value> {
         let result = self
-            .call("plans_get_note", json!({"plan":PLAN,"note_id":name}))
+            .call(
+                "plans_get_note",
+                json!({"plan":PLAN,"note_id":name,"max_output_bytes":131072,"on_overflow":"error"}),
+            )
             .await?;
         let doc: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().context("note text")?)?;
+        ensure!(
+            doc["id"] == format!("{PLAN}/notes/{name}"),
+            "unexpected note document: {doc}"
+        );
         Ok(serde_json::from_str(
             doc["body"].as_str().context("note body")?,
         )?)
@@ -253,39 +257,17 @@ async fn check_replacement(writer: &Worker<'_>, reader: &Worker<'_>, root: Value
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nats_review_result_can_be_read_from_the_plan_alone() -> Result<()> {
-    let broker = common::spawn_configured_nats_server("max_payload: 1048576\n")
-        .await?
-        .context("review regression requires nats-server")?;
-    let _env = EnvGuard::install(&[
-        (HARNX_NATS_URL_ENV, broker.url()),
-        (HARNX_NATS_TOKEN_ENV, TOKEN),
-    ]);
-    let client = async_nats::ConnectOptions::new()
-        .token(TOKEN.to_string())
-        .connect(broker.url())
-        .await?;
-    assert_eq!(client.server_info().max_payload, 1_048_576);
-    let store = ensure_plans_bucket(&async_nats::jetstream::new(client), 1).await?;
-    create_document(
-        &store,
-        &CidUrl::parse(PLAN)?,
-        &format!("---\nid: {PLAN}\ntitle: Review\ncreated_at: '2026-01-01T00:00:00Z'\n---\nReview"),
-    )
-    .await?;
-    let mut server = time_server_config(&workspace_binary("harnx-plans-tools")?.to_string_lossy());
-    server.name = "plans".into();
-    let (scope, _supervisor, config) =
-        start_script_server(broker.url(), server, "__plans__plans", &["plans_*"]).await?;
+    let f = Fixture::new().await?;
     let writer = Worker {
-        config,
-        scope: &scope,
+        config: f.config.clone(),
+        scope: &f.scope,
         allowed: "plans_add_note,plans_update_note,plans_get_note",
     };
     let files = changed_files();
     let (mut findings, gaps) = specialist_findings(&writer, &files).await?;
     publish_judged_result(&writer, &mut findings, &gaps).await?;
     let reader_config = script_mode_config(&["plans_get_note"]);
-    harnx_runtime::tool_context::refresh_nats_tool_declarations(&reader_config, &scope).await;
+    harnx_runtime::tool_context::refresh_nats_tool_declarations(&reader_config, &f.scope).await;
     let reader = Worker {
         config: reader_config,
         allowed: "plans_get_note",

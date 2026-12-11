@@ -84,6 +84,7 @@ pub(crate) struct LogTargets<'a> {
 
 /// Result of running a command to completion (exec path).
 pub(crate) struct RunOutcome {
+    pub decode_loss: bool,
     pub(crate) status: std::process::ExitStatus,
     pub(crate) kind: ExitKind,
     pub(crate) stdout_str: String,

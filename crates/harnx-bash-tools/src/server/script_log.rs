@@ -49,6 +49,12 @@ impl BashServer {
             return self.structural_log(params, true).await;
         }
         let path = self.open_log(&params).await?;
+        if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            let content = tokio::fs::read_to_string(&path)
+                .await
+                .map_err(|e| internal_error(format!("cannot read complete retained log: {e}")))?;
+            return Self::strict_log_result(path, content, params, true);
+        }
         let content = read_log(&path).await?;
         let LoadedLog {
             path,

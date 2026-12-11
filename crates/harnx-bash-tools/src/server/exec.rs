@@ -34,27 +34,34 @@ impl BashServer {
     // exec
     // -----------------------------------------------------------------------
 
+    // qual:allow(iosp) — Validate selection policy before passing one immutable execution configuration to the pipeline.
     pub(crate) async fn exec_command_impl(
         &self,
         params: ExecCommandParams,
     ) -> Result<CallToolResult, ErrorData> {
         let timeout_secs = Some(resolve_command_timeout(params.timeout_secs)?);
+        let mode = super::overflow::policy(
+            params.on_overflow,
+            params.head_lines.is_some() || params.tail_lines.is_some(),
+        )?;
         self.exec_pipeline(ExecPipelineParams {
-            overflow: super::overflow::policy(
-                params.on_overflow,
-                [params.head_lines.is_some(), params.tail_lines.is_some()].contains(&true),
-            )?,
+            overflow: mode,
             command: &params.command,
             working_dir: params.working_dir.as_deref(),
             extra_env: params.env.as_ref(),
             timeout_secs,
-            truncate_opts: Self::truncate_opts_from(
+            truncate_opts: super::overflow::command_opts(
+                mode,
                 params.head_lines,
                 params.tail_lines,
                 params.max_output_bytes,
             ),
             include_log_hints: true,
-            line_cap_notes: harnx_toolset::line_cap_notes(params.head_lines, params.tail_lines),
+            line_cap_notes: super::strict_output::line_cap_notes(
+                mode,
+                params.head_lines,
+                params.tail_lines,
+            ),
             template_sandbox: None,
             on_user_message: OnUserMessage::Ignore,
             protocol: None,
@@ -192,6 +199,7 @@ impl BashServer {
     /// The result a `bash` script reads: separate stdout and stderr and the
     /// exit status, with the same one-line summary a model-style result has.
     /// A timeout is a normal result here so the partial output reaches the pipe.
+    // qual:allow(complexity, max_function_lines=64) reason: "One completed-command report keeps snapshot metadata, stream selection and delivery status together; most lines initialize CommandReport."
     async fn script_exec_result(
         &self,
         params: &ExecPipelineParams<'_>,
@@ -220,16 +228,26 @@ impl BashServer {
                 format!("exit_code: {}", ended.exit_code)
             }
         };
-        script_result::command_result(
+        let strict = params.overflow == harnx_structure::overflow::OverflowMode::Error;
+        let (stdout, stderr) = super::overflow::selected_streams(
+            &outcome.stdout_str,
+            &outcome.stderr_str,
+            &params.truncate_opts,
+        );
+        let result = script_result::command_result(
             script_result::CommandReport {
                 execution_id: finish.execution_id,
                 status: ended.status,
                 exit_code: ended.exit_code,
-                stdout: &outcome.stdout_str,
-                stderr: &outcome.stderr_str,
+                stdout: if strict { &stdout } else { &outcome.stdout_str },
+                stderr: if strict { &stderr } else { &outcome.stderr_str },
                 stdout_log_path: &finish.stdout_log_path.to_string_lossy(),
                 stderr_log_path: &finish.stderr_log_path.to_string_lossy(),
-                max_output_bytes: params.truncate_opts.max_output_bytes,
+                max_output_bytes: if strict {
+                    usize::MAX
+                } else {
+                    params.truncate_opts.max_output_bytes
+                },
                 log_command: params
                     .include_log_hints
                     .then(script_result::read_log_command),
@@ -238,7 +256,17 @@ impl BashServer {
                 diff,
             },
             format!("{prefix}, {lines} lines, {}", format_size(bytes)),
-        )
+        );
+        if strict {
+            super::strict_output::finish(
+                result,
+                params.truncate_opts.max_output_bytes,
+                &outcome,
+                finish.execution_id,
+            )
+        } else {
+            result
+        }
     }
 
     // qual:allow(iosp) — a timeout answers with an error built from the rendered output and an exit with the success report, so the function branches between two builders.
@@ -299,6 +327,19 @@ impl BashServer {
         };
         if !params.include_log_hints || params.protocol.is_some() {
             return Ok(result);
+        }
+        if params.overflow == harnx_structure::overflow::OverflowMode::Error && outcome.decode_loss
+        {
+            return Ok(super::overflow::enforce(
+                result,
+                params.truncate_opts.max_output_bytes,
+                super::overflow::DeliveryState {
+                    status: kind.status(),
+                    exit_code: Some(script_result::ended(kind, status).exit_code),
+                    execution_id: finish.execution_id,
+                },
+                Some("captured text contains invalid UTF-8; raw bytes remain in logs"),
+            ));
         }
         Ok(super::overflow::present(
             result,

@@ -32,7 +32,7 @@ mod shebang;
 
 /// `ToolError` is not `Debug`, so tests unwrap results through these helpers
 /// instead of `expect`/`expect_err`.
-fn ok(result: Result<ToolProviderOutput, ToolError>) -> ToolProviderOutput {
+pub(super) fn ok(result: Result<ToolProviderOutput, ToolError>) -> ToolProviderOutput {
     match result {
         Ok(output) => output,
         Err(ToolError::Recoverable(error)) => panic!("expected success, got {error:#}"),

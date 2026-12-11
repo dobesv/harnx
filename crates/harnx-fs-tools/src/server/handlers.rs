@@ -132,7 +132,7 @@ impl FsServer {
             .await
     }
 
-    fn paginate_read_lines<'a>(
+    pub(super) fn paginate_read_lines<'a>(
         params: &ReadFileParams,
         mut numbered_lines: Vec<(usize, &'a str)>,
         notices: &mut Vec<String>,
@@ -193,7 +193,7 @@ impl FsServer {
         }
 
         let start = offset - 1;
-        let end = (start + limit).min(total_matching_lines);
+        let end = start.saturating_add(limit).min(total_matching_lines);
         if end < total_matching_lines {
             notices.push(format!(
                 "{} more matching lines. Use offset={} to continue",
@@ -391,7 +391,7 @@ impl FsServer {
     }
     /// A model gets control characters and invalid bytes dropped; a script gets
     /// the bytes `cat` would print, with invalid UTF-8 shown as U+FFFD.
-    fn decode_file(bytes: &[u8], style: ResultStyle) -> String {
+    pub(super) fn decode_file(bytes: &[u8], style: ResultStyle) -> String {
         let decoded = String::from_utf8_lossy(bytes);
         match style {
             ResultStyle::Model => sanitize_output_text(&decoded),
@@ -400,14 +400,18 @@ impl FsServer {
     }
 
     /// A script splits on `\n` only, so a CRLF file keeps its `\r`.
-    fn split_file_lines(text: &str, style: ResultStyle) -> Vec<&str> {
+    pub(super) fn split_file_lines(text: &str, style: ResultStyle) -> Vec<&str> {
         match style {
             ResultStyle::Model => text.lines().collect(),
             ResultStyle::Script => text.split_terminator('\n').collect(),
         }
     }
 
-    fn nothing_to_read(path: &str, message: String, style: ResultStyle) -> CallToolResult {
+    pub(super) fn nothing_to_read(
+        path: &str,
+        message: String,
+        style: ResultStyle,
+    ) -> CallToolResult {
         match style {
             ResultStyle::Model => CallToolResult::success(vec![ContentBlock::text(message)]),
             ResultStyle::Script => empty_read_result(path, message),
@@ -415,7 +419,7 @@ impl FsServer {
     }
 
     /// The lines matching `grep` (all of them without one), numbered from 1.
-    fn matching_lines<'a>(
+    pub(super) fn matching_lines<'a>(
         all_lines: &[&'a str],
         grep: Option<&str>,
     ) -> Result<Vec<(usize, &'a str)>, ErrorData> {
@@ -485,7 +489,7 @@ impl FsServer {
         }
 
         if let Some(result) = Self::try_read_image_content(&path, &bytes, &params.path) {
-            return result;
+            return result.map(|result| Self::strict_image_result(result, &params));
         }
 
         if is_binary_content(&bytes) {
@@ -504,6 +508,9 @@ impl FsServer {
         params: &ReadFileParams,
         style: ResultStyle,
     ) -> Result<CallToolResult, ErrorData> {
+        if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+            return Self::strict_read_result(bytes, params, style);
+        }
         let text = Self::decode_file(bytes, style);
         let all_lines = Self::split_file_lines(&text, style);
 

@@ -642,19 +642,60 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     let Some(workspace_root) = workspace_root() else {
         return;
     };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let (temp, _config_guard) = install_packages(&workspace_root);
 
     let agent_path = Config::agent_file("pantheon/clio");
     let mut agent = load_with_qualified_name(&agent_path, "pantheon/clio").expect("load Clio");
-    let tools = agent.use_tools().expect("Clio tools");
-    for required in ["plans_get_plan", "bash_publish_plan", "stage_plan_visual"] {
+    let required_tools = [
+        "plans_get_plan",
+        "plans_get_task",
+        "plans_get_note",
+        "plans_list_tasks",
+        "plans_list_notes",
+        "bash_publish_plan",
+    ];
+    // Seed worker-discovered declarations, then exercise the production grant
+    // selector: list previews cannot replace getters for publication.
+    let config = Config::load_from_file(&temp.path().join("config.yaml")).expect("load config");
+    *config.nats_tool_declarations.write() = required_tools
+        .iter()
+        .map(|name| ToolDeclaration {
+            prompt: None,
+            name: (*name).to_string(),
+            description: "plan publication tool".to_string(),
+            parameters: Default::default(),
+            mcp_tool_name: None,
+            mcp_server_name: None,
+            call_template: None,
+            result_template: None,
+            idempotent_hint: None,
+            read_only_hint: None,
+            kind: None,
+        })
+        .collect();
+    let tools = config.select_tools(&agent).expect("select Clio tools");
+    // The visual stager must come from the shipped script catalog, not a fake
+    // NATS declaration that would hide a missing or rejected script tool.
+    for required in required_tools.into_iter().chain(["stage_plan_visual"]) {
         assert!(
-            tools.iter().any(|tool| tool == required),
+            tools.iter().any(|tool| tool.name == required),
             "Clio must have the registered `{required}` tool"
         );
     }
     resolve_variables(&mut agent).expect("resolve Clio variables");
-    let prompt = agent.system_text().expect("render Clio prompt");
+    let prompt = agent
+        .system_text_with_tools(&tools)
+        .expect("render Clio prompt");
+
+    for required in ["plans_get_plan", "plans_get_task", "plans_get_note"] {
+        assert!(
+            prompt.contains(required),
+            "Clio publication instructions must use `{required}` for complete records"
+        );
+    }
+    assert!(prompt.contains("List bodies\nare first-line previews, not full records"));
+    assert!(prompt.contains("on_overflow: \"error\""));
+    assert!(prompt.contains("instead of publishing incomplete content"));
 
     // Callers consume these delivery fields; publication prose can change.
     for field in ["plan_url:", "head_sha:"] {
@@ -995,6 +1036,15 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
         let qualified = ["pantheon", name].join("/");
         let prompt = render_agent_prompt(&qualified, &[]).expect("reviewer prompt");
         assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
+        for required in [
+            "on_overflow: \"error\"",
+            "`max_output_bytes` (start with 131072)",
+            "List bodies are first-line discovery previews",
+            "overflow, transport",
+            "never claim a complete",
+        ] {
+            assert!(prompt.contains(required), "{name}: {required}");
+        }
         let agent = load_with_qualified_name(&Config::agent_file(&qualified), &qualified)
             .expect("load reviewer agent");
         let tools = agent.use_tools().expect("reviewer tools");
