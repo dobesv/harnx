@@ -2,7 +2,7 @@ import React from 'react';
 import { getCidUrl } from './api';
 import { type CidDocumentTarget, useCidDocument } from './CidDocumentContext';
 
-const TEXT_FILE_EXTENSION = /\.(?:md|markdown|mdown|mkd|txt|text|json|ya?ml|toml|csv|tsv|xml|html?|css|jsx?|tsx?|py|rs|go|java|c|cc|cpp|h|hpp|sh|bash|zsh|fish|sql|log)$/i;
+const TEXT_FILE_EXTENSION = /\.(?:md|markdown|mdown|mkd|txt|text|json|ya?ml|toml|csv|tsv|xml|css|jsx?|tsx?|py|rs|go|java|c|cc|cpp|h|hpp|sh|bash|zsh|fish|sql|log)$/i;
 
 function textFromChildren(children: React.ReactNode): string {
   let text = '';
@@ -36,6 +36,7 @@ function isTextMediaLink(
   children: React.ReactNode,
 ): boolean {
   if (!href.startsWith('cid:media:')) return false;
+  if (type?.split(';', 1)[0].trim().toLowerCase() === 'text/html') return false;
   if (isTextMimeType(type)) return true;
 
   const name = typeof download === 'string' ? download : textFromChildren(children);
@@ -84,7 +85,7 @@ function resolvedLinkHref(
   if (!href) return href;
   if (!isCidMedia) return href;
   if (isCidDocument) return href;
-  return getCidUrl(href);
+  return `${getCidUrl(href)}?preview`;
 }
 
 function computeLinkBehavior(input: LinkBehaviorInput): LinkBehavior {

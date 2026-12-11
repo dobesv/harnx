@@ -59,9 +59,20 @@ describe('CID links and document viewer', () => {
     render(<MarkdownLink href={MEDIA}>diagram.png</MarkdownLink>);
 
     const link = screen.getByRole('link', { name: 'diagram.png' });
-    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}`);
+    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview`);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('opens a mockup linked from a plan in a separate preview tab', async () => {
+    vi.mocked(fetchCidContent).mockResolvedValue({
+      mimeType: 'text/markdown',
+      text: `# Review plan\n\n[Review queue.html](${MEDIA})`,
+    });
+    render(<CidDocumentViewer cid={PLAN} title="Review plan" onClose={vi.fn()} />);
+    const link = await screen.findByRole('link', { name: 'Review queue.html' });
+    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview`);
+    expect(link).toHaveAttribute('target', '_blank');
   });
 
   it('navigates to plan items inside the viewer and goes back', async () => {
