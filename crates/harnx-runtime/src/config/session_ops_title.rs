@@ -1,11 +1,17 @@
 //! Automatic session title generation.
 //!
-//! Mirrors the compaction pipeline (`session_ops_compaction.rs`): a cheap
-//! guard (`need_generate_title`) decides when to (re)generate, a title agent
-//! is resolved from config, and the actual LLM call runs on a spawned task so
-//! the agent loop is never blocked. The generated title is appended to the
-//! canonical session metadata, stored on the in-memory session,
-//! and surfaced via a `TitleUpdated` event. There is no fallback: if
+//! Mirrors the compaction pipeline (`session_ops_compaction.rs`): cheap
+//! guards on the session decide when to (re)generate, a title agent is
+//! resolved from config, and the actual LLM call runs on a spawned task so
+//! the agent loop is never blocked.
+//!
+//! Titles follow events, never a clock: the first title once the conversation
+//! is long enough to name, every final reply, every compaction, and growth of
+//! `title_update_threshold` tokens during a long tool loop. An agent that
+//! waits on a sub-agent triggers none of these, so it costs no title calls.
+//!
+//! The generated title is appended to the canonical session metadata, stored
+//! on the in-memory session, and surfaced via a `TitleUpdated` event. There is no fallback: if
 //! generation fails or no title agent is configured, the title is left unset.
 
 use super::*;
@@ -252,10 +258,10 @@ impl Config {
         Self::maybe_generate_title(config);
     }
 
-    /// Fire-and-forget title generation. Checks the threshold guard, resolves a
-    /// title agent (returning early if none is configured), marks the session as
-    /// `titling`, and spawns the generation on a background task. Mirrors
-    /// `maybe_compact_session`.
+    /// Fire-and-forget title generation at turn end. Checks the session's
+    /// guards, resolves a title agent (returning early if none is configured),
+    /// marks the session as `titling`, and spawns the generation on a
+    /// background task. Mirrors `maybe_compact_session`.
     pub fn maybe_generate_title(config: GlobalConfig) {
         if !Self::claim_titling(&config) {
             let guard = config.read();
@@ -321,56 +327,32 @@ impl Config {
         });
     }
 
-    /// Under the write lock: if the active session needs a title, set its
-    /// `titling` flag and return `true`. Returns `false` (no-op) otherwise.
+    /// Claim the `titling` flag at turn end: a final reply may change what
+    /// the session is about. Returns `false` (no-op) when the session's guards
+    /// refuse.
     fn claim_titling(config: &GlobalConfig) -> bool {
-        let mut guard = config.write();
-        let threshold = guard.title_update_threshold;
-        let Some(session) = guard.session.as_mut() else {
-            return false;
-        };
-        if !session.need_generate_title(threshold) {
-            return false;
-        }
-        session.set_titling(true);
-        true
+        Self::claim_titling_when(config, Session::need_title_at_turn_end)
     }
 
-    /// Claim the `titling` flag for mid-loop title generation.
-    ///
-    /// Gate ordering (all must pass):
-    /// 1. `title_update_threshold == 0` → master disable
-    /// 2. `session.titling()` already true → single-flight guard
-    /// 3. `title_last_updated_tokens == usize::MAX` → manual freeze
-    /// 4. `session.tokens() == 0` → no content to title
-    /// 5. Token growth (`need_generate_title`) OR time
-    ///    (`mid_loop_title_interval_elapsed`)
+    /// Claim the `titling` flag after a tool round or a compaction. See
+    /// `Session::need_title_after_tool_round` for the triggers.
     fn claim_titling_mid_loop(config: &GlobalConfig) -> bool {
+        Self::claim_titling_when(config, Session::need_title_after_tool_round)
+    }
+
+    /// Under the write lock: if `need(session, threshold)` holds, set the
+    /// session's `titling` flag and consume any pending refresh.
+    fn claim_titling_when(config: &GlobalConfig, need: fn(&Session, usize) -> bool) -> bool {
         let mut guard = config.write();
         let threshold = guard.title_update_threshold;
-        let interval = guard.title_update_interval_secs;
         let Some(session) = guard.session.as_mut() else {
             return false;
         };
-        if threshold == 0 {
-            return false;
-        }
-        if session.titling() {
-            return false;
-        }
-        if session.title_last_updated_tokens() == usize::MAX {
-            return false;
-        }
-        if session.tokens() == 0 {
-            return false;
-        }
-        let token_ready = session.need_generate_title(threshold);
-        let time_ready = session.mid_loop_title_interval_elapsed(interval);
-        if !token_ready && !time_ready {
+        if !need(session, threshold) {
             return false;
         }
         session.set_titling(true);
-        session.set_title_last_updated_at(std::time::Instant::now());
+        session.title_refresh_pending = false;
         true
     }
 
@@ -654,113 +636,72 @@ mod tests {
         Arc::new(ConfigLock::new(config))
     }
 
-    fn assert_mid_loop_claim_guards(config: &GlobalConfig) {
-        // Threshold zero is the master disable, even when the time trigger is ready.
+    /// A titled session at `tokens`, last titled at `last`, with the default
+    /// 50,000-token growth threshold.
+    fn titled_config(tokens: usize, last: usize) -> GlobalConfig {
+        let config = config_with_session();
         {
             let mut guard = config.write();
-            guard.title_update_threshold = 0;
-            guard.title_update_interval_secs = 60;
-            guard.session.as_mut().unwrap().tokens = 1;
-        }
-        assert!(!Config::claim_titling_mid_loop(config));
-
-        // An in-flight title generation keeps the claim single-flight.
-        {
-            let mut guard = config.write();
-            guard.title_update_threshold = 10;
-            guard.session.as_mut().unwrap().set_titling(true);
-        }
-        assert!(!Config::claim_titling_mid_loop(config));
-
-        // A manual title is frozen regardless of token or time readiness.
-        {
-            let mut guard = config.write();
+            guard.title_update_threshold = 50_000;
             let session = guard.session.as_mut().unwrap();
-            session.set_titling(false);
-            session.set_title_last_updated_tokens(usize::MAX);
-        }
-        assert!(!Config::claim_titling_mid_loop(config));
-
-        // Keep this guard before the OR check: the title-less time path is ready.
-        {
-            let mut guard = config.write();
-            let session = guard.session.as_mut().unwrap();
-            session.set_title_last_updated_tokens(0);
-            session.tokens = 0;
-            session.title = None;
-        }
-        assert!(!Config::claim_titling_mid_loop(config));
-    }
-
-    fn assert_mid_loop_token_trigger(config: &GlobalConfig) {
-        // Interval zero disables time only, not token-based claims.
-        {
-            let mut guard = config.write();
-            guard.title_update_interval_secs = 0;
-            let session = guard.session.as_mut().unwrap();
-            session.tokens = 1;
-            session.title = None;
-        }
-        let before_token_claim = std::time::Instant::now();
-        assert!(Config::claim_titling_mid_loop(config));
-        {
-            let guard = config.read();
-            let session = guard.session.as_ref().unwrap();
-            assert!(session.titling());
-            assert!(session
-                .title_last_updated_at()
-                .is_some_and(|updated_at| updated_at >= before_token_claim));
-        }
-
-        // A titled session waits for the configured token growth.
-        {
-            let mut guard = config.write();
-            let session = guard.session.as_mut().unwrap();
-            session.set_titling(false);
             session.set_title("Current title".to_string());
-            session.tokens = 100;
-            session.set_title_last_updated_tokens(100);
-            session.set_title_last_updated_at(std::time::Instant::now());
+            session.tokens = tokens;
+            session.set_title_last_updated_tokens(last);
         }
-        assert!(!Config::claim_titling_mid_loop(config));
-
-        config.write().session.as_mut().unwrap().tokens = 110;
-        assert!(Config::claim_titling_mid_loop(config));
+        config
     }
 
-    fn assert_mid_loop_time_trigger(config: &GlobalConfig) {
-        // Elapsed time claims even below the token threshold.
-        {
-            let mut guard = config.write();
-            guard.title_update_interval_secs = 60;
-            let session = guard.session.as_mut().unwrap();
-            session.set_titling(false);
-            session.tokens = 110;
-            session.set_title_last_updated_tokens(110);
-            session.set_title_last_updated_at(
-                std::time::Instant::now() - std::time::Duration::from_secs(120),
-            );
-        }
-        assert!(Config::claim_titling_mid_loop(config));
-
-        // No claim when token growth is below threshold and the interval is recent.
-        {
-            let mut guard = config.write();
-            let session = guard.session.as_mut().unwrap();
-            session.set_titling(false);
-            session.tokens = 115;
-            session.set_title_last_updated_tokens(110);
-            session.set_title_last_updated_at(std::time::Instant::now());
-        }
-        assert!(!Config::claim_titling_mid_loop(config));
+    fn session_flags(config: &GlobalConfig) -> (bool, bool) {
+        let guard = config.read();
+        let session = guard.session.as_ref().unwrap();
+        (session.titling(), session.title_refresh_pending)
     }
 
     #[test]
-    fn claim_titling_mid_loop_gates() {
-        let config = config_with_session();
-        assert_mid_loop_claim_guards(&config);
-        assert_mid_loop_token_trigger(&config);
-        assert_mid_loop_time_trigger(&config);
+    fn claim_after_tool_round_skips_waiting_agent() {
+        let config = titled_config(10_010, 10_000);
+        assert!(!Config::claim_titling_mid_loop(&config));
+        assert_eq!(session_flags(&config), (false, false));
+    }
+
+    #[test]
+    fn claim_after_tool_round_on_pending_clears_flag() {
+        let config = titled_config(10_010, 10_000);
+        config
+            .write()
+            .session
+            .as_mut()
+            .unwrap()
+            .title_refresh_pending = true;
+        assert!(Config::claim_titling_mid_loop(&config));
+        assert_eq!(session_flags(&config), (true, false));
+    }
+
+    #[test]
+    fn claim_after_tool_round_keeps_pending_while_titling() {
+        let config = titled_config(10_010, 10_000);
+        {
+            let mut guard = config.write();
+            let session = guard.session.as_mut().unwrap();
+            session.set_titling(true);
+            session.title_refresh_pending = true;
+        }
+        assert!(!Config::claim_titling_mid_loop(&config));
+        assert_eq!(session_flags(&config), (true, true));
+    }
+
+    #[test]
+    fn claim_at_turn_end_retitles_titled_session() {
+        let config = titled_config(10_010, 10_000);
+        assert!(Config::claim_titling(&config));
+        assert_eq!(session_flags(&config), (true, false));
+    }
+
+    #[test]
+    fn claim_at_turn_end_respects_manual_title() {
+        let config = titled_config(10_010, usize::MAX);
+        assert!(!Config::claim_titling(&config));
+        assert_eq!(session_flags(&config), (false, false));
     }
 
     #[tokio::test]

@@ -305,13 +305,10 @@ pub struct ConfigData {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_agent: Option<String>,
-    /// Token-growth threshold for title regeneration at turn end and mid-loop;
+    /// Tokens of context growth after which a running tool loop regenerates
+    /// the title. Final replies and compaction regenerate it regardless;
     /// 0 disables all title generation.
     pub title_update_threshold: usize,
-    /// Minimum seconds between time-triggered mid-loop title regenerations;
-    /// 0 disables only the time trigger. Token-triggered mid-loop regeneration
-    /// still uses `title_update_threshold`, whose 0 value is the master disable.
-    pub title_update_interval_secs: u64,
 }
 
 impl ConfigData {
@@ -385,7 +382,6 @@ impl Default for ConfigData {
 
             title_agent: None,
             title_update_threshold: 50_000,
-            title_update_interval_secs: 0,
         }
     }
 }
@@ -524,6 +520,13 @@ title_update_threshold: 25000
 "#;
         let got: ConfigData = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(got.title_agent, Some("claude-sonnet-4-6".to_string()));
+        assert_eq!(got.title_update_threshold, 25_000);
+    }
+
+    #[test]
+    fn legacy_title_update_interval_secs_still_loads() {
+        let yaml = "title_update_interval_secs: 30\ntitle_update_threshold: 25000\n";
+        let got: ConfigData = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(got.title_update_threshold, 25_000);
     }
 }

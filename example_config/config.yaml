@@ -14,15 +14,10 @@ keybindings: emacs
 # which exhausts the token budget on internal reasoning and returns
 # empty/truncated titles.
 title_agent: example-title-agent
-# Regenerate the title after this many additional tokens of conversation
-# (default 50000). The first title is generated on the first exchange. Set to 0
-# to disable automatic generation entirely.
+# Titles are regenerated at every final reply and after compaction. During a
+# long tool loop they are also regenerated after this many tokens of context
+# growth (default 50000). Set to 0 to disable automatic generation entirely.
 title_update_threshold: 50000
-# Optional time interval for mid-loop title refreshes. Mid-loop updates fire on
-# token growth (title_update_threshold) OR every N seconds. Default 0 disables
-# only the time trigger (token-based mid-loop updates still run). Set to 30
-# here to add a time cadence as an example.
-title_update_interval_secs: 30
 
 # ---- NATS session admission ----
 # Maximum time to wait for a worker to claim an activated session (default 60).

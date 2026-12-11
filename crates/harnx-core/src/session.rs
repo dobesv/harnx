@@ -529,8 +529,10 @@ pub struct Session {
     pub titling: bool,
     #[serde(skip)]
     pub title_last_updated_tokens: usize,
+    /// Set when compaction replaces the transcript the title was drawn from;
+    /// the next claim regenerates the title whatever the token growth.
     #[serde(skip)]
-    pub title_last_updated_at: Option<std::time::Instant>,
+    pub title_refresh_pending: bool,
     #[serde(skip)]
     pub log_entry_count: usize,
     /// The tool round being executed now: the durable sequence of its
@@ -560,6 +562,10 @@ pub struct Session {
 
 /// Percent of the model input-token limit used as the compaction ceiling.
 pub const COMPRESS_THRESHOLD_MODEL_LIMIT_PERCENT: usize = 90;
+
+/// Conversation tokens before the first title is generated after a tool round:
+/// enough for a prompt plus the tool calls that fetch the issue it links to.
+pub const FIRST_TITLE_MIN_TOKENS: usize = 1_000;
 
 /// Resolve configured compaction threshold against model context window.
 ///
@@ -779,22 +785,50 @@ impl Session {
         self.compressing = compressing;
     }
 
-    pub fn need_generate_title(&self, threshold: usize) -> bool {
-        if self.titling {
+    /// Whether a tool round should regenerate the title.
+    ///
+    /// The first title waits for [`FIRST_TITLE_MIN_TOKENS`] of conversation so
+    /// a bare issue link is named after what the tools fetched. After that, only
+    /// compaction or `threshold` tokens of growth trigger it: a round that adds
+    /// little, such as waiting on a sub-agent, never does.
+    pub fn need_title_after_tool_round(&self, threshold: usize) -> bool {
+        if !self.title_generation_allowed(threshold) {
             return false;
         }
-        if threshold == 0 {
-            return false;
+        if self.title_refresh_pending {
+            return true;
         }
-        // First title: as soon as the session has any content and no title yet,
-        // generate one (don't wait for a full threshold of growth). A manually
-        // set title freezes `title_last_updated_tokens` at `usize::MAX`, so this
-        // branch does not fire once a title exists.
         if self.title.is_none() {
-            return self.tokens > 0;
+            return self.conversation_tokens() >= FIRST_TITLE_MIN_TOKENS;
         }
-        // Subsequent regeneration: only after another `threshold` tokens of growth.
         self.tokens.saturating_sub(self.title_last_updated_tokens) >= threshold
+    }
+
+    /// Whether a finished turn should regenerate the title. A final reply is
+    /// when the subject of the work can change, so it always does.
+    pub fn need_title_at_turn_end(&self, threshold: usize) -> bool {
+        self.title_generation_allowed(threshold)
+    }
+
+    /// Guards shared by every trigger. `threshold == 0` disables titling, and a
+    /// manual title freezes it by setting `title_last_updated_tokens` to
+    /// `usize::MAX`.
+    fn title_generation_allowed(&self, threshold: usize) -> bool {
+        !self.titling
+            && threshold > 0
+            && self.title_last_updated_tokens != usize::MAX
+            && self.tokens > 0
+    }
+
+    /// Estimated tokens of the conversation alone, leaving out the system
+    /// prompt and tool definitions that `tokens` includes once a provider
+    /// has counted the context.
+    fn conversation_tokens(&self) -> usize {
+        let messages = match self.messages.split_first() {
+            Some((first, rest)) if first.role == MessageRole::System => rest,
+            _ => self.messages.as_slice(),
+        };
+        self.model().total_tokens(messages)
     }
 
     pub fn titling(&self) -> bool {
@@ -819,34 +853,6 @@ impl Session {
 
     pub fn set_title_last_updated_tokens(&mut self, t: usize) {
         self.title_last_updated_tokens = t;
-    }
-
-    pub fn title_last_updated_at(&self) -> Option<std::time::Instant> {
-        self.title_last_updated_at
-    }
-
-    pub fn set_title_last_updated_at(&mut self, t: std::time::Instant) {
-        self.title_last_updated_at = Some(t);
-    }
-
-    /// Time half of the mid-loop token-or-time gate for title regeneration.
-    ///
-    /// Returns false when `interval_secs == 0` (time trigger disabled). Returns
-    /// true when no title exists yet (first title bypass) or
-    /// `title_last_updated_at` is unset/older than `interval_secs`.
-    /// `claim_titling_mid_loop` checks this alongside `need_generate_title` after
-    /// its master-disable, single-flight, manual-freeze, and empty-session guards.
-    pub fn mid_loop_title_interval_elapsed(&self, interval_secs: u64) -> bool {
-        if interval_secs == 0 {
-            return false; // time trigger disabled
-        }
-        if self.title.is_none() {
-            return true; // first title should not be delayed
-        }
-        match self.title_last_updated_at {
-            None => true,
-            Some(t) => t.elapsed() >= std::time::Duration::from_secs(interval_secs),
-        }
     }
 
     pub fn guard_empty(&self) -> Result<()> {
@@ -1531,44 +1537,66 @@ field: value
         ));
     }
 
-    #[test]
-    fn need_generate_title_uses_titling_threshold_and_token_delta() {
-        // First-title branch: no title yet and some content -> generate.
-        let mut session = Session {
-            tokens: 20,
-            title_last_updated_tokens: 10,
-            titling: true,
-            ..Default::default()
-        };
-
-        // While titling is in progress, never trigger.
-        assert!(!session.need_generate_title(5));
-
-        session.titling = false;
-        // Threshold 0 disables generation entirely.
-        assert!(!session.need_generate_title(0));
-        // No title yet + tokens > 0 -> first title fires regardless of delta.
-        assert!(session.need_generate_title(10));
-        assert!(session.need_generate_title(usize::MAX));
-
-        // Empty session (no tokens) never generates a first title.
-        let empty = Session::default();
-        assert!(!empty.need_generate_title(10));
-
-        // Regeneration branch: once a title exists, only token growth beyond the
-        // threshold triggers again.
-        let mut titled = Session {
-            tokens: 20,
-            title_last_updated_tokens: 10,
+    fn titled(tokens: usize, last: usize) -> Session {
+        Session {
+            tokens,
+            title_last_updated_tokens: last,
             title: Some("Existing title".to_string()),
             ..Default::default()
-        };
-        assert!(titled.need_generate_title(10)); // delta 10 >= 10
-        assert!(!titled.need_generate_title(11)); // delta 10 < 11
+        }
+    }
 
-        // A frozen (manual) title uses usize::MAX and never regenerates.
-        titled.title_last_updated_tokens = usize::MAX;
-        assert!(!titled.need_generate_title(1));
+    fn untitled_with_prompt(chars: usize) -> Session {
+        Session {
+            tokens: 1,
+            messages: vec![Message::new(
+                MessageRole::User,
+                MessageContent::Text("word ".repeat(chars / 5)),
+            )],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn title_after_tool_round_triggers() {
+        // A bare URL is too little to name the work; wait for what tools fetch.
+        assert!(!untitled_with_prompt(200).need_title_after_tool_round(50_000));
+        assert!(untitled_with_prompt(8_000).need_title_after_tool_round(50_000));
+
+        // An agent waiting on a sub-agent grows only a little: no new title.
+        let mut waiting = titled(10_100, 10_000);
+        assert!(!waiting.need_title_after_tool_round(50_000));
+        assert!(titled(60_000, 10_000).need_title_after_tool_round(50_000));
+
+        // Compaction marks the title stale regardless of growth.
+        waiting.title_refresh_pending = true;
+        assert!(waiting.need_title_after_tool_round(50_000));
+    }
+
+    #[test]
+    fn title_at_turn_end_triggers() {
+        assert!(titled(10_100, 10_000).need_title_at_turn_end(50_000));
+        // A short session still gets a title when its turn ends.
+        assert!(untitled_with_prompt(200).need_title_at_turn_end(50_000));
+        assert!(!Session::default().need_title_at_turn_end(50_000));
+    }
+
+    #[test]
+    fn title_guards_block_every_trigger() {
+        let mut frozen = titled(200_000, usize::MAX);
+        frozen.title_refresh_pending = true;
+        assert!(!frozen.need_title_after_tool_round(1));
+        assert!(!frozen.need_title_at_turn_end(1));
+
+        let mut busy = titled(200_000, 0);
+        busy.title_refresh_pending = true;
+        busy.titling = true;
+        assert!(!busy.need_title_after_tool_round(1));
+        assert!(!busy.need_title_at_turn_end(1));
+
+        busy.titling = false;
+        assert!(!busy.need_title_after_tool_round(0));
+        assert!(!busy.need_title_at_turn_end(0));
     }
 
     #[test]
@@ -1600,51 +1628,6 @@ field: value
         assert!(decoded.markdown.is_none());
         assert!(decoded.content.is_empty());
         assert!(decoded.switch_agent.is_none());
-    }
-
-    #[test]
-    fn mid_loop_title_interval_elapsed_gates_on_time() {
-        use std::time::{Duration, Instant};
-
-        // Case 1: interval_secs == 0 → false (time trigger disabled), even with title set.
-        let session = Session {
-            title: Some("Title".to_string()),
-            ..Default::default()
-        };
-        assert!(!session.mid_loop_title_interval_elapsed(0));
-
-        // Case 2: title.is_none() → true (first title should not be delayed).
-        let session = Session::default();
-        assert!(session.mid_loop_title_interval_elapsed(60));
-
-        // Case 3: title set + title_last_updated_at = Some(Instant::now()) (recent, within interval) → false.
-        let session = Session {
-            title: Some("Existing title".to_string()),
-            title_last_updated_at: Some(Instant::now()),
-            ..Default::default()
-        };
-        let interval = 60;
-        assert!(!session.mid_loop_title_interval_elapsed(interval));
-
-        // Case 4: title set + title_last_updated_at older than interval → true.
-        let interval_secs = 60u64;
-        let old_instant = Instant::now()
-            .checked_sub(Duration::from_secs(interval_secs * 2))
-            .expect("instant far enough from epoch");
-        let session = Session {
-            title: Some("Old title".to_string()),
-            title_last_updated_at: Some(old_instant),
-            ..Default::default()
-        };
-        assert!(session.mid_loop_title_interval_elapsed(interval_secs));
-
-        // Case 5: title set + title_last_updated_at = None (never set) → true.
-        let session = Session {
-            title: Some("Never timestamped".to_string()),
-            title_last_updated_at: None,
-            ..Default::default()
-        };
-        assert!(session.mid_loop_title_interval_elapsed(60));
     }
 }
 

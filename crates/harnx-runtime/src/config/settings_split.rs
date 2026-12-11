@@ -619,7 +619,7 @@ mod title_command_tests {
         assert_eq!(session.title(), Some("My Custom Session Title"));
         // Frozen: auto-regeneration is disabled after a manual title.
         assert_eq!(session.title_last_updated_tokens(), usize::MAX);
-        assert!(!session.need_generate_title(50_000));
+        assert!(!session.need_title_at_turn_end(50_000));
     }
 
     #[test]
