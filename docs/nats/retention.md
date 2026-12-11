@@ -198,10 +198,13 @@ The same hourly sweep collects `SESSION_` streams that have no session metadata,
 which the activity scan can't see: a stream whose canonical metadata was never
 written (for example after a crash between stream creation and the metadata
 write) or was lost with a recreated `harnx_sessions` bucket. It also collects
-the stream a process can create for a cohort session after that session was
-deleted, when the process never read the session's record and so takes it for a
-legacy session. That stream is not always empty: an append through such a
-process lands in it and is reported stored. While it exists, the ID can't be
+the stream a process can create for a session more than an hour after that
+session was deleted, when the process never read the session's record and so
+takes it for a legacy session. Within the hour, the deletion marker the purge
+leaves at the record's key refuses the write as deleted and no stream is
+created; a bucket that doesn't allow per-message TTLs keeps the marker for
+good. Such a stream is not always empty: an append through such a process
+lands in it and is reported stored. While it exists, the ID can't be
 created again as a cohort session; besides this sweep, running `harnx delete
 session` again removes it, since the cascade always deletes the session's own
 stream. Such an orphan is judged by its own last write, or its creation if it
@@ -279,14 +282,19 @@ later pass deletes them.
 
 The sweep lists a `SESSIONS_` stream only when its name and subjects are a
 cohort's and its settings are the ones a cohort stream is created with: limits
-retention, and no age, message, byte or per-subject limit, rollup, per-message
-TTL or subject delete marker TTL. Under any other setting one entry of a prefix
-could leave on its own, and a prefix is found by its entry 1. A stream that
-fails these checks is counted as unmapped, logged and never touched, and so is
-a first-entry subject whose storage key or incarnation is not shaped like the
-ones harnx gives a prefix. A stream whose prefixes can't be listed, a listing
-that names no leader included, counts an error and is neither swept nor
-removed that pass.
+retention, single-message deletion denied, and no age, message, byte or
+per-subject limit, rollup, per-message TTL or subject delete marker TTL. Under
+any other setting one entry of a prefix could leave on its own, and a prefix
+is found by its entry 1. A stream that allows single-message deletion was not
+created by harnx, or was created by a build from before cohort streams denied
+it; its reason is "it allows single messages to be deleted". Running
+`nats stream edit <stream> --deny-delete` turns the setting on, and the next
+pass lists the stream as a cohort stream again. NATS can't turn the setting
+off afterwards. A stream that fails these checks is counted as unmapped, logged
+and never touched, and so is a first-entry subject whose storage key or
+incarnation is not shaped like the ones harnx gives a prefix. A stream whose
+prefixes can't be listed, a listing that names no leader included, counts an
+error and is neither swept nor removed that pass.
 
 A stream that lists no prefix's entry 1 but held messages in the stream
 listing is read again from its leader. If it still holds messages, it is

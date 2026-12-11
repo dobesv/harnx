@@ -50,6 +50,13 @@ pub(super) fn transient_cohort_publish(error: &PublishError) -> bool {
             == Some(ErrorCode::STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_NOT_READY)
 }
 
+/// A publish of entry 1 worth repeating unchanged: what `transient_cohort_publish`
+/// accepts, or stream-not-found, which is how a server that has not yet learned of
+/// a stream this handle just looked up or created answers.
+pub(super) fn transient_first_publish(error: &PublishError) -> bool {
+    transient_cohort_publish(error) || error.kind() == PublishErrorKind::StreamNotFound
+}
+
 /// The JetStream error a publish refusal carries as its source.
 // qual:allow(coupling, deh) reason: "async-nats keeps the server's error code only on the publish error's source, typed as jetstream::Error."
 fn server_error_code(error: &PublishError) -> Option<ErrorCode> {
@@ -119,5 +126,30 @@ mod tests {
         assert!(!transient_cohort_publish(&PublishError::new(
             PublishErrorKind::StreamNotFound
         )));
+    }
+
+    #[test]
+    fn stream_not_found_is_transient_for_a_first_entry_only() {
+        let missing = PublishError::new(PublishErrorKind::StreamNotFound);
+        assert!(transient_first_publish(&missing));
+        assert!(!transient_cohort_publish(&missing));
+
+        let not_ready = refused(
+            PublishErrorKind::Other,
+            ErrorCode::STREAM_EXPECTED_LAST_SEQ_PER_SUBJECT_NOT_READY,
+        );
+        for accepted in [
+            not_ready,
+            PublishError::new(PublishErrorKind::TimedOut),
+            PublishError::new(PublishErrorKind::BrokenPipe),
+        ] {
+            assert!(transient_cohort_publish(&accepted), "{accepted:?}");
+            assert!(transient_first_publish(&accepted), "{accepted:?}");
+        }
+        let conflict = refused(
+            PublishErrorKind::Other,
+            ErrorCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT,
+        );
+        assert!(!transient_first_publish(&conflict));
     }
 }

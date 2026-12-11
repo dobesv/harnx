@@ -3,7 +3,9 @@
 //! whatever this process's location cache names; the raw stream reads after
 //! each refusal show nothing was stored in the session's new log.
 
+use super::pinned_append::first_stream_refusal;
 use super::{DurableObserver, ObserverCut, ObserverIdentityLost};
+use crate::nats_session_log::cohort;
 use crate::nats_session_log::cohort_test_support::*;
 use crate::nats_session_log::fenced_tests::user;
 use crate::nats_session_log::location::{self, resolve, Freshness};
@@ -420,4 +422,19 @@ async fn nats_legacy_unpinned_cut_refuses_a_session_created_again_as_legacy() {
     let result = cut.try_append(&log, &user("1"), Some(0), "m1").await;
     assert_identity_lost(result, "created again as legacy");
     assert_eq!(legacy_messages(&js, &metadata.storage_key()).await, Some(0));
+}
+
+#[test]
+fn a_first_stream_refused_as_deleted_is_a_missing_session() {
+    let refused = first_stream_refusal(cohort::deleted("k"));
+    assert!(
+        matches!(
+            refused.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::SessionMissing)
+        ),
+        "{refused:#}"
+    );
+    let other = first_stream_refusal(anyhow::anyhow!("other"));
+    assert!(!other.is::<ObserverIdentityLost>(), "{other:#}");
+    assert_eq!(format!("{other:#}"), "other");
 }

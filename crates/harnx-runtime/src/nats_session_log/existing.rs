@@ -81,7 +81,7 @@ impl NatsSessionLog {
             Found::Recorded {
                 location: LogLocation::Legacy,
                 ..
-            } if known_cohort(&self.session_id) == Some(KnownCohort::Deleted) => {
+            } if known_cohort(&self.jetstream, &self.session_id) == Some(KnownCohort::Deleted) => {
                 Err(cohort::deleted(&self.session_id))
             }
             Found::Recorded {

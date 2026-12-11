@@ -157,11 +157,14 @@ in another incarnation or the other layout, with `LogEnded::CreatedAgain`.
 When `same_as` is a cohort log, the record is read fresh whatever the cache
 says, since a cache that lost the session would answer legacy and turn the
 deletion into a stream-not-found error. A legacy session whose stream is
-missing fails with stream-not-found, as it does without `same_as`: its record
-can't tell a deleted session from one whose stream is not there yet. Without
-`same_as`, the follower opens whatever log the session has now, and fails with
+missing fails with stream-not-found, as it does without `same_as`. For an hour
+after a deletion the deletion marker at the record's key could tell a deleted
+session from one whose stream is not there yet, but a follower does not ask: it
+creates nothing, and its callers classify stream-not-found. Without `same_as`,
+the follower opens whatever log the session has now, and fails with
 `LogEnded::Deleted` when the session is gone and this process knew it as a
-cohort one (see [sessions](sessions.md#deleting-a-cohort-session)).
+cohort one. A process knows that per server, from reads through a connection
+to the same server (see [sessions](sessions.md#deleting-a-cohort-session)).
 
 The worker's session watcher (`nats_worker/session_watcher.rs`) opens a new
 follower from its cursor 250 ms after any end, passing the log its first

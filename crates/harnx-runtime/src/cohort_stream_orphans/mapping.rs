@@ -40,7 +40,8 @@ impl Unmapped {
 /// The cohort stream `config` describes, when its name parses, its
 /// subjects are exactly the ones a cohort stream is created with, and it
 /// has the limits, retention, rollup and message TTL settings one is
-/// created with. `Err` says why it can't be read as one.
+/// created with and denies single-message deletion as one does. `Err` says
+/// why it can't be read as one.
 pub(crate) fn mapped_stream(config: &StreamConfig) -> std::result::Result<CohortStream, Unmapped> {
     let stream = CohortStream::parse(&config.name).ok_or_else(|| {
         not_cohort(
@@ -72,6 +73,14 @@ pub(crate) fn mapped_stream(config: &StreamConfig) -> std::result::Result<Cohort
                 .to_string(),
         ));
     }
+    // A cohort stream is created denying single-message deletion, and NATS
+    // can't turn the setting off afterwards, so a stream that allows it was
+    // not created as one.
+    if !config.deny_delete {
+        return Err(Unmapped::Settings(
+            "it allows single messages to be deleted".to_string(),
+        ));
+    }
     Ok(stream)
 }
 
@@ -89,11 +98,12 @@ fn not_cohort(config: &StreamConfig, reason: String) -> Unmapped {
     }
 }
 
-/// The settings of `config` other than its limits under which one entry of
-/// a prefix can leave on its own: a work queue or interest retention removes
-/// an entry once it is consumed, a rollup removes the entries before it, a
-/// per-message TTL lets an entry expire alone, and a subject delete marker
-/// TTL has the server write expiring markers where entries were removed.
+/// The settings of `config`, other than its limits and whether it allows
+/// single-message deletion, under which one entry of a prefix can leave on
+/// its own: a work queue or interest retention removes an entry once it is
+/// consumed, a rollup removes the entries before it, a per-message TTL lets
+/// an entry expire alone, and a subject delete marker TTL has the server
+/// write expiring markers where entries were removed.
 fn entry_removing_settings(
     config: &StreamConfig,
 ) -> (RetentionPolicy, bool, bool, Option<Duration>) {

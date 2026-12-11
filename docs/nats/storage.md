@@ -99,8 +99,17 @@ Harnx automatically manages the following JetStream resources:
   session's log location; a session deleted and created again gets a new
   incarnation and so a new prefix. Each entry is its own subject,
   `<prefix>.<n>`, and its number `n` is that last token, counting from 1
-  within the session. A session uses this layout only when its metadata record
-  carries the `dev.harnx.session_log` extension naming the stream and prefix;
+  within the session. Readers treat a missing number in the middle of a log as
+  corruption, so the stream is created with `deny_delete` set and the server
+  refuses to delete a single message; purges stay allowed. The session GC
+  reports a `SESSIONS_` stream without `deny_delete` (one made by a build
+  older than the setting, or by hand) as "it allows single messages to be
+  deleted" and leaves it alone, while the sessions in it are read and written
+  as before. To have it listed as a cohort stream, run
+  `nats stream edit <stream> --deny-delete`. NATS lets `deny_delete` be turned
+  on for an existing stream but never off again. A session uses this layout
+  only when its metadata record carries the `dev.harnx.session_log` extension
+  naming the stream and prefix;
   a record without it is a `SESSION_<sha256(id)>` session. Generic extension
   APIs cannot replace or delete this namespace, and redacted HTTP session
   metadata omits it. Earlier releases let clients write any namespace, so a

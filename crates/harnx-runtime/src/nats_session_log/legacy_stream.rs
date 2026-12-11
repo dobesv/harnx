@@ -2,7 +2,7 @@
 
 use super::by_layout::off_stack;
 use super::cohort;
-use super::location::{known_cohort, KnownCohort};
+use super::location::{known_cohort, record_state, KnownCohort, LogLocation, RecordState};
 use super::{NatsSessionLog, DUPLICATE_WINDOW};
 use crate::nats_admin::stream_missing;
 use anyhow::{anyhow, Context as _, Result};
@@ -25,26 +25,60 @@ impl NatsSessionLog {
     /// never created. A missing one is reported by what the process knows
     /// ([`Self::missing_known_cohort`]), on every handle. A handle without a
     /// replica count only opens, and for any other session reports a
-    /// missing stream as the lookup's stream-not-found error.
+    /// missing stream as the lookup's stream-not-found error. A handle with
+    /// one creates a missing stream only after a fresh read of the record
+    /// ([`Self::create_unless_recorded_elsewhere`]).
     pub(super) async fn ensure_stream(&self) -> Result<Stream> {
-        let known = known_cohort(&self.session_id);
-        let replicas = match (self.creation_replicas, known) {
-            (Some(replicas), None) => replicas,
-            (None, None) => {
-                return self
-                    .jetstream
-                    .get_stream(&self.stream_name)
-                    .await
-                    .with_context(|| self.open_failure())
-            }
-            (_, Some(known)) => {
-                return match self.look_up_stream().await? {
-                    Ok(stream) => Ok(stream),
-                    Err(_missing) => Err(self.missing_known_cohort(known)),
+        let known = known_cohort(&self.jetstream, &self.session_id);
+        match (self.creation_replicas, known) {
+            (Some(replicas), None) => self.find_or_create_stream(replicas).await,
+            (None, None) => self
+                .jetstream
+                .get_stream(&self.stream_name)
+                .await
+                .with_context(|| self.open_failure()),
+            (_, Some(known)) => match self.look_up_stream().await? {
+                Ok(stream) => Ok(stream),
+                Err(_missing) => Err(self.missing_known_cohort(known)),
+            },
+        }
+    }
+
+    /// [`Self::ensure_stream`] for a handle that may create the stream, on a
+    /// session this process doesn't know as cohort. An existing stream costs
+    /// the one lookup.
+    async fn find_or_create_stream(&self, replicas: usize) -> Result<Stream> {
+        if let Ok(stream) = self.look_up_stream().await? {
+            return Ok(stream);
+        }
+        off_stack(|| self.create_unless_recorded_elsewhere(replicas)).await
+    }
+
+    /// Create the session's missing stream only when a fresh read of its
+    /// record says legacy, or finds no record and no deletion marker: a log
+    /// used without a record, or without the metadata bucket, is legacy. A
+    /// record naming a cohort location means the caller's legacy answer is
+    /// stale. A deletion marker means the session was deleted, whatever its
+    /// layout was, and a process that never read its record would otherwise
+    /// start a stream for it that nothing deletes until the orphan sweep.
+    async fn create_unless_recorded_elsewhere(&self, replicas: usize) -> Result<Stream> {
+        match record_state(&self.jetstream, &self.session_id).await? {
+            RecordState::Live(LogLocation::Legacy) | RecordState::Never => {
+                // Ask the cache again, which makes no request. Another task
+                // in this process may have cached a newer cohort record
+                // while this read was in flight. And when this read found
+                // no record and no marker for a session the cache knew as
+                // cohort, the cache now holds it as deleted, though the
+                // read's own answer says it never had a record.
+                if let Some(known) = known_cohort(&self.jetstream, &self.session_id) {
+                    return Err(self.missing_known_cohort(known));
                 }
             }
-        };
-
+            RecordState::Live(LogLocation::Cohort(_)) => {
+                return Err(self.missing_known_cohort(KnownCohort::Located))
+            }
+            RecordState::Deleted => return Err(self.missing_known_cohort(KnownCohort::Deleted)),
+        }
         self.jetstream
             .get_or_create_stream(StreamConfig {
                 name: self.stream_name.clone(),
@@ -58,11 +92,12 @@ impl NatsSessionLog {
             .with_context(|| self.create_failure(replicas))
     }
 
-    /// Why the own stream of a session this process knows as cohort is
-    /// missing. When its record is gone, it reads as legacy but was deleted.
-    /// When the cache names a cohort location, the caller's legacy answer is
-    /// stale, and the error says so without saying the session ended, so an
-    /// append's layout retry reads the record again.
+    /// Why the session's own stream is missing and won't be created, for a
+    /// session this process knows as cohort or whose record a fresh read
+    /// just found. When its record is gone, it reads as legacy but was
+    /// deleted. When the record names a cohort location, the caller's legacy
+    /// answer is stale, and the error says so without saying the session
+    /// ended, so an append's layout retry reads the record again.
     fn missing_known_cohort(&self, known: KnownCohort) -> anyhow::Error {
         match known {
             KnownCohort::Deleted => cohort::deleted(&self.session_id),
@@ -90,7 +125,7 @@ impl NatsSessionLog {
     /// [`Self::required_own_stream`]'s error for a missing stream, from the
     /// lookup's error `missing`.
     pub(super) fn missing_own_stream(&self, missing: GetStreamError) -> anyhow::Error {
-        match known_cohort(&self.session_id) {
+        match known_cohort(&self.jetstream, &self.session_id) {
             Some(known) => self.missing_known_cohort(known),
             None => missing.into(),
         }
@@ -204,6 +239,11 @@ fn request_kind(error: &GetStreamError) -> Option<RequestErrorKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nats_session_log::cohort_test_support::{broker, create_record, new_id, record};
+    use crate::nats_session_log::location::{resolve, Freshness};
+    use crate::nats_session_log::{LogEnded, LogEndedError};
+    use crate::nats_session_metadata::{metadata_key, SESSION_METADATA_BUCKET};
+    use crate::session_log_layout::SessionLogLayout;
     use async_nats::jetstream::{self, ErrorCode};
 
     fn lookup_failed(kind: RequestErrorKind) -> GetStreamError {
@@ -237,5 +277,42 @@ mod tests {
             ))),
             CreateStreamErrorKind::JetStream(server)
         );
+    }
+
+    /// A caller's check of the cache found nothing, and by the time its
+    /// record read finds no record and no marker, another read in this
+    /// process has cached the session as cohort. The session was deleted:
+    /// it gets no stream of its own. The test removes every message at the
+    /// record's key, as an expired marker leaves it, and reads the record
+    /// itself before calling the creation step, as the other read would.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_cached_as_cohort_gets_no_stream_once_its_marker_is_gone() {
+        let Some((_server, js)) = broker().await else {
+            return;
+        };
+        let metadata = record("agent/a", &new_id(), SessionLogLayout::Cohort);
+        create_record(&js, &metadata).await;
+        let key = metadata.storage_key();
+        let log = NatsSessionLog::new_with_replicas(js.clone(), key.clone(), 1);
+        let cohort = resolve(&js, &key, Freshness::Fresh).await.unwrap();
+        assert!(matches!(cohort, LogLocation::Cohort(_)), "{cohort:?}");
+        js.get_stream(format!("KV_{SESSION_METADATA_BUCKET}"))
+            .await
+            .unwrap()
+            .purge()
+            .filter(format!(
+                "$KV.{SESSION_METADATA_BUCKET}.{}",
+                metadata_key(&key)
+            ))
+            .await
+            .unwrap();
+
+        let error = log.create_unless_recorded_elsewhere(1).await.unwrap_err();
+
+        let ended = error
+            .downcast_ref::<LogEndedError>()
+            .unwrap_or_else(|| panic!("not refused as deleted: {error:#}"));
+        assert_eq!(ended.ended, LogEnded::Deleted, "{error:#}");
+        assert!(!log.own_stream_exists().await.unwrap());
     }
 }

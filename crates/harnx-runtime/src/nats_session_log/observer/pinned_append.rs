@@ -165,7 +165,9 @@ impl PinnedAppend<'_> {
     /// stream that exists now the session's first one. A missing one is
     /// made after a fresh read through the location cache, which
     /// `ensure_stream` consults and which may still hold an answer from
-    /// before the session was created again.
+    /// before the session was created again. `ensure_stream` reads the
+    /// record once more before it creates the stream, and refuses a session
+    /// deleted since.
     async fn prepare_first_stream(&self) -> Result<()> {
         ensure!(
             self.observer.read_metadata().await?.is_none(),
@@ -180,7 +182,7 @@ impl PinnedAppend<'_> {
         {
             bail!(ObserverIdentityLost::StreamChanged);
         }
-        log.ensure_stream().await?;
+        log.ensure_stream().await.map_err(first_stream_refusal)?;
         Ok(())
     }
 
@@ -214,6 +216,18 @@ where
             && !log_ended(error)
     })
     .await
+}
+
+/// `ensure_stream`'s error for the cut's first stream, as the cut reports
+/// it. A session deleted between the cut's own record check and the
+/// creation is refused as deleted there, which to a cut is a session that is
+/// gone. Any other error is returned unchanged.
+pub(super) fn first_stream_refusal(error: anyhow::Error) -> anyhow::Error {
+    if log_ended(&error) {
+        ObserverIdentityLost::SessionMissing.into()
+    } else {
+        error
+    }
 }
 
 /// Whether `error` is, or was caused by, an [`ObserverIdentityLost`].
