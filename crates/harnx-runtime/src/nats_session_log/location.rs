@@ -82,6 +82,7 @@ use harnx_nats_common::leader_reads;
 use harnx_nats_common::recovery::{retry_until, RECOVERY_TIMEOUT};
 use indexmap::IndexMap;
 use std::error::Error as _;
+use std::future::Future;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use tokio::time::Instant;
 
@@ -339,12 +340,28 @@ pub(crate) async fn resolve_fresh_for_append(
     jetstream: &jetstream::Context,
     storage_key: &str,
 ) -> Result<LogLocation> {
-    retry_until(
-        Instant::now() + RECOVERY_TIMEOUT,
-        || resolve(jetstream, storage_key, Freshness::Fresh),
-        bucket_unavailable,
-    )
-    .await
+    while_bucket_unavailable(|| resolve(jetstream, storage_key, Freshness::Fresh)).await
+}
+
+/// [`record_state`] for a path about to create the session's own stream,
+/// with the same retry. Creating a stream used not to open the bucket at
+/// all, so a broker that can't answer for the bucket for a moment, as while
+/// it restarts, must not fail a creation that the next attempt would make.
+pub(super) async fn record_state_for_creation(
+    jetstream: &jetstream::Context,
+    storage_key: &str,
+) -> Result<RecordState> {
+    while_bucket_unavailable(|| record_state(jetstream, storage_key)).await
+}
+
+/// Repeat a record read for the recovery window while it fails opening the
+/// bucket in a way a repeat may fix. Any other failure is returned at once.
+async fn while_bucket_unavailable<T, F, Fut>(read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    retry_until(Instant::now() + RECOVERY_TIMEOUT, read, bucket_unavailable).await
 }
 
 /// Whether a lookup failed opening the bucket in a way a repeat may fix.
@@ -616,6 +633,42 @@ mod tests {
             }))
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_read_is_repeated_after_a_bucket_open_the_cluster_could_not_answer() {
+        let attempts = std::cell::Cell::new(0);
+        let answer = while_bucket_unavailable(|| {
+            attempts.set(attempts.get() + 1);
+            let first = attempts.get() == 1;
+            async move {
+                if first {
+                    let unavailable = bucket_error(server(ErrorCode::CLUSTER_NOT_AVAILABLE));
+                    return Err(anyhow::Error::new(unavailable).context("open the bucket"));
+                }
+                Ok(RecordState::Never)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer, RecordState::Never);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_another_way_is_not_repeated() {
+        let attempts = std::cell::Cell::new(0);
+        let error = while_bucket_unavailable(|| {
+            attempts.set(attempts.get() + 1);
+            async {
+                let invalid = bucket_error(GetStreamErrorKind::InvalidStreamName);
+                Err::<RecordState, _>(anyhow::Error::new(invalid).context("open the bucket"))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1);
+        assert!(error.downcast_ref::<KeyValueError>().is_some(), "{error:#}");
     }
 
     #[test]

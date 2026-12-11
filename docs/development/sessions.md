@@ -147,7 +147,10 @@ and no stream is created. A log with no record and no marker, or no
 metadata bucket at all, is legacy and gets its stream. A session created
 again writes a new record over the marker and gets its stream as before.
 Creating a stream costs a lookup and a record read before the create;
-finding one that exists costs the one lookup.
+finding one that exists costs the one lookup. That record read retries a
+bucket open the broker can't answer for now, for the recovery window, as an
+append's own record read does: a broker restart must not fail a creation
+that used not to need the bucket.
 
 The cache keeps each answer for the server it was read from, by the id of the
 server the connection is on: a storage key names no cluster, and the TUI and
