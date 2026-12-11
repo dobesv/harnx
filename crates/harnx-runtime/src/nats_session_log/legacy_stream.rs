@@ -2,7 +2,9 @@
 
 use super::by_layout::off_stack;
 use super::cohort;
-use super::location::{known_cohort, record_state, KnownCohort, LogLocation, RecordState};
+use super::location::{
+    known_cohort, record_state_for_creation, KnownCohort, LogLocation, RecordState,
+};
 use super::{NatsSessionLog, DUPLICATE_WINDOW};
 use crate::nats_admin::stream_missing;
 use anyhow::{anyhow, Context as _, Result};
@@ -62,7 +64,7 @@ impl NatsSessionLog {
     /// layout was, and a process that never read its record would otherwise
     /// start a stream for it that nothing deletes until the orphan sweep.
     async fn create_unless_recorded_elsewhere(&self, replicas: usize) -> Result<Stream> {
-        match record_state(&self.jetstream, &self.session_id).await? {
+        match record_state_for_creation(&self.jetstream, &self.session_id).await? {
             RecordState::Live(LogLocation::Legacy) | RecordState::Never => {
                 // Ask the cache again, which makes no request. Another task
                 // in this process may have cached a newer cohort record
