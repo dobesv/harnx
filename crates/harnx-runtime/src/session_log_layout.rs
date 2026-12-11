@@ -367,6 +367,13 @@ fn cohort_stream_config(name: String, cohort: &str, subjects: String, replicas: 
         duplicate_window: DUPLICATE_WINDOW,
         num_replicas: replicas,
         max_age: Duration::ZERO,
+        // Readers treat a missing entry number in the middle of a log as
+        // corruption, so the server refuses to delete one message. Deleting a
+        // session is a filtered purge of its prefix, which stays allowed.
+        // NATS lets this be turned on for an existing stream but never off.
+        // It is set at creation so no cohort stream is ever without it.
+        deny_delete: true,
+        deny_purge: false,
         ..Default::default()
     }
 }
@@ -473,6 +480,19 @@ mod tests {
         assert_eq!(cfg.max_age, Duration::ZERO);
         let description = cfg.description.unwrap();
         assert!(description.contains("pantheon__atlas") && description.contains("20261203"));
+    }
+
+    #[test]
+    fn a_cohort_stream_denies_single_message_deletion_and_allows_purge() {
+        let loc = CohortLocation::mint(
+            Some("pantheon/atlas"),
+            "abc123",
+            "2026-12-03T10:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let config = loc.stream_config(1).unwrap();
+        assert!(config.deny_delete);
+        assert!(!config.deny_purge);
     }
 
     #[test]

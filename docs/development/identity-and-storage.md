@@ -280,9 +280,12 @@ of a closed location fail is set out in
 [sessions](sessions.md#deleting-a-cohort-session).
 
 Once the record is purged, a fresh read takes the session for legacy, and
-nothing in the broker says it was cohort. What stops a `SESSION_<hash>` stream
-being created for it is per-process: see
-[sessions](sessions.md#deleting-a-cohort-session).
+nothing in the broker says it was cohort. For an hour, the deletion marker the
+purge leaves at the record's key stops a `SESSION_<hash>` stream being created
+for it in every process; after that, only a process that knew the session as
+cohort refuses it, and only through connections to the server it learned that
+from, since a process keeps what it knows of a session's location per server.
+See [sessions](sessions.md#deleting-a-cohort-session).
 
 ### Canonical `cid:` URL scheme
 

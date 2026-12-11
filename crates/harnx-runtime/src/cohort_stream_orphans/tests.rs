@@ -538,6 +538,22 @@ fn a_stream_with_other_subjects_is_not_a_cohort_stream() {
     }
 }
 
+/// A stream that lets one message be deleted could lose one entry of a
+/// prefix, so it is not read as one of ours, and it could still hold logs.
+#[test]
+fn a_stream_that_allows_single_message_deletion_is_not_mapped() {
+    let config = StreamConfig {
+        deny_delete: false,
+        ..cohort_config()
+    };
+    let unmapped = mapped_stream(&config).unwrap_err();
+    let Unmapped::Settings(reason) = &unmapped else {
+        panic!("settings expected: {unmapped:?}");
+    };
+    assert!(reason.contains("deleted"), "{reason}");
+    assert!(unmapped.may_hold_session_logs());
+}
+
 #[test]
 fn a_stream_created_with_the_cohort_config_maps() {
     assert_eq!(

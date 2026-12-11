@@ -3,9 +3,12 @@ use super::fenced_tests::{cancel_after_the_tail_conflicts, user};
 use super::follow_tests::{next_entry, NOTHING_WITHIN};
 use super::location::{resolve, Freshness, LogLocation};
 use super::*;
+use crate::cohort_stream_orphans::{mapped_stream, Unmapped};
 use crate::nats_session_metadata::{metadata_key, SessionMetadataStore};
-use crate::session_log_layout::{CohortLocation, SessionLogLayout};
-use async_nats::jetstream::Context;
+use crate::session_log_layout::{CohortLocation, CohortStream, SessionLogLayout};
+use async_nats::jetstream::context::CreateStreamErrorKind;
+use async_nats::jetstream::stream::DeleteMessageErrorKind;
+use async_nats::jetstream::{Context, ErrorCode};
 use futures_util::TryStreamExt;
 
 /// The newest message under the location's prefix, read straight from the
@@ -582,6 +585,58 @@ async fn concurrent_writers_on_a_replicated_stream_produce_dense_numbers() {
     assert_eq!(log.load_events_async().await.unwrap().len() as u64, total);
 }
 
+/// The first sessions of a cohort starting together, through different
+/// servers. One of them creates the cohort's stream; the others publish
+/// their entry 1 through servers that may not have learned of it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_entries_of_a_new_cohort_through_every_server_all_land() {
+    let Some(cluster) = harnx_test_bins::spawn_nats_cluster().await.unwrap() else {
+        return;
+    };
+    const PER_SERVER: usize = 3;
+    let sessions = cluster.len() * PER_SERVER;
+    let js = jetstream::new(async_nats::connect(cluster[0].url()).await.unwrap());
+    let mut keys = Vec::with_capacity(sessions);
+    for _ in 0..sessions {
+        let metadata = record(AGENT, &new_id(), SessionLogLayout::Cohort);
+        create_record(&js, &metadata).await;
+        keys.push(metadata.storage_key());
+    }
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(sessions));
+    let mut writers = Vec::with_capacity(sessions);
+    for (key, server) in keys.iter().zip(cluster.iter().cycle()) {
+        let js = jetstream::new(async_nats::connect(server.url()).await.unwrap());
+        let log = NatsSessionLog::new_with_replicas(js, key.clone(), cluster.len());
+        let start = start.clone();
+        writers.push(tokio::spawn(async move {
+            start.wait().await;
+            log.append_event_async(&user("first")).await
+        }));
+    }
+    for writer in writers {
+        assert_eq!(writer.await.unwrap().unwrap(), 1);
+    }
+    // Each log holds its entry 1 and nothing else. A retried entry 1 stored
+    // twice is a second message on the same subject, which a load reads as
+    // one entry, so the streams' message counts are checked too.
+    let mut per_stream = std::collections::HashMap::<String, u64>::new();
+    for key in keys {
+        let log = NatsSessionLog::new(js.clone(), key);
+        assert_eq!(
+            log.load_events_async().await.unwrap(),
+            vec![(1, user("first"))]
+        );
+        *per_stream
+            .entry(location_of(&js, &log).await.stream)
+            .or_default() += 1;
+    }
+    for (name, entries) in per_stream {
+        let mut stream = js.get_stream(&name).await.unwrap();
+        let stored = stream.info().await.unwrap().state.messages;
+        assert_eq!(stored, entries, "{name} holds {stored} messages");
+    }
+}
+
 /// Deleting one session's log removes only the entries under its prefix:
 /// another session's in the same stream and another incarnation of the same
 /// session stay, and so does the stream they share.
@@ -632,5 +687,88 @@ async fn purging_a_log_twice_or_in_a_missing_stream_removes_nothing() {
     assert!(
         crate::nats_admin::stream_missing(&error.kind()),
         "{error:?}"
+    );
+}
+
+/// A cohort log's numbers are dense, so the server must refuse to delete one
+/// entry; deleting the session purges its prefix, which it still allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_refuses_to_delete_one_entry_and_still_purges_a_session() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let metadata = record(AGENT, &new_id(), SessionLogLayout::Cohort);
+    create_record(&js, &metadata).await;
+    let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
+    for text in ["1", "2", "3"] {
+        log.append_event_async(&user(text)).await.unwrap();
+    }
+    let location = location_of(&js, &log).await;
+    let stream = js.get_stream(&location.stream).await.unwrap();
+    let second = stream
+        .get_last_raw_message_by_subject(&location.entry_subject(2))
+        .await
+        .unwrap();
+
+    let refused = stream.delete_message(second.sequence).await;
+
+    match refused.as_ref().map_err(|error| error.kind()) {
+        Err(DeleteMessageErrorKind::JetStream(error)) => assert_eq!(
+            error.error_code(),
+            ErrorCode::STREAM_MESSAGE_DELETE_FAILED,
+            "{error:?}"
+        ),
+        _ => panic!("entry 2 was not refused by the server: {refused:?}"),
+    }
+    assert_eq!(log.load_events_async().await.unwrap().len(), 3);
+    purge(&js, &location).await;
+    assert!(raw_tail(&js, &location).await.is_none());
+}
+
+/// A `SESSIONS_` stream that allows single-message deletion, as builds from
+/// before cohort streams denied it created them, still holds working
+/// sessions, but is not listed as a cohort stream until the setting is
+/// turned on. The server lets it be turned on for an existing stream and
+/// refuses to turn it off again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cohort_stream_that_allows_deletion_works_and_is_listed_once_it_denies_it() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (a, _b) = two_sessions(&js).await;
+    let location = location_of(&js, &a).await;
+    let mut config = location.stream_config(1).unwrap();
+    config.deny_delete = false;
+    js.create_stream(config.clone()).await.unwrap();
+
+    for text in ["1", "2"] {
+        a.append_event_async(&user(text)).await.unwrap();
+    }
+    assert_eq!(a.load_events_async().await.unwrap().len(), 2);
+    assert_eq!(purge_cohort_log(&js, &location).await.unwrap(), 2);
+    assert!(raw_tail(&js, &location).await.is_none());
+    let reported = js.get_stream(&location.stream).await.unwrap();
+    assert_eq!(
+        mapped_stream(&reported.cached_info().config),
+        Err(Unmapped::Settings(
+            "it allows single messages to be deleted".to_string()
+        ))
+    );
+
+    config.deny_delete = true;
+    let updated = js.update_stream(config.clone()).await.unwrap();
+    assert_eq!(
+        mapped_stream(&updated.config),
+        Ok(CohortStream::parse(&location.stream).unwrap())
+    );
+    config.deny_delete = false;
+    let refused = js.update_stream(config).await.unwrap_err();
+    assert!(
+        matches!(
+            refused.kind(),
+            CreateStreamErrorKind::JetStream(error)
+                if error.error_code() == ErrorCode::STREAM_INVALID_CONFIG
+        ),
+        "{refused:?}"
     );
 }

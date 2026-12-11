@@ -99,9 +99,12 @@ impl NatsSessionLog {
     /// created again since, in another incarnation or the other layout,
     /// opening fails with [`LogEnded::CreatedAgain`], and where it was
     /// deleted, with [`LogEnded::Deleted`]. A legacy session whose stream
-    /// is missing fails as it does without `same_as`: its record can't tell
-    /// a deleted session from one whose stream is not there yet. Without
-    /// `same_as`, the follower opens whatever log the session has now.
+    /// is missing fails as it does without `same_as`. For an hour after a
+    /// deletion the marker at the record's key could tell a deleted session
+    /// from one whose stream is not there yet, but a follower does not ask:
+    /// it creates nothing, and its callers classify stream-not-found.
+    /// Without `same_as`, the follower opens whatever log the session has
+    /// now.
     pub(crate) async fn follow_after(
         &self,
         client: &async_nats::Client,

@@ -255,12 +255,13 @@ async fn legacy_logs_make_the_requests_they_always_made() {
 }
 
 /// A legacy session deleted after this process read its record: its stream
-/// is gone and its record purged. The purge marker follows a legacy answer,
-/// not a cohort one, so a handle with a replica count makes the session's
-/// stream again with the requests it always made: from `ensure_log_async`,
-/// or from a first append that finds the stream missing.
+/// is gone and its record purged. A handle with a replica count reads the
+/// record once more before it would create the stream, finds the purge
+/// marker and refuses the session as deleted: from `ensure_log_async`, or
+/// from a first append that finds the stream missing. Neither creates the
+/// stream, and the append is not retried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_legacy_session_whose_record_was_purged_is_created_again_as_before() {
+async fn a_legacy_session_whose_record_was_purged_is_refused_as_deleted() {
     let Some((server, js)) = broker().await else {
         return;
     };
@@ -269,20 +270,34 @@ async fn a_legacy_session_whose_record_was_purged_is_created_again_as_before() {
     let ensured = deleted_legacy_log(&js, &mut observer).await;
     assert_eq!(
         observer
-            .requests_of(&ensured, ensured.ensure_log_async())
+            .requests_of(&ensured, refused_as_deleted(ensured.ensure_log_async()))
             .await,
-        expected(&[INFO, KV_INFO, KV_GET, INFO, "STREAM.CREATE.S"]),
+        expected(&[INFO, KV_INFO, KV_GET, INFO, KV_INFO, KV_GET]),
         "ensure_log"
     );
+    assert!(!ensured.own_stream_exists().await.unwrap());
 
     let appended = deleted_legacy_log(&js, &mut observer).await;
     assert_eq!(
         observer
-            .requests_of(&appended, appended.append_event_async(&user("again")))
+            .requests_of(
+                &appended,
+                refused_as_deleted(appended.append_event_async(&user("again")))
+            )
             .await,
-        expected(&[INFO, KV_INFO, KV_GET, INFO, "STREAM.CREATE.S", PUB]),
+        expected(&[INFO, KV_INFO, KV_GET, INFO, KV_INFO, KV_GET]),
         "a first append"
     );
+    assert!(!appended.own_stream_exists().await.unwrap());
+}
+
+/// `call`, which must fail as a deleted session.
+async fn refused_as_deleted<T>(call: impl Future<Output = Result<T>>) -> Result<()> {
+    match call.await {
+        Ok(_) => anyhow::bail!("a deleted session was given its stream again"),
+        Err(error) if log_ended(&error) => Ok(()),
+        Err(error) => Err(error.context("refused for another reason")),
+    }
 }
 
 /// The same deleted legacy session through a handle from

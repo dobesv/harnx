@@ -65,6 +65,9 @@ async fn create_contract_stream(jetstream: &jetstream::Context, replicas: usize)
             name: STREAM.to_string(),
             subjects: vec!["slog.d.a.*.*.*".to_string()],
             num_replicas: replicas,
+            // As a cohort stream is created, so the filtered purge below is
+            // pinned on a stream that refuses single-message deletion.
+            deny_delete: true,
             ..Default::default()
         })
         .await
