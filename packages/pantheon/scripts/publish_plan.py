@@ -3,7 +3,7 @@
 
 Simple internal tool for PR deliveries. Reads the plan Markdown on stdin,
 scans it for secrets and email addresses, checks the destination repository's
-visibility, then commits the single Markdown file on top of the remote plan
+visibility, then commits the Markdown and its linked HTML visuals on top of the remote plan
 ref's tip and pushes (ordinary non-force push, small retry on a lost race).
 Prints one JSON object on stdout:
 
@@ -17,12 +17,14 @@ travels as a curl header line on stdin and as a Git http.extraheader env
 value.
 """
 import base64
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 MAX_BYTES = 120_000
 MAX_ATTEMPTS = 3
@@ -34,6 +36,9 @@ IDENTITY = {
 }
 GITHUB_URL = re.compile(r"https://github\.com/([a-z0-9-]+)/([a-z0-9_.-]+?)(?:\.git)?/?", re.I)
 FILENAME = re.compile(rb"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md")
+VISUAL_NAME = rb"visual-([a-f0-9]{64})\.html"
+VISUAL_LINK = re.compile(rb"\]\((" + VISUAL_NAME + rb")\)")
+MAX_VISUAL_BYTES = 5 * 1024 * 1024  # attachment_create decoded byte limit
 FINDING_LIMIT = 20
 PATTERNS = {
     "token": rb"\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
@@ -197,19 +202,62 @@ def ls_remote_tip(token, ref):
 
 
 def remote_tip(token, ref):
-    # Returns (tip_sha, blob_sha, filename) of the remote plan ref, or all None.
+    # Accept original single-file snapshots and snapshots with adjacent visual blobs.
     tip = ls_remote_tip(token, ref)
     if tip is None:
         return None, None, None
     git("fetch", "--no-tags", "origin", tip, token=token)
-    listing = os.fsdecode(git("ls-tree", tip)).rstrip("\n")
-    fields = listing.split("\t", 1)
-    if len(fields) != 2 or not FILENAME.fullmatch(fields[1].encode("utf-8")):
-        fail("plan history must contain one regular Markdown file with a safe name")
-    mode, kind, blob = fields[0].split(" ")
-    if (mode, kind) != ("100644", "blob"):
-        fail("plan history must contain one regular Markdown file with a safe name")
-    return tip, blob, fields[1]
+    filename = None
+    for entry in git("ls-tree", "-z", tip).split(b"\0")[:-1]:
+        metadata, name = entry.split(b"\t", 1)
+        if metadata.split()[:2] != [b"100644", b"blob"]:
+            fail("unexpected entry in plan history")
+        if FILENAME.fullmatch(name) and filename is None:
+            filename = name.decode("ascii")
+        elif not re.fullmatch(VISUAL_NAME, name):
+            fail("unexpected filename in plan history")
+    if filename is None:
+        fail("plan history is missing its Markdown file")
+    return tip, git("rev-parse", f"{tip}^{{tree}}").decode("ascii").strip(), filename
+
+
+def check_text(data, label):
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        fail(f"{label} must be UTF-8")
+    if b"\0" in data:
+        fail(f"{label} must not contain NUL bytes")
+    findings = scan(data)
+    if findings:
+        fail(f"{label} contains potentially sensitive content: " + "; ".join(findings))
+
+
+def linked_visuals(markdown, directory):
+    files = {}
+    for name, digest in VISUAL_LINK.findall(markdown):
+        if name in files:
+            continue
+        if not directory:
+            fail("linked HTML visual requires visuals_dir")
+        path = Path(directory) / name.decode("ascii")
+        try:
+            with path.open("rb") as source:
+                data = source.read(MAX_VISUAL_BYTES + 1)
+        except OSError:
+            fail("linked HTML visual could not be read")
+        if len(data) > MAX_VISUAL_BYTES:
+            fail("linked HTML visual exceeds the attachment size limit")
+        if hashlib.sha256(data).hexdigest().encode("ascii") != digest:
+            fail("linked HTML visual does not match its attachment hash")
+        check_text(data, name.decode("ascii"))
+        files[name] = data
+    return files
+
+
+def blob_entry(name, data):
+    blob = git("hash-object", "-t", "blob", "-w", "--no-filters", "--stdin", data=data).strip()
+    return b"100644 blob " + blob + b"\t" + name + b"\n"
 
 
 def report(sha, filename, ref, url, reused):
@@ -228,35 +276,24 @@ def main():
     data = sys.stdin.buffer.read()
     if not data or len(data) > MAX_BYTES:
         fail(f"plan must be between 1 byte and {MAX_BYTES} bytes")
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        fail("plan must be UTF-8")
-    if b"\0" in data:
-        fail("plan must not contain NUL bytes")
-    findings = scan(data)
-    if findings:
-        fail("plan contains potentially sensitive content; sanitize and retry: " + "; ".join(findings))
-
+    check_text(data, "plan")
+    visuals = linked_visuals(data, os.environ.get("VISUALS_DIR"))
     token = gh_token()
     repo = destination()
     require_visibility(repo, token)
     url = f"https://github.com/{repo}"
-    blob = os.fsdecode(git("hash-object", "-t", "blob", "-w", "--no-filters", "--stdin",
-                           data=data)).strip()
+    entries = b"".join(blob_entry(name, html) for name, html in visuals.items())
     slug = re.sub(r"[^a-z0-9]+", "-", branch.lower(), flags=re.ASCII).strip("-")[:64].rstrip("-") or "plan"
     default = f"{datetime.now(timezone.utc):%Y-%m-%d}-{slug}.md"
 
     for attempt in range(MAX_ATTEMPTS):
-        tip, old_blob, filename = remote_tip(token, ref)
-        if tip is not None and old_blob == blob:
-            # Same bytes already published: reuse the commit and file name.
+        tip, old_tree, filename = remote_tip(token, ref)
+        filename = filename or default
+        listing = entries + blob_entry(filename.encode("ascii"), data)
+        tree = git("mktree", data=listing).decode("ascii").strip()
+        if old_tree == tree:
             report(tip, filename, ref, url, reused=True)
             return
-        if filename is None:
-            filename = default
-        tree = os.fsdecode(git("mktree",
-                               data=f"100644 blob {blob}\t{filename}\n".encode("ascii"))).strip()
         args = ["commit-tree", tree]
         if tip is not None:
             args += ["-p", tip]
@@ -271,4 +308,5 @@ def main():
     fail("plan push failed; the remote changed too often, retry with the same content")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -210,8 +210,10 @@ tool (`bash_tools/publish_plan.yaml` + `scripts/publish_plan.py`), then adds
 `Plan: <blob URL>` to the delivery commit message next to `Plan-Id:`. The
 publisher takes the Markdown as a parameter, scans it for secrets and email
 addresses, checks the GitHub destination and repository visibility, and pushes
-a single-file commit on top of the remote plan ref (non-force, reusing the
-commit when the content is unchanged). Flagged content stops publication so
+a snapshot on top of the remote plan ref (non-force, reusing the commit when
+the tree is unchanged). The published Markdown links to adjacent HTML visual
+files by relative path. The publisher checks their bytes against their CID
+hashes and applies the same content scan to each file. Flagged content stops publication so
 Clio can sanitize and retry.
 
 ---

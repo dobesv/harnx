@@ -1,0 +1,29 @@
+name: stage_plan_visual
+description: Copy a linked HTML media attachment into the delivery staging directory and return its snapshot filename.
+parameters:
+  type: object
+  properties:
+    url:
+      type: string
+      pattern: '^cid:media:[^/]+/[^/]+/[a-f0-9]{64}$'
+    directory:
+      type: string
+      description: Absolute path to the fresh private staging directory in the delivery worktree
+      pattern: '^/[A-Za-z0-9._/-]+$'
+  required: [url, directory]
+  additionalProperties: false
+tools: [attachments_attachment_read, fs_write_attachment]
+output: text
+bash: |
+  set -eu
+  args=$(tool_input)
+  url=$(printf '%s' "$args" | jq -r .url)
+  directory=$(printf '%s' "$args" | jq -r .directory)
+  metadata=$(attachments_attachment_read --url "$url" --byte-limit 4 -o json)
+  printf '%s' "$metadata" | jq -e '(.content_type | split(";")[0] | ascii_downcase | test("^\\s*text/html\\s*$"))' >/dev/null || {
+    echo "Plan visual must be an HTML attachment" >&2
+    exit 1
+  }
+  file="visual-${url##*/}.html"
+  fs_write_attachment --url "$url" --path "$directory/$file" >/dev/null
+  printf '%s\n' "$file"

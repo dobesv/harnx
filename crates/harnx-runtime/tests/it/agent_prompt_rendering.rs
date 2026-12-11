@@ -647,7 +647,7 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     let agent_path = Config::agent_file("pantheon/clio");
     let mut agent = load_with_qualified_name(&agent_path, "pantheon/clio").expect("load Clio");
     let tools = agent.use_tools().expect("Clio tools");
-    for required in ["plans_get_plan", "bash_publish_plan"] {
+    for required in ["plans_get_plan", "bash_publish_plan", "stage_plan_visual"] {
         assert!(
             tools.iter().any(|tool| tool == required),
             "Clio must have the registered `{required}` tool"

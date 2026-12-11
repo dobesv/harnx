@@ -12668,6 +12668,46 @@ async fn cid_document_back_resolve_failure_discards_history_and_can_close() {
 }
 
 #[tokio::test]
+async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
+    let mut tui = Tui::init(&test_config()).await.unwrap();
+    let plan = "cid:plan:_/session1/plan";
+    let text = "[Review mockup](cid:media:_/session1/fixture)".to_string();
+    tui.show_cid_document(crate::types::CidDocView {
+        url: plan.into(),
+        title: "Plan".into(),
+        links: crate::markdown_render::extract_markdown_links(&text),
+        text,
+        focused_link: Some(0),
+    });
+    tui.cid_resolve_override = Some(Arc::new(|_| {
+        Box::pin(async {
+            Ok(resolved_blob(
+                "Text/HTML; charset=UTF-8",
+                b"<h1>Review</h1>".to_vec(),
+            ))
+        })
+    }));
+    let (opened, received) = std::sync::mpsc::channel();
+    tui.detached_open_override = Some(Arc::new(move |path| {
+        opened.send(path.to_path_buf()).unwrap();
+        Ok(())
+    }));
+    tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    let path = received
+        .try_recv()
+        .expect("HTML file passed to system viewer");
+    assert_eq!(path.extension().unwrap(), "html");
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html
+        .contains(r#"<iframe sandbox title="Attachment preview" srcdoc="&lt;h1>Review&lt;/h1>""#));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(tui.app.doc_view.as_ref().unwrap().url, plan);
+    assert!(tui.app.doc_history.is_empty());
+}
+
+#[tokio::test]
 async fn cid_binary_writes_mime_temp_file_and_detaches_opener() {
     let mut tui = Tui::init(&test_config()).await.unwrap();
     tui.app.transcript.clear();

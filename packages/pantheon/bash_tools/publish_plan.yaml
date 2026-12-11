@@ -7,6 +7,11 @@ parameters:
     description: Rendered plan Markdown (UTF-8, no NUL bytes, no secrets or emails — the publisher scans and refuses flagged content)
     min: 1
     max: 30000
+  visuals_dir:
+    type: string
+    required: false
+    description: Absolute private staging directory containing the HTML files linked as visual-<attachment SHA-256>.html in the rendered Markdown
+    pattern: "^/[A-Za-z0-9._/-]+$"
   branch:
     type: string
     required: true
