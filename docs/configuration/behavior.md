@@ -226,16 +226,19 @@ Titles follow events, not a clock. Harnx generates a title:
   that is just an issue link is titled after the tools fetch the issue. A longer
   prompt is titled after the first tool round.
 - **Final reply**: whenever a turn ends, so the title follows a change of
-  subject. This also titles short sessions that never reach 1,000 tokens.
+  subject. This also titles short sessions that never reach 1,000 tokens. If a
+  title is still being generated when the turn ends, another follows it.
 - **Compaction**: after every compaction, because the summary replaces the
   transcript the title came from. Growth is then counted from the compacted
   context.
 - **Growth**: during a tool loop, once the context has grown by
-  `title_update_threshold` tokens since the last title.
+  `title_update_threshold` tokens since the last attempt. A first title that
+  fails or comes back empty is also retried on growth, not on every tool round.
 
-An agent that only waits on a sub-agent triggers none of these, so it makes no
-title requests. A title set with `.set title` stops automatic titling for the
-rest of the session.
+Waiting on a sub-agent adds little to the conversation, so it no longer causes
+title requests by itself; the triggers above still apply to a session that
+waits. A title set with `.set title` stops automatic titling for the rest of the
+session.
 
 Example `config.yaml`:
 

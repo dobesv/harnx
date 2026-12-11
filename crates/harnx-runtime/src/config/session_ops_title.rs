@@ -7,8 +7,9 @@
 //!
 //! Titles follow events, never a clock: the first title once the conversation
 //! is long enough to name, every final reply, every compaction, and growth of
-//! `title_update_threshold` tokens during a long tool loop. An agent that
-//! waits on a sub-agent triggers none of these, so it costs no title calls.
+//! `title_update_threshold` tokens during a long tool loop. Waiting on a
+//! sub-agent adds little to the conversation, so it no longer causes title
+//! calls by itself.
 //!
 //! The generated title is appended to the canonical session metadata, stored
 //! on the in-memory session, and surfaced via a `TitleUpdated` event. There is no fallback: if
@@ -317,42 +318,65 @@ impl Config {
 
         let event_sink = harnx_core::sink::current_agent_event_sink();
         tokio::spawn(async move {
-            let result = harnx_core::sink::with_agent_event_sink(
-                Arc::new(harnx_core::event::NullSink),
-                Self::with_maintenance_abort(&config, Self::generate_title(&config)),
-            )
-            .await;
-            handle_title_result(result, event_sink.as_ref());
-            Self::clear_titling(&config, titling_session_id.as_deref());
+            loop {
+                let result = harnx_core::sink::with_agent_event_sink(
+                    Arc::new(harnx_core::event::NullSink),
+                    Self::with_maintenance_abort(&config, Self::generate_title(&config)),
+                )
+                .await;
+                handle_title_result(result, event_sink.as_ref());
+                Self::clear_titling(&config, titling_session_id.as_deref());
+                // A final reply or compaction that arrived meanwhile left a
+                // refresh pending; the title just recorded predates it.
+                if !Self::claim_follow_up(&config, titling_session_id.as_deref()) {
+                    break;
+                }
+            }
         });
     }
 
     /// Claim the `titling` flag at turn end: a final reply may change what
-    /// the session is about. Returns `false` (no-op) when the session's guards
-    /// refuse.
+    /// the session is about. When a title is already being generated, it may
+    /// predate this reply, so the reply leaves a refresh pending instead.
     fn claim_titling(config: &GlobalConfig) -> bool {
-        Self::claim_titling_when(config, Session::need_title_at_turn_end)
+        let mut guard = config.write();
+        let threshold = guard.title_update_threshold;
+        guard.session.as_mut().is_some_and(|session| {
+            session.defer_title_refresh_while_titling();
+            Self::claim_session(session, threshold, Session::need_title_at_turn_end)
+        })
     }
 
     /// Claim the `titling` flag after a tool round or a compaction. See
     /// `Session::need_title_after_tool_round` for the triggers.
     fn claim_titling_mid_loop(config: &GlobalConfig) -> bool {
-        Self::claim_titling_when(config, Session::need_title_after_tool_round)
+        Self::claim_follow_up(config, None)
     }
 
-    /// Under the write lock: if `need(session, threshold)` holds, set the
-    /// session's `titling` flag and consume any pending refresh.
-    fn claim_titling_when(config: &GlobalConfig, need: fn(&Session, usize) -> bool) -> bool {
+    /// Claim a tool-round refresh for the active session, or only for
+    /// `session_id` when given, as a finished generation does before it
+    /// picks up a refresh that arrived while it ran.
+    fn claim_follow_up(config: &GlobalConfig, session_id: Option<&str>) -> bool {
         let mut guard = config.write();
         let threshold = guard.title_update_threshold;
-        let Some(session) = guard.session.as_mut() else {
-            return false;
-        };
+        guard
+            .session
+            .as_mut()
+            .filter(|session| session_id.is_none_or(|id| session.id == id))
+            .is_some_and(|session| {
+                Self::claim_session(session, threshold, Session::need_title_after_tool_round)
+            })
+    }
+
+    fn claim_session(
+        session: &mut Session,
+        threshold: usize,
+        need: fn(&Session, usize) -> bool,
+    ) -> bool {
         if !need(session, threshold) {
             return false;
         }
-        session.set_titling(true);
-        session.title_refresh_pending = false;
+        session.begin_title_attempt();
         true
     }
 
@@ -688,6 +712,31 @@ mod tests {
         }
         assert!(!Config::claim_titling_mid_loop(&config));
         assert_eq!(session_flags(&config), (true, true));
+    }
+
+    #[test]
+    fn claim_starts_growth_from_the_attempt() {
+        let config = titled_config(10_010, 10_000);
+        assert!(Config::claim_titling(&config));
+        let guard = config.read();
+        assert_eq!(
+            guard.session.as_ref().unwrap().title_last_updated_tokens(),
+            10_010
+        );
+    }
+
+    #[test]
+    fn claim_at_turn_end_while_titling_leaves_refresh_pending() {
+        let config = titled_config(10_010, 10_000);
+        config.write().session.as_mut().unwrap().set_titling(true);
+        assert!(!Config::claim_titling(&config));
+        assert_eq!(session_flags(&config), (true, true));
+
+        // The finished generation picks the refresh up for its own session only.
+        config.write().session.as_mut().unwrap().set_titling(false);
+        assert!(!Config::claim_follow_up(&config, Some("another-session")));
+        assert!(Config::claim_follow_up(&config, Some("title-test")));
+        assert_eq!(session_flags(&config), (true, false));
     }
 
     #[test]

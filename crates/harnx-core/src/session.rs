@@ -787,10 +787,12 @@ impl Session {
 
     /// Whether a tool round should regenerate the title.
     ///
-    /// The first title waits for [`FIRST_TITLE_MIN_TOKENS`] of conversation so
-    /// a bare issue link is named after what the tools fetched. After that, only
-    /// compaction or `threshold` tokens of growth trigger it: a round that adds
-    /// little, such as waiting on a sub-agent, never does.
+    /// The first attempt waits for [`FIRST_TITLE_MIN_TOKENS`] of conversation
+    /// so a bare issue link is named after what the tools fetched. After that,
+    /// only a pending refresh (compaction, or a final reply that arrived while
+    /// a title was being generated) or `threshold` tokens of growth since the
+    /// last attempt trigger it. A round that adds little, such as a wait on a
+    /// sub-agent, doesn't.
     pub fn need_title_after_tool_round(&self, threshold: usize) -> bool {
         if !self.title_generation_allowed(threshold) {
             return false;
@@ -798,7 +800,9 @@ impl Session {
         if self.title_refresh_pending {
             return true;
         }
-        if self.title.is_none() {
+        // `begin_title_attempt` moves the baseline off zero, so a first title
+        // that failed or came back empty waits for growth like any other.
+        if self.title.is_none() && self.title_last_updated_tokens == 0 {
             return self.conversation_tokens() >= FIRST_TITLE_MIN_TOKENS;
         }
         self.tokens.saturating_sub(self.title_last_updated_tokens) >= threshold
@@ -810,14 +814,37 @@ impl Session {
         self.title_generation_allowed(threshold)
     }
 
+    /// Mark a title generation as started. Growth is counted from here, so a
+    /// failed or empty result isn't retried on every tool round, and after
+    /// compaction growth is counted from the smaller context.
+    pub fn begin_title_attempt(&mut self) {
+        self.titling = true;
+        self.title_refresh_pending = false;
+        self.title_last_updated_tokens = self.tokens;
+    }
+
+    /// A final reply while a title is being generated: that title may predate
+    /// the reply, so leave a refresh for the generation to pick up when done.
+    pub fn defer_title_refresh_while_titling(&mut self) {
+        if self.titling {
+            self.title_refresh_pending = true;
+        }
+    }
+
     /// Guards shared by every trigger. `threshold == 0` disables titling, and a
     /// manual title freezes it by setting `title_last_updated_tokens` to
-    /// `usize::MAX`.
+    /// `usize::MAX`. A compaction that kept no messages leaves only its
+    /// summary, which is still enough to title.
     fn title_generation_allowed(&self, threshold: usize) -> bool {
+        let has_content = self.tokens > 0
+            || self
+                .compaction_summary
+                .as_deref()
+                .is_some_and(|summary| !summary.trim().is_empty());
         !self.titling
             && threshold > 0
             && self.title_last_updated_tokens != usize::MAX
-            && self.tokens > 0
+            && has_content
     }
 
     /// Estimated tokens of the conversation alone, leaving out the system
@@ -1571,6 +1598,31 @@ field: value
         // Compaction marks the title stale regardless of growth.
         waiting.title_refresh_pending = true;
         assert!(waiting.need_title_after_tool_round(50_000));
+    }
+
+    #[test]
+    fn failed_first_title_waits_for_growth() {
+        let mut session = untitled_with_prompt(8_000);
+        session.tokens = 5_000;
+        session.begin_title_attempt();
+        assert!(session.titling);
+        assert_eq!(session.title_last_updated_tokens, 5_000);
+
+        // The attempt returned nothing: no retry on the next small round.
+        session.titling = false;
+        session.tokens = 5_100;
+        assert!(!session.need_title_after_tool_round(50_000));
+        session.tokens = 55_000;
+        assert!(session.need_title_after_tool_round(50_000));
+    }
+
+    #[test]
+    fn summary_only_session_can_refresh_after_compaction() {
+        let mut session = titled(0, 0);
+        session.title_refresh_pending = true;
+        assert!(!session.need_title_after_tool_round(50_000));
+        session.compaction_summary = Some("Reworked the title triggers".to_string());
+        assert!(session.need_title_after_tool_round(50_000));
     }
 
     #[test]
