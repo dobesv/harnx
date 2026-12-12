@@ -264,9 +264,10 @@ impl Server {
             context.identity.caller().view(),
         )?;
         claim_prompt_preflight(&opened.access, &params, target.cluster()).await?;
-        self.reserve_and_authorize_claim(target, context.identity, session, context.scoped)
+        let authorized = self
+            .reserve_and_authorize_claim(target, context.identity, session, context.scoped)
             .await?;
-        self.continue_claim_rpc(opened, target, session, context.identity)
+        self.continue_claim_rpc(opened, target, session, authorized)
             .await
     }
 
@@ -279,8 +280,9 @@ impl Server {
         opened: OpenedClaim<'_>,
         target: &ResolvedAgentTarget,
         session: &str,
-        identity: &crate::request_identity::RequestIdentity,
+        authorized: crate::session_access::AuthorizedIncarnation,
     ) -> Result<crate::ag_ui::AppResponse> {
+        let identity = &opened.access.identity;
         let context = crate::ag_ui_rpc::RpcContext {
             config: &self.config,
             registry: &self.session_registry,
@@ -289,9 +291,7 @@ impl Server {
             user_id: identity.resolved_user_id().map(str::to_string),
             user_principals: identity.stampable_principals(),
             attachment_access: Some(opened.access),
-            // This request created the session; the guard had no
-            // incarnation to authorize.
-            authorized_incarnation: None,
+            authorized_incarnation: Some(authorized.0),
         };
         crate::ag_ui_rpc::handle_ag_ui_rpc_bytes_for_target(
             crate::ag_ui_rpc::RpcRequest {
@@ -334,9 +334,10 @@ impl Server {
             &self.display_ref(target),
             context.identity.caller().view(),
         )?;
-        self.reserve_and_authorize_claim(target, context.identity, session, context.scoped)
+        let authorized = self
+            .reserve_and_authorize_claim(target, context.identity, session, context.scoped)
             .await?;
-        self.continue_claim_sse(opened, target, session, context.identity)
+        self.continue_claim_sse(opened, target, session, authorized)
             .await
     }
 
@@ -349,8 +350,9 @@ impl Server {
         opened: OpenedClaim<'_>,
         target: &ResolvedAgentTarget,
         session: &str,
-        identity: &crate::request_identity::RequestIdentity,
+        authorized: crate::session_access::AuthorizedIncarnation,
     ) -> Result<crate::ag_ui::AppResponse> {
+        let identity = &opened.access.identity;
         let request = crate::ag_ui::AgUiRunRequest {
             target,
             session,
@@ -359,9 +361,7 @@ impl Server {
             user_id: identity.resolved_user_id().map(str::to_string),
             user_principals: identity.stampable_principals(),
             snapshot_features: crate::transcript_snapshot::SnapshotFeatures::default(),
-            // This request created the session; the guard had no
-            // incarnation to authorize.
-            authorized_incarnation: None,
+            authorized_incarnation: Some(authorized.0),
         };
         crate::ag_ui::ag_ui_run_for_target(
             &self.config,

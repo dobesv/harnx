@@ -1,6 +1,6 @@
-use super::{json_rpc_error, json_rpc_response, session_exists, JSON_RPC_UNKNOWN_SESSION_CODE};
+use super::{json_rpc_error, json_rpc_response, ActorRequest, Operation};
 use crate::ag_ui::AppResponse;
-use crate::session_actor::{SessionCommand, SessionHandle, SessionKey, SessionRegistry};
+use crate::session_actor::{SessionCommand, SessionHandle};
 use harnx_core::interaction::InteractionResponse;
 use harnx_runtime::interactions::InteractionDecisionOutcome;
 use http::StatusCode;
@@ -36,7 +36,7 @@ fn parse_params(params: Option<Value>) -> Result<ResponseParams, &'static str> {
 pub(super) async fn handle(
     id: Value,
     params: Option<Value>,
-    (config, registry, key): (&harnx_runtime::config::Config, &SessionRegistry, SessionKey),
+    actor: ActorRequest<'_>,
 ) -> anyhow::Result<AppResponse> {
     let params = match parse_params(params) {
         Ok(params) => params,
@@ -52,17 +52,22 @@ pub(super) async fn handle(
             );
         }
     };
-    if !registry.has_session(&key) && !session_exists(config, &key).await? {
-        return json_rpc_response(
-            StatusCode::NOT_FOUND,
-            json_rpc_error(id, JSON_RPC_UNKNOWN_SESSION_CODE, "session not found", None),
-        );
-    }
-    let handle = registry.get_or_spawn(key.clone());
+    let handle = match actor.resolve(Operation::Decision).await {
+        Ok(handle) => handle,
+        Err(error) => return error.response(id),
+    };
     let identity = (params.interaction_id.clone(), params.request_seq);
     let result = route(&handle, params).await;
     let recorded = if matches!(result, Ok(InteractionDecisionOutcome::Conflicting)) {
-        match recorded::response(config, &key, &identity.0, identity.1).await {
+        match recorded::response(
+            actor.context.config,
+            actor.key,
+            &identity.0,
+            identity.1,
+            actor.context.authorized_incarnation,
+        )
+        .await
+        {
             Ok(recorded) => recorded,
             // A failed source read is not proof that no answer was recorded.
             Err(error) => {

@@ -60,7 +60,7 @@ async fn lease_acquired_during_discovery_keeps_trailing_tool_pending() {
     })
     .await
     .unwrap();
-    let (read, cut) = LocalRead::capture(&config, &key, None).await.unwrap();
+    let (read, cut) = LocalRead::capture(&config, &key, None, None).await.unwrap();
     assert!(!read.lease);
     let replay = ReplayPlan::scan(cut).await.unwrap();
     let lease = NatsSessionLease::acquire(NatsLeaseAcquireParams {

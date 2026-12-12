@@ -9,8 +9,10 @@ pub(super) async fn response(
     key: &SessionKey,
     interaction_id: &str,
     request_seq: u64,
+    authorized: Option<chrono::DateTime<chrono::Utc>>,
 ) -> anyhow::Result<Option<InteractionResponse>> {
-    let read = crate::local_observer::LocalObserver::load(config, key, None).await?;
+    let read = crate::local_observer::LocalObserver::load_authorized(config, key, None, authorized)
+        .await?;
     // Keep reconstruction failures visible even if the requested answer survives.
     read.source()?;
     from_replay(&read.replay, interaction_id, request_seq).await

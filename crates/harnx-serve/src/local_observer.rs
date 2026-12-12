@@ -21,7 +21,16 @@ pub(crate) struct LocalObserver {
 
 impl LocalObserver {
     pub async fn load(config: &Config, key: &SessionKey, through: Option<u64>) -> Result<Self> {
-        let (read, cut) = load::LocalRead::capture(config, key, through).await?;
+        Self::load_authorized(config, key, through, None).await
+    }
+
+    pub(crate) async fn load_authorized(
+        config: &Config,
+        key: &SessionKey,
+        through: Option<u64>,
+        authorized: Option<DateTime<Utc>>,
+    ) -> Result<Self> {
+        let (read, cut) = load::LocalRead::capture(config, key, through, authorized).await?;
         read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
     }
 
@@ -37,7 +46,7 @@ impl LocalObserver {
         cut: harnx_runtime::nats_session_log::ObserverCut,
     ) -> Result<Self> {
         let (read, current) =
-            load::LocalRead::capture(config, key, Some(cut.upper_sequence())).await?;
+            load::LocalRead::capture(config, key, Some(cut.upper_sequence()), None).await?;
         let old = cut.identity();
         let new = current.identity();
         anyhow::ensure!(old.admits(new), "Observer incarnation changed");

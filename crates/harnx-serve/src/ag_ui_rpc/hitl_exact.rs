@@ -1,7 +1,7 @@
 //! Parent rows answer the displayed generation, never a reused provider tool ID.
-use super::{json_rpc_error, json_rpc_response, session_exists, JSON_RPC_UNKNOWN_SESSION_CODE};
+use super::{json_rpc_error, json_rpc_response, ActorRequest, Operation};
 use crate::ag_ui::AppResponse;
-use crate::session_actor::{SessionCommand, SessionHandle, SessionKey, SessionRegistry};
+use crate::session_actor::{SessionCommand, SessionHandle};
 use harnx_runtime::{ApprovalRef, HitlDecisionOutcome};
 use http::StatusCode;
 use serde::Deserialize;
@@ -36,7 +36,7 @@ fn parse_params(params: Option<Value>) -> Result<ExactDecisionParams, &'static s
 pub(super) async fn handle(
     id: Value,
     params: Option<Value>,
-    (config, registry, key): (&harnx_runtime::config::Config, &SessionRegistry, SessionKey),
+    actor: ActorRequest<'_>,
 ) -> anyhow::Result<AppResponse> {
     let params = match parse_params(params) {
         Ok(params) => params,
@@ -52,13 +52,10 @@ pub(super) async fn handle(
             );
         }
     };
-    if !registry.has_session(&key) && !session_exists(config, &key).await? {
-        return json_rpc_response(
-            StatusCode::NOT_FOUND,
-            json_rpc_error(id, JSON_RPC_UNKNOWN_SESSION_CODE, "session not found", None),
-        );
-    }
-    let handle = registry.get_or_spawn(key);
+    let handle = match actor.resolve(Operation::Decision).await {
+        Ok(handle) => handle,
+        Err(error) => return error.response(id),
+    };
     let approved = params.approved;
     match route(&handle, params).await {
         Ok(outcome) => json_rpc_response(

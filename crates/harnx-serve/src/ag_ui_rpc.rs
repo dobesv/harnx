@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use harnx_core::access_rules::AccessRules;
 use harnx_core::cid_url::CidUrl;
 
+mod actor;
+use actor::{ActorRequest, Operation};
 mod cancellation;
 mod compaction;
 mod hitl_exact;
@@ -297,9 +299,8 @@ pub struct RpcContext<'a> {
     /// `cid:media` references against their source session owner. `None`
     /// when no access rules are configured: bearer-CID behavior.
     pub attachment_access: Option<RequestAccess<'a>>,
-    /// Session incarnation the access guard authorized; see
-    /// [`crate::session_access::AuthorizedIncarnation`]. `None` when the
-    /// request wasn't guarded against an existing session.
+    /// The guard or deferred claim supplies the authorized record's timestamp.
+    /// Only requests without access rules carry `None`.
     pub authorized_incarnation: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -443,6 +444,9 @@ pub(crate) async fn handle_ag_ui_rpc_bytes_for_target(
         );
     }
 
+    if context.attachment_access.is_some() && context.authorized_incarnation.is_none() {
+        return actor::ActorError::Unconfirmed.response(rpc.id);
+    }
     let key = SessionKey::new(target.clone(), session);
     dispatch_rpc(rpc, context, key, attachments_preflight_passed).await
 }
@@ -462,6 +466,10 @@ async fn dispatch_rpc(
         ..
     } = context;
 
+    let actor = ActorRequest {
+        context: &context,
+        key: &key,
+    };
     match rpc.method.as_str() {
         "session/get" => {
             let get = SessionGet {
@@ -475,29 +483,22 @@ async fn dispatch_rpc(
             crate::session_history::rpc(rpc.id, rpc.params, (config, registry, key)).await
         }
         "session/prompt" => {
-            handle_prompt(
-                rpc.id,
-                rpc.params,
-                &context,
-                key,
-                attachments_preflight_passed,
-            )
-            .await
+            handle_prompt(rpc.id, rpc.params, actor, attachments_preflight_passed).await
         }
-        "session/hitl_decision" => {
-            handle_hitl_decision(rpc.id, rpc.params, config, registry, key).await
+        "session/hitl_decision" => handle_hitl_decision(rpc.id, rpc.params, actor).await,
+        "session/hitl_decision_exact" => hitl_exact::handle(rpc.id, rpc.params, actor).await,
+        "session/interaction_response" => interaction::handle(rpc.id, rpc.params, actor).await,
+        "session/surface_action" => surface_action::handle(rpc.id, rpc.params, actor).await,
+        "session/cancel" => {
+            actor
+                .control(rpc.id, Operation::Cancel, cancellation::submit)
+                .await
         }
-        "session/hitl_decision_exact" => {
-            hitl_exact::handle(rpc.id, rpc.params, (config, registry, key)).await
+        "session/compact" => {
+            actor
+                .control(rpc.id, Operation::Compact, compaction::submit)
+                .await
         }
-        "session/interaction_response" => {
-            interaction::handle(rpc.id, rpc.params, (config, registry, key)).await
-        }
-        "session/surface_action" => {
-            surface_action::handle(rpc.id, rpc.params, (config, registry, key)).await
-        }
-        "session/cancel" => cancellation::handle(rpc.id, (config, registry, key)).await,
-        "session/compact" => compaction::handle(rpc.id, (config, registry, key)).await,
         "session/mark_read" => handle_mark_read(rpc.id, config, key).await,
         "session/mark_unread" => handle_mark_unread(rpc.id, config, key).await,
         _ => json_rpc_response(
@@ -544,12 +545,12 @@ pub(crate) async fn handle_get(
     }
 
     let handle = registry.get_or_spawn(key.clone());
-    let mut info = get_info(&handle).await;
+    let mut info = get_info(&handle, authorized_incarnation).await;
     if handle.tx.is_closed() {
         // The actor retired while answering (its session was deleted and
         // recreated) or stopped. Ask the registry's current actor instead of
         // reporting the retired incarnation.
-        info = get_info(&registry.get_or_spawn(key)).await;
+        info = get_info(&registry.get_or_spawn(key), authorized_incarnation).await;
     }
     let info = info.and_then(|info| {
         if crate::session_access::AuthorizedIncarnation::admits(
@@ -647,11 +648,10 @@ pub(crate) fn rpc_prompt_claim(body: &[u8]) -> Option<PromptParams> {
 async fn handle_prompt(
     id: Value,
     params: Option<Value>,
-    context: &RpcContext<'_>,
-    key: SessionKey,
+    actor: ActorRequest<'_>,
     attachments_preflight_passed: bool,
 ) -> anyhow::Result<AppResponse> {
-    let registry = context.registry;
+    let context = actor.context;
     let mut params = match prompt_params(&id, params) {
         Ok(params) => params,
         Err(response) => return *response,
@@ -663,13 +663,17 @@ async fn handle_prompt(
     // A deferred claim already ran this check before reserving the session;
     // the carried verdict means the same refs are not re-checked here.
     if !attachments_preflight_passed {
-        if let Some(response) = prompt_attachment_denial(&id, &params, context, key.cluster()).await
+        if let Some(response) =
+            prompt_attachment_denial(&id, &params, context, actor.key.cluster()).await
         {
             return response;
         }
     }
 
-    let handle = registry.get_or_spawn(key);
+    let handle = match actor.resolve(Operation::Prompt).await {
+        Ok(handle) => handle,
+        Err(error) => return error.response(id),
+    };
     let resume_applied = match apply_resume_params(id.clone(), &handle, &params.resume).await {
         Ok(applied) => applied,
         Err(response) => return *response,
@@ -776,6 +780,11 @@ async fn submit_prompt(
         PromptResult::Enqueued { run_id, message_id } => {
             json!({ "status": "enqueued", "run_id": run_id, "message_id": message_id })
         }
+        PromptResult::Rejected { .. }
+            if handle.tx.is_closed() && context.authorized_incarnation.is_some() =>
+        {
+            return actor::ActorError::Unconfirmed.response(id);
+        }
         PromptResult::Rejected { reason } => {
             return json_rpc_response(
                 StatusCode::CONFLICT,
@@ -795,9 +804,7 @@ async fn submit_prompt(
 async fn handle_hitl_decision(
     id: Value,
     params: Option<Value>,
-    config: &harnx_runtime::config::Config,
-    registry: &SessionRegistry,
-    key: SessionKey,
+    actor: ActorRequest<'_>,
 ) -> anyhow::Result<AppResponse> {
     let params: HitlDecisionParams = match params
         .and_then(|value| serde_json::from_value(value).ok())
@@ -822,13 +829,10 @@ async fn handle_hitl_decision(
             );
         }
     };
-    if !registry.has_session(&key) && !session_exists(config, &key).await? {
-        return json_rpc_response(
-            StatusCode::NOT_FOUND,
-            json_rpc_error(id, JSON_RPC_UNKNOWN_SESSION_CODE, "session not found", None),
-        );
-    }
-    let handle = registry.get_or_spawn(key);
+    let handle = match actor.resolve(Operation::Decision).await {
+        Ok(handle) => handle,
+        Err(error) => return error.response(id),
+    };
     match route_hitl_decision(&handle, params.tool_call_id, params.approved, params.note).await {
         Ok(applied) => json_rpc_response(
             StatusCode::OK,
@@ -1011,16 +1015,27 @@ async fn prompt(
 pub(crate) const INCARNATION_CHANGED: &str =
     "session changed after the request was authorized; retry the request";
 
-async fn get_info(handle: &SessionHandle) -> Result<SessionInfo, String> {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+async fn get_info(
+    handle: &SessionHandle,
+    authorized: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<SessionInfo, String> {
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    let command = match authorized {
+        Some(authorized) => SessionCommand::Guarded {
+            authorized,
+            request: crate::session_actor::GuardedRequest::Get(reply),
+        },
+        None => SessionCommand::Get { reply },
+    };
     handle
         .tx
-        .send(SessionCommand::Get { reply: reply_tx })
+        .send(command)
         .await
         .map_err(|_| "session actor unavailable".to_string())?;
-    reply_rx
-        .await
-        .map_err(|_| "session actor dropped get reply".to_string())
+    reply_rx.await.map_err(|_| match authorized {
+        Some(_) => INCARNATION_CHANGED.to_string(),
+        None => "session actor dropped get reply".to_string(),
+    })
 }
 
 pub(crate) fn json_rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -1898,7 +1913,7 @@ mod extra_rpc_tests {
         let registry = SessionRegistry::new(config.clone());
 
         let handle = registry.get_or_spawn(SessionKey::local("plain", "idle-cancel"));
-        let _ = get_info(&handle).await.expect("seed idle session");
+        let _ = get_info(&handle, None).await.expect("seed idle session");
 
         let idle_cancel = handle_ag_ui_rpc_bytes(
             Method::POST,

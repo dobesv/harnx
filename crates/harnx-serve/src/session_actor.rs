@@ -580,14 +580,35 @@ impl SessionActor {
         &mut self,
         reply: tokio::sync::oneshot::Sender<SubscribeResult>,
         reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+        authorized: Option<DateTime<Utc>>,
     ) {
-        self.subscribers += 1;
-        self.cancel_reap(reap_sleep);
         // Subscribe before discovery. Mapped advisories retain their sequence
         // stamp so each writer can fence them against its delivered cut.
         let events = self.broadcast_tx.subscribe();
-        self.refresh_history_snapshot().await;
+        if !self.refresh_for_request(authorized).await {
+            return;
+        }
+        self.subscribers += 1;
+        self.cancel_reap(reap_sleep);
         self.reply_to_subscription(reply, events, reap_sleep).await;
+    }
+
+    async fn answer_guarded(
+        &mut self,
+        authorized: DateTime<Utc>,
+        request: GuardedRequest,
+        reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+    ) {
+        match request {
+            GuardedRequest::BindIncarnation(reply) => {
+                let _ = reply.send(self.bind_incarnation(authorized).await);
+            }
+            GuardedRequest::Subscribe(reply) => {
+                self.answer_subscribe(reply, reap_sleep, Some(authorized))
+                    .await
+            }
+            GuardedRequest::Get(reply) => self.answer_get(reply, Some(authorized)).await,
+        }
     }
 
     async fn handle_command(
@@ -596,7 +617,13 @@ impl SessionActor {
         reap_sleep: &mut std::pin::Pin<&mut Sleep>,
     ) {
         match cmd {
-            SessionCommand::Subscribe { reply } => self.answer_subscribe(reply, reap_sleep).await,
+            SessionCommand::Guarded {
+                authorized,
+                request,
+            } => self.answer_guarded(authorized, request, reap_sleep).await,
+            SessionCommand::Subscribe { reply } => {
+                self.answer_subscribe(reply, reap_sleep, None).await
+            }
             SessionCommand::Prompt {
                 text,
                 options,
@@ -626,7 +653,7 @@ impl SessionActor {
                 self.answer_surface_action(submission, reply)
             }
             SessionCommand::Observe { reply } => self.answer_observe(reply).await,
-            SessionCommand::Get { reply } => self.answer_get(reply).await,
+            SessionCommand::Get { reply } => self.answer_get(reply, None).await,
             SessionCommand::Unsubscribe => self.handle_unsubscribe(reap_sleep).await,
             #[cfg(test)]
             SessionCommand::EmitTestEvent { event } => {
