@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["test-support"] }
 harnx-test-bins = { path = "../harnx-test-bins" }
 reqwest = { workspace = true }
 rmcp = { workspace = true }

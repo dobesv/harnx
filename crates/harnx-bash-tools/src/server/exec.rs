@@ -263,6 +263,7 @@ impl BashServer {
                 params.truncate_opts.max_output_bytes,
                 &outcome,
                 finish.execution_id,
+                &params.truncate_opts,
             )
         } else {
             result
@@ -328,7 +329,13 @@ impl BashServer {
         if !params.include_log_hints || params.protocol.is_some() {
             return Ok(result);
         }
-        if params.overflow == harnx_structure::overflow::OverflowMode::Error && outcome.decode_loss
+        if params.overflow == harnx_structure::overflow::OverflowMode::Error
+            && outcome.utf8_integrity.iter().any(|integrity| {
+                !integrity.window_is_valid(
+                    Some(params.truncate_opts.head_lines),
+                    Some(params.truncate_opts.tail_lines),
+                )
+            })
         {
             return Ok(super::overflow::enforce(
                 result,
@@ -341,13 +348,14 @@ impl BashServer {
                 Some("captured text contains invalid UTF-8; raw bytes remain in logs"),
             ));
         }
+        let sources = super::strict_output::model_sources(&outcome, params);
         Ok(super::overflow::present(
             result,
             super::overflow::Report {
                 marker: &marker,
                 fallback: &fallback_streams,
-                stdout: &outcome.stdout_str,
-                stderr: &outcome.stderr_str,
+                stdout: &sources[0],
+                stderr: &sources[1],
                 execution_id: finish.execution_id,
                 mode: params.overflow,
                 complete: matches!(kind, ExitKind::Exited) && status.code().is_some(),

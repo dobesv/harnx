@@ -134,7 +134,7 @@ impl BashServer {
         }
 
         output.finish().await;
-        let (stdout_str, stderr_str, decode_loss) = output.into_strings_with_loss()?;
+        let (stdout_str, stderr_str, utf8_integrity) = output.into_strings_with_integrity()?;
         let (status, kind) = outcome.map_err(|err| internal_error(err.to_string()))?;
 
         // Sync log files to disk to ensure they're visible to other processes immediately
@@ -146,7 +146,7 @@ impl BashServer {
         }
 
         Ok(RunOutcome {
-            decode_loss,
+            utf8_integrity,
             status,
             kind,
             stdout_str,

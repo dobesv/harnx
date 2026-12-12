@@ -12,25 +12,22 @@ impl BashServer {
     // qual:allow(iosp) — Validate the selected log window before rendering either native or script output; no partial result escapes this boundary.
     pub(super) fn strict_log_result(
         path: PathBuf,
-        content: String,
+        content: Vec<u8>,
         mut params: ReadExecLogParams,
         script: bool,
     ) -> Result<CallToolResult, ErrorData> {
-        let content = if script {
-            content
-        } else {
-            sanitize_output_text(&content)
-        };
-        let loaded = Self::filter_log_lines(path, &content, &params)?;
+        let loaded = strict_rows(path, &content, &params, script)?;
         if !loaded.notices.is_empty() {
             return tool_error("Cannot certify complete log selection: grep evaluation failed");
         }
-        let total = loaded.lines.len();
-        if let Some(message) = offset_error(&loaded.path, params.offset, total) {
+        let path = loaded.path;
+        let rows = loaded.lines;
+        let total = rows.len();
+        if let Some(message) = offset_error(&path, params.offset, total) {
             return tool_error(message);
         }
         params.limit.get_or_insert(usize::MAX);
-        let (mut lines, mut notes) = Self::select_checked_log_lines(loaded.lines, &params)?;
+        let (mut lines, mut notes) = Self::select_checked_log_lines(rows, &params)?;
         if params.head_lines.is_some() || params.tail_lines.is_some() {
             let head = params.head_lines.unwrap_or(0);
             let tail = params.tail_lines.unwrap_or(0);
@@ -39,6 +36,21 @@ impl BashServer {
                 lines.drain(head..lines.len() - tail);
             }
         }
+        let lines = lines
+            .into_iter()
+            .map(|(number, bytes)| {
+                let row =
+                    std::str::from_utf8(&bytes).map_err(|error| invalid_text(&path, error))?;
+                Ok((
+                    number,
+                    if script {
+                        row.to_owned()
+                    } else {
+                        sanitize_output_text(row)
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, ErrorData>>()?;
         let rows = lines
             .iter()
             .map(|(n, l)| log_line(*n, l, params.line_numbers.unwrap_or(!script)));
@@ -77,4 +89,55 @@ impl BashServer {
             ContentBlock::text(summary).with_audience(vec![Role::User]),
         ]))
     }
+}
+
+/// Grep membership needs a valid entire source; positional selection can keep
+/// raw rows until the final window is known. LF and CRLF match `str::lines`.
+fn strict_rows(
+    path: PathBuf,
+    content: &[u8],
+    params: &ReadExecLogParams,
+    script: bool,
+) -> Result<super::log_read::LoadedLog<Vec<u8>>, ErrorData> {
+    let (lines, notices) = if params.grep.is_some() || std::str::from_utf8(content).is_ok() {
+        let text = std::str::from_utf8(content).map_err(|error| invalid_text(&path, error))?;
+        let text = if script {
+            text.to_owned()
+        } else {
+            sanitize_output_text(text)
+        };
+        let loaded = BashServer::filter_log_lines(path.clone(), &text, params)?;
+        (
+            loaded
+                .lines
+                .into_iter()
+                .map(|(n, row)| (n, row.into_bytes()))
+                .collect(),
+            loaded.notices,
+        )
+    } else {
+        let lines = super::text_integrity::byte_rows(content)
+            .enumerate()
+            .map(|(index, row)| {
+                let row = row
+                    .strip_suffix(b"\n")
+                    .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                    .unwrap_or(row);
+                (index + 1, row.to_vec())
+            })
+            .collect();
+        (lines, Vec::new())
+    };
+    Ok(super::log_read::LoadedLog {
+        path,
+        lines,
+        notices,
+    })
+}
+
+fn invalid_text(path: &std::path::Path, error: std::str::Utf8Error) -> ErrorData {
+    super::internal_error(format!(
+        "cannot read complete retained log '{}': selected text contains invalid UTF-8: {error}",
+        path.display()
+    ))
 }

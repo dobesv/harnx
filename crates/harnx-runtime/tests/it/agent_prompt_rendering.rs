@@ -58,6 +58,12 @@ fn workspace_root() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+fn contains_prompt_text(prompt: &str, expected: &str) -> bool {
+    prompt
+        .replace("\r\n", "\n")
+        .contains(&expected.replace("\r\n", "\n"))
+}
+
 /// Load an agent, resolve its variables, and render the prompt with tools.
 fn render_agent_prompt(qualified_name: &str, tools: &[ToolDeclaration]) -> Result<String, String> {
     let agent_path = Config::agent_file(qualified_name);
@@ -635,6 +641,22 @@ fn clio_prompt_checks_for_an_existing_pull_request_after_push() {
     );
 }
 
+#[test]
+fn prompt_text_matching_accepts_lf_and_crlf_without_false_positives() {
+    const REQUIRED: &str = "List bodies\nare first-line previews, not full records";
+
+    let lf_prompt = REQUIRED.to_owned();
+    let crlf_prompt = REQUIRED.replace('\n', "\r\n");
+    for prompt in [&lf_prompt, &crlf_prompt] {
+        assert!(contains_prompt_text(prompt, REQUIRED));
+    }
+
+    let missing_text = REQUIRED
+        .replace("not full records", "different records")
+        .replace('\n', "\r\n");
+    assert!(!contains_prompt_text(&missing_text, REQUIRED));
+}
+
 /// Check Clio's publisher binding and delivery fields after resolving its prompt.
 #[test]
 fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
@@ -693,7 +715,13 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
             "Clio publication instructions must use `{required}` for complete records"
         );
     }
-    assert!(prompt.contains("List bodies\nare first-line previews, not full records"));
+    assert!(
+        contains_prompt_text(
+            &prompt,
+            "List bodies\nare first-line previews, not full records"
+        ),
+        "Clio prompt must identify list bodies as previews, not complete records"
+    );
     assert!(prompt.contains("on_overflow: \"error\""));
     assert!(prompt.contains("instead of publishing incomplete content"));
 

@@ -78,9 +78,24 @@ select content before checking for overflow. Command reports must fit their full
 serialized byte budget; strict log reads check selected text. Failure retains
 command status, exit code and an execution ID for `read_exec_log` recovery.
 Output failure doesn't undo execution: inspect status and logs rather than
-blindly rerunning a command with side effects. Known unreadable or lossy captures
-fail instead of reporting complete output. Running processes are assessed against
-available logs, not future output. Fixed-policy templates and JSONL are unchanged.
+blindly rerunning a command with side effects. Unreadable or incomplete captures
+fail instead of reporting complete output. For fully captured streams, positional
+windows validate UTF-8 in selected rows; malformed bytes in excluded rows don't
+invalidate a clean selection. Full reads and grep-dependent selections require
+valid UTF-8 throughout the source, even with an empty requested window. Running
+processes are assessed against available logs, not future output.
+Strict retained-stream reads have an independent
+4 MiB input ceiling per stream, enforced while reading even if a log grows.
+Exceeding this ceiling fails before selection; `max_output_bytes` cannot raise it.
+For larger sources, use ordinary `read_exec_log` paging (`on_overflow: head_tail`
+with `offset`/`limit`) or process the retained file externally. Ordinary paging
+is not a complete-or-error read and can still load the whole source.
+
+While running, strict script `wait`/`status` results include `available_stdout`
+and `available_stderr` with the selected retained text at read time. They keep
+`status: running`, stop reason and log paths, without an `exit_code`. Shell
+output remains status JSON, not finished-command stdout/stderr. Non-strict
+running script results remain status-only. Fixed-policy templates and JSONL are unchanged.
 See [shared semantics and native/MCP boundaries](../harnx-structure/README.md#explicit-complete-or-error-reads).
 
 ## Output in `bash` scripts

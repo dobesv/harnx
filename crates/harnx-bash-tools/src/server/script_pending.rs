@@ -161,10 +161,48 @@ impl BashServer {
     }
 }
 
+/// Strict pending reports carry the selected available streams without using
+/// `stdout`/`stderr`, which would change the shell's running-status mapping.
+pub(super) async fn strict_running_result(
+    mut result: CallToolResult,
+    ctx: &ScriptStateCtx<'_>,
+) -> CallToolResult {
+    let (stdout, stderr, loss) = load_script_streams(ctx).await;
+    if let Some(fields) = result.structured_content.as_mut() {
+        fields["available_stdout"] = json!(stdout);
+        fields["available_stderr"] = json!(stderr);
+        fields["notes"] =
+            json!(["selected retained streams available at read time; process still running"]);
+    }
+    super::overflow::enforce(
+        result,
+        ctx.max_output_bytes
+            .unwrap_or(TruncateOpts::default().max_output_bytes),
+        super::overflow::DeliveryState {
+            status: "running",
+            exit_code: None,
+            execution_id: ctx.execution_id,
+        },
+        loss.as_deref(),
+    )
+}
+
 async fn load_script_streams(ctx: &ScriptStateCtx<'_>) -> (String, String, Option<String>) {
     if ctx.strict {
-        let out = tokio::fs::read_to_string(&ctx.entry.stdout_log_path).await;
-        let err = tokio::fs::read_to_string(&ctx.entry.stderr_log_path).await;
+        let out = super::retained_stream::read_command_source(
+            &ctx.entry.stdout_log_path,
+            ctx.head_lines,
+            ctx.tail_lines,
+            ctx.grep.is_some(),
+        )
+        .await;
+        let err = super::retained_stream::read_command_source(
+            &ctx.entry.stderr_log_path,
+            ctx.head_lines,
+            ctx.tail_lines,
+            ctx.grep.is_some(),
+        )
+        .await;
         let mut loss = out
             .as_ref()
             .err()

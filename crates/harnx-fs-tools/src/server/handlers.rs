@@ -5,7 +5,7 @@ use harnx_toolset_server::content::WithAudience;
 use super::mutation_result::Report;
 use super::*;
 
-type ReadLinesPage<'a> = (Vec<(usize, &'a str)>, usize, usize);
+type ReadLinesPage<T> = (Vec<(usize, T)>, usize, usize);
 
 /// One text for the `rollback_file` tool wherever the filesystem server
 /// advertises it (toolset and `--mcp-stdio` back-compat list). The bash
@@ -132,11 +132,11 @@ impl FsServer {
             .await
     }
 
-    pub(super) fn paginate_read_lines<'a>(
+    pub(super) fn paginate_read_lines<T: Clone>(
         params: &ReadFileParams,
-        mut numbered_lines: Vec<(usize, &'a str)>,
+        mut numbered_lines: Vec<(usize, T)>,
         notices: &mut Vec<String>,
-    ) -> Result<ReadLinesPage<'a>, ErrorData> {
+    ) -> Result<ReadLinesPage<T>, ErrorData> {
         let total_matching_lines = numbered_lines.len();
 
         // `offset` is 1-indexed. Reject an explicit 0 rather than silently

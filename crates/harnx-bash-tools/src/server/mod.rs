@@ -1,5 +1,7 @@
+mod retained_stream;
 mod strict_log;
 mod strict_output;
+mod text_integrity;
 use harnx_core::execution_context::{
     ExecutionContextObservation, ToolObservationProvenance, EXECUTION_CONTEXT_NAMESPACE,
 };

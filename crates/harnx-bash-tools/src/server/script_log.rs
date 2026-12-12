@@ -50,9 +50,14 @@ impl BashServer {
         }
         let path = self.open_log(&params).await?;
         if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
-            let content = tokio::fs::read_to_string(&path)
+            let content = super::retained_stream::read_bytes(&path)
                 .await
-                .map_err(|e| internal_error(format!("cannot read complete retained log: {e}")))?;
+                .map_err(|e| {
+                    internal_error(format!(
+                        "cannot read complete retained log '{}': {e}",
+                        path.display()
+                    ))
+                })?;
             return Self::strict_log_result(path, content, params, true);
         }
         let content = read_log(&path).await?;

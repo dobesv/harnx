@@ -71,6 +71,7 @@ pub(super) fn finish(
     budget: usize,
     outcome: &super::RunOutcome,
     id: &str,
+    opts: &TruncateOpts,
 ) -> CallToolResult {
     let ended = super::script_result::ended(outcome.kind, outcome.status);
     enforce(
@@ -82,7 +83,11 @@ pub(super) fn finish(
             execution_id: id,
         },
         outcome
-            .decode_loss
+            .utf8_integrity
+            .iter()
+            .any(|integrity| {
+                !integrity.window_is_valid(Some(opts.head_lines), Some(opts.tail_lines))
+            })
             .then_some("captured text contains invalid UTF-8; raw bytes remain in logs"),
     )
 }
@@ -97,4 +102,27 @@ pub(super) fn line_cap_notes(
     } else {
         harnx_toolset::line_cap_notes(head, tail)
     }
+}
+
+/// Reduce only sources with excluded malformed rows before model sanitization.
+/// Otherwise erasing an unterminated final row could move the later tail window.
+/// Valid sources keep their existing sanitization and selection order.
+pub(super) fn model_sources<'a>(
+    outcome: &'a super::RunOutcome,
+    params: &super::ExecPipelineParams<'_>,
+) -> [std::borrow::Cow<'a, str>; 2] {
+    [0, 1].map(|index| {
+        let source = [&outcome.stdout_str, &outcome.stderr_str][index];
+        let integrity = &outcome.utf8_integrity[index];
+        if params.overflow == OverflowMode::Error && !integrity.source_is_valid() {
+            overflow::line_window(
+                source,
+                Some(params.truncate_opts.head_lines),
+                Some(params.truncate_opts.tail_lines),
+            )
+            .into()
+        } else {
+            std::borrow::Cow::Borrowed(source.as_str())
+        }
+    })
 }

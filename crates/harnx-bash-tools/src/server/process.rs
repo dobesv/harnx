@@ -436,8 +436,8 @@ impl BashServer {
             options.tail_lines,
             options.max_output_bytes,
         );
-        let stdout_read = tokio::fs::read_to_string(&entry.stdout_log_path).await;
-        let stderr_read = tokio::fs::read_to_string(&entry.stderr_log_path).await;
+        let stdout_read = read_wait_source(&entry.stdout_log_path, options, grep_regex).await;
+        let stderr_read = read_wait_source(&entry.stderr_log_path, options, grep_regex).await;
         let mut loss = stdout_read
             .as_ref()
             .err()
@@ -588,20 +588,14 @@ impl BashServer {
                 .await
             }
             None => {
-                let result =
-                    Self::script_running_result(execution_id, entry, waited, ctx.line_cap_notes);
+                let result = Self::script_running_result(
+                    execution_id,
+                    entry,
+                    waited,
+                    ctx.line_cap_notes.clone(),
+                );
                 if ctx.strict {
-                    super::overflow::enforce(
-                        result,
-                        ctx.max_output_bytes
-                            .unwrap_or(TruncateOpts::default().max_output_bytes),
-                        super::overflow::DeliveryState {
-                            status: "running",
-                            exit_code: None,
-                            execution_id,
-                        },
-                        None,
-                    )
+                    super::script_pending::strict_running_result(result, &ctx).await
                 } else {
                     result
                 }
@@ -849,5 +843,23 @@ pub(crate) fn format_elapsed(elapsed: std::time::Duration) -> String {
         format!("{minutes}m{seconds:02}s")
     } else {
         format!("{seconds}s")
+    }
+}
+
+async fn read_wait_source(
+    path: &Path,
+    options: &WaitOptions,
+    grep: Option<&Regex>,
+) -> std::io::Result<String> {
+    if options.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+        super::retained_stream::read_command_source(
+            path,
+            options.head_lines,
+            options.tail_lines,
+            grep.is_some(),
+        )
+        .await
+    } else {
+        tokio::fs::read_to_string(path).await
     }
 }

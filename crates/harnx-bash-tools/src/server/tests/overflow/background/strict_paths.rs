@@ -70,6 +70,7 @@ mod helpers {
 
 use helpers::{call, finished, text};
 
+mod available;
 mod grep;
 mod integrity;
 mod pending;

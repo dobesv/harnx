@@ -152,3 +152,5 @@ async fn error_mode_grep_rejects_compile_and_evaluation_errors_in_both_styles() 
         }
     }
 }
+
+mod selected_integrity;

@@ -5,12 +5,12 @@ use super::*;
 use harnx_toolset_server::content::WithAudience;
 
 impl BashServer {
-    pub(crate) fn select_log_lines(
-        line_matches: Vec<(usize, String)>,
+    pub(crate) fn select_log_lines<T: Clone>(
+        line_matches: Vec<(usize, T)>,
         offset: Option<usize>,
         limit: usize,
         tail: Option<usize>,
-    ) -> (Vec<(usize, String)>, Vec<String>) {
+    ) -> (Vec<(usize, T)>, Vec<String>) {
         let total_lines = line_matches.len();
         let mut notices = Vec::new();
         let selected = if let Some(tail_n) = tail {
@@ -76,10 +76,18 @@ impl BashServer {
             return self.structural_log(params, false).await;
         }
         let path = self.open_log(&params).await?;
-        let raw_content = Self::read_log_content(&path).await?;
         if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
-            return Self::strict_log_result(path, raw_content, params, false);
+            let content = super::retained_stream::read_bytes(&path)
+                .await
+                .map_err(|err| {
+                    internal_error(format!(
+                        "cannot read complete retained log '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+            return Self::strict_log_result(path, content, params, false);
         }
+        let raw_content = Self::read_log_content(&path).await?;
         if let Some(result) = super::structural_log::overflow_read(&raw_content, &params).await? {
             return Ok(result);
         }
