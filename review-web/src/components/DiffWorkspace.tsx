@@ -862,6 +862,7 @@ function NewCommentForm({
 }: NewCommentFormProps) {
   const handleFormSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (busy) return;
     await onSubmit();
   };
 

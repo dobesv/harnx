@@ -70,6 +70,32 @@ The most recent 1,024 evicted execution IDs report that the process finished and
 longer tracked. Older evicted IDs return the same error as unknown IDs. Eviction does
 not delete log files; `read_exec_log` can still read them.
 
+## Capture storage privacy
+
+`exec`, `spawn` and command templates always capture stdout and stderr for later
+inspection. Omitting log hints only changes result presentation; it does not
+prevent storage. Captures can contain private review bodies, identities, quoted
+source and replies, as well as other command output.
+
+On Unix, new server log directories and per-execution directories are created
+with mode `0700` before either stream file is opened. The per-execution directory
+blocks traversal by unrelated local users even when its parent is searchable
+and the process uses an ordinary `022` umask. Output, log paths, retention and
+`read_exec_log` behavior are unchanged. This does not isolate processes running
+as the same UID or privileged administrators.
+
+Use a trusted temporary directory: a service-owned private directory or a shared
+sticky directory such as `/tmp`. Do not let unrelated users replace entries in
+its non-sticky ancestors. On non-Unix systems, provision owner-only inheritable
+filesystem ACLs on the server's temporary directory **before startup**, so new
+capture directories and files are private from creation. Filesystems with native
+or extended ACLs must provide equivalent protection; the server does not attest
+ACL grants. Restrictive process umask alone is not the deployment contract.
+
+Existing captures are not migrated or chmodded by this change. Retire previously
+readable logs according to your data-retention policy; restarting the server does
+not revoke access to copies or already-open file descriptors.
+
 ## Output in `bash` scripts
 
 Inside a `bash` tool script, `bash_exec` and the command templates behave like `bash -c`. The command's stdout goes to the script's stdout, its stderr to the script's stderr, and the script sees the command's exit status. A direct call is unchanged: it returns the model-facing report.

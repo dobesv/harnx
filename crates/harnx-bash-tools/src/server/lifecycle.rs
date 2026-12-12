@@ -3,6 +3,9 @@
 use super::*;
 use anyhow::Context as _;
 
+#[cfg(unix)]
+const PRIVATE_CAPTURE_DIR_MODE: u32 = 0o700;
+
 fn register_tool_templates(
     tool_templates: Vec<ToolTemplate>,
 ) -> anyhow::Result<BTreeMap<String, RegisteredToolTemplate>> {
@@ -213,19 +216,30 @@ impl BashServer {
             })?;
         }
 
-        tokio::fs::create_dir_all(&self.inner.log_dir)
-            .await
-            .map_err(|err| {
-                internal_error(format!(
-                    "failed to create log directory '{}': {err}",
-                    self.inner.log_dir.display()
-                ))
-            })
+        let mut directory = tokio::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        directory.mode(PRIVATE_CAPTURE_DIR_MODE);
+        directory.create(&self.inner.log_dir).await.map_err(|err| {
+            internal_error(format!(
+                "failed to create log directory '{}': {err}",
+                self.inner.log_dir.display()
+            ))
+        })
     }
 
     pub(crate) fn next_exec_dir(&self) -> Result<tempfile::TempDir, ErrorData> {
-        tempfile::Builder::new()
-            .prefix("exec-")
+        let mut directory = tempfile::Builder::new();
+        directory.prefix("exec-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Captures can contain authenticated private data even when a
+            // template omits log hints. Establish the traversal barrier at
+            // mkdir, before opening either stream, not with a later chmod.
+            directory.permissions(std::fs::Permissions::from_mode(PRIVATE_CAPTURE_DIR_MODE));
+        }
+        directory
             .tempdir_in(&self.inner.log_dir)
             .map_err(|err| internal_error(format!("failed to create exec directory: {err}")))
     }

@@ -111,11 +111,13 @@ export function CommentThread({
 
   const handleEditSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (editBusy) return;
     await onSaveEdit(comment);
   };
 
   const handleReplySubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (replyBusy) return;
     await onSubmitReply(comment);
   };
 

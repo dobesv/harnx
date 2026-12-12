@@ -75,6 +75,9 @@ export function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authBanner, setAuthBanner] = useState<FormErrorState | null>(null);
+  const [csrfChecking, setCsrfChecking] = useState(false);
+  const [sessionRefreshError, setSessionRefreshError] = useState<FormErrorState | null>(null);
+  const [compareRefreshNonce, setCompareRefreshNonce] = useState(0);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
   const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
@@ -163,6 +166,8 @@ export function App() {
   const reviewGenRef = useRef<string | null>(null);
   const reviewTargetRef = useRef<ReviewTarget | null>(null);
   const reviewCommentsRef = useRef<ReviewComment[]>([]);
+  const scopedDraftsRef = useRef<Record<string, Record<string, string>>>({});
+  const scopedEditBaselinesRef = useRef<Record<string, Record<string, EditBaseline>>>({});
   const viewedRevisionRef = useRef<number | null>(null);
   const viewedGenRef = useRef<string | null>(null);
   const viewedTargetRef = useRef<ReviewTarget | null>(null);
@@ -170,6 +175,7 @@ export function App() {
   const initializedGenRef = useRef<string | null>(null);
   const fileAbortRef = useRef<AbortController | null>(null);
   const contextEpochRef = useRef(0);
+  const authCheckSeqRef = useRef(0);
   const epochControllerRef = useRef<AbortController>(new AbortController());
   const refetchInFlightEpochRef = useRef<number | null>(null);
   const refetchQueuedEpochRef = useRef<number | null>(null);
@@ -257,13 +263,41 @@ export function App() {
     viewedOpSeqRef.current = {};
   }, []);
 
+  const updateScopedDrafts = useCallback(
+    (
+      updater: (
+        prev: Record<string, Record<string, string>>,
+      ) => Record<string, Record<string, string>>,
+    ) => {
+      const next = updater(scopedDraftsRef.current);
+      scopedDraftsRef.current = next;
+      setScopedDrafts(next);
+    },
+    [],
+  );
+
+  const updateScopedEditBaselines = useCallback(
+    (
+      updater: (
+        prev: Record<string, Record<string, EditBaseline>>,
+      ) => Record<string, Record<string, EditBaseline>>,
+    ) => {
+      const next = updater(scopedEditBaselinesRef.current);
+      scopedEditBaselinesRef.current = next;
+      setScopedEditBaselines(next);
+    },
+    [],
+  );
+
   const clearAllDrafts = useCallback(() => {
     preservedActorIdRef.current = null;
     setPreservedActorId(null);
+    scopedDraftsRef.current = {};
     setScopedDrafts({});
     setScopedOpenFileComposers({});
     setScopedLineComposers({});
     setScopedOpenEdits({});
+    scopedEditBaselinesRef.current = {};
     setScopedEditBaselines({});
     setScopedOpenReplies({});
     setScopedCreateErrors({});
@@ -473,6 +507,7 @@ export function App() {
 
   const handleUnauthorized = useCallback(
     (code: string, message: string) => {
+      authCheckSeqRef.current += 1;
       const activeActorId = sessionRef.current?.actor.github_user_id ?? null;
       if (activeActorId !== null) {
         preservedActorIdRef.current = activeActorId;
@@ -482,6 +517,8 @@ export function App() {
       clearProtectedPayloads();
       client?.setCsrfToken(null);
       updateSession(null);
+      setCsrfChecking(false);
+      setSessionRefreshError(null);
       setLogoutError(null);
       setAuthBanner({ code, message });
     },
@@ -490,13 +527,107 @@ export function App() {
 
   const handleForbidden = useCallback(
     (code: string, message: string) => {
+      authCheckSeqRef.current += 1;
       bumpContextEpoch();
       clearProtectedPayloads();
       clearAllDrafts();
+      setCsrfChecking(false);
+      setSessionRefreshError(null);
+      setAuthBanner(null);
       setAccessDenied({ code, message });
     },
     [bumpContextEpoch, clearProtectedPayloads, clearAllDrafts],
   );
+
+  const handleCsrfRejected = useCallback(async () => {
+    if (!client) return;
+    const seq = ++authCheckSeqRef.current;
+    const priorActorId =
+      sessionRef.current?.actor.github_user_id ?? preservedActorIdRef.current ?? null;
+    if (priorActorId !== null) {
+      preservedActorIdRef.current = priorActorId;
+      setPreservedActorId(priorActorId);
+    }
+    bumpContextEpoch();
+    clearProtectedPayloads();
+    client.setCsrfToken(null);
+    updateSession(null);
+    setLogoutError(null);
+    setSessionRefreshError(null);
+    setAuthBanner(null);
+    setCsrfChecking(true);
+
+    try {
+      const fresh = await client.getSession();
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+
+      if (fresh) {
+        if (priorActorId !== null && fresh.actor.github_user_id === priorActorId) {
+          preservedActorIdRef.current = null;
+          setPreservedActorId(null);
+          setLogoutError(null);
+          setAccessDenied(null);
+          setSessionRefreshError(null);
+          client.setCsrfToken(fresh.csrf_token);
+          updateSession(fresh);
+          setCompareRefreshNonce((n) => n + 1);
+          setAuthBanner({
+            code: 'csrf_refreshed',
+            message:
+              'Your session security token was refreshed from another tab. Your unsaved edits were preserved — please retry your last action.',
+          });
+        } else {
+          clearAllDrafts();
+          setLogoutError(null);
+          setAccessDenied(null);
+          setSessionRefreshError(null);
+          client.setCsrfToken(fresh.csrf_token);
+          updateSession(fresh);
+          setCompareRefreshNonce((n) => n + 1);
+          setAuthBanner({
+            code: 'session_changed',
+            message:
+              'Signed-in GitHub account changed; cleared previous session state and drafts.',
+          });
+        }
+      } else {
+        setSessionRefreshError(null);
+        setAuthBanner({
+          code: 'authentication_required',
+          message:
+            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
+        });
+      }
+    } catch (error) {
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+      if (
+        isApiError(error) &&
+        ((error.status === 403 && error.code !== 'csrf_rejected') ||
+          (error.status === 404 && error.code === 'ref_unavailable'))
+      ) {
+        handleForbidden(error.code, error.message);
+        return;
+      }
+      const formatted: FormErrorState = isApiError(error)
+        ? { code: error.code, message: error.message }
+        : {
+            code: 'network_error',
+            message:
+              error instanceof Error ? error.message : 'Failed to verify GitHub session.',
+          };
+      setSessionRefreshError(formatted);
+      setAuthBanner(null);
+    }
+  }, [
+    client,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    updateSession,
+    clearAllDrafts,
+    handleForbidden,
+  ]);
 
   const handleApiFailure = useCallback(
     (error: unknown): FormErrorState => {
@@ -506,6 +637,8 @@ export function App() {
             error.code,
             'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
           );
+        } else if (error.status === 403 && error.code === 'csrf_rejected') {
+          void handleCsrfRejected();
         } else if (
           error.status === 403 ||
           (error.status === 404 && error.code === 'ref_unavailable')
@@ -519,7 +652,7 @@ export function App() {
         message: error instanceof Error ? error.message : 'Request failed.',
       };
     },
-    [handleUnauthorized, handleForbidden],
+    [handleUnauthorized, handleCsrfRejected, handleForbidden],
   );
 
   const loadComparison = useCallback(
@@ -693,6 +826,7 @@ export function App() {
     client,
     sessionActorId,
     hasLogoutError,
+    compareRefreshNonce,
     route,
     bumpContextEpoch,
     loadComparison,
@@ -1030,6 +1164,9 @@ export function App() {
 
   const handleLogout = useCallback(async () => {
     if (!client || logoutBusy) return;
+    authCheckSeqRef.current += 1;
+    setCsrfChecking(false);
+    setSessionRefreshError(null);
     bumpContextEpoch();
     clearProtectedPayloads();
     clearAllDrafts();
@@ -1088,21 +1225,37 @@ export function App() {
 
   const handleResumeSession = useCallback(async () => {
     if (!client) return;
+    const seq = ++authCheckSeqRef.current;
+    setSessionRefreshError(null);
     try {
       const fresh = await client.getSession();
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
       if (fresh) {
         const priorActorId =
           preservedActorIdRef.current ?? sessionRef.current?.actor.github_user_id ?? null;
-        if (priorActorId !== null && priorActorId !== fresh.actor.github_user_id) {
+        if (priorActorId === null || priorActorId !== fresh.actor.github_user_id) {
           clearAllDrafts();
+          if (priorActorId !== null) {
+            setAuthBanner({
+              code: 'session_changed',
+              message:
+                'Signed-in GitHub account changed; cleared previous session state and drafts.',
+            });
+          } else {
+            setAuthBanner(null);
+          }
         } else {
           preservedActorIdRef.current = null;
           setPreservedActorId(null);
+          setAuthBanner(null);
         }
         setLogoutError(null);
         setAccessDenied(null);
-        setAuthBanner(null);
+        setSessionRefreshError(null);
+        client.setCsrfToken(fresh.csrf_token);
         updateSession(fresh);
+        setCompareRefreshNonce((n) => n + 1);
       } else {
         setAuthBanner({
           code: 'authentication_required',
@@ -1110,9 +1263,27 @@ export function App() {
         });
       }
     } catch (error) {
-      handleApiFailure(error);
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+      if (
+        isApiError(error) &&
+        ((error.status === 403 && error.code !== 'csrf_rejected') ||
+          (error.status === 404 && error.code === 'ref_unavailable'))
+      ) {
+        handleForbidden(error.code, error.message);
+        return;
+      }
+      const formatted: FormErrorState = isApiError(error)
+        ? { code: error.code, message: error.message }
+        : {
+            code: 'network_error',
+            message:
+              error instanceof Error ? error.message : 'Failed to verify GitHub session.',
+          };
+      setSessionRefreshError(formatted);
+      setAuthBanner(null);
     }
-  }, [client, clearAllDrafts, updateSession, handleApiFailure]);
+  }, [client, clearAllDrafts, updateSession, handleForbidden]);
 
   const drafts = useMemo(
     () => ({
@@ -1179,7 +1350,7 @@ export function App() {
           ? reviewScopeKey
           : compareScopeKey;
       if (!targetScope) return;
-      setScopedDrafts((prev) => ({
+      updateScopedDrafts((prev) => ({
         ...prev,
         [targetScope]: {
           ...prev[targetScope],
@@ -1187,7 +1358,7 @@ export function App() {
         },
       }));
     },
-    [reviewScopeKey, compareScopeKey],
+    [reviewScopeKey, compareScopeKey, updateScopedDrafts],
   );
 
   const handleCreateComment = useCallback(
@@ -1207,7 +1378,7 @@ export function App() {
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
       const capturedScope = compareScopeKey;
-      const body = scopedDrafts[capturedScope]?.[draftKey] ?? '';
+      const body = scopedDraftsRef.current[capturedScope]?.[draftKey] ?? '';
       if (!body.trim()) return;
 
       setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: true }));
@@ -1257,24 +1428,41 @@ export function App() {
           }
           return next;
         });
-        setScopedDrafts((prev) => {
-          const scopeBucket = prev[capturedScope];
-          if (!scopeBucket || !(draftKey in scopeBucket)) return prev;
-          const nextBucket = { ...scopeBucket };
-          delete nextBucket[draftKey];
-          return { ...prev, [capturedScope]: nextBucket };
-        });
-        if (lines === null) {
-          const fk = fileKey(file);
-          setScopedOpenFileComposers((prev) => ({
-            ...prev,
-            [capturedScope]: {
-              ...prev[capturedScope],
-              [fk]: false,
-            },
-          }));
-        } else {
-          setScopedLineComposers((prev) => ({ ...prev, [capturedScope]: null }));
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[draftKey];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (!hasNewerDraft) {
+          updateScopedDrafts((prev) => {
+            const scopeBucket = prev[capturedScope];
+            if (!scopeBucket || !(draftKey in scopeBucket)) return prev;
+            const nextBucket = { ...scopeBucket };
+            delete nextBucket[draftKey];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+          if (lines === null) {
+            const fk = fileKey(file);
+            setScopedOpenFileComposers((prev) => ({
+              ...prev,
+              [capturedScope]: {
+                ...prev[capturedScope],
+                [fk]: false,
+              },
+            }));
+          } else {
+            const fk = fileKey(file);
+            setScopedLineComposers((prev) => {
+              const current = prev[capturedScope];
+              if (
+                !current ||
+                current.fileKey !== fk ||
+                current.side !== lines.side ||
+                current.start !== lines.start ||
+                current.end !== lines.end
+              ) {
+                return prev;
+              }
+              return { ...prev, [capturedScope]: null };
+            });
+          }
         }
         setSubmitConflict(null);
       } catch (error) {
@@ -1303,7 +1491,7 @@ export function App() {
       target,
       generation,
       compareScopeKey,
-      scopedDrafts,
+      updateScopedDrafts,
       isCurrentEpoch,
       handleApiFailure,
       applyReviewState,
@@ -1315,14 +1503,14 @@ export function App() {
       if (!reviewScopeKey) return;
       const scope = reviewScopeKey;
       const key = `edit:${comment.id}`;
-      setScopedDrafts((prev) => ({
+      updateScopedDrafts((prev) => ({
         ...prev,
         [scope]: {
           ...prev[scope],
           [key]: prev[scope]?.[key] ?? comment.body,
         },
       }));
-      setScopedEditBaselines((prev) => {
+      updateScopedEditBaselines((prev) => {
         if (prev[scope]?.[comment.id]) {
           return prev;
         }
@@ -1352,7 +1540,7 @@ export function App() {
         return { ...prev, [scope]: nextBucket };
       });
     },
-    [reviewScopeKey],
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
   );
 
   const handleSaveEdit = useCallback(
@@ -1365,9 +1553,9 @@ export function App() {
       const capturedActorId = activeSession.actor.github_user_id;
       const capturedScope = reviewScopeKey;
       const key = `edit:${comment.id}`;
-      const body = scopedDrafts[capturedScope]?.[key] ?? comment.body;
+      const body = scopedDraftsRef.current[capturedScope]?.[key] ?? comment.body;
       const expectedContentVersion =
-        scopedEditBaselines[capturedScope]?.[comment.id]?.contentVersion ??
+        scopedEditBaselinesRef.current[capturedScope]?.[comment.id]?.contentVersion ??
         comment.content_version;
 
       setEditBusyIds((prev) => ({ ...prev, [comment.id]: true }));
@@ -1393,27 +1581,49 @@ export function App() {
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
         applyReviewState(nextReview, capturedActorId);
-        setScopedOpenEdits((prev) => ({
-          ...prev,
-          [capturedScope]: {
-            ...prev[capturedScope],
-            [comment.id]: false,
-          },
-        }));
-        setScopedDrafts((prev) => {
-          const bucket = prev[capturedScope];
-          if (!bucket || !(key in bucket)) return prev;
-          const nextBucket = { ...bucket };
-          delete nextBucket[key];
-          return { ...prev, [capturedScope]: nextBucket };
-        });
-        setScopedEditBaselines((prev) => {
-          const bucket = prev[capturedScope];
-          if (!bucket || !(comment.id in bucket)) return prev;
-          const nextBucket = { ...bucket };
-          delete nextBucket[comment.id];
-          return { ...prev, [capturedScope]: nextBucket };
-        });
+        const savedComment = nextReview.review.comments.find((c) => c.id === comment.id);
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[key];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (hasNewerDraft) {
+          const nextBaseline: EditBaseline = savedComment
+            ? {
+                contentVersion: savedComment.content_version,
+                body: savedComment.body,
+              }
+            : {
+                contentVersion: expectedContentVersion + 1,
+                body,
+              };
+          updateScopedEditBaselines((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: nextBaseline,
+            },
+          }));
+        } else {
+          setScopedOpenEdits((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: false,
+            },
+          }));
+          updateScopedDrafts((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(key in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[key];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+          updateScopedEditBaselines((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(comment.id in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[comment.id];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+        }
         setSubmitConflict(null);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -1446,8 +1656,8 @@ export function App() {
       target,
       generation,
       reviewScopeKey,
-      scopedDrafts,
-      scopedEditBaselines,
+      updateScopedDrafts,
+      updateScopedEditBaselines,
       isCurrentEpoch,
       handleApiFailure,
       applyReviewState,
@@ -1460,7 +1670,7 @@ export function App() {
       if (!reviewScopeKey) return;
       const scope = reviewScopeKey;
       const key = `edit:${comment.id}`;
-      setScopedEditBaselines((prev) => ({
+      updateScopedEditBaselines((prev) => ({
         ...prev,
         [scope]: {
           ...prev[scope],
@@ -1471,7 +1681,7 @@ export function App() {
         },
       }));
       if (mode === 'use-latest') {
-        setScopedDrafts((prev) => ({
+        updateScopedDrafts((prev) => ({
           ...prev,
           [scope]: {
             ...prev[scope],
@@ -1487,7 +1697,7 @@ export function App() {
         return { ...prev, [scope]: nextBucket };
       });
     },
-    [reviewScopeKey],
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
   );
 
   const handleCancelEdit = useCallback(
@@ -1508,7 +1718,7 @@ export function App() {
         delete nextBucket[commentId];
         return { ...prev, [scope]: nextBucket };
       });
-      setScopedDrafts((prev) => {
+      updateScopedDrafts((prev) => {
         const bucket = prev[scope];
         const key = `edit:${commentId}`;
         if (!bucket || !(key in bucket)) return prev;
@@ -1516,7 +1726,7 @@ export function App() {
         delete nextBucket[key];
         return { ...prev, [scope]: nextBucket };
       });
-      setScopedEditBaselines((prev) => {
+      updateScopedEditBaselines((prev) => {
         const bucket = prev[scope];
         if (!bucket || !(commentId in bucket)) return prev;
         const nextBucket = { ...bucket };
@@ -1524,7 +1734,7 @@ export function App() {
         return { ...prev, [scope]: nextBucket };
       });
     },
-    [reviewScopeKey],
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
   );
 
   const handleDeleteComment = useCallback(
@@ -1631,7 +1841,7 @@ export function App() {
       const capturedActorId = activeSession.actor.github_user_id;
       const capturedScope = reviewScopeKey;
       const key = `reply:${comment.id}`;
-      const body = scopedDrafts[capturedScope]?.[key] ?? '';
+      const body = scopedDraftsRef.current[capturedScope]?.[key] ?? '';
       if (!body.trim()) return;
 
       setReplyBusyIds((prev) => ({ ...prev, [comment.id]: true }));
@@ -1657,20 +1867,24 @@ export function App() {
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
         applyReviewState(nextReview, capturedActorId);
-        setScopedOpenReplies((prev) => ({
-          ...prev,
-          [capturedScope]: {
-            ...prev[capturedScope],
-            [comment.id]: false,
-          },
-        }));
-        setScopedDrafts((prev) => {
-          const bucket = prev[capturedScope];
-          if (!bucket || !(key in bucket)) return prev;
-          const nextBucket = { ...bucket };
-          delete nextBucket[key];
-          return { ...prev, [capturedScope]: nextBucket };
-        });
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[key];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (!hasNewerDraft) {
+          setScopedOpenReplies((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: false,
+            },
+          }));
+          updateScopedDrafts((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(key in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[key];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+        }
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
@@ -1702,7 +1916,7 @@ export function App() {
       target,
       generation,
       reviewScopeKey,
-      scopedDrafts,
+      updateScopedDrafts,
       isCurrentEpoch,
       handleApiFailure,
       applyReviewState,
@@ -1728,7 +1942,7 @@ export function App() {
         delete nextBucket[commentId];
         return { ...prev, [scope]: nextBucket };
       });
-      setScopedDrafts((prev) => {
+      updateScopedDrafts((prev) => {
         const bucket = prev[scope];
         const key = `reply:${commentId}`;
         if (!bucket || !(key in bucket)) return prev;
@@ -1737,7 +1951,7 @@ export function App() {
         return { ...prev, [scope]: nextBucket };
       });
     },
-    [reviewScopeKey],
+    [reviewScopeKey, updateScopedDrafts],
   );
 
   const handleToggleComplete = useCallback(
@@ -2050,7 +2264,6 @@ export function App() {
     );
   }
 
-  const showUnauthenticatedScreen = !session;
   const visibleComparison =
     session && !logoutError && !accessDenied ? comparison : null;
   const visibleTarget = session && !logoutError && !accessDenied ? target : null;
@@ -2090,7 +2303,10 @@ export function App() {
       />
 
       {authBanner && (
-        <div className="rv-banner rv-banner-error" role="alert">
+        <div
+          className={`rv-banner ${authBanner.code === 'csrf_refreshed' ? 'rv-banner-warn' : 'rv-banner-error'}`}
+          role={authBanner.code === 'csrf_refreshed' ? 'status' : 'alert'}
+        >
           <div className="rv-banner-body">
             <strong>{authBanner.code}:</strong> {authBanner.message}
           </div>
@@ -2150,40 +2366,7 @@ export function App() {
         </div>
       )}
 
-      {showUnauthenticatedScreen ? (
-        <main className="rv-center-stage">
-          <section className="rv-card rv-auth-card" aria-labelledby="rv-auth-heading">
-            <h1 id="rv-auth-heading" className="rv-card-title">
-              GitHub sign-in required
-            </h1>
-            <p className="rv-card-subtitle">
-              Sign in with GitHub to verify repository Contents access before viewing diffs or
-              shared review comments.
-            </p>
-            {loginHref && (
-              <div className="rv-form-actions">
-                <a
-                  className="rv-btn rv-btn-primary"
-                  href={loginHref}
-                  target={hasUnsavedDrafts ? '_blank' : undefined}
-                  rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
-                >
-                  Sign in with GitHub
-                </a>
-                {!authBanner && (hasUnsavedDrafts || preservedActorId !== null) && (
-                  <button
-                    type="button"
-                    className="rv-btn rv-btn-secondary"
-                    onClick={() => void handleResumeSession()}
-                  >
-                    Resume session
-                  </button>
-                )}
-              </div>
-            )}
-          </section>
-        </main>
-      ) : logoutError ? (
+      {logoutError ? (
         <main className="rv-center-stage">
           <section className="rv-card rv-error-card" role="alert">
             <h1>Sign-out incomplete</h1>
@@ -2219,7 +2402,11 @@ export function App() {
                   onClick={() => {
                     setAccessDenied(null);
                     setAuthBanner(null);
-                    void loadComparison(route.params);
+                    if (!sessionRef.current) {
+                      void handleResumeSession();
+                    } else {
+                      void loadComparison(route.params);
+                    }
                   }}
                 >
                   Retry
@@ -2235,6 +2422,82 @@ export function App() {
             </div>
           </section>
         </main>
+      ) : !session ? (
+        csrfChecking ? (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-auth-card" role="status" aria-live="polite">
+              <h1 className="rv-card-title">Verifying GitHub session…</h1>
+              <p className="rv-card-subtitle">
+                Your session security token changed in another tab. Verifying your signed-in
+                account before restoring the review workspace.
+              </p>
+            </section>
+          </main>
+        ) : sessionRefreshError ? (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-error-card" role="alert">
+              <h1>Session verification unavailable</h1>
+              <p>
+                <strong>{sessionRefreshError.code}:</strong> {sessionRefreshError.message}
+              </p>
+              <p>
+                Your unsaved edits remain protected until the signed-in GitHub account is verified.
+              </p>
+              <div className="rv-form-actions">
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  onClick={() => void handleResumeSession()}
+                >
+                  Retry session check
+                </button>
+                {loginHref && (
+                  <a
+                    className="rv-btn rv-btn-secondary"
+                    href={loginHref}
+                    target={hasUnsavedDrafts ? '_blank' : undefined}
+                    rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                  >
+                    Sign in with GitHub
+                  </a>
+                )}
+              </div>
+            </section>
+          </main>
+        ) : (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-auth-card" aria-labelledby="rv-auth-heading">
+              <h1 id="rv-auth-heading" className="rv-card-title">
+                GitHub sign-in required
+              </h1>
+              <p className="rv-card-subtitle">
+                Sign in with GitHub to verify repository Contents access before viewing diffs or
+                shared review comments.
+              </p>
+              {loginHref && (
+                <div className="rv-form-actions">
+                  <a
+                    className="rv-btn rv-btn-primary"
+                    href={loginHref}
+                    target={hasUnsavedDrafts ? '_blank' : undefined}
+                    rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                  >
+                    Sign in with GitHub
+                  </a>
+                  {!authBanner && (hasUnsavedDrafts || preservedActorId !== null) && (
+                    <button
+                      type="button"
+                      className="rv-btn rv-btn-secondary"
+                      onClick={() => void handleResumeSession()}
+                    >
+                      Resume session
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          </main>
+        )
       ) : route.kind === 'home' ? (
         <LandingPage publicBase={config.public_base} onNavigate={navigateTo} />
       ) : route.kind === 'invalid' ? (

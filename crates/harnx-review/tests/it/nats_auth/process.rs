@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::AuthFixture;
+use super::{credentials::CredentialsBroker, fixture::AuthFixture};
 use axum::http::StatusCode;
-use harnx_review::auth::config::OAuthProvider;
-use serde_json::json;
+use futures_util::TryStreamExt;
+use harnx_nats_common::leader_reads;
+use harnx_review::auth::{
+    config::{AuthConfig, OAuthProvider},
+    Auth,
+};
 use std::{process::Stdio, time::Duration};
 use tokio::process::Command;
 
@@ -13,8 +17,10 @@ async fn configured_standalone_process_starts_with_nats_and_never_serves_anonymo
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = reserved.local_addr().unwrap();
     let base = format!("http://{addr}/review/");
-    let path = f.git.root.path().join("standalone-auth.json");
-    tokio::fs::write(&path, json!({"nats_url":f.config().nats_url,"keyring_file":f.config().keyring_file,"provider":"oauth-app","client_id":"test-client-id","client_secret_file":f.config().client_secret_file}).to_string()).await.unwrap();
+    let broker = CredentialsBroker::new().await;
+    let path = broker
+        .auth_config(&f, Some(broker.credentials.clone()))
+        .await;
     let stderr_path = f.git.root.path().join("process.stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
     drop(reserved);
@@ -100,7 +106,22 @@ async fn configured_standalone_process_starts_with_nats_and_never_serves_anonymo
         );
     }
     child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    // Read application-created state over a fresh credentialed connection after exit.
+    // A bare healthz response alone wouldn't prove authenticated durable storage.
+    let mut config = AuthConfig::load(&path).await.unwrap();
+    let js = async_nats::jetstream::new(Auth::storage_connection(&mut config).await.unwrap());
+    let flows = js.get_key_value("harnx_review_oauth_flows").await.unwrap();
+    let keys: Vec<String> = flows.keys().await.unwrap().try_collect().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(leader_reads::get(&flows, &keys[0]).await.unwrap().is_some());
+    let mut stream = js.get_stream("KV_harnx_review_oauth_flows").await.unwrap();
+    assert_eq!(
+        stream.info().await.unwrap().config.storage,
+        async_nats::jetstream::stream::StorageType::File
+    );
     let stderr = tokio::fs::read_to_string(stderr_path).await.unwrap();
+    broker.assert_sanitized(&stderr);
     assert!(!stderr.contains(super::fixture::CLIENT_SECRET));
     assert!(!stderr.contains(crate::fixtures::TOKEN));
 }

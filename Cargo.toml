@@ -246,6 +246,7 @@ jiff = { version = "1.0.0", features = ["serde"] }
 # let it enable the other backend (check: `cargo tree -e features -i jsonwebtoken`),
 # or call `crypto::CryptoProvider::install_default` first.
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs", "use_pem"] }
+nkeys = "0.4.5"
 reqwest = { version = "0.13.0", features = ["json", "multipart", "socks", "rustls", "stream"], default-features = false }
 harnx-core = { path = "crates/harnx-core" }
 harnx-credentials = { path = "crates/harnx-credentials" }

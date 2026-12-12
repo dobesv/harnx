@@ -322,7 +322,10 @@ Every POST/PUT/PATCH/DELETE browser request, including read-only POST compare/fi
 requires `Origin: <public-base origin>` and `X-CSRF-Token: <session csrf_token>`. No permissive
 credentialed CORS. Frontend first reads session API, then uses same-origin credentials and
 CSRF header. On 401 preserve editor text and start login with current same-base path. On
-403 show repository-access denial; on 502/503 show explicit retry/error, never empty content.
+403 `csrf_rejected`, clear protected view and refresh `GET api/auth/session`, preserving
+unsaved drafts for explicit retry only after verifying the same signed-in actor (scrubbing
+drafts on actor change, logout, or true denial); on other 403 errors show repository-access
+denial and scrub drafts; on 502/503 show explicit retry/error, never empty content.
 Static shell may load before login but contains no repository data.
 
 Canonical repository id plus Contents-read probe run under BOTH service and user credential

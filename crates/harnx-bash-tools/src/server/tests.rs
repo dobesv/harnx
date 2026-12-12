@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+#[cfg(unix)]
+mod capture_privacy;
 #[cfg(unix)]
 mod credential_env;
 #[cfg(test)]
