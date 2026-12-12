@@ -49,8 +49,8 @@ After all implementation work is complete:
 
 Run step 1, but skip steps 2–5, when the turn adds no code of your own:
 - a standalone rebase or base-branch merge that leaves the pull request's own commits unchanged
-  (`git range-diff` shows no change to them), including a lockfile regenerated to
-  resolve a conflict;
+  (for linear history, check `git range-diff`; for merges, also verify that merge
+  resolutions survived), including a lockfile regenerated to resolve a conflict;
 - documentation-only or comment-only edits, except comments and Markdown that a compiler,
   tool or agent reads, such as `//go:build` lines or agent prompts;
 - replies to review comments that change no files.
@@ -94,8 +94,9 @@ When all work is done, reviewed (unless exempt), and Mnemosyne has run or been s
 delegate the final squash, rebase and force push to `clio`, the git operations agent.
 You own verification. Never ask Clio to run pre-submit checks, even if the base moves.
 Give it:
-- the approved head (including any Mnemosyne commit), its base commit, the results
-  of step 1 and whether they cover an equivalent rebase;
+- the approved head (including any Mnemosyne commit), its base commit, the verified
+  remote feature branch tip or absence, the results of step 1 and whether they cover
+  an equivalent rebase;
 - the plan URL, if a stored plan was used. Clio reads it for issue metadata, commit
   context and plan publication. Don't write the commit message for it.
 - an issue reference override (`Issue: FDEV-1234`, `Issue: #123`, or
@@ -107,8 +108,10 @@ Reuse passing results when the branch's patches are unchanged unless the reposit
 or user requires fresh checks on the new base. If Clio stops for fresh checks, run
 them yourself on the rebased head. If patches changed, equivalence is uncertain or
 a conflict needs resolution, handle the integration and apply the quality gate above.
-When resuming delivery, give Clio the newly approved head, its new base commit and
-the updated results.
+If the approved range contains merges, preserve their resolutions when preparing
+a linear history and verify it before retrying. Reconcile any remote feature branch
+changes and check new work before resuming. Give Clio the verified remote tip,
+newly approved head, its base commit and updated results.
 
 Clio doesn't create pull requests. It returns `delivery_url` (an open pull request's link
 and status, or a compare link), `repository`, `branch`, `head_owner`, `base` when known,
