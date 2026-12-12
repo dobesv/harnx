@@ -181,7 +181,15 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 - 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
   64 KiB URL, 8 MiB JSON response/static asset cap. Text diff computation has a 100 ms budget.
 
-Each replica owns its cache root with an OS file lock. Active handles exclude eviction;
+Each replica owns its cache root with an OS file lock. On Unix, new roots are created
+with mode `0700` before any Git fetch; existing roots must already have that mode and
+belong to the service's effective UID. Insecure roots fail startup without changing
+permissions or sweeping data. Staged and published objects stay beneath this private
+root. See [cache filesystem privacy](../../docs/deployment/review.md#cache-filesystem-privacy)
+for upgrade recovery, trusted-parent requirements and non-Unix ACL prerequisites.
+Configured-local checkouts are never chmodded or moved by cache management.
+
+Active handles exclude eviction;
 idle eviction atomically renames a clone before deletion. Clone publication is atomic.
 Network cache mutations serialize under a storage-budget lock; cached reads in other repos
 remain independent. Reserve worst-case repo growth before fetching, monitor disk usage

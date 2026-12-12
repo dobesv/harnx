@@ -34,7 +34,12 @@ import {
   filePath,
   matchViewedForFile,
 } from '../lib/reviewState.ts';
-import { CommentThread, type FormErrorState } from './CommentThread.tsx';
+import {
+  CommentThread,
+  type EditBaseline,
+  type EditReconcileMode,
+  type FormErrorState,
+} from './CommentThread.tsx';
 
 export interface ActiveLineComposer {
   fileKey: string;
@@ -82,14 +87,16 @@ interface DiffWorkspaceProps {
     draftKey: string,
   ) => Promise<void>;
   openEdits: Record<string, boolean>;
+  editBaselines?: Record<string, EditBaseline>;
   editBusyIds: Record<string, boolean>;
   editErrors: Record<string, FormErrorState>;
   onOpenEdit: (comment: ReviewComment) => void;
   onSaveEdit: (comment: ReviewComment) => Promise<void>;
+  onReconcileEdit?: (comment: ReviewComment, mode: EditReconcileMode) => void;
   onCancelEdit: (commentId: string) => void;
   deleteBusyIds: Record<string, boolean>;
   deleteErrors: Record<string, FormErrorState>;
-  onDeleteComment: (comment: ReviewComment) => Promise<void>;
+  onDeleteComment: (comment: ReviewComment, expectedContentVersion?: number) => Promise<void>;
   openReplies: Record<string, boolean>;
   replyBusyIds: Record<string, boolean>;
   replyErrors: Record<string, FormErrorState>;
@@ -161,10 +168,12 @@ function DiffWorkspaceInner({
   createErrors,
   onCreateComment,
   openEdits,
+  editBaselines = {},
   editBusyIds,
   editErrors,
   onOpenEdit,
   onSaveEdit,
+  onReconcileEdit,
   onCancelEdit,
   deleteBusyIds,
   deleteErrors,
@@ -296,10 +305,12 @@ function DiffWorkspaceInner({
             createErrors={createErrors}
             onCreateComment={onCreateComment}
             openEdits={openEdits}
+            editBaselines={editBaselines}
             editBusyIds={editBusyIds}
             editErrors={editErrors}
             onOpenEdit={onOpenEdit}
             onSaveEdit={onSaveEdit}
+            onReconcileEdit={onReconcileEdit}
             onCancelEdit={onCancelEdit}
             deleteBusyIds={deleteBusyIds}
             deleteErrors={deleteErrors}
@@ -340,11 +351,13 @@ function DiffWorkspaceInner({
                 onToggleSubmitSelect={onToggleSubmitSelect}
                 editOpen={Boolean(openEdits[comment.id])}
                 editDraft={drafts[`edit:${comment.id}`] ?? comment.body}
+                editBaseline={editBaselines[comment.id] ?? null}
                 editError={editErrors[comment.id] ?? null}
                 editBusy={Boolean(editBusyIds[comment.id])}
                 onOpenEdit={onOpenEdit}
                 onChangeEditDraft={(id, val) => onChangeDraft(`edit:${id}`, val)}
                 onSaveEdit={onSaveEdit}
+                onReconcileEdit={onReconcileEdit}
                 onCancelEdit={onCancelEdit}
                 onDelete={onDeleteComment}
                 deleteError={deleteErrors[comment.id] ?? null}
@@ -409,14 +422,16 @@ interface FileDiffCardProps {
     draftKey: string,
   ) => Promise<void>;
   openEdits: Record<string, boolean>;
+  editBaselines: Record<string, EditBaseline>;
   editBusyIds: Record<string, boolean>;
   editErrors: Record<string, FormErrorState>;
   onOpenEdit: (comment: ReviewComment) => void;
   onSaveEdit: (comment: ReviewComment) => Promise<void>;
+  onReconcileEdit?: (comment: ReviewComment, mode: EditReconcileMode) => void;
   onCancelEdit: (commentId: string) => void;
   deleteBusyIds: Record<string, boolean>;
   deleteErrors: Record<string, FormErrorState>;
-  onDeleteComment: (comment: ReviewComment) => Promise<void>;
+  onDeleteComment: (comment: ReviewComment, expectedContentVersion?: number) => Promise<void>;
   openReplies: Record<string, boolean>;
   replyBusyIds: Record<string, boolean>;
   replyErrors: Record<string, FormErrorState>;
@@ -464,10 +479,12 @@ function FileDiffCard({
   createErrors,
   onCreateComment,
   openEdits,
+  editBaselines,
   editBusyIds,
   editErrors,
   onOpenEdit,
   onSaveEdit,
+  onReconcileEdit,
   onCancelEdit,
   deleteBusyIds,
   deleteErrors,
@@ -588,11 +605,13 @@ function FileDiffCard({
       onToggleSubmitSelect={onToggleSubmitSelect}
       editOpen={Boolean(openEdits[comment.id])}
       editDraft={drafts[`edit:${comment.id}`] ?? comment.body}
+      editBaseline={editBaselines[comment.id] ?? null}
       editError={editErrors[comment.id] ?? null}
       editBusy={Boolean(editBusyIds[comment.id])}
       onOpenEdit={onOpenEdit}
       onChangeEditDraft={(id, val) => onChangeDraft(`edit:${id}`, val)}
       onSaveEdit={onSaveEdit}
+      onReconcileEdit={onReconcileEdit}
       onCancelEdit={onCancelEdit}
       onDelete={onDeleteComment}
       deleteError={deleteErrors[comment.id] ?? null}

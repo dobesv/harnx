@@ -762,7 +762,50 @@ textarea {
 
 .rv-conflict-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.rv-edit-conflict {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rv-edit-conflict-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rv-edit-conflict-summary {
+  margin: 0;
+}
+
+.rv-edit-conflict-latest {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--rv-surface);
+  border: 1px solid var(--rv-border);
+}
+
+.rv-edit-conflict-label {
+  font-weight: 600;
+  color: var(--rv-text-muted);
+}
+
+.rv-edit-conflict-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rv-delete-stale-warn {
+  font-size: 12px;
+  color: var(--rv-warn);
 }
 
 .rv-workspace {

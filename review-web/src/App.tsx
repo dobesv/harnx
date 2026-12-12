@@ -39,7 +39,11 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { FileTree } from './components/FileTree.tsx';
 import { DiffWorkspace, type ActiveLineComposer } from './components/DiffWorkspace.tsx';
 import { SubmitBar, type SubmitConflictState } from './components/SubmitBar.tsx';
-import type { FormErrorState } from './components/CommentThread.tsx';
+import type {
+  EditBaseline,
+  EditReconcileMode,
+  FormErrorState,
+} from './components/CommentThread.tsx';
 
 function combineSignals(
   primary: AbortSignal,
@@ -113,6 +117,9 @@ export function App() {
 
   const [scopedOpenEdits, setScopedOpenEdits] = useState<
     Record<string, Record<string, boolean>>
+  >({});
+  const [scopedEditBaselines, setScopedEditBaselines] = useState<
+    Record<string, Record<string, EditBaseline>>
   >({});
   const [editBusyIds, setEditBusyIds] = useState<Record<string, boolean>>({});
   const [scopedEditErrors, setScopedEditErrors] = useState<
@@ -257,6 +264,7 @@ export function App() {
     setScopedOpenFileComposers({});
     setScopedLineComposers({});
     setScopedOpenEdits({});
+    setScopedEditBaselines({});
     setScopedOpenReplies({});
     setScopedCreateErrors({});
     setScopedEditErrors({});
@@ -1134,6 +1142,11 @@ export function App() {
     [reviewScopeKey, scopedOpenEdits],
   );
 
+  const editBaselines = useMemo(
+    () => (reviewScopeKey ? (scopedEditBaselines[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedEditBaselines],
+  );
+
   const editErrors = useMemo(
     () => (reviewScopeKey ? (scopedEditErrors[reviewScopeKey] ?? {}) : {}),
     [reviewScopeKey, scopedEditErrors],
@@ -1309,6 +1322,21 @@ export function App() {
           [key]: prev[scope]?.[key] ?? comment.body,
         },
       }));
+      setScopedEditBaselines((prev) => {
+        if (prev[scope]?.[comment.id]) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [scope]: {
+            ...prev[scope],
+            [comment.id]: {
+              contentVersion: comment.content_version,
+              body: comment.body,
+            },
+          },
+        };
+      });
       setScopedOpenEdits((prev) => ({
         ...prev,
         [scope]: {
@@ -1338,6 +1366,9 @@ export function App() {
       const capturedScope = reviewScopeKey;
       const key = `edit:${comment.id}`;
       const body = scopedDrafts[capturedScope]?.[key] ?? comment.body;
+      const expectedContentVersion =
+        scopedEditBaselines[capturedScope]?.[comment.id]?.contentVersion ??
+        comment.content_version;
 
       setEditBusyIds((prev) => ({ ...prev, [comment.id]: true }));
       setScopedEditErrors((prev) => {
@@ -1353,7 +1384,7 @@ export function App() {
           comment.id,
           {
             generation,
-            content_version: comment.content_version,
+            content_version: expectedContentVersion,
             body,
           },
           epochSignal,
@@ -1374,6 +1405,13 @@ export function App() {
           if (!bucket || !(key in bucket)) return prev;
           const nextBucket = { ...bucket };
           delete nextBucket[key];
+          return { ...prev, [capturedScope]: nextBucket };
+        });
+        setScopedEditBaselines((prev) => {
+          const bucket = prev[capturedScope];
+          if (!bucket || !(comment.id in bucket)) return prev;
+          const nextBucket = { ...bucket };
+          delete nextBucket[comment.id];
           return { ...prev, [capturedScope]: nextBucket };
         });
         setSubmitConflict(null);
@@ -1409,11 +1447,47 @@ export function App() {
       generation,
       reviewScopeKey,
       scopedDrafts,
+      scopedEditBaselines,
       isCurrentEpoch,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
     ],
+  );
+
+  const handleReconcileEdit = useCallback(
+    (comment: ReviewComment, mode: EditReconcileMode) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      const key = `edit:${comment.id}`;
+      setScopedEditBaselines((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [comment.id]: {
+            contentVersion: comment.content_version,
+            body: comment.body,
+          },
+        },
+      }));
+      if (mode === 'use-latest') {
+        setScopedDrafts((prev) => ({
+          ...prev,
+          [scope]: {
+            ...prev[scope],
+            [key]: comment.body,
+          },
+        }));
+      }
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
   );
 
   const handleCancelEdit = useCallback(
@@ -1442,12 +1516,19 @@ export function App() {
         delete nextBucket[key];
         return { ...prev, [scope]: nextBucket };
       });
+      setScopedEditBaselines((prev) => {
+        const bucket = prev[scope];
+        if (!bucket || !(commentId in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
     },
     [reviewScopeKey],
   );
 
   const handleDeleteComment = useCallback(
-    async (comment: ReviewComment) => {
+    async (comment: ReviewComment, expectedContentVersion?: number) => {
       const activeSession = sessionRef.current;
       if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
       const capturedEpoch = contextEpochRef.current;
@@ -1455,6 +1536,7 @@ export function App() {
       const capturedTarget = target;
       const capturedActorId = activeSession.actor.github_user_id;
       const capturedScope = reviewScopeKey;
+      const contentVersion = expectedContentVersion ?? comment.content_version;
 
       setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: true }));
       setScopedDeleteErrors((prev) => {
@@ -1470,7 +1552,7 @@ export function App() {
           comment.id,
           {
             generation,
-            content_version: comment.content_version,
+            content_version: contentVersion,
           },
           epochSignal,
         );
@@ -2322,10 +2404,12 @@ export function App() {
                 createErrors={createErrors}
                 onCreateComment={handleCreateComment}
                 openEdits={openEdits}
+                editBaselines={editBaselines}
                 editBusyIds={editBusyIds}
                 editErrors={editErrors}
                 onOpenEdit={handleOpenEdit}
                 onSaveEdit={handleSaveEdit}
+                onReconcileEdit={handleReconcileEdit}
                 onCancelEdit={handleCancelEdit}
                 deleteBusyIds={deleteBusyIds}
                 deleteErrors={deleteErrors}

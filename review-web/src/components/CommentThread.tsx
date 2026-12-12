@@ -20,6 +20,13 @@ export interface FormErrorState {
   message: string;
 }
 
+export interface EditBaseline {
+  contentVersion: number;
+  body: string;
+}
+
+export type EditReconcileMode = 'keep-draft' | 'use-latest';
+
 interface CommentThreadProps {
   comment: ReviewComment;
   review: ReviewDoc | null;
@@ -30,13 +37,15 @@ interface CommentThreadProps {
   onToggleSubmitSelect: (commentId: string, selected: boolean) => void;
   editOpen: boolean;
   editDraft: string;
+  editBaseline?: EditBaseline | null;
   editError: FormErrorState | null;
   editBusy: boolean;
   onOpenEdit: (comment: ReviewComment) => void;
   onChangeEditDraft: (commentId: string, value: string) => void;
   onSaveEdit: (comment: ReviewComment) => Promise<void>;
+  onReconcileEdit?: (comment: ReviewComment, mode: EditReconcileMode) => void;
   onCancelEdit: (commentId: string) => void;
-  onDelete: (comment: ReviewComment) => Promise<void>;
+  onDelete: (comment: ReviewComment, expectedContentVersion?: number) => Promise<void>;
   deleteError: FormErrorState | null;
   deleteBusy: boolean;
   replyOpen: boolean;
@@ -64,11 +73,13 @@ export function CommentThread({
   onToggleSubmitSelect,
   editOpen,
   editDraft,
+  editBaseline = null,
   editError,
   editBusy,
   onOpenEdit,
   onChangeEditDraft,
   onSaveEdit,
+  onReconcileEdit,
   onCancelEdit,
   onDelete,
   deleteError,
@@ -87,7 +98,12 @@ export function CommentThread({
   onNavigateAnchorUrl,
   showQuote = true,
 }: CommentThreadProps) {
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<number | null>(null);
+  const confirmDelete = confirmDeleteVersion !== null;
+  const deleteBaselineStale =
+    confirmDeleteVersion !== null && comment.content_version !== confirmDeleteVersion;
+  const editBaselineStale =
+    editBaseline !== null && comment.content_version !== editBaseline.contentVersion;
   const own = isOwnComment(comment, actor);
   const submitted = isCommentSubmitted(comment, review);
   const quote = comment.anchor.quote;
@@ -206,6 +222,44 @@ export function CommentThread({
             onChange={(event) => onChangeEditDraft(comment.id, event.target.value)}
             required
           />
+          {editBaselineStale && editBaseline && (
+            <div className="rv-conflict-banner rv-edit-conflict" role="status">
+              <div className="rv-edit-conflict-details">
+                <p className="rv-edit-conflict-summary">
+                  <strong>
+                    Concurrent edit detected (editing v{editBaseline.contentVersion}, latest is v
+                    {comment.content_version}).
+                  </strong>{' '}
+                  Your draft text is preserved. Saving as-is checks v{editBaseline.contentVersion}{' '}
+                  and will not overwrite the latest saved comment until you reconcile.
+                </p>
+                <div className="rv-edit-conflict-latest">
+                  <span className="rv-edit-conflict-label">Latest saved comment:</span>
+                  <div className="rv-edit-conflict-body">{comment.body}</div>
+                </div>
+              </div>
+              {onReconcileEdit && (
+                <div className="rv-conflict-actions">
+                  <button
+                    type="button"
+                    className="rv-btn rv-btn-secondary rv-btn-sm"
+                    disabled={editBusy}
+                    onClick={() => onReconcileEdit(comment, 'keep-draft')}
+                  >
+                    Keep my draft (rebase to v{comment.content_version})
+                  </button>
+                  <button
+                    type="button"
+                    className="rv-btn rv-btn-ghost rv-btn-sm"
+                    disabled={editBusy}
+                    onClick={() => onReconcileEdit(comment, 'use-latest')}
+                  >
+                    Use latest saved text
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {editError && (
             <p className="rv-inline-error" role="alert">
               {editError.message}
@@ -276,7 +330,7 @@ export function CommentThread({
           <button
             type="button"
             className="rv-btn rv-btn-danger-ghost rv-btn-sm"
-            onClick={() => setConfirmDelete(true)}
+            onClick={() => setConfirmDeleteVersion(comment.content_version)}
           >
             Delete
           </button>
@@ -284,13 +338,19 @@ export function CommentThread({
 
         {own && confirmDelete && (
           <span className="rv-confirm-group">
+            {deleteBaselineStale && (
+              <span className="rv-delete-stale-warn" role="status">
+                Updated to v{comment.content_version} (confirm checks v{confirmDeleteVersion})
+              </span>
+            )}
             <button
               type="button"
               className="rv-btn rv-btn-danger rv-btn-sm"
               disabled={deleteBusy}
               onClick={async () => {
-                await onDelete(comment);
-                setConfirmDelete(false);
+                const targetVersion = confirmDeleteVersion ?? comment.content_version;
+                await onDelete(comment, targetVersion);
+                setConfirmDeleteVersion(null);
               }}
             >
               {deleteBusy ? 'Deleting...' : 'Confirm delete'}
@@ -299,7 +359,7 @@ export function CommentThread({
               type="button"
               className="rv-btn rv-btn-ghost rv-btn-sm"
               disabled={deleteBusy}
-              onClick={() => setConfirmDelete(false)}
+              onClick={() => setConfirmDeleteVersion(null)}
             >
               Cancel
             </button>

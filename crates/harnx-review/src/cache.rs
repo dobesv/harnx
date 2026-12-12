@@ -59,21 +59,14 @@ impl Cache {
         git: Arc<Git>,
     ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
-        tokio::fs::create_dir_all(&config.cache_root).await?;
-        config.cache_root = tokio::fs::canonicalize(&config.cache_root).await?;
-        let lock_path = config.cache_root.join(".owner.lock");
-        let ownership = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock_path)?;
-            file.try_lock()
-                .map_err(|_| anyhow::anyhow!("cache root already owned by another replica"))?;
-            Ok(file)
+        let root = config.cache_root.clone();
+        let (root, ownership) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let root = privacy::prepare_root(&root)?;
+            let ownership = privacy::lock_root(&root)?;
+            Ok((root, ownership))
         })
         .await??;
+        config.cache_root = root;
         let cache = Arc::new(Self {
             config,
             github,
@@ -175,6 +168,7 @@ impl Cache {
 mod disk;
 mod fetch;
 mod heads;
+mod privacy;
 mod update;
 use disk::write_binding;
 fn now() -> u64 {

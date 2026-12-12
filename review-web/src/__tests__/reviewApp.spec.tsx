@@ -2919,4 +2919,527 @@ describe('Review App UX & contract invariants', () => {
       vi.useRealTimers();
     }
   });
+
+  it('retains original content_version fence across SSE update during open edit and requires explicit reconciliation', async () => {
+    const aliceComment: ReviewDoc['comments'][number] = {
+      id: '9'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Original v1',
+      anchor: {
+        snapshot: {
+          repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+          source: 'github',
+          base_sha: baseSha,
+          head_sha: headSha,
+          merge_base_sha: mergeBaseSha,
+          worktree: null,
+        },
+        file: {
+          status: 'M',
+          old_path: 'edit.txt',
+          new_path: 'edit.txt',
+          old_id: '1'.repeat(40),
+          new_id: '2'.repeat(40),
+          old_mode: '100644',
+          new_mode: '100644',
+          additions: 1,
+          deletions: 1,
+          binary: false,
+          large: false,
+        },
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+
+    let currentReview = makeReview(1, [aliceComment]);
+    const emptyViewed: ViewedVersion = {
+      revision: 0,
+      viewed: { generation, github_user_id: 7, files: {} },
+    };
+    const fileContent: FileContent = {
+      file: aliceComment.anchor.file,
+      old_content: 'a\n',
+      new_content: 'b\n',
+      patch: null,
+      placeholder: null,
+    };
+
+    let reviewGetCount = 0;
+    const patchRequests: { content_version: number; body: string }[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-stale-editor',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse(fileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse(emptyViewed);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          return jsonResponse(currentReview);
+        }
+        if (url.endsWith(`/comments/${aliceComment.id}`) && method === 'PATCH') {
+          const payload = JSON.parse(String(init?.body)) as {
+            content_version: number;
+            body: string;
+          };
+          patchRequests.push(payload);
+          const live = currentReview.review.comments.find((c) => c.id === aliceComment.id)!;
+          // Simulate backend CAS (reviews/mutation.rs:64-74)
+          if (payload.content_version !== live.content_version) {
+            return jsonResponse(
+              {
+                error: 'review_conflict',
+                message: `stale content_version ${payload.content_version}; latest is ${live.content_version}`,
+              },
+              409,
+            );
+          }
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.map((c) =>
+                c.id === aliceComment.id
+                  ? {
+                      ...c,
+                      content_version: c.content_version + 1,
+                      version: c.version + 1,
+                      body: payload.body,
+                    }
+                  : c,
+              ),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Original v1')).toBeInTheDocument();
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    const sse = MockEventSource.instances[0];
+
+    // 1. Device A opens edit on v1 and edits locally
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const editBox = screen.getByLabelText('Edit comment');
+    await user.clear(editBox);
+    await user.type(editBox, 'Device A draft');
+
+    // 2. Device B saves v2 on server and SSE invalidates Device A
+    currentReview = makeReview(2, [
+      {
+        ...aliceComment,
+        content_version: 2,
+        version: 2,
+        body: 'Device B accepted v2',
+      },
+    ]);
+    const getsBeforeSse = reviewGetCount;
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'review_changed',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(getsBeforeSse + 1));
+    expect(screen.getByLabelText('Edit comment')).toHaveValue('Device A draft');
+
+    // 3. Device A clicks Save edit -> MUST send original content_version: 1 and hit 409, never overwrite v2!
+    await user.click(screen.getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => {
+      expect(patchRequests).toHaveLength(1);
+    });
+    expect(patchRequests[0]).toEqual({
+      generation,
+      content_version: 1,
+      body: 'Device A draft',
+    });
+    expect(currentReview.review.comments[0].body).toBe('Device B accepted v2');
+    expect(currentReview.review.comments[0].content_version).toBe(2);
+    await waitFor(() => {
+      expect(screen.getByText(/stale content_version 1; latest is 2/i)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('Edit comment')).toHaveValue('Device A draft');
+    expect(screen.getByText('Device B accepted v2')).toBeInTheDocument();
+
+    // 4. Explicit reconciliation: rebase onto v2 while preserving draft text, then Save succeeds as v3
+    await user.click(screen.getByRole('button', { name: /Keep my draft.*v2/i }));
+    expect(screen.getByLabelText('Edit comment')).toHaveValue('Device A draft');
+    await user.type(screen.getByLabelText('Edit comment'), ' (merged)');
+    await user.click(screen.getByRole('button', { name: 'Save edit' }));
+
+    await waitFor(() => {
+      expect(patchRequests).toHaveLength(2);
+    });
+    expect(patchRequests[1]).toEqual({
+      generation,
+      content_version: 2,
+      body: 'Device A draft (merged)',
+    });
+    expect(await screen.findByText('Device A draft (merged)')).toBeInTheDocument();
+
+    // 5. Normal conflict-free edit remains usable (v3 -> v4)
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const editBox3 = screen.getByLabelText('Edit comment');
+    expect(editBox3).toHaveValue('Device A draft (merged)');
+    await user.clear(editBox3);
+    await user.type(editBox3, 'Normal follow-up v4');
+    await user.click(screen.getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(patchRequests).toHaveLength(3));
+    expect(patchRequests[2]).toEqual({
+      generation,
+      content_version: 3,
+      body: 'Normal follow-up v4',
+    });
+    expect(await screen.findByText('Normal follow-up v4')).toBeInTheDocument();
+
+    // 6. Explicit reconciliation via "Use latest saved text" (open v4 -> SSE v5 -> Use latest -> edit -> Save v6)
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    await user.clear(screen.getByLabelText('Edit comment'));
+    await user.type(screen.getByLabelText('Edit comment'), 'Discarded local edit');
+    currentReview = makeReview(5, [
+      {
+        ...aliceComment,
+        content_version: 5,
+        version: 5,
+        body: 'Device B accepted v5',
+      },
+    ]);
+    const getsBeforeSecondSse = reviewGetCount;
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'review_changed',
+        generation,
+        review_revision: 5,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(getsBeforeSecondSse + 1));
+    await user.click(screen.getByRole('button', { name: 'Use latest saved text' }));
+    expect(screen.getByLabelText('Edit comment')).toHaveValue('Device B accepted v5');
+    await user.type(screen.getByLabelText('Edit comment'), ' + ack');
+    await user.click(screen.getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(patchRequests).toHaveLength(4));
+    expect(patchRequests[3]).toEqual({
+      generation,
+      content_version: 5,
+      body: 'Device B accepted v5 + ack',
+    });
+    expect(await screen.findByText('Device B accepted v5 + ack')).toBeInTheDocument();
+
+    // 7. Cancel clears stale baseline so reopening after SSE adopts fresh version (open v6 -> SSE v7 -> Cancel -> Edit -> Save)
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    currentReview = makeReview(7, [
+      {
+        ...aliceComment,
+        content_version: 7,
+        version: 7,
+        body: 'Device B accepted v7',
+      },
+    ]);
+    const getsBeforeThirdSse = reviewGetCount;
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'review_changed',
+        generation,
+        review_revision: 7,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(getsBeforeThirdSse + 1));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.getByLabelText('Edit comment')).toHaveValue('Device B accepted v7');
+    await user.clear(screen.getByLabelText('Edit comment'));
+    await user.type(screen.getByLabelText('Edit comment'), 'Clean edit after cancel');
+    await user.click(screen.getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(patchRequests).toHaveLength(5));
+    expect(patchRequests[4]).toEqual({
+      generation,
+      content_version: 7,
+      body: 'Clean edit after cancel',
+    });
+    expect(await screen.findByText('Clean edit after cancel')).toBeInTheDocument();
+  });
+
+  it('fences two-step Delete confirmation across SSE updates and preserves edit baseline across 401 same-actor resume', async () => {
+    const retainedComment: ReviewDoc['comments'][number] = {
+      id: 'a'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Retained comment v1',
+      anchor: {
+        snapshot: {
+          repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+          source: 'github',
+          base_sha: 'f'.repeat(40),
+          head_sha: headSha,
+          merge_base_sha: mergeBaseSha,
+          worktree: null,
+        },
+        file: {
+          status: 'M',
+          old_path: 'other.txt',
+          new_path: 'other.txt',
+          old_id: '3'.repeat(40),
+          new_id: '4'.repeat(40),
+          old_mode: '100644',
+          new_mode: '100644',
+          additions: 1,
+          deletions: 1,
+          binary: false,
+          large: false,
+        },
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/f...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+    const deleteComment: ReviewDoc['comments'][number] = {
+      ...retainedComment,
+      id: 'b'.repeat(32),
+      body: 'Deletable comment v1',
+    };
+
+    let currentReview = makeReview(1, [retainedComment, deleteComment]);
+    const emptyViewed: ViewedVersion = {
+      revision: 0,
+      viewed: { generation, github_user_id: 7, files: {} },
+    };
+    const fileContent: FileContent = {
+      file: makeComparison(currentReview).files[0],
+      old_content: 'a\n',
+      new_content: 'b\n',
+      patch: null,
+      placeholder: null,
+    };
+
+    let reviewGetCount = 0;
+    let sessionRevoked = false;
+    const patchVersions: number[] = [];
+    const deleteVersions: number[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          if (sessionRevoked) {
+            return jsonResponse(
+              { error: 'authentication_required', message: 'Sign in required' },
+              401,
+            );
+          }
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-resume-baseline',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          if (sessionRevoked) {
+            return jsonResponse(
+              { error: 'authentication_required', message: 'Session expired' },
+              401,
+            );
+          }
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse(fileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse(emptyViewed);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          return jsonResponse(currentReview);
+        }
+        if (url.includes('/comments/') && method === 'PATCH') {
+          if (sessionRevoked) {
+            return jsonResponse(
+              { error: 'authentication_required', message: 'Session expired' },
+              401,
+            );
+          }
+          const payload = JSON.parse(String(init?.body)) as {
+            content_version: number;
+            body: string;
+          };
+          patchVersions.push(payload.content_version);
+          const id = url.split('/comments/')[1];
+          const live = currentReview.review.comments.find((c) => c.id === id)!;
+          if (payload.content_version !== live.content_version) {
+            return jsonResponse(
+              {
+                error: 'review_conflict',
+                message: `stale content_version ${payload.content_version}; latest is ${live.content_version}`,
+              },
+              409,
+            );
+          }
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.map((c) =>
+                c.id === id
+                  ? {
+                      ...c,
+                      content_version: c.content_version + 1,
+                      version: c.version + 1,
+                      body: payload.body,
+                    }
+                  : c,
+              ),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        if (url.includes('/comments/') && method === 'DELETE') {
+          const payload = JSON.parse(String(init?.body)) as { content_version: number };
+          deleteVersions.push(payload.content_version);
+          const id = url.split('/comments/')[1];
+          const live = currentReview.review.comments.find((c) => c.id === id)!;
+          if (payload.content_version !== live.content_version) {
+            return jsonResponse(
+              {
+                error: 'review_conflict',
+                message: `stale delete content_version ${payload.content_version}; latest is ${live.content_version}`,
+              },
+              409,
+            );
+          }
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.filter((c) => c.id !== id),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    const retainedArticle = (await screen.findByText('Retained comment v1')).closest('article')!;
+    const deleteArticle = screen.getByText('Deletable comment v1').closest('article')!;
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    const sse = MockEventSource.instances[0];
+
+    // 1. Open Delete confirmation on v1, then SSE delivers v2 -> Confirm delete checks v1 and hits 409
+    await user.click(within(deleteArticle).getByRole('button', { name: 'Delete' }));
+    currentReview = makeReview(2, [
+      retainedComment,
+      { ...deleteComment, content_version: 2, version: 2, body: 'Deletable comment v2' },
+    ]);
+    const getsBeforeDeleteSse = reviewGetCount;
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'review_changed',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(getsBeforeDeleteSse + 1));
+    expect(within(deleteArticle).getByText(/Updated to v2/i)).toBeInTheDocument();
+
+    await user.click(within(deleteArticle).getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => expect(deleteVersions).toEqual([1]));
+    expect(
+      await within(deleteArticle).findByText(/stale delete content_version 1; latest is 2/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Deletable comment v2')).toBeInTheDocument();
+
+    // Confirming fresh Delete on v2 succeeds
+    await user.click(within(deleteArticle).getByRole('button', { name: 'Delete' }));
+    await user.click(within(deleteArticle).getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => expect(deleteVersions).toEqual([1, 2]));
+    await waitFor(() => {
+      expect(screen.queryByText('Deletable comment v2')).not.toBeInTheDocument();
+    });
+
+    // 2. Open Edit on retained comment v1, expire session (401), same-actor Resume loads v2 -> baseline v1 stays pinned!
+    await user.click(within(retainedArticle).getByRole('button', { name: 'Edit' }));
+    await user.clear(within(retainedArticle).getByLabelText('Edit comment'));
+    await user.type(within(retainedArticle).getByLabelText('Edit comment'), 'Offline v1 draft');
+
+    sessionRevoked = true;
+    await user.click(within(retainedArticle).getByRole('button', { name: 'Save edit' }));
+    expect(
+      await screen.findByRole('button', { name: /Resume session/i }),
+    ).toBeInTheDocument();
+
+    sessionRevoked = false;
+    currentReview = makeReview(4, [
+      { ...retainedComment, content_version: 2, version: 2, body: 'Server updated while offline v2' },
+    ]);
+    await user.click(screen.getByRole('button', { name: /Resume session/i }));
+
+    const resumedArticle = (await screen.findByDisplayValue('Offline v1 draft')).closest(
+      'article',
+    )!;
+    expect(
+      within(resumedArticle).getByText(/Concurrent edit detected \(editing v1, latest is v2\)/i),
+    ).toBeInTheDocument();
+    await user.click(within(resumedArticle).getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(patchVersions).toEqual([1]));
+    expect(
+      await within(resumedArticle).findByText(/stale content_version 1; latest is 2/i),
+    ).toBeInTheDocument();
+    await user.click(within(resumedArticle).getByRole('button', { name: /Keep my draft.*v2/i }));
+    await user.click(within(resumedArticle).getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(patchVersions).toEqual([1, 2]));
+    expect(await screen.findByText('Offline v1 draft')).toBeInTheDocument();
+  });
 });

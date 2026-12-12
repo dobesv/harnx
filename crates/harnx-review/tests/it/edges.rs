@@ -144,6 +144,12 @@ async fn tampered_snapshot_ids_merge_base_and_file_locators_are_rejected() {
 async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     let fixture = Fixture::new().await;
     let config = fixture.config("cache");
+    // Provision the private root before adding an unbound repository fixture.
+    drop(
+        Service::new(config.clone(), fixture.github())
+            .await
+            .unwrap(),
+    );
     tokio::fs::create_dir_all(config.cache_root.join("999"))
         .await
         .unwrap();

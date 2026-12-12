@@ -38,7 +38,7 @@ Runtime prerequisites:
 - `git` on `PATH` (integration fixtures also require `git-http-backend`).
 - Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
 - NATS Server 2.11+ with JetStream enabled (`nats_replicas` of `1`, `3`, or `5` matching your broker cluster).
-- One writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas).
+- One private, writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas). Follow [cache filesystem privacy](#cache-filesystem-privacy), including existing-root recovery and non-Unix ACL prerequisites.
 - A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
 
 Packaging and asset resolution:
@@ -242,6 +242,46 @@ If an edge OAuth proxy is used in front of browsers, do not send agents through 
 - **Non-consuming pinned-SHA machine reads:** Machine polls (`GET api/machine/reviews/{repo_id}/{head_sha}`) return only currently ready selections (plus replies and completion) and never return drafts. Reads are repeatable and non-consuming; there is no delivery journal, batch cursor, or consumption flag.
 - **Pinned objects and `410 snapshot_unavailable`:** Code routes reconstruct exact pinned commit, merge-base, and blob objects and never substitute moving branch or default-branch bytes. If force-pushes, Git garbage collection, and cache eviction make pinned objects unavailable, code/file reads and new comment creation return `410 snapshot_unavailable`, while saved annotations and line quotes remain readable by immutable `repo_id` via `GET api/reviews/...` and `GET api/machine/reviews/...`. The browser UI retains unsaved editor text across `401`, `409`, `410`, and SSE disconnects.
 
+## Cache filesystem privacy
+
+On Unix, startup creates missing cache directories with mode `0700`, independent of
+ordinary `umask 022`, before opening the replica lock, sweeping residues or fetching
+private Git data. An existing cache root must be a real directory owned by the
+service's effective UID with mode `0700`; startup rejects other owners, permissions
+and symlink roots. The lock cannot be a symlink. Both in-flight `.clone-*` stages
+and published numeric repositories remain beneath this traversal barrier, even if
+Git creates readable pack/ref files inside it. This is unrelated-local-UID isolation,
+not protection against root, the service UID, or already-open descriptors.
+
+Parent directory owners and filesystem administrators must be trusted. Startup
+resolves parent aliases (for example macOS `/var`) once and uses the physical path.
+It rejects group/other-writable ancestors unless sticky (such as `/tmp`) or below
+an owner-private ancestor. Don't let another principal rename service-owned cache
+paths, change their permissions/ACLs, or mount a different filesystem there while
+service runs. Use a dedicated service UID and per-replica volume; preserve directory
+permissions across backup/restore. Configured-local checkouts are operator-trusted
+sources and are never chmodded or moved by this cache policy.
+
+**Existing insecure caches:** stop the replica and point `--cache-root` at a new,
+empty private location, then restart to refetch certified objects. Startup does not
+automatically chmod or migrate an insecure root: chmod cannot revoke descriptors
+another user already opened. Treat old cached contents as potentially disclosed;
+securely retire that cache under your host's incident/data-retention policy. Saved
+review feedback lives in NATS and does not depend on retaining these Git caches.
+For a preprovisioned empty Unix root, use `install -d -m 0700 <cache-root>` as the
+service user rather than `mkdir -p` with ordinary defaults.
+
+**Non-Unix prerequisite:** operators must provision and verify equivalent owner-only,
+inheritable filesystem ACLs on the cache root and any parent where the service can
+create it. Only the service identity and trusted system administrators may list,
+traverse, read, write, delete or replace cache data; remove broad inherited grants.
+Those ACLs must cover newly created staging directories and Git descendants as well
+as existing caches. Unix permission checks do not validate Windows ACLs. Filesystems
+whose extended ACLs can grant access beyond Unix mode bits also require operators to
+remove those grants. Startup does not install or attest native ACLs; non-Unix startup
+relies on this deployment prerequisite. Do not run on filesystems that cannot provide
+this isolation.
+
 ## Quotas, TTLs, caches, and SSE limits
 
 | Resource | Limit / TTL | Notes |
@@ -307,7 +347,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$tmp/nats" "$tmp/cache-a" "$tmp/cache-b"
+mkdir -p "$tmp/nats"
+# Let each service create its private cache root; don't precreate it with mode 0755.
 nats-server -js -sd "$tmp/nats" -a 127.0.0.1 -p 14222 >"$tmp/nats.log" 2>&1 &
 nats_pid=$!
 
