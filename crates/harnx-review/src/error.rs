@@ -16,6 +16,7 @@ pub struct Error {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: &'static str,
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl Error {
@@ -24,6 +25,17 @@ impl Error {
             status,
             code,
             message,
+            retry_after_seconds: None,
+        }
+    }
+    pub const fn rate_limited(retry_after_seconds: u64) -> Self {
+        Self {
+            retry_after_seconds: Some(retry_after_seconds),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "github_rate_limited",
+                "GitHub rate limit reached; wait before explicitly retrying",
+            )
         }
     }
     pub const fn invalid(message: &'static str) -> Self {
@@ -75,14 +87,23 @@ impl IntoResponse for Error {
         struct ReviewErrorBody {
             error: &'static str,
             message: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            retry_after_seconds: Option<u64>,
         }
-        (
+        let mut response = (
             self.status,
             Json(ReviewErrorBody {
                 error: self.code,
                 message: self.message,
+                retry_after_seconds: self.retry_after_seconds,
             }),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }

@@ -10,6 +10,8 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
+mod rate_limit;
+
 impl Github {
     pub(super) async fn send(
         &self,
@@ -39,14 +41,28 @@ impl Github {
             break response;
         };
         let status = response.status();
+        let rate_limit = rate_limit::RateLimit::from_headers(response.headers());
+        // Header evidence is sufficient even if GitHub's error body is oversized or unavailable.
+        if let Some(error) = rate_limit.classify(status, &[]) {
+            return Err(error);
+        }
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| Error::upstream())?;
+            if status == StatusCode::FORBIDDEN
+                && body.len() + chunk.len() > rate_limit::ERROR_BODY_BYTES
+            {
+                // Incomplete evidence must not become a false repository denial.
+                return Err(Error::upstream());
+            }
             if body.len() + chunk.len() > policy::GITHUB_RESPONSE_BYTES {
                 return Err(Error::limit("GitHub response exceeds 1 MiB"));
             }
             body.extend_from_slice(&chunk);
+        }
+        if let Some(error) = rate_limit.classify(status, &body) {
+            return Err(error);
         }
         Ok((status, body))
     }

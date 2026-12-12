@@ -227,4 +227,5 @@ export interface InvalidateEvent {
 export interface ApiErrorBody {
   error: string;
   message: string;
+  retry_after_seconds?: number;
 }

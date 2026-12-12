@@ -14,6 +14,7 @@ mod readiness;
 mod scopes;
 mod storage;
 mod threads;
+mod throttle;
 mod viewed;
 
 use axum::http::{Method, StatusCode};

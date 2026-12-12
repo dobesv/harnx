@@ -5,6 +5,7 @@ mod credentials;
 pub(crate) mod fixture;
 mod process;
 mod refresh;
+mod throttle;
 
 use crate::fixtures::{file, request};
 use axum::http::{header, HeaderMap, Method, StatusCode};

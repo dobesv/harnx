@@ -32,6 +32,7 @@ interface SubmitBarProps {
   submitError: FormErrorState | null;
   submitConflict: SubmitConflictState | null;
   onDismissConflict: () => void;
+  rateLimitActive?: boolean;
 }
 
 export function SubmitBar({
@@ -47,6 +48,7 @@ export function SubmitBar({
   submitError,
   submitConflict,
   onDismissConflict,
+  rateLimitActive = false,
 }: SubmitBarProps) {
   if (!review || !actor) {
     return null;
@@ -116,7 +118,7 @@ export function SubmitBar({
             <button
               type="button"
               className="rv-btn rv-btn-primary"
-              disabled={submitBusy || reviewRevision === null}
+              disabled={submitBusy || reviewRevision === null || rateLimitActive}
               onClick={() => void onSubmit()}
             >
               {submitBusy
@@ -160,7 +162,7 @@ export function SubmitBar({
             <button
               type="button"
               className="rv-btn rv-btn-primary rv-btn-sm"
-              disabled={submitBusy || reviewRevision === null}
+              disabled={submitBusy || reviewRevision === null || rateLimitActive}
               onClick={() => void onSubmit(submitConflict.refreshedRevision)}
             >
               {submitBusy ? 'Confirming...' : `Confirm ${buttonLabel}`}

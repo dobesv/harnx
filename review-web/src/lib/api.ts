@@ -15,16 +15,24 @@ import type {
   ViewedVersion,
 } from '../types.ts';
 import type { CompareRouteParams } from './routes.ts';
+import { parseRetryAfterSeconds } from './rateLimit.ts';
 
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterSeconds: number | null;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -385,18 +393,32 @@ async function parseErrorResponse(response: Response): Promise<never> {
     );
   }
 
+  const retryAfterHeader = response.headers.get('retry-after');
   const contentType = response.headers.get('content-type') ?? '';
   if (contentType.includes('application/json')) {
     try {
       const data = (await response.json()) as Partial<ApiErrorBody>;
       if (typeof data.error === 'string' && typeof data.message === 'string') {
-        throw new ApiError(response.status, data.error, data.message);
+        const retryAfterSeconds =
+          response.status === 429
+            ? parseRetryAfterSeconds(retryAfterHeader, data.retry_after_seconds)
+            : null;
+        throw new ApiError(response.status, data.error, data.message, retryAfterSeconds);
       }
     } catch (error) {
       if (error instanceof ApiError) {
         throw error;
       }
     }
+  }
+
+  if (response.status === 429) {
+    throw new ApiError(
+      429,
+      'github_rate_limited',
+      'GitHub rate limit reached; wait before explicitly retrying',
+      parseRetryAfterSeconds(retryAfterHeader),
+    );
   }
 
   throw new ApiError(

@@ -34,6 +34,8 @@ use std::{
 use tower::ServiceExt;
 use url::Url;
 
+pub mod failure;
+
 pub const MACHINE_KEY: &str = "test-machine-key-with-at-least-32-random-bytes";
 pub const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
 pub const REFRESH_TOKEN: &str = "rotating-refresh-secret-marker";
@@ -41,6 +43,7 @@ pub const ACCESS_TOKEN: &str = "user-access-secret-marker";
 
 #[derive(Default)]
 pub struct OAuthState {
+    pub failure: failure::Failures,
     pub codes: Mutex<HashMap<String, (String, u64)>>,
     pub requests: Mutex<Vec<(String, String)>>,
     pub exchange_calls: AtomicU64,
@@ -343,6 +346,10 @@ async fn serve_mock(state: Arc<OAuthState>) -> (Url, tokio::task::JoinHandle<()>
             get(|| async { Json(json!([])) }),
         )
         .route("/app/installations/{id}/access_tokens", post(installation))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            failure::inject,
+        ))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();

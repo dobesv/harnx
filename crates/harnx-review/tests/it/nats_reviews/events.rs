@@ -8,7 +8,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 mod reconciliation;
 
-async fn event(response: &mut reqwest::Response) -> String {
+pub(super) async fn event(response: &mut reqwest::Response) -> String {
     let mut text = String::new();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {

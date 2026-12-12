@@ -107,6 +107,7 @@ interface DiffWorkspaceProps {
   completeErrors: Record<string, FormErrorState>;
   onToggleComplete: (comment: ReviewComment) => Promise<void>;
   onNavigateAnchorUrl: (href: string) => void;
+  rateLimitActive?: boolean;
 }
 
 export function DiffWorkspace(props: DiffWorkspaceProps) {
@@ -188,6 +189,7 @@ function DiffWorkspaceInner({
   completeErrors,
   onToggleComplete,
   onNavigateAnchorUrl,
+  rateLimitActive = false,
 }: DiffWorkspaceProps) {
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
@@ -325,6 +327,7 @@ function DiffWorkspaceInner({
             completeErrors={completeErrors}
             onToggleComplete={onToggleComplete}
             onNavigateAnchorUrl={onNavigateAnchorUrl}
+            rateLimitActive={rateLimitActive}
           />
         );
       })}
@@ -374,6 +377,7 @@ function DiffWorkspaceInner({
                 completeBusy={Boolean(completeBusyIds[comment.id])}
                 completeError={completeErrors[comment.id] ?? null}
                 onNavigateAnchorUrl={onNavigateAnchorUrl}
+                rateLimitActive={rateLimitActive}
               />
             ))}
           </div>
@@ -442,6 +446,7 @@ interface FileDiffCardProps {
   completeErrors: Record<string, FormErrorState>;
   onToggleComplete: (comment: ReviewComment) => Promise<void>;
   onNavigateAnchorUrl: (href: string) => void;
+  rateLimitActive?: boolean;
 }
 
 function FileDiffCard({
@@ -499,6 +504,7 @@ function FileDiffCard({
   completeErrors,
   onToggleComplete,
   onNavigateAnchorUrl,
+  rateLimitActive = false,
 }: FileDiffCardProps) {
   const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
 
@@ -629,6 +635,7 @@ function FileDiffCard({
       completeError={completeErrors[comment.id] ?? null}
       onNavigateAnchorUrl={onNavigateAnchorUrl}
       showQuote={showQuote}
+      rateLimitActive={rateLimitActive}
     />
   );
 
@@ -694,7 +701,7 @@ function FileDiffCard({
               <input
                 type="checkbox"
                 checked={viewed}
-                disabled={viewedBusy}
+                disabled={viewedBusy || rateLimitActive}
                 onChange={(event) => onToggleViewed(event.target.checked)}
               />
               <span>Viewed</span>
@@ -713,6 +720,7 @@ function FileDiffCard({
                 value={drafts[fileDraftKey] ?? ''}
                 error={createErrors[fileDraftKey] ?? null}
                 busy={Boolean(createBusyKeys[fileDraftKey])}
+                rateLimitActive={rateLimitActive}
                 onChange={(val) => onChangeDraft(fileDraftKey, val)}
                 onSubmit={() => onCreateComment(file, null, fileDraftKey)}
                 onCancel={onCloseFileComposer}
@@ -738,6 +746,7 @@ function FileDiffCard({
               <button
                 type="button"
                 className="rv-btn rv-btn-secondary rv-btn-sm"
+                disabled={rateLimitActive}
                 onClick={onRetryFile}
               >
                 Retry
@@ -813,6 +822,7 @@ function FileDiffCard({
                         value={drafts[lineDraftKey] ?? ''}
                         error={createErrors[lineDraftKey] ?? null}
                         busy={Boolean(createBusyKeys[lineDraftKey])}
+                        rateLimitActive={rateLimitActive}
                         onChange={(val) => onChangeDraft(lineDraftKey, val)}
                         onSubmit={() =>
                           onCreateComment(
@@ -845,6 +855,7 @@ interface NewCommentFormProps {
   value: string;
   error: FormErrorState | null;
   busy: boolean;
+  rateLimitActive?: boolean;
   onChange: (value: string) => void;
   onSubmit: () => Promise<void>;
   onCancel: () => void;
@@ -856,13 +867,14 @@ function NewCommentForm({
   value,
   error,
   busy,
+  rateLimitActive = false,
   onChange,
   onSubmit,
   onCancel,
 }: NewCommentFormProps) {
   const handleFormSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || rateLimitActive) return;
     await onSubmit();
   };
 
@@ -887,7 +899,11 @@ function NewCommentForm({
         </p>
       )}
       <div className="rv-inline-actions">
-        <button type="submit" className="rv-btn rv-btn-primary rv-btn-sm" disabled={busy}>
+        <button
+          type="submit"
+          className="rv-btn rv-btn-primary rv-btn-sm"
+          disabled={busy || rateLimitActive}
+        >
           {busy ? 'Saving...' : 'Save comment'}
         </button>
         <button

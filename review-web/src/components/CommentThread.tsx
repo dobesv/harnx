@@ -61,6 +61,7 @@ interface CommentThreadProps {
   completeError: FormErrorState | null;
   onNavigateAnchorUrl?: (href: string) => void;
   showQuote?: boolean;
+  rateLimitActive?: boolean;
 }
 
 export function CommentThread({
@@ -97,6 +98,7 @@ export function CommentThread({
   completeError,
   onNavigateAnchorUrl,
   showQuote = true,
+  rateLimitActive = false,
 }: CommentThreadProps) {
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<number | null>(null);
   const confirmDelete = confirmDeleteVersion !== null;
@@ -111,13 +113,13 @@ export function CommentThread({
 
   const handleEditSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (editBusy) return;
+    if (editBusy || rateLimitActive) return;
     await onSaveEdit(comment);
   };
 
   const handleReplySubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (replyBusy) return;
+    if (replyBusy || rateLimitActive) return;
     await onSubmitReply(comment);
   };
 
@@ -268,7 +270,11 @@ export function CommentThread({
             </p>
           )}
           <div className="rv-inline-actions">
-            <button type="submit" className="rv-btn rv-btn-primary rv-btn-sm" disabled={editBusy}>
+            <button
+              type="submit"
+              className="rv-btn rv-btn-primary rv-btn-sm"
+              disabled={editBusy || rateLimitActive}
+            >
               {editBusy ? 'Saving...' : 'Save edit'}
             </button>
             <button
@@ -308,7 +314,7 @@ export function CommentThread({
         <button
           type="button"
           className="rv-btn rv-btn-ghost rv-btn-sm"
-          disabled={completeBusy}
+          disabled={completeBusy || rateLimitActive}
           onClick={() => void onToggleComplete(comment)}
         >
           {completeBusy
@@ -348,7 +354,7 @@ export function CommentThread({
             <button
               type="button"
               className="rv-btn rv-btn-danger rv-btn-sm"
-              disabled={deleteBusy}
+              disabled={deleteBusy || rateLimitActive}
               onClick={async () => {
                 const targetVersion = confirmDeleteVersion ?? comment.content_version;
                 await onDelete(comment, targetVersion);
@@ -413,7 +419,11 @@ export function CommentThread({
             </p>
           )}
           <div className="rv-inline-actions">
-            <button type="submit" className="rv-btn rv-btn-primary rv-btn-sm" disabled={replyBusy}>
+            <button
+              type="submit"
+              className="rv-btn rv-btn-primary rv-btn-sm"
+              disabled={replyBusy || rateLimitActive}
+            >
               {replyBusy ? 'Replying...' : 'Add reply'}
             </button>
             <button

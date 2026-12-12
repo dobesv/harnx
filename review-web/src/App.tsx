@@ -15,7 +15,13 @@ import type {
   Snapshot,
   ViewedVersion,
 } from './types.ts';
-import { ReviewApiClient, isApiError } from './lib/api.ts';
+import { ReviewApiClient, isApiError, type ApiError } from './lib/api.ts';
+import {
+  createCooldownSchedule,
+  DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+  formatCooldownDuration,
+  scheduleCooldownExpiry,
+} from './lib/rateLimit.ts';
 import {
   buildViewedFilePayload,
   classifyComment,
@@ -44,6 +50,18 @@ import type {
   EditReconcileMode,
   FormErrorState,
 } from './components/CommentThread.tsx';
+
+type RateLimitMode = 'read' | 'file' | 'mutation' | 'session';
+
+interface RateLimitCooldownState {
+  mode: RateLimitMode;
+  code: string;
+  message: string;
+  retryAfterSeconds: number;
+  untilMs: number;
+  elapsed: boolean;
+  actorId: number | null;
+}
 
 function combineSignals(
   primary: AbortSignal,
@@ -81,6 +99,7 @@ export function App() {
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
   const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
+  const [rateLimitCooldown, setRateLimitCooldown] = useState<RateLimitCooldownState | null>(null);
   const [preservedActorId, setPreservedActorId] = useState<number | null>(null);
 
   const [locationUrl, setLocationUrl] = useState(() => ({
@@ -182,6 +201,17 @@ export function App() {
   const lastRefetchFailedRef = useRef<boolean>(false);
   const viewedQueueRef = useRef<Promise<void>>(Promise.resolve());
   const viewedOpSeqRef = useRef<Record<string, number>>({});
+  const rateLimitUntilRef = useRef<number>(0);
+
+  const isRateLimitCooldownActive = useCallback(() => {
+    const until = rateLimitUntilRef.current;
+    return until === Number.POSITIVE_INFINITY || Date.now() < until;
+  }, []);
+
+  const clearRateLimitCooldown = useCallback(() => {
+    rateLimitUntilRef.current = 0;
+    setRateLimitCooldown(null);
+  }, []);
 
   const updateSession = useCallback((nextSession: SessionInfo | null) => {
     sessionRef.current = nextSession;
@@ -310,7 +340,24 @@ export function App() {
   const resetCompareView = useCallback(() => {
     bumpContextEpoch();
     clearProtectedPayloads();
-  }, [bumpContextEpoch, clearProtectedPayloads]);
+    if (!isRateLimitCooldownActive()) {
+      clearRateLimitCooldown();
+    }
+  }, [bumpContextEpoch, clearProtectedPayloads, isRateLimitCooldownActive, clearRateLimitCooldown]);
+
+  const cooldownUntilMs = rateLimitCooldown?.untilMs ?? null;
+  const cooldownElapsed = rateLimitCooldown?.elapsed ?? true;
+  useEffect(() => {
+    if (cooldownUntilMs === null || cooldownElapsed) {
+      return;
+    }
+    return scheduleCooldownExpiry(cooldownUntilMs, () => {
+      rateLimitUntilRef.current = 0;
+      setRateLimitCooldown((prev) =>
+        prev && prev.untilMs === cooldownUntilMs ? { ...prev, elapsed: true } : prev,
+      );
+    });
+  }, [cooldownUntilMs, cooldownElapsed]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -344,6 +391,21 @@ export function App() {
           if (!active) return;
           setAuthChecked(true);
           if (isApiError(error)) {
+            if (error.status === 429) {
+              const schedule = createCooldownSchedule(
+                error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+              );
+              rateLimitUntilRef.current = schedule.untilMs;
+              setRateLimitCooldown({
+                mode: 'session',
+                code: error.code,
+                message: error.message,
+                retryAfterSeconds: schedule.retryAfterSeconds,
+                untilMs: schedule.untilMs,
+                elapsed: false,
+                actorId: null,
+              });
+            }
             setAuthBanner({ code: error.code, message: error.message });
           } else {
             setAuthBanner({
@@ -505,6 +567,33 @@ export function App() {
     [],
   );
 
+  const applyRateLimitCooldown = useCallback(
+    (error: ApiError, mode: RateLimitMode) => {
+      const schedule = createCooldownSchedule(
+        error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+      );
+      rateLimitUntilRef.current = schedule.untilMs;
+      if (mode === 'read') {
+        bumpContextEpoch();
+        clearProtectedPayloads();
+      } else if (mode === 'file') {
+        fileAbortRef.current?.abort();
+        fileAbortRef.current = null;
+      }
+      setRateLimitCooldown({
+        mode,
+        code: error.code,
+        message: error.message,
+        retryAfterSeconds: schedule.retryAfterSeconds,
+        untilMs: schedule.untilMs,
+        elapsed: false,
+        actorId:
+          sessionRef.current?.actor.github_user_id ?? preservedActorIdRef.current ?? null,
+      });
+    },
+    [bumpContextEpoch, clearProtectedPayloads],
+  );
+
   const handleUnauthorized = useCallback(
     (code: string, message: string) => {
       authCheckSeqRef.current += 1;
@@ -515,6 +604,7 @@ export function App() {
       }
       bumpContextEpoch();
       clearProtectedPayloads();
+      clearRateLimitCooldown();
       client?.setCsrfToken(null);
       updateSession(null);
       setCsrfChecking(false);
@@ -522,7 +612,7 @@ export function App() {
       setLogoutError(null);
       setAuthBanner({ code, message });
     },
-    [bumpContextEpoch, clearProtectedPayloads, client, updateSession],
+    [bumpContextEpoch, clearProtectedPayloads, clearRateLimitCooldown, client, updateSession],
   );
 
   const handleForbidden = useCallback(
@@ -530,13 +620,14 @@ export function App() {
       authCheckSeqRef.current += 1;
       bumpContextEpoch();
       clearProtectedPayloads();
+      clearRateLimitCooldown();
       clearAllDrafts();
       setCsrfChecking(false);
       setSessionRefreshError(null);
       setAuthBanner(null);
       setAccessDenied({ code, message });
     },
-    [bumpContextEpoch, clearProtectedPayloads, clearAllDrafts],
+    [bumpContextEpoch, clearProtectedPayloads, clearRateLimitCooldown, clearAllDrafts],
   );
 
   const handleCsrfRejected = useCallback(async () => {
@@ -563,6 +654,7 @@ export function App() {
       setCsrfChecking(false);
 
       if (fresh) {
+        clearRateLimitCooldown();
         if (priorActorId !== null && fresh.actor.github_user_id === priorActorId) {
           preservedActorIdRef.current = null;
           setPreservedActorId(null);
@@ -592,6 +684,7 @@ export function App() {
           });
         }
       } else {
+        clearRateLimitCooldown();
         setSessionRefreshError(null);
         setAuthBanner({
           code: 'authentication_required',
@@ -610,6 +703,9 @@ export function App() {
         handleForbidden(error.code, error.message);
         return;
       }
+      if (isApiError(error) && error.status === 429) {
+        applyRateLimitCooldown(error, 'session');
+      }
       const formatted: FormErrorState = isApiError(error)
         ? { code: error.code, message: error.message }
         : {
@@ -624,13 +720,15 @@ export function App() {
     client,
     bumpContextEpoch,
     clearProtectedPayloads,
+    clearRateLimitCooldown,
+    applyRateLimitCooldown,
     updateSession,
     clearAllDrafts,
     handleForbidden,
   ]);
 
   const handleApiFailure = useCallback(
-    (error: unknown): FormErrorState => {
+    (error: unknown, mode: 'read' | 'file' | 'mutation' = 'mutation'): FormErrorState => {
       if (isApiError(error)) {
         if (error.status === 401) {
           handleUnauthorized(
@@ -644,6 +742,8 @@ export function App() {
           (error.status === 404 && error.code === 'ref_unavailable')
         ) {
           handleForbidden(error.code, error.message);
+        } else if (error.status === 429) {
+          applyRateLimitCooldown(error, mode);
         }
         return { code: error.code, message: error.message };
       }
@@ -652,13 +752,15 @@ export function App() {
         message: error instanceof Error ? error.message : 'Request failed.',
       };
     },
-    [handleUnauthorized, handleCsrfRejected, handleForbidden],
+    [handleUnauthorized, handleCsrfRejected, handleForbidden, applyRateLimitCooldown],
   );
 
   const loadComparison = useCallback(
     async (params: CompareRouteParams) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || logoutErrorRef.current) return;
+      if (!client || !activeSession || logoutErrorRef.current || isRateLimitCooldownActive()) {
+        return;
+      }
 
       const capturedActorId = activeSession.actor.github_user_id;
       const { epoch: capturedEpoch, signal: epochSignal } = bumpContextEpoch();
@@ -703,6 +805,7 @@ export function App() {
           if (viewed.viewed.github_user_id === capturedActorId) {
             applyViewedState(viewed, verified.target);
           }
+          clearRateLimitCooldown();
           return;
         }
 
@@ -726,9 +829,10 @@ export function App() {
             applyViewedState(viewed, result.target);
           }
         }
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'read');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setCompareError(formatted);
 
@@ -772,15 +876,17 @@ export function App() {
               if (viewed.viewed.github_user_id === capturedActorId) {
                 applyViewedState(viewed, fallbackTarget);
               }
+              clearRateLimitCooldown();
             } catch (innerError) {
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               if (
                 isApiError(innerError) &&
                 (innerError.status === 401 ||
                   innerError.status === 403 ||
+                  innerError.status === 429 ||
                   (innerError.status === 404 && innerError.code === 'ref_unavailable'))
               ) {
-                handleApiFailure(innerError);
+                handleApiFailure(innerError, 'read');
               }
             }
           }
@@ -795,6 +901,8 @@ export function App() {
       client,
       bumpContextEpoch,
       clearProtectedPayloads,
+      clearRateLimitCooldown,
+      isRateLimitCooldownActive,
       isCurrentEpoch,
       handleApiFailure,
       applyReviewState,
@@ -817,7 +925,11 @@ export function App() {
     const params = route.params;
     void (async () => {
       await Promise.resolve();
-      if (sessionRef.current?.actor.github_user_id === sessionActorId && !logoutErrorRef.current) {
+      if (
+        sessionRef.current?.actor.github_user_id === sessionActorId &&
+        !logoutErrorRef.current &&
+        !isRateLimitCooldownActive()
+      ) {
         await loadComparison(params);
       }
     })();
@@ -830,16 +942,18 @@ export function App() {
     route,
     bumpContextEpoch,
     loadComparison,
+    isRateLimitCooldownActive,
   ]);
 
   const fetchSingleFile = useCallback(
     async (snapshot: Snapshot, file: FileEntry, callerSignal?: AbortSignal) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession) return;
+      if (!client || !activeSession || isRateLimitCooldownActive()) return;
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const { signal: combinedSignal, cleanup } = combineSignals(epochSignal, callerSignal);
       const key = fileKey(file);
+      let isRateLimitedError = false;
 
       setFileLoading((prev) => ({ ...prev, [key]: true }));
       setFileErrors((prev) => {
@@ -853,27 +967,44 @@ export function App() {
         const content = await client.getFile(snapshot, file, combinedSignal);
         if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
         setFileContents((prev) => ({ ...prev, [key]: content }));
+        clearRateLimitCooldown();
       } catch (error) {
-        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
-        const formatted = handleApiFailure(error);
-        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
+        isRateLimitedError = isApiError(error) && error.status === 429;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (callerSignal?.aborted && !isRateLimitedError) {
+          if (isRateLimitCooldownActive()) {
+            setFileErrors((prev) => ({
+              ...prev,
+              [key]: {
+                code: 'github_rate_limited',
+                message: 'GitHub rate limit reached; wait before explicitly retrying',
+              },
+            }));
+          }
+          return;
+        }
+        const formatted = handleApiFailure(error, 'file');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setFileErrors((prev) => ({ ...prev, [key]: formatted }));
         if (isApiError(error) && (error.status === 409 || error.status === 410)) {
           setCompareError(formatted);
         }
       } finally {
         cleanup();
-        if (isCurrentEpoch(capturedEpoch, combinedSignal)) {
+        if (
+          isCurrentEpoch(capturedEpoch, epochSignal) &&
+          (!callerSignal?.aborted || isRateLimitedError || isRateLimitCooldownActive())
+        ) {
           setFileLoading((prev) => ({ ...prev, [key]: false }));
         }
       }
     },
-    [client, isCurrentEpoch, handleApiFailure],
+    [client, isCurrentEpoch, handleApiFailure, isRateLimitCooldownActive, clearRateLimitCooldown],
   );
 
   // Bounded concurrent fetch for visible/uncollapsed files in the loaded comparison
   useEffect(() => {
-    if (!comparison || !client || !session) return;
+    if (!comparison || !client || !session || isRateLimitCooldownActive()) return;
     const controller = new AbortController();
     fileAbortRef.current = controller;
 
@@ -890,7 +1021,7 @@ export function App() {
 
     let index = 0;
     const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (index < queue.length && !controller.signal.aborted) {
+      while (index < queue.length && !controller.signal.aborted && !isRateLimitCooldownActive()) {
         const nextFile = queue[index];
         index += 1;
         await fetchSingleFile(comparison.snapshot, nextFile, controller.signal);
@@ -920,7 +1051,14 @@ export function App() {
       const activeTarget = overrides?.target ?? target;
       const activeGen = overrides?.generation ?? generation;
       const activeActorId = overrides?.actorId ?? activeSession?.actor.github_user_id;
-      if (!client || !activeSession || !activeTarget || !activeGen || activeActorId === undefined) {
+      if (
+        !client ||
+        !activeSession ||
+        !activeTarget ||
+        !activeGen ||
+        activeActorId === undefined ||
+        isRateLimitCooldownActive()
+      ) {
         return;
       }
 
@@ -966,6 +1104,7 @@ export function App() {
           lastRefetchFailedRef.current = false;
           applyReviewState(nextReview, activeActorId);
           applyViewedState(nextViewed, activeTarget);
+          clearRateLimitCooldown();
         } while (
           refetchQueuedEpochRef.current === capturedEpoch &&
           isCurrentEpoch(capturedEpoch, epochSignal)
@@ -973,7 +1112,7 @@ export function App() {
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         lastRefetchFailedRef.current = true;
-        handleApiFailure(error);
+        handleApiFailure(error, 'read');
       } finally {
         if (refetchInFlightEpochRef.current === capturedEpoch) {
           refetchInFlightEpochRef.current = null;
@@ -988,6 +1127,8 @@ export function App() {
       target,
       generation,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
       applyViewedState,
@@ -995,8 +1136,17 @@ export function App() {
   );
 
   // Authenticated SSE invalidation stream with reconnect & tab-resume authoritative reread
+  const hasRateLimitCooldown = rateLimitCooldown !== null;
   useEffect(() => {
-    if (!client || !session || !target || !generation || logoutError || accessDenied) {
+    if (
+      !client ||
+      !session ||
+      !target ||
+      !generation ||
+      logoutError ||
+      accessDenied ||
+      hasRateLimitCooldown
+    ) {
       return;
     }
 
@@ -1082,7 +1232,9 @@ export function App() {
         const delayMs = Math.min(10_000, 1000 * 2 ** Math.min(attempt, 3));
         attempt += 1;
         reconnectTimer = window.setTimeout(async () => {
-          if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (closed || !isCurrentEpoch(capturedEpoch, epochSignal) || isRateLimitCooldownActive()) {
+            return;
+          }
           try {
             const activeSession = await client.getSession(epochSignal);
             if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -1096,6 +1248,7 @@ export function App() {
             if (activeSession.actor.github_user_id !== capturedActorId) {
               bumpContextEpoch();
               clearProtectedPayloads();
+              clearRateLimitCooldown();
               clearAllDrafts();
               client.setCsrfToken(activeSession.csrf_token);
               updateSession(activeSession);
@@ -1119,9 +1272,9 @@ export function App() {
             });
           } catch (error) {
             if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            handleApiFailure(error);
+            handleApiFailure(error, 'read');
           }
-          if (!closed && isCurrentEpoch(capturedEpoch, epochSignal)) {
+          if (!closed && isCurrentEpoch(capturedEpoch, epochSignal) && !isRateLimitCooldownActive()) {
             connect();
           }
         }, delayMs);
@@ -1152,7 +1305,10 @@ export function App() {
     generation,
     logoutError,
     accessDenied,
+    hasRateLimitCooldown,
     isCurrentEpoch,
+    isRateLimitCooldownActive,
+    clearRateLimitCooldown,
     refetchReviewAndViewed,
     handleUnauthorized,
     handleApiFailure,
@@ -1169,6 +1325,7 @@ export function App() {
     setSessionRefreshError(null);
     bumpContextEpoch();
     clearProtectedPayloads();
+    clearRateLimitCooldown();
     clearAllDrafts();
     setAuthBanner(null);
     setLogoutError(null);
@@ -1219,18 +1376,20 @@ export function App() {
     logoutBusy,
     bumpContextEpoch,
     clearProtectedPayloads,
+    clearRateLimitCooldown,
     clearAllDrafts,
     updateSession,
   ]);
 
   const handleResumeSession = useCallback(async () => {
-    if (!client) return;
+    if (!client || isRateLimitCooldownActive()) return;
     const seq = ++authCheckSeqRef.current;
     setSessionRefreshError(null);
     try {
       const fresh = await client.getSession();
       if (authCheckSeqRef.current !== seq) return;
       setCsrfChecking(false);
+      clearRateLimitCooldown();
       if (fresh) {
         const priorActorId =
           preservedActorIdRef.current ?? sessionRef.current?.actor.github_user_id ?? null;
@@ -1273,6 +1432,9 @@ export function App() {
         handleForbidden(error.code, error.message);
         return;
       }
+      if (isApiError(error) && error.status === 429) {
+        applyRateLimitCooldown(error, 'session');
+      }
       const formatted: FormErrorState = isApiError(error)
         ? { code: error.code, message: error.message }
         : {
@@ -1283,7 +1445,15 @@ export function App() {
       setSessionRefreshError(formatted);
       setAuthBanner(null);
     }
-  }, [client, clearAllDrafts, updateSession, handleForbidden]);
+  }, [
+    client,
+    clearAllDrafts,
+    updateSession,
+    handleForbidden,
+    isRateLimitCooldownActive,
+    clearRateLimitCooldown,
+    applyRateLimitCooldown,
+  ]);
 
   const drafts = useMemo(
     () => ({
@@ -1370,7 +1540,8 @@ export function App() {
         !comparison ||
         !target ||
         !generation ||
-        !compareScopeKey
+        !compareScopeKey ||
+        isRateLimitCooldownActive()
       ) {
         return;
       }
@@ -1465,9 +1636,10 @@ export function App() {
           }
         }
         setSubmitConflict(null);
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setScopedCreateErrors((prev) => ({
           ...prev,
@@ -1493,6 +1665,8 @@ export function App() {
       compareScopeKey,
       updateScopedDrafts,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
     ],
@@ -1546,7 +1720,16 @@ export function App() {
   const handleSaveEdit = useCallback(
     async (comment: ReviewComment) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -1625,9 +1808,10 @@ export function App() {
           });
         }
         setSubmitConflict(null);
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setScopedEditErrors((prev) => ({
           ...prev,
@@ -1659,6 +1843,8 @@ export function App() {
       updateScopedDrafts,
       updateScopedEditBaselines,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -1740,7 +1926,16 @@ export function App() {
   const handleDeleteComment = useCallback(
     async (comment: ReviewComment, expectedContentVersion?: number) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -1771,9 +1966,10 @@ export function App() {
 
         applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setScopedDeleteErrors((prev) => ({
           ...prev,
@@ -1803,6 +1999,8 @@ export function App() {
       generation,
       reviewScopeKey,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -1834,7 +2032,16 @@ export function App() {
   const handleSubmitReply = useCallback(
     async (comment: ReviewComment) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -1885,9 +2092,10 @@ export function App() {
             return { ...prev, [capturedScope]: nextBucket };
           });
         }
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setScopedReplyErrors((prev) => ({
           ...prev,
@@ -1918,6 +2126,8 @@ export function App() {
       reviewScopeKey,
       updateScopedDrafts,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -1957,7 +2167,16 @@ export function App() {
   const handleToggleComplete = useCallback(
     async (comment: ReviewComment) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -1987,9 +2206,10 @@ export function App() {
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
         applyReviewState(nextReview, capturedActorId);
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setScopedCompleteErrors((prev) => ({
           ...prev,
@@ -2019,6 +2239,8 @@ export function App() {
       generation,
       reviewScopeKey,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -2028,7 +2250,9 @@ export function App() {
   const handleSubmitReview = useCallback(
     async (confirmConflictRevision?: number) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !target || !reviewVersion) return;
+      if (!client || !activeSession || !target || !reviewVersion || isRateLimitCooldownActive()) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -2057,9 +2281,10 @@ export function App() {
 
         applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
+        clearRateLimitCooldown();
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        const formatted = handleApiFailure(error);
+        const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (isApiError(error) && error.status === 409) {
           // Never auto-replace stale Submit selection: refetch fresh revision & require reconfirm
@@ -2075,7 +2300,7 @@ export function App() {
             });
           } catch (innerError) {
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            const innerFormatted = handleApiFailure(innerError);
+            const innerFormatted = handleApiFailure(innerError, 'read');
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             setSubmitError(innerFormatted);
           }
@@ -2094,6 +2319,8 @@ export function App() {
       reviewVersion,
       selectedSubmitIds,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       handleApiFailure,
       applyReviewState,
     ],
@@ -2102,7 +2329,16 @@ export function App() {
   const updateViewedState = useCallback(
     async (file: FileEntry, viewed: boolean, collapsed: boolean) => {
       const activeSession = sessionRef.current;
-      if (!client || !activeSession || !comparison || !target || !generation) return;
+      if (
+        !client ||
+        !activeSession ||
+        !comparison ||
+        !target ||
+        !generation ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
@@ -2144,6 +2380,7 @@ export function App() {
             if (nextViewed.viewed.github_user_id !== capturedActorId) return;
 
             applyViewedState(nextViewed, capturedTarget);
+            clearRateLimitCooldown();
             if (!collapsed && !fileContentsRef.current[key]) {
               void fetchSingleFile(capturedSnapshot, file);
             }
@@ -2166,12 +2403,12 @@ export function App() {
                 });
               } catch (innerError) {
                 if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-                const formatted = handleApiFailure(innerError);
+                const formatted = handleApiFailure(innerError, 'read');
                 if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
                 setViewedBannerError(formatted);
               }
             } else {
-              const formatted = handleApiFailure(error);
+              const formatted = handleApiFailure(error, 'mutation');
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               setViewedBannerError(formatted);
             }
@@ -2198,6 +2435,8 @@ export function App() {
       target,
       generation,
       isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
       applyViewedState,
       fetchSingleFile,
       handleApiFailure,
@@ -2272,8 +2511,25 @@ export function App() {
   const visibleViewedVersion =
     session && !logoutError && !accessDenied ? viewedVersion : null;
 
+  const rateLimitActive = rateLimitCooldown !== null && !rateLimitCooldown.elapsed;
+  const showRateLimitReadCard = Boolean(
+    session &&
+      !logoutError &&
+      !accessDenied &&
+      route.kind === 'compare' &&
+      !visibleComparison &&
+      !visibleReviewVersion &&
+      rateLimitCooldown?.mode === 'read',
+  );
+
   const effectiveLiveState: LiveConnectionState =
-    !client || !session || !visibleTarget || !generation || logoutError || accessDenied
+    !client ||
+    !session ||
+    !visibleTarget ||
+    !generation ||
+    logoutError ||
+    accessDenied ||
+    hasRateLimitCooldown
       ? 'offline'
       : liveState;
 
@@ -2335,6 +2591,7 @@ export function App() {
                   <button
                     type="button"
                     className="rv-btn rv-btn-secondary rv-btn-sm"
+                    disabled={rateLimitActive}
                     onClick={() => void handleResumeSession()}
                   >
                     Resume session
@@ -2350,6 +2607,28 @@ export function App() {
               Dismiss
             </button>
           </div>
+        </div>
+      )}
+
+      {rateLimitCooldown && !showRateLimitReadCard && !logoutError && !accessDenied && (
+        <div className="rv-banner rv-banner-warn" role={rateLimitActive ? 'alert' : 'status'}>
+          <div className="rv-banner-body">
+            <strong>{rateLimitCooldown.code}:</strong> {rateLimitCooldown.message}{' '}
+            {rateLimitActive
+              ? `(wait ${formatCooldownDuration(rateLimitCooldown.retryAfterSeconds)} before explicitly retrying; unsaved edits are preserved)`
+              : '(cooldown elapsed — you may explicitly retry now)'}
+          </div>
+          {!rateLimitActive && (
+            <div className="rv-banner-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost rv-btn-sm"
+                onClick={clearRateLimitCooldown}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2399,6 +2678,7 @@ export function App() {
                 <button
                   type="button"
                   className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
                   onClick={() => {
                     setAccessDenied(null);
                     setAuthBanner(null);
@@ -2447,6 +2727,7 @@ export function App() {
                 <button
                   type="button"
                   className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
                   onClick={() => void handleResumeSession()}
                 >
                   Retry session check
@@ -2488,6 +2769,7 @@ export function App() {
                     <button
                       type="button"
                       className="rv-btn rv-btn-secondary"
+                      disabled={rateLimitActive}
                       onClick={() => void handleResumeSession()}
                     >
                       Resume session
@@ -2509,6 +2791,45 @@ export function App() {
               <button
                 type="button"
                 className="rv-btn rv-btn-primary"
+                onClick={() => navigateTo(config.public_base)}
+              >
+                Back to review home
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : showRateLimitReadCard && rateLimitCooldown ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>GitHub rate limit reached</h1>
+            <p>
+              <strong>{rateLimitCooldown.code}:</strong> {rateLimitCooldown.message}
+            </p>
+            <p>
+              {rateLimitActive
+                ? `Wait ${formatCooldownDuration(rateLimitCooldown.retryAfterSeconds)} before explicitly retrying.`
+                : 'Cooldown elapsed — click Retry to reload the review explicitly.'}
+            </p>
+            {hasUnsavedDrafts && (
+              <p>
+                Your unsaved edits are preserved for this account and will be restored when the
+                review reloads.
+              </p>
+            )}
+            <div className="rv-form-actions">
+              {route.kind === 'compare' && (
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
+                  onClick={() => void loadComparison(route.params)}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className="rv-btn rv-btn-secondary"
                 onClick={() => navigateTo(config.public_base)}
               >
                 Back to review home
@@ -2549,6 +2870,7 @@ export function App() {
                   <button
                     type="button"
                     className="rv-btn rv-btn-secondary rv-btn-sm"
+                    disabled={rateLimitActive}
                     onClick={() => {
                       if (route.kind === 'compare') {
                         void loadComparison(route.params);
@@ -2581,6 +2903,7 @@ export function App() {
                 submitError={submitError}
                 submitConflict={submitConflict}
                 onDismissConflict={() => setSubmitConflict(null)}
+                rateLimitActive={rateLimitActive}
               />
             )}
 
@@ -2689,6 +3012,7 @@ export function App() {
                 onNavigateAnchorUrl={(href) =>
                   navigateTo(extractRelativeHref(href, config.public_base))
                 }
+                rateLimitActive={rateLimitActive}
               />
             )}
           </main>

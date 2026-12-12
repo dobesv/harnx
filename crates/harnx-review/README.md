@@ -158,10 +158,11 @@ cache eviction can make code unavailable (`410 snapshot_unavailable`); the servi
 substitutes default-branch bytes. Saved quotes remain readable without code. Changed
 local HEAD/files return `409 stale_snapshot`.
 
-Errors have fixed credential-safe `{error,message}` bodies. Other notable statuses:
+Errors have fixed credential-safe `{error,message}` bodies. GitHub throttling adds numeric
+`retry_after_seconds` and a matching decimal `Retry-After` header (see below). Other notable statuses:
 `400 invalid_request`, `401 authentication_required`, `403 repository_access_denied`,
-`404 ref_unavailable`, `413 resource_limit`, `422 empty_repository`, `502 github_unavailable`
-and `504 git_timeout`. Resource/auth outages are not reported as missing snapshots.
+`404 ref_unavailable`, `413 resource_limit`, `422 empty_repository`, `429 github_rate_limited`,
+`502 github_unavailable` and `504 git_timeout`. Resource/auth outages are not reported as missing snapshots.
 Unrelated histories return an explicit no-merge-base error. For criss-cross GitHub
 history, the service checks the GitHub compare result's node id and selects it only if
 it's one of Git's best ancestors. Pinned reopen verifies that ancestor locally. Configured-local
@@ -325,8 +326,30 @@ CSRF header. On 401 preserve editor text and start login with current same-base 
 403 `csrf_rejected`, clear protected view and refresh `GET api/auth/session`, preserving
 unsaved drafts for explicit retry only after verifying the same signed-in actor (scrubbing
 drafts on actor change, logout, or true denial); on other 403 errors show repository-access
-denial and scrub drafts; on 502/503 show explicit retry/error, never empty content.
+denial and scrub drafts. On `429 github_rate_limited`, retain unsaved drafts, hide unavailable
+protected content, and wait for `Retry-After` before explicitly retrying. Never automatically
+replay a mutation. On 502/503 show explicit retry/error, never empty content.
 Static shell may load before login but contains no repository data.
+
+GitHub can return **403 or 429 for primary and secondary rate limits**, not only denied access.
+The REST transport recognizes 429, primary `x-ratelimit-remaining: 0`, a `Retry-After` header,
+or a bounded top-level JSON `message` indicating a secondary rate limit / API rate limit exceeded.
+These return HTTP 429 with fixed `error: "github_rate_limited"`, message
+`"GitHub rate limit reached; wait before explicitly retrying"`, and `retry_after_seconds`.
+No upstream messages, URLs, cookies, or arbitrary headers reach clients. Secondary classification
+reads at most 8 KiB; an oversized unclassified 403 fails as `502 github_unavailable`, not denial.
+Header evidence needs no response-body read.
+
+The retry delay follows [GitHub's documented rate-limit recovery rules](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#rate-limit-errors):
+valid decimal `Retry-After` seconds first, then the primary `x-ratelimit-reset` UTC epoch delta,
+otherwise 60 seconds. Hints are parsed as unsigned 64-bit integers with at most 20 digits;
+malformed/overflowing values are discarded, elapsed/zero delays become 1 second, and valid
+large hints are never shortened. Clients must not overflow timer APIs or retry before that
+interval. Service does not queue, sleep, or replay throttled requests; callers enforce the wait
+before another request. Every retry runs fresh browser/session, user and backend authorization.
+Throttling neither revokes a browser session nor grants access to warm cached content. SSE closes
+on failed background reauthorization; its subsequent authorized reread/reconnect returns the same
+retryable error while GitHub remains limited. Genuine denial remains 403 with no retry hint.
 
 Canonical repository id plus Contents-read probe run under BOTH service and user credential
 on every repository request; positive grant cache TTL is **zero**, stricter than 60-second
