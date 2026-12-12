@@ -28,12 +28,23 @@ impl ReviewStore {
         generation: &str,
         user: u64,
     ) -> Result<ViewedVersion> {
+        self.read_viewed_with_review(target, generation, user)
+            .await
+            .map(|(_, viewed)| viewed)
+    }
+    pub(super) async fn read_viewed_with_review(
+        &self,
+        target: &ReviewTarget,
+        generation: &str,
+        user: u64,
+    ) -> Result<(super::model::ReviewVersion, ViewedVersion)> {
         self.require(target, generation).await?;
         let key = Self::viewed_key(target, generation, user)?;
         let entry = self.viewed.entry(&key).await?;
         let version = decode_viewed(&self.viewed, entry.as_ref(), generation, user)?;
-        self.require(target, generation).await?;
-        Ok(version)
+        // Return the final generation fence, not a review read from before the viewed lookup.
+        let review = self.require(target, generation).await?;
+        Ok((review, version))
     }
     pub async fn put_viewed(
         &self,

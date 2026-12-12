@@ -178,19 +178,21 @@ impl BashServer {
     // env helpers
     // -----------------------------------------------------------------------
 
-    /// Validate that every key in a per-call `env` map is a legal environment
-    /// variable name.  Keys must be non-empty and must not contain `=` or NUL
-    /// bytes, because:
-    /// - In sandbox mode the key is embedded in `--env KEY=VALUE`; a `=` in
-    ///   the key makes the `KEY` / `VALUE` split in `sandbox-run` ambiguous.
-    /// - On all platforms, the OS env API rejects keys with NUL bytes.
+    /// Reject entries the OS environment API cannot represent, before snapshot
+    /// or process setup. Diagnostics must not include potentially secret values.
     pub(crate) fn validate_extra_env(env: &HashMap<String, String>) -> Result<(), ErrorData> {
-        for key in env.keys() {
+        for (key, value) in env {
             if key.is_empty() || key.contains('=') || key.contains('\0') {
                 return Err(ErrorData::invalid_params(
                     format!(
                         "invalid env key {key:?}: keys must be non-empty and must not contain '=' or NUL"
                     ),
+                    None,
+                ));
+            }
+            if value.contains('\0') {
+                return Err(ErrorData::invalid_params(
+                    format!("invalid env value for {key:?}: values must not contain NUL"),
                     None,
                 ));
             }
@@ -201,6 +203,14 @@ impl BashServer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_child_values_fail_without_disclosing_the_value() {
+        let env = HashMap::from([("VALUE".into(), "fixture-secret\0suffix".into())]);
+        let error = BashServer::validate_extra_env(&env).unwrap_err();
+        assert!(error.message.contains("values must not contain NUL"));
+        assert!(!error.message.contains("fixture-secret"));
+    }
+
     use super::*;
 
     #[test]

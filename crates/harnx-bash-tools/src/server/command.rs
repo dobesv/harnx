@@ -1,6 +1,46 @@
 // Auto-split from server.rs / handlers.rs for cohesion. See server/mod.rs.
 use super::*;
 
+/// Pin helper selection before any invocation can supply PATH or a working dir.
+/// A custom relative path is operator configuration, relative to server startup;
+/// the default helper is packaged beside the executable, never searched on PATH.
+#[cfg(unix)]
+pub(crate) fn trusted_helper_path(configured: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    if configured == Path::new("harnx-sandbox-exec") {
+        let executable = std::env::current_exe().context("locate sandbox helper sibling")?;
+        let directory = executable
+            .parent()
+            .context("executable has no parent directory")?;
+        return Ok(directory.join(configured));
+    }
+    std::path::absolute(configured).context("resolve configured sandbox helper path")
+}
+
+#[cfg(unix)]
+async fn child_env_stdin(env: &HashMap<String, String>) -> Result<Stdio, ErrorData> {
+    use tokio::io::AsyncSeekExt as _;
+    let entries: Vec<_> = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let bytes = harnx_sandbox_common::child_env::encode(&entries)
+        .map_err(|error| internal_error(format!("invalid sandbox child environment: {error}")))?;
+    // An unlinked mode-0600 file has no path to race, leak in argv or leave on
+    // cancellation. Unlike a pipe, writing before spawn cannot fill a buffer.
+    let file = tempfile::tempfile().map_err(|error| {
+        internal_error(format!("create sandbox environment transport: {error}"))
+    })?;
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(&bytes)
+        .await
+        .map_err(|error| internal_error(format!("write sandbox environment transport: {error}")))?;
+    file.rewind().await.map_err(|error| {
+        internal_error(format!("rewind sandbox environment transport: {error}"))
+    })?;
+    Ok(Stdio::from(file.into_std().await))
+}
+
 /// Expands template grant paths against the server process's ambient
 /// environment. Callers run this while loading templates, before child
 /// processes clear their environment.
@@ -94,17 +134,6 @@ fn append_sandbox_command_args(args: &mut Vec<OsString>, spec: &SandboxCommandSp
     args.push(spec.exec_dir.as_os_str().to_owned());
     args.push(OsString::from("--working-dir"));
     args.push(spec.working_dir.as_os_str().to_owned());
-    for name in &spec.pass_env {
-        args.push(OsString::from("--env"));
-        args.push(OsString::from(name));
-    }
-    // Values travel in the launcher's environment, never its process arguments.
-    if let Some(extra_env) = spec.extra_env {
-        for key in extra_env.keys() {
-            args.push(OsString::from("--env"));
-            args.push(OsString::from(key));
-        }
-    }
     for path in &spec.read_paths {
         args.push(OsString::from("--read"));
         args.push(path.as_os_str().to_owned());
@@ -121,13 +150,7 @@ fn append_sandbox_command_args(args: &mut Vec<OsString>, spec: &SandboxCommandSp
 impl BashServer {
     #[cfg(unix)]
     pub(crate) fn build_sandbox_args(&self, _working_dir: &Path) -> Vec<OsString> {
-        let mut args = build_default_sandbox_args(&self.inner.sandbox_config);
-        for (key, _) in self.build_child_env() {
-            args.push(OsString::from("--env"));
-            args.push(OsString::from(key));
-        }
-
-        args
+        build_default_sandbox_args(&self.inner.sandbox_config)
     }
 
     pub(crate) async fn write_script_file(
@@ -159,23 +182,21 @@ impl BashServer {
     ) -> Result<CommandWrap, ErrorData> {
         let mut sb_args = self.build_sandbox_args(spec.working_dir);
         append_sandbox_command_args(&mut sb_args, &spec);
-        let mut launcher_env: HashMap<String, String> =
-            self.build_child_env().into_iter().collect();
+        let mut child_env: HashMap<String, String> = self.build_child_env().into_iter().collect();
         for name in &spec.pass_env {
             if let Ok(value) = std::env::var(name) {
-                launcher_env.insert(name.clone(), value);
+                child_env.insert(name.clone(), value);
             }
         }
         // Explicit template/per-call env wins over sandbox-only inheritance.
         if let Some(extra_env) = spec.extra_env {
-            launcher_env.extend(extra_env.clone());
+            child_env.extend(extra_env.clone());
         }
+        let stdin = child_env_stdin(&child_env).await?;
         let SandboxCommandSpec {
-            working_dir,
-            exec_dir,
-            command,
-            ..
+            exec_dir, command, ..
         } = spec;
+        sb_args.push(OsString::from("--env-stdin"));
         sb_args.push(OsString::from("--"));
         if let Some((interp, shebang_args)) = parse_shebang(command) {
             let script_path = self.write_script_file(exec_dir, command).await?;
@@ -199,12 +220,14 @@ impl BashServer {
             redacted_invocation(&sandbox_run_path, &sb_args)
         );
         Ok(CommandWrap::with_new(sandbox_run_path, |command_wrap| {
+            // Even dynamically linked helpers must start without child loader,
+            // runtime or path controls. Child values are parsed as data later.
             command_wrap.env_clear();
-            command_wrap.envs(launcher_env);
+            command_wrap.env("PATH", "/usr/bin:/bin");
             command_wrap
                 .args(&sb_args)
-                .current_dir(working_dir)
-                .stdin(Stdio::null())
+                .current_dir("/")
+                .stdin(stdin)
                 .stdout(stdout)
                 .stderr(stderr);
         }))
@@ -388,7 +411,7 @@ mod sandbox_capability_tests {
     }
 
     #[test]
-    fn sandbox_capabilities_emit_read_env_and_no_network_args() {
+    fn sandbox_capabilities_emit_grants_but_leave_environment_to_private_transport() {
         let mut spec = spec(Path::new("/workspace"), Path::new("/tmp/execution"));
         spec.read_paths = vec![PathBuf::from("/home/x/.config/gh")];
         spec.pass_env = vec!["GH_TOKEN".to_string()];
@@ -398,7 +421,7 @@ mod sandbox_capability_tests {
         append_sandbox_command_args(&mut args, &spec);
 
         assert!(contains_pair(&args, "--read", "/home/x/.config/gh"));
-        assert!(contains_pair(&args, "--env", "GH_TOKEN"));
+        assert!(!args.iter().any(|arg| arg == "--env" || arg == "GH_TOKEN"));
         assert!(!args.iter().any(|arg| arg == "GH_TOKEN="));
         assert!(args.iter().any(|arg| arg == "--no-network"));
     }
@@ -426,7 +449,7 @@ mod sandbox_capability_tests {
 
         append_sandbox_command_args(&mut args, &spec);
 
-        assert!(contains_pair(&args, "--env", "TOKEN"));
+        assert!(!args.iter().any(|arg| arg == "--env" || arg == "TOKEN"));
         assert!(!args
             .iter()
             .any(|arg| arg.to_string_lossy().contains("bound")));

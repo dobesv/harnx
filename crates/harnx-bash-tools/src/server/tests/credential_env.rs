@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 const NAMES: [&str; 3] = ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_REVIEW_TOKEN"];
 
-async fn invoke(toolset: &BashToolset, tool: &str, args: Value) -> Value {
+pub(super) async fn invoke(toolset: &BashToolset, tool: &str, args: Value) -> Value {
     toolset
         .invoke_with_context(ToolInvocation {
             tool: tool.into(),
@@ -25,7 +25,7 @@ async fn invoke(toolset: &BashToolset, tool: &str, args: Value) -> Value {
         .unwrap()
 }
 
-fn stdout(result: &Value) -> anyhow::Result<Value> {
+pub(super) fn stdout(result: &Value) -> anyhow::Result<Value> {
     let text = result["content"][0]["text"]
         .as_str()
         .context("tool result must contain text")?;
@@ -95,7 +95,7 @@ async fn sandbox_launcher_environment_and_argv_do_not_leak_ambient_credentials()
     let directory = TestDir::new();
     let launcher = directory.path().join("inspect-launcher.py");
     // Inspect the actual exec boundary without claiming namespace confinement.
-    std::fs::write(&launcher, "#!/usr/bin/env python3\nimport json, os, sys\nprint(json.dumps({'argv':sys.argv[1:], 'env':{k:os.environ.get(k) for k in ['GH_TOKEN','GITHUB_TOKEN','HARNX_REVIEW_TOKEN','PROXY_TOKEN']}}))\n").unwrap();
+    std::fs::write(&launcher, "#!/usr/bin/python3\nimport json, os, sys\nprint(json.dumps({'argv':sys.argv[1:], 'startup_env':dict(os.environ), 'cwd':os.getcwd(), 'env':dict(json.load(sys.stdin))}))\n").unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut config = enabled_sandbox_config();
     config.sandbox_run_path = launcher;
@@ -135,6 +135,11 @@ async fn sandbox_launcher_environment_and_argv_do_not_leak_ambient_credentials()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["cwd"], "/");
+        assert_eq!(value["startup_env"]["PATH"], "/usr/bin:/bin");
+        for name in NAMES.into_iter().chain(["PROXY_TOKEN"]) {
+            assert_eq!(value["startup_env"][name], Value::Null, "{value}");
+        }
         assert_eq!(value["env"]["GH_TOKEN"], Value::Null);
         assert_eq!(value["env"]["GITHUB_TOKEN"], Value::Null);
         let args = value["argv"].to_string();
@@ -142,11 +147,10 @@ async fn sandbox_launcher_environment_and_argv_do_not_leak_ambient_credentials()
         if extra.is_some() {
             assert_eq!(value["env"]["HARNX_REVIEW_TOKEN"], "fixture-scoped-secret");
             assert_eq!(value["env"]["PROXY_TOKEN"], "fixture-proxy-secret");
-            assert!(value["argv"]
-                .as_array()
-                .unwrap()
-                .windows(2)
-                .any(|pair| pair == [json!("--env"), json!("HARNX_REVIEW_TOKEN")]));
+            let argv = value["argv"].as_array().unwrap();
+            assert!(argv.contains(&json!("--env-stdin")));
+            assert!(!argv.contains(&json!("--env")));
+            assert!(!argv.contains(&json!("HARNX_REVIEW_TOKEN")));
         } else {
             assert_eq!(value["env"]["HARNX_REVIEW_TOKEN"], Value::Null);
         }

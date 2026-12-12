@@ -443,7 +443,7 @@ describe('Review App UX & contract invariants', () => {
 
   it('refetches review and viewed on SSE invalidation, supports empty approval, and preserves drafts on 401', async () => {
     const initialReview = makeReview(1, []);
-    const updatedWithReply = makeReview(2, [
+    const updatedWithReply = makeReview(4, [
       {
         id: '5'.repeat(32),
         author: { kind: 'github', github_user_id: 8, login: 'bob' },
@@ -2316,5 +2316,607 @@ describe('Review App UX & contract invariants', () => {
       { id: c1.id, content_version: 1 },
       { id: c2.id, content_version: 1 },
     ]);
+  });
+
+  it('ignores stale same-generation GET rollbacks and recovers when generation changes with old-gen 410 viewed', async () => {
+    const newGeneration = 'e'.repeat(32);
+    const initialReview = makeReview(2, []);
+    const approvedReview: ReviewVersion = {
+      revision: 3,
+      review: {
+        ...initialReview.review,
+        reviewers: {
+          '7': {
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            selected: [],
+          },
+        },
+      },
+    };
+    const staleOlderReview = makeReview(1, []);
+    const nextGenReview: ReviewVersion = {
+      revision: 1,
+      review: {
+        ...initialReview.review,
+        generation: newGeneration,
+        comments: [
+          {
+            id: '7'.repeat(32),
+            author: { kind: 'github', github_user_id: 8, login: 'bob' },
+            content_version: 1,
+            version: 1,
+            body: 'Fresh generation feedback',
+            anchor: {
+              snapshot: makeComparison(initialReview).snapshot,
+              file: makeComparison(initialReview).files[0],
+              quote: null,
+              url: 'http://localhost/review/owner/repo/compare/a...b',
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:05:00Z',
+            updated_at: '2026-12-11T00:05:00Z',
+          },
+        ],
+      },
+    };
+
+    let reviewFetchPhase: 'stale' | 'newGen' = 'stale';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-mono',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/submit') && method === 'POST') {
+          return jsonResponse(approvedReview);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          return jsonResponse(reviewFetchPhase === 'stale' ? staleOlderReview : nextGenReview);
+        }
+        if (url.includes('/viewed')) {
+          const parsedUrl = new URL(url);
+          const reqGen = parsedUrl.searchParams.get('generation');
+          if (reqGen === generation && reviewFetchPhase === 'newGen') {
+            return jsonResponse(
+              { error: 'generation_mismatch', message: 'Generation rotated' },
+              410,
+            );
+          }
+          if (reqGen === generation && reviewFetchPhase === 'stale') {
+            return jsonResponse({
+              revision: 0,
+              viewed: { generation, github_user_id: 7, files: {} },
+            });
+          }
+          return jsonResponse({
+            revision: 1,
+            viewed: {
+              generation: newGeneration,
+              github_user_id: 7,
+              files: {
+                f1: {
+                  base_sha: baseSha,
+                  merge_base_sha: mergeBaseSha,
+                  path: 'edit.txt',
+                  old_id: '1'.repeat(40),
+                  new_id: '2'.repeat(40),
+                  viewed: true,
+                  collapsed: false,
+                },
+              },
+            },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Submit approval \(0 comments\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Ready \(approved, 0 comments\)/i)).toBeInTheDocument();
+    });
+
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const sse = MockEventSource.instances[0];
+
+    // Stale lower revision in same generation must NOT roll back approved readiness
+    await act(async () => {
+      sse.emit('invalidate', { reason: 'review' });
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/Ready \(approved, 0 comments\)/i)).toBeInTheDocument();
+    });
+
+    // Generation bump where old-gen GET /viewed returns 410 recovers via new-gen GET /viewed
+    reviewFetchPhase = 'newGen';
+    await act(async () => {
+      sse.emit('invalidate', { reason: 'review' });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Fresh generation feedback')).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('1 of 1 viewed')).toBeInTheDocument();
+    expect(screen.queryByText(/generation_mismatch/i)).not.toBeInTheDocument();
+  });
+
+  it('serializes concurrent PUT /viewed mutations so rapid Viewed + Collapse toggles use sequential revisions', async () => {
+    const initialReview = makeReview(1, []);
+    const putRevisions: number[] = [];
+    let resolveFirstPut!: (response: Response) => void;
+    let putCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-viewed',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          return jsonResponse({
+            revision: 0,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.includes('/viewed') && method === 'PUT') {
+          putCount += 1;
+          const body = JSON.parse(String(init?.body)) as {
+            expected_revision: number;
+            file: { viewed: boolean; collapsed: boolean };
+          };
+          putRevisions.push(body.expected_revision);
+          if (putCount === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveFirstPut = resolve;
+            });
+          }
+          return jsonResponse({
+            revision: body.expected_revision + 1,
+            viewed: {
+              generation,
+              github_user_id: 7,
+              files: {
+                k1: {
+                  base_sha: baseSha,
+                  merge_base_sha: mergeBaseSha,
+                  path: 'edit.txt',
+                  old_id: '1'.repeat(40),
+                  new_id: '2'.repeat(40),
+                  viewed: body.file.viewed,
+                  collapsed: body.file.collapsed,
+                },
+              },
+            },
+          } satisfies ViewedVersion);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const viewedCheckbox = await screen.findByLabelText('Viewed');
+    const collapseButton = screen.getByRole('button', { name: 'Collapse edit.txt' });
+
+    await user.click(viewedCheckbox);
+    // Second mutation queued while first PUT is still in flight
+    await user.click(collapseButton);
+    expect(putCount).toBe(1);
+
+    await act(async () => {
+      resolveFirstPut(
+        jsonResponse({
+          revision: 1,
+          viewed: {
+            generation,
+            github_user_id: 7,
+            files: {
+              k1: {
+                base_sha: baseSha,
+                merge_base_sha: mergeBaseSha,
+                path: 'edit.txt',
+                old_id: '1'.repeat(40),
+                new_id: '2'.repeat(40),
+                viewed: true,
+                collapsed: true,
+              },
+            },
+          },
+        } satisfies ViewedVersion),
+      );
+    });
+
+    await waitFor(() => {
+      expect(putRevisions).toEqual([0, 1]);
+    });
+  });
+
+  it('handles redirected logout, 401 logout with active session, 404 ref_unavailable, and Resume session after banner dismissal', async () => {
+    const initialReview = makeReview(1, []);
+    let logoutBehavior: 'redirect' | 'stale401' | 'ok' = 'redirect';
+    let sessionAlive = true;
+    let compare404RefUnavailable = false;
+    let create401 = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          if (!sessionAlive) {
+            return jsonResponse({ error: 'authentication_required', message: 'Signed out' }, 401);
+          }
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-logout-guard',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.endsWith('/review/auth/logout') && method === 'POST') {
+          if (logoutBehavior === 'redirect') {
+            return new Response(null, {
+              status: 302,
+              headers: { location: 'https://github.com/login/oauth/authorize' },
+            });
+          }
+          if (logoutBehavior === 'stale401') {
+            return jsonResponse({ error: 'authentication_required', message: 'Not cleared' }, 401);
+          }
+          sessionAlive = false;
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes('/review/api/compare')) {
+          if (compare404RefUnavailable) {
+            return jsonResponse(
+              { error: 'ref_unavailable', message: 'Missing commit ref' },
+              404,
+            );
+          }
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 0,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.includes('/comments') && method === 'POST' && create401) {
+          return jsonResponse(
+            { error: 'authentication_required', message: 'Expired' },
+            401,
+          );
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('@alice');
+
+    // Redirected logout preserves sign-out incomplete error & Retry button
+    await user.click(screen.getByRole('button', { name: 'Sign out' }));
+    await waitFor(() => {
+      expect(screen.getByText(/Sign-out incomplete/i)).toBeInTheDocument();
+    });
+    expect(screen.getAllByRole('button', { name: 'Retry sign out' }).length).toBeGreaterThanOrEqual(
+      1,
+    );
+
+    // 401 logout when session is still active stays incomplete instead of showing signed-out screen
+    logoutBehavior = 'stale401';
+    await user.click(screen.getAllByRole('button', { name: 'Retry sign out' })[0]);
+    await waitFor(() => {
+      expect(screen.getByText(/Sign-out incomplete/i)).toBeInTheDocument();
+    });
+
+    // Clean logout succeeds
+    logoutBehavior = 'ok';
+    await user.click(screen.getAllByRole('button', { name: 'Retry sign out' })[0]);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /GitHub sign-in required/i })).toBeInTheDocument();
+    });
+
+    // Sign back in with draft -> 401 -> _blank Sign in link + single Resume session after dismissing banner
+    sessionAlive = true;
+    cleanup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: /Comment on file/i }));
+    await user.type(screen.getByLabelText(/File comment on edit\.txt/i), 'Unsaved draft text');
+    create401 = true;
+    await user.click(screen.getByRole('button', { name: /Save comment/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/session expired or was revoked/i)).toBeInTheDocument();
+    });
+    // Sign in opens in new tab when drafts exist; banner holds Resume session without duplicating in card
+    const signInLinks = screen.getAllByRole('link', { name: /Sign in with GitHub/i });
+    expect(signInLinks.some((link) => link.getAttribute('target') === '_blank')).toBe(true);
+    expect(screen.getAllByRole('button', { name: /Resume session/i })).toHaveLength(1);
+
+    // Dismissing banner reveals Resume session in center card
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.getAllByRole('button', { name: /Resume session/i })).toHaveLength(1);
+
+    // 404 ref_unavailable transitions to Access denied without duplicate authBanner
+    cleanup();
+    create401 = false;
+    compare404RefUnavailable = true;
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Access denied/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Missing commit ref/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
+  });
+
+  it('skips redundant GET pairs only on matching complete reconcile/initial tuples, retries after 503, and always rereads on forced hints or reconnect/visibility', async () => {
+    let currentReview = makeReview(1, []);
+    let currentViewed: ViewedVersion = {
+      revision: 0,
+      viewed: { generation, github_user_id: 7, files: {} },
+    };
+    let reviewGetCount = 0;
+    let viewedGetCount = 0;
+    let failNextReviewGet = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-sse-idle',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(currentReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          if (failNextReviewGet) {
+            failNextReviewGet = false;
+            return jsonResponse({ error: 'unavailable', message: 'NATS 503' }, 503);
+          }
+          return jsonResponse(currentReview);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          return jsonResponse(currentViewed);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText('@alice');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    await waitFor(() => expect(viewedGetCount).toBe(1));
+    const sse = MockEventSource.instances[0];
+    const baselineReviewGets = reviewGetCount; // 0 (initial load came via compare)
+    const baselineViewedGets = viewedGetCount; // 1
+
+    // 1. Matching initial + multiple matching idle reconcile ticks (with viewed_revision: 0) produce ZERO GETs
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'initial',
+        generation,
+        review_revision: 1,
+        viewed_revision: 0,
+      });
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 1,
+        viewed_revision: 0,
+      });
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 1,
+        viewed_revision: 0,
+      });
+    });
+    expect(reviewGetCount).toBe(baselineReviewGets);
+    expect(viewedGetCount).toBe(baselineViewedGets);
+
+    // 2. Incomplete / malformed reconcile tuple (missing viewed_revision) forces reread
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 1,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(baselineReviewGets + 1));
+    expect(viewedGetCount).toBe(baselineViewedGets + 1);
+
+    // 3. Missed revision advertised by reconcile forces reread & applies new state, then next matching reconcile skips
+    currentReview = makeReview(2, [
+      {
+        id: '8'.repeat(32),
+        author: { kind: 'github', github_user_id: 8, login: 'bob' },
+        content_version: 1,
+        version: 1,
+        body: 'Missed revision caught by reconcile',
+        anchor: {
+          snapshot: makeComparison(currentReview).snapshot,
+          file: makeComparison(currentReview).files[0],
+          quote: null,
+          url: 'http://localhost/review/owner/repo/compare/a...b',
+        },
+        replies: [],
+        completed: false,
+        created_at: '2026-12-11T00:02:00Z',
+        updated_at: '2026-12-11T00:02:00Z',
+      },
+    ]);
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Missed revision caught by reconcile')).toBeInTheDocument();
+    });
+    const afterCatchupReviewGets = reviewGetCount;
+    const afterCatchupViewedGets = viewedGetCount;
+
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+    expect(reviewGetCount).toBe(afterCatchupReviewGets);
+    expect(viewedGetCount).toBe(afterCatchupViewedGets);
+
+    // 4. Forced hints ('review', 'resync') ALWAYS reread; transient 503 forces retry on next matching reconcile
+    failNextReviewGet = true;
+    await act(async () => {
+      sse.emit('invalidate', { reason: 'review' });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 1));
+
+    // Next reconcile has the same tuple (2, 0) but MUST NOT skip because prior refetch failed with 503
+    currentReview = makeReview(2, [
+      ...currentReview.review.comments,
+    ]);
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 2));
+
+    // Forced resync + tab visibility resume also always reread
+    await act(async () => {
+      sse.emit('invalidate', { reason: 'resync' });
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 3));
+
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible',
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 4));
+
+    // SSE onerror triggers reconnect & unconditional refetch once backoff fires
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await act(async () => {
+        sse.onerror?.();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 5));
+      expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildCompareUrl,
   extractRelativeHref,
@@ -18,7 +18,8 @@ import {
   matchViewedForFile,
   reviewTargetKey,
 } from '../lib/reviewState.ts';
-import { ReviewApiClient } from '../lib/api.ts';
+import { ReviewApiClient, isApiError } from '../lib/api.ts';
+import { buildFileDiffMetadata, isQuoteInVisibleHunks } from '../lib/diffModel.ts';
 import type {
   FileEntry,
   ReviewComment,
@@ -433,5 +434,122 @@ describe('actor, target, and local_commit provenance isolation', () => {
     expect(worktreeEvents.searchParams.get('source')).toBeNull();
     expect(worktreeEvents.searchParams.get('mapping')).toBe('repo:work');
     expect(worktreeEvents.searchParams.get('fingerprint')).toBe('e'.repeat(40));
+  });
+});
+
+describe('diffModel and API redirect guards', () => {
+  it('uses backend unified patch directly and detects visible hunk vs collapsed context lines', () => {
+    const oldLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n') + '\n';
+    const newLines = oldLines.replace('line 2\n', 'line 2 updated\n');
+    const patch = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,4 +1,4 @@',
+      ' line 1',
+      '-line 2',
+      '+line 2 updated',
+      ' line 3',
+      ' line 4',
+    ].join('\n');
+
+    const result = buildFileDiffMetadata(sampleFile, {
+      file: sampleFile,
+      old_content: oldLines,
+      new_content: newLines,
+      patch,
+      placeholder: null,
+    });
+    expect(result.diffError).toBeNull();
+    expect(result.fileDiff).not.toBeNull();
+    expect(result.fileDiff?.hunks.length).toBe(1);
+
+    // Line inside hunk is visible
+    expect(
+      isQuoteInVisibleHunks(result.fileDiff, {
+        side: 'new',
+        start: 2,
+        end: 2,
+        text: 'line 2 updated',
+        blob_id: sampleFile.new_id!,
+      }),
+    ).toBe(true);
+
+    // Unchanged line 25 outside visible hunk context is NOT visible inline
+    expect(
+      isQuoteInVisibleHunks(result.fileDiff, {
+        side: 'new',
+        start: 25,
+        end: 25,
+        text: 'line 25',
+        blob_id: sampleFile.new_id!,
+      }),
+    ).toBe(false);
+
+    expect(
+      isQuoteInVisibleHunks(null, {
+        side: 'new',
+        start: 2,
+        end: 2,
+        text: 'line 2 updated',
+        blob_id: sampleFile.new_id!,
+      }),
+    ).toBe(false);
+  });
+
+  it('fast-paths identical content and enforces fallback byte budget without throwing', () => {
+    const same = buildFileDiffMetadata(sampleFile, {
+      file: sampleFile,
+      old_content: 'same\n',
+      new_content: 'same\n',
+      patch: null,
+      placeholder: null,
+    });
+    expect(same.diffError).toBeNull();
+    expect(same.fileDiff?.hunks).toEqual([]);
+
+    const oversized = 'x'.repeat(300_000);
+    const overBudget = buildFileDiffMetadata(sampleFile, {
+      file: sampleFile,
+      old_content: oversized,
+      new_content: `${oversized}y`,
+      patch: null,
+      placeholder: null,
+    });
+    expect(overBudget.fileDiff).toBeNull();
+    expect(overBudget.diffError).toMatch(/exceeded the browser diff size budget/i);
+  });
+
+  it('treats redirected session and logout responses safely instead of following login redirects', async () => {
+    const client = new ReviewApiClient({
+      public_base: 'http://localhost/review/',
+      api_base: 'http://localhost/review/api/',
+      auth_required: true,
+    });
+
+    const redirectResponse = new Response(null, {
+      status: 302,
+      headers: { location: 'https://github.com/login/oauth/authorize' },
+    });
+    const fetchMock = vi.fn(async () => redirectResponse);
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      await expect(client.getSession()).rejects.toSatisfy(
+        (err: unknown) =>
+          isApiError(err) && err.code === 'authentication_required' && err.status === 401,
+      );
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://localhost/review/api/auth/session',
+        expect.objectContaining({ redirect: 'manual', credentials: 'same-origin' }),
+      );
+
+      client.setCsrfToken('csrf-token');
+      await expect(client.logout()).rejects.toSatisfy(
+        (err: unknown) => isApiError(err) && err.code === 'logout_redirected' && err.status === 502,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -172,12 +172,32 @@ data: {"reason":"initial","generation":"...","review_revision":123,"viewed_revis
 
 ```
 
-Subsequent `invalidate` events carry only a `reason`: `review`, `viewed`, `overflow`,
-`resync` or `reconcile`. No comment, quote, cookie or OAuth token appears in an event.
-Watch both review and current user's viewed state before initial leader reads. Every
-invalidation means refetch **both** authorized review and viewed state. Also do full
-rereads on error, EOF, reconnect or page resume; there is no Last-Event-ID replay contract.
-Preserve editor text during conflicts, authentication errors and reloads.
+Periodic `reconcile` events carry the same complete revision tuple:
+
+```text
+event: invalidate
+data: {"reason":"reconcile","generation":"...","review_revision":123,"viewed_revision":0}
+
+```
+
+Tuple fields come from authoritative leader reads: a generation check, current user's
+viewed read, then a final generation-checked review read. This is not a cross-key atomic
+snapshot. A concurrent write can make a tuple stale; active watches and later periodic
+reconciliation still report changes. Revision zero is valid absent viewed state.
+
+A browser may skip rereading on `initial` or `reconcile` only when a valid, complete tuple
+matches **successfully applied** review and viewed state for the current actor, target and
+page epoch. Advertised revisions are hints, never applied data. A failed or partial reread
+must not advance applied revisions: the next identical periodic tuple must retry. Missing,
+malformed or mismatching tuples require refetching **both** authorized states. Older clients
+that always reread remain compatible.
+
+Other `invalidate` events carry only a `reason`: `review`, `viewed`, `overflow` or `resync`.
+They always require refetching **both** authorized states. No comment, quote, cookie or
+OAuth token appears in an event. Watch both review and current user's viewed state before
+initial leader reads. Also do full rereads on error, EOF, reconnect or page resume; there
+is no Last-Event-ID replay contract. Preserve editor text during conflicts, authentication
+errors and reloads.
 
 Watches are exact-key header-only KV consumers. Subscription precedes consumer activation;
 one unacked notification per watch plus a one-slot SSE queue bounds buffering independently
@@ -186,6 +206,10 @@ reread; 15-second reconciliation covers silent stalls/reconnect gaps. Browser se
 both repository grants are rechecked at most 30 seconds apart, and never after grant expiry.
 An expired/revoked grant or unrecoverable error closes the stream. Reconnect authorization
 fails closed. Stream permits remain held through consumer cleanup; shutdown closes bodies.
+Reconciliation still reopens both consumers every 15 seconds; this protocol change avoids
+redundant browser GETs, not watch churn. Authorization remains uncached and independently
+rechecked; matching tuples do not extend grants or change the 30-second bound. Stream limits
+bound resources per replica, not aggregate GitHub quota across replicas/tabs.
 
 ## Machine operations
 

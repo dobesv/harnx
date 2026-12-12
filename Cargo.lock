@@ -5523,11 +5523,14 @@ dependencies = [
 name = "harnx-sandbox-common"
 version = "0.36.2"
 dependencies = [
+ "anyhow",
  "birdcage",
  "bitflags 2.13.2",
  "harnx-tool-allow",
  "libc",
  "log",
+ "rustix 1.1.4",
+ "serde_json",
  "tempfile",
 ]
 

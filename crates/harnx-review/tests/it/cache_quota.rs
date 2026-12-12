@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::fixtures::{git, request, Fixture};
+use harnx_review::{config::ServiceConfig, git::directory_bytes, model::Source, Service};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::atomic::Ordering::SeqCst, time::Duration};
+
+const REPO_CAP: u64 = 64 * 1024;
+
+fn bounded_config(f: &Fixture) -> ServiceConfig {
+    let mut config = f.config("quota");
+    config.limits.max_repo_bytes = REPO_CAP;
+    config.limits.max_cache_bytes = 3 * REPO_CAP;
+    config.limits.fetch_interval = Duration::from_secs(3600);
+    config
+}
+
+async fn push_growth(f: &Fixture) -> String {
+    // Distinct digests keep the real Git pack larger than the cap after compression.
+    let payload: Vec<_> = (0..4096u32)
+        .flat_map(|n| Sha256::digest(n.to_le_bytes()))
+        .collect();
+    tokio::fs::write(f.checkout.join("growth"), payload)
+        .await
+        .unwrap();
+    git(&f.checkout, &["add", "growth"]).await;
+    git(&f.checkout, &["commit", "-m", "fixture growth"]).await;
+    f.push().await;
+    git(&f.checkout, &["rev-parse", "HEAD"]).await
+}
+
+async fn root_bytes(path: &Path) -> u64 {
+    directory_bytes(path, u64::MAX).await.unwrap()
+}
+
+// The same quota governs a forced branch refresh and acquisition of a missing exact pin.
+async fn rejected_warm_growth(exact_pin: bool) {
+    let f = Fixture::new().await;
+    let config = bounded_config(&f);
+    let root = config.cache_root.clone();
+    let service = Service::new(config, f.github()).await.unwrap();
+    let old = service.compare(request(&f), 42).await.unwrap();
+    let live = root.join("42");
+    assert!(root_bytes(&live).await < REPO_CAP);
+    let oid = push_growth(&f).await;
+    let mut compare = request(&f);
+    compare.head = if exact_pin {
+        oid.clone()
+    } else {
+        "new-branch".into()
+    };
+    if !exact_pin {
+        git(&f.remote, &["update-ref", "refs/heads/new-branch", &oid]).await;
+    }
+    let fetches = service.git.metrics.fetches.load(SeqCst);
+    let result = service.compare(compare, 42).await.unwrap_err();
+    assert_eq!(result.message, "repository disk limit exceeded");
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), fetches + 1);
+    assert!(!live.exists(), "rejected mutation must not be reusable");
+    assert!(
+        root_bytes(&root).await < REPO_CAP,
+        "staging bytes reclaimed"
+    );
+
+    assert_eq!(
+        service.compare(request(&f), 42).await.unwrap_err().code,
+        "resource_limit"
+    );
+    assert!(
+        !live.exists(),
+        "cold retry must not publish oversized roots either"
+    );
+    git(
+        &f.remote,
+        &["update-ref", "refs/heads/feature/name", &f.feature],
+    )
+    .await;
+    if !exact_pin {
+        git(&f.remote, &["update-ref", "-d", "refs/heads/new-branch"]).await;
+    }
+    let rebuilt = service.compare(request(&f), 42).await.unwrap();
+    assert_eq!(rebuilt.snapshot.head_sha, old.snapshot.head_sha);
+    let published = git(
+        &live,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/harnx-review/published/",
+        ],
+    )
+    .await;
+    assert!(!published.contains(&oid));
+    assert!(root_bytes(&live).await <= REPO_CAP);
+}
+
+#[tokio::test]
+async fn warm_branch_growth_reclaims_rejected_bytes_then_rebuilds_certified_heads() {
+    rejected_warm_growth(false).await;
+}
+
+#[tokio::test]
+async fn warm_exact_pin_growth_reclaims_rejected_bytes_and_publication_root() {
+    rejected_warm_growth(true).await;
+}
+
+#[tokio::test]
+async fn already_oversized_active_reservation_is_refused_without_evicting_or_undercounting() {
+    let f = Fixture::new().await;
+    let mut config = bounded_config(&f);
+    config.limits.max_cache_bytes = 2 * REPO_CAP;
+    let service = Service::new(config, f.github()).await.unwrap();
+    f.state.id.store(43, SeqCst);
+    let peer_repo = service
+        .compare(request(&f), 43)
+        .await
+        .unwrap()
+        .snapshot
+        .repo;
+    f.state.id.store(42, SeqCst);
+    let repo = service
+        .compare(request(&f), 42)
+        .await
+        .unwrap()
+        .snapshot
+        .repo;
+    let mut active = service.cache.acquire(&repo, Source::Github).await.unwrap();
+    let filler = active.path.join("oversized-fixture");
+    tokio::fs::File::create(&filler)
+        .await
+        .unwrap()
+        .set_len(2 * REPO_CAP)
+        .await
+        .unwrap();
+    let fetches = service.git.metrics.fetches.load(SeqCst);
+    assert_eq!(
+        service
+            .cache
+            .refresh(&mut active, &repo, true)
+            .await
+            .unwrap_err()
+            .code,
+        "resource_limit"
+    );
+    assert_eq!(
+        service.git.metrics.fetches.load(SeqCst),
+        fetches,
+        "reject before fetching"
+    );
+    assert!(
+        f.root.path().join("quota/43").is_dir(),
+        "evicting peers cannot fix an oversized active repository"
+    );
+    let mut peer = service
+        .cache
+        .acquire(&peer_repo, Source::Github)
+        .await
+        .unwrap();
+    f.state.id.store(43, SeqCst);
+    assert_eq!(
+        service
+            .cache
+            .refresh(&mut peer, &peer_repo, true)
+            .await
+            .unwrap_err()
+            .code,
+        "resource_limit"
+    );
+    assert!(
+        filler.is_file(),
+        "reservation and sweep do not remove an active handle"
+    );
+    drop(active);
+    service
+        .cache
+        .refresh(&mut peer, &peer_repo, true)
+        .await
+        .unwrap();
+    assert!(!filler.exists());
+    assert_eq!(
+        git(
+            &peer.path,
+            &["rev-parse", "refs/remotes/origin/feature/name"]
+        )
+        .await,
+        f.feature
+    );
+}
+
+#[tokio::test]
+async fn cancelled_warm_update_never_exposes_staging_to_next_handle() {
+    let f = Fixture::new().await;
+    let service = Service::new(bounded_config(&f), f.github()).await.unwrap();
+    let repo = service
+        .compare(request(&f), 42)
+        .await
+        .unwrap()
+        .snapshot
+        .repo;
+    let active = service.cache.acquire(&repo, Source::Github).await.unwrap();
+    let live = active.path.clone();
+    push_growth(&f).await;
+    f.state.hold_git.store(true, SeqCst);
+    let update = {
+        let service = service.clone();
+        let repo = repo.clone();
+        tokio::spawn(async move {
+            let mut handle = active;
+            service.cache.refresh(&mut handle, &repo, true).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), f.state.entered_git.notified())
+        .await
+        .unwrap();
+    assert!(
+        !live.exists(),
+        "in-flight Git writes outside published path"
+    );
+    let waiting = service.cache.acquire(&repo, Source::Github);
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err(),
+        "same-id readers wait for exclusivity"
+    );
+    git(
+        &f.remote,
+        &["update-ref", "refs/heads/feature/name", &f.feature],
+    )
+    .await;
+    update.abort();
+    assert!(update.await.unwrap_err().is_cancelled());
+    assert!(root_bytes(live.parent().unwrap()).await < REPO_CAP);
+    f.state.hold_git.store(false, SeqCst);
+    f.state.release_git.notify_waiters();
+    let handle = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        git(
+            &handle.path,
+            &["rev-parse", "refs/remotes/origin/feature/name"]
+        )
+        .await,
+        f.feature
+    );
+}
+
+#[tokio::test]
+async fn startup_reclaims_abandoned_stage_and_oversized_bound_clone_but_not_unbound_files() {
+    let f = Fixture::new().await;
+    let config = bounded_config(&f);
+    let root = config.cache_root.clone();
+    let service = Service::new(config.clone(), f.github()).await.unwrap();
+    service.compare(request(&f), 42).await.unwrap();
+    drop(service);
+    let residue = root.join(".clone-update-interrupted");
+    let unknown = root.join("999");
+    for path in [&residue, &unknown] {
+        tokio::fs::create_dir(path).await.unwrap();
+    }
+    for path in [root.join("42"), residue.clone(), unknown.clone()] {
+        tokio::fs::File::create(path.join("fixture-data"))
+            .await
+            .unwrap()
+            .set_len(REPO_CAP + 1)
+            .await
+            .unwrap();
+    }
+    let restarted = Service::new(config, f.github()).await.unwrap();
+    assert!(!residue.exists() && !root.join("42").exists());
+    assert!(unknown.join("fixture-data").exists());
+    assert_eq!(
+        restarted
+            .compare(request(&f), 42)
+            .await
+            .unwrap()
+            .snapshot
+            .head_sha,
+        f.feature
+    );
+    assert!(root_bytes(&root).await <= 3 * REPO_CAP);
+}
+
+#[tokio::test]
+async fn warm_preflight_identity_failure_keeps_last_verified_pins() {
+    let f = Fixture::new().await;
+    let (service, old) = f.comparison("quota").await;
+    let repo = &old.snapshot.repo;
+    let mut active = service.cache.acquire(repo, Source::Github).await.unwrap();
+    let fetches = service.git.metrics.fetches.load(SeqCst);
+    f.state.id.store(repo.id + 1, SeqCst);
+    assert_eq!(
+        service
+            .cache
+            .refresh(&mut active, repo, true)
+            .await
+            .unwrap_err()
+            .code,
+        "repository_access_denied"
+    );
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), fetches);
+    assert_eq!(
+        git(
+            &active.path,
+            &[
+                "rev-parse",
+                &format!("refs/harnx-review/published/{}", f.feature)
+            ]
+        )
+        .await,
+        f.feature
+    );
+}

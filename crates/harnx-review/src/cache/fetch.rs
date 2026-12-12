@@ -8,7 +8,6 @@ use crate::{
 use std::path::Path;
 
 impl Cache {
-    // qual:allow(iosp) — Fetch eligibility depends on the locked handle timestamp; reserve/fetch/touch ordering must stay visible for local-index and cache-budget safety.
     pub async fn refresh(
         &self,
         handle: &mut CacheHandle,
@@ -16,23 +15,20 @@ impl Cache {
         force: bool,
     ) -> Result<()> {
         handle.require_repository(repo)?;
-        if !force
-            && now().saturating_sub(handle._guard.last_fetch)
-                < self.config.limits.fetch_interval.as_secs()
-        {
-            return Ok(());
-        }
-        let _maintenance = self.maintenance.lock().await;
-        if !handle.local {
-            self.reserve(repo.id).await?;
-        }
-        self.fetch_heads(&handle.path, repo, !handle.local).await?;
-        handle._guard.last_fetch = now();
-        if !handle.local {
-            self.check_size(&handle.path).await?;
-            Self::touch(handle).await?;
+        if handle.refresh_due(force, self.config.limits.fetch_interval) {
+            self.refresh_heads(handle, repo).await?;
         }
         Ok(())
+    }
+
+    async fn refresh_heads(&self, handle: &mut CacheHandle, repo: &Repository) -> Result<()> {
+        // Identity/permission failures do not disturb the current clone.
+        let heads = self.head_inventory(repo).await?;
+        let managed = !handle.local;
+        let update = self.begin_update(handle).await?;
+        self.fetch_heads(update.path(), repo, &heads, managed)
+            .await?;
+        update.finish(self, true).await
     }
 
     pub(super) async fn fetch(
@@ -95,26 +91,30 @@ impl Cache {
                         error
                     }
                 })?;
-            let _maintenance = self.maintenance.lock().await;
-            if !handle.local {
-                self.reserve(repo.id).await?;
-            }
+            let managed = !handle.local;
+            let update = self.begin_update(handle).await?;
             if !present {
-                self.fetch_pin(handle, repo, id).await?;
+                self.fetch_pin(update.path(), managed, repo, id).await?;
             }
-            if !handle.local {
-                self.publish_roots(&handle.path, String::new(), &[*id])
+            if managed {
+                self.publish_roots(update.path(), String::new(), &[*id])
                     .await?;
-                self.check_size(&handle.path).await?;
             }
+            update.finish(self, false).await?;
         }
         Ok(())
     }
 }
 
 impl Cache {
-    async fn fetch_pin(&self, handle: &CacheHandle, repo: &Repository, id: &str) -> Result<()> {
-        self.fetch(&handle.path, repo, &[id], !handle.local)
+    async fn fetch_pin(
+        &self,
+        path: &Path,
+        managed: bool,
+        repo: &Repository,
+        id: &str,
+    ) -> Result<()> {
+        self.fetch(path, repo, &[id], managed)
             .await
             .map_err(|error| {
                 if error.code == "git_failed" {
@@ -123,7 +123,7 @@ impl Cache {
                     error
                 }
             })?;
-        if self.git.resolve(&handle.path, id).await?.as_deref() != Some(id) {
+        if self.git.resolve(path, id).await?.as_deref() != Some(id) {
             return Err(Error::unavailable());
         }
         Ok(())
@@ -131,6 +131,10 @@ impl Cache {
 }
 
 impl CacheHandle {
+    fn refresh_due(&self, force: bool, interval: std::time::Duration) -> bool {
+        force || now().saturating_sub(self._guard.last_fetch) >= interval.as_secs()
+    }
+
     fn require_repository(&self, repo: &Repository) -> Result<()> {
         if self.repo_id != repo.id {
             return Err(Error::forbidden());

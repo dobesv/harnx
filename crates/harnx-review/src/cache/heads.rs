@@ -11,23 +11,31 @@ const TRACKING: &str = "refs/remotes/origin/";
 const PUBLISHED: &str = "refs/harnx-review/published/";
 
 impl Cache {
-    pub(super) async fn fetch_heads(
+    pub(super) async fn head_inventory(
         &self,
-        path: &Path,
         repo: &Repository,
-        managed: bool,
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<String, String>> {
         let heads = self.github.published_heads(repo).await?;
         if heads.is_empty() {
             return Err(Error::unavailable());
         }
+        Ok(heads)
+    }
+
+    pub(super) async fn fetch_heads(
+        &self,
+        path: &Path,
+        repo: &Repository,
+        heads: &BTreeMap<String, String>,
+        managed: bool,
+    ) -> Result<()> {
         let mut tips: Vec<_> = heads.values().map(String::as_str).collect();
         tips.sort_unstable();
         tips.dedup();
         self.fetch(path, repo, &tips, managed).await?;
-        self.prune_tracking(path, &heads).await?;
+        self.prune_tracking(path, heads).await?;
         let mut updates = String::new();
-        for (branch, oid) in &heads {
+        for (branch, oid) in heads {
             updates.push_str(&format!("update {TRACKING}{branch}\0{oid}\0\0"));
         }
         // Publish tracking refs and proofs together. An extra object in a pack or an

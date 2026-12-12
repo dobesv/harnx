@@ -18,6 +18,7 @@ import type {
 import { ReviewApiClient, isApiError } from './lib/api.ts';
 import {
   buildViewedFilePayload,
+  classifyComment,
   fileKey,
   isOwnComment,
   isSameReviewTarget,
@@ -152,13 +153,22 @@ export function App() {
   const logoutErrorRef = useRef<FormErrorState | null>(null);
   const preservedActorIdRef = useRef<number | null>(null);
   const reviewRevisionRef = useRef<number | null>(null);
+  const reviewGenRef = useRef<string | null>(null);
+  const reviewTargetRef = useRef<ReviewTarget | null>(null);
+  const reviewCommentsRef = useRef<ReviewComment[]>([]);
   const viewedRevisionRef = useRef<number | null>(null);
+  const viewedGenRef = useRef<string | null>(null);
+  const viewedTargetRef = useRef<ReviewTarget | null>(null);
+  const fileContentsRef = useRef<Record<string, FileContent>>({});
   const initializedGenRef = useRef<string | null>(null);
   const fileAbortRef = useRef<AbortController | null>(null);
   const contextEpochRef = useRef(0);
   const epochControllerRef = useRef<AbortController>(new AbortController());
   const refetchInFlightEpochRef = useRef<number | null>(null);
   const refetchQueuedEpochRef = useRef<number | null>(null);
+  const lastRefetchFailedRef = useRef<boolean>(false);
+  const viewedQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const viewedOpSeqRef = useRef<Record<string, number>>({});
 
   const updateSession = useCallback((nextSession: SessionInfo | null) => {
     sessionRef.current = nextSession;
@@ -179,12 +189,8 @@ export function App() {
   }, [preservedActorId]);
 
   useEffect(() => {
-    reviewRevisionRef.current = reviewVersion?.revision ?? null;
-  }, [reviewVersion]);
-
-  useEffect(() => {
-    viewedRevisionRef.current = viewedVersion?.revision ?? null;
-  }, [viewedVersion]);
+    fileContentsRef.current = fileContents;
+  }, [fileContents]);
 
   const bumpContextEpoch = useCallback(() => {
     fileAbortRef.current?.abort();
@@ -233,7 +239,15 @@ export function App() {
     setLiveState('offline');
     initializedGenRef.current = null;
     reviewRevisionRef.current = null;
+    reviewGenRef.current = null;
+    reviewTargetRef.current = null;
+    reviewCommentsRef.current = [];
     viewedRevisionRef.current = null;
+    viewedGenRef.current = null;
+    viewedTargetRef.current = null;
+    fileContentsRef.current = {};
+    lastRefetchFailedRef.current = false;
+    viewedOpSeqRef.current = {};
   }, []);
 
   const clearAllDrafts = useCallback(() => {
@@ -264,6 +278,7 @@ export function App() {
       };
       setLocationUrl(next);
       resetCompareView();
+      setAuthBanner(null);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -397,6 +412,57 @@ export function App() {
     [],
   );
 
+  const applyReviewState = useCallback(
+    (
+      nextReview: ReviewVersion,
+      actorId: number | null,
+      options?: { syncSelection?: boolean },
+    ): boolean => {
+      const nextTarget = nextReview.review.target;
+      const nextGen = nextReview.review.generation;
+      if (
+        reviewTargetRef.current !== null &&
+        isSameReviewTarget(reviewTargetRef.current, nextTarget) &&
+        reviewGenRef.current === nextGen &&
+        reviewRevisionRef.current !== null &&
+        nextReview.revision < reviewRevisionRef.current
+      ) {
+        return false;
+      }
+      reviewTargetRef.current = nextTarget;
+      reviewGenRef.current = nextGen;
+      reviewRevisionRef.current = nextReview.revision;
+      reviewCommentsRef.current = nextReview.review.comments;
+      setReviewVersion(nextReview);
+      if (options?.syncSelection !== false) {
+        syncSelectionForNewReview(nextReview, actorId);
+      }
+      return true;
+    },
+    [syncSelectionForNewReview],
+  );
+
+  const applyViewedState = useCallback(
+    (nextViewed: ViewedVersion, activeTarget: ReviewTarget): boolean => {
+      const nextGen = nextViewed.viewed.generation;
+      if (
+        viewedTargetRef.current !== null &&
+        isSameReviewTarget(viewedTargetRef.current, activeTarget) &&
+        viewedGenRef.current === nextGen &&
+        viewedRevisionRef.current !== null &&
+        nextViewed.revision < viewedRevisionRef.current
+      ) {
+        return false;
+      }
+      viewedTargetRef.current = activeTarget;
+      viewedGenRef.current = nextGen;
+      viewedRevisionRef.current = nextViewed.revision;
+      setViewedVersion(nextViewed);
+      return true;
+    },
+    [],
+  );
+
   const handleUnauthorized = useCallback(
     (code: string, message: string) => {
       const activeActorId = sessionRef.current?.actor.github_user_id ?? null;
@@ -420,7 +486,6 @@ export function App() {
       clearProtectedPayloads();
       clearAllDrafts();
       setAccessDenied({ code, message });
-      setAuthBanner({ code, message });
     },
     [bumpContextEpoch, clearProtectedPayloads, clearAllDrafts],
   );
@@ -433,7 +498,10 @@ export function App() {
             error.code,
             'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
           );
-        } else if (error.status === 403) {
+        } else if (
+          error.status === 403 ||
+          (error.status === 404 && error.code === 'ref_unavailable')
+        ) {
           handleForbidden(error.code, error.message);
         }
         return { code: error.code, message: error.message };
@@ -483,8 +551,7 @@ export function App() {
           };
           setComparison(syntheticComparison);
           setRetainedTarget(verified.target);
-          setReviewVersion(openedReview);
-          syncSelectionForNewReview(openedReview, capturedActorId);
+          applyReviewState(openedReview, capturedActorId);
 
           const viewed = await client.getViewed(
             verified.target,
@@ -493,7 +560,7 @@ export function App() {
           );
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
           if (viewed.viewed.github_user_id === capturedActorId) {
-            setViewedVersion(viewed);
+            applyViewedState(viewed, verified.target);
           }
           return;
         }
@@ -507,8 +574,7 @@ export function App() {
         setComparison(result);
         setRetainedTarget(result.target);
         if (result.review) {
-          setReviewVersion(result.review);
-          syncSelectionForNewReview(result.review, capturedActorId);
+          applyReviewState(result.review, capturedActorId);
           const viewed = await client.getViewed(
             result.target,
             result.review.review.generation,
@@ -516,7 +582,7 @@ export function App() {
           );
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
           if (viewed.viewed.github_user_id === capturedActorId) {
-            setViewedVersion(viewed);
+            applyViewedState(viewed, result.target);
           }
         }
       } catch (error) {
@@ -555,8 +621,7 @@ export function App() {
               const retained = await client.getReview(fallbackTarget, epochSignal);
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               if (!isSameReviewTarget(retained.review.target, fallbackTarget)) return;
-              setReviewVersion(retained);
-              syncSelectionForNewReview(retained, capturedActorId);
+              applyReviewState(retained, capturedActorId);
               const viewed = await client.getViewed(
                 fallbackTarget,
                 retained.review.generation,
@@ -564,13 +629,15 @@ export function App() {
               );
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               if (viewed.viewed.github_user_id === capturedActorId) {
-                setViewedVersion(viewed);
+                applyViewedState(viewed, fallbackTarget);
               }
             } catch (innerError) {
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               if (
                 isApiError(innerError) &&
-                (innerError.status === 401 || innerError.status === 403)
+                (innerError.status === 401 ||
+                  innerError.status === 403 ||
+                  (innerError.status === 404 && innerError.code === 'ref_unavailable'))
               ) {
                 handleApiFailure(innerError);
               }
@@ -589,7 +656,8 @@ export function App() {
       clearProtectedPayloads,
       isCurrentEpoch,
       handleApiFailure,
-      syncSelectionForNewReview,
+      applyReviewState,
+      applyViewedState,
     ],
   );
 
@@ -730,30 +798,39 @@ export function App() {
       try {
         do {
           refetchQueuedEpochRef.current = null;
-          const [nextReview, initialViewed] = await Promise.all([
+          const [reviewResult, viewedResult] = await Promise.allSettled([
             client.getReview(activeTarget, epochSignal),
             client.getViewed(activeTarget, currentGen, epochSignal),
           ]);
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (reviewResult.status === 'rejected') {
+            throw reviewResult.reason;
+          }
+          const nextReview = reviewResult.value;
           if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
 
-          let nextViewed = initialViewed;
+          let nextViewed: ViewedVersion;
           if (nextReview.review.generation !== currentGen) {
             currentGen = nextReview.review.generation;
             nextViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          } else if (viewedResult.status === 'rejected') {
+            throw viewedResult.reason;
+          } else {
+            nextViewed = viewedResult.value;
           }
           if (nextViewed.viewed.github_user_id !== activeActorId) return;
 
-          setReviewVersion(nextReview);
-          setViewedVersion(nextViewed);
-          syncSelectionForNewReview(nextReview, activeActorId);
+          lastRefetchFailedRef.current = false;
+          applyReviewState(nextReview, activeActorId);
+          applyViewedState(nextViewed, activeTarget);
         } while (
           refetchQueuedEpochRef.current === capturedEpoch &&
           isCurrentEpoch(capturedEpoch, epochSignal)
         );
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        lastRefetchFailedRef.current = true;
         handleApiFailure(error);
       } finally {
         if (refetchInFlightEpochRef.current === capturedEpoch) {
@@ -764,7 +841,15 @@ export function App() {
         }
       }
     },
-    [client, target, generation, isCurrentEpoch, handleApiFailure, syncSelectionForNewReview],
+    [
+      client,
+      target,
+      generation,
+      isCurrentEpoch,
+      handleApiFailure,
+      applyReviewState,
+      applyViewedState,
+    ],
   );
 
   // Authenticated SSE invalidation stream with reconnect & tab-resume authoritative reread
@@ -812,14 +897,32 @@ export function App() {
         if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
         try {
           const payload = JSON.parse(rawEvent.data) as InvalidateEvent;
-          if (payload.reason === 'initial') {
-            if (
-              payload.review_revision !== reviewRevisionRef.current ||
-              payload.viewed_revision !== viewedRevisionRef.current
-            ) {
-              triggerRefetch();
+          if (payload.reason === 'initial' || payload.reason === 'reconcile') {
+            const hasCompleteHint =
+              typeof payload.generation === 'string' &&
+              payload.generation.length > 0 &&
+              typeof payload.review_revision === 'number' &&
+              Number.isSafeInteger(payload.review_revision) &&
+              payload.review_revision >= 0 &&
+              typeof payload.viewed_revision === 'number' &&
+              Number.isSafeInteger(payload.viewed_revision) &&
+              payload.viewed_revision >= 0;
+            const matchesApplied =
+              hasCompleteHint &&
+              !lastRefetchFailedRef.current &&
+              refetchInFlightEpochRef.current !== capturedEpoch &&
+              sessionRef.current?.actor.github_user_id === capturedActorId &&
+              reviewTargetRef.current !== null &&
+              viewedTargetRef.current !== null &&
+              isSameReviewTarget(reviewTargetRef.current, capturedTarget) &&
+              isSameReviewTarget(viewedTargetRef.current, capturedTarget) &&
+              reviewGenRef.current === payload.generation &&
+              viewedGenRef.current === payload.generation &&
+              reviewRevisionRef.current === payload.review_revision &&
+              viewedRevisionRef.current === payload.viewed_revision;
+            if (matchesApplied) {
+              return;
             }
-            return;
           }
           triggerRefetch();
         } catch {
@@ -933,7 +1036,16 @@ export function App() {
       setLogoutError(null);
       setAuthBanner(null);
     } catch (error) {
-      if (isApiError(error) && error.status === 401) {
+      let confirmedSignedOut = false;
+      if (isApiError(error) && error.status === 401 && error.code !== 'logout_redirected') {
+        try {
+          const remainingSession = await client.getSession();
+          confirmedSignedOut = remainingSession === null;
+        } catch {
+          confirmedSignedOut = false;
+        }
+      }
+      if (confirmedSignedOut) {
         client.setCsrfToken(null);
         updateSession(null);
         setLogoutError(null);
@@ -1094,7 +1206,7 @@ export function App() {
         return { ...prev, [capturedScope]: nextBucket };
       });
       try {
-        const beforeIds = new Set(reviewVersion?.review.comments.map((c) => c.id) ?? []);
+        const beforeIds = new Set(reviewCommentsRef.current.map((c) => c.id));
         const nextReview = await client.createComment(
           capturedTarget,
           {
@@ -1109,8 +1221,22 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        const created = nextReview.review.comments.find((c) => !beforeIds.has(c.id));
-        setReviewVersion(nextReview);
+        const createdCandidates = nextReview.review.comments.filter(
+          (c) => !beforeIds.has(c.id) && isOwnComment(c, activeSession.actor),
+        );
+        const created =
+          createdCandidates.findLast(
+            (c) =>
+              c.body === body &&
+              c.anchor.file.old_path === file.old_path &&
+              c.anchor.file.new_path === file.new_path &&
+              (lines === null
+                ? c.anchor.quote === null
+                : c.anchor.quote?.side === lines.side &&
+                  c.anchor.quote?.start === lines.start &&
+                  c.anchor.quote?.end === lines.end),
+          ) ?? createdCandidates.at(-1);
+        applyReviewState(nextReview, activeSession.actor.github_user_id);
         setSelectedSubmitIds((prev) => {
           const next = new Set(prev);
           if (created) {
@@ -1165,9 +1291,9 @@ export function App() {
       generation,
       compareScopeKey,
       scopedDrafts,
-      reviewVersion,
       isCurrentEpoch,
       handleApiFailure,
+      applyReviewState,
     ],
   );
 
@@ -1235,8 +1361,7 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        setReviewVersion(nextReview);
-        syncSelectionForNewReview(nextReview, capturedActorId);
+        applyReviewState(nextReview, capturedActorId);
         setScopedOpenEdits((prev) => ({
           ...prev,
           [capturedScope]: {
@@ -1286,7 +1411,7 @@ export function App() {
       scopedDrafts,
       isCurrentEpoch,
       handleApiFailure,
-      syncSelectionForNewReview,
+      applyReviewState,
       refetchReviewAndViewed,
     ],
   );
@@ -1352,8 +1477,7 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        setReviewVersion(nextReview);
-        syncSelectionForNewReview(nextReview, capturedActorId);
+        applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -1388,7 +1512,7 @@ export function App() {
       reviewScopeKey,
       isCurrentEpoch,
       handleApiFailure,
-      syncSelectionForNewReview,
+      applyReviewState,
       refetchReviewAndViewed,
     ],
   );
@@ -1450,7 +1574,7 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        setReviewVersion(nextReview);
+        applyReviewState(nextReview, capturedActorId);
         setScopedOpenReplies((prev) => ({
           ...prev,
           [capturedScope]: {
@@ -1499,6 +1623,7 @@ export function App() {
       scopedDrafts,
       isCurrentEpoch,
       handleApiFailure,
+      applyReviewState,
       refetchReviewAndViewed,
     ],
   );
@@ -1565,7 +1690,7 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        setReviewVersion(nextReview);
+        applyReviewState(nextReview, capturedActorId);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
@@ -1599,6 +1724,7 @@ export function App() {
       reviewScopeKey,
       isCurrentEpoch,
       handleApiFailure,
+      applyReviewState,
       refetchReviewAndViewed,
     ],
   );
@@ -1633,9 +1759,8 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
-        setReviewVersion(nextReview);
+        applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
-        syncSelectionForNewReview(nextReview, capturedActorId);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
@@ -1646,7 +1771,7 @@ export function App() {
             const fresh = await client.getReview(capturedTarget, epochSignal);
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             if (!isSameReviewTarget(fresh.review.target, capturedTarget)) return;
-            setReviewVersion(fresh);
+            applyReviewState(fresh, capturedActorId, { syncSelection: false });
             setSubmitConflict({
               staleRevision: expectedRevision,
               refreshedRevision: fresh.revision,
@@ -1674,7 +1799,7 @@ export function App() {
       selectedSubmitIds,
       isCurrentEpoch,
       handleApiFailure,
-      syncSelectionForNewReview,
+      applyReviewState,
     ],
   );
 
@@ -1689,81 +1814,95 @@ export function App() {
       const capturedActorId = activeSession.actor.github_user_id;
       const capturedSnapshot = comparison.snapshot;
       const key = fileKey(file);
+      const opSeq = (viewedOpSeqRef.current[key] ?? 0) + 1;
+      viewedOpSeqRef.current[key] = opSeq;
 
       setViewedBusyKeys((prev) => ({ ...prev, [key]: true }));
       setPendingViewed((prev) => ({ ...prev, [key]: { viewed, collapsed } }));
       setViewedBannerError(null);
-      try {
-        const expectedRevision = viewedVersion?.revision ?? 0;
-        const payload = buildViewedFilePayload(
-          capturedSnapshot,
-          file,
-          viewed,
-          collapsed,
-        );
-        const nextViewed = await client.putViewed(
-          capturedTarget,
-          {
-            generation: capturedGen,
-            expected_revision: expectedRevision,
-            file: payload,
-          },
-          epochSignal,
-        );
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        if (nextViewed.viewed.github_user_id !== capturedActorId) return;
 
-        setViewedVersion(nextViewed);
-        if (!collapsed && !fileContents[key]) {
-          void fetchSingleFile(capturedSnapshot, file);
-        }
-      } catch (error) {
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-        if (isApiError(error) && error.status === 409) {
+      const run = viewedQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (reviewGenRef.current !== capturedGen) return;
           try {
-            const freshViewed = await client.getViewed(
+            const expectedRevision =
+              viewedGenRef.current === capturedGen ? (viewedRevisionRef.current ?? 0) : 0;
+            const payload = buildViewedFilePayload(
+              capturedSnapshot,
+              file,
+              viewed,
+              collapsed,
+            );
+            const nextViewed = await client.putViewed(
               capturedTarget,
-              capturedGen,
+              {
+                generation: capturedGen,
+                expected_revision: expectedRevision,
+                file: payload,
+              },
               epochSignal,
             );
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            if (freshViewed.viewed.github_user_id !== capturedActorId) return;
-            setViewedVersion(freshViewed);
-            setViewedBannerError({
-              code: 'review_conflict',
-              message:
-                'Viewed state was updated from another device; refreshed latest viewed state.',
-            });
-          } catch (innerError) {
+            if (nextViewed.viewed.github_user_id !== capturedActorId) return;
+
+            applyViewedState(nextViewed, capturedTarget);
+            if (!collapsed && !fileContentsRef.current[key]) {
+              void fetchSingleFile(capturedSnapshot, file);
+            }
+          } catch (error) {
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            const formatted = handleApiFailure(innerError);
-            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            setViewedBannerError(formatted);
+            if (isApiError(error) && error.status === 409) {
+              try {
+                const freshViewed = await client.getViewed(
+                  capturedTarget,
+                  capturedGen,
+                  epochSignal,
+                );
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                if (freshViewed.viewed.github_user_id !== capturedActorId) return;
+                applyViewedState(freshViewed, capturedTarget);
+                setViewedBannerError({
+                  code: 'review_conflict',
+                  message:
+                    'Viewed state was updated from another device; refreshed latest viewed state.',
+                });
+              } catch (innerError) {
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                const formatted = handleApiFailure(innerError);
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                setViewedBannerError(formatted);
+              }
+            } else {
+              const formatted = handleApiFailure(error);
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              setViewedBannerError(formatted);
+            }
+          } finally {
+            if (
+              isCurrentEpoch(capturedEpoch, epochSignal) &&
+              viewedOpSeqRef.current[key] === opSeq
+            ) {
+              setPendingViewed((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+              setViewedBusyKeys((prev) => ({ ...prev, [key]: false }));
+            }
           }
-        } else {
-          const formatted = handleApiFailure(error);
-          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-          setViewedBannerError(formatted);
-        }
-      } finally {
-        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
-          setPendingViewed((prev) => {
-            const next = { ...prev };
-            delete next[key];
-            return next;
-          });
-          setViewedBusyKeys((prev) => ({ ...prev, [key]: false }));
-        }
-      }
+        });
+      viewedQueueRef.current = run;
+      await run;
     },
     [
       client,
       comparison,
       target,
       generation,
-      viewedVersion,
-      fileContents,
       isCurrentEpoch,
+      applyViewedState,
       fetchSingleFile,
       handleApiFailure,
     ],
@@ -1775,13 +1914,13 @@ export function App() {
       return counts;
     }
     for (const comment of reviewVersion.review.comments) {
-      const match = comparison.files.find(
-        (f) =>
-          f.old_path === comment.anchor.file.old_path &&
-          f.new_path === comment.anchor.file.new_path,
+      const { matchingFile } = classifyComment(
+        comment,
+        comparison.snapshot,
+        comparison.files,
       );
-      if (match) {
-        const key = fileKey(match);
+      if (matchingFile) {
+        const key = fileKey(matchingFile);
         counts.set(key, (counts.get(key) ?? 0) + 1);
       }
     }
@@ -1858,6 +1997,7 @@ export function App() {
         onLogout={() => void handleLogout()}
         logoutBusy={logoutBusy}
         loginHref={loginHref}
+        openLoginInNewTab={hasUnsavedDrafts}
         onCopyPermalink={
           visibleComparison
             ? () => {
@@ -1940,9 +2080,23 @@ export function App() {
             </p>
             {loginHref && (
               <div className="rv-form-actions">
-                <a className="rv-btn rv-btn-primary" href={loginHref}>
+                <a
+                  className="rv-btn rv-btn-primary"
+                  href={loginHref}
+                  target={hasUnsavedDrafts ? '_blank' : undefined}
+                  rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                >
                   Sign in with GitHub
                 </a>
+                {!authBanner && (hasUnsavedDrafts || preservedActorId !== null) && (
+                  <button
+                    type="button"
+                    className="rv-btn rv-btn-secondary"
+                    onClick={() => void handleResumeSession()}
+                  >
+                    Resume session
+                  </button>
+                )}
               </div>
             )}
           </section>

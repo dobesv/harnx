@@ -56,7 +56,7 @@ impl Cache {
         self.sweep_locked(Some(active)).await?;
         let mut repos = self.disk_entries().await?;
         repos.sort_by_key(|entry| entry.binding.as_ref().map_or(u64::MAX, |b| b.last_used));
-        let mut budget = StorageBudget::new(&repos, active, &self.config.limits);
+        let mut budget = StorageBudget::new(&repos, active, &self.config.limits)?;
         for entry in repos {
             if budget.has_room() {
                 break;
@@ -144,7 +144,7 @@ impl Cache {
     // qual:allow(iosp) — Expiry decisions and incomplete-clone cleanup must remain inside one maintenance-lock scope and recheck active handles per candidate.
     async fn sweep_locked(&self, except: Option<u64>) -> Result<()> {
         for entry in self.disk_entries().await? {
-            if entry.expired(except, self.config.limits.cache_idle_ttl.as_secs()) {
+            if entry.should_reclaim(except, &self.config.limits) {
                 self.evict_if_idle(&entry).await?;
             }
         }
@@ -185,9 +185,11 @@ impl DiskEntry {
     fn evictable(&self, active: u64) -> bool {
         self.binding.is_some() && self.id != active
     }
-    fn expired(&self, except: Option<u64>, ttl: u64) -> bool {
+    fn should_reclaim(&self, except: Option<u64>, limits: &crate::config::Limits) -> bool {
         self.binding.as_ref().is_some_and(|binding| {
-            except != Some(binding.repo_id) && now().saturating_sub(binding.last_used) >= ttl
+            except != Some(binding.repo_id)
+                && (self.bytes > limits.max_repo_bytes
+                    || now().saturating_sub(binding.last_used) >= limits.cache_idle_ttl.as_secs())
         })
     }
 }
@@ -202,17 +204,21 @@ struct StorageBudget {
     count_cap: usize,
 }
 impl StorageBudget {
-    fn new(repos: &[DiskEntry], active: u64, limits: &crate::config::Limits) -> Self {
+    fn new(repos: &[DiskEntry], active: u64, limits: &crate::config::Limits) -> Result<Self> {
         let active = repos.iter().find(|entry| entry.id == active);
-        Self {
+        let active_bytes = active.map_or(0, |entry| entry.bytes);
+        // Replacing actual bytes with the reservation is valid only if the clone still fits.
+        // Evicting an unrelated repository cannot repair an oversized active one.
+        enforce_repo_size(active_bytes, limits.max_repo_bytes)?;
+        Ok(Self {
             bytes: repos.iter().map(|entry| entry.bytes).sum(),
             count: repos.len(),
-            active_bytes: active.map_or(0, |entry| entry.bytes),
+            active_bytes,
             active_exists: active.is_some(),
             repo_cap: limits.max_repo_bytes,
             cache_cap: limits.max_cache_bytes,
             count_cap: limits.max_repositories,
-        }
+        })
     }
     fn has_room(&self) -> bool {
         self.bytes

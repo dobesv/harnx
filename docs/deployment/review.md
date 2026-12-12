@@ -78,15 +78,17 @@ Packaging and asset resolution:
    - **Cookies, Origin, and CSRF:** Cookies are opaque, `HttpOnly`, host-only, `SameSite=Lax`, and scoped to the `--public-base` path. `Secure` follows the configured `--public-base` scheme (`https` is required everywhere except loopback `http://localhost`, `127.0.0.1`, or `[::1]`), never forwarded headers. Every browser `POST`, `PUT`, `PATCH`, and `DELETE` request—including read-only `POST api/compare`, `POST api/file`, and `POST api/snapshot`—requires an `Origin` header matching `--public-base` and an `X-CSRF-Token` from `GET api/auth/session`. Changing `--public-base`, `provider`, or `client_id` isolates existing flow/session keys and requires users to log in again.
 
 4. **Machine bearer grants (`machines` in `--auth-config`):**
-   - Generate a random secret of 32 to 256 ASCII `[A-Za-z0-9_-]` bytes and hash its trimmed UTF-8 text with lowercase SHA-256:
+   - Generate a random secret of 32 to 256 ASCII `[A-Za-z0-9_-]` bytes without a trailing newline, and hash those exact bytes with lowercase SHA-256:
 
      ```sh
      umask 077
-     openssl rand -hex 32 > /run/secrets/harnx-review/machine-key
+     printf '%s' "$(openssl rand -hex 32)" > /run/secrets/harnx-review/machine-key
      sha256sum /run/secrets/harnx-review/machine-key
      ```
 
-   - Put only the `token_sha256` digest in `auth.json`, never the plaintext key.
+     (If an existing key file ends with a newline, strip it before hashing, e.g. `tr -d '\r\n' < /run/secrets/harnx-review/machine-key | sha256sum`.)
+
+   - Put only the 64-character lowercase `token_sha256` digest in `auth.json`, never the plaintext key.
    - Grants require non-zero immutable GitHub `repo_ids`, an RFC3339 `expires_at` timestamp, and explicit `scopes` from `reviews:read`, `reviews:reply`, `reviews:resolve`.
    - Machine keys reject requests carrying browser `Cookie` headers, cannot access browser raw-content or diff routes, and cannot edit, submit, or impersonate browser reviewers. Grants are loaded at startup; update every replica's `auth.json` and restart replicas to rotate or revoke machine keys.
 

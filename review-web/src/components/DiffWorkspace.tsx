@@ -8,12 +8,9 @@ import {
   useState,
   type FormEvent,
 } from 'react';
-import {
-  parseDiffFromFile,
-  type DiffLineAnnotation,
-  type FileContents,
-  type FileDiffMetadata,
-  type SelectedLineRange,
+import type {
+  DiffLineAnnotation,
+  SelectedLineRange,
 } from '@pierre/diffs';
 import { FileDiff, WorkerPoolContextProvider } from '@pierre/diffs/react';
 import type {
@@ -27,6 +24,10 @@ import type {
   Snapshot,
   ViewedState,
 } from '../types.ts';
+import {
+  buildFileDiffMetadata,
+  isQuoteInVisibleHunks,
+} from '../lib/diffModel.ts';
 import {
   classifyComment,
   fileKey,
@@ -276,8 +277,12 @@ function DiffWorkspaceInner({
             onChangeDraft={onChangeDraft}
             fileComposerOpen={Boolean(openFileComposers[key])}
             onOpenFileComposer={() => {
-              if (!actor) {
-                setLocalCollapsed((prev) => ({ ...prev, [key]: false }));
+              if (effectiveCollapsed) {
+                if (snapshot && actor) {
+                  void onToggleCollapse(file, effectiveViewed, false);
+                } else {
+                  setLocalCollapsed((prev) => ({ ...prev, [key]: false }));
+                }
               }
               onOpenFileComposer(key);
             }}
@@ -478,6 +483,13 @@ function FileDiffCard({
   onToggleComplete,
   onNavigateAnchorUrl,
 }: FileDiffCardProps) {
+  const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
+
+  const { fileDiff, diffError } = useMemo(
+    () => buildFileDiffMetadata(file, content),
+    [file, content],
+  );
+
   const { inlineComments, nonInlineComments } = useMemo(() => {
     const inline: ReviewComment[] = [];
     const nonInline: ReviewComment[] = [];
@@ -487,8 +499,8 @@ function FileDiffCard({
         classified.sameContext &&
         !classified.outdated &&
         comment.anchor.quote !== null &&
-        content &&
-        !content.placeholder
+        fileDiff !== null &&
+        isQuoteInVisibleHunks(fileDiff, comment.anchor.quote)
       ) {
         inline.push(comment);
       } else {
@@ -496,33 +508,7 @@ function FileDiffCard({
       }
     }
     return { inlineComments: inline, nonInlineComments: nonInline };
-  }, [comments, snapshot, allFiles, content]);
-
-  const fileDiff = useMemo<FileDiffMetadata | null>(() => {
-    if (!content || content.placeholder) {
-      return null;
-    }
-    if (content.old_content === null && content.new_content === null) {
-      return null;
-    }
-    const oldFile: FileContents | null =
-      content.old_content !== null
-        ? {
-            name: file.old_path ?? path,
-            contents: content.old_content,
-            cacheKey: file.old_id ? `${file.old_id}:${file.old_path ?? ''}` : undefined,
-          }
-        : null;
-    const newFile: FileContents | null =
-      content.new_content !== null
-        ? {
-            name: file.new_path ?? path,
-            contents: content.new_content,
-            cacheKey: file.new_id ? `${file.new_id}:${file.new_path ?? ''}` : undefined,
-          }
-        : null;
-    return parseDiffFromFile(oldFile, newFile);
-  }, [content, file, path]);
+  }, [comments, snapshot, allFiles, fileDiff]);
 
   const lineAnnotations = useMemo<DiffLineAnnotation<LineAnnotationItem>[]>(() => {
     const items: DiffLineAnnotation<LineAnnotationItem>[] = inlineComments.map((comment) => {
@@ -548,6 +534,14 @@ function FileDiffCard({
       if (!range || !review || !actor) {
         return;
       }
+      if (range.side && range.endSide && range.side !== range.endSide) {
+        setLineSelectionError(
+          'Cross-side line selection is not supported. Select lines within a single side (Old or New).',
+        );
+        onCloseLineComposer();
+        return;
+      }
+      setLineSelectionError(null);
       const rawSide = range.endSide ?? range.side ?? (file.new_id ? 'additions' : 'deletions');
       let side: Side = rawSide === 'deletions' ? 'old' : 'new';
       if (side === 'new' && !file.new_id && file.old_id) {
@@ -564,7 +558,7 @@ function FileDiffCard({
         end,
       });
     },
-    [review, actor, file.new_id, file.old_id, fileKeyValue, onOpenLineComposer],
+    [review, actor, file.new_id, file.old_id, fileKeyValue, onOpenLineComposer, onCloseLineComposer],
   );
 
   const selectedLinesProp = useMemo<SelectedLineRange | null>(() => {
@@ -633,7 +627,10 @@ function FileDiffCard({
             className="rv-collapse-btn"
             aria-expanded={!collapsed}
             aria-label={collapsed ? `Expand ${path}` : `Collapse ${path}`}
-            onClick={onToggleCollapse}
+            onClick={() => {
+              setLineSelectionError(null);
+              onToggleCollapse();
+            }}
           >
             {collapsed ? '▸' : '▾'}
           </button>
@@ -664,7 +661,10 @@ function FileDiffCard({
             <button
               type="button"
               className="rv-btn rv-btn-secondary rv-btn-sm"
-              onClick={onOpenFileComposer}
+              onClick={() => {
+                setLineSelectionError(null);
+                onOpenFileComposer();
+              }}
             >
               Comment on file
             </button>
@@ -733,6 +733,26 @@ function FileDiffCard({
                 Line annotations are unavailable for placeholder files; use{' '}
                 <em>Comment on file</em> above.
               </p>
+            </div>
+          )}
+
+          {diffError && (
+            <div className="rv-placeholder-box" role="alert">
+              <strong>Diff preview unavailable</strong>
+              <p>{diffError}</p>
+            </div>
+          )}
+
+          {lineSelectionError && !activeLineComposer && (
+            <div className="rv-file-error" role="alert">
+              <span>{lineSelectionError}</span>
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost rv-btn-sm"
+                onClick={() => setLineSelectionError(null)}
+              >
+                Dismiss
+              </button>
             </div>
           )}
 

@@ -23,6 +23,7 @@ interface HeaderBarProps {
   onLogout: () => void;
   logoutBusy?: boolean;
   loginHref: string | null;
+  openLoginInNewTab?: boolean;
   onCopyPermalink: (() => void) | null;
 }
 
@@ -39,6 +40,7 @@ export function HeaderBar({
   onLogout,
   logoutBusy = false,
   loginHref,
+  openLoginInNewTab = false,
   onCopyPermalink,
 }: HeaderBarProps) {
   const [copied, setCopied] = useState(false);
@@ -174,7 +176,12 @@ export function HeaderBar({
           </div>
         ) : (
           loginHref && (
-            <a className="rv-btn rv-btn-primary" href={loginHref}>
+            <a
+              className="rv-btn rv-btn-primary"
+              href={loginHref}
+              target={openLoginInNewTab ? '_blank' : undefined}
+              rel={openLoginInNewTab ? 'noopener noreferrer' : undefined}
+            >
               Sign in with GitHub
             </a>
           )

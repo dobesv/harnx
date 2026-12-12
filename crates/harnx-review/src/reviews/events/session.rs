@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{open_watches, EventSession};
-use crate::{error::Result, reviews::gone};
+use crate::{
+    error::Result,
+    reviews::{
+        gone,
+        model::{ReviewVersion, ViewedVersion},
+    },
+};
 use axum::response::sse::Event;
 use chrono::Utc;
 use tokio::{
@@ -87,13 +93,13 @@ impl EventSession {
                 }
                 _ = reconcile.tick() => {
                     // Reopen before authoritative reads, covering reconnect, lost notifications and silent stalls.
-                    self.recover().await?;
-                    self.emit("reconcile");
+                    let (review, viewed) = self.recover().await?;
+                    self.emit_event(super::revision_event("reconcile", &review, &viewed)?);
                 }
             }
         }
     }
-    async fn recover(&mut self) -> Result<()> {
+    async fn recover(&mut self) -> Result<(ReviewVersion, ViewedVersion)> {
         let (review, viewed) = open_watches(
             &self.api.store,
             &self.route,
@@ -101,9 +107,10 @@ impl EventSession {
             self.permit.clone(),
         )
         .await?;
-        self.api
+        let (review_version, viewed_version) = self
+            .api
             .store
-            .read_viewed(
+            .read_viewed_with_review(
                 &self.route.target,
                 self.route.generation()?,
                 self.grant.actor.github_user_id,
@@ -111,11 +118,14 @@ impl EventSession {
             .await?;
         self.review_watch = review;
         self.viewed_watch = viewed;
-        Ok(())
+        Ok((review_version, viewed_version))
     }
     fn emit(&mut self, reason: &'static str) {
+        self.emit_event(invalidation(reason));
+    }
+    fn emit_event(&mut self, event: Event) {
         if matches!(
-            self.sender.try_send(invalidation(reason)),
+            self.sender.try_send(event),
             Err(mpsc::error::TrySendError::Full(_))
         ) {
             self.overflow = true;

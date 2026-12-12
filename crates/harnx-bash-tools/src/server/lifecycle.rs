@@ -81,9 +81,11 @@ fn expand_template_grant_paths(
     }
 
     let expand_grant = |kind: &str, path: &str| {
-        command::expand_path(path).with_context(|| {
-            format!("failed to expand {kind} grant `{path}` for tool `{template_name}`")
-        })
+        command::expand_path(path)
+            .and_then(|path| std::path::absolute(path).map_err(Into::into))
+            .with_context(|| {
+                format!("failed to expand {kind} grant `{path}` for tool `{template_name}`")
+            })
     };
     let read_paths = sandbox
         .read
@@ -164,8 +166,14 @@ impl BashServer {
         sandbox_config: SandboxConfig,
         tool_templates: Vec<ToolTemplate>,
     ) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        let sandbox_config = SandboxConfig {
+            sandbox_run_path: command::trusted_helper_path(&sandbox_config.sandbox_run_path)?,
+            ..sandbox_config
+        };
         let allowlist = sandbox_config.allowlist.clone();
-        let log_dir = std::env::temp_dir().join(format!("harnx-bash-tools-{}", Uuid::new_v4()));
+        let log_dir = std::path::absolute(std::env::temp_dir())?
+            .join(format!("harnx-bash-tools-{}", Uuid::new_v4()));
         let templates = register_tool_templates(tool_templates)?;
         Ok(Self {
             inner: Arc::new(BashServerInner {

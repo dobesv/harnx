@@ -155,7 +155,8 @@ impl Cache {
             )
             .await?
             .checked()?;
-        self.fetch_heads(temp_path, repo, true).await?;
+        let heads = self.head_inventory(repo).await?;
+        self.fetch_heads(temp_path, repo, &heads, true).await?;
         let binding = Binding {
             provenance: ObjectProvenance::VerifiedGithubHeads,
             repo_id: repo.id,
@@ -174,6 +175,7 @@ impl Cache {
 mod disk;
 mod fetch;
 mod heads;
+mod update;
 use disk::write_binding;
 fn now() -> u64 {
     SystemTime::now()

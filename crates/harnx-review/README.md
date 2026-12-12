@@ -260,9 +260,10 @@ Existing backend flags remain independent. Required fields and optional machine 
 Replace sample repository id, expiry and hash; invalid hashes fail startup. `machines`
 defaults to empty. Never store plaintext machine keys in this configuration. Generate
 at least 32 random bytes, encode as base64url or hex, and provision key to agent through
-mounted secret file, not argv/logs. For example, `openssl rand -hex 32 > machine-key`
-creates an accepted 64-character key. Hash trimmed key's UTF-8 bytes with SHA-256;
-service expects 64 lowercase hex digits. Credentials are fixed at startup; rotate/remove
+mounted secret file, not argv/logs. For example,
+`printf '%s' "$(openssl rand -hex 32)" > machine-key` creates an accepted 64-character
+key without a trailing newline. Hash the trimmed key's UTF-8 bytes with lowercase SHA-256
+(for example, `sha256sum machine-key`); the service expects 64 lowercase hex digits. Credentials are fixed at startup; rotate/remove
 machine grants on every replica and restart them. Expiry is checked on every request.
 Same principal may have overlapping keys during rotation; repo ids and scopes are never
 inferred from caller input. No edit/submit/impersonation/raw-diff scope exists.

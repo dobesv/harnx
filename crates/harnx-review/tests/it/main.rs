@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod cache_quota;
 mod config;
 mod edges;
 mod fixtures;

@@ -58,9 +58,10 @@ export class ReviewApiClient {
     const url = new URL('api/config', document.baseURI);
     const response = await fetch(url.toString(), {
       credentials: 'same-origin',
+      redirect: 'manual',
       headers: { Accept: 'application/json' },
     });
-    if (!response.ok) {
+    if (!response.ok || isRedirectResponse(response)) {
       return parseErrorResponse(response);
     }
     return (await response.json()) as RuntimeConfig;
@@ -69,9 +70,13 @@ export class ReviewApiClient {
   async getSession(signal?: AbortSignal): Promise<SessionInfo | null> {
     const response = await fetch(this.apiUrl('auth/session'), {
       credentials: 'same-origin',
+      redirect: 'manual',
       headers: { Accept: 'application/json' },
       signal,
     });
+    if (isRedirectResponse(response)) {
+      return parseErrorResponse(response);
+    }
     if (response.status === 401) {
       this.csrfToken = null;
       return null;
@@ -85,7 +90,17 @@ export class ReviewApiClient {
   }
 
   async logout(): Promise<void> {
-    await this.requestVoid('POST', this.rootUrl('auth/logout'));
+    const response = await this.send('POST', this.rootUrl('auth/logout'));
+    if (isRedirectResponse(response)) {
+      throw new ApiError(
+        502,
+        'logout_redirected',
+        'Sign-out request was redirected before reaching the review service.',
+      );
+    }
+    if (!response.ok) {
+      return parseErrorResponse(response);
+    }
     this.csrfToken = null;
   }
 
@@ -323,17 +338,10 @@ export class ReviewApiClient {
     signal?: AbortSignal,
   ): Promise<T> {
     const response = await this.send(method, url, body, signal);
-    if (!response.ok) {
+    if (!response.ok || isRedirectResponse(response)) {
       return parseErrorResponse(response);
     }
     return (await response.json()) as T;
-  }
-
-  private async requestVoid(method: string, url: string, body?: unknown): Promise<void> {
-    const response = await this.send(method, url, body);
-    if (!response.ok) {
-      return parseErrorResponse(response);
-    }
   }
 
   private async send(
@@ -364,8 +372,12 @@ export class ReviewApiClient {
   }
 }
 
+function isRedirectResponse(response: Response): boolean {
+  return response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
+}
+
 async function parseErrorResponse(response: Response): Promise<never> {
-  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+  if (isRedirectResponse(response)) {
     throw new ApiError(
       401,
       'authentication_required',

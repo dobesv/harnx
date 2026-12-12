@@ -55,14 +55,13 @@ pub(super) async fn events(
         permit.clone(),
     )
     .await?;
-    let review = api.store.require(&route.target, generation).await?;
-    let viewed = api
+    let (review, viewed) = api
         .store
-        .read_viewed(&route.target, generation, grant.actor.github_user_id)
+        .read_viewed_with_review(&route.target, generation, grant.actor.github_user_id)
         .await?;
     verify_stream_grant(&grant, authorized_at, api.store.policy.auth_interval)?;
     let (sender, receiver) = mpsc::channel(1);
-    let initial = initial_event(&review, &viewed)?;
+    let initial = revision_event("initial", &review, &viewed)?;
     sender.try_send(initial).map_err(|_| unavailable())?;
     let saved_headers = stream_headers(&headers);
     let session = EventSession {
@@ -97,8 +96,20 @@ pub(super) async fn events(
     );
     Ok(response)
 }
-fn initial_event(review: &super::model::ReviewVersion, viewed: &ViewedVersion) -> Result<Event> {
-    Event::default().event("invalidate").json_data(serde_json::json!({"reason":"initial", "generation":review.review.generation, "review_revision":review.revision, "viewed_revision":viewed.revision})).map_err(|_| Error::internal())
+fn revision_event(
+    reason: &'static str,
+    review: &super::model::ReviewVersion,
+    viewed: &ViewedVersion,
+) -> Result<Event> {
+    Event::default()
+        .event("invalidate")
+        .json_data(serde_json::json!({
+            "reason": reason,
+            "generation": review.review.generation,
+            "review_revision": review.revision,
+            "viewed_revision": viewed.revision,
+        }))
+        .map_err(|_| Error::internal())
 }
 async fn open_watches(
     store: &ReviewStore,
