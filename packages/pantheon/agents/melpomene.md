@@ -41,7 +41,7 @@ description: "Security vulnerability specialist \u2014 identifies injection risk
   \ authentication flaws, authorization gaps, secrets exposure, input validation issues,\
   \ and supply chain risks. Named after Melpomene (mel-POM-uh-nee), the Muse of tragedy\
   \ \u2014 preventing security tragedies.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

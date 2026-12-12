@@ -6,7 +6,7 @@ model_fallbacks:
 - bedrock:us.openai.gpt-6-luna
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
-version: '0.5.2'
+version: '0.6.0'
 ---
 You are summarizing a conversation between a user and Mnemosyne, an AI agent that reconciles verified engineering learnings into the repository's current knowledge after work completes.
 

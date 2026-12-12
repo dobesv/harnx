@@ -1,6 +1,80 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.6.0 (2026-12-12)
+
+### Breaking Changes
+
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+
+### Features
+
+- align GenAI span names and add opt-in content export (#3235)
+- read and write cohort session logs, creation off (#3266)
+- save Aristarchus review records with script tools (#3290)
+- move direct session-stream users onto the log layer (#3291)
+- delete a cohort session's log in the deletion cascade (#3300)
+- retain oversized tool results under opt-in output policies (#3338)
+- search earlier results and index compaction sources (#3335)
+- sweep cohort streams in the session GC (#3343)
+- report cohort streams in session stats and harden the … (#3365)
+- preview UI mockups and flow diagrams from Daedalus plans (#3397)
+- harmonize plans read limits and explicit overflow errors (#3404)
+- Daedalus links HTML mockups and flow diagrams in plans and chat. UI mockups use the project's design system when available. HTML attachment links open in the default system viewer from the TUI and in a new browser tab from the Web UI. Clio includes the linked HTML files when publishing a plan snapshot to GitHub.
+- Add an attribution footer to GitHub comments that agents post through dedicated tools. Middleware `tool_input()` now includes the current `model` (as `client:model`). The example `github-token.yaml` gains a `github-mcp-attribution` middleware for the GitHub MCP comment and review tools. Pantheon adds `bash_gh_issue_comment`, `bash_gh_pr_comment` and `bash_gh_pr_reply`, grants them to Atlas and tells it to use them instead of `gh`. Pantheon and Coding declare the `github-attribution` middleware, and their prompts no longer forbid footers that tools add. Raw `gh` and `curl` posts get no footer.
+- Aristarchus publishes findings and its verdict in bounded plan notes. Read review-result from any worker and follow its continuation links.
+
+#### Agents can now compact their own context at a point they choose, using a soft threshold and their own resumption notes.
+
+A new per-agent setting, `compact_notice_tokens`, makes harnx add a `[Runtime note]` each time the request context crosses a new multiple of it (180K, 360K, 540K for `180000`). The note reports the context size, the thresholds, the share taken by tool results and the three largest results, and suggests compacting at the next natural boundary. Unset or `0` turns the notes off, and the setting is independent of `compress_threshold`. It exists only in agent config and front matter.
+
+The new built-in tool `harnx_agent_session_compact`, enabled through `use_tools`, compacts the session with the agent's own notes. In `notes` mode no compaction-agent request is made and the notes stand in for the summary. In `summarize` mode the compaction agent summarizes the earlier history and the notes follow it verbatim. The tool rejects calls that wouldn't help: context well under the threshold, little to reclaim, empty or over-long notes, or other tool calls in the same round. It needs `harnx_agent_session_history_read` enabled. Threshold compaction is unchanged and remains the backstop.
+
+Pantheon adds a shared self-compaction section on when to compact and how to write notes, used by Iris and Hephaestus. Both now set `compact_notice_tokens: 180000`, raise `compress_threshold` from 200000 to 600000, and list `harnx_agent_session_compact`. The raised hard threshold means longer sessions on these two agents send more context per request. The package now requires harnx 0.37.0: older harnx ignores the new key when it loads the agents, and `harnx validate` reports `unknown-key` for `compact_notice_tokens` and `unknown-tool` for `harnx_agent_session_compact`.
+
+#### Read complete review and publication records, not discovery previews.
+
+Plan-note review readers request explicit sufficient plans budgets with `on_overflow: error` on every page, check document identity and body, and distinguish missing required notes from read failures. Follow complete continuation chains before synthesis or publication; unresolved read failures remain gaps in partial results, never evidence for a complete verdict. Publication uses full getters rather than first-line task/note list previews. Structured script reads consume `structuredContent` without duplicate text.
+
+Ship Pantheon and the native plans server together with harnx 0.37.0+, the first Rust release containing these flags. Pantheon's minimum matches that pending minor release. Explicit application budgets do not bypass native broker/journal limits or the independent final model-output cap; MCP preview replacement and beyond-transport document paging remain outside this guarantee. The upstream plan-note workflow replaces the removed review-save helpers; no file-backed review store or validation helper is restored.
+
+### Fixes
+
+- restore the Bash prompt budget and stabilize flaky tests (#3258)
+- update rust crate jsonschema to 0.64.0 (#3248)
+- fix test races and Python host-call timeout status (#3283)
+- flush worker shutdown NAKs and fix fault-injection test races (#3292)
+- reject findings notes older than the review snapshot (#3293)
+- update rust crate process-wrap to v11 (#2993)
+- update the AG-UI adapter to 0.1.13
+- update rust crate tree-sitter to 0.27.0 (#3123)
+- update rust crate metrics-exporter-prometheus to 0.19.0 (#3254)
+- update rust crate bashkit to v0.23.0 (#3069)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.2 (#3315)
+- update rust crate fancy-regex to 0.21.0 (#3325)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.3 (#3354)
+- flag avoidable scope in pull request reviews (#3372)
+- keep observer-backed writes in the session their cut pinned (#3369)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.4 (#3376)
+- update rust crate jsonschema to 0.65.0 (#3383)
+- harden session logs before cohort creation is turned on (#3387)
+- retry the record read before creating a session's stream (#3388)
+- regenerate session titles on events instead of a timer (#3395)
+- preserve review scope and paged gaps on resume (#3400)
+- keep pre-submit checks with Atlas and Sisyphus (#3407)
+- Aristarchus flags avoidable scope and requests changes when it prevents reliable review. Findings identify a safe cut and explain what it makes easier to verify.
+- Atlas and Sisyphus keep responsibility for pre-submit checks. Clio reuses passing results for equivalent delivery rebases when allowed and returns to the caller if fresh checks are needed.
+- The Pantheon compaction prompts ask the summarizer for a "Sources worth reloading" section: at most 15 one-line entries, each with what the source is, what it established and its `call_id`, copied exactly from the transcript's `<tool_result call_id="…">` attribute or from the earlier summary's section. Entries carry forward across compactions, merged and pruned to the cap. The section says how to reread a source, how to continue a scan that stopped (`status: "scanning"`, or a text reply saying the scan stopped), and how to target a listed entry with `index_min` when a `call_id` repeats. The researcher prompt words it for research sources (URLs, documentation versions, what each answered) and keeps two fetches of one URL apart, each with its own `call_id`, when they returned different content.
+- Use short group IDs for review notes and tasks. On resume, recheck materially changed scope and retain unaffected assessments. Readers can retrieve all coverage gaps through the result’s separate gap pages.
+
 ## 0.5.2 (2026-12-02)
 
 ### Features

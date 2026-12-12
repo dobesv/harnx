@@ -28,7 +28,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Code quality specialist — identifies code smells, DRY violations, complexity issues, naming problems, and SOLID principle adherence. Named after Calliope (kuh-LY-uh-pee), the Muse of epic poetry and eloquence.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

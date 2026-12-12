@@ -136,7 +136,7 @@ description: "Code review coordinator \u2014 orchestrates multi-agent code revie
   \ of pull requests and codebases, aggregating specialist findings into structured\
   \ verdicts. Named after Aristarchus (ar-ih-STAR-kus) of Samothrace, the greatest\
   \ textual critic of antiquity.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

@@ -28,7 +28,7 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Refactoring and completeness specialist — checks change-wide consistency, partial fixes, and safe removal of obsolete code, tests, and documentation. Named after Terpsichore (turp-SIK-uh-ree), the Muse of dance — ensuring code moves elegantly.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

@@ -47,7 +47,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Default implementation specialist — owns work that needs judgment end-to-end: features that cross subsystems, large refactors, migrations, hard debugging, and tasks a lighter agent could not finish. Named after Hephaestus (heh-FES-tus), the Divine Blacksmith.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

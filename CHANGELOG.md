@@ -5,6 +5,167 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.37.0 (2026-12-12)
+
+### Breaking Changes
+
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+
+### Features
+
+- align GenAI span names and add opt-in content export (#3235)
+- read and write cohort session logs, creation off (#3266)
+- save Aristarchus review records with script tools (#3290)
+- move direct session-stream users onto the log layer (#3291)
+- delete a cohort session's log in the deletion cascade (#3300)
+- retain oversized tool results under opt-in output policies (#3338)
+- search earlier results and index compaction sources (#3335)
+- sweep cohort streams in the session GC (#3343)
+- report cohort streams in session stats and harden the … (#3365)
+- preview UI mockups and flow diagrams from Daedalus plans (#3397)
+- harmonize plans read limits and explicit overflow errors (#3404)
+- Enroll eligible sessions in a sticky experiment cohort on first worker activation. Prepare matching variant patches before caller tailoring once per activation, sharing effective configuration between tool-server startup and execution. Preserve committed assignment through setup failures and definition changes; stop activation before work when enrollment cannot be committed.
+- New sub-agent sessions inherit their trusted parent's experiment cohort in their first metadata record. Existing sessions and creation retries keep their original cohort without rereading parent metadata; hidden parent arguments cannot select a cohort.
+- Accept named experiment patch declarations and reserve protected experiment lifecycle state in new session metadata, without repurposing existing custom experiment properties or extension values.
+- Export `harnx.experiment.label`, `harnx.experiment.arm`, and `harnx.experiment.applied` OpenTelemetry attributes on agent-turn, logical model-call, and model-request spans for assigned sessions, including retries and helper calls, and document agent A/B experiment configuration, lifecycle, projections, telemetry, and rollout.
+- `harnx-mcp-bridge --call-tool` now exits `0` when a successful tool returns a result over the byte cap. The direct call still can't keep the original, so stdout gets a bounded preview marked "original not retained" instead of an `isError: true` size error. The exit status follows the tool's own `isError`: an upstream error still exits `1`.
+- Daedalus links HTML mockups and flow diagrams in plans and chat. UI mockups use the project's design system when available. HTML attachment links open in the default system viewer from the TUI and in a new browser tab from the Web UI. Clio includes the linked HTML files when publishing a plan snapshot to GitHub.
+- `harnx-fetch-tools` model results now follow an output policy when the call passes none of `max_length`, `start_index`, `head_lines`, `tail_lines` or `max_output_bytes`. A page that fits (131072 serialized bytes by default) comes back whole, with no line limits; a larger one becomes a bounded preview with a structural outline or head/tail excerpt. Over NATS with a trusted session, the full presented text (for `fetch_json`, the complete pretty JSON) is kept as a session attachment that `attachment_read` can outline and `select` from. Calls that pass a window argument, image results and `bash` script results are unchanged. New flags: `--max-result-bytes`, `--result-shape`, `--no-retain-result`, `--no-result-outline` and `--tool-result-policy`.
+- Add an attribution footer to GitHub comments that agents post through dedicated tools. Middleware `tool_input()` now includes the current `model` (as `client:model`). The example `github-token.yaml` gains a `github-mcp-attribution` middleware for the GitHub MCP comment and review tools. Pantheon adds `bash_gh_issue_comment`, `bash_gh_pr_comment` and `bash_gh_pr_reply`, grants them to Atlas and tells it to use them instead of `gh`. Pantheon and Coding declare the `github-attribution` middleware, and their prompts no longer forbid footers that tools add. Raw `gh` and `curl` posts get no footer.
+- Cap `plans` `get_plan`/`get_task`/`get_note`, `grep_query` and `harnx_read_session_meta`/`harnx_write_session_meta` results at 131072 serialized bytes. Oversized plan documents return a Markdown preview with the plan or item URL to read through `attachment_read`; oversized grep reports return their head and tail with a hint to narrow the query; oversized session metadata is stored as a session attachment and previewed with its `cid:` URL, or marked not retained without storage. Results within the limit are unchanged and successful calls stay successful.
+- `harnx-openapi-tools` no longer fails a successful call whose result is too large to return inline. When any reply shape (pretty JSON text, or compact text plus `structuredContent`) is over the cap, every caller gets a bounded text-only preview instead. Over NATS with a trusted session, the full result (pretty JSON of the sanitized envelope) is kept as a session attachment that `attachment_read` can outline and `select` from. Response bodies over their download limit (256 KiB for JSON) are still rejected with `limit_exceeded`, and results that fit are returned unchanged. New flags: `--max-result-bytes` (clamped to the reply limit), `--result-shape`, `--no-retain-result`, `--no-result-outline` and `--tool-result-policy` (globs match operation tool names).
+- Cap script tool results at 131072 serialized bytes. Stderr is trimmed first; stdout that still doesn't fit is stored as a session attachment and replaced by an outline or excerpt preview with its `cid:` URL, readable with `attachment_read`. Oversized `json`/`mcp` previews drop `structuredContent`. Failures stay failures with bounded diagnostics, and `json` stdout cut by the capture cap is retained and labelled partial. `mcp` stdout is previewed, shown in failure diagnostics and retained only as the model would see it, without user-only content; `mcp` stdout that doesn't parse is never retained. Without storage the preview says the original was not retained.
+- `harnx_agent_session_history_read` can search and page inside one earlier tool result. Pass the result's `call_id` with `view: "body"` to get the text the tool returned, as plain text rather than the YAML log entry. Add `grep` (a regex) and `context` for matching lines as `n: text` with context as `n- text` and `--` between blocks, `offset`/`limit` for a range of body lines, or `byte_offset`/`byte_limit` for a byte range (a single huge line switches to byte paging on its own). Every page ends with the exact arguments of the next one, and the whole response fits `max_output_bytes`. Scripts also get `structuredContent` with `status: "found"`, `rows`, `breaks_before` and `next`; when the scan stops before reaching the result it returns `status: "scanning"` and a `next` that carries on from there. For older sessions whose results were logged without call ids, `view: "body"` pairs a result with its call the way session replay does, so it never returns another call's output for an unanswered call; when a scan stops while that call's round is still open, `next` carries an `open_round` value to pass back unchanged, and the read checks it against the tool calls logged at that entry and refuses it if the log shows the round closed before `index_min`. A page of a result found by its id doesn't carry `open_round`, and grep reports `context_truncated` when it leaves out a match's leading context to fit. A body `limit` can name up to 100,000 lines, byte pages end on a whole UTF-8 character, and when a provider reused a call id the earliest result from `index_min` is read, with its entry in the reply's header.
+- `harnx_agent_session_history_read` now fits its whole response as returned, including JSON escaping and the `structuredContent` copy a script gets, to `max_output_bytes` on every path: pages, `jaq` output, `entry_index` + `byte_offset` continuations and navigation. The default drops from 128 KiB to 32 KiB. Near the session's compaction threshold (measured the way compaction measures it, including a count a fallback model made) a read is also held to the larger of 4 KiB and a quarter of the room left, and the response says so in a `budget: {requested, applied, reason: "context_headroom"}` field; continuations keep the caller's own `max_output_bytes`. `<agent>_session_load` keeps its 128 KiB default.
+- Structural outlines now show JSON/YAML container counts and sizes (`array[1000] 56.1 KiB`), list Markdown fenced code blocks with selectable JSON/YAML/NDJSON children (`Report > code[1]#/items/0`), and navigate NDJSON records (`/N`) and prose with line-start JSON values. `attachment_read`, `fs_read` and `read_exec_log` accept `language: ndjson` and `language: mixed`, and `attachment_read` detects these formats in `text/plain` attachments. Outline IDs from earlier versions are no longer accepted; take a fresh outline.
+- Data past the 10,000-entry outline budget still gets a structural outline instead of a head/tail excerpt: a 600 KB array of 4,800 records shows `array[4800] 602.5 KiB` with its first rows, and NDJSON streams and mixed prose/JSON text with more than 10,000 values stay outlined. `select` now resolves any JSON Pointer in JSON, NDJSON and mixed text, including records and fields with no outline row (`/4799/name`). Large data trees are no longer capped at 200,000 syntax nodes; the two-second parse budget bounds them instead.
+- Script tools can define `call_template` and `result_template`; invalid templates fail configuration loading with the tool name. OpenAPI operations can define `x-harnx-call-template` and `x-harnx-result-template`; invalid templates are dropped with a catalog warning.
+- Oversized MCP wrapper results no longer turn into errors, and `harnx-mcp-bridge` and `harnx-mcp-remote` (shared, native and `--mcp-stdio`) now share output-policy flags (`--max-result-bytes`, `--result-shape`, `--no-retain-result`, `--no-result-outline` and `--tool-result-policy`). Oversized JSON, NDJSON, Markdown and mixed text previews use structural outlines by default; when the original can't be kept (no session, `--mcp-stdio`, attachment storage unavailable or a failed write), the reply is a bounded preview marked "original not retained" instead of `isError: true`, while an upstream `isError` is kept as is. Results whose `structuredContent` or metadata can't fit are returned as text with a link to the full stored JSON and keep their success status. Stored originals use a MIME type that matches their content (JSON, NDJSON, Markdown or plain text), and recovery hints only name `attachment_read` operations that work for that type.
+- The TUI agent picker now lists up to five recent sessions recorded in the current folder, or in the same repository and branch, under a "Resume session:" header above the agents. Enter on one of them switches to its agent and session in one step. Suggestions load in the background, cluster by cluster, so the agent list still appears and accepts input immediately. Only sessions that recorded tool context (a bash or file tool ran in them) can match; other sessions still show up in the regular session picker.
+
+#### Agents can now compact their own context at a point they choose, using a soft threshold and their own resumption notes.
+
+A new per-agent setting, `compact_notice_tokens`, makes harnx add a `[Runtime note]` each time the request context crosses a new multiple of it (180K, 360K, 540K for `180000`). The note reports the context size, the thresholds, the share taken by tool results and the three largest results, and suggests compacting at the next natural boundary. Unset or `0` turns the notes off, and the setting is independent of `compress_threshold`. It exists only in agent config and front matter.
+
+The new built-in tool `harnx_agent_session_compact`, enabled through `use_tools`, compacts the session with the agent's own notes. In `notes` mode no compaction-agent request is made and the notes stand in for the summary. In `summarize` mode the compaction agent summarizes the earlier history and the notes follow it verbatim. The tool rejects calls that wouldn't help: context well under the threshold, little to reclaim, empty or over-long notes, or other tool calls in the same round. It needs `harnx_agent_session_history_read` enabled. Threshold compaction is unchanged and remains the backstop.
+
+Pantheon adds a shared self-compaction section on when to compact and how to write notes, used by Iris and Hephaestus. Both now set `compact_notice_tokens: 180000`, raise `compress_threshold` from 200000 to 600000, and list `harnx_agent_session_compact`. The raised hard threshold means longer sessions on these two agents send more context per request. The package now requires harnx 0.37.0: older harnx ignores the new key when it loads the agents, and `harnx validate` reports `unknown-key` for `compact_notice_tokens` and `unknown-tool` for `harnx_agent_session_compact`.
+
+#### `harnx-mcp-remote` registers the remote server's tools directly on NATS by default.
+
+This applies in every auth mode: no auth, `--bearer-token`, `--header`, mTLS and `--oauth-token-url` client credentials. Remote MCP servers no longer need `harnx-mcp-bridge` in front of them. The new default needs `--name` (or `HARNX_MCP_REMOTE_NAME`) and runs under a harnx worker, which supplies `HARNX_SERVER_SCOPE` and `HARNX_NATS_URL`. It keeps what the bridge gave you: `--enable-tool <glob>` filtering, attachment overflow for large results, and the upstream's `instructions_template`. The `--tools-list-patch`, `--tool-call-patch` and `--tool-result-patch` flags work here too. The tool catalog is read once at startup, and the worker abandons a launch that hasn't registered within 15 seconds, so a slow token endpoint or handshake can leave the server unavailable.
+
+**Breaking:** `harnx-mcp-remote` no longer runs as a stdio proxy unless you pass `--mcp-stdio`. Add the flag to stdio MCP host configs such as Claude Desktop. Configs that wrap `harnx-mcp-remote` in `harnx-mcp-bridge` should drop the bridge, run `harnx-mcp-remote` directly with `--name`, and move any `--enable-tool` flags to it. `--mcp-stdio` can't be combined with `--credentials-key-file` or `--enable-tool`.
+
+The startup log line of shared mode and the non-OAuth `--mcp-stdio` proxy shows only the `--url` origin instead of the full URL.
+
+`harnx validate` now says that `harnx-mcp-remote` lists tools from a live remote server, which offline validation does not contact, instead of saying it needs user credentials.
+
+#### Add explicit `on_overflow: error` to native filesystem, attachment, command/log and built-in Bash tools.
+
+Selected content now fits its byte budget or fails instead of returning a successful preview, including script and structural reads. Known capture loss fails explicitly. Command output-delivery errors retain execution status and available log recovery: execution may already have caused side effects. Existing overflow modes and fixed-policy templates are unchanged; MCP bridges and transport limits remain independent.
+
+#### Align exported OpenTelemetry span names with GenAI semantic conventions and add opt-in prompt, reply and tool content capture.
+
+**Breaking change for trace queries and dashboards:** Exported span names changed from `llm_request`, `tool_call` and `agent_turn` to `chat {model}`, `execute_tool {tool}` and `invoke_agent {agent}` (falling back to the bare operation when empty), alongside `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.agent.name` and `gen_ai.conversation.id`. Update queries such as `operation_name = 'llm_request'` to `(operation_name = 'chat' OR operation_name LIKE 'chat %')` (or `gen_ai_operation_name = 'chat'`). Rust internal span names (`llm_request`, `tool_call`, `agent_turn`), `llm_call`, `tool_exec` and `agent_activation` are unchanged.
+
+Prompt, reply and tool payload capture is off by default and enabled via `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` (or `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`) and per-kind overrides `HARNX_OTEL_CAPTURE_LLM_INPUT`, `HARNX_OTEL_CAPTURE_LLM_OUTPUT` and `HARNX_OTEL_CAPTURE_TOOL_CONTENT`. Captured JSON-string attributes stay valid JSON within `HARNX_OTEL_CAPTURE_MAX_BYTES` (default 64 KiB, clamped to `[1024, 262144]`), report original byte sizes and truncation flags, exclude credential tools by suffix (plus the exact name `environment`) and treat plain tool-role text, which names no tool, as excluded, replace recognized inline binary data (MCP image/audio `data`, `blob`/`base64` fields, base64-encoded `content`/`data`, and recognized `data:` URI payload runs) with placeholders (only the run of URI characters after a `data:` URI's comma is replaced, so in prose text after a space, quote, bracket or other delimiter is exported, while a string or URL query value that is a single URI has its payload replaced through to its end; percent-encoded `data%3A` URIs and raw base64 inside MCP text or `_meta` are not recognized, though JSON held in such text is redacted like any other value), leave UI content the model never receives out of `chat` spans and client-only blocks out of `execute_tool` spans, omit middleware-injected `call_next` arguments, withhold system instructions and input messages from title requests (their tool definitions and reply are still captured), auto-size export batches unless `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` is a positive integer, and forward switches only to trusted child processes. See `docs/tracing.md` for details and privacy caveats.
+
+#### Add configurable plans read budgets, complete-or-error reads and concise list body previews.
+
+All six plans getters/lists accept positive `max_output_bytes` and `on_overflow`
+controls. Getters select literal body lines with `head_lines`/`tail_lines`; lists
+reject line controls and fit whole-record prefixes with truthful continuation in
+non-error modes. `error` requires the selected document or ordinary page intact,
+including script callers. Budgets count complete serialized response envelopes.
+
+Note/task getters now default to 16 KiB; plan getters and all lists default to
+128 KiB. Both note and task lists return only the literal first body line, capped
+at 200 Unicode scalar values, without trimming or ellipses. Use getters for full
+bodies and explicit sufficient budgets plus `error` for complete machine reads.
+
+Structured reads no longer duplicate their full JSON in text; read
+`structuredContent`. Overflow previews have distinct `{status:"preview", preview,
+recovery}` objects instead of partial documents. Text callers retain their
+rendering path. Native transport limits still apply; independent MCP bridge
+preview policies remain outside this complete-or-error guarantee.
+
+Ship with the Pantheon full-data consumer migration: older consumers can hit smaller
+defaults, while complete-read consumers need these flags. Mutation schemas and compact write
+confirmations are unchanged.
+
+#### Simplify opt-in trace content capture to bounded, faithful telemetry.
+
+Follow-up to the GenAI content-export change: replace known binary/media fields and inline images with byte-count placeholders to save storage, while preserving ordinary prose, reasoning, names, map keys, schema literals and remote URLs. Remove arbitrary URI scanning, recursive JSON-in-string interpretation and key rewriting. Restrict UI omission to actual tool-result carriage, and restore pre-existing live compaction prompts independent of trace settings. Named credential-tool exclusions, model-issued rather than middleware-injected arguments, size caps and metadata, GenAI attribute shapes, exporter batch sizing and trusted-child forwarding remain. No general secret-redaction guarantee is provided.
+
+The earlier breaking exported span rename remains: `llm_request`, `tool_call` and `agent_turn` export as `chat {model}`, `execute_tool {tool}` and `invoke_agent {agent}`. Update queries and dashboards accordingly; this follow-up doesn't introduce another rename.
+
+### Fixes
+
+- restore the Bash prompt budget and stabilize flaky tests (#3258)
+- update rust crate jsonschema to 0.64.0 (#3248)
+- fix test races and Python host-call timeout status (#3283)
+- flush worker shutdown NAKs and fix fault-injection test races (#3292)
+- reject findings notes older than the review snapshot (#3293)
+- update rust crate process-wrap to v11 (#2993)
+- update the AG-UI adapter to 0.1.13
+- update rust crate tree-sitter to 0.27.0 (#3123)
+- update rust crate metrics-exporter-prometheus to 0.19.0 (#3254)
+- update rust crate bashkit to v0.23.0 (#3069)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.2 (#3315)
+- update rust crate fancy-regex to 0.21.0 (#3325)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.3 (#3354)
+- flag avoidable scope in pull request reviews (#3372)
+- keep observer-backed writes in the session their cut pinned (#3369)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.4 (#3376)
+- update rust crate jsonschema to 0.65.0 (#3383)
+- harden session logs before cohort creation is turned on (#3387)
+- retry the record read before creating a session's stream (#3388)
+- regenerate session titles on events instead of a timer (#3395)
+- preserve review scope and paged gaps on resume (#3400)
+- keep pre-submit checks with Atlas and Sisyphus (#3407)
+- Shorten the Bash tool's image instructions to keep the guide within its prompt budget.
+- Validate selected Bash output rows before rejecting malformed UTF-8 elsewhere in a fully captured stream. Strict foreground commands, retained-log reads, and running or finished command reports now accept clean positional windows while still rejecting malformed selected rows, ambiguous grep selections, unreadable captures, and retained sources above the independent input ceiling.
+- Count working-directory metadata and final server provenance against strict native Bash command-report budgets. Output overflow remains separate from execution failure and retains command status, exit code and log recovery references.
+- Allow Python scripts that call tools to use `from __future__` imports while preserving their traceback line numbers.
+- The built-in compaction prompt, and the example compaction agent, ask the summarizer for a "Sources worth reloading" section: at most 15 one-line entries, each with what the source is, what it established and its `call_id`, copied exactly from the transcript's `<tool_result call_id="…">` attribute or from the earlier summary's section. Entries carry forward across compactions, merged and pruned to the cap, and the section says how to reread one with `harnx_agent_session_history_read` and `view: "body"`, how to continue a scan that stopped (`status: "scanning"`, or a text reply saying the scan stopped), and how to target a listed entry with `index_min` when a `call_id` repeats.
+- The compaction transcript now gives the summarizer a `call_id` on each typed `<tool_call>` and `<tool_result>` (when the id is usable and the result was actually logged under it; a placeholder replay made up for a lost result gets none) and a `bytes` size on each typed `<tool_result>`, so a summary can point back at results worth rereading with `harnx_agent_session_history_read`.
+- Fix a write to a session that was deleted within the last hour creating a leftover stream for it. The write is now refused as "deleted", and so is a read that would have created the stream.
+- Enforce strict filesystem image response budgets after native execution-context provenance is attached.
+- Allow strict filesystem text reads to return valid positional windows when malformed UTF-8 is confined to excluded rows. Keep full-source validation for grep-dependent selection, reject malformed selected rows, and validate grep syntax on empty files in both Model and Script results.
+- Keep source-line totals consistent with sparse grep selections in strict filesystem reads, and report empty files separately from files with no matching lines.
+- Run `cargo xtask test` to reuse passing results for unchanged packages during local development. Use `--force` to rerun all affected packages.
+- Fix native harnx-mcp-remote mode to honor --healthz-addr and --metrics-addr, with CLI values taking precedence over environment variables.
+- Preserve blank rows and accurate selected-line bounds in strict native file and log reads, retain file-window omission notes, and honor zero-byte strict attachment budgets without raising them.
+- Fix a prompt, interrupt, compaction request or surface action sent through `harnx serve` being accepted for a session that was deleted and created again under the same ID in the instant before the write. The write is now refused, and a write to a session that was already deleted no longer creates a log for it.
+- Fix the orphan stream sweep (the hourly session GC and `harnx delete orphan-streams`) deleting a session that was created in the instant between the sweep's last check and its deletion. The deletion now checks the session's record as its first step and leaves a session that has one.
+- Fix the orphan stream sweep (the hourly session GC and `harnx delete orphan-streams`) trusting a stream's age and message count from a reply sent while the stream had no leader. During an election any replica answers `STREAM.INFO` from its own store, so a lagging replica could make a recently written `SESSION_` stream look idle. The sweep now counts such a reply as an error and leaves the stream for a later pass.
+- Report a bash tool script as timed out, not failed, when its run deadline passes during a Python host function call.
+- Refresh model availability and pricing from LiteLLM, including new Bedrock models and the removal of Gemini 2.5 Pro and Flash from the Gemini catalog.
+- Discard cached server state when an observed session is deleted or recreated. A new owner reusing the same session ID no longer receives the previous owner's pending interaction or private URL challenge; stale attachments retire and a fresh attachment reads the new session.
+- Point agents at searching an earlier tool result before reloading it. The repeat-guard pointer and the list of earlier results now give a `view: "body"` + `grep` search for each result with a call id, then the bounded history read of the call and result; rows without a call id keep the read arguments alone. The list stays within 6 KiB and 40 rows including its guidance. The post-compaction recovery note tells the agent to rely on the summary first and to search a result for a detail instead of reloading it; notes written by earlier versions are still hidden in display views.
+- Reduce server attach and follow memory by retaining history descriptors instead of full transcripts, streaming existing snapshots with backpressure, and bounding remote advisory buffering. Preserve snapshot schema, prompted initial-attach behavior, compaction, cancellation and prompt-specific completion. Wake-up event subscriptions no longer fetch transcript payloads. Standalone history APIs and worker execution sessions keep their existing materialized contracts.
+- Bound strict retained command-log input reads to 4 MiB per stream and validate selected available stdout/stderr in running script wait/status reports. Keep ordinary script status-only output unchanged; strict output failures retain command status and log recovery references.
+- Keep session-wide server cancellation within its existing two-second budget by reading only the retained log tail initially and bounded newer rows after append conflicts. Unreadable historical entries no longer prevent stopping a session with a healthy tail.
+- Remove the stray leading space when a long prompt wraps at a word boundary in the terminal composer.
+- Regenerate session titles on events instead of a timer: the first title waits until the conversation reaches about 1,000 tokens, then titles update at every final reply, after every compaction, and when a tool loop grows by `title_update_threshold` tokens. Waiting on a sub-agent no longer causes title requests by itself. The `title_update_interval_secs` setting is removed; old configs still load, and `harnx validate` reports the key as unknown.
+- The TUI attachment picker now opens with Ctrl+O instead of Ctrl+A, so Ctrl+A moves the cursor to the start of the line again in the input editor.
+- Fix a worker stopped with SIGTERM sometimes leaving its session to wait out the 30-second activation ack wait before another worker picked it up. On a named NATS cluster, the worker flushed a different connection from the one that carried its activation NAK, so the process could exit with the NAK still unsent. Shutdown now flushes the activation consumer's own connection.
+
+#### Read complete review and publication records, not discovery previews.
+
+Plan-note review readers request explicit sufficient plans budgets with `on_overflow: error` on every page, check document identity and body, and distinguish missing required notes from read failures. Follow complete continuation chains before synthesis or publication; unresolved read failures remain gaps in partial results, never evidence for a complete verdict. Publication uses full getters rather than first-line task/note list previews. Structured script reads consume `structuredContent` without duplicate text.
+
+Ship Pantheon and the native plans server together with harnx 0.37.0+, the first Rust release containing these flags. Pantheon's minimum matches that pending minor release. Explicit application budgets do not bypass native broker/journal limits or the independent final model-output cap; MCP preview replacement and beyond-transport document paging remain outside this guarantee. The upstream plan-note workflow replaces the removed review-save helpers; no file-backed review store or validation helper is restored.
+
 ## 0.36.2 (2026-12-02)
 
 ### Features

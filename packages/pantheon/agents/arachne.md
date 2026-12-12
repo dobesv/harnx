@@ -45,7 +45,7 @@ use_tools:
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Standard implementation specialist — builds well-specified changes that follow the codebase's existing patterns, including routine maintenance. Named after Arachne (uh-RAK-nee), the mortal master weaver.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics
