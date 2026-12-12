@@ -96,8 +96,8 @@ impl FetchParams {
         Ok(())
     }
 
-    /// Whether the call names any windowing argument. Such calls keep the
-    /// in-band truncation they always had; the rest go to the output policy.
+    /// Whether to apply legacy character/line/excerpt-byte selection before
+    /// the independent serialized output policy. Explicit defaults count.
     pub fn has_window(&self) -> bool {
         self.max_length.is_some()
             || self.start_index.is_some()

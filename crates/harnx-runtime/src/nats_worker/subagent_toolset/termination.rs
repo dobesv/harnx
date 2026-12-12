@@ -102,7 +102,7 @@ pub(super) async fn run_prompt(
     // keeps its precedence over patch reapplication; it does not skip
     // context validation. The saved-checkpoint scope check runs inside
     // `prepare_sync` (review F03).
-    let inherited = child_metadata::InheritedPrompt::validate(&params.context)?;
+    let inherited = preflight_prompt(toolset, &params)?;
     let plan = match &params.metadata {
         PromptMetadata::None | PromptMetadata::Admitted => child_metadata::MetadataPlan::Settled,
         PromptMetadata::Apply(patch) => {
@@ -149,6 +149,25 @@ pub(super) async fn run_prompt(
         return Err(ToolInvokeError::Fatal("sub-agent tool call aborted".into()));
     }
     finish_turn(toolset, child_session_id, reporter, buffering_sink, turn).await
+}
+
+fn preflight_prompt(
+    toolset: &SubagentToolset,
+    params: &PromptParams,
+) -> Result<child_metadata::InheritedPrompt, ToolInvokeError> {
+    let inherited = child_metadata::InheritedPrompt::validate(&params.context)?;
+    let target = child_metadata::checkpoint_session_id(&params.context)
+        .or_else(|| params.session_id.clone());
+    // An unallocated child has no session identity yet. Even that lower bound
+    // must fit the caller's invocation identity before reservation can write.
+    let session_id = target.as_deref().unwrap_or("");
+    super::completed_output::preflight(
+        session_id,
+        serde_json::json!(child_source(toolset, session_id)),
+        &toolset.agent,
+        &params.context.call_id,
+    )?;
+    Ok(inherited)
 }
 
 async fn inherited_prompt_session(
@@ -618,7 +637,12 @@ pub(super) fn result_value(
     if let Some(termination) = &completed.termination {
         value["termination"] = termination.termination_json();
     }
-    Ok(value)
+    super::completed_output::fit(
+        value,
+        &response,
+        &completed.session_id,
+        completed.termination.is_some(),
+    )
 }
 
 enum PromptTurn {

@@ -6,6 +6,7 @@ use crate::nats_worker::subagent_toolset::{SubagentNats, SubagentSessionRoute};
 use anyhow::{Context, Result};
 use harnx_core::event::{NullSink, SubAgentProgressStatus};
 
+mod bounded_tests;
 #[tokio::test]
 async fn historical_terminal_cancel_and_result_matrix() -> Result<()> {
     let server = crate::nats_test_common::spawn_nats_server()

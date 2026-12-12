@@ -85,6 +85,11 @@ fn shared_delegation_guide_keeps_argument_and_result_safety_rules() {
         "Revision conflicts are recoverable",
         "metadata.variables is an array of {name, value} strings, each name once",
         "a supplied list replaces them wholesale, and [] clears them",
+        "Completed session_new/session_prompt replies fit 131072 serialized bytes",
+        "using only the returned session_id",
+        "never treat sub_agent_progress.invocation_id as one",
+        "Synthetic termination text is not recoverable verbatim",
+        "inspect history before retrying, not rerun the turn",
     ] {
         assert!(guide.contains(rule), "missing delegation rule: {rule}");
     }
@@ -98,6 +103,9 @@ fn session_new_only_guide_does_not_advertise_prompt_arguments() {
     let guide = instructions(&tools).unwrap();
     assert!(guide.contains("metadata.title"));
     assert!(guide.contains("target policy and inherited deadlines"));
+    assert!(guide.contains("response_truncated: true"));
+    assert!(guide.contains("Synthetic termination text is not recoverable verbatim"));
+    assert!(guide.contains("inspect history before retrying, not rerun the turn"));
     assert!(!guide.contains("timeout_secs"));
     assert!(!guide.contains("attachments"));
 }

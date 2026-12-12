@@ -26,8 +26,12 @@ pub(crate) fn print_help() {
     eprintln!("                          Also honors HARNX_HEALTHZ_ADDR env.");
     eprintln!("  --help, -h              Show this help message");
     eprintln!();
-    eprintln!("Output policy (model calls that pass no max_length, start_index, head_lines,");
-    eprintln!("tail_lines or max_output_bytes argument):");
+    eprintln!("Output policy (all model text calls, including explicit windows):");
+    eprintln!("  Window arguments select an excerpt; policy bounds the serialized reply.");
+    eprintln!("  Omitted content retains the full transformed source when storage permits.");
+    eprintln!("  Derived windows have no full-source structural IDs or byte coordinates.");
+    eprintln!("  Without retention, continuation uses only known original character ends.");
+    eprintln!("  Tiny excerpt limits may show only a notice. Script/image output unchanged.");
     eprintln!("  --max-result-bytes <N>  Serialized result cap (min 1024, default 131072).");
     eprintln!("                          Keep it under the broker's max_payload.");
     eprintln!("  --result-shape <SHAPE>  auto (default), json, ndjson, markdown, text or raw");

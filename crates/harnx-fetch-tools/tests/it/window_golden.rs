@@ -1,10 +1,4 @@
-//! A call that passes any window argument (`max_length`, `start_index`,
-//! `head_lines`, `tail_lines` or `max_output_bytes`) keeps the model-facing
-//! output it had before output policies existed, byte for byte. The golden
-//! file holds the length and SHA-256 of each serialized result as produced
-//! before the policy was added. Change it only for an intended output change:
-//! the test sandbox can't write to the source tree, so copy the `left` value
-//! of the failed assertion into the file.
+//! Script bytes remain pinned; model windows now disclose omissions and obey policy.
 
 use std::fmt::Write as _;
 
@@ -18,10 +12,6 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const GOLDEN: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/window_golden.txt"
-);
 /// Script-style results for the same calls plus one without any window;
 /// the script contract doesn't change with output policies at all.
 const SCRIPT_GOLDEN: &str = concat!(
@@ -150,10 +140,27 @@ async fn golden_lines(windows: &[&str], script: bool) -> String {
 }
 
 #[tokio::test]
-async fn window_arguments_keep_todays_output_byte_for_byte() {
-    let actual = golden_lines(WINDOWS, false).await;
-    let expected = std::fs::read_to_string(GOLDEN).expect("golden file");
-    assert_eq!(actual, expected);
+async fn model_windows_disclose_omission_and_stay_bounded() {
+    let mock = serve().await;
+    let toolset = FetchToolset::with_allow_private_ip(true);
+    for (tool, path) in TOOLS {
+        for window in WINDOWS {
+            let mut args: Value = serde_json::from_str(window).unwrap();
+            args["url"] = json!(format!("{}{path}", mock.uri()));
+            let result = call(&toolset, tool, args, false).await;
+            assert!(
+                serde_json::to_vec(&result).unwrap().len() <= 131_072,
+                "{tool} {window}"
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("Selection omitted source content"),
+                "{tool} {window}: {text}"
+            );
+            assert!(text.contains("original not retained"));
+            assert!(!text.contains("cid:"));
+        }
+    }
 }
 
 #[tokio::test]

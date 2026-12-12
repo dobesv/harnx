@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod experiment_inheritance_tests;
 
+mod completed_output;
+mod response_fit;
 mod termination;
 
 // Child-session metadata admission: the strict `metadata` argument, the
@@ -1329,8 +1331,9 @@ fn session_new_spec(agent: &str, policy: Option<&TargetRunPolicy>) -> ToolSpec {
         cancellation_guarantee: Default::default(),
         name: SUBAGENT_SESSION_NEW_TOOL.to_string(),
         description: format!(
-            "Create a new session on the '{agent}' agent. {}",
-            allowance_description(policy) + " Uses target policy and the inherited deadline, which can shorten the allowance."
+            "Create a new session on the '{agent}' agent. {} {}",
+            allowance_description(policy) + " Uses target policy and the inherited deadline, which can shorten the allowance.",
+            completed_output::HELP
         ),
         input_schema: json!({
             "type": "object",
@@ -1352,7 +1355,7 @@ fn session_prompt_spec(agent: &str, policy: Option<&TargetRunPolicy>) -> ToolSpe
             cancellation_guarantee: Default::default(),
         name: SUBAGENT_SESSION_PROMPT_TOOL.to_string(),
         description: format!(
-            "Send a prompt to the '{agent}' agent. Omit session_id (or pass an empty/whitespace value) to start a new session with a generated ID — do this unless you are continuing an earlier session. To continue a session, pass the exact session_id returned by a prior session_prompt or session_new call. Session IDs are case-sensitive and local to this agent. Do not invent a session ID. Sub-agents return files by including cid: attachment URLs in their reply. {}", policy_description(policy)
+            "Send a prompt to the '{agent}' agent. Omit session_id (or pass an empty/whitespace value) to start a new session with a generated ID — do this unless you are continuing an earlier session. To continue a session, pass the exact session_id returned by a prior session_prompt or session_new call. Session IDs are case-sensitive and local to this agent. Do not invent a session ID. Sub-agents return files by including cid: attachment URLs in their reply. {} {}", policy_description(policy), completed_output::HELP
         ),
         input_schema: json!({
             "type": "object",

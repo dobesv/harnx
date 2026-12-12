@@ -134,19 +134,30 @@ impl McpToolsetAdapter {
         };
         let metric_tool = metric_tool_name(self.toolset.as_ref(), &tool_name);
         let started = Instant::now();
-        let mut result = self
-            .toolset
-            .invoke_with_context(ToolInvocation {
+        let presentation = crate::listing_presentation::PresentationSlot::default();
+        let mut result = presentation
+            .scope(self.toolset.invoke_with_context(ToolInvocation {
                 tool: tool_name.to_string(),
                 args,
                 context: invocation_context.clone(),
                 cancel: CancellationToken::new(),
-            })
+            }))
             .await;
         harnx_metrics::record_tool_call(metric_tool, result.is_ok(), started.elapsed());
 
         if let Ok(value) = &mut result {
             finalize_execution_context_value("mcp", self.toolset.name(), &attestation, value);
+            if let Some(presenter) = presentation.take() {
+                // rmcp removes this discriminator for legacy peers after dispatch.
+                // Measure the same envelope it will deliver, not a larger intermediate.
+                if !mrtr_capable {
+                    if let Some(result) = value.as_object_mut() {
+                        result.remove("resultType");
+                    }
+                }
+                crate::listing_presentation::present_value(presenter, value)
+                    .map_err(|message| ErrorData::internal_error(message, None))?;
+            }
         }
         Ok(call_tool_response(
             result,

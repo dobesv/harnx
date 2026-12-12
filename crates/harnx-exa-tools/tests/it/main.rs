@@ -3,4 +3,5 @@
 //! dominated build time; nextest still runs every test in its own process.
 
 mod mcp_http_client;
+mod output_policy;
 mod search_integration;

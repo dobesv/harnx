@@ -63,6 +63,9 @@ fn json_output(value: &str, params: &FetchParams) -> String {
 }
 
 /// Render a page's transformed text for the caller the params name.
+/// Native model calls use Presented so the toolset retains the full source
+/// before selecting/sanitizing an excerpt. The legacy Model renderer remains
+/// available to direct FetchServer callers; scripts keep their own renderer.
 fn finish(full: &str, page: &FetchedPage, params: &FetchParams, json: bool) -> CallToolResult {
     match params.style {
         ResultStyle::Script => script_page(full, page, params, json),

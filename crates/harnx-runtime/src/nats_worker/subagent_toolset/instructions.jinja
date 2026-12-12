@@ -18,6 +18,9 @@ Use only the available tools, named <agent>_session_<operation>; each name selec
 {% if new %}
 - session_new creates an empty session and returns its generated ID. Its execution allowance follows target policy and inherited deadlines.
 {% endif %}
+{% if launch or new %}
+- Completed session_new/session_prompt replies fit 131072 serialized bytes. response_truncated: true and response_truncation_hint disclose a shortened response without changing control metadata. Recover normal reply text with session_load using only the returned session_id, then history paging/navigation. These completed results have no prompt_id; never treat sub_agent_progress.invocation_id as one. Synthetic termination text is not recoverable verbatim. A completed-turn metadata-overflow error means inspect history before retrying, not rerun the turn. An impossible identity is rejected before dispatch. Blocked/no-response behavior is unchanged.
+{% endif %}
 {% if launch or send %}
 - Files are passed via attachments, an array of canonical cid: URLs; children return files as cid: links in their replies.
 - Sending to a running child joins its current turn under the existing deadline; timeout_secs never extends that turn. Omit timeout_secs or pass zero unless a specific execution deadline is needed. Omitted, null, zero or negative inherits target policy (fallback 86400 seconds / 24 hours); positive seconds override its local allowance. Inherited deadlines can shorten it. Soft waits never extend the execution deadline.

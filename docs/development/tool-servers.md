@@ -8,8 +8,8 @@ Add native or MCP tools, map errors, and preserve result limits.
 
 `harnx_toolset_server::result_limits::ResultLimits` applies an
 `OutputPolicies` cap to results from `harnx-mcp-bridge`, `harnx-mcp-remote`,
-`harnx-openapi-tools` and `harnx-fetch-tools`, set with `--max-result-bytes`
-(minimum 1024) and the other output-policy flags. The bridge, remote and fetch
+`harnx-openapi-tools`, `harnx-fetch-tools` and `harnx-exa-tools`, set with `--max-result-bytes`
+(minimum 1024) and the other output-policy flags. The bridge, remote, fetch and Exa
 servers default to 128 KiB of serialized JSON, and the bridge and remote also
 read `HARNX_MCP_MAX_RESULT_BYTES`. `harnx-openapi-tools` defaults to its inline
 reply ceiling (120 KiB, lower with `--host-payload-limit`) and clamps every cap
@@ -22,8 +22,14 @@ kept. Originals are stored as session attachments when the call has a trusted
 session, storage and `retain`; otherwise the preview says "original not
 retained". Native toolsets that bound their own results (`plans`,
 `grep_query`, script tools, session metadata) reuse the same notice, preview
-and `FitJob` helpers; other native results pass unchanged when within server
-storage/wire limits (broker `max_payload` and journal KV row budget). See
+and `FitJob` helpers, while `harnx-fs-tools` model `ls`/`find` and unblocked
+completed `session_new`/`session_prompt` replies (sharing `response_prefix`
+with settled async `session_send`/`session_wait` responses) bound serialized
+JSON to 128 KiB via whole-row or prefix fitting
+([post-attestation delivery budgets](#post-attestation-delivery-budgets),
+[delegation fitting](delegation.md#shared-completed-response-fitting)); other
+native results pass unchanged when within server storage/wire limits (broker
+`max_payload` and journal KV row budget). See
 [MCP bridge result limits](../../crates/harnx-mcp-bridge/README.md#result-limits-and-original-attachments) and
 [oversized terminal tool replies](../nats/tool-results.md#oversized-terminal-tool-replies) for per-result caps, attachment paging,
 and output-only terminal guard.
@@ -314,6 +320,26 @@ callers without `InvocationContext` do not run dispatch finalization, so
 handlers only defer when invocation context is present (see
 `crates/harnx-bash-tools/src/server/strict_output.rs`). This application check
 remains separate from NATS broker `max_payload` and journal limits.
+
+Model filesystem listings use a separate, narrow completion hook in
+`listing_presentation.rs`: a one-use in-process callback registered in a scoped
+slot, not a wire marker. Filesystem code owns collected row cuts and omission
+facts; dispatch supplies the final attested envelope and accepts content-only
+replacement. Shared MCP accounts for legacy-peer discriminator stripping before
+fitting. Native NATS scopes the slot inside the server-owned handler task,
+selects content and final discovery progress before the existing first-winner
+journal CAS, and publishes that winner's final progress afterward. Cache/replay
+uses committed bytes without invoking the callback or restamping provenance.
+Raw journal completion and non-listing tools retain their existing paths.
+
+Valid required metadata plus the smallest truthful listing notice can exceed
+131,072 bytes. That exceptional case returns a fixed, bounded delivery-level
+failure outside `CallToolResult`: outer MCP `ErrorData`, or recoverable native
+`ToolReply.result` error. Do not drop valid observation/provenance, forge an empty
+success, or wrap that failure back into an over-budget domain result. Callback
+state and row cuts must never enter metadata, the journal or attachments. The
+existing broker/row fallback can still retain raw pre-attestation output, with
+the same chosen final-progress snapshot.
 
 ### Partial results
 

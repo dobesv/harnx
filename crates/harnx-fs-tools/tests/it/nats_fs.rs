@@ -412,6 +412,7 @@ fn first_nats_client_url(dir: &std::path::Path) -> Option<String> {
 
 mod attachment_host;
 mod image_budget;
+mod listing_budget;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn write_attachment_over_nats_preserves_binary_and_empty_media() -> Result<()> {

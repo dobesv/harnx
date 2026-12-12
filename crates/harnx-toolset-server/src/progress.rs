@@ -74,6 +74,11 @@ impl ProgressPublisher {
         ToolProgressHandle::new(self.sink.clone())
     }
 
+    pub(super) fn snapshot(&self) -> Option<ToolProgressPatch> {
+        let state = state_snapshot(&self.sink);
+        (!state.snapshot.is_empty()).then(|| state.snapshot.clone())
+    }
+
     pub(super) async fn finish(self) -> Option<ToolProgressPatch> {
         let snapshot = {
             let mut state = self

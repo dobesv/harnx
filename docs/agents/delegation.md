@@ -153,7 +153,7 @@ Semantics and limits:
 
 ### Sub-Agent Tool Result Marker
 
-When `{agent}_session_new` or `{agent}_session_prompt` completes, the tool returns a JSON object containing the sub-agent response text, the existing structured identification marker (`sub_agent`), and the invocation's terminal progress snapshot (`sub_agent_progress`). A settled `{agent}_session_wait` — and a `{agent}_session_send` whose soft wait covered the child's settlement — returns the same marker pair next to the durable status fields, but no `response` text: the async result carries the terminal classification and progress snapshot only, and repeated waits recover the same result.
+When `{agent}_session_new` or `{agent}_session_prompt` completes, the tool returns a JSON object containing the sub-agent response text, the existing structured identification marker (`sub_agent`), and the invocation's terminal progress snapshot (`sub_agent_progress`). A settled `{agent}_session_wait` — and a `{agent}_session_send` whose soft wait covered the child's settlement — returns the same marker pair next to the durable status fields and the final reply as `response`. Repeated waits recover the same result.
 
 ```json
 {
@@ -178,6 +178,44 @@ When `{agent}_session_new` or `{agent}_session_prompt` completes, the tool retur
   }
 }
 ```
+
+### Bounded synchronous replies and history recovery
+
+Completed `session_new` and `session_prompt` results fit 131,072 serialized JSON
+bytes, including metadata, escaping and truncation guidance. Fitting results are
+unchanged. Oversized replies keep a UTF-8 prefix in `response` and add
+`response_truncated: true` and `response_truncation_hint`. Session identity,
+title, progress and optional `termination` stay unchanged; the durable child
+response is never edited. Model and script callers receive the same valid JSON
+value, with no new attachment storage path.
+
+For an omitted **normal child reply**, call the target's `session_load` using
+only the exact returned `session_id`:
+
+```json
+{"session_id": "<returned session_id>"}
+```
+
+Follow its `next_index` with `read.index_min` to page history. For an oversized
+event, use `omitted_ranges[].entry_index` and `start` as `read.entry_index` and
+`read.byte_offset`, then follow the returned continuation. A normal completed
+synchronous result has no top-level `prompt_id`. Do not use
+`sub_agent_progress.invocation_id` as one. History contains the original child
+messages, including text outside the returned response prefix.
+
+Timeout, budget and repetition stops can synthesize response text. Its display
+is bounded too, but that exact generated string is not promised in history;
+inspect the unchanged `termination` fields and the child's actual history.
+
+If metadata plus required truncation fields cannot fit even with an empty
+response, the tool returns a bounded recoverable error saying the **child turn
+has completed**. Inspect history before retrying; don't rerun the turn to obtain
+its result. The diagnostic includes the actual `session_id` and `session_load`
+route when they fit, otherwise a fixed identity-free message. It reserves space
+for the engine's optional journaled `partial_result`. An identity that cannot
+fit even the minimum result is rejected before metadata writes or dispatch.
+Blocked results and ordinary failure/no-final-response errors keep their
+existing shape and behavior; blocked interaction bounding is separate.
 
 The `sub_agent` marker keeps its original wire shape and carries the exact
 `AgentSource` identity (`agent`, `session_id`). `sub_agent_progress` lets
@@ -220,7 +258,8 @@ The parent can inspect that session or prompt it again.
 
 `{agent}_session_send` and `{agent}_session_wait` add an asynchronous delegation flow on top of the
 synchronous `{agent}_session_prompt`. `{agent}_session_prompt` remains a fully supported API with
-unchanged arguments, results, and cancellation behavior; nothing about it changed.
+unchanged arguments and cancellation behavior. Completed replies use the
+[bounded response contract](#bounded-synchronous-replies-and-history-recovery) above.
 
 **Preferred use.** When you do not need the child's reply to continue your own turn immediately,
 send with an explicit soft wait and leave the hard execution policy inherited:

@@ -5,8 +5,7 @@ use serde::Serialize;
 
 /// Serialized budget of one send/wait result. The final reply is cut to fit;
 /// identifiers and lifecycle fields always fit.
-pub(crate) const RESULT_MAX_BYTES: usize =
-    super::super::session_read::DEFAULT_MAX_OUTPUT_BYTES as usize;
+pub(crate) use super::super::response_fit::RESULT_MAX_BYTES;
 
 /// Shared send/wait result envelope, sized to fit [`RESULT_MAX_BYTES`]. The
 /// envelope's own metadata is reserved first so a dispatched handle can never

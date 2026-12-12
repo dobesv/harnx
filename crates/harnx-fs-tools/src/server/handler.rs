@@ -122,33 +122,68 @@ impl FsServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let enabled = request_wants_execution_context(&request);
+        let enabled = request_wants_execution_context(&request)
+            || context.meta.contains_key(EXECUTION_CONTEXT_NAMESPACE);
         let tool_name = request.name.to_string();
-        let result = match tool_name.as_str() {
-            tool if self.tool_enabled(tool) => domain_result(
-                self.invoke_tool_value(
-                    tool,
-                    Value::Object(request.arguments.unwrap_or_default()),
-                    ResultStyle::Model,
-                )
-                .await,
-            ),
-            other => Err(ErrorData::invalid_params(
-                format!("unknown tool: {other}"),
-                None,
-            )),
-        }?;
-        Ok(finalize_direct_mcp_context(
-            result,
-            enabled,
-            &tool_name,
-            format!("{:?}", context.id),
-        ))
+        let presentation = harnx_toolset_server::listing_presentation::PresentationSlot::default();
+        let result = presentation
+            .scope(async {
+                match tool_name.as_str() {
+                    tool if self.tool_enabled(tool) => domain_result(
+                        self.invoke_tool_value_presented(
+                            tool,
+                            Value::Object(request.arguments.unwrap_or_default()),
+                            ResultStyle::Model,
+                        )
+                        .await,
+                    ),
+                    other => Err(ErrorData::invalid_params(
+                        format!("unknown tool: {other}"),
+                        None,
+                    )),
+                }
+            })
+            .await?;
+        let mut result =
+            finalize_direct_mcp_context(result, enabled, &tool_name, format!("{:?}", context.id));
+        if let Some(presenter) = presentation.take() {
+            if context
+                .protocol_version()
+                .is_some_and(|version| version < rmcp::model::ProtocolVersion::V_2026_07_28)
+            {
+                result.result_type = None;
+            }
+            harnx_toolset_server::listing_presentation::present(presenter, &mut result)
+                .map_err(|message| ErrorData::internal_error(message, None))?;
+        }
+        Ok(result)
     }
 }
 
 impl FsServer {
-    pub(crate) async fn invoke_tool_value(
+    // qual:allow(iosp) — Raw callers need local completion; transport scopes defer it until after attestation.
+    pub(crate) async fn invoke_tool_value_presented(
+        &self,
+        tool: &str,
+        args: Value,
+        style: ResultStyle,
+    ) -> Result<CallToolResult, ErrorData> {
+        use harnx_toolset_server::listing_presentation::{self, PresentationSlot};
+        if listing_presentation::is_scoped() {
+            return self.invoke_tool_value(tool, args, style).await;
+        }
+        let slot = PresentationSlot::default();
+        let mut result = slot
+            .scope(self.invoke_tool_value(tool, args, style))
+            .await?;
+        if let Some(presenter) = slot.take() {
+            listing_presentation::present(presenter, &mut result)
+                .map_err(|message| ErrorData::internal_error(message, None))?;
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn invoke_tool_value(
         &self,
         tool: &str,
         args: Value,

@@ -49,6 +49,19 @@ proxy, and telemetry variables cleared, and preserve `SystemRoot` via
 `crates/harnx-mcp-remote/tests/it/native_observability_nats.rs` (`SystemRoot`)
 and `crates/harnx-serve/tests/it/access_agents.rs` (`FIXTURE_ENV_KEYS`).
 
+Real-filesystem fixtures that run on Windows must use Windows-portable
+filenames (never literal `\`, `"`, or other reserved characters on disk; keep
+escaped-name tests as pure selector/unit cases or match serialized byte width
+with portable UTF-8 names as in
+`crates/harnx-fs-tools/tests/it/nats_fs/listing_budget.rs`). On Windows,
+`harnx-fs-tools` model `find` searches without the `\\?\` verbatim prefix via
+`without_verbatim_prefix`, so `collect_found_paths` fails to `strip_prefix` a
+canonical `TempDir` search root and returns plain absolute paths (`C:\...` or
+`\\host\share\...`). Tests comparing model `find` output against temp fixture
+names must strip `\\?\UNC\` or `\\?\` from the canonical root and check
+`Path::strip_prefix(&plain_root)` rather than assuming bare relative rows or
+falling back to suffix matching (`listing_budget/mcp.rs`).
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:

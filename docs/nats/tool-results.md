@@ -10,8 +10,8 @@ This page covers the shared NATS tool-server and worker **broker/journal payload
 backstop** (typically the 1 MiB default `max_payload`). It is separate from the
 per-tool opt-in output policies (default 128 KiB, or 120 KiB for
 `harnx-openapi-tools`) that `harnx-mcp-bridge`, `harnx-mcp-remote`,
-`harnx-openapi-tools`, `harnx-fetch-tools`, script tools, and capped native
-tools (`plans` `get_*`, `grep_query`, session metadata) apply before a reply
+`harnx-openapi-tools`, `harnx-fetch-tools`, `harnx-exa-tools`, script tools, and capped native
+tools (`plans` `get_*`/`list_*`, `fs` model `ls`/`find`, `grep_query`, unblocked completed `session_new`/`session_prompt` and `session_send`/`session_wait` replies, session metadata) apply before a reply
 reaches the journal; see
 [Bounding Large Results](../configuration/tool-servers.md#bounding-large-results-output-policy-flags).
 

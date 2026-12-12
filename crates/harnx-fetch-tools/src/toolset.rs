@@ -20,7 +20,7 @@ use crate::server::{
 #[derive(Clone)]
 pub struct FetchToolset {
     server: FetchServer,
-    /// Bounds model results of calls without window arguments.
+    /// Bounds model results, including explicitly selected excerpts.
     results: Arc<ResultLimits>,
 }
 
@@ -37,14 +37,14 @@ impl FetchToolset {
         }
     }
 
-    /// Bound unwindowed model results with `policies` instead of the default
+    /// Bound model results with `policies` instead of the default
     /// policy. Drops any storage set earlier, so set storage afterwards.
     pub fn with_output_policies(mut self, policies: OutputPolicies) -> Self {
         self.results = Arc::new(ResultLimits::from_policies(policies));
         self
     }
 
-    /// Keep oversized unwindowed results as attachments of the invoking
+    /// Keep omitted model source text as attachments of the invoking
     /// session in this JetStream's attachment store. Calls without a trusted
     /// session get a bounded preview only.
     pub fn with_result_storage(
@@ -74,18 +74,18 @@ fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolInvokeError> {
         .map_err(|error| ToolInvokeError::Recoverable(format!("invalid tool arguments: {error}")))
 }
 
-/// Model calls without window arguments get the whole presented text, which
-/// the output policy bounds; everything else keeps its own rendering.
-fn presentation(style: ResultStyle, params: &FetchParams) -> ResultStyle {
+/// Always preserve the transformed source until model presentation. Scripts
+/// keep their independent stdout/stderr contract.
+fn presentation(style: ResultStyle) -> ResultStyle {
     match style {
-        ResultStyle::Model if !params.has_window() => ResultStyle::Presented,
+        ResultStyle::Model => ResultStyle::Presented,
         style => style,
     }
 }
 
 fn fetch_params(args: Value, style: ResultStyle) -> Result<FetchParams, ToolInvokeError> {
     let mut params: FetchParams = parse_args(args)?;
-    params.style = presentation(style, &params);
+    params.style = presentation(style);
     Ok(params)
 }
 
@@ -94,7 +94,7 @@ fn youtube_params(
     style: ResultStyle,
 ) -> Result<YoutubeTranscriptParams, ToolInvokeError> {
     let mut params: YoutubeTranscriptParams = parse_args(args)?;
-    params.fetch.style = presentation(style, &params.fetch);
+    params.fetch.style = presentation(style);
     Ok(params)
 }
 
@@ -200,36 +200,36 @@ impl FetchToolset {
         session: Option<&SessionRef>,
     ) -> Result<Value, ToolInvokeError> {
         let server = &self.server;
-        let (result, style) = match tool {
+        let (result, window) = match tool {
             "fetch_html" => {
                 let params = fetch_params(args, style)?;
-                let style = params.style;
-                (server.fetch_html_impl(params).await, style)
+                let window = params.clone();
+                (server.fetch_html_impl(params).await, window)
             }
             "fetch_markdown" => {
                 let params = fetch_params(args, style)?;
-                let style = params.style;
-                (server.fetch_markdown_impl(params).await, style)
+                let window = params.clone();
+                (server.fetch_markdown_impl(params).await, window)
             }
             "fetch_txt" => {
                 let params = fetch_params(args, style)?;
-                let style = params.style;
-                (server.fetch_txt_impl(params).await, style)
+                let window = params.clone();
+                (server.fetch_txt_impl(params).await, window)
             }
             "fetch_json" => {
                 let params = fetch_params(args, style)?;
-                let style = params.style;
-                (server.fetch_json_impl(params).await, style)
+                let window = params.clone();
+                (server.fetch_json_impl(params).await, window)
             }
             "fetch_readable" => {
                 let params = fetch_params(args, style)?;
-                let style = params.style;
-                (server.fetch_readable_impl(params).await, style)
+                let window = params.clone();
+                (server.fetch_readable_impl(params).await, window)
             }
             "fetch_youtube_transcript" => {
                 let params = youtube_params(args, style)?;
-                let style = params.fetch.style;
-                (server.fetch_youtube_transcript_impl(params).await, style)
+                let window = params.fetch.clone();
+                (server.fetch_youtube_transcript_impl(params).await, window)
             }
             _ => {
                 return Err(ToolInvokeError::Recoverable(format!(
@@ -237,8 +237,10 @@ impl FetchToolset {
                 )))
             }
         };
-        match (style, result) {
-            (ResultStyle::Presented, Ok(result)) => self.bound(tool, result, session).await,
+        match (window.style, result) {
+            (ResultStyle::Presented, Ok(result)) => {
+                self.bound(tool, result, &window, session).await
+            }
             (_, result) => map_result(result),
         }
     }
@@ -250,8 +252,21 @@ impl FetchToolset {
         &self,
         tool: &str,
         result: CallToolResult,
+        window: &FetchParams,
         session: Option<&SessionRef>,
     ) -> Result<Value, ToolInvokeError> {
+        if window.has_window() {
+            if let Some(text) = sole_text(&result) {
+                return Ok(crate::model_output::present(
+                    &self.results,
+                    tool,
+                    text,
+                    window,
+                    session,
+                )
+                .await);
+            }
+        }
         let max_bytes = self.results.policies().for_tool(tool).max_bytes;
         let fits = serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= max_bytes);
         match sole_text(&result) {
@@ -268,7 +283,7 @@ impl FetchToolset {
 }
 
 /// The MIME type of each tool's text output, when the tool fixes one.
-fn output_mime(tool: &str) -> Option<&'static str> {
+pub(crate) fn output_mime(tool: &str) -> Option<&'static str> {
     match tool {
         "fetch_html" => Some("text/html"),
         "fetch_markdown" | "fetch_readable" => Some("text/markdown"),

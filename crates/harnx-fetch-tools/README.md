@@ -32,7 +32,7 @@ For `image/*` responses, the file signature determines the format. An unsupporte
 
 ## Output in `bash` scripts
 
-In a `bash` tool script, all six fetch tools print the page text on stdout, so `fetch_markdown --url "$u" | grep -n TODO` works as it would with `curl`. A direct call is unchanged.
+In a `bash` tool script, all six fetch tools print the page text on stdout, so `fetch_markdown --url "$u" | grep -n TODO` works as it would with `curl`. Direct model calls use the presentation rules below; script output is unchanged.
 
 - Notes go to stderr as `<tool>: <note>`: how many characters remain after the printed text and the `start_index` that continues exactly where it stopped (counted after the byte cap, so it follows what the script received, whether `max_length` or the byte cap cut it), the byte cap that cut the text (`max_output_bytes`, default 131072, whole lines from the start), and for `fetch_json` a warning that a cut preview is not valid JSON. `head_lines` and `tail_lines` are ignored in a script, with a note saying so (`fetch_markdown: tail_lines is ignored in a script; pipe to tail`).
 - A non-2xx status, a blocked address and the other failures are errors: nothing on stdout, the message on stderr, exit 1.
@@ -51,13 +51,21 @@ Every tool accepts `url`, `headers`, `proxy`, `max_length`, `start_index`, `head
 
 Names are unique ignoring case; a repeated name, an invalid header name or an invalid value is a recoverable tool error. Omitting `headers`, `null` and `[]` all send no extra headers. The older `{"Accept": "application/json"}` map is still accepted on input but is not in the published schema.
 
-When a call passes any of `max_length`, `start_index`, `head_lines`, `tail_lines` or `max_output_bytes`, its output is cut in-band exactly as before output policies existed (see [Oversized results](#oversized-results) for calls that pass none). `max_length` (default 131072 characters) and `start_index` preserve upstream compatibility and run first. Smart truncation then keeps 250 head lines and 750 tail lines within a 131072-byte (128 KiB) budget, with per-line clipping off by default. Set `max_length` to `0` to disable the compatibility character limit; the smart truncation limits still apply. Responses are always capped at 10 MiB before transformation and requests have a 30-second deadline.
+When a call passes any of `max_length`, `start_index`, `head_lines`, `tail_lines` or `max_output_bytes` (including explicit defaults such as `start_index: 0`), it selects an excerpt before the output policy bounds the complete response. `max_length` (default 131072 characters) and `start_index` count source characters and run first. Display sanitization then removes replacement characters and controls other than newline, carriage return and tab. Smart truncation keeps 250 head lines and 750 tail lines by default within a 131072-byte excerpt budget, with per-line clipping off. Set `max_length` to `0` to disable the character limit, not the line/byte limits. A caller `max_output_bytes: 0` normalizes to `1`; tiny limits may leave no useful excerpt.
+
+`max_output_bytes` bounds the excerpt under these legacy selection rules, not the complete serialized response. The operator's `--max-result-bytes` independently bounds the response including JSON escaping, notices and recovery links. Notice text never counts as source characters. Responses are capped at 10 MiB before transformation and requests have a 30-second deadline.
 
 ## Oversized results
 
-A direct call that passes none of the window arguments above gets the whole page text (for `fetch_json`, the complete pretty-printed JSON with no `[JSON preview…]` prefix) when it fits the tool's output policy, 131072 serialized bytes by default. A larger one gets a preview instead: a notice and a structural outline of the text (JSON paths, Markdown headings) or a head/tail excerpt. The call still succeeds.
+An unwindowed direct call gets the whole transformed text (complete pretty-printed JSON for `fetch_json`) when it fits the output policy, 131072 serialized bytes by default. Fitting uncut calls don't access attachment storage. Oversized results get a bounded preview and still succeed.
 
-When the server is hosted over NATS and the call has a trusted invoking session, the full text is kept as a session attachment and the notice names its `cid:media:` URL; read parts back with `attachment_read` (`view=outline`, `select=/items/12`, `grep`, `byte_offset`/`byte_limit`). Over MCP stdio or HTTP, or without a session, the preview says the original was not retained, and its size stays within the same 131072-byte default budget. Image results and `bash` script results are unchanged by the policy.
+A windowed call that omits source content gets the selected excerpt plus an explicit selection notice, even when that excerpt fits. Selection alone does not mean the result exceeded the operator's byte cap. When necessary, the presenter further bounds the selected excerpt and notices together. For JSON, a selected preview need not be valid JSON.
+
+With a trusted invoking session and working NATS storage, omitted content is retained as the **complete transformed source**, before sanitization or selection: JSON is pretty-printed JSON, not raw HTTP bytes. The notice gives its `cid:media:` URL. Read the original with `attachment_read` (`view=outline`, `select=/items/12`, `grep`, line ranges or `byte_offset`/`byte_limit`). A derived window uses plain head/tail presentation, never structural IDs or attachment byte offsets computed from that window. Any omission ranges in it are explicitly excerpt-local; the attachment link separately names the full source.
+
+Over MCP stdio/HTTP, without a trusted session, with retention disabled, or on storage failure, the bounded successful result says the original was not retained. A `start_index` continuation is included only when the entire contiguous source selection was delivered and trailing content remains. It uses the original character endpoint even when sanitization removed characters. Line/byte or policy fitting can destroy that boundary; those results describe omissions without inventing a continuation. EOF and out-of-range starts do not claim trailing content.
+
+`--result-shape raw` leaves fitting uncut text unchanged, but returns only notices/recovery when selection or overflow omits content. If even a recovery notice/link cannot fit the policy cap, a fixed notice says whether the original was retained and that its reference could not fit; it does not promise a link. Image and `bash` script results are unchanged.
 
 | Flag | Meaning |
 |---|---|

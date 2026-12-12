@@ -2,23 +2,25 @@
 use super::*;
 use crate::reply_limits::{is_size_error, PendingReply, ReplyAttachments};
 use crate::tool_observation::finalize_journal_reply;
+use harnx_toolset::ToolErrorPayload;
 
 impl InvocationJournal {
     /// The first terminal reply wins. Measure the complete row and wire reply
     /// before writing; neither the cache nor transport may change that winner.
     pub async fn complete(&self, request: &ToolRequest, reply: ToolReply) -> Result<ToolReply> {
-        self.complete_checked(request, reply, false).await
+        self.complete_checked(request, reply, false, None).await
     }
 
     /// NATS server completions include capability filtering and attestation in
     /// the committed bytes. Raw journal clients retain the existing metadata
     /// contract; the worker also reads those rows directly during recovery.
-    pub(crate) async fn complete_for_delivery(
+    pub(crate) async fn complete_presented_for_delivery(
         &self,
         request: &ToolRequest,
         reply: ToolReply,
+        presenter: Option<crate::listing_presentation::ListingPresenter>,
     ) -> Result<ToolReply> {
-        self.complete_checked(request, reply, true).await
+        self.complete_checked(request, reply, true, presenter).await
     }
 
     async fn complete_checked(
@@ -26,10 +28,13 @@ impl InvocationJournal {
         request: &ToolRequest,
         reply: ToolReply,
         for_delivery: bool,
+        presenter: Option<crate::listing_presentation::ListingPresenter>,
     ) -> Result<ToolReply> {
         self.validate_replay(request).await?;
         ensure!(reply.call_id == request.call_id, "reply call ID mismatch");
-        let result = self.complete_bounded(request, reply, for_delivery).await;
+        let result = self
+            .complete_bounded(request, reply, for_delivery, presenter)
+            .await;
         if result.is_err() {
             // A rival may have committed while attachment storage or our write
             // failed. Its durable completion still outranks our local outcome.
@@ -46,14 +51,17 @@ impl InvocationJournal {
         result
     }
 
+    // qual:allow(complexity, max_function_lines=65) reason: "Keep first-winner CAS, one-use presentation, and broker size retry in one terminal-write loop."
     async fn complete_bounded(
         &self,
         request: &ToolRequest,
         reply: ToolReply,
         for_delivery: bool,
+        presenter: Option<crate::listing_presentation::ListingPresenter>,
     ) -> Result<ToolReply> {
         let key = key(request);
         let mut raw = Some(reply);
+        let mut presenter = presenter;
         let mut pending = None;
         let mut limits = Some(self.0.stream.cached_info().config.clone());
         let mut size_retry = false;
@@ -71,7 +79,12 @@ impl InvocationJournal {
                 return Ok(recorded_reply(record, for_delivery).expect("reply was present"));
             }
             if let Some(reply) = raw.take() {
-                pending = Some(prepare_pending_reply(reply, &record, for_delivery)?);
+                pending = Some(prepare_pending_reply(
+                    reply,
+                    &record,
+                    for_delivery,
+                    presenter.take(),
+                )?);
             }
             if limits.is_none() {
                 // `kv::Store::status()` clones cached stream info, so a limit
@@ -140,13 +153,38 @@ fn prepare_pending_reply(
     mut reply: ToolReply,
     record: &RecordedInvocation,
     for_delivery: bool,
+    presenter: Option<crate::listing_presentation::ListingPresenter>,
 ) -> Result<PendingReply> {
-    let original = serde_json::to_vec(&reply).context("encode original tool reply")?;
+    if presenter.is_none() {
+        let original = serde_json::to_vec(&reply).context("encode original tool reply")?;
+        if for_delivery {
+            finalize_journal_reply(record, &mut reply, false);
+        }
+        return PendingReply::new(reply, original);
+    }
+    let mut raw = reply.clone();
     // The timestamp and private metadata are part of both budgets.
     // Attachments retain the raw output, not the attested projection.
     if for_delivery {
         finalize_journal_reply(record, &mut reply, false);
     }
+    if let (Some(presenter), Ok(value)) = (presenter, &mut reply.result) {
+        match crate::listing_presentation::present_value(presenter, value) {
+            Ok(patch) => {
+                // No progress snapshot is created without negotiation.
+                if let Some(snapshot) = &mut reply.final_progress {
+                    if let Some(patch) = patch {
+                        snapshot.merge(patch);
+                    }
+                }
+            }
+            Err(message) => {
+                reply.result = Err(ToolErrorPayload::Recoverable(message.to_owned()));
+            }
+        }
+    }
+    raw.final_progress = reply.final_progress.clone();
+    let original = serde_json::to_vec(&raw).context("encode original tool reply")?;
     PendingReply::new(reply, original)
 }
 

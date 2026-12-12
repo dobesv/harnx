@@ -163,3 +163,32 @@ async fn oversized_reply_is_cut_to_the_result_budget() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn shared_fitter_keeps_async_empty_response_and_failure_priority() {
+    for response in [None, Some(String::new()), Some("😀\"\\\n".repeat(1000))] {
+        let handle = PromptHandle {
+            session_id: "child".into(),
+            prompt_id: "actual-prompt".into(),
+        };
+        let mut frame = Frame::new(&handle, 1024);
+        frame.preflight(None).unwrap();
+        frame.result.status = SessionPromptStatus::Failed;
+        frame.result.terminal = true;
+        frame.result.response = response.clone();
+        frame.result.failure = Some("failure".repeat(1000));
+        let result = frame.finish(&Budget::snapshot(CancellationToken::new()));
+        assert_eq!(result["session_id"], handle.session_id);
+        assert_eq!(result["prompt_id"], handle.prompt_id);
+        assert_eq!(result["status"], "failed");
+        assert!(result.get("failure").is_none());
+        assert!(serialized(&result) <= 1024);
+        if response.as_ref().is_some_and(|text| !text.is_empty()) {
+            assert_eq!(result["response"], "");
+            assert_eq!(result["response_truncated"], true);
+        } else {
+            assert_eq!(result["response"], json!(response));
+            assert!(result.get("response_truncated").is_none());
+        }
+    }
+}
