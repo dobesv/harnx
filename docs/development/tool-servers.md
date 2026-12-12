@@ -294,6 +294,27 @@ session continues and the agent can retry. The canonical pattern is
 `crates/harnx-fs-tools/src/toolset.rs:59-66`. When adding a native toolset, do not special-case
 `ErrorCode::INTERNAL_ERROR` to `Fatal`.
 
+### Post-attestation delivery budgets
+
+Native tool handlers run before `harnx-toolset-server` dispatch strips
+client-supplied provenance and writes attested `ExecutionContextObservation`
+metadata under `_meta["dev.harnx.execution_context"]`
+(`crates/harnx-toolset-server/src/tool_observation.rs`). If a handler enforces a
+strict serialized result cap (such as `on_overflow: "error"`), measuring the
+handler's local `CallToolResult` alone can underestimate the delivered JSON
+envelope once provenance is attached.
+
+Use `harnx_toolset_server::delivery_budget::defer(&mut result, max_bytes, failure)`
+to hand off the final byte check to dispatch (`finalize_execution_context_value`
+in `crates/harnx-toolset-server/src/tool_observation.rs`). Dispatch removes the
+private `harnx:delivery_budget` marker before measuring the final JSON bytes, and
+replaces the result with the prebuilt `isError: true` `failure` (restoring outer
+`_meta` when present) if the envelope exceeds `max_bytes`. Direct in-process
+callers without `InvocationContext` do not run dispatch finalization, so
+handlers only defer when invocation context is present (see
+`crates/harnx-bash-tools/src/server/strict_output.rs`). This application check
+remains separate from NATS broker `max_payload` and journal limits.
+
 ### Partial results
 
 A tool that has produced something worth keeping before it can fail, such as a

@@ -84,6 +84,20 @@ pub(crate) fn pending_schema() -> Value {
     }
     fields.extend([
         (
+            "available_stdout",
+            output_field(
+                "string",
+                "selected stdout available at read time; only while running with on_overflow=error",
+            ),
+        ),
+        (
+            "available_stderr",
+            output_field(
+                "string",
+                "selected stderr available at read time; only while running with on_overflow=error",
+            ),
+        ),
+        (
             "running_for_secs",
             output_field("integer", "how long a running command has run"),
         ),

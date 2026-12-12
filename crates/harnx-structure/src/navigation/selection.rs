@@ -1,3 +1,4 @@
+// qual:allow(srp, max_independent_clusters=3) reason: "Keep source matching, source-window budgeting and continuation rendering together; each serves the same structural selection API."
 use super::{
     entry_row, internal_error, invalid_params, page, tool_error, NavigationError,
     NavigationOptions, NavigationPage, OUTPUT_CAP,
@@ -46,31 +47,9 @@ fn read_entry(
             internal_error("Entry byte range is invalid for the provided source".into())
         })?;
     let start = selection_start(selected, params)?;
-    let limit = params
-        .limit
-        .unwrap_or(DEFAULT_MAX_LINES)
-        .min(DEFAULT_MAX_LINES);
-    let line_end = selected[start..]
-        .match_indices('\n')
-        .nth(limit - 1)
-        .map_or(selected.len(), |(i, _)| start + i + 1);
-    let cap = params
-        .max_output_bytes
-        .unwrap_or(OUTPUT_CAP)
-        .min(OUTPUT_CAP);
     let total_lines = source.lines().count();
-    let prefix = if params.line_numbers == Some(true) {
-        total_lines.to_string().len() + 2
-    } else {
-        0
-    };
-    let end = fit_source(selected, start, line_end, cap, prefix);
-    if end == start && start < selected.len() {
-        return tool_error(
-            "max_output_bytes is too small for the next character/line prefix; increase it",
-        );
-    }
     let start_line = entry.start_line + selected[..start].bytes().filter(|&b| b == b'\n').count();
+    let end = selection_end(selected, start, start_line, total_lines, params)?;
     let text = render_source(
         &selected[start..end],
         start_line,
@@ -160,4 +139,67 @@ fn fit_source(selected: &str, start: usize, line_end: usize, cap: usize, prefix:
         line_start = ch == '\n';
     }
     end
+}
+
+fn selection_end(
+    selected: &str,
+    start: usize,
+    start_line: usize,
+    total_lines: usize,
+    params: &NavigationOptions,
+) -> Result<usize, NavigationError> {
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_MAX_LINES)
+        .min(DEFAULT_MAX_LINES);
+    let line_end = selected[start..]
+        .match_indices('\n')
+        .nth(limit - 1)
+        .map_or(selected.len(), |(i, _)| start + i + 1);
+    let cap = params
+        .max_output_bytes
+        .unwrap_or(OUTPUT_CAP)
+        .min(OUTPUT_CAP);
+    let prefix = if params.line_numbers == Some(true) {
+        total_lines.to_string().len() + 2
+    } else {
+        0
+    };
+    let strict = params.on_overflow == Some(crate::overflow::OverflowMode::Error);
+    let end = if strict {
+        let required = render_source(
+            &selected[start..line_end],
+            start_line,
+            params.line_numbers == Some(true),
+        )
+        .len();
+        if required > cap {
+            start
+        } else {
+            line_end
+        }
+    } else {
+        fit_source(selected, start, line_end, cap, prefix)
+    };
+    if strict {
+        let requested_end = params.limit.map_or(selected.len(), |limit| {
+            selected[start..]
+                .match_indices('\n')
+                .nth(limit - 1)
+                .map_or(selected.len(), |(i, _)| start + i + 1)
+        });
+        if end < requested_end {
+            return Err(NavigationError::Content(crate::overflow::error_message(
+                params.max_output_bytes,
+                cap,
+                "selected source exceeds byte budget or structural line safety limit",
+            )));
+        }
+    }
+    if end == start && start < selected.len() {
+        return Err(NavigationError::Content(
+            "max_output_bytes is too small for the next character/line prefix; increase it".into(),
+        ));
+    }
+    Ok(end)
 }

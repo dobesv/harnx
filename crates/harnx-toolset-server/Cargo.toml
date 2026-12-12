@@ -37,6 +37,8 @@ tracing = { workspace = true }
 globset = { workspace = true }
 
 [features]
+# Integration-test clock control; never enabled by normal server dependencies.
+test-support = []
 # Structural outlines (JSON, NDJSON, Markdown, YAML, mixed) in oversized
 # result previews. Without it, previews are head/tail.
 structured-preview = ["dep:harnx-structure"]

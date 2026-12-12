@@ -12,6 +12,11 @@ further outline pages. Content that fits is unchanged. Use
 `on_overflow: head_tail` to keep ordinary truncation, or `outline` to explicitly
 prefer an outline and receive a fallback notice when it is unavailable.
 
+Use `on_overflow: error` for complete selected content or an explicit tool error,
+also in scripts and structural reads. Set an adequate `max_output_bytes`; strict
+mode does not remove resource or transport limits. See [complete-or-error
+semantics](../harnx-structure/README.md#explicit-complete-or-error-reads).
+
 Explicit ranges, grep, head/tail controls, byte paging and structural selections
 disable automatic discovery; combining them with `on_overflow: outline` is an
 argument error. `max_output_bytes` alone still permits automatic discovery.
@@ -77,7 +82,9 @@ page limit is too small for one character, the complete character is returned
 (at most 4 bytes), so paging always advances.
 
 Byte selectors cannot be combined with line/grep selectors. `max_output_bytes`
-is a line-mode option, not a byte-page limit. A user-audience text block reports
+is normally a line-mode option, not a byte-page limit. With `on_overflow: error`,
+it also checks byte-page text; specify `byte_limit` explicitly when selecting a
+partial page (an implicit default page must not hide remaining bytes). A user-audience text block reports
 bytes read, start/end offsets and total size, plus `next_byte_offset` when more
 content remains or `end_of_content: true` at the end. These page-body limits
 aren't serialized JSON result limits; formatting and escaping add overhead.

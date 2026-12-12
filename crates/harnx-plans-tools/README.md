@@ -71,8 +71,11 @@ owner, it lists every session. Combining `owner` and `all_sessions: true` is an
 error. Listing leaves session activity alone.
 
 `list_tasks` and `list_notes` require a full plan URL and list only that plan's
-children. Note bodies in `list_notes` are previews capped at 200 characters;
-use `get_note` with an item's full note URL to read its complete body. Task
+children. Both `list_notes` and `list_tasks` return literal first-line body
+previews, capped at 200 Unicode scalar values. The first LF or CRLF terminates
+the preview and isn't included. Leading/trailing whitespace and an empty first
+line are preserved; nothing is trimmed and no ellipsis is appended. Use
+`get_note` or `get_task` with an item's full URL to read its complete body. Task
 status (`filter`, default `open`, or `all` to disable) and `tag` filters apply
 **within each key page**. This bounds document reads to `limit`,
 but can return short or empty `items` with a non-null `next_cursor`. Keep paging
@@ -108,13 +111,88 @@ command) to see the top-level page fields. Plan list items are summaries with
 `plans_get_plan`. Python calls such as `tools.plans_list_plans()` return a dict.
 Use `next_cursor` as `cursor` to read the next page.
 
-A `get_plan`, `get_task` or `get_note` result is limited to 131072 bytes,
-measured as compact serialized JSON. Larger results come back as a successful
-text preview of the document's rendered Markdown, headed by a notice with the
-plan or item URL. The document is already stored, so nothing new is written:
-read it with `attachment_read` on that URL, using `view=outline` and then
-`select` with an outline ID, `grep`, or line and byte ranges. Oversized
-results drop `structuredContent` in every call style. Results within the limit
-are unchanged.
+## Read budgets and overflow
+
+All six `get_*` and `list_*` tools accept `max_output_bytes`, `head_lines`,
+`tail_lines` and `on_overflow`. Budgets count the **complete compact serialized
+response envelope**, including JSON escaping, metadata, links and cursors, after
+choosing text or structured presentation. Defaults:
+
+| Tools | Serialized envelope bytes |
+| --- | ---: |
+| `get_note`, `get_task` | 16,384 |
+| `get_plan`, `list_plans`, `list_tasks`, `list_notes` | 131,072 |
+
+`max_output_bytes` must be positive; zero isn't unlimited. A positive override
+replaces the presentation default, not native NATS/broker/journal safeguards.
+A budget too small even for a minimal preview returns a concise tool error;
+error diagnostics can exceed an impossibly small success budget.
+
+Getters apply line controls to `body` only. Counts are nonnegative; an explicit
+zero selects no lines on that side. With neither control set, the whole body is
+selected. With either set, omitted sides select no lines. Head and tail windows
+are concatenated in original order without duplicating overlap. LF-delimited
+lines keep their original terminators, including CRLF, and whitespace; no
+markers are inserted into selected bodies. Other document fields are unchanged.
+
+Getter overflow modes:
+
+- `auto` (default): return the selected document if it fits; otherwise prefer a
+  useful bounded outline, falling back to a head/tail preview.
+- `head_tail`: use a head/tail preview on overflow.
+- `outline`: prefer an outline with explicit fallback. Conflicts with non-null
+  `head_lines` or `tail_lines`, including zero.
+- `error`: return the complete selected document or fail with `isError: true`.
+  Never substitutes a successful preview, including in scripts.
+
+Scripts resolve all non-error modes to `head_tail`; explicit line selection
+also disables automatic outline discovery. Preview generation uses only the
+selected in-memory document, never a reload of the unselected body. Preview
+outline rows describe the selected body; they aren't attachment navigation IDs.
+
+Structured/script getters return either the existing document object (whose
+`body` stays a string, even for JSON bodies) or this distinct overflow object:
+
+```json
+{"status":"preview","preview":"bounded outline or head/tail text","recovery":"getter retry with original IDs, sufficient budget and on_overflow=error"}
+```
+
+Structured callers receive data in `structuredContent` with an empty `content`
+array, not a second full serialization in text. Text callers keep JSON and
+resource links for complete reads, or a clearly marked Markdown preview and
+recovery. Clients requesting structured results must read `structuredContent`,
+not rely on its old duplicate text block.
+
+Lists reject non-null line controls: records aren't text lines. In `auto`,
+`head_tail` and `outline`, overflow uses **whole-record prefix pagination**, not
+text cuts or outlines. Follow `next_cursor` even when a count-selected page was
+originally terminal. No withheld records means the original scan cursor is
+preserved, including short or empty filtered task pages. If a record plus its
+continuation can't fit, the tool fails with advice to increase the budget or
+reduce `limit`; it doesn't return an empty nonadvancing page. In `error`, the
+ordinary count/filter-selected page fits intact or fails, never silently shrinks.
+
+For complete machine reads, choose a sufficient explicit budget and `error`.
+For example, inside Bash (substitute an existing plan URL and note ID):
+
+```sh
+plans_get_note --plan "$PLAN_URL" --note-id "$NOTE_ID" \
+  --max-output-bytes 262144 --on-overflow error | jq -r '.body'
+```
+
+When native transport can't carry the result, increasing a presentation budget
+doesn't create unlimited inline retrieval or lossless paging. `attachment_read`
+on a plan/item URL offers navigation through rendered Markdown, not the getter's
+exact JSON envelope. MCP bridges can independently preview an upstream success;
+this complete-or-error guarantee covers the native plans route, not delivery
+through a bridge. See [bridge limits](../../docs/development/tool-servers.md#mcp-bridge-result-limits).
+
+**Migration:** task lists now preview bodies, note previews stop at the first
+line without ellipses, and note/task getters default to 16 KiB. Full-data
+consumers must use getters with explicit budgets plus `error` and reject tagged
+previews. Release these controls together with the corresponding Pantheon
+full-data consumer migration; older consumers can hit the smaller defaults and
+complete-read consumers send flags older plans servers reject. Mutation schemas and compact
+write confirmations are unchanged.
 
 Writes use revision compare-and-set and retry conflicts up to five times. Writes touch owner session activity so active plans follow session retention instead of a separate filesystem cleanup policy. Reads don't, so a session whose plans are only read still expires.

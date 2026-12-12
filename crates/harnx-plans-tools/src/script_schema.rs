@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 pub(crate) fn document_output() -> ScriptOutput {
     ScriptOutput {
-        summary: Some("the document as JSON".to_string()),
+        summary: Some("the selected document as JSON, or a tagged preview on overflow".to_string()),
         ..ScriptOutput::default()
     }
 }
@@ -19,7 +19,10 @@ pub(crate) fn list_output() -> ScriptOutput {
 
 pub(crate) fn plan_schema() -> Value {
     let mut properties = plan_metadata_properties();
-    properties["body"] = output_field("string", "full Markdown body");
+    properties["body"] = output_field(
+        "string",
+        "Markdown body after optional literal line selection",
+    );
     properties["task_ids"] = string_array("canonical URLs of tasks in the plan");
     properties["note_ids"] = string_array("canonical URLs of notes in the plan");
     json!({"type": "object", "properties": properties})
@@ -53,15 +56,17 @@ pub(crate) fn list_plans_schema() -> Value {
 }
 
 pub(crate) fn list_tasks_schema() -> Value {
+    let mut item = task_schema();
+    item["properties"]["body"]["description"] = json!("Literal first body line, capped at 200 Unicode scalar values; use get_task for the full body");
     page_schema(
-        task_schema(),
-        "tasks matching the filters within this page of keys",
+        item,
+        "task summaries matching the filters within this page of keys",
     )
 }
 
 pub(crate) fn list_notes_schema() -> Value {
     let mut item = note_schema();
-    item["properties"]["body"]["description"] = json!("Markdown preview capped at 200 characters");
+    item["properties"]["body"]["description"] = json!("Literal first body line, capped at 200 Unicode scalar values; use get_note for the full body");
     page_schema(item, "notes with body previews")
 }
 
@@ -87,7 +92,7 @@ pub(crate) fn note_schema() -> Value {
             "author": output_nullable_field("string", "note author"),
             "created_at": output_field("string", "creation timestamp"),
             "updated_at": output_nullable_field("string", "last update timestamp"),
-            "body": output_field("string", "full Markdown body"),
+            "body": output_field("string", "Markdown body after optional literal line selection"),
         },
     })
 }
@@ -108,7 +113,7 @@ pub(crate) fn task_schema() -> Value {
             "created_at": output_field("string", "creation timestamp"),
             "updated_at": output_nullable_field("string", "last update timestamp"),
             "dependencies": string_array("canonical URLs of prerequisite tasks"),
-            "body": output_field("string", "full Markdown body"),
+            "body": output_field("string", "Markdown body after optional literal line selection"),
         },
     })
 }
@@ -121,15 +126,118 @@ fn string_array(description: &str) -> Value {
     })
 }
 
+/// The top-level properties also feed script `help`; oneOf distinguishes a
+/// complete document from a preview without changing the body's string type.
+pub(crate) fn getter_schema(mut document: Value) -> Value {
+    let mut properties = document["properties"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let required: Vec<_> = properties.keys().cloned().collect();
+    document["required"] = json!(required);
+    document["additionalProperties"] = json!(false);
+    let preview = json!({
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "const": "preview", "description": "preview, never a complete document"},
+            "preview": output_field("string", "bounded outline or head/tail preview, not document data"),
+            "recovery": output_field("string", "getter retry with original IDs, sufficient budget and on_overflow=error"),
+        },
+        "required": ["status", "preview", "recovery"],
+        "additionalProperties": false,
+    });
+    if let Some(fields) = preview["properties"].as_object() {
+        for (name, field) in fields {
+            if name == "status" {
+                if let Some(task_status) = properties.get_mut(name) {
+                    task_status["description"] = json!(
+                        "current task status for complete tasks, or \"preview\" for overflow previews"
+                    );
+                } else {
+                    properties.insert(
+                        name.clone(),
+                        output_field("string", "\"preview\" for overflow previews"),
+                    );
+                }
+            } else {
+                properties.insert(name.clone(), field.clone());
+            }
+        }
+    }
+    json!({"type": "object", "properties": properties, "oneOf": [document, preview]})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn task_getter_schema_accepts_complete_status_and_tagged_preview() {
+        let schema = getter_schema(task_schema());
+        let complete_task = json!({
+            "id": "cid:plan:owner/plan/tasks/task",
+            "title": "Task",
+            "summary": null,
+            "author": null,
+            "assignee": null,
+            "executor": null,
+            "tags": [],
+            "plan": "cid:plan:owner/plan",
+            "status": "IN_PROGRESS",
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": null,
+            "dependencies": [],
+            "body": "Complete task body",
+        });
+        let preview = json!({
+            "status": "preview",
+            "preview": "Bounded task preview",
+            "recovery": "Retry get_task with a larger budget",
+        });
+        let validator = jsonschema::validator_for(&schema).expect("valid getter schema");
+        let complete_validator =
+            jsonschema::validator_for(&schema["oneOf"][0]).expect("valid complete-document schema");
+        let preview_validator =
+            jsonschema::validator_for(&schema["oneOf"][1]).expect("valid preview schema");
+
+        assert!(validator.is_valid(&complete_task));
+        assert!(complete_validator.is_valid(&complete_task));
+        assert!(!preview_validator.is_valid(&complete_task));
+        assert!(validator.is_valid(&preview));
+        assert!(preview_validator.is_valid(&preview));
+        assert!(!complete_validator.is_valid(&preview));
+        assert_eq!(
+            schema["properties"]["status"]["description"],
+            "current task status for complete tasks, or \"preview\" for overflow previews"
+        );
+        assert!(schema["properties"]["status"].get("const").is_none());
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["status"]["description"],
+            "current task status"
+        );
+        assert_eq!(
+            schema["oneOf"][1]["properties"]["status"]["const"],
+            "preview"
+        );
+    }
+    #[test]
+    fn getter_schema_separates_preview_from_complete_string_body() {
+        for document in [plan_schema(), task_schema(), note_schema()] {
+            let schema = getter_schema(document.clone());
+            assert_eq!(schema["oneOf"][0]["properties"], document["properties"]);
+            assert_eq!(
+                schema["oneOf"][1]["properties"]["status"]["const"],
+                "preview"
+            );
+            assert_eq!(schema["properties"]["body"]["type"], "string");
+        }
+    }
+
+    #[test]
     fn document_output_maps_the_whole_object() {
         assert_eq!(
             serde_json::to_value(document_output()).expect("serialize script output"),
-            json!({"summary": "the document as JSON"}),
+            json!({"summary": "the selected document as JSON, or a tagged preview on overflow"}),
         );
     }
 
@@ -164,13 +272,20 @@ mod tests {
         for field in ["body", "task_ids", "note_ids"] {
             assert!(!plan_summary.contains_key(field));
         }
-        assert_eq!(tasks["properties"]["items"]["items"], task_schema());
+        let mut task = tasks["properties"]["items"]["items"].clone();
+        assert!(task["properties"]["body"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("get_task"));
+        task["properties"]["body"] = task_schema()["properties"]["body"].clone();
+        assert_eq!(task, task_schema());
         let mut note = notes["properties"]["items"]["items"].clone();
         assert_eq!(
             note["properties"]["body"]["description"],
-            "Markdown preview capped at 200 characters",
+            "Literal first body line, capped at 200 Unicode scalar values; use get_note for the full body",
         );
-        note["properties"]["body"]["description"] = json!("full Markdown body");
+        note["properties"]["body"]["description"] =
+            json!("Markdown body after optional literal line selection");
         assert_eq!(note, note_schema());
     }
 

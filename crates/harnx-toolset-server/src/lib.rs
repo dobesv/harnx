@@ -8,6 +8,7 @@ use control::handle_control;
 mod aggregate;
 mod cleanup_tasks;
 pub mod content;
+pub mod delivery_budget;
 mod drain;
 mod execution;
 pub mod filter;
@@ -37,6 +38,8 @@ mod registration_handle;
 mod registration_identity;
 pub mod schema;
 mod subscriptions;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod tool_observation;
 use tool_observation::*;
 

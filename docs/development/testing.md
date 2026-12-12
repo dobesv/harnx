@@ -297,3 +297,31 @@ A test that subscribed and flushed missed its one listing about once in twenty
 stress runs. `journal_layout.rs` checks each journal lookup lists only its own
 round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
 the journal once.
+
+### Exact serialized-envelope tests and provenance clocks
+
+Tests that assert exact serialized `CallToolResult` byte boundaries through
+native dispatch (such as
+`crates/harnx-bash-tools/tests/it/nats_delivery_budget.rs`) face two
+non-obvious pitfalls:
+
+- **Platform clock width in `DateTime<Utc>`**: `chrono` serializes
+  `ExecutionContextObservation::observed_at` and
+  `ToolObservationProvenance::worker_received_at` using RFC 3339 with trailing
+  zero 3-digit fractional groups omitted (`...Z`, `.123Z`, `.123456Z`,
+  `.123456789Z`). Linux `CLOCK_REALTIME` emits up to 9 fractional digits (30
+  bytes), while macOS/Darwin produces microsecond-aligned timestamps (at most 6
+  fractional digits, 27 bytes). Sizing an exact cap from a synthetic 9-digit
+  timestamp or waiting for a 30-byte live wall-clock reading passes on Linux and
+  fails on macOS. Enable `harnx-toolset-server`'s opt-in `test-support` feature
+  in `[dev-dependencies]` only and call
+  `harnx_toolset_server::test_support::set_provenance_time(SystemTime)` before
+  starting the server (guarded by `require_nextest()` and `OnceLock`); keep
+  real dispatch, provenance attestation, validation, and budget enforcement
+  enabled.
+- **NATS journal replay on reused `call_id`s**: Retrying with an already
+  completed `call_id` replays the journaled completion instead of executing
+  again ([Oversized terminal tool replies](../nats/tool-results.md#oversized-terminal-tool-replies)).
+  Use distinct, equal-width `call_id`s (such as `"size"`, `"fits"`, `"over"`)
+  for sizing, exact-fit, and cap-minus-one requests so neither boundary triggers
+  a replay or shifts envelope byte length.

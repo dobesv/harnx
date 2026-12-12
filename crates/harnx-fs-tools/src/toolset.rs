@@ -19,6 +19,11 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+tokio::task_local! {
+    /// Native dispatch will finalize metadata and consume deferred result budgets.
+    pub(crate) static NATIVE_DISPATCH: ();
+}
+
 /// Toolset exposing the filesystem tools (read, write, write_attachment,
 /// edit, insert, re_replace, ls, grep, find, rollback_file) backed by [`FsServer`].
 /// Wraps the shared handler logic so the same `*_impl` methods serve both the
@@ -310,9 +315,12 @@ impl Toolset for FsToolset {
         } else {
             ResultStyle::Model
         };
-        let result = self
-            .server
-            .invoke_tool_value(&invocation.tool, invocation.args, style)
+        let result = NATIVE_DISPATCH
+            .scope(
+                (),
+                self.server
+                    .invoke_tool_value(&invocation.tool, invocation.args, style),
+            )
             .await;
         if let Ok(result) = &result {
             if let Some(patch) =

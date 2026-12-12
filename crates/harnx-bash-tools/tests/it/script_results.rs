@@ -969,3 +969,124 @@ async fn script_result_fields_match_the_declared_schema() {
     let log = spawner.call("read_exec_log", args, true).await;
     assert_declared("read_exec_log", &log_names, &log);
 }
+
+#[tokio::test]
+async fn explicit_error_survives_script_exec_and_log_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let toolset = toolset_in(directory.path()).await;
+    let args = json!({"command":"echo once >> runs; printf 'abc\\ndef\\n'; exit 7","working_dir":directory.path(),"on_overflow":"error","max_output_bytes":1});
+    let failed = call(&toolset, "exec", args, true).await;
+    assert_eq!(failed["isError"], true, "{failed}");
+    let text = failed["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("exit_code: 7"), "{failed}");
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("execution_id: "))
+        .unwrap();
+    for (cap, failure) in [(4, false), (3, true)] {
+        let log = call(&toolset,"read_exec_log",json!({"execution_id":id,"stream":"stdout","on_overflow":"error","offset":2,"limit":1,"max_output_bytes":cap}),true).await;
+        assert_eq!(log["isError"].as_bool().unwrap_or(false), failure, "{log}");
+        if !failure {
+            assert_eq!(log["structuredContent"]["text"], "def\n");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("runs")).unwrap(),
+        "once\n"
+    );
+    let fit = call(&toolset,"exec",json!({"command":"printf 'abc\\ndef\\n'","working_dir":directory.path(),"on_overflow":"error","head_lines":1,"tail_lines":0,"max_output_bytes":8192}),true).await;
+    assert_ne!(fit["isError"], true, "{fit}");
+    assert_eq!(fit["structuredContent"]["stdout"], "abc\n");
+}
+
+#[tokio::test]
+async fn explicit_error_applies_to_background_wait_and_status_reports() {
+    let directory = tempfile::tempdir().unwrap();
+    let toolset = toolset_in(directory.path()).await;
+    let spawned = call(&toolset,"spawn",json!({"command":"printf 'abc\\ndef\\n'; exit 7","working_dir":directory.path(),"wait":{"seconds":30,"on_overflow":"error","max_output_bytes":8192}}),true).await;
+    assert_ne!(spawned["isError"], true, "{spawned}");
+    let id = spawned["structuredContent"]["execution_id"]
+        .as_str()
+        .unwrap();
+    for script in [false, true] {
+        for tool in ["status", "wait"] {
+            let failed = call(
+                &toolset,
+                tool,
+                json!({"execution_id":id,"on_overflow":"error","max_output_bytes":1}),
+                script,
+            )
+            .await;
+            assert_eq!(failed["isError"], true, "{failed}");
+            let text = failed["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("exit_code: 7"), "{failed}");
+            let fit = call(&toolset,tool,json!({"execution_id":id,"on_overflow":"error","head_lines":1,"tail_lines":0,"max_output_bytes":8192}),script).await;
+            assert_ne!(fit["isError"], true, "{fit}");
+            if script {
+                assert_eq!(fit["structuredContent"]["stdout"], "abc\n");
+                assert!(
+                    !fit["structuredContent"]["notes"]
+                        .to_string()
+                        .contains("ignored"),
+                    "{fit}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_log_preserves_blank_rows_and_checks_complete_rendering() {
+    let spawner = Spawner::new().await;
+    for (command, expected, count) in [("printf '\\n'", "\n", 1), ("printf 'a\\n\\n'", "a\n\n", 2)]
+    {
+        let id = log_of(&spawner, command).await;
+        for cap in [expected.len(), expected.len() - 1] {
+            let result = spawner.call("read_exec_log", json!({"execution_id":id,"stream":"stdout","on_overflow":"error","max_output_bytes":cap}), true).await;
+            if cap < expected.len() {
+                assert_eq!(result["isError"], true, "{result}");
+                assert!(
+                    result["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("requested retained-log window exceeds byte budget"),
+                    "{result}"
+                );
+            } else {
+                assert_ne!(result["isError"], true, "{result}");
+                let fields = &result["structuredContent"];
+                assert_eq!(fields["text"], expected);
+                assert_eq!(fields["start_line"], 1);
+                assert_eq!(fields["end_line"], count);
+                assert_eq!(fields["total_lines"], count);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_log_windows_keep_rows_bounds_and_omission_notes_together() {
+    let spawner = Spawner::new().await;
+    let id = log_of(&spawner, "printf 'one\\ntwo\\nthree\\nfour\\nfive\\n'").await;
+    for (head, tail, expected, start, end, omitted) in [
+        (1, 0, "two\n", json!(2), json!(2), 2),
+        (0, 1, "four\n", json!(4), json!(4), 2),
+        (1, 1, "two\nfour\n", json!(2), json!(4), 1),
+        (0, 0, "", Value::Null, Value::Null, 3),
+    ] {
+        let result = spawner.call("read_exec_log", json!({"execution_id":id,"stream":"stdout","on_overflow":"error","offset":2,"limit":3,"head_lines":head,"tail_lines":tail,"max_output_bytes":expected.len()}), true).await;
+        assert_ne!(result["isError"], true, "{result}");
+        let fields = &result["structuredContent"];
+        assert_eq!(fields["text"], expected);
+        assert_eq!(fields["start_line"], start);
+        assert_eq!(fields["end_line"], end);
+        assert_eq!(fields["total_lines"], 5);
+        assert!(
+            fields["notes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("{omitted} lines left out"))),
+            "{fields}"
+        );
+    }
+}

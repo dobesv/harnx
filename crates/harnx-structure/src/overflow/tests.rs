@@ -246,3 +246,95 @@ async fn skipped_heading_levels_expand_to_real_entries_and_yaml_streams_stay_yam
         Format::Yaml
     );
 }
+
+#[test]
+fn error_mode_survives_script_and_explicit_selection_resolution() {
+    for script in [false, true] {
+        for selected in [false, true] {
+            assert_eq!(
+                OverflowMode::resolve(Some(OverflowMode::Error), selected, script).unwrap(),
+                OverflowMode::Error
+            );
+        }
+    }
+    assert_eq!(
+        serde_json::from_str::<OverflowMode>("\"error\"").unwrap(),
+        OverflowMode::Error
+    );
+    assert!(schema()["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("error")));
+}
+
+#[test]
+fn strict_line_window_preserves_terminators_overlap_and_zero() {
+    let source = "a\r\nb\nc";
+    assert_eq!(line_window(source, None, None), source);
+    assert_eq!(line_window(source, Some(1), Some(1)), "a\r\nc");
+    assert_eq!(line_window(source, Some(2), Some(2)), source);
+    assert_eq!(line_window(source, Some(0), Some(0)), "");
+    assert_eq!(line_window(source, None, Some(1)), "c");
+    assert_eq!(
+        line_window(source, Some(usize::MAX), Some(usize::MAX)),
+        source
+    );
+}
+
+#[tokio::test]
+async fn strict_navigation_checks_exact_source_and_explicit_safety_windows() {
+    let source = "{\"target\":\"é\",\"other\":42}";
+    let outline = OverflowOutline::prepare(source, Some(Format::Json))
+        .await
+        .unwrap();
+    let expected = "\"target\":\"é\"";
+    let mut options = NavigationOptions {
+        on_overflow: Some(OverflowMode::Error),
+        max_output_bytes: Some(expected.len()),
+        ..Default::default()
+    };
+    let fit = navigation::select(source, &outline.index, "/target", &options).unwrap();
+    assert_eq!(fit.fields["text"], expected);
+    options.max_output_bytes = Some(expected.len() - 1);
+    assert!(navigation::select(source, &outline.index, "/target", &options).is_err());
+
+    let source = format!("# Big\n{}", "x\n".repeat(2200));
+    let outline = OverflowOutline::prepare(&source, Some(Format::Markdown))
+        .await
+        .unwrap();
+    options.max_output_bytes = Some(10000);
+    assert!(navigation::select(&source, &outline.index, "Big", &options).is_err());
+    options.limit = Some(100);
+    assert_eq!(
+        navigation::select(&source, &outline.index, "Big", &options)
+            .unwrap()
+            .fields["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .count(),
+        100
+    );
+}
+
+#[tokio::test]
+async fn strict_outline_requires_requested_rows_but_allows_explicit_page() {
+    let source = serde_json::to_string(&(0..300).collect::<Vec<_>>()).unwrap();
+    let outline = OverflowOutline::prepare(&source, Some(Format::Json))
+        .await
+        .unwrap();
+    let mut options = NavigationOptions {
+        on_overflow: Some(OverflowMode::Error),
+        max_output_bytes: Some(100000),
+        ..Default::default()
+    };
+    assert!(navigation::outline(&outline.index, false, &options, false).is_err());
+    options.limit = Some(10);
+    let page = navigation::outline(&outline.index, false, &options, false).unwrap();
+    assert_eq!(page.fields["entries"].as_array().unwrap().len(), 10);
+    let size = page.fields["text"].as_str().unwrap().len();
+    options.max_output_bytes = Some(size);
+    assert!(navigation::outline(&outline.index, false, &options, false).is_ok());
+    options.max_output_bytes = Some(size - 1);
+    assert!(navigation::outline(&outline.index, false, &options, false).is_err());
+}

@@ -152,6 +152,7 @@ fn log_page(
     script: bool,
 ) -> Result<navigation::NavigationPage, NavigationError> {
     let options = NavigationOptions {
+        on_overflow: params.on_overflow,
         source_name: format!("{}/{}", params.execution_id, params.stream),
         offset: params.offset,
         limit: params.limit,
@@ -200,7 +201,10 @@ pub(super) async fn overflow_read(
     params: &ReadExecLogParams,
 ) -> Result<Option<CallToolResult>, ErrorData> {
     let mode = super::overflow::policy(params.on_overflow, explicit_selection(params))?;
-    if mode == overflow::OverflowMode::HeadTail {
+    if matches!(
+        mode,
+        overflow::OverflowMode::HeadTail | overflow::OverflowMode::Error
+    ) {
         return Ok(None);
     }
     let opts = super::BashServer::truncate_opts_from(None, None, params.max_output_bytes);

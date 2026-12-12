@@ -14,6 +14,18 @@ further outline pages. Content that fits is unchanged. Use
 `on_overflow: head_tail` to keep ordinary truncation, or `outline` to explicitly
 prefer an outline and receive a fallback notice when it is unavailable.
 
+Use `on_overflow: error` for complete selected content or an explicit tool error,
+also in scripts and structural reads. Set an adequate `max_output_bytes`; strict
+mode does not remove resource or transport limits. See [complete-or-error
+semantics](../harnx-structure/README.md#explicit-complete-or-error-reads).
+For strict image reads, the cap covers the serialized `CallToolResult`, including
+execution-context observation and provenance when negotiated on native dispatch.
+Strict ordinary text reads validate UTF-8 in selected positional rows, so malformed
+bytes confined to excluded rows don't invalidate a clean window. Full reads and
+all grep-dependent selections require valid UTF-8 throughout the source; grep
+syntax is checked even for empty files. Binary-file and source-size guards still
+apply before selection. Structural reads keep their whole-source requirements.
+
 Explicit ranges, grep, head/tail controls, byte paging and structural selections
 disable automatic discovery; combining them with `on_overflow: outline` is an
 argument error. `max_output_bytes` alone still permits automatic discovery.

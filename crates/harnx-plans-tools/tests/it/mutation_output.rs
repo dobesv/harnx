@@ -100,8 +100,11 @@ async fn exercise_updates(context: &TestContext, plan: &str, url: &str, kind: &s
         );
         previous = updated;
     }
+    let mut read_args = location(plan, url, kind);
+    read_args["max_output_bytes"] = json!(1_048_576);
+    read_args["on_overflow"] = json!("error");
     let fetched = context
-        .invoke(&format!("get_{kind}"), location(plan, url, kind), None)
+        .invoke(&format!("get_{kind}"), read_args, None)
         .await;
     let expected = format!("{body}{}", "next line\n".repeat(TOOL_REPEAT_LIMIT + 2));
     assert_eq!(json_result(&fetched)["body"], expected);

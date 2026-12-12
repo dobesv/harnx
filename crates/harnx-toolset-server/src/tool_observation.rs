@@ -61,6 +61,16 @@ pub(super) fn finalize_execution_context_value(
     request: &RequestAttestation,
     result: &mut Value,
 ) {
+    attest_execution_context_value(server_scope, server_identity, request, result);
+    crate::delivery_budget::enforce(result);
+}
+
+fn attest_execution_context_value(
+    server_scope: &str,
+    server_identity: &str,
+    request: &RequestAttestation,
+    result: &mut Value,
+) {
     let raw_context = take_result_execution_context(result);
     if !request.capabilities.contains(EXECUTION_CONTEXT_NAMESPACE) {
         return;
@@ -85,6 +95,8 @@ pub(super) fn finalize_execution_context_value(
         request.tool.clone(),
         request.call_id.clone(),
     ));
+    #[cfg(feature = "test-support")]
+    crate::test_support::apply_provenance_time(&mut observation);
     if let Err(error) = observation.validate() {
         log::warn!(
             "stripping invalid execution context from tool result: server={} tool={} error={error:#}",

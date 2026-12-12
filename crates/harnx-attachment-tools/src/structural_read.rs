@@ -44,6 +44,7 @@ async fn navigate(
     .await
     .map_err(|e| NavigationError::Internal(format!("structural parser failed: {e}")))??;
     let options = NavigationOptions {
+        on_overflow: params.on_overflow,
         source_name: params.url.clone(),
         offset: params.offset,
         limit: params.limit,
