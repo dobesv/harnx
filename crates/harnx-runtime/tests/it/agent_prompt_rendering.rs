@@ -665,8 +665,62 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     }
 }
 
-/// Check that caller configurations can delegate to Clio; handoff prose is
-/// intentionally left free to change with the workflow.
+#[test]
+fn delivery_verification_stays_with_the_coordinator() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let normalized = |name| {
+        render_agent_prompt(name, &[])
+            .expect("render delivery prompt")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for name in ["pantheon/atlas", "pantheon/sisyphus"] {
+        let prompt = normalized(name);
+        for rule in [
+            "a standalone rebase",
+            "Never ask Clio to run pre-submit checks",
+            "Reuse passing results when the branch's patches are unchanged",
+            "If Clio stops for fresh checks, run them yourself",
+            "Reconcile any remote feature branch changes",
+        ] {
+            assert!(prompt.contains(rule), "{name}: missing rule: {rule}");
+        }
+    }
+    let clio = normalized("pantheon/clio");
+    // A plain rebase can drop a merge resolution that range-diff never compares.
+    let (before_rebase, _) = clio
+        .split_once("git rebase $target")
+        .expect("Clio must rebase onto the remote base");
+    for guard in [
+        "git rev-list --merges <old-base>..<approved-head>",
+        "stop before rebasing",
+        "return the history to the caller for integration and verification",
+    ] {
+        assert!(
+            before_rebase.contains(guard),
+            "Clio: missing guard: {guard}"
+        );
+    }
+    for rule in [
+        "Never run builds, tests, linters or other pre-submit checks during delivery",
+        "stop before squashing or pushing",
+        "restored head, target commit ID and conflicting files",
+        "git range-diff <old-base>..<approved-head> $target..HEAD",
+        "--force-with-lease=refs/heads/<branch>:<recorded-tip>",
+        "only if the caller allows it and every patch matches",
+        "stop and return the comparison to the caller",
+    ] {
+        assert!(clio.contains(rule), "Clio: missing rule: {rule}");
+    }
+}
+
+/// Check that caller configurations can delegate to Clio.
 #[test]
 fn delivery_callers_have_clio_delegation_tools() {
     harnx_core::require_nextest();
