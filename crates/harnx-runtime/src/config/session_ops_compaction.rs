@@ -4,8 +4,7 @@ use std::io::Write;
 
 use crate::utils::AbortSignal;
 
-/// Rendered transcript of the messages to compact, plus the kept set, the
-/// covered log-seq range `(from, to, count)`, and the session id.
+/// Rendered transcript and plan used by the compaction retention tests.
 #[cfg(test)]
 type CompactionTranscript = (
     crate::config::compaction::Transcript,
@@ -14,14 +13,13 @@ type CompactionTranscript = (
     String,
 );
 
-/// The kept set, the covered log-seq range `(from, to, count)` and the session
-/// id, plus the dropped messages rendered for the summarizer when it will run.
-type CompactionSnapshot = (
-    Option<crate::config::compaction::Transcript>,
-    crate::config::compaction::KeepPlan,
-    (Option<usize>, Option<usize>, usize),
-    String,
-);
+struct CompactionSnapshot {
+    transcript: Option<crate::config::compaction::Transcript>,
+    keep_plan: crate::config::compaction::KeepPlan,
+    covered: (Option<usize>, Option<usize>, usize),
+    session_id: String,
+    expected_tail: usize,
+}
 
 /// Where a compaction's summary comes from. Everything else (planning the
 /// kept set, the recovery note, the `Compress` entry and the re-logged kept
@@ -334,24 +332,29 @@ impl Config {
         let params = crate::config::compaction::compaction_params(&summarizer_agent);
 
         let summarize = matches!(summary, SummarySource::Summarizer { .. });
-        let (transcript, keep_plan, covered, session_id) =
-            Self::build_compaction_snapshot(config, &params, protected_from, summarize)?;
+        let snapshot = Self::build_compaction_snapshot(config, &params, protected_from, summarize)?;
 
         {
             let guard = config.read();
             let Some(session) = guard.session.as_ref() else {
                 return Ok(());
             };
-            if session.id != session_id {
+            if session.id != snapshot.session_id {
                 return Ok(());
             }
         }
 
-        let summary = Self::resolve_summary(config, summary, transcript, summarizer_agent).await?;
+        let summary =
+            Self::resolve_summary(config, summary, snapshot.transcript, summarizer_agent).await?;
+        let summary_with_note = append_recovery_note(summary, snapshot.covered);
 
-        let summary_with_note = append_recovery_note(summary, covered);
-
-        if !Self::apply_compaction_summary(config, &session_id, summary_with_note, keep_plan) {
+        if !Self::apply_compaction_summary(
+            config,
+            &snapshot.session_id,
+            snapshot.expected_tail,
+            summary_with_note,
+            snapshot.keep_plan,
+        )? {
             log::warn!("compaction skipped because the active session changed");
             return Ok(());
         }
@@ -451,36 +454,37 @@ impl Config {
     /// Returns whether the summary was applied.
     ///
     /// The `Compress` marker and the re-logged kept messages are one NATS append
-    /// each, so they are written between two short guards rather than under
-    /// one. Nothing else appends to the session meanwhile: compaction is
-    /// single-flight through `compressing`, and the worker holds the next
-    /// turn until it clears. There is no `.await` in here either, so
-    /// cancelling the compaction task cannot stop it halfway.
+    /// each, so they are written between two short guards. The worker holds
+    /// the next turn, but other clients can submit prompts during compaction.
+    /// The marker must commit against the tail from before summarization so
+    /// it cannot archive prompts that the summarizer never saw. Keeping the
+    /// writes synchronous prevents task cancellation between them.
     pub(crate) fn apply_compaction_summary(
         config: &GlobalConfig,
         session_id: &str,
+        expected_tail: usize,
         summary_with_note: String,
         keep_plan: crate::config::compaction::KeepPlan,
-    ) -> bool {
+    ) -> Result<bool> {
         let log = {
             let guard = config.read();
             let Some(session) = guard.session.as_ref().filter(|s| s.id == session_id) else {
-                return false;
+                return Ok(false);
             };
             crate::config::session::CompactionLog::plan(session, summary_with_note, keep_plan)
         };
-        let appended = log.append();
+        let appended = log.append_at_snapshot(expected_tail)?;
         let mut guard = config.write();
         let Some(session) = guard.session.as_mut().filter(|s| s.id == session_id) else {
             log::warn!("compaction persisted for session {session_id}, which is no longer active");
-            return false;
+            return Ok(false);
         };
         appended.apply(session);
         // The title was drawn from the transcript compaction just replaced,
         // and token growth is now measured from a smaller context.
         session.title_refresh_pending = true;
         guard.discontinuous_last_message();
-        true
+        Ok(true)
     }
 
     /// Resolve the configured `compaction_agent` (if any) for the active agent,
@@ -514,18 +518,22 @@ impl Config {
         }
     }
 
-    /// Plan the kept set and render its dropped complement, along with the
-    /// covered log-seq range and session id.
     #[cfg(test)]
     fn build_compaction_transcript_preserving(
         config: &GlobalConfig,
         params: &crate::config::compaction::CompactionParams,
         protected_from: Option<usize>,
     ) -> Result<CompactionTranscript> {
-        let (transcript, keep_plan, covered, session_id) =
-            Self::build_compaction_snapshot(config, params, protected_from, true)?;
-        let transcript = transcript.context("transcript rendered on request")?;
-        Ok((transcript, keep_plan, covered, session_id))
+        let snapshot = Self::build_compaction_snapshot(config, params, protected_from, true)?;
+        let transcript = snapshot
+            .transcript
+            .context("transcript rendered on request")?;
+        Ok((
+            transcript,
+            snapshot.keep_plan,
+            snapshot.covered,
+            snapshot.session_id,
+        ))
     }
 
     /// Plan the kept set from one session snapshot, with the covered log-seq
@@ -539,7 +547,6 @@ impl Config {
     ) -> Result<CompactionSnapshot> {
         let guard = config.read();
         let session = guard.session.as_ref().context("No session")?;
-        let session_id = session.id.clone();
         let model = session.model().clone();
         let threshold = harnx_core::session::effective_compress_threshold(
             &model,
@@ -586,12 +593,13 @@ impl Config {
         });
         let from = compacted_msgs.clone().filter_map(|m| m.log_seq).min();
         let to = compacted_msgs.filter_map(|m| m.log_seq).max();
-        Ok((
+        Ok(CompactionSnapshot {
             transcript,
             keep_plan,
-            (from, to, compacted_count),
-            session_id,
-        ))
+            covered: (from, to, compacted_count),
+            session_id: session.id.clone(),
+            expected_tail: session.next_seq(),
+        })
     }
 }
 

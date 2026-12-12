@@ -114,12 +114,16 @@ pub fn replay_nats_entries_into_session(
     session: Session,
     preserve_pending: bool,
 ) -> Result<Session> {
-    replay_log_entries_into_session(
+    let mut session = replay_log_entries_into_session(
         raw_entries,
         name,
         session,
         ReplayOptions::new(false, preserve_pending),
-    )
+    )?;
+    // Compaction fences against the last durable row, including control
+    // entries that never become messages.
+    session.log_entry_count = raw_entries.last().map_or(0, |(seq, _)| *seq);
+    Ok(session)
 }
 
 #[derive(Clone, Copy)]

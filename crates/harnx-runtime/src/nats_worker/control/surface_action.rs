@@ -205,11 +205,7 @@ impl SessionControlHandler {
     ) -> std::result::Result<bool, SurfaceActionReply> {
         let expected_tail = entries.last().map_or(0, |(seq, _)| *seq);
         self.backend
-            .append_event_with_expected_last_sequence_and_lease(
-                entry,
-                expected_tail,
-                self.lease.as_ref(),
-            )
+            .append_event_at_tail(entry, expected_tail, Some(self.lease.as_ref()))
             .await
             .map(|appended| appended.is_some())
             .map_err(|error| {

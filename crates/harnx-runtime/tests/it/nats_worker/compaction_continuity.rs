@@ -74,9 +74,21 @@ impl Client for GatedSummarizer {
 struct TurnRequests {
     prompts: Vec<String>,
     messages: Vec<Vec<(MessageRole, String)>>,
+    replayed: Vec<harnx_core::session::Session>,
 }
 
-fn capture_turns(requests: Arc<Mutex<TurnRequests>>) -> harnx_runtime::agent_loop::AgentCallFn {
+fn conversation_text(messages: &[harnx_core::message::Message]) -> Vec<(MessageRole, String)> {
+    messages
+        .iter()
+        .map(|message| (message.role, message.content.to_text()))
+        .filter(|(_, text)| !harnx_core::timing_identity::is_timing_notice(text))
+        .collect()
+}
+
+fn capture_turns(
+    requests: Arc<Mutex<TurnRequests>>,
+    log: NatsSessionLog,
+) -> harnx_runtime::agent_loop::AgentCallFn {
     Arc::new(move |input, config, _abort| {
         let mut input = input.clone();
         let client = MockClient::builder().build();
@@ -88,15 +100,21 @@ fn capture_turns(requests: Arc<Mutex<TurnRequests>>) -> harnx_runtime::agent_loo
             &client,
         );
         let requests = requests.clone();
+        let log = log.clone();
         Box::pin(async move {
-            let messages = data?
-                .messages
-                .into_iter()
-                .map(|m| (m.role, m.content.to_text()))
-                .collect();
+            let messages = conversation_text(&data?.messages);
+            // Replay the broker log before this turn writes its response or
+            // starts maintenance. The worker's input restoration can otherwise
+            // conceal a prompt that plain replay lost after the first turn.
+            let entries = log.load_events_latest_async().await?;
+            let replayed = harnx_runtime::nats_session_log::load_session_from_entries(
+                &entries,
+                "compaction-continuity",
+            )?;
             let mut requests = requests.lock().unwrap();
             requests.prompts.push(input.raw.0.clone());
             requests.messages.push(messages);
+            requests.replayed.push(replayed);
             Ok((
                 format!("completed: {}", input.raw.0),
                 None,
@@ -136,7 +154,14 @@ async fn seed_history(js: &async_nats::jetstream::Context, id: &str) -> Result<N
     Ok(log)
 }
 
-async fn run_compaction_scenario(queue_new_input: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum QueuedWork {
+    None,
+    Prompt,
+    ManualCompactionAndPrompt,
+}
+
+async fn run_compaction_scenario(queued: QueuedWork) -> Result<()> {
     let server = require_nats_server()
         .await?
         .expect("compaction regression requires nats-server");
@@ -145,17 +170,17 @@ async fn run_compaction_scenario(queue_new_input: bool) -> Result<()> {
     let config = local_nats_runtime_config(server.url());
     config.write().stream = false;
     let requests = Arc::new(Mutex::new(TurnRequests::default()));
+    let js = local_test_nats(server.url()).await?;
+    let id = "compaction-continuity";
+    let log = seed_history(&js, id).await?;
     let daemon = spawn_worker_daemon_with_call_fn(
         config,
         "compaction-worker",
-        capture_turns(requests.clone()),
+        capture_turns(requests.clone(), log.clone()),
     )
     .await?;
     // Abort on assertion/timeout too, so a failed fixture doesn't leak a daemon.
     let _cleanup = scopeguard::guard(daemon.abort_handle(), |handle| handle.abort());
-    let js = local_test_nats(server.url()).await?;
-    let id = "compaction-continuity";
-    let log = seed_history(&js, id).await?;
     let before = harnx_runtime::nats_metrics::snapshot().lease_acquisitions;
     activate_session(&js, id).await?;
     // The first turn's assistant is durable; its automatic summarizer has captured
@@ -167,17 +192,36 @@ async fn run_compaction_scenario(queue_new_input: bool) -> Result<()> {
         let entries = log.load_events_async().await?;
         anyhow::bail!("automatic summarizer wasn't called: prompts={:?}, daemon_finished={}, entries={entries:?}", requests.lock().unwrap().prompts, daemon.is_finished());
     }
+    if matches!(queued, QueuedWork::ManualCompactionAndPrompt) {
+        log.append_event_async(&SessionLogEntry::compact_request("manual", None))
+            .await?;
+    }
+    let queue_new_input = !matches!(queued, QueuedWork::None);
     if queue_new_input {
         worker::append_admitted_fixture_user(&log, "export", "fix export").await?;
     }
     summarizer.release.notify_one();
     wait_for_worker_daemon_idle(&js, id, before).await?;
     let entries = log.load_events_async().await?;
-    assert_scenario(&requests.lock().unwrap(), &entries, queue_new_input);
-    assert_eq!(
-        summarizer.calls.load(Ordering::SeqCst),
-        if queue_new_input { 2 } else { 1 }
-    );
+    match queued {
+        QueuedWork::ManualCompactionAndPrompt => {
+            assert!(entries.iter().any(|(_, entry)| matches!(entry,
+                SessionLogEntry::CompactResult { compaction_id, outcome: harnx_core::session::CompactOutcome::Compacted, .. }
+                    if compaction_id == "manual"
+            )), "manual compaction must use the new turn's durable snapshot: {entries:?}");
+            assert_eq!(
+                requests.lock().unwrap().prompts,
+                ["remove hex", "fix export"]
+            );
+        }
+        _ => {
+            assert_scenario(&requests.lock().unwrap(), &entries, queue_new_input);
+            assert_eq!(
+                summarizer.calls.load(Ordering::SeqCst),
+                if queue_new_input { 2 } else { 1 }
+            );
+        }
+    }
     daemon.abort();
     let _ = daemon.await;
     Ok(())
@@ -198,49 +242,59 @@ fn assert_scenario(requests: &TurnRequests, entries: &[(u64, SessionLogEntry)], 
         .filter(|(_, e)| matches!(e, SessionLogEntry::Compress { .. }))
         .count();
     assert_eq!(
-        compact_count,
-        expected.len(),
-        "automatic compaction ran after each real turn"
+        compact_count, 1,
+        "automatic compaction only commits when its snapshot is current"
     );
-    let remove_copies = entries
+    let last_prompt_id = if queued { "export" } else { "remove" };
+    let completed_prompt_copies = entries
         .iter()
         .filter(|(_, e)| {
             matches!(e,
-        SessionLogEntry::Message { id: Some(id), role: MessageRole::User, .. } if id == "remove")
+        SessionLogEntry::Message { id: Some(id), role: MessageRole::User, .. } if id == last_prompt_id)
         })
         .count();
     assert_eq!(
-        remove_copies, 2,
-        "fixture must reproduce the re-logged completed prompt"
+        completed_prompt_copies, 2,
+        "successful compaction re-logs the latest completed prompt"
     );
     if queued {
-        let messages = &requests.messages[1];
+        let replayed = &requests.replayed[1];
+        let active = conversation_text(&replayed.messages);
         assert_eq!(
-            messages.len(),
-            4,
-            "continuation provider context: {messages:?}"
-        );
-        assert_eq!(messages[0].0, MessageRole::User);
-        assert!(messages[0]
-            .1
-            .starts_with("[Runtime note] Earlier conversation summary:\n\nolder work completed"));
-        assert_eq!(
-            &messages[1..],
-            &[
+            active,
+            [
+                (MessageRole::User, "older request".into()),
+                (MessageRole::Assistant, "older answer".into()),
                 (MessageRole::User, "remove hex".into()),
                 (MessageRole::Assistant, "completed: remove hex".into()),
                 (MessageRole::User, "fix export".into()),
-            ]
+            ],
+            "active history after reload"
         );
+        assert_eq!(
+            replayed
+                .messages
+                .iter()
+                .filter(|message| message.id.as_deref() == Some("export"))
+                .count(),
+            1
+        );
+        assert_eq!(replayed.compaction_count, 0);
+        assert_eq!(requests.messages[1], active);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_compaction_drains_without_repeating_completed_prompt() -> Result<()> {
-    run_compaction_scenario(false).await
+    run_compaction_scenario(QueuedWork::None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn automatic_compaction_runs_concurrent_new_input_once() -> Result<()> {
-    run_compaction_scenario(true).await
+    run_compaction_scenario(QueuedWork::Prompt).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_compaction_after_a_turn_uses_the_current_snapshot() -> Result<()> {
+    run_compaction_scenario(QueuedWork::ManualCompactionAndPrompt).await
 }

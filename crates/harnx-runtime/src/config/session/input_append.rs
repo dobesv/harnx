@@ -178,6 +178,13 @@ fn restore_injected_user_messages(session: &mut Session, input: &Input, injected
             MessageContent::Text(injected.to_string()),
         ));
     } else {
+        // These admitted rows are already durable. Include their sequence in
+        // the snapshot boundary now that the session holds their content.
+        session.log_entry_count = input
+            .injected_user_messages
+            .iter()
+            .filter_map(|message| message.log_seq)
+            .fold(session.log_entry_count, usize::max);
         session
             .messages
             .extend(input.injected_user_messages.iter().cloned());

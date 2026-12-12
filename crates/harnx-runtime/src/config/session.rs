@@ -257,12 +257,27 @@ impl CompactionLog {
     /// transcript from the fresh entries without any stored indices.
     pub(crate) fn append(self) -> AppendedCompaction {
         let mut log_entry_count = self.log_entry_count;
-        let marker_appended = self.append_one(
-            &SessionLogEntry::Compress {
-                prompt: self.summary.clone(),
-            },
-            &mut log_entry_count,
-        );
+        let marker_appended = self.append_one(&self.marker(), &mut log_entry_count);
+        self.append_kept(log_entry_count, marker_appended)
+    }
+
+    pub(crate) fn append_at_snapshot(self, expected_tail: usize) -> Result<AppendedCompaction> {
+        let Some(sink) = &self.sink else {
+            return Ok(self.append());
+        };
+        // A failed marker leaves the original window active. Re-logging the
+        // kept messages in that window would duplicate them on replay.
+        let seq = sink.append_compaction_marker(&self.marker(), expected_tail as u64)?;
+        Ok(self.append_kept(seq as usize, true))
+    }
+
+    fn marker(&self) -> SessionLogEntry {
+        SessionLogEntry::Compress {
+            prompt: self.summary.clone(),
+        }
+    }
+
+    fn append_kept(self, mut log_entry_count: usize, marker_appended: bool) -> AppendedCompaction {
         let marker_durable = marker_appended || self.sink.is_none();
         let mut all_appended = marker_appended;
         let mut entry_seqs = Vec::with_capacity(self.entries.len());

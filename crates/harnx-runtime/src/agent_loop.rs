@@ -1089,15 +1089,34 @@ async fn prepare_round_input(
     apply_round_embeddings(input, &ctx.config, &ctx.abort_signal, with_embeddings).await?;
     inject_shared_pending_context(input, ctx.pending_async_context.as_ref()).await;
     inject_shared_pending_context(input, ctx.surface_notes.as_ref()).await;
-    compaction::preflight(ctx, input).await?;
-    ctx.check_generation("before-model")?;
-    ctx.config.write().before_chat_completion(input)?;
+    prepare_round_session_input(ctx, input).await?;
     crate::config::session_timing::prepare_notice(&ctx.config, input, chrono::Utc::now())?;
     ctx.check_generation("timing-persisted")?;
     // After the timing note, so it lands last, and after preflight, so it
     // measures the request as sent (compacted, if this round compacted).
     crate::config::context_size_notice::prepare_notice(&ctx.config, input)?;
     ctx.check_generation("context-size-persisted")
+}
+
+async fn prepare_round_session_input(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
+    // The worker already admitted and logged these rows. Put them in the
+    // session before taking a compaction snapshot of that durable tail.
+    let durable_injection = input.skip_user_log_append
+        && !input.injected_user_messages.is_empty()
+        && input.tool_calls.is_some();
+    if durable_injection {
+        ctx.check_generation("before-input-persistence")?;
+        ctx.config.write().prepare_session_input(input)?;
+    }
+    compaction::preflight(ctx, input).await?;
+    ctx.check_generation("before-model")?;
+    let mut config = ctx.config.write();
+    if durable_injection {
+        config.record_model_input(input);
+        Ok(())
+    } else {
+        config.before_chat_completion(input)
+    }
 }
 
 fn begin_agent_loop(ctx: &AgentLoopContext, mut input: Input) -> Input {
