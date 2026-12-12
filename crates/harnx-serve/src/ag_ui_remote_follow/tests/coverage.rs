@@ -130,8 +130,33 @@ async fn proxied_reader(fixture: &Fixture, proxy: &FaultProxy) -> DurableObserve
     .durable_observer()
 }
 
-fn is_stream_info(suffix: &str) -> bool {
-    suffix.starts_with("STREAM.INFO.")
+/// The request a cut makes to find the log's upper bound: a cohort log's
+/// tail read, `last_by_subj` on the session's entries filter in the stream
+/// the record names. Entry reads name one entry's subject, so they never match.
+struct TailRead {
+    api: String,
+    filter: String,
+}
+
+impl TailRead {
+    async fn of(fixture: &Fixture) -> Self {
+        let location =
+            crate::test_support::recorded_log_location(&fixture.js, &fixture.run.key.storage_key())
+                .await
+                .unwrap()
+                .expect("a new session's log is in a cohort stream");
+        Self {
+            api: format!("STREAM.MSG.GET.{}", location.stream),
+            filter: location.entries_filter(),
+        }
+    }
+
+    fn matches(&self, suffix: &str, payload: &[u8]) -> bool {
+        suffix == self.api
+            && serde_json::from_slice::<Value>(payload)
+                .ok()
+                .is_some_and(|request| request["last_by_subj"] == self.filter.as_str())
+    }
 }
 
 fn cancel() -> SessionLogEntry {
@@ -149,8 +174,9 @@ async fn remote_nats_interrupt_gives_up_after_five_consecutive_read_failures() {
     let armed = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(AtomicUsize::new(0));
     let (rule_armed, rule_failures) = (armed.clone(), failures.clone());
-    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, _| {
-        let fail = is_stream_info(suffix) && rule_armed.load(Ordering::SeqCst) == 1;
+    let tail_read = TailRead::of(&fixture).await;
+    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, payload| {
+        let fail = tail_read.matches(suffix, payload) && rule_armed.load(Ordering::SeqCst) == 1;
         if fail {
             rule_failures.fetch_add(1, Ordering::SeqCst);
         }
@@ -160,8 +186,9 @@ async fn remote_nats_interrupt_gives_up_after_five_consecutive_read_failures() {
     let reader = proxied_reader(&fixture, &proxy).await;
     armed.store(1, Ordering::SeqCst);
     let started = Instant::now();
-    let error = poll::interrupt(reader, 1)
+    let error = tokio::time::timeout(Duration::from_secs(30), poll::interrupt(reader, 1))
         .await
+        .expect("the poll must give up, not retry forever")
         .expect_err("persistent read failure must surface");
     // INTERRUPT_READ_ATTEMPTS is 5: the fifth consecutive failure is returned,
     // after four sleeps between attempts.
@@ -172,7 +199,7 @@ async fn remote_nats_interrupt_gives_up_after_five_consecutive_read_failures() {
         started.elapsed()
     );
     assert!(
-        format!("{error:#}").contains("Failed to inspect observer stream"),
+        format!("{error:#}").contains("Failed to read the tail of session log"),
         "{error:#}"
     );
 }
@@ -181,21 +208,22 @@ async fn remote_nats_interrupt_gives_up_after_five_consecutive_read_failures() {
 async fn remote_nats_interrupt_retries_transient_read_failures_and_finds_cancel() {
     let fixture = Fixture::new().await;
     let cancelled = fixture.append(cancel()).await;
-    let infos = Arc::new(AtomicUsize::new(0));
-    let rule_infos = infos.clone();
-    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, _| {
+    let tail_reads = Arc::new(AtomicUsize::new(0));
+    let rule_reads = tail_reads.clone();
+    let tail_read = TailRead::of(&fixture).await;
+    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, payload| {
         // The first request of an attempt fails the whole attempt.
-        is_stream_info(suffix) && rule_infos.load(Ordering::SeqCst) < 4 && {
-            rule_infos.fetch_add(1, Ordering::SeqCst);
+        tail_read.matches(suffix, payload) && rule_reads.load(Ordering::SeqCst) < 4 && {
+            rule_reads.fetch_add(1, Ordering::SeqCst);
             true
         }
     })
     .await;
     // Attach reads through the proxy too, so keep it healthy until built.
     let armed_reader = {
-        infos.store(4, Ordering::SeqCst);
+        tail_reads.store(4, Ordering::SeqCst);
         let reader = proxied_reader(&fixture, &proxy).await;
-        infos.store(0, Ordering::SeqCst);
+        tail_reads.store(0, Ordering::SeqCst);
         reader
     };
     let started = Instant::now();
@@ -205,7 +233,7 @@ async fn remote_nats_interrupt_retries_transient_read_failures_and_finds_cancel(
         .expect("four failures are below the retry limit");
     assert_eq!(receipt, (cancelled, None));
     assert_eq!(
-        infos.load(Ordering::SeqCst),
+        tail_reads.load(Ordering::SeqCst),
         4,
         "every injected fault was hit"
     );
@@ -219,15 +247,16 @@ async fn remote_nats_interrupt_retries_transient_read_failures_and_finds_cancel(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_nats_interrupt_successful_poll_resets_consecutive_failure_count() {
     let fixture = Fixture::new().await;
-    // Measure how many STREAM.INFO requests one healthy attempt makes, so the
-    // fault script can fail whole attempts around it.
+    // Measure how many tail reads one healthy attempt makes, so the fault
+    // script can fail whole attempts around it.
     let seen = Arc::new(AtomicUsize::new(0));
     let healthy_attempt = Arc::new(AtomicUsize::new(usize::MAX));
     let failures = Arc::new(AtomicUsize::new(0));
     let (rule_seen, rule_healthy, rule_failures) =
         (seen.clone(), healthy_attempt.clone(), failures.clone());
-    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, _| {
-        if !is_stream_info(suffix) {
+    let tail_read = TailRead::of(&fixture).await;
+    let proxy = FaultProxy::start(fixture.js.client().clone(), move |suffix, payload| {
+        if !tail_read.matches(suffix, payload) {
             return false;
         }
         let index = rule_seen.fetch_add(1, Ordering::SeqCst);

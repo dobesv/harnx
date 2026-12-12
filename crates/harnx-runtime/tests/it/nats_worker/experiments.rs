@@ -456,6 +456,19 @@ async fn experiment_post_control_metadata_read_failure_stops_listener_releases_l
         .spawn_trial_turn_to_control("meta-read-fail", &after_control)
         .await?;
 
+    // Kept to put back later: a record built afresh would name a new log for
+    // a cohort session, and the prompt is in the one this record names.
+    let original = fixture
+        .store
+        .kv_store()
+        .get(metadata_key(&storage_key))
+        .await?
+        .context("the session has a record before the purge")?;
+    assert_eq!(
+        experiment_state(&serde_json::from_slice(&original)?)?,
+        Some(ExperimentState::Pending),
+        "the record put back is still pending enrollment"
+    );
     fixture
         .store
         .kv_store()
@@ -485,13 +498,11 @@ async fn experiment_post_control_metadata_read_failure_stops_listener_releases_l
     assert!(fixture.launcher.started().is_empty());
     assert!(fixture.views.lock().expect("views lock").is_empty());
 
-    // Restore clean pending metadata before NAK redelivers.
+    // Restore the record as it was before NAK redelivers.
     fixture
         .store
-        .create(&SessionMetadata::new(
-            "meta-read-fail",
-            SessionInitializer::named("exp-agent", Default::default()),
-        ))
+        .kv_store()
+        .create(metadata_key(&storage_key), original)
         .await?;
     after_cleanup.resume.notify_one();
 

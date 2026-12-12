@@ -17,7 +17,12 @@ Harnx NATS mode decouples the execution of an agent from the user interface:
 
 ## Prerequisites
 
-- **NATS Server 2.11+**: Requires JetStream and Key-Value support.
+- **NATS Server 2.15+**: Requires JetStream and Key-Value support. New sessions
+  keep their logs in streams shared by an agent's sessions of the same day,
+  which need 2.15 on every server of the cluster. On 2.11 to 2.14 harnx still
+  runs, logs a warning once per process and keeps creating a stream per
+  session; a later release removes that fallback. See
+  [Upgrading to shared session streams](storage.md#upgrading-to-shared-session-streams).
 - **Configuration**: A NATS cluster configuration file in your `nats_servers/` directory.
 
 ## Standing up NATS

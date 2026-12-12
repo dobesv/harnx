@@ -129,14 +129,39 @@ subjects under one prefix of a shared stream (see
 numbers, counting from 1 within the session. They equal stream sequences only
 for a `SESSION_<hash>` stream, so never pass one to a raw JetStream call.
 
+A new session's layout is decided where its record is created, and nowhere
+else. `SessionInitializer::for_agent` (and so `named` and `inline`) asks for
+the cohort layout; the creation functions (`create_or_read_metadata` in
+`nats_session/metadata.rs`, and the short-ID and invocation reservations in
+`utils/session_name.rs`) resolve that request through
+`SessionMetadataStore::creation_initializer`
+(`nats_session_metadata/store/creation.rs`) before they write the record. Its
+pure core, `creation_layout`, answers legacy when the connected server is older
+than `COHORT_LOGS_MIN_SERVER` (2.15, checked by `cohort_logs_supported` in
+`session_log_layout.rs`), and `creation_initializer` then logs one warning per
+process. On a newer server `creation_layout` refuses an agent name that
+`agent_label` can't turn into a stream name, with `cannot create a session for
+agent '<name>': <reason>`.
+
+Then the claim checks the storage key's own `SESSION_<hash>` stream
+(`claim_layout`): a cohort request for a key whose stream exists becomes a
+legacy session, and the caller's legacy probe decides whether the stream
+blocks the claim: any stream for `create_or_read_session_metadata`, one that
+holds entries for the opens. The reservations skip such an ID for another. A
+read of a session that has no record yet creates that empty stream, so this
+is an ordinary case, not corruption.
+`with_log_layout(SessionLogLayout::Legacy)` exists for tests of the legacy
+layout; production code other than this decision doesn't call it. An existing
+record keeps the layout it names, whatever the initializer asks for.
+
 A process that has not read a session's record takes it for a legacy session
 and tries its `SESSION_<hash>` stream first, so a legacy log costs no metadata
 request and keeps working while the metadata bucket is unavailable. Only when
 that stream is missing is the record read, and only what was read is cached.
 This rests on one invariant: **a cohort session never has a `SESSION_<hash>`
 stream.** Nothing creates one before a fresh read of the record says the
-session is legacy, and the release that starts creating cohort sessions must
-refuse to while a legacy stream exists for the storage key. `ensure_stream`
+session is legacy, and creation writes no cohort record for a storage key
+whose own stream exists (see above). `ensure_stream`
 (`nats_session_log/legacy_stream.rs`), the one function that creates a
 session's own stream, reads the record again right before it creates one,
 and tells a record that was deleted from one that never existed: a purge
@@ -154,7 +179,7 @@ that used not to need the bucket.
 
 The cache keeps each answer for the server it was read from, by the id of the
 server the connection is on: a storage key names no cluster, and the TUI and
-`harnx serve` can hold connections to several clusters, where the same agent
+`harnx-serve` can hold connections to several clusters, where the same agent
 and session ID are two sessions. Two clusters never share a server id, and
 every connection to one server shares its answers. On a cluster of N servers a
 session's answer is learned once per server, and a restarted server has a new
@@ -258,10 +283,10 @@ cohort prefix has nothing like it. The opposite gap, a new session adopting
 entries no record names, can't open: a new prefix holds nothing until the
 session appends to it. So the creation claim
 (`nats_session/metadata.rs::create_or_read_metadata`) doesn't look under the
-prefix. It answers `Orphaned` for a cohort session only while the storage
-key's own `SESSION_<hash>` stream exists, even empty, without a record; it
-asks `NatsSessionLog::own_stream_exists`, which makes one lookup and never
-creates the stream.
+prefix. It asks only whether the storage key's own `SESSION_<hash>` stream
+exists, with `NatsSessionLog::own_stream_exists`, which makes one lookup and
+never creates the stream; when it does, the session is created legacy, and
+the caller's probe decides whether that stream blocks the claim (`Orphaned`).
 
 The worker appends the durable `HandoffCommitted` entry **before** emitting the advisory
 `SessionEvent::HandoffCommitted` (see `agent_loop.rs:979-1001`). This guarantees a live
@@ -404,7 +429,7 @@ after the same requests.
 
 This covers only processes that read the record while it named a cohort
 location. Any other process, one that never read it, a restarted one, one
-reading from another server of the cluster, or one whose 4096-entry cache
+reading from another server of the cluster, or one whose 16384-entry cache
 evicted the key, takes the session for legacy, and only the record's deletion
 marker keeps it from creating a `SESSION_<hash>` stream for it: `ensure_stream`
 reads the record before it creates the stream, and refuses the session as
@@ -418,8 +443,10 @@ check reads the record before a turn, and the frontends open a session through
 its record, so both find the session gone first. Nothing enforces that for
 other callers. Such a stream has no record, and it is not always empty: an
 append through such a handle lands in it and is reported stored. While it
-exists, the ID can't be created again as a cohort session, since a cohort claim
-refuses a key with a stream of its own (`nats_session/metadata.rs`). When
+exists, the ID is created again as a legacy session in that stream, since a
+cohort claim for a key with a stream of its own becomes a legacy one
+(`claim_layout` in `nats_session/metadata.rs`), unless the caller's probe
+finds that the stream blocks the claim (see above). When
 session retention (`cleanup_remote_sessions_days`) is set, the orphan-stream
 sweep (`session_stream_gc.rs`) deletes it once it has gone unwritten for the
 retention window; otherwise `harnx delete orphan-streams` does, and so does

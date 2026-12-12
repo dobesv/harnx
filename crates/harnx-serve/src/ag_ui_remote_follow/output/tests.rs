@@ -7,7 +7,7 @@ use crate::{
 use harnx_core::session::SessionLogEntry;
 use harnx_runtime::{
     nats_event_sink::{JetstreamContext, SessionObserver},
-    nats_session_log::NatsSessionLog,
+    nats_session_log::{stream_name_for_session, NatsSessionLog},
     nats_session_metadata::SessionMetadataStore,
     observer_replay::ReplayPlan,
 };
@@ -74,19 +74,37 @@ impl Fixture {
     }
 }
 
-/// Fail raw reads of `sequence` once `reads_before_fault` of them have passed.
+/// Fail raw reads of entry `sequence` once `reads_before_fault` of them have
+/// passed. A legacy log reads it by stream sequence; a cohort log by its
+/// entry subject, in the stream the record names.
 async fn failing_reads_of(
     fixture: &Fixture,
     sequence: u64,
     reads: Arc<AtomicUsize>,
     reads_before_fault: Arc<AtomicUsize>,
 ) -> FaultProxy {
+    let location = crate::test_support::recorded_log_location(&fixture.js, &fixture.storage_key)
+        .await
+        .unwrap();
+    let (api, field, target) = match location {
+        Some(location) => (
+            format!("STREAM.MSG.GET.{}", location.stream),
+            "last_by_subj",
+            serde_json::Value::from(location.entry_subject(sequence)),
+        ),
+        None => (
+            format!(
+                "STREAM.MSG.GET.{}",
+                stream_name_for_session(&fixture.storage_key)
+            ),
+            "seq",
+            serde_json::Value::from(sequence),
+        ),
+    };
     FaultProxy::start(fixture.js.client().clone(), move |suffix, payload| {
-        let is_target = suffix.starts_with("STREAM.MSG.GET.")
+        let is_target = suffix == api
             && serde_json::from_slice::<serde_json::Value>(payload)
-                .ok()
-                .and_then(|request| request["seq"].as_u64())
-                == Some(sequence);
+                .is_ok_and(|request| request[field] == target);
         is_target
             && reads.fetch_add(1, Ordering::SeqCst) >= reads_before_fault.load(Ordering::SeqCst)
     })

@@ -204,17 +204,18 @@ takes it for a legacy session. Within the hour, the deletion marker the purge
 leaves at the record's key refuses the write as deleted and no stream is
 created; a bucket that doesn't allow per-message TTLs keeps the marker for
 good. Such a stream is not always empty: an append through such a process
-lands in it and is reported stored. While it exists, the ID can't be
-created again as a cohort session; besides this sweep, running `harnx delete
-session` again removes it, since the cascade always deletes the session's own
-stream. Such an orphan is judged by its own last write, or its creation if it
-holds no messages, and deleted with whatever else its session left behind once
-that is older than the retention window, unless a session or A2A lease or an
-unresolved A2A task holds it. The guards, the metadata and the stream's age are
-read again immediately before each delete, and one pass deletes at most 100
-orphans (`session_stream_gc.rs`). The deletion's first step reads the metadata
-from the stream leader once more and leaves a session that has it, changing
-nothing. Metadata written after that read survives, as the deletion purges
+lands in it and is reported stored. While it exists, a session created again
+under that ID uses that stream instead of a shared one, unless the stream
+refuses the ID (see [storage](storage.md#jetstream-resources)); besides this
+sweep, running `harnx delete session` again removes it, since the cascade
+always deletes the session's own stream. Such an orphan is judged by its own
+last write, or its creation if it holds no messages, and deleted with whatever
+else its session left behind once that is older than the retention window,
+unless a session or A2A lease or an unresolved A2A task holds it. The guards,
+the metadata and the stream's age are read again immediately before each
+delete, and one pass deletes at most 100 orphans (`session_stream_gc.rs`).
+The deletion's first step reads the metadata from the stream leader once more
+and leaves a session that has it, changing nothing. Metadata written after that read survives, as the deletion purges
 only the record it read, but the session's stream and its other state are
 deleted with the orphan's. `harnx list orphan-streams --cluster
 <cluster>` reports the orphans as a dry run, and `harnx delete orphan-streams

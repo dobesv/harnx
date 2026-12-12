@@ -42,6 +42,27 @@ impl Fixture {
         Self::configured("helper", "observe", "child").await
     }
 
+    /// [`Fixture::new`] whose child session already exists with a stream of
+    /// its own when the prompt is sent, for the tests that delete single
+    /// messages from the child's log: a shared cohort stream refuses that.
+    /// The send finds the record and keeps its layout.
+    ///
+    /// The record carries no parent link or other creation metadata a send
+    /// would write, so a test that needs the child's creation metadata must
+    /// not use this.
+    pub(super) async fn legacy() -> Result<Self> {
+        let fixture = Self::new().await?;
+        let initializer = crate::SessionInitializer::named("helper", Default::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)?;
+        crate::nats_session::create_or_read_session_metadata(
+            &SessionMetadataStore::ensure(&fixture.js, 1).await?,
+            "child",
+            &initializer,
+        )
+        .await?;
+        Ok(fixture)
+    }
+
     pub(super) async fn configured(agent: &str, cluster: &str, session_id: &str) -> Result<Self> {
         Self::configured_cadence(
             agent,

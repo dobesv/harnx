@@ -30,6 +30,20 @@ async fn fixture(name: &str) -> (NatsServerHandle, NatsSession, NatsSessionLog) 
     (server, session, log)
 }
 
+/// [`fixture`] on a stream of its own, for the tests that delete that stream
+/// or single messages from it, which a shared cohort stream does not allow.
+async fn legacy_fixture(name: &str) -> (NatsServerHandle, NatsSession, NatsSessionLog) {
+    let server = spawn_nats_server()
+        .await
+        .unwrap()
+        .expect("real NATS required");
+    let (session, log) = Box::pin(super::super::test_support::legacy_session_with_log(
+        &server, "agent", name,
+    ))
+    .await;
+    (server, session, log)
+}
+
 fn input(text: &str) -> Input {
     Input::new(text.into(), (text.into(), Vec::new()), Default::default())
 }
@@ -73,7 +87,7 @@ impl ObservedEventSink for Sink {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_receipt_pins_created_stream_and_follow_rejects_recreation() {
-    let (_server, session, log) = fixture("first-pin").await;
+    let (_server, session, log) = legacy_fixture("first-pin").await;
     let receipt = session
         .admit_observed_input(&input("first"), None)
         .await
@@ -102,7 +116,7 @@ async fn first_receipt_pins_created_stream_and_follow_rejects_recreation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_append_uses_physical_tail_after_last_row_deleted() {
-    let (_server, session, log) = fixture("append-gap").await;
+    let (_server, session, log) = legacy_fixture("append-gap").await;
     log.append_event_async(&message("old", MessageRole::User, "old"))
         .await
         .unwrap();
@@ -128,7 +142,7 @@ async fn observed_append_uses_physical_tail_after_last_row_deleted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observed_interrupt_without_actor_cut_handles_idle_and_deleted_tail() {
-    let (_server, session, log) = fixture("stop-gap").await;
+    let (_server, session, log) = legacy_fixture("stop-gap").await;
     assert_eq!(
         session
             .interrupt_observed_session(None, "test")

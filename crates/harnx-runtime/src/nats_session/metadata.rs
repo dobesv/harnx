@@ -30,7 +30,8 @@ pub enum SessionMetadataClaim {
 /// checked for existence: the session's own stream, even an empty one, for
 /// either layout. Without metadata it blocks a claim. No transcript is
 /// created or appended to, and an existing record and its activity are left
-/// unchanged. Broker failures are returned as errors.
+/// unchanged. Broker failures are returned as errors, and so is a new
+/// cohort session for an agent whose name can't form a stream name.
 pub async fn create_or_read_session_metadata(
     store: &SessionMetadataStore,
     session_id: &str,
@@ -72,8 +73,8 @@ where
 {
     // Legacy opens reject only a nonempty transcript without metadata, and
     // repair activity before use. Keep both behaviors out of the claim path.
-    // A cohort claim does not use this probe: its own stream existing at
-    // all blocks it.
+    // A cohort claim uses this probe only when its own stream exists, which
+    // makes the new session a legacy one.
     let has_entries = async {
         let entries = transcript
             .load_events_async()
@@ -94,8 +95,9 @@ where
 }
 
 /// Same nonempty-orphan predicate as legacy open, without decoding history.
-/// A cohort claim ignores this probe and checks only for the session's own
-/// stream, as [`create_or_read_metadata`] does for every caller.
+/// A cohort claim uses this probe only when the session's own stream exists,
+/// which makes the new session a legacy one, as [`create_or_read_metadata`]
+/// does for every caller.
 pub(super) async fn ensure_observed_metadata_claim<F, Fut>(
     store: &SessionMetadataStore,
     session_id: &str,
@@ -135,26 +137,14 @@ where
     if let Some(record) = store.get(&key).await? {
         return existing(record, initializer);
     }
-    let orphaned = match initializer.log_layout() {
-        // A legacy claim looks for a transcript with the caller's probe and
-        // nothing else.
-        SessionLogLayout::Legacy => probe_transcript.await?,
-        // A cohort session never has a stream of its own: every operation
-        // that looks at the session's own stream first would take it for a
-        // legacy one. So that stream existing, even empty, blocks the claim
-        // whatever the caller's probe asks.
-        SessionLogLayout::Cohort => {
-            NatsSessionLog::new(store.jetstream().clone(), key.as_str())
-                .own_stream_exists()
-                .await?
-        }
-    };
+    let resolved = store.creation_initializer(initializer)?;
+    let (initializer, orphaned) = claim_layout(store, &key, resolved, probe_transcript).await?;
     if orphaned {
-        return orphaned_unless_recorded(store, &key, initializer).await;
+        return orphaned_unless_recorded(store, &key, &initializer).await;
     }
     // Failed preparation or a lost create acknowledgement may race a
     // successful creator. All winners return through the same claim path.
-    let failure = match prepare_and_create(store, session_id, initializer, prepare).await {
+    let failure = match prepare_and_create(store, session_id, &initializer, prepare).await {
         Ok(Some(record)) => return Ok(SessionMetadataClaim::Created(record)),
         Ok(None) => None,
         Err(error) => Some(error),
@@ -165,7 +155,43 @@ where
             None => Ok(SessionMetadataClaim::Vanished),
         };
     };
-    existing(winner, initializer)
+    existing(winner, &initializer)
+}
+
+/// The initializer a new record is built from, and whether the caller's
+/// probe found a transcript that blocks the claim. `initializer` has been
+/// resolved by `creation_initializer`.
+async fn claim_layout(
+    store: &SessionMetadataStore,
+    key: &str,
+    initializer: SessionInitializer,
+    probe_transcript: impl Future<Output = Result<bool>>,
+) -> Result<(SessionInitializer, bool)> {
+    // A cohort session never has a stream of its own: every operation that
+    // looks at the session's own stream first would take it for a legacy
+    // one, so no cohort record is written for a key whose own stream exists
+    // when this check runs. A handle that may create that stream can still
+    // do so between this check and the record's creation, since it reads
+    // the record, finds none, and creates the stream. A key whose stream
+    // exists gets a legacy session instead, under the legacy rules of the
+    // caller's probe, rather than a refusal: reading a session that has no
+    // record yet creates an empty stream of its own, and refusing would
+    // leave a name someone looked at before creating it unusable until the
+    // sweep removes that stream.
+    let initializer = match initializer.log_layout() {
+        SessionLogLayout::Cohort
+            if !NatsSessionLog::new(store.jetstream().clone(), key)
+                .own_stream_exists()
+                .await? =>
+        {
+            return Ok((initializer, false));
+        }
+        SessionLogLayout::Cohort => initializer.with_log_layout(SessionLogLayout::Legacy)?,
+        SessionLogLayout::Legacy => initializer,
+    };
+    // A legacy claim looks for a transcript with the caller's probe and
+    // nothing else.
+    Ok((initializer, probe_transcript.await?))
 }
 
 /// The record this claim created, or `None` when another creator's record
@@ -181,8 +207,8 @@ where
     Fut: Future<Output = Result<SessionInitializer>>,
 {
     let prepared = prepare(initializer.clone()).await?;
-    // The probe before this was chosen for the layout the caller asked for,
-    // so preparation must not swap it for the other one.
+    // The probe before this was chosen for the layout `initializer` was
+    // resolved to, so preparation must not swap it for the other one.
     anyhow::ensure!(
         prepared.log_layout() == initializer.log_layout(),
         "preparing session '{session_id}' changed its log layout"

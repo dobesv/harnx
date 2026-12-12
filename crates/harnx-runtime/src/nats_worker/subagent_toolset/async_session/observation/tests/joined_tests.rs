@@ -217,7 +217,7 @@ fn unrelated_context() -> ToolInvocationContext {
 #[tokio::test]
 async fn unrelated_observer_rejects_invocation_content_substituted_for_joined_content() -> Result<()>
 {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     f.dispatch().await?;
     let joined = joining_send(&f, "join-call", "joined steering content").await?;
     let activations = f.activation_count().await?;

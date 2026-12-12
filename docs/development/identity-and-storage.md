@@ -131,7 +131,13 @@ reserved via `create_or_read_session_metadata` — live in
   `crates/harnx-serve/src/nats_session_claim_tests/guard_incarnation.rs`, and
   `crates/harnx-serve/src/ag_ui_tests/resume_handoff.rs`.
 
-A `SESSION_` JetStream stream must never exist before canonical metadata does
+A new session's log is usually a prefix of a shared cohort stream, which the
+record names when it is created, so that log can't exist before its metadata.
+A session that gets a stream of its own instead (on a server older than 2.15,
+or when the stream already exists; see
+[sessions](sessions.md#session-log-entries-and-transcript-protocol)) follows
+this rule: a `SESSION_` JetStream stream must never exist before canonical
+metadata does
 (`sessions/<storage_key>/meta` in `harnx_sessions`). The stream name is
 `SESSION_<sha256(storage_key)>` and cannot be reversed, and the remote GC
 enumerates KV metadata — a stream whose metadata write never landed is

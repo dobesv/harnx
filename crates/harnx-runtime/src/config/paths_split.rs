@@ -148,9 +148,14 @@ impl Config {
         // ready client reconnects across owner loss without repeating startup.
         loop {
             let attempt = self.reserve_new_session_id_once(cluster, initializer, prepared);
-            if let Ok(Ok(session_id)) = tokio::time::timeout(LOCAL_OPERATION_TIMEOUT, attempt).await
-            {
-                return Ok(session_id);
+            match tokio::time::timeout(LOCAL_OPERATION_TIMEOUT, attempt).await {
+                Ok(Ok(session_id)) => return Ok(session_id),
+                // Refused the same way on every attempt, so retrying would
+                // only hide the reason behind the reservation timeout.
+                Ok(Err(error)) if error.is::<crate::nats_session_metadata::UnnamableAgent>() => {
+                    return Err(error)
+                }
+                _ => {}
             }
             tokio::time::sleep(LOCAL_RETRY_DELAY).await;
         }

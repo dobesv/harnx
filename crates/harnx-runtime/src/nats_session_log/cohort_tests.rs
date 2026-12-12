@@ -637,6 +637,55 @@ async fn first_entries_of_a_new_cohort_through_every_server_all_land() {
     }
 }
 
+/// Several handles creating one new cohort stream through different
+/// servers. The server drops a lookup that arrives while the stream is
+/// being assigned; none of the creators may wait out a full request timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creators_of_a_new_cohort_stream_do_not_wait_out_a_dropped_lookup() {
+    let Some(cluster) = harnx_test_bins::spawn_nats_cluster().await.unwrap() else {
+        return;
+    };
+    const ROUNDS: usize = 8;
+    const PER_SERVER: usize = 3;
+    // Below the connection's 10-second default request timeout, above a
+    // dropped 2-second first attempt followed by a dropped 4-second second.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+    let creators = cluster.len() * PER_SERVER;
+    let mut connections = Vec::with_capacity(creators);
+    for server in cluster.iter().cycle().take(creators) {
+        connections.push(jetstream::new(
+            async_nats::connect(server.url()).await.unwrap(),
+        ));
+    }
+    for round in 0..ROUNDS {
+        // A stream of its own per round: only a stream being created has
+        // the gap in which the server drops a lookup.
+        let agent = format!("agent/creators-{round}");
+        let loc = location_in(&record(&agent, &new_id(), SessionLogLayout::Cohort));
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(creators));
+        let mut tasks = Vec::with_capacity(creators);
+        for js in &connections {
+            let (js, loc, start) = (js.clone(), loc.clone(), start.clone());
+            let replicas = cluster.len();
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                let began = std::time::Instant::now();
+                let created = cohort::open_or_create_stream(&js, &loc, replicas).await;
+                (created, began.elapsed())
+            }));
+        }
+        for task in tasks {
+            let (created, took) = task.await.unwrap();
+            created.unwrap();
+            assert!(
+                took < LIMIT,
+                "round {round}: creating '{}' took {took:?}",
+                loc.stream
+            );
+        }
+    }
+}
+
 /// Deleting one session's log removes only the entries under its prefix:
 /// another session's in the same stream and another incarnation of the same
 /// session stay, and so does the stream they share.

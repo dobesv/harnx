@@ -90,8 +90,10 @@ async fn seed_session_record(
     })
 }
 
-/// A seeded stale named-agent session: metadata, a stale activity record
-/// and (optionally) a stream with one message.
+/// A seeded stale named-agent session on the legacy layout: metadata, a
+/// stale activity record and (optionally) its own `SESSION_` stream with one
+/// message. Legacy because `seed_session_record` makes that stream by hand;
+/// the cohort cases are in `cohort_log`.
 async fn seed_stale_session(
     jetstream: &async_nats::jetstream::Context,
     agent: &str,
@@ -101,13 +103,15 @@ async fn seed_stale_session(
 ) -> Result<Seeded> {
     let metadata = SessionMetadata::new(
         session_id,
-        SessionInitializer::named(agent, Default::default()),
+        SessionInitializer::named(agent, Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)?,
     );
     seed_session_record(jetstream, metadata, activity_secs, with_stream).await
 }
 
-/// A seeded stale inline-agent session: metadata only, never selected by a
-/// named-agent filter.
+/// A seeded stale inline-agent session on the legacy layout, like
+/// `seed_stale_session`: metadata only, never selected by a named-agent
+/// filter.
 async fn seed_inline_stale_session(
     jetstream: &async_nats::jetstream::Context,
     session_id: &str,
@@ -115,7 +119,8 @@ async fn seed_inline_stale_session(
 ) -> Result<Seeded> {
     let mut metadata = SessionMetadata::new(
         session_id,
-        SessionInitializer::named("unused", Default::default()),
+        SessionInitializer::named("unused", Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)?,
     );
     metadata.agent = SessionAgentSource::Inline {
         instructions: "inline test agent".to_string(),

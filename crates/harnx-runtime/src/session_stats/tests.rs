@@ -998,7 +998,9 @@ fn snapshot_joins_read_the_cohort_stream_a_record_names() {
     );
     let legacy = SessionMetadata::new(
         "legacy",
-        crate::nats_session_metadata::SessionInitializer::named("alpha", AgentVariables::default()),
+        crate::nats_session_metadata::SessionInitializer::named("alpha", AgentVariables::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)
+            .expect("a legacy initializer"),
     );
     let meta_entry = |metadata: &SessionMetadata| {
         (

@@ -9,7 +9,9 @@ use harnx_runtime::session_stats::{
 };
 
 mod cohort;
+mod lists;
 use cohort::{agent_cohort_lines, agent_cohort_suffix, cohort_log_lines, cohort_totals_lines};
+use lists::{largest_sessions_lines, oldest_sessions_lines};
 
 const KIB: f64 = 1024.0;
 
@@ -123,6 +125,17 @@ fn shared_bucket_lines(buckets: &[harnx_runtime::session_stats::SharedBucketRepo
     out
 }
 
+/// `count` sessions, in the singular for one.
+fn sessions(count: u64) -> String {
+    counted(count, "session")
+}
+
+/// `count` and `noun`, plural unless `count` is one.
+fn counted(count: u64, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
 fn agent_lines(agents: &[AgentTotals]) -> String {
     let mut out = String::from(cohort::agents_heading(agents));
     if agents.is_empty() {
@@ -130,9 +143,9 @@ fn agent_lines(agents: &[AgentTotals]) -> String {
     }
     for agent in agents {
         out.push_str(&format!(
-            "  {}: {} sessions, {}, {} msgs{}\n",
+            "  {}: {}, {}, {} msgs{}\n",
             agent_label(&agent.agent),
-            agent.session_count,
+            sessions(agent.session_count),
             format_bytes(agent.streams.bytes),
             agent.streams.messages,
             agent_cohort_suffix(agent)
@@ -187,31 +200,8 @@ pub fn render_agent_text(report: &AgentStatsReport) -> String {
         report.activity.newest_effective_activity,
     ));
     out.push_str(&retention_text(&report.retention));
-    out.push_str(&format!(
-        "largest sessions (top {} of {}):\n",
-        report.largest_sessions.len(),
-        report.session_count
-    ));
-    for entry in &report.largest_sessions {
-        out.push_str(&format!(
-            "  {}: {}, {} msgs\n",
-            entry.session_id,
-            format_bytes(entry.bytes),
-            entry.messages
-        ));
-    }
-    out.push_str(&format!(
-        "oldest sessions (top {} of {}):\n",
-        report.oldest_sessions.len(),
-        report.session_count
-    ));
-    for entry in &report.oldest_sessions {
-        out.push_str(&format!(
-            "  {}: effective activity {}\n",
-            entry.session_id,
-            rfc3339(entry.effective_activity)
-        ));
-    }
+    out.push_str(&largest_sessions_lines(report));
+    out.push_str(&oldest_sessions_lines(report));
     out
 }
 
@@ -488,6 +478,40 @@ mod tests {
     }
 
     #[test]
+    fn agent_text_ranks_only_sessions_with_a_stream_of_their_own() {
+        let mut report = agent_report();
+        report.session_count = 3;
+        report.cohort_sessions = 1;
+        let out = render_agent_text(&report);
+        assert!(
+            out.contains(
+                "largest sessions (top 1 of 2):\n\
+                 \x20 s-big: 2.0 KiB, 1 msgs\n\
+                 \x20 1 session in a shared stream is not ranked: its size can't be read \
+                 without scanning the stream\n\
+                 oldest sessions (top 1 of 3):\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("named by 1 session\n"), "{out}");
+
+        report.session_count = 4;
+        report.cohort_sessions = 2;
+        let out = render_agent_text(&report);
+        assert!(
+            out.contains(
+                "\x20 2 sessions in shared streams are not ranked: their sizes can't be read \
+                 without scanning the streams\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("named by 2 sessions\n"), "{out}");
+
+        let out = render_agent_text(&agent_report());
+        assert!(!out.contains("not ranked"), "{out}");
+    }
+
+    #[test]
     fn cluster_text_adds_cohort_lines_only_when_there_are_cohort_streams() {
         let out = render_cluster_text(&cluster_report());
         assert!(!out.contains("cohort"), "{out}");
@@ -513,11 +537,29 @@ mod tests {
         assert!(
             out.contains(
                 "agents by session and cohort stream bytes:\n\
-                 \x20 alpha: 2 sessions, 4.0 KiB, 2 msgs; 1 cohort streams, 1.0 KiB, 4 msgs, 2 sessions\n"
+                 \x20 alpha: 2 sessions, 4.0 KiB, 2 msgs; 1 cohort stream, 1.0 KiB, 4 msgs, 2 sessions\n"
             ),
             "{out}"
         );
         assert!(!out.contains("session-stream bytes"), "{out}");
+
+        // One session reads in the singular on the agent line and its suffix.
+        report.agents[0].session_count = 1;
+        report.agents[0].cohort_sessions = 1;
+        let out = render_cluster_text(&report);
+        assert!(
+            out.contains("  alpha: 1 session, 4.0 KiB, 2 msgs; 1 cohort stream, 1.0 KiB, 4 msgs, 1 session\n"),
+            "{out}"
+        );
+
+        // Two cohort streams read in the plural.
+        report.agents[0].cohort = breakdown(2, 1024, 4);
+        let out = render_cluster_text(&report);
+        assert!(
+            out.contains("; 2 cohort streams, 1.0 KiB, 4 msgs, 1 session\n"),
+            "{out}"
+        );
+        report.agents[0].cohort = breakdown(1, 1024, 4);
 
         // Every cohort stream reads as one: no unreadable line.
         report.streams.cohort.unmapped = breakdown(0, 0, 0);
@@ -548,6 +590,13 @@ mod tests {
                  cohort streams: 1, 1.0 KiB, 4 msgs, named by 2 sessions\n\
                  \x20 SESSIONS_20261203_alpha: 1.0 KiB, 4 msgs, 2 sessions\n"
             ),
+            "{out}"
+        );
+
+        report.cohort_streams[0].sessions = 1;
+        let out = render_agent_text(&report);
+        assert!(
+            out.contains("  SESSIONS_20261203_alpha: 1.0 KiB, 4 msgs, 1 session\n"),
             "{out}"
         );
     }

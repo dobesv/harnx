@@ -29,6 +29,7 @@ Existing section links are kept here; each link opens the topic page.
 - <a id="standing-up-nats"></a>[Standing up NATS](nats/setup.md#standing-up-nats)
   - <a id="session-identity"></a>[Session identity](nats/storage.md#session-identity)
   - <a id="jetstream-resources"></a>[JetStream Resources](nats/storage.md#jetstream-resources)
+  - <a id="upgrading-to-shared-session-streams"></a>[Upgrading to shared session streams](nats/storage.md#upgrading-to-shared-session-streams)
   - <a id="tool-observed-session-context"></a>[Tool-observed session context](nats/tool-context.md#tool-observed-session-context)
     - <a id="what-a-tool-server-observes"></a>[What a tool server observes](nats/tool-context.md#what-a-tool-server-observes)
     - <a id="how-the-observation-reaches-the-session-record"></a>[How the observation reaches the session record](nats/tool-context.md#how-the-observation-reaches-the-session-record)

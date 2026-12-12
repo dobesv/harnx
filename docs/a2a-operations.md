@@ -139,7 +139,10 @@ reservation. There is no independent short deduplication TTL. The same pass also
 deletes `SESSION_` streams that have no session metadata once nothing has
 written to them for the retention window, unless a lease or unresolved A2A work
 holds the session; the guards are read again before each delete, and an A2A
-session goes through the same coordinated deletion as below.
+session goes through the same coordinated deletion as below. New sessions keep
+their logs in shared `SESSIONS_` streams; the pass purges idle logs in them
+that no session record names, and deletes old, empty ones (see
+[Cohort Stream Sweep](nats/retention.md#cohort-stream-sweep)).
 
 Deletion acquires the distinct A2A scoped lease, validates the exact context
 revision and revision-purges authority before deleting the transcript. It refuses
@@ -178,13 +181,19 @@ retry. Don't remove the reservation/registry manually to bypass the refusal.
 
 The executable test profile is
 [`nats-permissions.conf`](../crates/harnx-a2a-server/tests/it/operations/nats-permissions.conf).
-It exercises backend provisioning/CAS/leader reads/conditional publication,
-actual worker startup and one execution, non-executable admission closure, worker
-purge APIs, and negative denied subjects. Validate its syntax with the pinned server:
+Its tests log in as each role and exercise backend provisioning/CAS/leader
+reads/conditional publication, session log appends, follows and purges, worker
+GC APIs, and negative denied subjects. Validate its syntax with the pinned server:
 
 ```sh
 nats-server -t -c crates/harnx-a2a-server/tests/it/operations/nats-permissions.conf
 ```
+
+The profile shows the subjects each role needs. Its users have passwords so it
+reads easily, but a harnx process can't log in with a password: it
+authenticates with a token (`token`, `HARNX_NATS_TOKEN`) or a TLS client
+certificate (`tls_cert` and `tls_key`), and has no user or password setting.
+Give these permissions to users that harnx can authenticate as.
 
 **This is a sandbox profile, not production credentials.** Remove `no_auth_user`
 and the anonymous admin, replace known test passwords with your authenticated
@@ -197,10 +206,23 @@ Backend additions include task-event STREAM CREATE/INFO/MSG.GET/PURGE,
 for legacy session logs, `slog.>` for cohort session logs),
 `cluster.*.sessions.notify`, and metadata/read-state invalidations. Worker GC needs
 event-stream INFO/PURGE, scoped-lease KV access and global registry/reservation
-purges in addition to its existing transcript/journal/blob permissions. Backend
-stream DELETE and worker-queue consumers are denied; worker event publication is
-denied. There are no task-event consumer APIs in the reader path. KV watches and
-worker activation consumers are separate existing consumers.
+purges in addition to its existing transcript/journal/blob permissions. The
+worker also needs `$JS.API.STREAM.LIST`: its two hourly sweeps, one for `SESSION_`
+streams with no session record and one for old empty `SESSIONS_` streams and the
+session logs in them that no record names, find their streams by name prefix in
+a stream listing.
+
+Both roles answer flow control. Every ordered consumer (session log followers,
+KV watches and key listings, object store reads) stops delivering after a window
+of messages until the client answers on `$JS.FC.<stream>.<consumer>.<id>`. The
+backend answers on `$JS.FC.KV_harnx_sessions.>` and `$JS.FC.KV_harnx_leases.>`,
+the only streams it creates consumers on; the worker, which may create consumers
+on any stream, answers on `$JS.FC.>`. An answer reads no data.
+
+Backend stream DELETE, stream listing and worker-queue consumers are denied;
+worker event publication is denied. There are no task-event consumer APIs in the
+reader path. KV watches and worker activation consumers are separate existing
+consumers.
 
 KV keys contain slashes within one dot-delimited NATS subject token. NATS `*`
 doesn't match part of that token, so this profile cannot enforce separate worker

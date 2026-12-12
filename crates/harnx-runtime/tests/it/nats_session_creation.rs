@@ -8,11 +8,17 @@ use harnx_core::{
     session::SessionLogEntry,
 };
 use harnx_runtime::{
+    nats_session::{create_or_read_session_metadata, SessionMetadataClaim},
     nats_session_log::{stream_name_for_session, NatsSessionLog},
-    nats_session_metadata::{SessionMetadataStore, SESSION_METADATA_BUCKET},
+    nats_session_metadata::{
+        session_log_location, MetadataRecord, SessionMetadataStore, SESSION_METADATA_BUCKET,
+    },
+    session_log_layout::SessionLogLayout,
     utils::create_abort_signal,
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
+use std::sync::Arc;
+use tokio::sync::Barrier;
 
 fn config(id: &str) -> NatsSessionConfig {
     NatsSessionConfig {
@@ -46,6 +52,16 @@ async fn assert_no_stream(jetstream: &jetstream::Context, key: &str) -> Result<(
         kind => panic!("expected STREAM_NOT_FOUND, got {kind:?}"),
     }
     Ok(())
+}
+
+/// The names of the session log streams on the broker, of either layout.
+// qual:test_helper
+async fn session_log_streams(jetstream: &jetstream::Context) -> Result<Vec<String>> {
+    let names: Vec<String> = jetstream.stream_names().try_collect().await?;
+    Ok(names
+        .into_iter()
+        .filter(|name| name.starts_with("SESSION_") || name.starts_with("SESSIONS_"))
+        .collect())
 }
 
 async fn reject_metadata_writes(jetstream: &jetstream::Context) -> Result<StreamConfig> {
@@ -88,26 +104,37 @@ async fn explicit_session_metadata_write_failure_does_not_create_a_stream() -> R
     );
     assert!(store.get(&key).await?.is_none());
     assert_no_stream(&jetstream, &key).await?;
+    // No log of either layout, so no entry, was left by the failed attempt.
+    let streams = session_log_streams(&jetstream).await?;
+    assert!(streams.is_empty(), "{streams:?}");
 
     jetstream.update_stream(original).await?;
     let session =
         NatsSession::new(config, client, jetstream.clone(), create_abort_signal()).await?;
-    assert!(store.get(session.storage_key()).await?.is_some());
-    let stream = jetstream.get_stream(stream_name_for_session(&key)).await?;
+    let record = store
+        .get(session.storage_key())
+        .await?
+        .expect("the retry creates the record");
+    let location =
+        session_log_location(&record.metadata)?.expect("a new session records its log's location");
+    // Opening the session created its log where the record says.
+    let stream = jetstream.get_stream(&location.stream).await?;
     assert_eq!(stream.cached_info().state.messages, 0);
     assert_eq!(stream.cached_info().config.num_replicas, 1);
     NatsSessionLog::new_with_replicas(jetstream.clone(), session.storage_key(), 1)
         .append_event_async(&entry("first-prompt"))
         .await?;
+    // The entry is in that stream, and no other log stream exists.
+    let stream = jetstream.get_stream(&location.stream).await?;
+    assert_eq!(stream.cached_info().state.messages, 1);
     assert_eq!(
-        jetstream
-            .get_stream(stream_name_for_session(&key))
-            .await?
-            .cached_info()
-            .state
-            .messages,
-        1
+        session_log_streams(&jetstream).await?,
+        vec![location.stream]
     );
+    let read_back = NatsSessionLog::new(jetstream.clone(), session.storage_key())
+        .load_events_async()
+        .await?;
+    assert_eq!(read_back.len(), 1);
     Ok(())
 }
 
@@ -190,14 +217,12 @@ async fn concurrent_explicit_creators_share_one_metadata_record_and_stream() -> 
     let records = store.list().await?;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].metadata.storage_key(), first.storage_key());
-    let names: Vec<_> = jetstream.stream_names().try_collect().await?;
-    let session_streams: Vec<_> = names
-        .into_iter()
-        .filter(|name| name.starts_with("SESSION_"))
-        .collect();
+    let location = session_log_location(&records[0].metadata)?
+        .expect("the one record names the one log both creators write");
+    assert_no_stream(&jetstream, first.storage_key()).await?;
     assert_eq!(
-        session_streams,
-        vec![stream_name_for_session(first.storage_key())]
+        session_log_streams(&jetstream).await?,
+        vec![location.stream]
     );
     assert_eq!(
         NatsSessionLog::new(jetstream, first.storage_key())
@@ -395,5 +420,105 @@ async fn experiment_legacy_forgery_stays_user_owned_on_resume() -> Result<()> {
             None
         );
     }
+    Ok(())
+}
+
+/// One round of the layout race: a fresh ID, both creators released at
+/// once, `cohort_first` deciding which task is spawned first. Returns the
+/// layout of the record that won.
+// qual:test_helper
+async fn race_layouts_once(
+    url: &str,
+    round: usize,
+    cohort_first: bool,
+) -> Result<SessionLogLayout> {
+    let jetstream = &jetstream::new(async_nats::connect(url).await?);
+    let store = &SessionMetadataStore::ensure(jetstream, 1).await?;
+    let id = format!("racing-layouts-{round}");
+    let cohort = SessionInitializer::named("test-agent", Default::default());
+    let legacy = cohort.clone().with_log_layout(SessionLogLayout::Legacy)?;
+    let barrier = Arc::new(Barrier::new(2));
+    let spawn_creator = |initializer: SessionInitializer| {
+        let (store, id, barrier) = (store.clone(), id.clone(), barrier.clone());
+        tokio::spawn(async move {
+            barrier.wait().await;
+            create_or_read_session_metadata(&store, &id, &initializer).await
+        })
+    };
+    let (legacy, cohort) = if cohort_first {
+        let cohort = spawn_creator(cohort);
+        (spawn_creator(legacy), cohort)
+    } else {
+        let legacy = spawn_creator(legacy);
+        (legacy, spawn_creator(cohort))
+    };
+    let (legacy_claim, cohort_claim) = (legacy.await??, cohort.await??);
+    let (legacy_record, legacy_created) = claimed(legacy_claim);
+    let (cohort_record, cohort_created) = claimed(cohort_claim);
+    assert!(
+        legacy_created != cohort_created,
+        "round {round}: one creator wins"
+    );
+    assert_eq!(legacy_record.revision, cohort_record.revision);
+    let location = session_log_location(&legacy_record.metadata)?;
+    assert_eq!(location, session_log_location(&cohort_record.metadata)?);
+
+    let key = legacy_record.metadata.storage_key();
+    NatsSessionLog::new_with_replicas(jetstream.clone(), &key, 1)
+        .append_event_async(&entry("first"))
+        .await
+        .map(|number| assert_eq!(number, 1))?;
+    let read_back = NatsSessionLog::new(jetstream.clone(), &key)
+        .load_events_async()
+        .await?;
+    assert_eq!(read_back.len(), 1, "round {round}");
+    if location.is_some() {
+        assert_no_stream(jetstream, &key).await?;
+        return Ok(SessionLogLayout::Cohort);
+    }
+    Ok(SessionLogLayout::Legacy)
+}
+
+/// The record a creator got, and whether it created it.
+fn claimed(claim: SessionMetadataClaim) -> (MetadataRecord, bool) {
+    match claim {
+        SessionMetadataClaim::Created(record) => (record, true),
+        SessionMetadataClaim::Existing(record) => (record, false),
+        other => panic!("unexpected claim outcome: {other:?}"),
+    }
+}
+
+/// A creator asking for the legacy layout and one asking for the cohort
+/// layout claim the same new ID at once. One record exists afterwards,
+/// both creators got it, and both logs live where it says.
+///
+/// Every round checks that. The rounds go on until each layout has won at
+/// least once, so both orders of the race are covered; which creator wins
+/// a round is up to the scheduler, so twenty rounds sometimes went one way
+/// only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_and_a_cohort_creator_racing_for_one_id_share_one_record() -> Result<()> {
+    const MIN_ROUNDS: usize = 20;
+    const MAX_ROUNDS: usize = 200;
+    require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let mut winners = Vec::new();
+    let both_won = |winners: &[SessionLogLayout]| {
+        [SessionLogLayout::Legacy, SessionLogLayout::Cohort]
+            .iter()
+            .all(|layout| winners.contains(layout))
+    };
+    for round in 0..MAX_ROUNDS {
+        if round >= MIN_ROUNDS && both_won(&winners) {
+            break;
+        }
+        winners.push(race_layouts_once(server.url(), round, round % 2 == 0).await?);
+    }
+    assert!(
+        both_won(&winners),
+        "one layout never won in {MAX_ROUNDS} rounds: {winners:?}"
+    );
     Ok(())
 }

@@ -86,5 +86,11 @@ and rename yours. To find which new file is responsible, move the files the
 change added out of the tree one at a time and rerun the gate; it reads source
 only, so the tree need not build.
 
+A method name works the same way as a type name. A test-only `fn len(&self)`
+on a cache made every `.len()` call in the workspace count as a call into it,
+and the gate reported magic numbers in `RagData::build_hnsw` and an `expect`
+in three `serialized_len` functions, none of which the change touched.
+Renaming the method to a name no std or dependency type has cleared all six.
+
 The `Code quality` CI job runs the gate on pull requests and annotates the diff
 with what it finds. It is advisory: `.mergify.yml` doesn't require it.

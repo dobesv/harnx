@@ -22,10 +22,14 @@ processes to die.
   on 80 ms render ticks.
 - To see where a slow interrupt's time went: the cancellation id is a UUIDv7,
   so its timestamp is when the request was minted. Compare it with the `Cancel`
-  entry's stream time (`nats stream get SESSION_<sha256 of the storage key>
-  <seq> -j`) and the frontend's log lines, which carry its pid: `abort signal
-  received`, `interrupt appended`, and `attached to session` for the attach
-  that precedes the TUI's request.
+  entry's stream time and the frontend's log lines, which carry its pid. For
+  a session in a shared stream, `harnx info sessions --cluster <cluster>
+  --agent <agent> <session-id>` prints its stream and prefix, and
+  `nats stream get <stream> --last-for <prefix>.<n> -j` reads entry `<n>`; for
+  a session with a stream of its own, use
+  `nats stream get SESSION_<sha256 of the storage key> <n> -j`. The frontend's
+  log lines are `abort signal received`, `interrupt appended`, and `attached
+  to session` for the attach that precedes the TUI's request.
 - If the owning worker is dead, the wind-up runs on the next activation once
   its lease is free. A worker that finds a session lease held by a holder
   recorded in the lease as living on this host and provably gone — the pid no
