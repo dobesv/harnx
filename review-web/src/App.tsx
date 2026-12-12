@@ -20,6 +20,9 @@ import {
   buildViewedFilePayload,
   fileKey,
   isOwnComment,
+  isSameReviewTarget,
+  makeCompareScopeKey,
+  makeReviewScopeKey,
   matchViewedForFile,
   normalizeSelection,
 } from './lib/reviewState.ts';
@@ -37,12 +40,40 @@ import { DiffWorkspace, type ActiveLineComposer } from './components/DiffWorkspa
 import { SubmitBar, type SubmitConflictState } from './components/SubmitBar.tsx';
 import type { FormErrorState } from './components/CommentThread.tsx';
 
+function combineSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!secondary) {
+    return { signal: primary, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort();
+  primary.addEventListener('abort', onAbort, { once: true });
+  secondary.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener('abort', onAbort);
+      secondary.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
 export function App() {
   const [config, setConfig] = useState<RuntimeConfig | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authBanner, setAuthBanner] = useState<FormErrorState | null>(null);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
+  const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
+  const [preservedActorId, setPreservedActorId] = useState<number | null>(null);
 
   const [locationUrl, setLocationUrl] = useState(() => ({
     pathname: window.location.pathname,
@@ -66,26 +97,44 @@ export function App() {
   const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
   const [liveState, setLiveState] = useState<LiveConnectionState>('offline');
 
-  // Preserved editor state across conflicts, 401/410 errors, and SSE reloads
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [openFileComposers, setOpenFileComposers] = useState<Record<string, boolean>>({});
-  const [activeLineComposer, setActiveLineComposer] = useState<ActiveLineComposer | null>(null);
+  // Scoped editor state isolated by (actor, target, generation[, comparison snapshot])
+  const [scopedDrafts, setScopedDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [scopedOpenFileComposers, setScopedOpenFileComposers] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const [scopedLineComposers, setScopedLineComposers] = useState<
+    Record<string, ActiveLineComposer | null>
+  >({});
   const [createBusyKeys, setCreateBusyKeys] = useState<Record<string, boolean>>({});
-  const [createErrors, setCreateErrors] = useState<Record<string, FormErrorState>>({});
+  const [scopedCreateErrors, setScopedCreateErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
 
-  const [openEdits, setOpenEdits] = useState<Record<string, boolean>>({});
+  const [scopedOpenEdits, setScopedOpenEdits] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
   const [editBusyIds, setEditBusyIds] = useState<Record<string, boolean>>({});
-  const [editErrors, setEditErrors] = useState<Record<string, FormErrorState>>({});
+  const [scopedEditErrors, setScopedEditErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
 
   const [deleteBusyIds, setDeleteBusyIds] = useState<Record<string, boolean>>({});
-  const [deleteErrors, setDeleteErrors] = useState<Record<string, FormErrorState>>({});
+  const [scopedDeleteErrors, setScopedDeleteErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
 
-  const [openReplies, setOpenReplies] = useState<Record<string, boolean>>({});
+  const [scopedOpenReplies, setScopedOpenReplies] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
   const [replyBusyIds, setReplyBusyIds] = useState<Record<string, boolean>>({});
-  const [replyErrors, setReplyErrors] = useState<Record<string, FormErrorState>>({});
+  const [scopedReplyErrors, setScopedReplyErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
 
   const [completeBusyIds, setCompleteBusyIds] = useState<Record<string, boolean>>({});
-  const [completeErrors, setCompleteErrors] = useState<Record<string, FormErrorState>>({});
+  const [scopedCompleteErrors, setScopedCompleteErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
 
   const [viewedBusyKeys, setViewedBusyKeys] = useState<Record<string, boolean>>({});
   const [pendingViewed, setPendingViewed] = useState<
@@ -99,10 +148,35 @@ export function App() {
   const [submitConflict, setSubmitConflict] = useState<SubmitConflictState | null>(null);
 
   const client = useMemo(() => (config ? new ReviewApiClient(config) : null), [config]);
+  const sessionRef = useRef<SessionInfo | null>(null);
+  const logoutErrorRef = useRef<FormErrorState | null>(null);
+  const preservedActorIdRef = useRef<number | null>(null);
   const reviewRevisionRef = useRef<number | null>(null);
   const viewedRevisionRef = useRef<number | null>(null);
   const initializedGenRef = useRef<string | null>(null);
   const fileAbortRef = useRef<AbortController | null>(null);
+  const contextEpochRef = useRef(0);
+  const epochControllerRef = useRef<AbortController>(new AbortController());
+  const refetchInFlightEpochRef = useRef<number | null>(null);
+  const refetchQueuedEpochRef = useRef<number | null>(null);
+
+  const updateSession = useCallback((nextSession: SessionInfo | null) => {
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+  }, []);
+
+  useEffect(() => {
+    sessionRef.current = session;
+    client?.setCsrfToken(session?.csrf_token ?? null);
+  }, [client, session]);
+
+  useEffect(() => {
+    logoutErrorRef.current = logoutError;
+  }, [logoutError]);
+
+  useEffect(() => {
+    preservedActorIdRef.current = preservedActorId;
+  }, [preservedActorId]);
 
   useEffect(() => {
     reviewRevisionRef.current = reviewVersion?.revision ?? null;
@@ -112,16 +186,75 @@ export function App() {
     viewedRevisionRef.current = viewedVersion?.revision ?? null;
   }, [viewedVersion]);
 
-  const resetCompareView = useCallback(() => {
+  const bumpContextEpoch = useCallback(() => {
+    fileAbortRef.current?.abort();
+    fileAbortRef.current = null;
+    epochControllerRef.current.abort();
+    const nextController = new AbortController();
+    epochControllerRef.current = nextController;
+    contextEpochRef.current += 1;
+    refetchInFlightEpochRef.current = null;
+    refetchQueuedEpochRef.current = null;
+    return {
+      epoch: contextEpochRef.current,
+      signal: nextController.signal,
+    };
+  }, []);
+
+  const isCurrentEpoch = useCallback((epoch: number, signal?: AbortSignal) => {
+    return contextEpochRef.current === epoch && !signal?.aborted;
+  }, []);
+
+  const clearProtectedPayloads = useCallback(() => {
     setComparison(null);
     setRetainedTarget(null);
     setReviewVersion(null);
     setViewedVersion(null);
-    setCompareError(null);
+    setFileContents({});
+    setFileLoading({});
+    setFileErrors({});
+    setSelectedSubmitIds(new Set());
     setSubmitConflict(null);
     setSubmitError(null);
+    setSubmitBusy(false);
+    setViewedBannerError(null);
+    setPendingViewed({});
+    setViewedBusyKeys({});
+    setCompareError(null);
+    setCompareLoading(false);
+    setActiveFileKey(null);
+    setSidebarOpen(false);
+    setAccessDenied(null);
+    setCreateBusyKeys({});
+    setEditBusyIds({});
+    setDeleteBusyIds({});
+    setReplyBusyIds({});
+    setCompleteBusyIds({});
+    setLiveState('offline');
     initializedGenRef.current = null;
+    reviewRevisionRef.current = null;
+    viewedRevisionRef.current = null;
   }, []);
+
+  const clearAllDrafts = useCallback(() => {
+    preservedActorIdRef.current = null;
+    setPreservedActorId(null);
+    setScopedDrafts({});
+    setScopedOpenFileComposers({});
+    setScopedLineComposers({});
+    setScopedOpenEdits({});
+    setScopedOpenReplies({});
+    setScopedCreateErrors({});
+    setScopedEditErrors({});
+    setScopedDeleteErrors({});
+    setScopedReplyErrors({});
+    setScopedCompleteErrors({});
+  }, []);
+
+  const resetCompareView = useCallback(() => {
+    bumpContextEpoch();
+    clearProtectedPayloads();
+  }, [bumpContextEpoch, clearProtectedPayloads]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -130,16 +263,11 @@ export function App() {
         search: window.location.search,
       };
       setLocationUrl(next);
-      if (config) {
-        const parsed = parseCompareRoute(next.pathname, next.search, config.public_base);
-        if (parsed.kind !== 'compare') {
-          resetCompareView();
-        }
-      }
+      resetCompareView();
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [config, resetCompareView]);
+  }, [resetCompareView]);
 
   // Load runtime config and current session on startup
   useEffect(() => {
@@ -153,7 +281,7 @@ export function App() {
         try {
           const loadedSession = await api.getSession();
           if (!active) return;
-          setSession(loadedSession);
+          updateSession(loadedSession);
           setAuthChecked(true);
         } catch (error) {
           if (!active) return;
@@ -180,7 +308,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [updateSession]);
 
   const route: AppRoute = useMemo(() => {
     if (!config) {
@@ -193,15 +321,11 @@ export function App() {
     (nextPath: string) => {
       const url = new URL(nextPath, window.location.origin);
       window.history.pushState(null, '', `${url.pathname}${url.search}`);
+      resetCompareView();
+      setAuthBanner(null);
       setLocationUrl({ pathname: url.pathname, search: url.search });
-      if (config) {
-        const parsed = parseCompareRoute(url.pathname, url.search, config.public_base);
-        if (parsed.kind !== 'compare') {
-          resetCompareView();
-        }
-      }
     },
-    [config, resetCompareView],
+    [resetCompareView],
   );
 
   const target: ReviewTarget | null = useMemo(() => {
@@ -209,6 +333,22 @@ export function App() {
   }, [comparison, retainedTarget, reviewVersion]);
 
   const generation = reviewVersion?.review.generation ?? null;
+
+  const reviewScopeKey = useMemo(
+    () => makeReviewScopeKey(session?.actor.github_user_id, target, generation),
+    [session, target, generation],
+  );
+
+  const compareScopeKey = useMemo(
+    () =>
+      makeCompareScopeKey(
+        session?.actor.github_user_id,
+        target,
+        generation,
+        comparison?.snapshot,
+      ),
+    [session, target, generation, comparison],
+  );
 
   const syncSelectionForNewReview = useCallback(
     (nextReview: ReviewVersion, actorId: number | null) => {
@@ -257,46 +397,73 @@ export function App() {
     [],
   );
 
-  const handleApiFailure = useCallback((error: unknown): FormErrorState => {
-    if (isApiError(error)) {
-      if (error.status === 401) {
-        setSession(null);
-        setAuthBanner({
-          code: error.code,
-          message:
-            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved.',
-        });
-      } else if (error.status === 403) {
-        setAuthBanner({ code: error.code, message: error.message });
+  const handleUnauthorized = useCallback(
+    (code: string, message: string) => {
+      const activeActorId = sessionRef.current?.actor.github_user_id ?? null;
+      if (activeActorId !== null) {
+        preservedActorIdRef.current = activeActorId;
+        setPreservedActorId(activeActorId);
       }
-      return { code: error.code, message: error.message };
-    }
-    return {
-      code: 'network_error',
-      message: error instanceof Error ? error.message : 'Request failed.',
-    };
-  }, []);
+      bumpContextEpoch();
+      clearProtectedPayloads();
+      client?.setCsrfToken(null);
+      updateSession(null);
+      setLogoutError(null);
+      setAuthBanner({ code, message });
+    },
+    [bumpContextEpoch, clearProtectedPayloads, client, updateSession],
+  );
+
+  const handleForbidden = useCallback(
+    (code: string, message: string) => {
+      bumpContextEpoch();
+      clearProtectedPayloads();
+      clearAllDrafts();
+      setAccessDenied({ code, message });
+      setAuthBanner({ code, message });
+    },
+    [bumpContextEpoch, clearProtectedPayloads, clearAllDrafts],
+  );
+
+  const handleApiFailure = useCallback(
+    (error: unknown): FormErrorState => {
+      if (isApiError(error)) {
+        if (error.status === 401) {
+          handleUnauthorized(
+            error.code,
+            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
+          );
+        } else if (error.status === 403) {
+          handleForbidden(error.code, error.message);
+        }
+        return { code: error.code, message: error.message };
+      }
+      return {
+        code: 'network_error',
+        message: error instanceof Error ? error.message : 'Request failed.',
+      };
+    },
+    [handleUnauthorized, handleForbidden],
+  );
 
   const loadComparison = useCallback(
-    async (params: CompareRouteParams, signal?: AbortSignal) => {
-      if (!client || !session) return;
-      client.setCsrfToken(session.csrf_token);
+    async (params: CompareRouteParams) => {
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || logoutErrorRef.current) return;
+
+      const capturedActorId = activeSession.actor.github_user_id;
+      const { epoch: capturedEpoch, signal: epochSignal } = bumpContextEpoch();
+      clearProtectedPayloads();
+      client.setCsrfToken(activeSession.csrf_token);
       setCompareLoading(true);
-      setCompareError(null);
-      setViewedBannerError(null);
-      setSubmitConflict(null);
-      setSubmitError(null);
-      setFileContents({});
-      setFileLoading({});
-      setFileErrors({});
-      fileAbortRef.current?.abort();
 
       try {
         if (params.snapshot) {
-          const verified = await client.reopenSnapshot(params.snapshot, signal);
-          if (signal?.aborted) return;
-          const openedReview = await client.openReview(verified.snapshot, signal);
-          if (signal?.aborted) return;
+          const verified = await client.reopenSnapshot(params.snapshot, epochSignal);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          const openedReview = await client.openReview(verified.snapshot, epochSignal);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (!isSameReviewTarget(openedReview.review.target, verified.target)) return;
 
           const syntheticComparison: Comparison = {
             snapshot: verified.snapshot,
@@ -317,45 +484,49 @@ export function App() {
           setComparison(syntheticComparison);
           setRetainedTarget(verified.target);
           setReviewVersion(openedReview);
-          syncSelectionForNewReview(openedReview, session.actor.github_user_id);
+          syncSelectionForNewReview(openedReview, capturedActorId);
 
           const viewed = await client.getViewed(
             verified.target,
             openedReview.review.generation,
-            signal,
+            epochSignal,
           );
-          if (!signal?.aborted) {
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (viewed.viewed.github_user_id === capturedActorId) {
             setViewedVersion(viewed);
           }
           return;
         }
 
-        const result = await client.compare(params, signal);
-        if (signal?.aborted) return;
+        const result = await client.compare(params, epochSignal);
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (result.review && !isSameReviewTarget(result.review.review.target, result.target)) {
+          return;
+        }
+
         setComparison(result);
         setRetainedTarget(result.target);
         if (result.review) {
           setReviewVersion(result.review);
-          syncSelectionForNewReview(result.review, session.actor.github_user_id);
+          syncSelectionForNewReview(result.review, capturedActorId);
           const viewed = await client.getViewed(
             result.target,
             result.review.review.generation,
-            signal,
+            epochSignal,
           );
-          if (!signal?.aborted) {
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (viewed.viewed.github_user_id === capturedActorId) {
             setViewedVersion(viewed);
           }
         }
       } catch (error) {
-        if (signal?.aborted) return;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setCompareError(formatted);
 
-        // If pinned code snapshot is unavailable (410) or stale (409), attempt retained review read!
-        if (
-          isApiError(error) &&
-          (error.status === 410 || error.status === 409)
-        ) {
+        // If pinned code snapshot is unavailable (410) or stale (409), attempt retained review read
+        if (isApiError(error) && (error.status === 410 || error.status === 409)) {
           let fallbackTarget: ReviewTarget | null = null;
           if (params.snapshot?.worktree) {
             fallbackTarget = {
@@ -365,9 +536,15 @@ export function App() {
               head_sha: params.snapshot.head_sha,
               fingerprint: params.snapshot.worktree.fingerprint,
             };
+          } else if (params.snapshot && /^[0-9a-f]{40}$/.test(params.snapshot.head_sha)) {
+            fallbackTarget = {
+              kind: params.snapshot.source === 'local' ? 'local_commit' : 'commit',
+              repo_id: params.snapshot.repo.id,
+              head_sha: params.snapshot.head_sha,
+            };
           } else if (params.repo_id && /^[0-9a-f]{40}$/.test(params.head)) {
             fallbackTarget = {
-              kind: 'commit',
+              kind: params.source === 'local' ? 'local_commit' : 'commit',
               repo_id: params.repo_id,
               head_sha: params.head,
             };
@@ -375,55 +552,85 @@ export function App() {
           if (fallbackTarget) {
             setRetainedTarget(fallbackTarget);
             try {
-              const retained = await client.getReview(fallbackTarget, signal);
-              if (signal?.aborted) return;
+              const retained = await client.getReview(fallbackTarget, epochSignal);
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (!isSameReviewTarget(retained.review.target, fallbackTarget)) return;
               setReviewVersion(retained);
-              syncSelectionForNewReview(retained, session.actor.github_user_id);
+              syncSelectionForNewReview(retained, capturedActorId);
               const viewed = await client.getViewed(
                 fallbackTarget,
                 retained.review.generation,
-                signal,
+                epochSignal,
               );
-              if (!signal?.aborted) {
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (viewed.viewed.github_user_id === capturedActorId) {
                 setViewedVersion(viewed);
               }
-            } catch {
-              // No retained review exists or access denied; compareError already shown
+            } catch (innerError) {
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (
+                isApiError(innerError) &&
+                (innerError.status === 401 || innerError.status === 403)
+              ) {
+                handleApiFailure(innerError);
+              }
             }
           }
         }
       } finally {
-        if (!signal?.aborted) {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
           setCompareLoading(false);
         }
       }
     },
-    [client, session, handleApiFailure, syncSelectionForNewReview],
+    [
+      client,
+      bumpContextEpoch,
+      clearProtectedPayloads,
+      isCurrentEpoch,
+      handleApiFailure,
+      syncSelectionForNewReview,
+    ],
   );
 
   // Trigger compare load when route is compare and session is active
+  const sessionActorId = session?.actor.github_user_id ?? null;
+  const hasLogoutError = logoutError !== null;
   useEffect(() => {
-    if (route.kind !== 'compare' || !client || !session) {
+    if (!config || !client || sessionActorId === null || hasLogoutError) {
+      return;
+    }
+    if (route.kind !== 'compare') {
+      bumpContextEpoch();
       return;
     }
 
-    const controller = new AbortController();
     const params = route.params;
     void (async () => {
       await Promise.resolve();
-      if (!controller.signal.aborted) {
-        await loadComparison(params, controller.signal);
+      if (sessionRef.current?.actor.github_user_id === sessionActorId && !logoutErrorRef.current) {
+        await loadComparison(params);
       }
     })();
-    return () => {
-      controller.abort();
-    };
-  }, [route, client, session, loadComparison]);
+  }, [
+    config,
+    client,
+    sessionActorId,
+    hasLogoutError,
+    route,
+    bumpContextEpoch,
+    loadComparison,
+  ]);
 
   const fetchSingleFile = useCallback(
-    async (snapshot: Snapshot, file: FileEntry, signal?: AbortSignal) => {
-      if (!client || !session) return;
+    async (snapshot: Snapshot, file: FileEntry, callerSignal?: AbortSignal) => {
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const { signal: combinedSignal, cleanup } = combineSignals(epochSignal, callerSignal);
       const key = fileKey(file);
+
       setFileLoading((prev) => ({ ...prev, [key]: true }));
       setFileErrors((prev) => {
         if (!prev[key]) return prev;
@@ -432,24 +639,26 @@ export function App() {
         return next;
       });
       try {
-        client.setCsrfToken(session.csrf_token);
-        const content = await client.getFile(snapshot, file, signal);
-        if (signal?.aborted) return;
+        client.setCsrfToken(activeSession.csrf_token);
+        const content = await client.getFile(snapshot, file, combinedSignal);
+        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
         setFileContents((prev) => ({ ...prev, [key]: content }));
       } catch (error) {
-        if (signal?.aborted) return;
+        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
         const formatted = handleApiFailure(error);
+        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
         setFileErrors((prev) => ({ ...prev, [key]: formatted }));
         if (isApiError(error) && (error.status === 409 || error.status === 410)) {
           setCompareError(formatted);
         }
       } finally {
-        if (!signal?.aborted) {
+        cleanup();
+        if (isCurrentEpoch(capturedEpoch, combinedSignal)) {
           setFileLoading((prev) => ({ ...prev, [key]: false }));
         }
       }
     },
-    [client, session, handleApiFailure],
+    [client, isCurrentEpoch, handleApiFailure],
   );
 
   // Bounded concurrent fetch for visible/uncollapsed files in the loaded comparison
@@ -481,67 +690,126 @@ export function App() {
 
     return () => {
       controller.abort();
+      if (fileAbortRef.current === controller) {
+        fileAbortRef.current = null;
+      }
     };
     // Intentionally run when comparison snapshot/files change
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [comparison, client, session]);
 
-  const refetchInFlightRef = useRef(false);
-  const refetchQueuedRef = useRef(false);
+  const refetchReviewAndViewed = useCallback(
+    async (overrides?: {
+      epoch?: number;
+      signal?: AbortSignal;
+      target?: ReviewTarget;
+      generation?: string;
+      actorId?: number;
+    }) => {
+      const activeSession = sessionRef.current;
+      const activeTarget = overrides?.target ?? target;
+      const activeGen = overrides?.generation ?? generation;
+      const activeActorId = overrides?.actorId ?? activeSession?.actor.github_user_id;
+      if (!client || !activeSession || !activeTarget || !activeGen || activeActorId === undefined) {
+        return;
+      }
 
-  const refetchReviewAndViewed = useCallback(async () => {
-    if (!client || !session || !target || !generation) {
-      return;
-    }
-    if (refetchInFlightRef.current) {
-      refetchQueuedRef.current = true;
-      return;
-    }
-    refetchInFlightRef.current = true;
-    try {
-      do {
-        refetchQueuedRef.current = false;
-        const [nextReview, nextViewed] = await Promise.all([
-          client.getReview(target),
-          client.getViewed(target, generation),
-        ]);
-        setReviewVersion(nextReview);
-        setViewedVersion(nextViewed);
-        syncSelectionForNewReview(nextReview, session.actor.github_user_id);
-      } while (refetchQueuedRef.current);
-    } catch (error) {
-      handleApiFailure(error);
-    } finally {
-      refetchInFlightRef.current = false;
-    }
-  }, [client, session, target, generation, handleApiFailure, syncSelectionForNewReview]);
+      const capturedEpoch = overrides?.epoch ?? contextEpochRef.current;
+      const epochSignal = overrides?.signal ?? epochControllerRef.current.signal;
+      if (!isCurrentEpoch(capturedEpoch, epochSignal)) {
+        return;
+      }
+
+      if (refetchInFlightEpochRef.current === capturedEpoch) {
+        refetchQueuedEpochRef.current = capturedEpoch;
+        return;
+      }
+
+      refetchInFlightEpochRef.current = capturedEpoch;
+      let currentGen = activeGen;
+      try {
+        do {
+          refetchQueuedEpochRef.current = null;
+          const [nextReview, initialViewed] = await Promise.all([
+            client.getReview(activeTarget, epochSignal),
+            client.getViewed(activeTarget, currentGen, epochSignal),
+          ]);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
+
+          let nextViewed = initialViewed;
+          if (nextReview.review.generation !== currentGen) {
+            currentGen = nextReview.review.generation;
+            nextViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          }
+          if (nextViewed.viewed.github_user_id !== activeActorId) return;
+
+          setReviewVersion(nextReview);
+          setViewedVersion(nextViewed);
+          syncSelectionForNewReview(nextReview, activeActorId);
+        } while (
+          refetchQueuedEpochRef.current === capturedEpoch &&
+          isCurrentEpoch(capturedEpoch, epochSignal)
+        );
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        handleApiFailure(error);
+      } finally {
+        if (refetchInFlightEpochRef.current === capturedEpoch) {
+          refetchInFlightEpochRef.current = null;
+        }
+        if (refetchQueuedEpochRef.current === capturedEpoch) {
+          refetchQueuedEpochRef.current = null;
+        }
+      }
+    },
+    [client, target, generation, isCurrentEpoch, handleApiFailure, syncSelectionForNewReview],
+  );
 
   // Authenticated SSE invalidation stream with reconnect & tab-resume authoritative reread
   useEffect(() => {
-    if (!client || !session || !target || !generation) {
+    if (!client || !session || !target || !generation || logoutError || accessDenied) {
       return;
     }
+
+    const capturedEpoch = contextEpochRef.current;
+    const epochSignal = epochControllerRef.current.signal;
+    const capturedTarget = target;
+    const capturedGen = generation;
+    const capturedActorId = session.actor.github_user_id;
 
     let closed = false;
     let currentSource: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
 
+    const triggerRefetch = () => {
+      if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+      void refetchReviewAndViewed({
+        epoch: capturedEpoch,
+        signal: epochSignal,
+        target: capturedTarget,
+        generation: capturedGen,
+        actorId: capturedActorId,
+      });
+    };
+
     const connect = () => {
-      if (closed) return;
+      if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
       setLiveState(attempt === 0 ? 'connecting' : 'reconnecting');
-      const url = client.eventsUrl(target, generation);
+      const url = client.eventsUrl(capturedTarget, capturedGen);
       const source = new EventSource(url, { withCredentials: true });
       currentSource = source;
 
       source.onopen = () => {
-        if (closed) return;
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
         attempt = 0;
         setLiveState('live');
       };
 
       source.addEventListener('invalidate', (rawEvent: MessageEvent<string>) => {
-        if (closed) return;
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
         try {
           const payload = JSON.parse(rawEvent.data) as InvalidateEvent;
           if (payload.reason === 'initial') {
@@ -549,13 +817,13 @@ export function App() {
               payload.review_revision !== reviewRevisionRef.current ||
               payload.viewed_revision !== viewedRevisionRef.current
             ) {
-              void refetchReviewAndViewed();
+              triggerRefetch();
             }
             return;
           }
-          void refetchReviewAndViewed();
+          triggerRefetch();
         } catch {
-          void refetchReviewAndViewed();
+          triggerRefetch();
         }
       });
 
@@ -564,29 +832,53 @@ export function App() {
         if (currentSource === source) {
           currentSource = null;
         }
-        if (closed) return;
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
         setLiveState('reconnecting');
         const delayMs = Math.min(10_000, 1000 * 2 ** Math.min(attempt, 3));
         attempt += 1;
         reconnectTimer = window.setTimeout(async () => {
-          if (closed) return;
+          if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
           try {
-            const activeSession = await client.getSession();
+            const activeSession = await client.getSession(epochSignal);
+            if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
             if (!activeSession) {
-              setSession(null);
-              setLiveState('offline');
+              handleUnauthorized(
+                'authentication_required',
+                'Your GitHub session expired. Sign in again — unsaved editor text is preserved for this account.',
+              );
+              return;
+            }
+            if (activeSession.actor.github_user_id !== capturedActorId) {
+              bumpContextEpoch();
+              clearProtectedPayloads();
+              clearAllDrafts();
+              client.setCsrfToken(activeSession.csrf_token);
+              updateSession(activeSession);
               setAuthBanner({
-                code: 'authentication_required',
+                code: 'session_changed',
                 message:
-                  'Your GitHub session expired. Sign in again — unsaved editor text is preserved.',
+                  'Signed-in GitHub account changed; cleared previous session state and drafts.',
               });
               return;
             }
-            await refetchReviewAndViewed();
+            if (activeSession.csrf_token !== sessionRef.current?.csrf_token) {
+              sessionRef.current = activeSession;
+              client.setCsrfToken(activeSession.csrf_token);
+            }
+            await refetchReviewAndViewed({
+              epoch: capturedEpoch,
+              signal: epochSignal,
+              target: capturedTarget,
+              generation: capturedGen,
+              actorId: capturedActorId,
+            });
           } catch (error) {
+            if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
             handleApiFailure(error);
           }
-          connect();
+          if (!closed && isCurrentEpoch(capturedEpoch, epochSignal)) {
+            connect();
+          }
         }, delayMs);
       };
     };
@@ -594,8 +886,8 @@ export function App() {
     connect();
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !closed) {
-        void refetchReviewAndViewed();
+      if (document.visibilityState === 'visible') {
+        triggerRefetch();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -608,27 +900,89 @@ export function App() {
       currentSource?.close();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [client, session, target, generation, refetchReviewAndViewed, handleApiFailure]);
+  }, [
+    client,
+    session,
+    target,
+    generation,
+    logoutError,
+    accessDenied,
+    isCurrentEpoch,
+    refetchReviewAndViewed,
+    handleUnauthorized,
+    handleApiFailure,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    clearAllDrafts,
+    updateSession,
+  ]);
 
   const handleLogout = useCallback(async () => {
-    if (!client) return;
+    if (!client || logoutBusy) return;
+    bumpContextEpoch();
+    clearProtectedPayloads();
+    clearAllDrafts();
+    setAuthBanner(null);
+    setLogoutError(null);
+    setLogoutBusy(true);
+    client.setCsrfToken(sessionRef.current?.csrf_token ?? null);
+
     try {
       await client.logout();
-    } catch {
-      // Clear local session state regardless
+      updateSession(null);
+      setLogoutError(null);
+      setAuthBanner(null);
+    } catch (error) {
+      if (isApiError(error) && error.status === 401) {
+        client.setCsrfToken(null);
+        updateSession(null);
+        setLogoutError(null);
+        setAuthBanner(null);
+      } else {
+        const formatted: FormErrorState = isApiError(error)
+          ? { code: error.code, message: error.message }
+          : {
+              code: 'logout_failed',
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Failed to revoke session on server.',
+            };
+        setLogoutError(formatted);
+        setAuthBanner({
+          code: formatted.code,
+          message: `Sign-out failed: ${formatted.message}. Protected review data has been cleared from view; retry sign-out to revoke your server session.`,
+        });
+      }
+    } finally {
+      setLogoutBusy(false);
     }
-    setSession(null);
-    setLiveState('offline');
-  }, [client]);
+  }, [
+    client,
+    logoutBusy,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    clearAllDrafts,
+    updateSession,
+  ]);
 
   const handleResumeSession = useCallback(async () => {
     if (!client) return;
     try {
       const fresh = await client.getSession();
       if (fresh) {
-        setSession(fresh);
+        const priorActorId =
+          preservedActorIdRef.current ?? sessionRef.current?.actor.github_user_id ?? null;
+        if (priorActorId !== null && priorActorId !== fresh.actor.github_user_id) {
+          clearAllDrafts();
+        } else {
+          preservedActorIdRef.current = null;
+          setPreservedActorId(null);
+        }
+        setLogoutError(null);
+        setAccessDenied(null);
         setAuthBanner(null);
-        await refetchReviewAndViewed();
+        updateSession(fresh);
       } else {
         setAuthBanner({
           code: 'authentication_required',
@@ -638,33 +992,123 @@ export function App() {
     } catch (error) {
       handleApiFailure(error);
     }
-  }, [client, refetchReviewAndViewed, handleApiFailure]);
+  }, [client, clearAllDrafts, updateSession, handleApiFailure]);
 
-  const handleChangeDraft = useCallback((key: string, value: string) => {
-    setDrafts((prev) => ({ ...prev, [key]: value }));
-  }, []);
+  const drafts = useMemo(
+    () => ({
+      ...(reviewScopeKey ? scopedDrafts[reviewScopeKey] : undefined),
+      ...(compareScopeKey ? scopedDrafts[compareScopeKey] : undefined),
+    }),
+    [reviewScopeKey, compareScopeKey, scopedDrafts],
+  );
+
+  const openFileComposers = useMemo(
+    () => (compareScopeKey ? (scopedOpenFileComposers[compareScopeKey] ?? {}) : {}),
+    [compareScopeKey, scopedOpenFileComposers],
+  );
+
+  const activeLineComposer = useMemo(
+    () => (compareScopeKey ? (scopedLineComposers[compareScopeKey] ?? null) : null),
+    [compareScopeKey, scopedLineComposers],
+  );
+
+  const createErrors = useMemo(
+    () => (compareScopeKey ? (scopedCreateErrors[compareScopeKey] ?? {}) : {}),
+    [compareScopeKey, scopedCreateErrors],
+  );
+
+  const openEdits = useMemo(
+    () => (reviewScopeKey ? (scopedOpenEdits[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedOpenEdits],
+  );
+
+  const editErrors = useMemo(
+    () => (reviewScopeKey ? (scopedEditErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedEditErrors],
+  );
+
+  const deleteErrors = useMemo(
+    () => (reviewScopeKey ? (scopedDeleteErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedDeleteErrors],
+  );
+
+  const openReplies = useMemo(
+    () => (reviewScopeKey ? (scopedOpenReplies[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedOpenReplies],
+  );
+
+  const replyErrors = useMemo(
+    () => (reviewScopeKey ? (scopedReplyErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedReplyErrors],
+  );
+
+  const completeErrors = useMemo(
+    () => (reviewScopeKey ? (scopedCompleteErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedCompleteErrors],
+  );
+
+  const handleChangeDraft = useCallback(
+    (key: string, value: string) => {
+      const targetScope =
+        key.startsWith('edit:') || key.startsWith('reply:')
+          ? reviewScopeKey
+          : compareScopeKey;
+      if (!targetScope) return;
+      setScopedDrafts((prev) => ({
+        ...prev,
+        [targetScope]: {
+          ...prev[targetScope],
+          [key]: value,
+        },
+      }));
+    },
+    [reviewScopeKey, compareScopeKey],
+  );
 
   const handleCreateComment = useCallback(
     async (file: FileEntry, lines: LineSelection | null, draftKey: string) => {
-      if (!client || !session || !comparison || !target || !generation) return;
-      const body = drafts[draftKey] ?? '';
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !comparison ||
+        !target ||
+        !generation ||
+        !compareScopeKey
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedScope = compareScopeKey;
+      const body = scopedDrafts[capturedScope]?.[draftKey] ?? '';
       if (!body.trim()) return;
 
       setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: true }));
-      setCreateErrors((prev) => {
-        const next = { ...prev };
-        delete next[draftKey];
-        return next;
+      setScopedCreateErrors((prev) => {
+        const scopeBucket = prev[capturedScope];
+        if (!scopeBucket?.[draftKey]) return prev;
+        const nextBucket = { ...scopeBucket };
+        delete nextBucket[draftKey];
+        return { ...prev, [capturedScope]: nextBucket };
       });
       try {
         const beforeIds = new Set(reviewVersion?.review.comments.map((c) => c.id) ?? []);
-        const nextReview = await client.createComment(target, {
-          generation,
-          body,
-          snapshot: comparison.snapshot,
-          file,
-          lines,
-        });
+        const nextReview = await client.createComment(
+          capturedTarget,
+          {
+            generation,
+            body,
+            snapshot: comparison.snapshot,
+            file,
+            lines,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         const created = nextReview.review.comments.find((c) => !beforeIds.has(c.id));
         setReviewVersion(nextReview);
         setSelectedSubmitIds((prev) => {
@@ -674,290 +1118,616 @@ export function App() {
           }
           return next;
         });
-        setDrafts((prev) => {
-          const next = { ...prev };
-          delete next[draftKey];
-          return next;
+        setScopedDrafts((prev) => {
+          const scopeBucket = prev[capturedScope];
+          if (!scopeBucket || !(draftKey in scopeBucket)) return prev;
+          const nextBucket = { ...scopeBucket };
+          delete nextBucket[draftKey];
+          return { ...prev, [capturedScope]: nextBucket };
         });
         if (lines === null) {
           const fk = fileKey(file);
-          setOpenFileComposers((prev) => ({ ...prev, [fk]: false }));
+          setScopedOpenFileComposers((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [fk]: false,
+            },
+          }));
         } else {
-          setActiveLineComposer(null);
+          setScopedLineComposers((prev) => ({ ...prev, [capturedScope]: null }));
         }
         setSubmitConflict(null);
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
-        setCreateErrors((prev) => ({ ...prev, [draftKey]: formatted }));
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedCreateErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [draftKey]: formatted,
+          },
+        }));
         if (isApiError(error) && (error.status === 409 || error.status === 410)) {
           setCompareError(formatted);
         }
       } finally {
-        setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: false }));
+        }
       }
     },
-    [client, session, comparison, target, generation, drafts, reviewVersion, handleApiFailure],
+    [
+      client,
+      comparison,
+      target,
+      generation,
+      compareScopeKey,
+      scopedDrafts,
+      reviewVersion,
+      isCurrentEpoch,
+      handleApiFailure,
+    ],
   );
 
-  const handleOpenEdit = useCallback((comment: ReviewComment) => {
-    setDrafts((prev) => ({
-      ...prev,
-      [`edit:${comment.id}`]: prev[`edit:${comment.id}`] ?? comment.body,
-    }));
-    setOpenEdits((prev) => ({ ...prev, [comment.id]: true }));
-    setEditErrors((prev) => {
-      const next = { ...prev };
-      delete next[comment.id];
-      return next;
-    });
-  }, []);
+  const handleOpenEdit = useCallback(
+    (comment: ReviewComment) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      const key = `edit:${comment.id}`;
+      setScopedDrafts((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [key]: prev[scope]?.[key] ?? comment.body,
+        },
+      }));
+      setScopedOpenEdits((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [comment.id]: true,
+        },
+      }));
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
+  );
 
   const handleSaveEdit = useCallback(
     async (comment: ReviewComment) => {
-      if (!client || !session || !target || !generation) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
       const key = `edit:${comment.id}`;
-      const body = drafts[key] ?? comment.body;
+      const body = scopedDrafts[capturedScope]?.[key] ?? comment.body;
+
       setEditBusyIds((prev) => ({ ...prev, [comment.id]: true }));
-      setEditErrors((prev) => {
-        const next = { ...prev };
-        delete next[comment.id];
-        return next;
+      setScopedEditErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
       });
       try {
-        const nextReview = await client.editComment(target, comment.id, {
-          generation,
-          content_version: comment.content_version,
-          body,
-        });
+        const nextReview = await client.editComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            content_version: comment.content_version,
+            body,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         setReviewVersion(nextReview);
-        syncSelectionForNewReview(nextReview, session.actor.github_user_id);
-        setOpenEdits((prev) => ({ ...prev, [comment.id]: false }));
-        setDrafts((prev) => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
+        syncSelectionForNewReview(nextReview, capturedActorId);
+        setScopedOpenEdits((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: false,
+          },
+        }));
+        setScopedDrafts((prev) => {
+          const bucket = prev[capturedScope];
+          if (!bucket || !(key in bucket)) return prev;
+          const nextBucket = { ...bucket };
+          delete nextBucket[key];
+          return { ...prev, [capturedScope]: nextBucket };
         });
         setSubmitConflict(null);
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
-        setEditErrors((prev) => ({ ...prev, [comment.id]: formatted }));
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedEditErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
         if (isApiError(error) && error.status === 409) {
-          void refetchReviewAndViewed();
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
         }
       } finally {
-        setEditBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setEditBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
       }
     },
-    [client, session, target, generation, drafts, handleApiFailure, syncSelectionForNewReview, refetchReviewAndViewed],
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      scopedDrafts,
+      isCurrentEpoch,
+      handleApiFailure,
+      syncSelectionForNewReview,
+      refetchReviewAndViewed,
+    ],
   );
 
-  const handleCancelEdit = useCallback((commentId: string) => {
-    setOpenEdits((prev) => ({ ...prev, [commentId]: false }));
-    setEditErrors((prev) => {
-      const next = { ...prev };
-      delete next[commentId];
-      return next;
-    });
-    setDrafts((prev) => {
-      const next = { ...prev };
-      delete next[`edit:${commentId}`];
-      return next;
-    });
-  }, []);
+  const handleCancelEdit = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenEdits((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: false,
+        },
+      }));
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+      setScopedDrafts((prev) => {
+        const bucket = prev[scope];
+        const key = `edit:${commentId}`;
+        if (!bucket || !(key in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[key];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
+  );
 
   const handleDeleteComment = useCallback(
     async (comment: ReviewComment) => {
-      if (!client || !session || !target || !generation) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+
       setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: true }));
-      setDeleteErrors((prev) => {
-        const next = { ...prev };
-        delete next[comment.id];
-        return next;
+      setScopedDeleteErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
       });
       try {
-        const nextReview = await client.deleteComment(target, comment.id, {
-          generation,
-          content_version: comment.content_version,
-        });
+        const nextReview = await client.deleteComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            content_version: comment.content_version,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         setReviewVersion(nextReview);
-        syncSelectionForNewReview(nextReview, session.actor.github_user_id);
+        syncSelectionForNewReview(nextReview, capturedActorId);
         setSubmitConflict(null);
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
-        setDeleteErrors((prev) => ({ ...prev, [comment.id]: formatted }));
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedDeleteErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
         if (isApiError(error) && error.status === 409) {
-          void refetchReviewAndViewed();
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
         }
       } finally {
-        setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
       }
     },
-    [client, session, target, generation, handleApiFailure, syncSelectionForNewReview, refetchReviewAndViewed],
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      isCurrentEpoch,
+      handleApiFailure,
+      syncSelectionForNewReview,
+      refetchReviewAndViewed,
+    ],
   );
 
-  const handleOpenReply = useCallback((commentId: string) => {
-    setOpenReplies((prev) => ({ ...prev, [commentId]: true }));
-    setReplyErrors((prev) => {
-      const next = { ...prev };
-      delete next[commentId];
-      return next;
-    });
-  }, []);
+  const handleOpenReply = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenReplies((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: true,
+        },
+      }));
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
+  );
 
   const handleSubmitReply = useCallback(
     async (comment: ReviewComment) => {
-      if (!client || !session || !target || !generation) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
       const key = `reply:${comment.id}`;
-      const body = drafts[key] ?? '';
+      const body = scopedDrafts[capturedScope]?.[key] ?? '';
       if (!body.trim()) return;
+
       setReplyBusyIds((prev) => ({ ...prev, [comment.id]: true }));
-      setReplyErrors((prev) => {
-        const next = { ...prev };
-        delete next[comment.id];
-        return next;
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
       });
       try {
-        const nextReview = await client.replyComment(target, comment.id, {
-          generation,
-          version: comment.version,
-          body,
-        });
+        const nextReview = await client.replyComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            version: comment.version,
+            body,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         setReviewVersion(nextReview);
-        setOpenReplies((prev) => ({ ...prev, [comment.id]: false }));
-        setDrafts((prev) => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
+        setScopedOpenReplies((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: false,
+          },
+        }));
+        setScopedDrafts((prev) => {
+          const bucket = prev[capturedScope];
+          if (!bucket || !(key in bucket)) return prev;
+          const nextBucket = { ...bucket };
+          delete nextBucket[key];
+          return { ...prev, [capturedScope]: nextBucket };
         });
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
-        setReplyErrors((prev) => ({ ...prev, [comment.id]: formatted }));
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedReplyErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
         if (isApiError(error) && error.status === 409) {
-          void refetchReviewAndViewed();
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
         }
       } finally {
-        setReplyBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setReplyBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
       }
     },
-    [client, session, target, generation, drafts, handleApiFailure, refetchReviewAndViewed],
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      scopedDrafts,
+      isCurrentEpoch,
+      handleApiFailure,
+      refetchReviewAndViewed,
+    ],
   );
 
-  const handleCancelReply = useCallback((commentId: string) => {
-    setOpenReplies((prev) => ({ ...prev, [commentId]: false }));
-    setReplyErrors((prev) => {
-      const next = { ...prev };
-      delete next[commentId];
-      return next;
-    });
-    setDrafts((prev) => {
-      const next = { ...prev };
-      delete next[`reply:${commentId}`];
-      return next;
-    });
-  }, []);
+  const handleCancelReply = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenReplies((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: false,
+        },
+      }));
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+      setScopedDrafts((prev) => {
+        const bucket = prev[scope];
+        const key = `reply:${commentId}`;
+        if (!bucket || !(key in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[key];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
+  );
 
   const handleToggleComplete = useCallback(
     async (comment: ReviewComment) => {
-      if (!client || !session || !target || !generation) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !generation || !reviewScopeKey) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+
       setCompleteBusyIds((prev) => ({ ...prev, [comment.id]: true }));
-      setCompleteErrors((prev) => {
-        const next = { ...prev };
-        delete next[comment.id];
-        return next;
+      setScopedCompleteErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
       });
       try {
-        const nextReview = await client.setCompleted(target, comment.id, {
-          generation,
-          version: comment.version,
-          completed: !comment.completed,
-        });
+        const nextReview = await client.setCompleted(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            version: comment.version,
+            completed: !comment.completed,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         setReviewVersion(nextReview);
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
-        setCompleteErrors((prev) => ({ ...prev, [comment.id]: formatted }));
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedCompleteErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
         if (isApiError(error) && error.status === 409) {
-          void refetchReviewAndViewed();
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
         }
       } finally {
-        setCompleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setCompleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
       }
     },
-    [client, session, target, generation, handleApiFailure, refetchReviewAndViewed],
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      isCurrentEpoch,
+      handleApiFailure,
+      refetchReviewAndViewed,
+    ],
   );
 
   const handleSubmitReview = useCallback(
     async (confirmConflictRevision?: number) => {
-      if (!client || !session || !target || !reviewVersion) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !reviewVersion) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
       const expectedRevision = confirmConflictRevision ?? reviewVersion.revision;
       const selected = normalizeSelection(
         reviewVersion.review.comments,
-        session.actor,
+        activeSession.actor,
         selectedSubmitIds,
       );
+
       setSubmitBusy(true);
       setSubmitError(null);
       try {
-        const nextReview = await client.submitReview(target, {
-          generation: reviewVersion.review.generation,
-          expected_revision: expectedRevision,
-          selected,
-        });
+        const nextReview = await client.submitReview(
+          capturedTarget,
+          {
+            generation: reviewVersion.review.generation,
+            expected_revision: expectedRevision,
+            selected,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
         setReviewVersion(nextReview);
         setSubmitConflict(null);
-        syncSelectionForNewReview(nextReview, session.actor.github_user_id);
+        syncSelectionForNewReview(nextReview, capturedActorId);
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error);
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (isApiError(error) && error.status === 409) {
           // Never auto-replace stale Submit selection: refetch fresh revision & require reconfirm
           try {
-            const fresh = await client.getReview(target);
+            const fresh = await client.getReview(capturedTarget, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (!isSameReviewTarget(fresh.review.target, capturedTarget)) return;
             setReviewVersion(fresh);
             setSubmitConflict({
               staleRevision: expectedRevision,
               refreshedRevision: fresh.revision,
               message: formatted.message,
             });
-          } catch {
-            setSubmitError(formatted);
+          } catch (innerError) {
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            const innerFormatted = handleApiFailure(innerError);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            setSubmitError(innerFormatted);
           }
         } else {
           setSubmitError(formatted);
         }
       } finally {
-        setSubmitBusy(false);
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setSubmitBusy(false);
+        }
       }
     },
-    [client, session, target, reviewVersion, selectedSubmitIds, handleApiFailure, syncSelectionForNewReview],
+    [
+      client,
+      target,
+      reviewVersion,
+      selectedSubmitIds,
+      isCurrentEpoch,
+      handleApiFailure,
+      syncSelectionForNewReview,
+    ],
   );
 
   const updateViewedState = useCallback(
     async (file: FileEntry, viewed: boolean, collapsed: boolean) => {
-      if (!client || !session || !comparison || !target || !generation) return;
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !comparison || !target || !generation) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedGen = generation;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedSnapshot = comparison.snapshot;
       const key = fileKey(file);
+
       setViewedBusyKeys((prev) => ({ ...prev, [key]: true }));
       setPendingViewed((prev) => ({ ...prev, [key]: { viewed, collapsed } }));
       setViewedBannerError(null);
       try {
         const expectedRevision = viewedVersion?.revision ?? 0;
         const payload = buildViewedFilePayload(
-          comparison.snapshot,
+          capturedSnapshot,
           file,
           viewed,
           collapsed,
         );
-        const nextViewed = await client.putViewed(target, {
-          generation,
-          expected_revision: expectedRevision,
-          file: payload,
-        });
+        const nextViewed = await client.putViewed(
+          capturedTarget,
+          {
+            generation: capturedGen,
+            expected_revision: expectedRevision,
+            file: payload,
+          },
+          epochSignal,
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (nextViewed.viewed.github_user_id !== capturedActorId) return;
+
         setViewedVersion(nextViewed);
         if (!collapsed && !fileContents[key]) {
-          void fetchSingleFile(comparison.snapshot, file);
+          void fetchSingleFile(capturedSnapshot, file);
         }
       } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (isApiError(error) && error.status === 409) {
           try {
-            const freshViewed = await client.getViewed(target, generation);
+            const freshViewed = await client.getViewed(
+              capturedTarget,
+              capturedGen,
+              epochSignal,
+            );
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (freshViewed.viewed.github_user_id !== capturedActorId) return;
             setViewedVersion(freshViewed);
             setViewedBannerError({
               code: 'review_conflict',
@@ -965,21 +1735,38 @@ export function App() {
                 'Viewed state was updated from another device; refreshed latest viewed state.',
             });
           } catch (innerError) {
-            setViewedBannerError(handleApiFailure(innerError));
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            const formatted = handleApiFailure(innerError);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            setViewedBannerError(formatted);
           }
         } else {
-          setViewedBannerError(handleApiFailure(error));
+          const formatted = handleApiFailure(error);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          setViewedBannerError(formatted);
         }
       } finally {
-        setPendingViewed((prev) => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
-        setViewedBusyKeys((prev) => ({ ...prev, [key]: false }));
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setPendingViewed((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          setViewedBusyKeys((prev) => ({ ...prev, [key]: false }));
+        }
       }
     },
-    [client, session, comparison, target, generation, viewedVersion, fileContents, fetchSingleFile, handleApiFailure],
+    [
+      client,
+      comparison,
+      target,
+      generation,
+      viewedVersion,
+      fileContents,
+      isCurrentEpoch,
+      fetchSingleFile,
+      handleApiFailure,
+    ],
   );
 
   const commentCountsByFile = useMemo(() => {
@@ -1012,8 +1799,10 @@ export function App() {
   }, [client, config, locationUrl]);
 
   const hasUnsavedDrafts = useMemo(() => {
-    return Object.values(drafts).some((text) => text.trim().length > 0);
-  }, [drafts]);
+    return Object.values(scopedDrafts).some((bucket) =>
+      Object.values(bucket).some((text) => text.trim().length > 0),
+    );
+  }, [scopedDrafts]);
 
   if (configError) {
     return (
@@ -1040,18 +1829,26 @@ export function App() {
     );
   }
 
-  const showUnauthenticatedScreen =
-    !session && !comparison && !reviewVersion && !hasUnsavedDrafts;
+  const showUnauthenticatedScreen = !session;
+  const visibleComparison =
+    session && !logoutError && !accessDenied ? comparison : null;
+  const visibleTarget = session && !logoutError && !accessDenied ? target : null;
+  const visibleReviewVersion =
+    session && !logoutError && !accessDenied ? reviewVersion : null;
+  const visibleViewedVersion =
+    session && !logoutError && !accessDenied ? viewedVersion : null;
 
   const effectiveLiveState: LiveConnectionState =
-    !client || !session || !target || !generation ? 'offline' : liveState;
+    !client || !session || !visibleTarget || !generation || logoutError || accessDenied
+      ? 'offline'
+      : liveState;
 
   return (
     <div className="rv-shell">
       <HeaderBar
         actor={session?.actor ?? null}
-        comparison={comparison}
-        target={target}
+        comparison={visibleComparison}
+        target={visibleTarget}
         diffStyle={diffStyle}
         onDiffStyleChange={setDiffStyle}
         liveState={effectiveLiveState}
@@ -1059,11 +1856,12 @@ export function App() {
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         onNavigateHome={() => navigateTo(config.public_base)}
         onLogout={() => void handleLogout()}
+        logoutBusy={logoutBusy}
         loginHref={loginHref}
         onCopyPermalink={
-          comparison
+          visibleComparison
             ? () => {
-                void navigator.clipboard?.writeText(comparison.url);
+                void navigator.clipboard?.writeText(visibleComparison.url);
               }
             : null
         }
@@ -1075,6 +1873,16 @@ export function App() {
             <strong>{authBanner.code}:</strong> {authBanner.message}
           </div>
           <div className="rv-banner-actions">
+            {logoutError && (
+              <button
+                type="button"
+                className="rv-btn rv-btn-primary rv-btn-sm"
+                disabled={logoutBusy}
+                onClick={() => void handleLogout()}
+              >
+                {logoutBusy ? 'Signing out…' : 'Retry sign out'}
+              </button>
+            )}
             {!session && loginHref && (
               <>
                 <a
@@ -1085,7 +1893,7 @@ export function App() {
                 >
                   Sign in with GitHub
                 </a>
-                {hasUnsavedDrafts && (
+                {(hasUnsavedDrafts || authBanner.code === 'authentication_required') && (
                   <button
                     type="button"
                     className="rv-btn rv-btn-secondary rv-btn-sm"
@@ -1107,7 +1915,7 @@ export function App() {
         </div>
       )}
 
-      {viewedBannerError && (
+      {viewedBannerError && session && !logoutError && !accessDenied && (
         <div className="rv-banner rv-banner-warn" role="alert">
           <div className="rv-banner-body">{viewedBannerError.message}</div>
           <button
@@ -1139,6 +1947,58 @@ export function App() {
             )}
           </section>
         </main>
+      ) : logoutError ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Sign-out incomplete</h1>
+            <p>
+              Server session revocation failed ({logoutError.code}: {logoutError.message}).
+              Protected review data has been cleared from this view; retry sign-out to revoke
+              your server session.
+            </p>
+            <div className="rv-form-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-primary"
+                disabled={logoutBusy}
+                onClick={() => void handleLogout()}
+              >
+                {logoutBusy ? 'Signing out…' : 'Retry sign out'}
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : accessDenied ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Access denied</h1>
+            <p>
+              <strong>{accessDenied.code}:</strong> {accessDenied.message}
+            </p>
+            <div className="rv-form-actions">
+              {route.kind === 'compare' && (
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  onClick={() => {
+                    setAccessDenied(null);
+                    setAuthBanner(null);
+                    void loadComparison(route.params);
+                  }}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className="rv-btn rv-btn-secondary"
+                onClick={() => navigateTo(config.public_base)}
+              >
+                Back to review home
+              </button>
+            </div>
+          </section>
+        </main>
       ) : route.kind === 'home' ? (
         <LandingPage publicBase={config.public_base} onNavigate={navigateTo} />
       ) : route.kind === 'invalid' ? (
@@ -1159,11 +2019,12 @@ export function App() {
         </main>
       ) : (
         <div className="rv-main-layout">
-          {comparison && (
+          {visibleComparison && (
             <FileTree
-              files={comparison.files}
-              snapshot={comparison.snapshot}
-              viewedState={viewedVersion?.viewed ?? null}
+              key={`tree:${compareScopeKey ?? 'none'}`}
+              files={visibleComparison.files}
+              snapshot={visibleComparison.snapshot}
+              viewedState={visibleViewedVersion?.viewed ?? null}
               pendingViewed={pendingViewed}
               commentCounts={commentCountsByFile}
               activeFileKey={activeFileKey}
@@ -1174,7 +2035,7 @@ export function App() {
           )}
 
           <main className="rv-content-column">
-            {compareLoading && !comparison && !reviewVersion && (
+            {compareLoading && !visibleComparison && !visibleReviewVersion && (
               <div className="rv-loading-panel" role="status">
                 Loading comparison and review state...
               </div>
@@ -1201,16 +2062,17 @@ export function App() {
               </div>
             )}
 
-            {reviewVersion && (
+            {visibleReviewVersion && (
               <SubmitBar
-                review={reviewVersion.review}
-                reviewRevision={reviewVersion.revision}
-                target={target}
-                actor={session?.actor ?? null}
+                key={`submit:${reviewScopeKey ?? 'none'}`}
+                review={visibleReviewVersion.review}
+                reviewRevision={visibleReviewVersion.revision}
+                target={visibleTarget}
+                actor={session.actor}
                 selectedIds={selectedSubmitIds}
                 onSelectAllMine={() => {
-                  const ownIds = reviewVersion.review.comments
-                    .filter((c) => isOwnComment(c, session?.actor ?? null))
+                  const ownIds = visibleReviewVersion.review.comments
+                    .filter((c) => isOwnComment(c, session.actor))
                     .map((c) => c.id);
                   setSelectedSubmitIds(new Set(ownIds));
                 }}
@@ -1223,22 +2085,23 @@ export function App() {
               />
             )}
 
-            {(comparison || reviewVersion) && (
+            {(visibleComparison || visibleReviewVersion) && (
               <DiffWorkspace
-                snapshot={comparison?.snapshot ?? null}
-                files={comparison?.files ?? []}
+                key={`workspace:${compareScopeKey ?? reviewScopeKey ?? 'none'}`}
+                snapshot={visibleComparison?.snapshot ?? null}
+                files={visibleComparison?.files ?? []}
                 fileContents={fileContents}
                 fileLoading={fileLoading}
                 fileErrors={fileErrors}
                 onRetryFile={(file) => {
-                  if (comparison) {
-                    void fetchSingleFile(comparison.snapshot, file);
+                  if (visibleComparison) {
+                    void fetchSingleFile(visibleComparison.snapshot, file);
                   }
                 }}
-                review={reviewVersion?.review ?? null}
-                actor={session?.actor ?? null}
+                review={visibleReviewVersion?.review ?? null}
+                actor={session.actor}
                 publicBase={config.public_base}
-                viewedState={viewedVersion?.viewed ?? null}
+                viewedState={visibleViewedVersion?.viewed ?? null}
                 pendingViewed={pendingViewed}
                 viewedBusyKeys={viewedBusyKeys}
                 diffStyle={diffStyle}
@@ -1260,20 +2123,47 @@ export function App() {
                 drafts={drafts}
                 onChangeDraft={handleChangeDraft}
                 openFileComposers={openFileComposers}
-                onOpenFileComposer={(key) =>
-                  setOpenFileComposers((prev) => ({ ...prev, [key]: true }))
-                }
+                onOpenFileComposer={(key) => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedOpenFileComposers((prev) => ({
+                    ...prev,
+                    [scope]: {
+                      ...prev[scope],
+                      [key]: true,
+                    },
+                  }));
+                }}
                 onCloseFileComposer={(key) => {
-                  setOpenFileComposers((prev) => ({ ...prev, [key]: false }));
-                  setCreateErrors((prev) => {
-                    const next = { ...prev };
-                    delete next[`new-file:${key}`];
-                    return next;
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedOpenFileComposers((prev) => ({
+                    ...prev,
+                    [scope]: {
+                      ...prev[scope],
+                      [key]: false,
+                    },
+                  }));
+                  setScopedCreateErrors((prev) => {
+                    const bucket = prev[scope];
+                    const errKey = `new-file:${key}`;
+                    if (!bucket?.[errKey]) return prev;
+                    const nextBucket = { ...bucket };
+                    delete nextBucket[errKey];
+                    return { ...prev, [scope]: nextBucket };
                   });
                 }}
                 activeLineComposer={activeLineComposer}
-                onOpenLineComposer={(composer) => setActiveLineComposer(composer)}
-                onCloseLineComposer={() => setActiveLineComposer(null)}
+                onOpenLineComposer={(composer) => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedLineComposers((prev) => ({ ...prev, [scope]: composer }));
+                }}
+                onCloseLineComposer={() => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedLineComposers((prev) => ({ ...prev, [scope]: null }));
+                }}
                 createBusyKeys={createBusyKeys}
                 createErrors={createErrors}
                 onCreateComment={handleCreateComment}

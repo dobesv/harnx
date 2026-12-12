@@ -6,11 +6,71 @@ import type {
   ReviewAuthor,
   ReviewComment,
   ReviewDoc,
+  ReviewTarget,
   SelectedComment,
   Snapshot,
   ViewedFile,
   ViewedState,
 } from '../types.ts';
+
+export function reviewTargetKey(target: ReviewTarget): string {
+  if (target.kind === 'commit' || target.kind === 'local_commit') {
+    return JSON.stringify([target.kind, target.repo_id, target.head_sha]);
+  }
+  return JSON.stringify([
+    'worktree',
+    target.repo_id,
+    target.head_sha,
+    target.mapping,
+    target.fingerprint,
+  ]);
+}
+
+export function isSameReviewTarget(
+  left: ReviewTarget | null | undefined,
+  right: ReviewTarget | null | undefined,
+): boolean {
+  if (!left || !right) {
+    return false;
+  }
+  return reviewTargetKey(left) === reviewTargetKey(right);
+}
+
+export function comparisonContextKey(snapshot: Snapshot): string {
+  return JSON.stringify([
+    snapshot.repo.id,
+    snapshot.source,
+    snapshot.base_sha,
+    snapshot.head_sha,
+    snapshot.merge_base_sha,
+    snapshot.worktree?.mapping ?? null,
+    snapshot.worktree?.fingerprint ?? null,
+  ]);
+}
+
+export function makeReviewScopeKey(
+  actorId: number | null | undefined,
+  target: ReviewTarget | null | undefined,
+  generation: string | null | undefined,
+): string | null {
+  if (actorId === null || actorId === undefined || !target || !generation) {
+    return null;
+  }
+  return JSON.stringify([actorId, reviewTargetKey(target), generation]);
+}
+
+export function makeCompareScopeKey(
+  actorId: number | null | undefined,
+  target: ReviewTarget | null | undefined,
+  generation: string | null | undefined,
+  snapshot: Snapshot | null | undefined,
+): string | null {
+  const reviewScope = makeReviewScopeKey(actorId, target, generation);
+  if (!reviewScope || !snapshot) {
+    return null;
+  }
+  return JSON.stringify([reviewScope, comparisonContextKey(snapshot)]);
+}
 
 export function filePath(file: FileEntry): string {
   return file.new_path ?? file.old_path ?? '';

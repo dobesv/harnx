@@ -152,7 +152,12 @@ pub struct PrLinks {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReviewTarget {
+    /// GitHub-sourced comparison; only this namespace is visible to machines.
     Commit {
+        repo_id: u64,
+        head_sha: String,
+    },
+    LocalCommit {
         repo_id: u64,
         head_sha: String,
     },
@@ -166,14 +171,18 @@ pub enum ReviewTarget {
 
 impl Snapshot {
     pub fn review_target(&self) -> ReviewTarget {
-        match &self.worktree {
-            Some(pin) => ReviewTarget::Worktree {
+        match (&self.worktree, self.source) {
+            (Some(pin), _) => ReviewTarget::Worktree {
                 repo_id: self.repo.id,
                 mapping: pin.mapping.clone(),
                 head_sha: self.head_sha.clone(),
                 fingerprint: pin.fingerprint.clone(),
             },
-            None => ReviewTarget::Commit {
+            (None, Source::Local) => ReviewTarget::LocalCommit {
+                repo_id: self.repo.id,
+                head_sha: self.head_sha.clone(),
+            },
+            (None, Source::Github) => ReviewTarget::Commit {
                 repo_id: self.repo.id,
                 head_sha: self.head_sha.clone(),
             },

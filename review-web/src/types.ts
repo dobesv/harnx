@@ -83,6 +83,11 @@ export type ReviewTarget =
       head_sha: string;
     }
   | {
+      kind: 'local_commit';
+      repo_id: number;
+      head_sha: string;
+    }
+  | {
       kind: 'worktree';
       repo_id: number;
       mapping: string;

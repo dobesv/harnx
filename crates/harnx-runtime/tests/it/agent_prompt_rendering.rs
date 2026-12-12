@@ -695,6 +695,125 @@ fn delivery_callers_have_clio_delegation_tools() {
     }
 }
 
+const PUSHED_REVIEW_TOOLS: [&str; 5] = [
+    "bash_wait_for_pr_stable",
+    "bash_review_url",
+    "bash_review_comments",
+    "bash_review_reply",
+    "bash_review_resolve",
+];
+
+/// Model the worker's advertised tool cache, not the agent's requested tools:
+/// deriving this fixture from use_tools would hide a dropped selector.
+fn pushed_review_tool_declarations() -> Vec<ToolDeclaration> {
+    PUSHED_REVIEW_TOOLS
+        .into_iter()
+        .chain(["bash_publish_plan", "bash_exec", "bash_review_record"])
+        .map(|name| ToolDeclaration {
+            prompt: None,
+            name: name.to_string(),
+            description: "bash template tool".to_string(),
+            parameters: Default::default(),
+            mcp_tool_name: None,
+            mcp_server_name: None,
+            call_template: None,
+            result_template: None,
+            idempotent_hint: None,
+            read_only_hint: None,
+            kind: None,
+        })
+        .collect()
+}
+
+#[test]
+fn clio_prompt_hands_off_pushed_sha_as_waiter_expected_sha() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let prompt = render_agent_prompt("pantheon/clio", &[]).expect("render Clio prompt");
+    let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    for contract in [
+        "head_sha: <delivered head commit SHA>",
+        "`head_sha` as the waiter's `expected_sha` for commit-pinned review feedback",
+        "`head_sha` always",
+    ] {
+        assert!(
+            prompt.contains(contract),
+            "Clio must preserve the pushed-SHA delivery/waiter contract: {contract}"
+        );
+    }
+}
+
+#[test]
+fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let config = Config::default();
+    // Same production selection boundary as the async-delegation tests below.
+    // Discovery and template execution are covered by the bash-tool tests.
+    *config.nats_tool_declarations.write() = pushed_review_tool_declarations();
+
+    for qualified_name in ["pantheon/atlas", "pantheon/sisyphus"] {
+        let path = Config::agent_file(qualified_name);
+        let mut agent =
+            load_with_qualified_name(&path, qualified_name).expect("load review caller");
+        resolve_variables(&mut agent).expect("resolve review caller variables");
+        let selected = config.select_tools(&agent).expect("selected caller tools");
+        let selected_names: BTreeSet<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
+        for required in PUSHED_REVIEW_TOOLS {
+            assert!(
+                selected_names.contains(required),
+                "{qualified_name}: Config::select_tools must expose {required}"
+            );
+        }
+        assert!(
+            !selected_names.contains("bash_publish_plan"),
+            "{qualified_name}: publication remains Clio's responsibility"
+        );
+
+        let prompt = agent
+            .system_text_with_tools(&selected)
+            .expect("render review caller with selected tools");
+        // Ignore wrapping, but pin policy clauses rather than the whole include.
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (meaning, contract) in [
+            ("start waiter after delivery", "`bash_wait_for_pr_stable` in the same response"),
+            ("pin pushed commit", "Clio's `head_sha` as `expected_sha`"),
+            ("poll before PR creation", "submitted review feedback before a PR exists"),
+            ("feedback is not stability/delivery", "`review_submitted` is current feedback or approval, not PR stability or proof of delivery"),
+            ("reply and complete", "reply/complete with `bash_review_reply` / `bash_review_resolve`"),
+            ("wait on new commit after fixes", "push a new commit and wait on its SHA"),
+            ("URL uses pushed comparison", "`bash_review_url` resolves a pushed comparison"),
+            ("reread immutable submitted state", "`bash_review_comments` rereads submitted state by immutable repo id + SHA"),
+            ("reads do not consume", "Reads never consume feedback"),
+            ("same SHA may repeat", "repeating a wait on the same SHA may return the same review"),
+            ("channel failures block success", "`review_channel_unavailable` is a blocker, not no-feedback or healthy GitHub success"),
+            ("cloud lacks template lifecycle", "Cloud built-in bash doesn't expose YAML templates or automatic new-message interruption / progress rendering"),
+            ("installed cloud recipe", "installed bounded executable recipe in `REVIEW-CLIENT.md`"),
+            ("bounded cloud wait", "`--max-wait-seconds 300`"),
+            ("pending is not stable", "`PR_PENDING` / exit 2 means rerun against the same SHA, not stable"),
+            ("manual cloud cancellation", "Cancel built-in commands manually"),
+        ] {
+            assert!(
+                prompt.contains(contract),
+                "{qualified_name}: missing rendered review policy ({meaning}): {contract}"
+            );
+        }
+        for marker in ["{{", "{%"] {
+            assert!(
+                !prompt.contains(marker),
+                "{qualified_name}: unresolved prompt template marker {marker}"
+            );
+        }
+    }
+}
+
 #[test]
 fn shipped_agent_prompts_use_canonical_plan_urls_and_plan_id_trailers() {
     harnx_core::require_nextest();

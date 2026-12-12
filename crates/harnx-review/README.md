@@ -46,7 +46,11 @@ App installation tokens are minted with an RS256 JWT, cached until 60 seconds be
 expiry, and refreshed once after an authorization rejection. PAT files are reread so
 operators can rotate them without restarting. Backend authorization requires repository
 metadata and **Contents read** (probed using the requested commit, or a published default
-ref for retained/unpublished targets). PR lookup also needs Pull requests read; failure
+ref for retained/unpublished targets). The service resolves the REST commit's opaque
+`node_id` through GitHub GraphQL under the same credential. Its `oid` and repository
+`fullDatabaseId` must match the REST SHA and authorized repository id. A missing ref
+may fall back to the default for permission checks; a failed identity proof cannot.
+Allow both REST and `https://api.github.com/graphql`. PR lookup also needs Pull requests read; failure
 is reported separately in `pr.unavailable` without changing comparison bytes. Backend
 credentials do not prove any browser user's repository access.
 
@@ -119,9 +123,10 @@ GET/POST compare returns `model::Comparison`:
 - `snapshot`: immutable repository id/canonical name, source, full base/head/merge-base
   commit ids and optional local mapping/fingerprint. Client data is a locator, not an
   authorization token; every replica revalidates it.
-- `target`: tagged `kind: "commit"` with `repo_id`/`head_sha`, or `kind: "worktree"`
-  with mapping/HEAD/fingerprint. T3 must not attach WORKTREE comments to the committed
-  HEAD review or expose them through pushed-commit polling.
+- `target`: `{kind: "commit", repo_id, head_sha}` for GitHub; the same fields with
+  `kind: "local_commit"` for a committed local comparison; `kind: "worktree"` with
+  mapping/HEAD/fingerprint for local files. Only `commit` is visible to machines.
+  [State API](docs/state-api.md#open-and-read) lists the browser route for each target.
 - `files`: old/new paths, blob ids, modes, status/rename and line stats, binary/large flags.
 - `url`: canonical pinned compare URL including immutable `repo_id` and `merge_base_sha`.
   Preserve both pins when reopening through compare API. Keep its separate
@@ -140,19 +145,26 @@ ranges and quoted text from server bytes; T3 should use this rather than trustin
 quote strings. `Service::verified_snapshot` returns a locked handle plus authoritative
 file entries for file-level anchor validation. Do not expose its local filesystem path.
 
-A cold replica fetches current heads, then explicitly requests missing full commit ids
-from that same remote. It reads exact objects or returns `410 snapshot_unavailable`;
-it never substitutes branch/default bytes. Remote history removal plus cache eviction
-can make old code unavailable. T3 should retain saved annotations/quotes and editor text
-independently. Changed local HEAD/files return `409 stale_snapshot`.
+GitHub smart HTTP addresses repositories by mutable owner/name. A cold replica first
+reads branch names and tip OIDs from GraphQL, checking `fullDatabaseId` on **every** page.
+Git fetch requests only those exact OIDs; it doesn't import advertised branch names.
+Tracking refs come from the checked inventory. When base is omitted, the service uses the
+default branch from ID-checked repository metadata, not a separate Git `ls-remote`.
+
+A managed cache serves a SHA only if it is reachable from a previously verified tip or
+has a separate exact-commit proof. Finding an object on disk, loose or packed, isn't proof. A missing pin
+requires Contents proof for **that SHA** before an exact fetch. Removed history plus
+cache eviction can make code unavailable (`410 snapshot_unavailable`); the service never
+substitutes default-branch bytes. Saved quotes remain readable without code. Changed
+local HEAD/files return `409 stale_snapshot`.
 
 Errors have fixed credential-safe `{error,message}` bodies. Other notable statuses:
 `400 invalid_request`, `401 authentication_required`, `403 repository_access_denied`,
 `404 ref_unavailable`, `413 resource_limit`, `422 empty_repository`, `502 github_unavailable`
 and `504 git_timeout`. Resource/auth outages are not reported as missing snapshots.
 Unrelated histories return an explicit no-merge-base error. For criss-cross GitHub
-history, one bounded GitHub compare lookup selects among verified best ancestors; pinned
-reopen validates that ancestor locally instead of selecting again. Configured-local
+history, the service checks the GitHub compare result's node id and selects it only if
+it's one of Git's best ancestors. Pinned reopen verifies that ancestor locally. Configured-local
 comparisons use Git's first best ancestor and preserve it in the snapshot.
 
 ## Bounds and storage
@@ -164,7 +176,8 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 - 2,000 changed files; 20,000 tree entries; 128 MiB total local scan bytes, streamed in 8 KiB chunks.
 - 128 cached/active repositories, 2 GiB per repo, 10 GiB total cache; idle TTL 7 days.
 - Fetch throttle 30 seconds, with a missing-ref retry; successful fetch prunes deleted refs
-  and applies force updates to `refs/remotes/origin/*`.
+  and applies force updates to `refs/remotes/origin/*`. Branch inventory is limited to
+  40 GitHub API pages of 100 heads. An incomplete inventory never replaces tracking refs.
 - 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
   64 KiB URL, 8 MiB JSON response/static asset cap. Text diff computation has a 100 ms budget.
 
@@ -180,6 +193,13 @@ Numeric cache directories include checked immutable-id sidecars. Corrupt/unbound
 are never reused or automatically evicted; they count toward quotas but do not prevent
 unrelated repositories starting. To recover, stop this replica and remove its corrupt cache
 directory. Hidden incomplete clones/eviction tombstones are removed at startup/cleanup.
+
+**Upgrading a pre-provenance cache:** An old id-only sidecar does not prove which
+repository supplied its objects. Stop the old replica and start the new one with an empty
+cache root; never add the provenance field to an old sidecar. Reopening a pin on a cold
+replica still requires GitHub to have its objects. Upgrade all replicas and their web
+assets together; see [committed review key compatibility](docs/state-api.md#upgrade-from-mixed-source-committed-keys)
+for the separate NATS migration boundary.
 
 ## Verify
 

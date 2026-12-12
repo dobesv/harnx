@@ -66,10 +66,11 @@ export class ReviewApiClient {
     return (await response.json()) as RuntimeConfig;
   }
 
-  async getSession(): Promise<SessionInfo | null> {
+  async getSession(signal?: AbortSignal): Promise<SessionInfo | null> {
     const response = await fetch(this.apiUrl('auth/session'), {
       credentials: 'same-origin',
       headers: { Accept: 'application/json' },
+      signal,
     });
     if (response.status === 401) {
       this.csrfToken = null;
@@ -155,16 +156,22 @@ export class ReviewApiClient {
       file: FileEntry;
       lines: LineSelection | null;
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
-    return this.requestJson('POST', this.reviewUrl(target, '/comments'), {
-      generation: payload.generation,
-      body: payload.body,
-      locator: {
-        snapshot: payload.snapshot,
-        file: payload.file,
+    return this.requestJson(
+      'POST',
+      this.reviewUrl(target, '/comments'),
+      {
+        generation: payload.generation,
+        body: payload.body,
+        locator: {
+          snapshot: payload.snapshot,
+          file: payload.file,
+        },
+        lines: payload.lines,
       },
-      lines: payload.lines,
-    });
+      signal,
+    );
   }
 
   async editComment(
@@ -175,11 +182,13 @@ export class ReviewApiClient {
       content_version: number;
       body: string;
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'PATCH',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}`),
       payload,
+      signal,
     );
   }
 
@@ -190,11 +199,13 @@ export class ReviewApiClient {
       generation: string;
       content_version: number;
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'DELETE',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}`),
       payload,
+      signal,
     );
   }
 
@@ -206,11 +217,13 @@ export class ReviewApiClient {
       version: number;
       body: string;
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'POST',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}/replies`),
       payload,
+      signal,
     );
   }
 
@@ -222,11 +235,13 @@ export class ReviewApiClient {
       version: number;
       completed: boolean;
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'PUT',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}/completed`),
       payload,
+      signal,
     );
   }
 
@@ -237,8 +252,9 @@ export class ReviewApiClient {
       expected_revision: number;
       selected: { id: string; content_version: number }[];
     },
+    signal?: AbortSignal,
   ): Promise<ReviewVersion> {
-    return this.requestJson('POST', this.reviewUrl(target, '/submit'), payload);
+    return this.requestJson('POST', this.reviewUrl(target, '/submit'), payload, signal);
   }
 
   async getViewed(
@@ -261,8 +277,9 @@ export class ReviewApiClient {
       expected_revision: number;
       file: ViewedFile;
     },
+    signal?: AbortSignal,
   ): Promise<ViewedVersion> {
-    return this.requestJson('PUT', this.reviewUrl(target, '/viewed'), payload);
+    return this.requestJson('PUT', this.reviewUrl(target, '/viewed'), payload, signal);
   }
 
   eventsUrl(target: ReviewTarget, generation: string): string {
@@ -288,6 +305,8 @@ export class ReviewApiClient {
     if (target.kind === 'worktree') {
       url.searchParams.set('mapping', target.mapping);
       url.searchParams.set('fingerprint', target.fingerprint);
+    } else if (target.kind === 'local_commit') {
+      url.searchParams.set('source', 'local');
     }
     if (extraParams) {
       for (const [key, value] of Object.entries(extraParams)) {

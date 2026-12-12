@@ -3,15 +3,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCompareUrl,
+  extractRelativeHref,
   normalizeReturnTo,
   parseCompareRoute,
 } from '../lib/routes.ts';
 import {
   classifyComment,
+  comparisonContextKey,
   getAuthorReadiness,
   isCommentSubmitted,
+  isSameReviewTarget,
+  makeCompareScopeKey,
+  makeReviewScopeKey,
   matchViewedForFile,
+  reviewTargetKey,
 } from '../lib/reviewState.ts';
+import { ReviewApiClient } from '../lib/api.ts';
 import type {
   FileEntry,
   ReviewComment,
@@ -108,6 +115,85 @@ describe('routes under configured subpath', () => {
         head: 'feature/name',
       }),
     ).toBe('/review/owner/repo/compare/main...feature%2Fname');
+
+    expect(
+      buildCompareUrl('https://example.com/review/', {
+        owner: 'owner',
+        repo: 'repo',
+        head: 'WORKTREE',
+        source: 'local',
+      }),
+    ).toBe('/review/owner/repo/compare/WORKTREE?source=local');
+  });
+
+  it('parses ?snapshot= query payloads, rejects malformed routes/snapshots, and extracts relative hrefs', () => {
+    const encodedSnapshot = encodeURIComponent(JSON.stringify(baseSnapshot));
+    const parsedSnapshot = parseCompareRoute(
+      '/review/owner/repo/compare/main...feature/name',
+      `?snapshot=${encodedSnapshot}`,
+      'https://example.com/review/',
+    );
+    expect(parsedSnapshot).toEqual({
+      kind: 'compare',
+      params: {
+        owner: 'owner',
+        repo: 'repo',
+        base: 'main',
+        head: 'feature/name',
+        repo_id: undefined,
+        merge_base_sha: undefined,
+        source: undefined,
+        base_label: undefined,
+        head_label: undefined,
+        snapshot: baseSnapshot,
+      },
+    });
+
+    expect(
+      parseCompareRoute(
+        '/review/owner/repo/compare/main...feature/name',
+        '?snapshot=%7Bnot-json',
+        'https://example.com/review/',
+      ),
+    ).toEqual({
+      kind: 'invalid',
+      message: 'Invalid snapshot query payload in compare URL.',
+    });
+
+    expect(
+      parseCompareRoute(
+        '/review/owner/repo/pulls/12',
+        '',
+        'https://example.com/review/',
+      ),
+    ).toEqual({
+      kind: 'invalid',
+      message: 'Unknown review route: /owner/repo/pulls/12',
+    });
+
+    expect(
+      parseCompareRoute(
+        '/review/owner/repo/compare/a...b...c',
+        '',
+        'https://example.com/review/',
+      ),
+    ).toEqual({
+      kind: 'invalid',
+      message: 'Compare specification may contain at most one "..." separator.',
+    });
+
+    expect(
+      extractRelativeHref(
+        'https://example.com/review/owner/repo/compare/main...head?repo_id=42',
+        'https://example.com/review/',
+      ),
+    ).toBe('/review/owner/repo/compare/main...head?repo_id=42');
+    expect(
+      extractRelativeHref(
+        'https://github.com/owner/repo/pull/7',
+        'https://example.com/review/',
+      ),
+    ).toBe('https://github.com/owner/repo/pull/7');
   });
 });
 
@@ -270,5 +356,82 @@ describe('viewed state and comment context classification', () => {
     expect(bobSummary.isReadyOnServer).toBe(true);
     expect(bobSummary.serverSelected).toEqual([]);
     expect(bobSummary.matchesLocalSelection).toBe(true);
+  });
+});
+
+describe('actor, target, and local_commit provenance isolation', () => {
+  it('distinguishes commit, local_commit, and worktree targets in scope keys', () => {
+    const pushedCommit = { kind: 'commit' as const, repo_id: 42, head_sha: baseSnapshot.head_sha };
+    const localCommit = {
+      kind: 'local_commit' as const,
+      repo_id: 42,
+      head_sha: baseSnapshot.head_sha,
+    };
+    const worktree = {
+      kind: 'worktree' as const,
+      repo_id: 42,
+      head_sha: baseSnapshot.head_sha,
+      mapping: 'local:map',
+      fingerprint: 'f'.repeat(40),
+    };
+
+    expect(reviewTargetKey(pushedCommit)).not.toBe(reviewTargetKey(localCommit));
+    expect(reviewTargetKey(localCommit)).not.toBe(reviewTargetKey(worktree));
+    expect(isSameReviewTarget(pushedCommit, localCommit)).toBe(false);
+    expect(isSameReviewTarget(localCommit, { ...localCommit })).toBe(true);
+
+    const gen = 'g'.repeat(32);
+    expect(makeReviewScopeKey(7, pushedCommit, gen)).not.toBe(
+      makeReviewScopeKey(8, pushedCommit, gen),
+    );
+    expect(makeReviewScopeKey(7, pushedCommit, gen)).not.toBe(
+      makeReviewScopeKey(7, localCommit, gen),
+    );
+
+    const localSnap: Snapshot = { ...baseSnapshot, source: 'local' };
+    expect(comparisonContextKey(baseSnapshot)).not.toBe(comparisonContextKey(localSnap));
+    expect(makeCompareScopeKey(7, localCommit, gen, localSnap)).not.toBe(
+      makeCompareScopeKey(7, pushedCommit, gen, baseSnapshot),
+    );
+  });
+
+  it('builds source=local review, viewed, mutation, and SSE URLs for local_commit targets only', () => {
+    const client = new ReviewApiClient({
+      public_base: 'http://localhost/review/',
+      api_base: 'http://localhost/review/api/',
+      auth_required: true,
+    });
+    const gen = 'g'.repeat(32);
+    const localTarget = {
+      kind: 'local_commit' as const,
+      repo_id: 42,
+      head_sha: baseSnapshot.head_sha,
+    };
+    const pushedTarget = {
+      kind: 'commit' as const,
+      repo_id: 42,
+      head_sha: baseSnapshot.head_sha,
+    };
+    const worktreeTarget = {
+      kind: 'worktree' as const,
+      repo_id: 42,
+      head_sha: baseSnapshot.head_sha,
+      mapping: 'repo:work',
+      fingerprint: 'e'.repeat(40),
+    };
+
+    const localEvents = new URL(client.eventsUrl(localTarget, gen));
+    expect(localEvents.pathname).toBe(`/review/api/reviews/42/${baseSnapshot.head_sha}/events`);
+    expect(localEvents.searchParams.get('source')).toBe('local');
+    expect(localEvents.searchParams.get('generation')).toBe(gen);
+
+    const pushedEvents = new URL(client.eventsUrl(pushedTarget, gen));
+    expect(pushedEvents.searchParams.get('source')).toBeNull();
+    expect(pushedEvents.searchParams.get('generation')).toBe(gen);
+
+    const worktreeEvents = new URL(client.eventsUrl(worktreeTarget, gen));
+    expect(worktreeEvents.searchParams.get('source')).toBeNull();
+    expect(worktreeEvents.searchParams.get('mapping')).toBe('repo:work');
+    expect(worktreeEvents.searchParams.get('fingerprint')).toBe('e'.repeat(40));
   });
 });

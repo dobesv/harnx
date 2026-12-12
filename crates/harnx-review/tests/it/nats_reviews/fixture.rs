@@ -402,3 +402,33 @@ impl ReviewFixture {
         (comparison, saved, generation)
     }
 }
+
+impl ReviewFixture {
+    pub async fn replace_published_history(&self) {
+        use crate::fixtures::git;
+        git(
+            &self.auth.git.checkout,
+            &["reset", "--hard", &self.auth.git.base],
+        )
+        .await;
+        tokio::fs::write(
+            self.auth.git.checkout.join("edit.txt"),
+            "replacement bytes\n",
+        )
+        .await
+        .unwrap();
+        git(&self.auth.git.checkout, &["add", "."]).await;
+        git(
+            &self.auth.git.checkout,
+            &["commit", "-m", "replace published history"],
+        )
+        .await;
+        self.auth.git.push().await;
+        git(
+            &self.auth.git.remote,
+            &["reflog", "expire", "--expire=now", "--all"],
+        )
+        .await;
+        git(&self.auth.git.remote, &["gc", "--prune=now"]).await;
+    }
+}

@@ -66,7 +66,9 @@ pub struct OAuthState {
     pub repo_id: AtomicU64,
     pub mismatch_id: AtomicBool,
     pub canonical: Mutex<String>,
-    pub commit_sha: Mutex<String>,
+    pub remote: std::path::PathBuf,
+    pub user_contents_id: AtomicU64,
+    pub service_contents_id: AtomicU64,
 }
 pub struct AuthFixture {
     pub git: Fixture,
@@ -91,10 +93,12 @@ impl AuthFixture {
             .unwrap()
             .expect("pinned nats-server required");
         let js = async_nats::jetstream::new(async_nats::connect(broker.url()).await.unwrap());
-        let state = Arc::new(OAuthState::default());
+        let state = Arc::new(OAuthState {
+            remote: git.remote.clone(),
+            ..Default::default()
+        });
         state.repo_id.store(42, Ordering::SeqCst);
         *state.canonical.lock().unwrap() = "owner/repo".into();
-        *state.commit_sha.lock().unwrap() = git.feature.clone();
         let (origin, server) = serve_mock(state.clone()).await;
         let key = Keyring::generate_key_file().unwrap();
         tokio::fs::write(git.root.path().join("keyring"), key.expose())
@@ -332,6 +336,7 @@ async fn serve_mock(state: Arc<OAuthState>) -> (Url, tokio::task::JoinHandle<()>
         .route("/user", get(user))
         .route("/repositories/{id}", get(metadata_id))
         .route("/repos/{owner}/{repo}", get(metadata))
+        .route("/graphql", post(graphql))
         .route("/repos/{owner}/{repo}/commits/{*reference}", get(commit))
         .route(
             "/repos/{owner}/{repo}/pulls",
@@ -438,7 +443,35 @@ async fn commit(State(state): State<Arc<OAuthState>>, request: Request) -> Respo
         )
             .into_response();
     }
-    Json(json!({"sha":*state.commit_sha.lock().unwrap()})).into_response()
+    let id = contents_id(&state, token, request.uri().path());
+    crate::github_objects::get_commit(&state.remote, id, &reference).await
+}
+
+fn contents_id(state: &OAuthState, token: &str, path: &str) -> u64 {
+    let override_id = if token == TOKEN {
+        state.service_contents_id.load(Ordering::SeqCst)
+    } else {
+        state.user_contents_id.load(Ordering::SeqCst)
+    };
+    if override_id != 0 {
+        override_id
+    } else if state.reused_name.load(Ordering::SeqCst) && path.starts_with("/repos/owner/repo/") {
+        43
+    } else {
+        state.repo_id.load(Ordering::SeqCst)
+    }
+}
+async fn graphql(State(state): State<Arc<OAuthState>>, request: Request) -> Response {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push((request.uri().to_string(), auth_header(&request).into()));
+    let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap();
+    crate::github_objects::graphql(&state.remote, state.repo_id.load(Ordering::SeqCst), &body)
+        .await
+        .into_response()
 }
 async fn installation(State(state): State<Arc<OAuthState>>, request: Request) -> Response {
     assert_eq!(auth_header(&request).split('.').count(), 3);

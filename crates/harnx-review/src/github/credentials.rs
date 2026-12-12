@@ -8,7 +8,7 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::{future::Future, path::PathBuf};
 
 #[derive(Clone)]
 pub struct Secret(String);
@@ -123,7 +123,7 @@ impl Github {
             token: String,
             expires_at: DateTime<Utc>,
         }
-        let (status, bytes) = self.send(Method::POST, url, &jwt).await?;
+        let (status, bytes) = self.send(Method::POST, url, &jwt, None).await?;
         if status != StatusCode::CREATED {
             return Err(Error::upstream());
         }
@@ -142,5 +142,33 @@ impl Github {
 
     pub async fn invalidate_credential(&self) {
         *self.installation.lock().await = None;
+    }
+}
+
+impl Github {
+    /// A supplied token never falls back to the backend. A backend 401 retries the
+    /// entire operation once so a two-request object proof can't span credentials.
+    pub(super) async fn with_credential<T, F: Future<Output = Result<T>>>(
+        &self,
+        supplied: Option<&Secret>,
+        operation: impl Fn(Secret) -> F,
+    ) -> Result<T> {
+        if let Some(token) = supplied {
+            return operation(token.clone()).await;
+        }
+        match operation(self.credential().await?).await {
+            Err(Error {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }) => self.invalidate_credential().await,
+            result => return result,
+        }
+        match operation(self.credential().await?).await {
+            Err(Error {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }) => Err(Error::forbidden()),
+            result => result,
+        }
     }
 }

@@ -14,11 +14,17 @@ use crate::{
     model::{Repository, Source},
 };
 
-const HEADS: &str = "+refs/heads/*:refs/remotes/origin/*";
+/// Old bindings did not attest the objects fetched from a mutable GitHub name.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ObjectProvenance {
+    VerifiedGithubHeads,
+}
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
+    provenance: ObjectProvenance,
     repo_id: u64,
     last_used: u64,
     last_fetch: u64,
@@ -149,8 +155,9 @@ impl Cache {
             )
             .await?
             .checked()?;
-        self.fetch(temp_path, repo, &[HEADS], true).await?;
+        self.fetch_heads(temp_path, repo, true).await?;
         let binding = Binding {
+            provenance: ObjectProvenance::VerifiedGithubHeads,
             repo_id: repo.id,
             last_used: now(),
             last_fetch: now(),
@@ -166,6 +173,7 @@ impl Cache {
 
 mod disk;
 mod fetch;
+mod heads;
 use disk::write_binding;
 fn now() -> u64 {
     SystemTime::now()

@@ -117,7 +117,7 @@ async fn diverged_slash_default_sha_and_file_kinds() {
     let default = service.compare(default, 42).await.unwrap();
     assert_eq!(
         default.snapshot, compare.snapshot,
-        "remote symbolic HEAD determines default"
+        "GitHub default branch determines omitted base"
     );
     let mut sha = request(&fixture);
     sha.head = fixture.feature.clone();
@@ -267,9 +267,12 @@ async fn missing_refs_bypass_throttle_and_identity_binding() {
         .root
         .path()
         .join("cache-a/99/harnx-review-binding.json");
-    tokio::fs::write(sidecar, br#"{"repo_id":42,"last_used":0,"last_fetch":0}"#)
-        .await
-        .unwrap();
+    tokio::fs::write(
+        sidecar,
+        br#"{"provenance":"verified_github_heads","repo_id":42,"last_used":0,"last_fetch":0}"#,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         service
             .compare(request(&fixture), 99)
@@ -662,9 +665,12 @@ async fn bounded_files_git_output_cache_ownership_and_active_eviction() {
         .root
         .path()
         .join("cache-idle/42/harnx-review-binding.json");
-    tokio::fs::write(&sidecar, br#"{"repo_id":42,"last_used":0,"last_fetch":0}"#)
-        .await
-        .unwrap();
+    tokio::fs::write(
+        &sidecar,
+        br#"{"provenance":"verified_github_heads","repo_id":42,"last_used":0,"last_fetch":0}"#,
+    )
+    .await
+    .unwrap();
     idle.cache.sweep().await.unwrap();
     assert!(active.path.exists());
     drop(active);

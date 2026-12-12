@@ -17,9 +17,18 @@ impl Github {
             return PrLinks::default();
         };
         #[derive(Deserialize)]
+        struct Identity {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct Base {
+            repo: Identity,
+        }
+        #[derive(Deserialize)]
         struct Pr {
             number: u64,
             state: String,
+            base: Base,
         }
         let mut url = self.api_url(&["repos", &repo.name.owner, &repo.name.name, "pulls"]);
         url.query_pairs_mut()
@@ -28,7 +37,7 @@ impl Github {
             .append_pair("base", base)
             .append_pair("per_page", "1");
         match self.get::<Vec<Pr>>(url, None).await {
-            Ok(prs) => {
+            Ok(prs) if prs.iter().all(|pr| pr.base.repo.id == repo.id) => {
                 let pull_request = prs.first().map(|pr| PullRequest {
                     number: pr.number,
                     state: pr.state.clone(),
@@ -49,7 +58,7 @@ impl Github {
                     unavailable: false,
                 }
             }
-            Err(_) => PrLinks {
+            _ => PrLinks {
                 unavailable: true,
                 ..PrLinks::default()
             },

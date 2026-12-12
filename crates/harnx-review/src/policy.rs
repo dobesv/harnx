@@ -44,6 +44,9 @@ pub(crate) const HTTP_DEADLINE_SECONDS: u64 = 180;
 pub(crate) const REPO_COMPONENT_BYTES: usize = 100;
 pub(crate) const REF_BYTES: usize = 255;
 pub(crate) const GIT_OID_HEX_BYTES: usize = 40;
+/// GitHub returns up to 100 branch tips per GraphQL page.
+pub(crate) const GITHUB_HEAD_PAGES: usize = 40;
+pub(crate) const GITHUB_HEADS_PER_PAGE: usize = 100;
 pub(crate) const PATH_BYTES: usize = 4096;
 pub(crate) const MAPPING_BYTES: usize = 256;
 pub(crate) const FINGERPRINT_HEX_BYTES: usize = 64;

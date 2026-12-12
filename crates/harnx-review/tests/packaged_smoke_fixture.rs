@@ -36,6 +36,8 @@ use harnx_review::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[path = "support/github_objects.rs"]
+mod github_objects;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use url::Url;
@@ -518,6 +520,7 @@ async fn serve_mock_github(
         .route("/user", get(gh_user))
         .route("/repositories/{id}", get(gh_repo_by_id))
         .route("/repos/{owner}/{repo}", get(gh_repo))
+        .route("/graphql", post(graphql))
         .route("/repos/{owner}/{repo}/commits/{*reference}", get(gh_commit))
         .route("/repos/{owner}/{repo}/pulls", get(gh_pulls))
         .with_state(state);
@@ -628,39 +631,20 @@ async fn gh_commit(
     State(state): State<Arc<MockState>>,
     axum::extract::Path((_owner, _repo, reference)): axum::extract::Path<(String, String, String)>,
 ) -> Response {
-    let decoded = percent_encoding::percent_decode_str(&reference)
-        .decode_utf8_lossy()
-        .into_owned();
-    let check = Command::new("git")
-        .current_dir(&state.remote)
-        .args(["cat-file", "-e", &format!("{decoded}^{{commit}}")])
-        .status()
-        .await;
-    let resolved_branch = Command::new("git")
-        .current_dir(&state.remote)
-        .args(["rev-parse", "--verify", &format!("refs/heads/{decoded}")])
-        .output()
-        .await;
-    if check.is_ok_and(|s| s.success()) {
-        return Json(json!({ "sha": state.commit_sha.lock().unwrap().clone() })).into_response();
-    }
-    if let Ok(out) = resolved_branch {
-        if out.status.success() {
-            let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            return Json(json!({ "sha": sha })).into_response();
-        }
-    }
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Json(json!({ "message": format!("No commit found for SHA: {decoded}") })),
-    )
-        .into_response()
+    github_objects::get_commit(&state.remote, 42, &reference).await
+}
+
+async fn graphql(State(state): State<Arc<MockState>>, Json(body): Json<Value>) -> Json<Value> {
+    github_objects::graphql(&state.remote, 42, &body).await
 }
 
 async fn gh_pulls(State(state): State<Arc<MockState>>) -> Response {
     let guard = state.pr.lock().unwrap();
     match &*guard {
-        Some(pr) => Json(json!([{ "number": pr.number, "state": pr.state }])).into_response(),
+        Some(pr) => {
+            Json(json!([{ "number": pr.number, "state": pr.state, "base": {"repo": {"id": 42}} }]))
+                .into_response()
+        }
         None => Json(json!([])).into_response(),
     }
 }

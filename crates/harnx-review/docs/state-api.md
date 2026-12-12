@@ -41,8 +41,19 @@ tokens: preserve returned values exactly, never increment a document revision lo
 
 `GET api/reviews/{repo_id}/{head_sha}` returns the full current `ReviewVersion`, including
 unsubmitted comments from every reviewer. Absent review returns `404 review_missing`.
-Local WORKTREE targets add `mapping` and `fingerprint` query parameters to each browser
-review route. They never share the committed HEAD review or appear in machine polling.
+Use the returned `target.kind` on **every** browser review route (including mutations,
+viewed state and events):
+
+| `target.kind` | Review route query | Who can read submitted feedback |
+| --- | --- | --- |
+| `commit` (GitHub source) | No source parameters | Authorized browsers and scoped machines |
+| `local_commit` (configured checkout) | `source=local` | Authorized browsers only |
+| `worktree` | `mapping` and `fingerprint` from the target | Authorized browsers only |
+
+Local routes require configured-local mode and the configured repository id. A browser
+can submit a local review without publishing its feedback or approval to machines.
+Equal head SHAs do not join the three targets. Pushing a previously local commit does
+not copy its generation, viewed state, comments or readiness into the pushed review.
 
 A retained review read authorizes by immutable repository id, without fetching code. Saved
 quotes remain readable when history removal/cache eviction makes pinned code return
@@ -110,7 +121,7 @@ readiness. Machine output contains only currently ready authors' selected versio
 explicit empty approvals. Repeated polls may return the same feedback; later edits can
 replace readiness. No historical reconstruction or exactly-once delivery guarantee exists.
 
-All comparisons with one immutable repository id and head commit share a document. Each
+Within one committed source, comparisons with the same repository id and head SHA share a document. Each
 comment keeps its own base, merge base, paths, blob ids and permalink. Group/mark comments
 from another comparison context; never relocate them silently. Whole-file outdated checks
 compare both blob ids; line annotations compare the selected side's blob id. Keep quotes
@@ -236,6 +247,17 @@ policy; incompatible startup fails rather than silently changing live policy.
 Reconciliation/auth intervals are fixed in production, configurable only through Rust
 `ReviewPolicy` for tests. No submission journal, sequence, cursor, consumption file,
 runtime/session integration or native tool registration is involved.
+
+## Upgrade from mixed-source committed keys
+
+Before `local_commit`, a committed row could contain local or pushed feedback, including
+empty approvals without an anchor. Even a currently published SHA doesn't identify the
+source of those submissions. New pushed keys use `r.<id>.pushed.<digest>`; service does
+not read or migrate old `r.<id>.<commit-digest>` rows. Reopen the comparison and submit
+in the intended source. Old generations and their viewed state cannot attach to the new
+document. WORKTREE keys and generations are unchanged. Legacy rows are left to normal
+retention, not deleted at startup. Stop old replicas before enabling machine traffic;
+a mixed-version fleet still includes servers that can return the old rows.
 
 ## Offline fixtures
 

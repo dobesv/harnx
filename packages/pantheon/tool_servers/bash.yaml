@@ -45,24 +45,5 @@ args:
   - --env
   - PUPPETEER_NO_SANDBOX=1
 
-  # Explicit passthrough also works with --no-sandbox; sandbox.env alone does not.
-  - --env
-  - GH_TOKEN
-  - --env
-  - GITHUB_TOKEN
-  - --env
-  - HARNX_PACKAGE_DIR
-  - --env
-  - HARNX_REVIEW_BASE_URL
-  - --env
-  - HARNX_REVIEW_TOKEN
-  - --env
-  - HARNX_REVIEW_TOKEN_FILE
-  - --env
-  - HARNX_REVIEW_CLIENT_CERT
-  - --env
-  - HARNX_REVIEW_CLIENT_KEY
-  - --env
-  - HARNX_REVIEW_CA_CERT
-  - --env
-  - HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS
+  # Authentication belongs to proxy middleware or individual template grants,
+  # never a global credential passthrough for ordinary exec/spawn.

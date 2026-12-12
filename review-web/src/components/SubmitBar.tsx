@@ -62,12 +62,23 @@ export function SubmitBar({
       ? `Submit feedback (${selected.length})`
       : 'Submit approval (0 comments)';
 
+  const isLocalOnlyTarget = target?.kind === 'worktree' || target?.kind === 'local_commit';
+  const sectionTitle = isLocalOnlyTarget
+    ? 'Browser Review Readiness'
+    : 'Agent Polling Readiness';
+  const helpText =
+    target?.kind === 'worktree'
+      ? 'Browser-only local WORKTREE review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+      : target?.kind === 'local_commit'
+        ? 'Browser-only local commit review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+        : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.';
+
   return (
     <section className="rv-submit-bar" aria-label="Review submission and readiness">
       <div className="rv-submit-main">
         <div className="rv-submit-status">
           <div className="rv-submit-title-row">
-            <h2 className="rv-submit-title">Agent Polling Readiness</h2>
+            <h2 className="rv-submit-title">{sectionTitle}</h2>
             {readiness.isReadyOnServer ? (
               <span className="rv-badge rv-badge-ready">
                 {readiness.serverSelected.length > 0
@@ -78,11 +89,7 @@ export function SubmitBar({
               <span className="rv-badge rv-badge-draft">Not ready</span>
             )}
           </div>
-          <p className="rv-submit-help">
-            {target?.kind === 'worktree'
-              ? 'Local WORKTREE review is separate from pushed-commit polling.'
-              : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.'}
-          </p>
+          <p className="rv-submit-help">{helpText}</p>
         </div>
 
         <div className="rv-submit-controls">

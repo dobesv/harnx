@@ -17,7 +17,8 @@ pub(super) const VIEWED_FILES: usize = 2000;
 
 pub(super) fn target_parts(target: &ReviewTarget) -> Result<(u64, &str)> {
     let (id, head) = match target {
-        ReviewTarget::Commit { repo_id, head_sha } => (*repo_id, head_sha),
+        ReviewTarget::Commit { repo_id, head_sha }
+        | ReviewTarget::LocalCommit { repo_id, head_sha } => (*repo_id, head_sha),
         ReviewTarget::Worktree {
             repo_id,
             head_sha,
@@ -41,9 +42,25 @@ pub(super) fn target_parts(target: &ReviewTarget) -> Result<(u64, &str)> {
     }
     Ok((id, head))
 }
+pub(super) fn pushed_parts(target: &ReviewTarget) -> Result<(u64, &str)> {
+    if !matches!(target, ReviewTarget::Commit { .. }) {
+        return Err(Error::invalid(
+            "machine operations support pushed commits only",
+        ));
+    }
+    target_parts(target)
+}
+
 pub(super) fn target_key(target: &ReviewTarget) -> Result<String> {
     let (id, _) = target_parts(target)?;
-    Ok(format!("r.{id}.{}", digest(target)?))
+    // Legacy Commit rows could mix local comments (even empty approvals) with pushed ones.
+    // A head becoming published later does not establish the provenance of those reviews.
+    let prefix = if matches!(target, ReviewTarget::Commit { .. }) {
+        "pushed."
+    } else {
+        ""
+    };
+    Ok(format!("r.{id}.{prefix}{}", digest(target)?))
 }
 pub(super) fn body_text(body: &str) -> Result<()> {
     if body.trim().is_empty() {

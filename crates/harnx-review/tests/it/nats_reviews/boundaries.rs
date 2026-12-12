@@ -61,7 +61,6 @@ async fn browser_origin_csrf_and_machine_scope_boundaries_apply_to_all_review_ro
 #[tokio::test]
 async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and_eviction_new_quotes_fail_410(
 ) {
-    use crate::fixtures::git;
     use std::sync::atomic::Ordering;
     let f = ReviewFixture::new().await;
     let comparison = f.compare(&f.a, &f.alice).await;
@@ -91,19 +90,7 @@ async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and
     );
     let selected = super::fixture::selection(saved["review"]["comments"].as_array().unwrap());
     f.submit(&f.a, &f.alice, &saved, selected).await;
-    git(&f.auth.git.checkout, &["reset", "--hard", &f.auth.git.base]).await;
-    tokio::fs::write(f.auth.git.checkout.join("edit.txt"), "replacement bytes\n")
-        .await
-        .unwrap();
-    git(&f.auth.git.checkout, &["add", "."]).await;
-    git(&f.auth.git.checkout, &["commit", "-m", "force pushed"]).await;
-    f.auth.git.push().await;
-    git(
-        &f.auth.git.remote,
-        &["reflog", "expire", "--expire=now", "--all"],
-    )
-    .await;
-    git(&f.auth.git.remote, &["gc", "--prune=now"]).await;
+    f.replace_published_history().await;
     f.a.service.cache.sweep().await.unwrap();
     f.b.service.cache.sweep().await.unwrap();
     f.auth.state.missing_ref.store(true, Ordering::SeqCst);

@@ -22,7 +22,7 @@ use tower::ServiceExt;
 use super::fixtures::{file, git, request, Fixture};
 
 #[tokio::test]
-async fn git_app_auth_failure_refreshes_for_clone_and_default_head() {
+async fn git_app_auth_refreshes_for_clone_and_uses_verified_default_without_git_lookup() {
     let fixture = Fixture::new().await;
     let github = fixture.app_github().await;
     fixture
@@ -42,14 +42,20 @@ async fn git_app_auth_failure_refreshes_for_clone_and_default_head() {
         .state
         .git_reject_until_mint
         .store(3, Ordering::SeqCst);
+    let before = fixture.state.git_calls.load(Ordering::SeqCst);
     let mut req = request(&fixture);
     req.base = None;
-    service.compare(req, 42).await.unwrap();
+    let comparison = service.compare(req, 42).await.unwrap();
     assert_eq!(
-        fixture.state.installation_calls.load(Ordering::SeqCst),
-        3,
-        "default HEAD also refreshes after Git rejects cached token"
+        comparison.snapshot.base_sha,
+        git(&fixture.remote, &["rev-parse", "main"]).await
     );
+    assert_eq!(
+        fixture.state.git_calls.load(Ordering::SeqCst),
+        before,
+        "default branch comes from ID-checked metadata, not another name-addressed ls-remote"
+    );
+    assert_eq!(fixture.state.installation_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -436,9 +442,27 @@ async fn local_url_rewrite_cannot_send_credentials_to_another_repository() {
         ],
     )
     .await;
+    // A certified tip already present in the checkout needs no network transfer.
+    // Give this fixture a remote-only object so the credential guard is exercised.
+    let tip = git(
+        &fixture.remote,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "remote only",
+        ],
+    )
+    .await;
     git(
         &fixture.remote,
-        &["update-ref", "refs/heads/remote-only", &fixture.feature],
+        &["update-ref", "refs/heads/remote-only", &tip],
     )
     .await;
     let config = fixture.local_config("local-rewrite");

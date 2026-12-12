@@ -1,5 +1,7 @@
 use super::*;
 
+#[cfg(unix)]
+mod credential_env;
 mod long_lines;
 mod new_message;
 mod process_eviction;

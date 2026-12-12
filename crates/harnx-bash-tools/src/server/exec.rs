@@ -4,6 +4,31 @@ use super::*;
 use crate::tool_template::protocol::TOOL_PROTOCOL_ENV;
 use harnx_toolset_server::content::WithAudience;
 
+fn template_environment(
+    registered: &RegisteredToolTemplate,
+    bound_env: HashMap<String, String>,
+) -> HashMap<String, String> {
+    // Scoped inheritance must not enter the server-wide child allowlist.
+    // Resolve per invocation; unset host variables stay absent. Fixed env and
+    // validated parameters take precedence over inherited values.
+    let mut env: HashMap<String, String> = registered
+        .template
+        .env_passthrough
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name.clone(), value)))
+        .collect();
+    env.extend(registered.template.env.clone().unwrap_or_default());
+    env.extend(bound_env);
+    // Inserted last so a template cannot override the runtime-declared protocol.
+    if let Some(protocol) = registered.protocol {
+        env.insert(
+            TOOL_PROTOCOL_ENV.to_string(),
+            protocol.env_value().to_string(),
+        );
+    }
+    env
+}
+
 /// Says so in the log when a template runs outside the sandbox.
 fn warn_if_unsandboxed(name: &str, registered: &RegisteredToolTemplate) {
     if registered.sandbox_enabled {
@@ -83,16 +108,7 @@ impl BashServer {
             .render_script(&bound.env)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
 
-        // Parameter bindings take precedence over author-supplied top-level env.
-        let mut extra_env = registered.template.env.clone().unwrap_or_default();
-        extra_env.extend(bound.env);
-        // Inserted last so a template cannot override the runtime-declared protocol.
-        if let Some(protocol) = registered.protocol {
-            extra_env.insert(
-                TOOL_PROTOCOL_ENV.to_string(),
-                protocol.env_value().to_string(),
-            );
-        }
+        let extra_env = template_environment(registered, bound.env);
         warn_if_unsandboxed(name, registered);
 
         self.exec_pipeline(ExecPipelineParams {

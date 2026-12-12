@@ -115,6 +115,7 @@ Each command template file contains the following fields:
 | `description` | String (optional) | Human-readable description of the tool advertised to MCP clients. |
 | `parameters` | Map (optional) | Parameter definitions for the tool schema. Defaults to no parameters. |
 | `env` | Map (optional) | Key-value pairs injected directly into the script environment as fixed environment variables. |
+| `env_passthrough` | List of strings (optional) | Host variable names inherited only by this template, including with `--no-sandbox` or `sandbox.enabled: false`. Unset names are omitted. |
 | `sandbox` | Map (optional) | Sandbox capabilities for this template. Omitting this field uses the server's default sandbox allowlist. |
 | `template` | Boolean (optional) | Enable Minijinja rendering of `script` before execution. Default is `false`. |
 | `on_user_message` | String (optional) | Action when a new user message arrives: `ignore` (default) or `terminate` (terminate and reap the foreground process group). Unknown values fail template loading. |
@@ -167,10 +168,15 @@ The `sandbox` block grants template-specific capabilities:
 
 ### Environment key distinction (`env:` vs `sandbox.env:`)
 
-Command templates contain two distinct environment keys that serve different purposes:
+Command templates distinguish fixed values, tool-scoped inheritance, and sandbox-only inheritance:
 
-- **Top-level `env:`** is a map (`{KEY: value}`) that **injects** fixed, static key-value pairs into the script execution environment.
-- **`sandbox.env:`** is a list (`[NAME, ...]`) that **allows through** ambient host environment variables (such as `GH_TOKEN`) that already exist in the server process environment, past the sandbox's deny-by-default environment filter.
+- **Top-level `env:`** is a map (`{KEY: value}`) that injects fixed values into this template's execution environment.
+- **Top-level `env_passthrough:`** is a list (`[NAME, ...]`) that inherits named host values at invocation time, only for this template. It works in both sandboxed and unsandboxed modes. Unset variables stay absent. Names must be nonempty without `=` or NUL. Fixed `env:` values override inherited values; parameters cannot collide with either declaration.
+- **`sandbox.env:`** remains sandbox-only: it inherits named host values only when filesystem sandbox enforcement is enabled for this invocation. `--no-sandbox`, non-Unix platforms, and `sandbox.enabled: false` ignore it, like other sandbox grants.
+
+Template values override server-wide child environment settings; fixed/parameter values override sandbox-only inheritance. Sandbox launchers receive allowed values in their environment with bare `--env NAME` arguments, not `NAME=value` arguments. Generic `exec`/`spawn` never inherit a template's declarations.
+
+Do not put reusable tokens in server-wide `--env`, `HARNX_BASH_ENV_PASSTHROUGH`, or `.env.bash` to authenticate one template: those settings enroll every command. Keep ordinary GitHub auth proxy-mediated and grant raw tokens only to trusted fixed tools that need them. Tool-scoped inheritance prevents automatic forwarding, not access by arbitrary same-UID processes to host secrets: `--no-sandbox` has no filesystem/process isolation, and broad read grants can expose credential files.
 
 ### Canonical example
 

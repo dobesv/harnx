@@ -28,6 +28,7 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use url::Url;
 
 pub const TOKEN: &str = "fixture-backend-secret-do-not-log";
+pub const ROTATED_PAT: &str = "fixture-rotated-pat";
 
 pub struct Fixture {
     repo_name: RepoName,
@@ -44,6 +45,9 @@ pub struct Fixture {
 pub struct FixtureState {
     pub root: PathBuf,
     pub id: AtomicU64,
+    pub changed_page_id: AtomicU64,
+    pub rotate_after_commit: AtomicBool,
+    pub next_graphql_reply: Mutex<Option<serde_json::Value>>,
     pub canonical: Mutex<String>,
     pub contents_denied: AtomicBool,
     pub empty: AtomicBool,
@@ -148,6 +152,9 @@ impl Fixture {
         let state = Arc::new(FixtureState {
             root: root.path().to_path_buf(),
             id: AtomicU64::new(42),
+            changed_page_id: AtomicU64::new(0),
+            rotate_after_commit: AtomicBool::new(false),
+            next_graphql_reply: Mutex::new(None),
             canonical: Mutex::new("owner/repo".into()),
             contents_denied: AtomicBool::new(false),
             empty: AtomicBool::new(false),
@@ -339,28 +346,43 @@ async fn commit(State(state): State<Arc<FixtureState>>, request: Request) -> Res
                 .into_response();
         }
     }
-    let remote = state.root.join("owner/repo.git");
-    let result = Command::new("git")
-        .arg("-C")
-        .arg(remote)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{decoded}^{{commit}}"),
-        ])
-        .output()
-        .await
-        .unwrap();
-    if !result.status.success() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"message": format!("No commit found for SHA: {decoded}"), "documentation_url":"https://docs.github.com/rest/commits/commits#get-a-commit", "status":"422"}))).into_response();
+    if state.rotate_after_commit.load(Ordering::SeqCst) {
+        tokio::fs::write(state.root.join("token"), ROTATED_PAT)
+            .await
+            .unwrap();
     }
-    Json(json!({"sha":String::from_utf8(result.stdout).unwrap().trim()})).into_response()
+    crate::github_objects::get_commit(
+        &state.root.join("owner/repo.git"),
+        state.id.load(Ordering::SeqCst),
+        &decoded,
+    )
+    .await
+}
+async fn graphql(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
+    record(&state, &request);
+    if state.rotate_after_commit.load(Ordering::SeqCst) && bearer(request.headers()) != ROTATED_PAT
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let bytes = to_bytes(request.into_body(), 8192).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if let Some(reply) = state.next_graphql_reply.lock().unwrap().take() {
+        return Json(reply).into_response();
+    }
+    let changed = state.changed_page_id.load(Ordering::SeqCst);
+    let id = if !body["variables"]["after"].is_null() && changed != 0 {
+        changed
+    } else {
+        state.id.load(Ordering::SeqCst)
+    };
+    crate::github_objects::graphql(&state.root.join("owner/repo.git"), id, &body)
+        .await
+        .into_response()
 }
 async fn pulls(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
     record(&state, &request);
     if state.pr.load(Ordering::SeqCst) {
-        Json(json!([{"number":7,"state":"open"}])).into_response()
+        Json(json!([{"number":7,"state":"open","base":{"repo":{"id":state.id.load(Ordering::SeqCst)}}}])).into_response()
     } else {
         Json(json!([])).into_response()
     }
@@ -500,7 +522,7 @@ async fn compare_base(State(state): State<Arc<FixtureState>>, request: Request) 
     )
     .await;
     let selected = output.lines().last().unwrap();
-    Json(json!({"merge_base_commit":{"sha": selected}})).into_response()
+    Json(json!({"merge_base_commit":crate::github_objects::commit(state.id.load(Ordering::SeqCst), selected)})).into_response()
 }
 
 pub(super) fn request(fixture: &Fixture) -> CompareRequest {
@@ -530,6 +552,7 @@ pub(super) fn file(comparison: &Comparison, path: &str) -> FileRequest {
 async fn mock_github_server(state: Arc<FixtureState>) -> (Url, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/repos/{owner}/{repo}", get(metadata))
+        .route("/graphql", post(graphql))
         .route("/repos/{owner}/{repo}/commits/{*reference}", get(commit))
         .route("/repos/{owner}/{repo}/pulls", get(pulls))
         .route("/repos/{owner}/{repo}/compare/{range}", get(compare_base))

@@ -121,15 +121,32 @@ pub(super) async fn browser_gate(
     mutation: bool,
 ) -> Result<BrowserGrant> {
     let (repo, head) = super::validation::target_parts(&route.target)?;
-    if mutation {
+    let grant = if mutation {
         api.auth
             .browser_mutation_id(headers, repo, Some(head))
-            .await
+            .await?
     } else {
         api.auth
             .browser_repository_id(headers, repo, Some(head))
-            .await
+            .await?
+    };
+    if !matches!(route.target, crate::model::ReviewTarget::Commit { .. }) {
+        let config = api.service.cache.config();
+        if config.source_mode != crate::config::SourceMode::ConfiguredLocal {
+            return Err(crate::error::Error::invalid(
+                "local sources disabled in github-only mode",
+            ));
+        }
+        // Retained annotations require the configured id, not a live checkout or the old name.
+        if !config
+            .local_repos
+            .iter()
+            .any(|mapping| mapping.expected_id == repo)
+        {
+            return Err(crate::error::Error::forbidden());
+        }
     }
+    Ok(grant)
 }
 
 impl ReviewApi {

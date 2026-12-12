@@ -98,12 +98,11 @@ fn append_sandbox_command_args(args: &mut Vec<OsString>, spec: &SandboxCommandSp
         args.push(OsString::from("--env"));
         args.push(OsString::from(name));
     }
-    // Explicit template env and validated parameter bindings come last so they
-    // win if a template also allows the same ambient variable through.
+    // Values travel in the launcher's environment, never its process arguments.
     if let Some(extra_env) = spec.extra_env {
-        for (key, value) in extra_env {
+        for key in extra_env.keys() {
             args.push(OsString::from("--env"));
-            args.push(OsString::from(format!("{key}={value}")));
+            args.push(OsString::from(key));
         }
     }
     for path in &spec.read_paths {
@@ -123,9 +122,9 @@ impl BashServer {
     #[cfg(unix)]
     pub(crate) fn build_sandbox_args(&self, _working_dir: &Path) -> Vec<OsString> {
         let mut args = build_default_sandbox_args(&self.inner.sandbox_config);
-        for (key, value) in self.build_child_env() {
+        for (key, _) in self.build_child_env() {
             args.push(OsString::from("--env"));
-            args.push(OsString::from(format!("{key}={value}")));
+            args.push(OsString::from(key));
         }
 
         args
@@ -160,6 +159,17 @@ impl BashServer {
     ) -> Result<CommandWrap, ErrorData> {
         let mut sb_args = self.build_sandbox_args(spec.working_dir);
         append_sandbox_command_args(&mut sb_args, &spec);
+        let mut launcher_env: HashMap<String, String> =
+            self.build_child_env().into_iter().collect();
+        for name in &spec.pass_env {
+            if let Ok(value) = std::env::var(name) {
+                launcher_env.insert(name.clone(), value);
+            }
+        }
+        // Explicit template/per-call env wins over sandbox-only inheritance.
+        if let Some(extra_env) = spec.extra_env {
+            launcher_env.extend(extra_env.clone());
+        }
         let SandboxCommandSpec {
             working_dir,
             exec_dir,
@@ -189,6 +199,8 @@ impl BashServer {
             redacted_invocation(&sandbox_run_path, &sb_args)
         );
         Ok(CommandWrap::with_new(sandbox_run_path, |command_wrap| {
+            command_wrap.env_clear();
+            command_wrap.envs(launcher_env);
             command_wrap
                 .args(&sb_args)
                 .current_dir(working_dir)
@@ -405,7 +417,7 @@ mod sandbox_capability_tests {
     }
 
     #[test]
-    fn explicit_env_value_follows_same_named_passthrough() {
+    fn explicit_env_values_never_enter_launcher_argv() {
         let mut spec = spec(Path::new("/workspace"), Path::new("/tmp/execution"));
         let extra_env = HashMap::from([("TOKEN".to_string(), "bound".to_string())]);
         spec.pass_env = vec!["TOKEN".to_string()];
@@ -414,9 +426,10 @@ mod sandbox_capability_tests {
 
         append_sandbox_command_args(&mut args, &spec);
 
-        let passthrough = args.iter().position(|arg| arg == "TOKEN").unwrap();
-        let explicit = args.iter().position(|arg| arg == "TOKEN=bound").unwrap();
-        assert!(passthrough < explicit);
+        assert!(contains_pair(&args, "--env", "TOKEN"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("bound")));
     }
 
     #[test]

@@ -23,15 +23,11 @@ impl ReviewStore {
         repository: Repository,
         fallback_url: String,
     ) -> Result<SubmittedReview> {
-        let ReviewTarget::Commit { head_sha, .. } = target else {
-            return Err(Error::invalid(
-                "machine review polling supports pushed commits only",
-            ));
-        };
+        let (_, head_sha) = super::validation::pushed_parts(target)?;
         let version = self.read(target).await?;
         let mut result = SubmittedReview {
             repo: repository,
-            head_sha: head_sha.clone(),
+            head_sha: head_sha.to_owned(),
             review_exists: version.is_some(),
             ready: false,
             reviewers: Vec::new(),

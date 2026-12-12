@@ -125,16 +125,22 @@ MCP/NATS tool registration or gateway changes.
 
 Template sandbox read grants cover the three script paths and fixed credential directory;
 no optional unset path expansion. Overrides outside that directory require an explicit
-server/template read grant. `sandbox.env` forwards named configuration in sandbox mode
-**only**. Pantheon's bash server also passes names via `--env NAME` for `--no-sandbox`.
-Custom servers need the same `--env` flags, `HARNX_BASH_ENV_PASSTHROUGH` or `.env.bash`:
+server/template read grant. Top-level `env_passthrough` forwards named configuration
+**only to these templates**, in sandbox and `--no-sandbox` modes. Only the waiter inherits
+`GH_TOKEN`/`GITHUB_TOKEN`; HTTP helper wrappers need only review client configuration.
+Unset optional variables stay absent. Existing `sandbox.env` remains sandbox-only.
 
-```sh
-harnx-bash-tools --mcp-stdio --no-sandbox --allow-repo-work \
-  --env HARNX_PACKAGE_DIR --env GH_TOKEN --env GITHUB_TOKEN \
-  --env HARNX_REVIEW_BASE_URL --env HARNX_REVIEW_TOKEN_FILE \
-  --env HARNX_REVIEW_CLIENT_CERT --env HARNX_REVIEW_CLIENT_KEY --env HARNX_REVIEW_CA_CERT
-```
+Both shipped coding/Pantheon generic bash servers leave raw GitHub/review credentials
+out of their global child environment. Ordinary `bash_exec`/`bash_spawn` retain proxy-bound
+GitHub auth, not reusable tokens. Custom servers loading these templates need no global
+`--env` credential flags. Do not add tokens to server-wide `--env`,
+`HARNX_BASH_ENV_PASSTHROUGH` or `.env.bash` to authenticate a template. Sandbox launchers
+receive allowed values via their environment, never token-valued arguments.
+
+This is scoped forwarding, not a separate client UID or secret broker. `--no-sandbox`
+disables filesystem/process confinement; same-UID commands or broad read grants may still
+access host credentials or mounted files. Use a separate client container/UID when those
+commands are untrusted.
 
 ## Cloud built-in bash route (deployment prerequisite)
 
@@ -149,8 +155,13 @@ and make the waiter executable:
 /run/secrets/harnx-review/{token,client.pem,client.key,ca.pem}
 ```
 
-With the environment above available to the actual built-in child (server `--env` options
-or per-call env bindings), invoke through `bash_exec`:
+This executable route cannot use template `env_passthrough`. Supply the non-secret base
+URL and credential **file paths** to that built-in call via per-call `env` bindings (or a
+dedicated client-only server environment). Mount only its scoped machine credentials.
+Do not forward raw `HARNX_REVIEW_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` globally on a generic
+bash server. The waiter also needs its own authenticated `gh` route when it queries GitHub;
+provide a dedicated proxy/client credential setup rather than exposing a host token to
+unrelated shell calls. Invoke through `bash_exec`:
 
 ```sh
 /opt/harnx-review-client/wait-for-pr-stable.sh --max-wait-seconds 300 \

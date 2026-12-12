@@ -14,10 +14,11 @@ impl Service {
         repo: Repository,
         handle: &mut CacheHandle,
     ) -> Result<(Snapshot, String)> {
-        let base_label = match request.base.clone() {
-            Some(base) => base,
-            None => self.cache.default_branch(&repo).await?,
-        };
+        // Git remote HEAD is name-addressed; use the default from the ID-checked metadata.
+        let base_label = request
+            .base
+            .clone()
+            .unwrap_or_else(|| repo.default_branch.clone());
         let base_sha = self.resolve(handle, &repo, &base_label).await?;
         let head_sha = if request.head == "WORKTREE" {
             self.git

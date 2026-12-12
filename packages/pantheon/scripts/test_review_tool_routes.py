@@ -95,9 +95,11 @@ class Routes(unittest.TestCase):
         self.temporary.cleanup()
 
     @contextmanager
-    def route(self, fixture, sandbox=False, grant=True, passthrough=True, prefix=None, tls_env=None):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HARNX_REVIEW_")}
-        env.update(HARNX_PACKAGE_DIR=str(PACKAGE), HARNX_REVIEW_BASE_URL=fixture.url,
+    def route(self, fixture, sandbox=False, grant=True, passthrough=False, prefix=None, tls_env=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HARNX_REVIEW_")
+               and k not in ("GH_TOKEN", "GITHUB_TOKEN", "HARNX_BASH_ENV_PASSTHROUGH")}
+        env.update(HARNX_BASH_ENV_FILE=str(self.root / "empty.env.bash"),
+                   HARNX_PACKAGE_DIR=str(PACKAGE), HARNX_REVIEW_BASE_URL=fixture.url,
                    HARNX_REVIEW_TOKEN_FILE=str(self.token), HARNX_WAIT_PR_POLL_SECONDS="0.01",
                    HARNX_WAIT_PR_STALL_SECONDS="999", HARNX_WAIT_PR_SETTLE_SECONDS="0",
                    TMPDIR=str(self.work), PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
@@ -111,7 +113,9 @@ class Routes(unittest.TestCase):
             command += ["--allow-read", str(self.secret_dir)]
         if not sandbox:
             command += ["--no-sandbox"]
-        for name in (ENV_NAMES + list(tls_env or {})) if passthrough else ["HARNX_PACKAGE_DIR"]:
+        # Only the explicit built-in executable recipe opts into review config.
+        # Authenticated YAML templates inherit their own env_passthrough names.
+        for name in (ENV_NAMES + list(tls_env or {})) if passthrough else []:
             command += ["--env", name]
         if prefix:
             command = prefix + command
@@ -176,11 +180,48 @@ class Routes(unittest.TestCase):
             self.assertIn('"ok":true', client.call("review_resolve", dict(thread, completed=False)))
             self.assertFalse(json.loads(fixture.calls[-1][3])["completed"])
 
-    def test_no_sandbox_requires_server_env_passthrough_not_sandbox_env(self):
-        with server() as fixture, self.route(fixture, passthrough=False) as client:
+    def assert_ordinary_commands_have_no_ambient_tokens(self, client):
+        script = "#!/usr/bin/env python3\nimport os,json\nprint(json.dumps({k:os.environ.get(k) for k in ['GH_TOKEN','GITHUB_TOKEN','HARNX_REVIEW_TOKEN']}))"
+        for tool in ("exec", "spawn"):
+            arguments = {"command": script, "working_dir": str(self.work), "diff": "none"}
+            if tool == "spawn":
+                arguments["wait"] = {"seconds": 10}
+            text = client.call(tool, arguments)
+            self.assertIn("exit_code: 0", text)
+            for name in ("GH_TOKEN", "GITHUB_TOKEN", "HARNX_REVIEW_TOKEN"):
+                self.assertIn('"' + name + '": null', text)
+            self.assertNotIn("fixture-github-secret", text)
+
+    def test_no_sandbox_scoped_raw_token_auth_does_not_enroll_ordinary_commands(self):
+        secrets = {"GH_TOKEN": "fixture-github-secret", "GITHUB_TOKEN": "fixture-github-secret", "HARNX_REVIEW_TOKEN": TOKEN}
+        with server() as fixture, self.route(fixture, tls_env=secrets) as client:
+            self.assert_ordinary_commands_have_no_ambient_tokens(client)
             text = client.call("review_comments", {"repo_id": 42, "head_sha": SHA})
-            self.assertIn("invalid_configuration", text)
-            self.assertEqual(fixture.calls, [])
+            self.assertIn('"ready":true', text)
+            self.assertEqual(fixture.calls[-1][2]["Authorization"], "Bearer " + TOKEN)
+            self.assert_ordinary_commands_have_no_ambient_tokens(client)
+
+    def assert_scoped_waiter_github_and_machine_auth(self, sandbox):
+        # SHA inference must use authenticated gh, not an ambient shell grant.
+        fake_gh(self.bin, '[[ "$GH_TOKEN" == fixture-gh-secret && "$GITHUB_TOKEN" == fixture-github-secret ]] || exit 92\n'
+                + '[[ "$1" == api && "$2" == repos/owner/repo/commits/feature%2Fname ]] || exit 93\n'
+                + f"printf '%s\\n' {SHA}\n")
+        secrets = {"GH_TOKEN": "fixture-gh-secret", "GITHUB_TOKEN": "fixture-github-secret", "HARNX_REVIEW_TOKEN": TOKEN}
+        with server() as fixture, self.route(fixture, sandbox=sandbox, tls_env=secrets) as client:
+            self.assert_ordinary_commands_have_no_ambient_tokens(client)
+            args = self.args()
+            del args["expected_sha"]
+            text = client.call("wait_for_pr_stable", args)
+            self.assertIn("reason=review_submitted", text)
+            self.assertEqual(fixture.calls[-1][2]["Authorization"], "Bearer " + TOKEN)
+            self.assert_ordinary_commands_have_no_ambient_tokens(client)
+
+    def test_no_sandbox_waiter_scoped_github_and_machine_auth(self):
+        self.assert_scoped_waiter_github_and_machine_auth(sandbox=False)
+
+    def test_sandbox_waiter_scoped_github_and_machine_auth(self):
+        self.sandbox_available()
+        self.assert_scoped_waiter_github_and_machine_auth(sandbox=True)
 
     def test_builtin_exec_installed_representative_route(self):
         installed = self.root / "opt/harnx-review-client"
@@ -188,7 +229,7 @@ class Routes(unittest.TestCase):
         for name in ("harnx-review-client.py", "wait-for-pr-stable.sh", "wait-review-channel.sh"):
             shutil.copyfile(SCRIPTS / name, installed / name)
             (installed / name).chmod(0o755)
-        with server() as fixture, self.route(fixture) as client:
+        with server() as fixture, self.route(fixture, passthrough=True) as client:
             command = (f"{installed}/wait-for-pr-stable.sh --max-wait-seconds 5 "
                        f"--repo owner/repo --branch feature/name --expected-sha {SHA} "
                        f"--review-base-url {fixture.url}")
@@ -226,7 +267,8 @@ class Routes(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and shutil.which("bwrap"), "Linux bubblewrap mount fixture")
     def test_builtin_exec_exact_cloud_mount_paths(self):
         # New production paths are deployment choices, not claims about current images.
-        probe = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--unshare-user", "--", "true"], capture_output=True)
+        probe = subprocess.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--", "true"],
+                               capture_output=True, timeout=10)
         if probe.returncode:
             text = probe.stderr.decode(errors="replace")
             if "Permission denied" in text or "Operation not permitted" in text:
@@ -237,17 +279,37 @@ class Routes(unittest.TestCase):
         for name in ("harnx-review-client.py", "wait-for-pr-stable.sh", "wait-review-channel.sh"):
             shutil.copyfile(SCRIPTS / name, installed / name)
             (installed / name).chmod(0o755)
-        prefix = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+        self.token.chmod(0o400)
+        # Only command scratch/TMPDIR is writable; scripts and credentials stay read-only.
+        # Keep other /tmp paths visible for fixture inputs, without granting writes to them.
+        prefix = ["bwrap", "--unshare-user", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+                  "--bind", str(self.work), str(self.work),
                   "--tmpfs", "/opt", "--dir", "/opt/harnx-review-client", "--ro-bind", str(installed), "/opt/harnx-review-client",
                   "--tmpfs", "/run", "--dir", "/run/secrets", "--dir", "/run/secrets/harnx-review",
                   "--ro-bind", str(self.secret_dir), "/run/secrets/harnx-review", "--"]
-        with server() as fixture, self.route(fixture, prefix=prefix) as client:
+        with server() as fixture, self.route(fixture, prefix=prefix, passthrough=True) as client:
+            mount_check = client.call("exec", {
+                "command": "#!/usr/bin/env python3\n"
+                           "import os, pathlib, stat, tempfile\n"
+                           "work = pathlib.Path.cwd()\n"
+                           "assert pathlib.Path(tempfile.gettempdir()) == work\n"
+                           "with tempfile.TemporaryFile(dir=work) as scratch:\n"
+                           "    scratch.write(b'writable scratch')\n"
+                           "    scratch.flush()\n"
+                           "for path in ['/opt/harnx-review-client', '/run/secrets/harnx-review']:\n"
+                           "    assert os.statvfs(path).f_flag & os.ST_RDONLY, path\n"
+                           "assert stat.S_IMODE(os.stat('/run/secrets/harnx-review/token').st_mode) == 0o400\n"
+                           "print('cloud mount permissions verified')\n",
+                "working_dir": str(self.work), "timeout_secs": 10, "diff": "none"})
+            self.assertIn("exit_code: 0", mount_check)
+            self.assertIn("cloud mount permissions verified", mount_check)
             command = ("HARNX_REVIEW_TOKEN_FILE=/run/secrets/harnx-review/token "
                        "/opt/harnx-review-client/wait-for-pr-stable.sh --max-wait-seconds 5 "
                        f"--repo owner/repo --branch feature/name --expected-sha {SHA} --review-base-url {fixture.url}")
             text = client.call("exec", {"command": command, "working_dir": str(self.work), "timeout_secs": 10, "diff": "none"})
             self.assertIn("exit_code: 0", text)
             self.assertIn("reason=review_submitted", text)
+            self.assertEqual(fixture.calls[-1][2]["Authorization"], "Bearer " + TOKEN)
 
 
 if __name__ == "__main__":

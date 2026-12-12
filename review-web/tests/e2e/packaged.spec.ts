@@ -453,6 +453,13 @@ test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre work
     await expect(page1.getByText('Alice file feedback on added.rs')).toBeVisible();
     await expect(page1.getByText('Alice line 2 feedback')).toBeVisible();
 
+    // 9. Sign out clears protected state and returns to GitHub sign-in prompt
+    await page1.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page1.getByRole('link', { name: /Sign in with GitHub/i }).first()).toBeVisible();
+    await expect(page1.getByText('@alice')).toHaveCount(0);
+    await expect(page1.getByText('Alice file feedback on added.rs')).toHaveCount(0);
+    await expect(page1.getByText('Alice line 2 feedback')).toHaveCount(0);
+
     expect(pageErrors).toEqual([]);
     expect(failedResponses.filter((msg) => !msg.startsWith('410 '))).toEqual([]);
   } finally {

@@ -40,6 +40,7 @@ output:
   tail_lines: 100
   max_output_bytes: 131072
 env: { GH_PAGER: "" }
+env_passthrough: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR", "HARNX_REVIEW_BASE_URL", "HARNX_REVIEW_TOKEN", "HARNX_REVIEW_TOKEN_FILE", "HARNX_REVIEW_CLIENT_CERT", "HARNX_REVIEW_CLIENT_KEY", "HARNX_REVIEW_CA_CERT", "HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS"]
 sandbox:
   read:
     - "~/.config/gh"
@@ -47,7 +48,6 @@ sandbox:
     - "$HARNX_PACKAGE_DIR/scripts/wait-review-channel.sh"
     - "$HARNX_PACKAGE_DIR/scripts/harnx-review-client.py"
     - "/run/secrets/harnx-review"
-  env: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR", "HARNX_REVIEW_BASE_URL", "HARNX_REVIEW_TOKEN", "HARNX_REVIEW_TOKEN_FILE", "HARNX_REVIEW_CLIENT_CERT", "HARNX_REVIEW_CLIENT_KEY", "HARNX_REVIEW_CA_CERT", "HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS"]
 template: false
 script: |
   set -euo pipefail

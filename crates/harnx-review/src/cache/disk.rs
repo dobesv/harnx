@@ -37,6 +37,7 @@ impl Cache {
         write_binding(
             &handle.path,
             &Binding {
+                provenance: super::ObjectProvenance::VerifiedGithubHeads,
                 repo_id: handle.repo_id,
                 last_used: now(),
                 last_fetch: handle._guard.last_fetch,

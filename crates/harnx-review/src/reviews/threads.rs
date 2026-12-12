@@ -30,6 +30,7 @@ impl ReviewStore {
         id: &str,
         request: &AddReply,
     ) -> Result<ReviewVersion> {
+        validation::pushed_parts(target)?;
         self.reply_inner(target, actor, id, request, true).await
     }
     async fn reply_inner(
@@ -74,6 +75,7 @@ impl ReviewStore {
         id: &str,
         request: &SetCompleted,
     ) -> Result<ReviewVersion> {
+        validation::pushed_parts(target)?;
         self.complete_inner(target, id, request, true).await
     }
     async fn complete_inner(

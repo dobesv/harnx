@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App.tsx';
 import type {
@@ -583,7 +583,7 @@ describe('Review App UX & contract invariants', () => {
     expect(reviewCalls).toBeGreaterThanOrEqual(1);
     expect(viewedCalls).toBeGreaterThan(viewedBefore);
 
-    // 401 while saving a file comment preserves draft text and keeps session re-auth banner visible
+    // 401 while saving a file comment hides protected data & drafts, then restores draft on same-actor resume
     await user.click(screen.getByRole('button', { name: /Comment on file/i }));
     const box = screen.getByLabelText(/File comment on edit\.txt/i);
     await user.type(box, 'Draft surviving 401');
@@ -593,8 +593,1728 @@ describe('Review App UX & contract invariants', () => {
     await waitFor(() => {
       expect(screen.getByText(/session expired or was revoked/i)).toBeInTheDocument();
     });
-    expect(screen.getByLabelText(/File comment on edit\.txt/i)).toHaveValue(
-      'Draft surviving 401',
+    expect(screen.getByRole('heading', { name: /GitHub sign-in required/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Bot handled feedback')).not.toBeInTheDocument();
+
+    expireSession = false;
+    await user.click(screen.getByRole('button', { name: /Resume session/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/File comment on edit\.txt/i)).toHaveValue(
+        'Draft surviving 401',
+      );
+    });
+  });
+
+  it('clears protected state and drafts on explicit logout and surfaces revocation failure with retry', async () => {
+    const initialReview = makeReview(1, [
+      {
+        id: '9'.repeat(32),
+        author: { kind: 'github', github_user_id: 7, login: 'alice' },
+        content_version: 1,
+        version: 1,
+        body: 'Sensitive review comment',
+        anchor: {
+          snapshot: makeComparison(makeReview(1)).snapshot,
+          file: makeComparison(makeReview(1)).files[0],
+          quote: null,
+          url: 'http://localhost/review/owner/repo/compare/a...b',
+        },
+        replies: [],
+        completed: false,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    ]);
+    let logoutStatus = 500;
+    let logoutCsrfHeader: string | null = null;
+    let resolveDelayedFile!: (response: Response) => void;
+    let signedIn = true;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          if (!signedIn) {
+            return jsonResponse(
+              { error: 'authentication_required', message: 'Signed out' },
+              401,
+            );
+          }
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-logout-test',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.endsWith('/review/auth/logout') && method === 'POST') {
+          const headers = init?.headers as Record<string, string> | undefined;
+          logoutCsrfHeader = headers?.['X-CSRF-Token'] ?? null;
+          if (logoutStatus >= 400) {
+            return jsonResponse(
+              { error: 'revocation_failed', message: 'NATS unavailable' },
+              logoutStatus,
+            );
+          }
+          signedIn = false;
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedFile = resolve;
+          });
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
     );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('Sensitive review comment')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Comment on file/i }));
+    await user.type(
+      screen.getByLabelText(/File comment on edit\.txt/i),
+      'Confidential draft before logout',
+    );
+
+    // Click Sign out while /file request is still pending and server revoke fails (500)
+    await user.click(screen.getByRole('button', { name: /Sign out/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Sign-out incomplete/i })).toBeInTheDocument();
+    });
+    expect(logoutCsrfHeader).toBe('csrf-logout-test');
+    expect(screen.queryByText('Sensitive review comment')).not.toBeInTheDocument();
+    expect(screen.queryByText('owner/repo')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/File comment on edit\.txt/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: /GitHub sign-in required/i }),
+    ).not.toBeInTheDocument();
+
+    // Resolving delayed file fetch after logout must NOT repopulate UI
+    await act(async () => {
+      resolveDelayedFile(
+        jsonResponse({
+          file: makeComparison(initialReview).files[0],
+          old_content: 'old secret\n',
+          new_content: 'new secret\n',
+          patch: null,
+          placeholder: null,
+        } satisfies FileContent),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('new secret')).not.toBeInTheDocument();
+
+    // Retry sign out succeeds and transitions to signed-out screen
+    logoutStatus = 204;
+    await user.click(screen.getAllByRole('button', { name: /Retry sign out/i })[0]);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: /GitHub sign-in required/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Re-authenticating as the same actor must NOT restore drafts cleared by explicit logout
+    signedIn = true;
+    await user.click(screen.getByRole('button', { name: /Harnx Review home/i }));
+    await act(async () => {
+      window.history.pushState(null, '', '/review/owner/repo/compare/main...feature/name');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    // Still unauthenticated until reload or sign-in; check session directly wasn't leaked
+    expect(
+      screen.queryByDisplayValue('Confidential draft before logout'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('discards prior actor drafts on 401 actor switch and SSE reconnect actor change', async () => {
+    const initialReview = makeReview(1);
+    let currentActor = { github_user_id: 7, login: 'alice' };
+    let sessionStatus: 200 | 401 = 200;
+    let commentPostUnauthorized = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          if (sessionStatus === 401) {
+            return jsonResponse(
+              { error: 'authentication_required', message: 'Expired' },
+              401,
+            );
+          }
+          return jsonResponse({
+            actor: currentActor,
+            csrf_token: `csrf-${currentActor.github_user_id}`,
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: {
+              generation,
+              github_user_id: currentActor.github_user_id,
+              files: {},
+            },
+          });
+        }
+        if (url.includes('/comments') && method === 'POST' && commentPostUnauthorized) {
+          return jsonResponse(
+            { error: 'authentication_required', message: 'Session revoked' },
+            401,
+          );
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByText('@alice');
+    await user.click(await screen.findByRole('button', { name: /Comment on file/i }));
+    await user.type(
+      screen.getByLabelText(/File comment on edit\.txt/i),
+      'Alice private draft',
+    );
+
+    // 401 hides Alice's draft; resuming as Bob must purge Alice's draft
+    commentPostUnauthorized = true;
+    await user.click(screen.getByRole('button', { name: /Save comment/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /GitHub sign-in required/i })).toBeInTheDocument();
+    });
+
+    currentActor = { github_user_id: 8, login: 'bob' };
+    await user.click(screen.getByRole('button', { name: /Resume session/i }));
+    await waitFor(() => {
+      expect(screen.getByText('@bob')).toBeInTheDocument();
+    });
+    expect(screen.queryByDisplayValue('Alice private draft')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+
+    // Now Bob types a draft, and SSE reconnect detects session switched back to Alice
+    await user.click(await screen.findByRole('button', { name: /Comment on file/i }));
+    await user.type(
+      screen.getByLabelText(/File comment on edit\.txt/i),
+      'Bob private draft',
+    );
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2));
+    const bobSse = MockEventSource.instances[MockEventSource.instances.length - 1];
+    currentActor = { github_user_id: 7, login: 'alice' };
+    sessionStatus = 200;
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        bobSse.onerror?.();
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await waitFor(() => {
+      expect(screen.getByText('@alice')).toBeInTheDocument();
+    });
+    await screen.findByRole('button', { name: /Comment on file/i });
+    expect(screen.queryByDisplayValue('Bob private draft')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+  });
+
+  it('hides and clears protected state and drafts on 403 repository_access_denied', async () => {
+    const initialReview = makeReview(1, [
+      {
+        id: '8'.repeat(32),
+        author: { kind: 'github', github_user_id: 7, login: 'alice' },
+        content_version: 1,
+        version: 1,
+        body: 'Private repo note',
+        anchor: {
+          snapshot: makeComparison(makeReview(1)).snapshot,
+          file: makeComparison(makeReview(1)).files[0],
+          quote: null,
+          url: 'http://localhost/review/owner/repo/compare/a...b',
+        },
+        replies: [],
+        completed: false,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    ]);
+    let denyAccess = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-123',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'secret line 1\n',
+            new_content: 'secret line 2\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.includes('/comments') && method === 'POST' && denyAccess) {
+          return jsonResponse(
+            {
+              error: 'repository_access_denied',
+              message: 'Repository access was revoked for this user',
+            },
+            403,
+          );
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('Private repo note')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Comment on file/i }));
+    await user.type(screen.getByLabelText(/File comment on edit\.txt/i), 'Draft before 403');
+
+    denyAccess = true;
+    await user.click(screen.getByRole('button', { name: /Save comment/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /Access denied/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Private repo note')).not.toBeInTheDocument();
+    expect(screen.queryByText('secret line 2')).not.toBeInTheDocument();
+    expect(screen.queryByText('owner/repo')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('Draft before 403')).not.toBeInTheDocument();
+  });
+
+  it('prevents delayed comparison A SSE/mutation responses from overwriting B and isolates same-fileKey drafts', async () => {
+    const headShaA = '1'.repeat(40);
+    const headShaB = '2'.repeat(40);
+    const genA = 'a'.repeat(32);
+    const genB = 'b'.repeat(32);
+
+    const reviewA: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+        target: { kind: 'commit', repo_id: 42, head_sha: headShaA },
+        generation: genA,
+        url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaA}`,
+        comments: [],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+    const reviewB: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+        target: { kind: 'commit', repo_id: 42, head_sha: headShaB },
+        generation: genB,
+        url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaB}`,
+        comments: [
+          {
+            id: '7'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'Authoritative Target B comment',
+            anchor: {
+              snapshot: {
+                repo: reviewA.review.repository,
+                source: 'github',
+                base_sha: baseSha,
+                head_sha: headShaB,
+                merge_base_sha: mergeBaseSha,
+                worktree: null,
+              },
+              file: makeComparison(reviewA).files[0],
+              quote: null,
+              url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaB}`,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+
+    const compA: ComparisonWithReview = {
+      ...makeComparison(reviewA),
+      snapshot: { ...makeComparison(reviewA).snapshot, head_sha: headShaA },
+      target: reviewA.review.target,
+      review: reviewA,
+    };
+    const compB: ComparisonWithReview = {
+      ...makeComparison(reviewB),
+      snapshot: { ...makeComparison(reviewB).snapshot, head_sha: headShaB },
+      target: reviewB.review.target,
+      review: reviewB,
+    };
+
+    let resolveDelayedReviewA!: (res: Response) => void;
+    let resolveDelayedViewedA!: (res: Response) => void;
+    let resolveDelayedCreateA!: (res: Response) => void;
+    let deferA = false;
+
+    window.history.replaceState(null, '', '/review/owner/repo/compare/main...branch-a');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-123',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(url.includes('branch-b') ? compB : compA);
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: compA.files[0],
+            old_content: 'same\n',
+            new_content: 'same\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes(`/reviews/42/${headShaA}/comments`) && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedCreateA = resolve;
+          });
+        }
+        if (url.includes(`/reviews/42/${headShaA}/viewed`) && method === 'GET') {
+          if (deferA) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedViewedA = resolve;
+            });
+          }
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation: genA, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.endsWith(`/reviews/42/${headShaA}`) && method === 'GET') {
+          if (deferA) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedReviewA = resolve;
+            });
+          }
+          return jsonResponse(reviewA);
+        }
+        if (url.includes(`/reviews/42/${headShaB}/viewed`) && method === 'GET') {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation: genB, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.endsWith(`/reviews/42/${headShaB}`) && method === 'GET') {
+          return jsonResponse(reviewB);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('button', { name: /Comment on file/i });
+    await user.click(screen.getByRole('button', { name: /Comment on file/i }));
+    await user.type(
+      screen.getByLabelText(/File comment on edit\.txt/i),
+      'Draft scoped to target A',
+    );
+
+    // Trigger both an SSE refetch and a save mutation on target A, then navigate to target B before either resolves
+    deferA = true;
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const sseA = MockEventSource.instances[0];
+    sseA.emit('invalidate', { reason: 'review' });
+    await user.click(screen.getByRole('button', { name: /Save comment/i }));
+
+    await act(async () => {
+      window.history.pushState(null, '', '/review/owner/repo/compare/main...branch-b');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(await screen.findByText('Authoritative Target B comment')).toBeInTheDocument();
+    // Same fileKey edit.txt on target B must NOT inherit target A's composer or draft!
+    expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+
+    // Now resolve delayed target A SSE & mutation responses
+    const staleReviewA = {
+      ...reviewA,
+      revision: 5,
+      review: {
+        ...reviewA.review,
+        comments: [
+          {
+            id: '6'.repeat(32),
+            author: { kind: 'github' as const, github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'STALE TARGET A COMMENT',
+            anchor: {
+              snapshot: compA.snapshot,
+              file: compA.files[0],
+              quote: null,
+              url: compA.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+      },
+    };
+    await act(async () => {
+      resolveDelayedReviewA(jsonResponse(staleReviewA));
+      resolveDelayedViewedA(
+        jsonResponse({
+          revision: 2,
+          viewed: { generation: genA, github_user_id: 7, files: {} },
+        }),
+      );
+      resolveDelayedCreateA(jsonResponse(staleReviewA));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Target B remains intact and untouched by target A's delayed responses
+    expect(screen.getByText('Authoritative Target B comment')).toBeInTheDocument();
+    expect(screen.queryByText('STALE TARGET A COMMENT')).not.toBeInTheDocument();
+
+    // Returning to target A still preserves Alice's legitimate target A draft
+    deferA = false;
+    await act(async () => {
+      window.history.pushState(null, '', '/review/owner/repo/compare/main...branch-a');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText(/File comment on edit\.txt/i)).toHaveValue(
+        'Draft scoped to target A',
+      );
+    });
+  });
+
+  it('ignores delayed initial compare response after navigating to another comparison', async () => {
+    const headShaA = '3'.repeat(40);
+    const headShaB = '4'.repeat(40);
+    const genA = '3'.repeat(32);
+    const genB = '4'.repeat(32);
+
+    const reviewA: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+        target: { kind: 'commit', repo_id: 42, head_sha: headShaA },
+        generation: genA,
+        url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaA}`,
+        comments: [
+          {
+            id: '3'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'STALE COMPARE A COMMENT',
+            anchor: {
+              snapshot: makeComparison(makeReview(1)).snapshot,
+              file: makeComparison(makeReview(1)).files[0],
+              quote: null,
+              url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaA}`,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+    const reviewB: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+        target: { kind: 'commit', repo_id: 42, head_sha: headShaB },
+        generation: genB,
+        url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaB}`,
+        comments: [
+          {
+            id: '4'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'FRESH COMPARE B COMMENT',
+            anchor: {
+              snapshot: makeComparison(makeReview(1)).snapshot,
+              file: makeComparison(makeReview(1)).files[0],
+              quote: null,
+              url: `http://localhost/review/owner/repo/compare/${baseSha}...${headShaB}`,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+    const compA: ComparisonWithReview = {
+      ...makeComparison(reviewA),
+      snapshot: { ...makeComparison(reviewA).snapshot, head_sha: headShaA },
+      target: reviewA.review.target,
+      review: reviewA,
+    };
+    const compB: ComparisonWithReview = {
+      ...makeComparison(reviewB),
+      snapshot: { ...makeComparison(reviewB).snapshot, head_sha: headShaB },
+      target: reviewB.review.target,
+      review: reviewB,
+    };
+
+    let resolveCompareA!: (res: Response) => void;
+    let compareACalled = false;
+    window.history.replaceState(null, '', '/review/owner/repo/compare/main...slow-a');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-123',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          if (url.includes('slow-a')) {
+            compareACalled = true;
+            return new Promise<Response>((resolve) => {
+              resolveCompareA = resolve;
+            });
+          }
+          return jsonResponse(compB);
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: compB.files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation: genB, github_user_id: 7, files: {} },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(compareACalled).toBe(true));
+
+    await act(async () => {
+      window.history.pushState(null, '', '/review/owner/repo/compare/main...fast-b');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(await screen.findByText('FRESH COMPARE B COMMENT')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveCompareA(jsonResponse(compA));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('FRESH COMPARE B COMMENT')).toBeInTheDocument();
+    expect(screen.queryByText('STALE COMPARE A COMMENT')).not.toBeInTheDocument();
+  });
+
+  it('routes local_commit with source=local, isolates from pushed commit, shows browser-only Submit wording, and supports 410 fallback', async () => {
+    const requestedUrls: string[] = [];
+    const localGen = 'e'.repeat(32);
+    const pushedGen = 'f'.repeat(32);
+    const localReview: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+        target: { kind: 'local_commit', repo_id: 42, head_sha: headSha },
+        generation: localGen,
+        url: `http://localhost/review/owner/repo/compare/${baseSha}...${headSha}?repo_id=42&source=local`,
+        comments: [
+          {
+            id: '5'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'Retained local commit note',
+            anchor: {
+              snapshot: {
+                repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+                source: 'local',
+                base_sha: baseSha,
+                head_sha: headSha,
+                merge_base_sha: mergeBaseSha,
+                worktree: null,
+              },
+              file: makeComparison(makeReview(1)).files[0],
+              quote: null,
+              url: `http://localhost/review/owner/repo/compare/${baseSha}...${headSha}?repo_id=42&source=local`,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+    const pushedReview: ReviewVersion = {
+      ...makeReview(1),
+      review: {
+        ...makeReview(1).review,
+        generation: pushedGen,
+      },
+    };
+    const localComparison: ComparisonWithReview = {
+      ...makeComparison(localReview),
+      snapshot: {
+        ...makeComparison(localReview).snapshot,
+        source: 'local',
+      },
+      branches: {
+        base: 'main',
+        head: 'local-branch',
+        remote_head_matches_pin: false,
+      },
+      pr: { pull_request: null, open_url: null, unavailable: false },
+      review: localReview,
+    };
+    const pushedComparison = makeComparison(pushedReview);
+
+    let return410 = false;
+    window.history.replaceState(
+      null,
+      '',
+      `/review/owner/repo/compare/main...${headSha}?repo_id=42&source=local`,
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        requestedUrls.push(`${method} ${url}`);
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-123',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          if (return410) {
+            return jsonResponse(
+              { error: 'snapshot_unavailable', message: 'Local commit pruned' },
+              410,
+            );
+          }
+          return jsonResponse(
+            url.includes('source=local') ? localComparison : pushedComparison,
+          );
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: localComparison.files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          const gen = url.includes('source=local') ? localGen : pushedGen;
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation: gen, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.includes(`/reviews/42/${headSha}`) && method === 'GET') {
+          return jsonResponse(url.includes('source=local') ? localReview : pushedReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('Local Commit')).toBeInTheDocument();
+    expect(screen.getByText('Browser Review Readiness')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Browser-only local commit review\. Isolated from pushed-commit reviews/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Branch moved past pin')).not.toBeInTheDocument();
+
+    // SSE and viewed calls for local_commit carry source=local
+    await waitFor(() => {
+      expect(
+        requestedUrls.some((entry) =>
+          entry.includes(`/reviews/42/${headSha}/viewed?source=local&generation=${localGen}`),
+        ),
+      ).toBe(true);
+    });
+    expect(MockEventSource.instances[0].url).toContain(`source=local&generation=${localGen}`);
+
+    // Type a draft on local_commit, then switch to pushed GitHub commit with same repo_id & head_sha
+    await user.click(screen.getByRole('button', { name: /Comment on file/i }));
+    await user.type(screen.getByLabelText(/File comment on edit\.txt/i), 'Local-only draft');
+
+    await act(async () => {
+      window.history.pushState(
+        null,
+        '',
+        `/review/owner/repo/compare/main...${headSha}?repo_id=42`,
+      );
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(await screen.findByText('Agent Polling Readiness')).toBeInTheDocument();
+    expect(screen.queryByText('Local Commit')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue('Local-only draft')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/File comment on edit\.txt/i)).not.toBeInTheDocument();
+
+    // 410 on local_commit pinned URL falls back to GET /reviews/42/<headSha>?source=local
+    return410 = true;
+    await act(async () => {
+      window.history.pushState(
+        null,
+        '',
+        `/review/owner/repo/compare/main...${headSha}?repo_id=42&source=local`,
+      );
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(await screen.findByText('Retained local commit note')).toBeInTheDocument();
+    expect(
+      requestedUrls.some((entry) =>
+        entry.endsWith(`GET http://localhost/review/api/reviews/42/${headSha}?source=local`),
+      ),
+    ).toBe(true);
+  });
+
+  it('validates LandingPage repository/WORKTREE guards, navigates to github and local comparisons, and returns home to sign out', async () => {
+    const compareUrls: string[] = [];
+    let logoutCsrf: string | null = null;
+    const githubReview = makeReview(1);
+    const worktreeTarget = {
+      kind: 'worktree' as const,
+      repo_id: 42,
+      mapping: 'local:repo',
+      head_sha: headSha,
+      fingerprint: '9'.repeat(40),
+    };
+    const worktreeReview: ReviewVersion = {
+      revision: 1,
+      review: {
+        ...githubReview.review,
+        target: worktreeTarget,
+        generation: 'w'.repeat(32),
+      },
+    };
+    const worktreeComparison: ComparisonWithReview = {
+      ...makeComparison(worktreeReview),
+      snapshot: {
+        ...makeComparison(worktreeReview).snapshot,
+        source: 'local',
+        worktree: { mapping: 'local:repo', fingerprint: '9'.repeat(40) },
+      },
+      target: worktreeTarget,
+      review: worktreeReview,
+    };
+
+    window.history.replaceState(null, '', '/review/');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-landing',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          compareUrls.push(url);
+          if (url.includes('source=local')) {
+            return jsonResponse(worktreeComparison);
+          }
+          return jsonResponse(makeComparison(githubReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(githubReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: {
+              generation: url.includes('mapping=')
+                ? worktreeReview.review.generation
+                : generation,
+              github_user_id: 7,
+              files: {},
+            },
+          });
+        }
+        if (url.endsWith('/review/auth/logout') && method === 'POST') {
+          const headers = init?.headers as Record<string, string> | undefined;
+          logoutCsrf = headers?.['X-CSRF-Token'] ?? null;
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: /Open a GitHub diff review/i }),
+    ).toBeInTheDocument();
+
+    const repoInput = screen.getByLabelText(/Repository \(owner\/repo\)/i);
+    const baseInput = screen.getByLabelText(/Base ref/i);
+    const headInput = screen.getByLabelText(/Head ref \/ SHA/i);
+
+    // Invalid owner/repo format
+    await user.type(repoInput, 'not-two-parts');
+    await user.type(headInput, 'feature/v1');
+    await user.click(screen.getByRole('button', { name: /Open comparison/i }));
+    expect(screen.getByText('Enter repository as owner/repo.')).toBeInTheDocument();
+    expect(compareUrls).toHaveLength(0);
+
+    // WORKTREE rejected when github source is selected
+    await user.clear(repoInput);
+    await user.type(repoInput, 'owner/repo');
+    await user.clear(headInput);
+    await user.type(headInput, 'WORKTREE');
+    await user.click(screen.getByRole('button', { name: /Open comparison/i }));
+    expect(screen.getByText('WORKTREE requires local source mode.')).toBeInTheDocument();
+    expect(compareUrls).toHaveLength(0);
+
+    // Valid github submission
+    await user.clear(baseInput);
+    await user.type(baseInput, 'main');
+    await user.clear(headInput);
+    await user.type(headInput, 'feature/v1');
+    await user.click(screen.getByRole('button', { name: /Open comparison/i }));
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/review/owner/repo/compare/main...feature%2Fv1');
+    });
+    expect(await screen.findByText('Agent Polling Readiness')).toBeInTheDocument();
+    expect(compareUrls.at(-1)).toContain('head=feature%2Fv1');
+
+    // Return home via HeaderBar
+    await user.click(screen.getByRole('button', { name: /Harnx Review home/i }));
+    expect(
+      await screen.findByRole('heading', { name: /Open a GitHub diff review/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Agent Polling Readiness')).not.toBeInTheDocument();
+
+    // Valid local WORKTREE submission
+    await user.type(screen.getByLabelText(/Repository \(owner\/repo\)/i), 'owner/repo');
+    await user.type(screen.getByLabelText(/Head ref \/ SHA/i), 'WORKTREE');
+    await user.click(screen.getByLabelText(/Configured local checkout \/ WORKTREE/i));
+    await user.click(screen.getByRole('button', { name: /Open comparison/i }));
+
+    await waitFor(() => {
+      expect(`${window.location.pathname}${window.location.search}`).toBe(
+        '/review/owner/repo/compare/WORKTREE?source=local',
+      );
+    });
+    expect(await screen.findByText('Local Worktree')).toBeInTheDocument();
+    expect(screen.getByText('Browser Review Readiness')).toBeInTheDocument();
+    expect(compareUrls.at(-1)).toContain('source=local');
+
+    // Return home and Sign out directly from LandingPage with CSRF token
+    await user.click(screen.getByRole('button', { name: /Harnx Review home/i }));
+    await screen.findByRole('heading', { name: /Open a GitHub diff review/i });
+    await user.click(screen.getByRole('button', { name: /Sign out/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { name: /GitHub sign-in required/i }),
+      ).toBeInTheDocument();
+    });
+    expect(logoutCsrf).toBe('csrf-landing');
+  });
+
+  it('exercises CommentThread Reply, Mark completed/Reopen, two-step Delete, 409 conflicts, and author permissions', async () => {
+    const snap = makeComparison(makeReview(1)).snapshot;
+    const fileEntry = makeComparison(makeReview(1)).files[0];
+    const aliceComment: ReviewDoc['comments'][number] = {
+      id: 'c1'.padEnd(32, '0'),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Alice own comment',
+      anchor: {
+        snapshot: snap,
+        file: fileEntry,
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+    const bobComment: ReviewDoc['comments'][number] = {
+      ...aliceComment,
+      id: 'c2'.padEnd(32, '0'),
+      author: { kind: 'github', github_user_id: 8, login: 'bob' },
+      body: 'Bob shared comment',
+    };
+
+    let currentReview = makeReview(1, [aliceComment, bobComment]);
+    let replyShouldConflict = true;
+    let deleteShouldConflict = true;
+    let deleteCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-thread',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: fileEntry,
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.endsWith(`/comments/${bobComment.id}/replies`) && method === 'POST') {
+          if (replyShouldConflict) {
+            replyShouldConflict = false;
+            currentReview = {
+              revision: 2,
+              review: {
+                ...currentReview.review,
+                comments: currentReview.review.comments.map((c) =>
+                  c.id === bobComment.id ? { ...c, version: 2 } : c,
+                ),
+              },
+            };
+            return jsonResponse(
+              { error: 'review_conflict', message: 'Reply stale version' },
+              409,
+            );
+          }
+          const payload = JSON.parse(String(init?.body)) as {
+            generation: string;
+            version: number;
+            body: string;
+          };
+          expect(payload.version).toBe(2);
+          currentReview = {
+            revision: 3,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.map((c) =>
+                c.id === bobComment.id
+                  ? {
+                      ...c,
+                      version: 3,
+                      replies: [
+                        {
+                          id: 'r1'.padEnd(32, '0'),
+                          author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                          body: payload.body,
+                          created_at: '2026-12-11T01:00:00Z',
+                        },
+                      ],
+                    }
+                  : c,
+              ),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        if (url.endsWith(`/comments/${bobComment.id}/completed`) && method === 'PUT') {
+          const payload = JSON.parse(String(init?.body)) as { completed: boolean };
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.map((c) =>
+                c.id === bobComment.id
+                  ? { ...c, version: c.version + 1, completed: payload.completed }
+                  : c,
+              ),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        if (url.endsWith(`/comments/${aliceComment.id}`) && method === 'DELETE') {
+          deleteCalls += 1;
+          if (deleteShouldConflict) {
+            deleteShouldConflict = false;
+            currentReview = {
+              revision: currentReview.revision + 1,
+              review: {
+                ...currentReview.review,
+                comments: currentReview.review.comments.map((c) =>
+                  c.id === aliceComment.id ? { ...c, content_version: 2, version: 2 } : c,
+                ),
+              },
+            };
+            return jsonResponse(
+              { error: 'review_conflict', message: 'Delete stale content_version' },
+              409,
+            );
+          }
+          const payload = JSON.parse(String(init?.body)) as { content_version: number };
+          expect(payload.content_version).toBe(2);
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              comments: currentReview.review.comments.filter((c) => c.id !== aliceComment.id),
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          return jsonResponse(currentReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const aliceArticle = (await screen.findByText('Alice own comment')).closest('article')!;
+    const bobArticle = screen.getByText('Bob shared comment').closest('article')!;
+
+    // Permission boundary: Alice can Edit/Delete/Select her own comment, not Bob's
+    expect(within(aliceArticle).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(within(aliceArticle).getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    expect(
+      within(aliceArticle).getByLabelText(/Include in Submit/i),
+    ).toBeInTheDocument();
+    expect(within(bobArticle).queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(within(bobArticle).queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    expect(
+      within(bobArticle).queryByLabelText(/Include in Submit/i),
+    ).not.toBeInTheDocument();
+
+    // Reply cancel clears draft, then 409 preserves draft and retry succeeds
+    await user.click(within(bobArticle).getByRole('button', { name: 'Reply' }));
+    await user.type(within(bobArticle).getByLabelText(/Write a reply/i), 'Discarded reply');
+    await user.click(within(bobArticle).getByRole('button', { name: 'Cancel' }));
+    expect(within(bobArticle).queryByLabelText(/Write a reply/i)).not.toBeInTheDocument();
+
+    await user.click(within(bobArticle).getByRole('button', { name: 'Reply' }));
+    expect(within(bobArticle).getByLabelText(/Write a reply/i)).toHaveValue('');
+    await user.type(within(bobArticle).getByLabelText(/Write a reply/i), 'Alice reply to Bob');
+    await user.click(within(bobArticle).getByRole('button', { name: 'Add reply' }));
+
+    await waitFor(() => {
+      expect(within(bobArticle).getByText('Reply stale version')).toBeInTheDocument();
+    });
+    expect(within(bobArticle).getByLabelText(/Write a reply/i)).toHaveValue(
+      'Alice reply to Bob',
+    );
+
+    await user.click(within(bobArticle).getByRole('button', { name: 'Add reply' }));
+    await waitFor(() => {
+      expect(within(bobArticle).getByText('Alice reply to Bob')).toBeInTheDocument();
+    });
+
+    // Any authorized user can Mark completed and Reopen Bob's comment
+    await user.click(within(bobArticle).getByRole('button', { name: 'Mark completed' }));
+    await waitFor(() => {
+      expect(within(bobArticle).getByText('Completed')).toBeInTheDocument();
+    });
+    await user.click(within(bobArticle).getByRole('button', { name: 'Reopen' }));
+    await waitFor(() => {
+      expect(within(bobArticle).queryByText('Completed')).not.toBeInTheDocument();
+    });
+
+    // Two-step Delete: Cancel aborts without DELETE, 409 shows error & refetches, confirm removes comment
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Delete' }));
+    expect(
+      within(aliceArticle).getByRole('button', { name: 'Confirm delete' }),
+    ).toBeInTheDocument();
+    expect(deleteCalls).toBe(0);
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Cancel' }));
+    expect(deleteCalls).toBe(0);
+
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Delete' }));
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => {
+      expect(
+        within(aliceArticle).getByText('Delete stale content_version'),
+      ).toBeInTheDocument();
+    });
+
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Delete' }));
+    await user.click(within(aliceArticle).getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Alice own comment')).not.toBeInTheDocument();
+    });
+  });
+
+  it('reopens ?snapshot= permalinks, falls back on 410 local_commit snapshot, and recovers from invalid routes', async () => {
+    const requestedUrls: string[] = [];
+    const worktreeSnap = {
+      repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+      source: 'local' as const,
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: mergeBaseSha,
+      worktree: { mapping: 'local:repo', fingerprint: '9'.repeat(40) },
+    };
+    const localCommitSnap = {
+      repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+      source: 'local' as const,
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: mergeBaseSha,
+      worktree: null,
+    };
+    const worktreeTarget = {
+      kind: 'worktree' as const,
+      repo_id: 42,
+      mapping: 'local:repo',
+      head_sha: headSha,
+      fingerprint: '9'.repeat(40),
+    };
+    const localTarget = {
+      kind: 'local_commit' as const,
+      repo_id: 42,
+      head_sha: headSha,
+    };
+    const worktreeReview: ReviewVersion = {
+      revision: 1,
+      review: {
+        repository: worktreeSnap.repo,
+        target: worktreeTarget,
+        generation: 'a'.repeat(32),
+        url: 'http://localhost/review/owner/repo/compare/main...WORKTREE',
+        comments: [
+          {
+            id: 's1'.padEnd(32, '0'),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: 'Reopened snapshot annotation',
+            anchor: {
+              snapshot: worktreeSnap,
+              file: makeComparison(makeReview(1)).files[0],
+              quote: null,
+              url: 'http://localhost/review/owner/repo/compare/main...WORKTREE',
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+        reviewers: {},
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      },
+    };
+    const localCommitReview: ReviewVersion = {
+      revision: 1,
+      review: {
+        ...worktreeReview.review,
+        target: localTarget,
+        generation: 'b'.repeat(32),
+        comments: [
+          {
+            ...worktreeReview.review.comments[0],
+            id: 's2'.padEnd(32, '0'),
+            body: 'Retained local snapshot fallback note',
+          },
+        ],
+      },
+    };
+
+    let return410Snapshot = false;
+    window.history.replaceState(null, '', '/review/owner/repo/unknown/path');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        requestedUrls.push(`${method} ${url}`);
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-snap',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.endsWith('/review/api/snapshot') && method === 'POST') {
+          const headers = init?.headers as Record<string, string> | undefined;
+          expect(headers?.['X-CSRF-Token']).toBe('csrf-snap');
+          if (return410Snapshot) {
+            return jsonResponse(
+              { error: 'snapshot_unavailable', message: 'Pinned local commit missing' },
+              410,
+            );
+          }
+          return jsonResponse({
+            snapshot: worktreeSnap,
+            target: worktreeTarget,
+            files: makeComparison(worktreeReview).files,
+          });
+        }
+        if (url.endsWith('/review/api/reviews/open') && method === 'POST') {
+          return jsonResponse(worktreeReview);
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(worktreeReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          const gen = url.includes('source=local')
+            ? localCommitReview.review.generation
+            : worktreeReview.review.generation;
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation: gen, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.includes(`/reviews/42/${headSha}`) && method === 'GET') {
+          return jsonResponse(localCommitReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Invalid route recovery
+    expect(
+      await screen.findByRole('heading', { name: /Invalid review URL/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Unknown review route: /owner/repo/unknown/path')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Back to review home/i }));
+    expect(
+      await screen.findByRole('heading', { name: /Open a GitHub diff review/i }),
+    ).toBeInTheDocument();
+
+    // Valid ?snapshot= worktree reopen uses /api/snapshot + /api/reviews/open (never /api/compare)
+    await act(async () => {
+      window.history.pushState(
+        null,
+        '',
+        `/review/owner/repo/compare/main...WORKTREE?snapshot=${encodeURIComponent(JSON.stringify(worktreeSnap))}&base_label=main&head_label=WORKTREE`,
+      );
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(await screen.findByText('Reopened snapshot annotation')).toBeInTheDocument();
+    expect(screen.getByText('Local Worktree')).toBeInTheDocument();
+    expect(requestedUrls.some((entry) => entry.includes('/review/api/compare'))).toBe(false);
+
+    // 410 on local_commit ?snapshot= falls back to GET /reviews/42/<headSha>?source=local
+    return410Snapshot = true;
+    await act(async () => {
+      window.history.pushState(
+        null,
+        '',
+        `/review/owner/repo/compare/main...feature%2Flocal?snapshot=${encodeURIComponent(JSON.stringify(localCommitSnap))}`,
+      );
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(
+      await screen.findByText('Retained local snapshot fallback note'),
+    ).toBeInTheDocument();
+    expect(
+      requestedUrls.some((entry) =>
+        entry.endsWith(`GET http://localhost/review/api/reviews/42/${headSha}?source=local`),
+      ),
+    ).toBe(true);
+  });
+
+  it('filters FileTree by path/old_path/viewed state and controls explicit Submit selection', async () => {
+    const snap = makeComparison(makeReview(1)).snapshot;
+    const fileAlpha = {
+      ...makeComparison(makeReview(1)).files[0],
+      old_path: 'src/alpha.ts',
+      new_path: 'src/alpha.ts',
+    };
+    const fileBeta = {
+      ...fileAlpha,
+      old_path: 'src/beta.ts',
+      new_path: 'src/beta.ts',
+      old_id: '3'.repeat(40),
+      new_id: '4'.repeat(40),
+    };
+    const fileReadme = {
+      ...fileAlpha,
+      status: 'R',
+      old_path: 'old/notes.md',
+      new_path: 'docs/readme.md',
+      old_id: '5'.repeat(40),
+      new_id: '6'.repeat(40),
+    };
+
+    const c1: ReviewDoc['comments'][number] = {
+      id: 'a1'.padEnd(32, '0'),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'First own comment',
+      anchor: {
+        snapshot: snap,
+        file: fileAlpha,
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+    const c2: ReviewDoc['comments'][number] = {
+      ...c1,
+      id: 'a2'.padEnd(32, '0'),
+      body: 'Second own comment',
+      anchor: { ...c1.anchor, file: fileBeta },
+    };
+    const c3: ReviewDoc['comments'][number] = {
+      ...c1,
+      id: 'b3'.padEnd(32, '0'),
+      author: { kind: 'github', github_user_id: 8, login: 'bob' },
+      body: 'Bob third comment',
+      anchor: { ...c1.anchor, file: fileReadme },
+    };
+
+    let currentReview = makeReview(1, [c1, c2, c3]);
+    const comp: ComparisonWithReview = {
+      ...makeComparison(currentReview),
+      files: [fileAlpha, fileBeta, fileReadme],
+      review: currentReview,
+    };
+    const submitPayloads: { id: string; content_version: number }[][] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-filter',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(comp);
+        }
+        if (url.endsWith('/review/api/file')) {
+          const parsed = JSON.parse(String(init?.body)) as { file: typeof fileAlpha };
+          return jsonResponse({
+            file: parsed.file,
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: {
+              generation,
+              github_user_id: 7,
+              files: {
+                beta: {
+                  base_sha: snap.base_sha,
+                  merge_base_sha: snap.merge_base_sha,
+                  path: 'src/beta.ts',
+                  old_id: fileBeta.old_id,
+                  new_id: fileBeta.new_id,
+                  viewed: true,
+                  collapsed: false,
+                },
+              },
+            },
+          } satisfies ViewedVersion);
+        }
+        if (url.includes('/submit') && method === 'POST') {
+          const body = JSON.parse(String(init?.body)) as {
+            selected: { id: string; content_version: number }[];
+          };
+          submitPayloads.push(body.selected);
+          currentReview = {
+            revision: currentReview.revision + 1,
+            review: {
+              ...currentReview.review,
+              reviewers: {
+                '7': {
+                  author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                  selected: body.selected,
+                },
+              },
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const tree = await screen.findByRole('navigation', { name: /Changed files navigation/i });
+    expect(screen.getByLabelText('1 of 3 viewed')).toBeInTheDocument();
+    expect(within(tree).getByText('src/alpha.ts')).toBeInTheDocument();
+    expect(within(tree).getByText('src/beta.ts')).toBeInTheDocument();
+    expect(within(tree).getByText('docs/readme.md')).toBeInTheDocument();
+
+    // Filter by old_path matches renamed file
+    const filterInput = screen.getByLabelText(/Filter changed files/i);
+    await user.type(filterInput, 'old/notes');
+    expect(within(tree).getByText('docs/readme.md')).toBeInTheDocument();
+    expect(within(tree).queryByText('src/alpha.ts')).not.toBeInTheDocument();
+    expect(within(tree).queryByText('src/beta.ts')).not.toBeInTheDocument();
+
+    // Empty filter state
+    await user.clear(filterInput);
+    await user.type(filterInput, 'no-such-file');
+    expect(within(tree).getByText('No files match current filter.')).toBeInTheDocument();
+    await user.clear(filterInput);
+
+    // Hide viewed files filter hides src/beta.ts
+    const hideViewed = screen.getByLabelText(/Hide viewed files/i);
+    await user.click(hideViewed);
+    expect(within(tree).queryByText('src/beta.ts')).not.toBeInTheDocument();
+    expect(within(tree).getByText('src/alpha.ts')).toBeInTheDocument();
+    await user.click(hideViewed);
+    expect(within(tree).getByText('src/beta.ts')).toBeInTheDocument();
+
+    // Selecting file in FileTree sets aria-current="location"
+    const readmeBtn = within(tree).getByRole('button', { name: /docs\/readme\.md/i });
+    await user.click(readmeBtn);
+    expect(readmeBtn).toHaveAttribute('aria-current', 'location');
+
+    // Explicit Submit selection: uncheck c1, submit only c2, then Clear (empty approval), then Select all mine (2)
+    const c1Card = screen.getByText('First own comment').closest('article')!;
+    const c2Card = screen.getByText('Second own comment').closest('article')!;
+    await user.click(within(c1Card).getByLabelText(/Include in Submit/i));
+
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Ready (1 selected)')).toBeInTheDocument();
+    });
+    expect(submitPayloads[0]).toEqual([{ id: c2.id, content_version: 1 }]);
+    expect(within(c2Card).getByText('Ready for agent')).toBeInTheDocument();
+    expect(within(c1Card).getByText('Saved (not submitted)')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Clear \(empty approval\)/i }));
+    await user.click(screen.getByRole('button', { name: /Submit approval \(0 comments\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Ready (approved, 0 comments)')).toBeInTheDocument();
+    });
+    expect(submitPayloads[1]).toEqual([]);
+
+    await user.click(screen.getByRole('button', { name: /Select all mine \(2\)/i }));
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(2\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Ready (2 selected)')).toBeInTheDocument();
+    });
+    expect(submitPayloads[2]).toEqual([
+      { id: c1.id, content_version: 1 },
+      { id: c2.id, content_version: 1 },
+    ]);
   });
 });

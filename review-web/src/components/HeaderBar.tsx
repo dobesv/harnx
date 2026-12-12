@@ -21,6 +21,7 @@ interface HeaderBarProps {
   onToggleSidebar: () => void;
   onNavigateHome: () => void;
   onLogout: () => void;
+  logoutBusy?: boolean;
   loginHref: string | null;
   onCopyPermalink: (() => void) | null;
 }
@@ -36,6 +37,7 @@ export function HeaderBar({
   onToggleSidebar,
   onNavigateHome,
   onLogout,
+  logoutBusy = false,
   loginHref,
   onCopyPermalink,
 }: HeaderBarProps) {
@@ -101,6 +103,14 @@ export function HeaderBar({
                 Local Worktree
               </span>
             )}
+            {target?.kind === 'local_commit' && (
+              <span
+                className="rv-badge rv-badge-warn"
+                title="Local committed snapshot (isolated from pushed GitHub commits)"
+              >
+                Local Commit
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -153,8 +163,13 @@ export function HeaderBar({
         {actor ? (
           <div className="rv-user-menu">
             <span className="rv-user-login">@{actor.login}</span>
-            <button type="button" className="rv-btn rv-btn-ghost" onClick={onLogout}>
-              Sign out
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost"
+              disabled={logoutBusy}
+              onClick={onLogout}
+            >
+              {logoutBusy ? 'Signing out…' : 'Sign out'}
             </button>
           </div>
         ) : (
@@ -202,7 +217,7 @@ function PrActionLink({ comparison }: { comparison: Comparison }) {
       </span>
     );
   }
-  if (target.kind === 'worktree') {
+  if (target.kind === 'worktree' || target.kind === 'local_commit') {
     return null;
   }
   if (comparison.branches.head && !comparison.branches.remote_head_matches_pin) {

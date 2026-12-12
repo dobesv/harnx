@@ -12,6 +12,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
+#[cfg(unix)]
 const EXECUTABLE_BITS: u32 = 0o111;
 
 pub struct Worktree {

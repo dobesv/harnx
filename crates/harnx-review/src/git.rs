@@ -10,7 +10,7 @@ use std::{
 };
 
 use process_wrap::tokio::ChildWrapper;
-use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::{
     config::Limits,
@@ -85,32 +85,31 @@ impl Git {
         token: Option<&Secret>,
         disk_guard: Option<&Path>,
     ) -> Result<Output> {
+        self.run_with_input(repo, args, token, disk_guard, None)
+            .await
+    }
+
+    pub(crate) async fn run_with_input(
+        &self,
+        repo: Option<&Path>,
+        args: &[&str],
+        token: Option<&Secret>,
+        disk_guard: Option<&Path>,
+        input: Option<&[u8]>,
+    ) -> Result<Output> {
         let _permit = tokio::time::timeout(self.limits.git_timeout, self.slots.acquire())
             .await
             .map_err(|_| Error::limit("Git concurrency queue deadline exceeded"))?
             .map_err(|_| Error::internal())?;
-        let command = self.command(repo, args, token);
+        let mut command = self.command(repo, args, token);
+        if input.is_some() {
+            command.stdin(std::process::Stdio::piped());
+        }
         self.metrics.commands.fetch_add(1, Ordering::Relaxed);
         let child = command::spawn_git(command)?;
         let mut child = Running(child);
-        let stdout = child.0.stdout().take().ok_or_else(Error::internal)?;
-        let stderr = child.0.stderr().take().ok_or_else(Error::internal)?;
-        let max = self.limits.git_output_bytes;
         let operation = async {
-            let pipes = async {
-                let (stdout, _) =
-                    tokio::try_join!(bounded_read(stdout, max), bounded_read(stderr, max))?;
-                let status = child
-                    .0
-                    .inner_mut()
-                    .wait()
-                    .await
-                    .map_err(|_| Error::internal())?;
-                Ok(Output {
-                    success: status.success(),
-                    stdout,
-                })
-            };
+            let pipes = io::collect(&mut child, self.limits.git_output_bytes, input);
             let monitor = async {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(policy::DISK_POLL_MILLIS))
@@ -150,20 +149,30 @@ impl Git {
         disk_guard: bool,
     ) -> Result<()> {
         self.metrics.fetches.fetch_add(1, Ordering::Relaxed);
-        let mut args = vec![
+        // Never import a name from the mutable Git URL, even when it matches a
+        // configured remote. Refs are published separately from ID-certified OIDs.
+        if refs.is_empty() || refs.iter().any(|oid| !crate::model::is_oid(oid)) {
+            return Err(Error::invalid("fetch requires exact authorized object ids"));
+        }
+        let args = [
             "fetch",
+            "--stdin",
             "--no-tags",
-            "--prune",
+            "--refmap=",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
-            "--force",
             "--",
             remote,
         ];
-        args.extend_from_slice(refs);
-        self.run(Some(path), &args, Some(token), disk_guard.then_some(path))
-            .await?
-            .checked()?;
+        self.run_with_input(
+            Some(path),
+            &args,
+            Some(token),
+            disk_guard.then_some(path),
+            Some(refs.join("\n").as_bytes()),
+        )
+        .await?
+        .checked()?;
         Ok(())
     }
 
@@ -185,24 +194,6 @@ impl Git {
             return Err(Error::internal());
         }
         Ok(Some(oid.into()))
-    }
-}
-
-async fn bounded_read(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-    max: usize,
-) -> Result<Vec<u8>> {
-    let mut result = Vec::new();
-    let mut buf = [0u8; policy::IO_BUFFER_BYTES];
-    loop {
-        let n = reader.read(&mut buf).await.map_err(|_| Error::internal())?;
-        if n == 0 {
-            return Ok(result);
-        }
-        if result.len() + n > max {
-            return Err(Error::limit("Git output limit exceeded"));
-        }
-        result.extend_from_slice(&buf[..n]);
     }
 }
 
@@ -230,6 +221,7 @@ pub fn askpass() -> Option<std::process::ExitCode> {
 }
 
 mod command;
+mod io;
 
 fn credential_prompt_matches(prompt: &str) -> bool {
     let Some((_, rest)) = prompt.split_once('\'') else {

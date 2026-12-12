@@ -58,8 +58,7 @@ pub(super) async fn read(
     route: ReviewRoute,
     headers: HeaderMap,
 ) -> Result<Response> {
-    route.committed()?;
-    let (repo, head) = super::super::validation::target_parts(&route.target)?;
+    let (repo, head) = super::super::validation::pushed_parts(&route.target)?;
     let (_, repository) = api
         .auth
         .machine_repository_id(&headers, repo, Some(head), MachineScope::Read)
@@ -72,8 +71,7 @@ pub(super) async fn reply(
     headers: HeaderMap,
     Json(request): Json<AddReply>,
 ) -> Result<Response> {
-    route.committed()?;
-    let (repo, head) = super::super::validation::target_parts(&route.target)?;
+    let (repo, head) = super::super::validation::pushed_parts(&route.target)?;
     let (actor, _) = api
         .auth
         .machine_repository_id(&headers, repo, Some(head), MachineScope::Reply)
@@ -97,8 +95,7 @@ pub(super) async fn complete(
     headers: HeaderMap,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
-    route.committed()?;
-    let (repo, head) = super::super::validation::target_parts(&route.target)?;
+    let (repo, head) = super::super::validation::pushed_parts(&route.target)?;
     api.auth
         .machine_repository_id(&headers, repo, Some(head), MachineScope::Resolve)
         .await?;

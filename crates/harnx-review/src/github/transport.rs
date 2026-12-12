@@ -16,18 +16,21 @@ impl Github {
         method: Method,
         mut url: Url,
         token: &str,
+        json: Option<&serde_json::Value>,
     ) -> Result<(StatusCode, Vec<u8>)> {
         let mut redirects = 0;
         let response = loop {
-            let response = self
+            let request = self
                 .client
                 .request(method.clone(), url.clone())
                 .bearer_auth(token)
                 .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
-                .await
-                .map_err(|_| Error::upstream())?;
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            let request = match json {
+                Some(body) => request.json(body),
+                None => request,
+            };
+            let response = request.send().await.map_err(|_| Error::upstream())?;
             if method == Method::GET && response.status().is_redirection() {
                 url = self.follow_api_redirect(&url, &response, redirects)?;
                 redirects += 1;
@@ -92,4 +95,36 @@ pub(super) fn missing_commit_response(url: &Url, bytes: &[u8]) -> bool {
     }
     serde_json::from_slice::<Failure>(bytes)
         .is_ok_and(|failure| failure.message == format!("No commit found for SHA: {reference}"))
+}
+
+pub(super) fn decode_response<T: serde::de::DeserializeOwned>(
+    status: StatusCode,
+    url: &Url,
+    bytes: &[u8],
+) -> Result<T> {
+    match status {
+        StatusCode::OK => serde_json::from_slice(bytes).map_err(|_| Error::upstream()),
+        StatusCode::UNAUTHORIZED => Err(Error::new(
+            status,
+            "authentication_required",
+            "GitHub authorization expired or revoked",
+        )),
+        StatusCode::FORBIDDEN => Err(Error::forbidden()),
+        StatusCode::UNPROCESSABLE_ENTITY if missing_commit_response(url, bytes) => Err(Error::new(
+            StatusCode::NOT_FOUND,
+            "ref_unavailable",
+            "requested commit unavailable",
+        )),
+        StatusCode::NOT_FOUND => Err(Error::new(
+            status,
+            "ref_unavailable",
+            "repository or published ref unavailable",
+        )),
+        StatusCode::CONFLICT => Err(Error::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "empty_repository",
+            "repository has no reviewable published commit",
+        )),
+        _ => Err(Error::upstream()),
+    }
 }

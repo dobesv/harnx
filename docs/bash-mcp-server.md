@@ -180,6 +180,12 @@ Finished processes stay tracked, so `status` and repeated `wait` calls keep retu
 
 Command templates define custom fixed shell command shapes in YAML files discovered in `$HARNX_PACKAGE_DIR/bash_tools/*.yaml` or specified via `--tool`/`--tools-dir`. Each template registers as a distinct tool with a typed input schema. For in-process custom tools that run BashKit or Monty Python scripts and can call other allowlisted tools, see the [Script Tools Guide](script-tools.md).
 
+### Template-scoped environment
+
+Use top-level `env_passthrough: [NAME, ...]` to inherit host configuration only for one fixed template, with or without sandbox enforcement. Unset names are omitted; fixed top-level `env: {KEY: value}` overrides inherited values. Parameter bindings cannot collide with either declaration. Existing `sandbox.env` remains sandbox-only and is ignored under `--no-sandbox` or `sandbox.enabled: false`.
+
+Generic `exec`/`spawn` do not receive template credentials. Keep reusable tokens out of server-wide `--env`, `HARNX_BASH_ENV_PASSTHROUGH` and `.env.bash`; those settings apply to every command. Sandbox launcher argv contains variable names, not their values. See [environment contracts](../crates/harnx-bash-tools/README.md#environment-key-distinction-env-vs-sandboxenv) for precedence and isolation limits.
+
 ### Reserved template parameters
 
 Every command template automatically injects four reserved parameters into its schema:

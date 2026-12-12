@@ -2,7 +2,7 @@
 
 use crate::{
     error::{Error, Result},
-    model::ReviewTarget,
+    model::{ReviewTarget, Source},
 };
 use axum::{
     extract::{FromRequestParts, Path, Query},
@@ -19,6 +19,7 @@ struct ReviewPath {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewQuery {
+    source: Option<Source>,
     mapping: Option<String>,
     fingerprint: Option<String>,
     pub generation: Option<String>,
@@ -39,15 +40,6 @@ impl ReviewRoute {
             .as_deref()
             .ok_or_else(|| Error::invalid("generation query required"))
     }
-    pub fn committed(&self) -> Result<()> {
-        if matches!(self.target, ReviewTarget::Commit { .. }) {
-            Ok(())
-        } else {
-            Err(Error::invalid(
-                "machine operations support pushed commits only",
-            ))
-        }
-    }
 }
 impl<S: Send + Sync> FromRequestParts<S> for ReviewRoute {
     type Rejection = Error;
@@ -58,20 +50,26 @@ impl<S: Send + Sync> FromRequestParts<S> for ReviewRoute {
         let Query(query) = Query::<ReviewQuery>::from_request_parts(parts, state)
             .await
             .map_err(|_| Error::invalid("invalid review query"))?;
-        let target = match (query.mapping, query.fingerprint) {
-            (None, None) => ReviewTarget::Commit {
+        let target = match (query.source, query.mapping, query.fingerprint) {
+            (None | Some(Source::Github), None, None) => ReviewTarget::Commit {
                 repo_id: path.repo_id,
                 head_sha: path.head,
             },
-            (Some(mapping), Some(fingerprint)) => ReviewTarget::Worktree {
+            (Some(Source::Local), None, None) => ReviewTarget::LocalCommit {
                 repo_id: path.repo_id,
                 head_sha: path.head,
-                mapping,
-                fingerprint,
             },
+            (None | Some(Source::Local), Some(mapping), Some(fingerprint)) => {
+                ReviewTarget::Worktree {
+                    repo_id: path.repo_id,
+                    head_sha: path.head,
+                    mapping,
+                    fingerprint,
+                }
+            }
             _ => {
                 return Err(Error::invalid(
-                    "worktree target requires mapping and fingerprint",
+                    "invalid review source, mapping or fingerprint",
                 ))
             }
         };
