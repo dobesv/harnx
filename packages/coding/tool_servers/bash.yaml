@@ -56,3 +56,6 @@ args:
   # Tell puppeteer not to use sandbox
   - --env
   - PUPPETEER_NO_SANDBOX=1
+
+  # Authentication belongs to proxy middleware or individual template grants,
+  # never a global credential passthrough for ordinary exec/spawn.

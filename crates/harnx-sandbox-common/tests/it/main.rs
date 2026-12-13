@@ -2,4 +2,5 @@
 //! a binary of its own: it sandboxes the test process itself, which can't be
 //! undone.
 
+mod env_transport;
 mod sandbox_exec_env;

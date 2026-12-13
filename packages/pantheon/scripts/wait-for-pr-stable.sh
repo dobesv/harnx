@@ -12,6 +12,39 @@ repo="${REPO:-}"
 branch="${BRANCH:-}"
 head_owner="${HEAD_OWNER:-}"
 base="${BASE:-}"
+expected_sha="${EXPECTED_SHA:-}"
+max_wait_seconds="${HARNX_WAIT_PR_MAX_WAIT_SECONDS:-}"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+original_args=("$@")
+while (($#)); do
+  if (($# < 2)); then printf 'Missing flag value: %s\n' "$1" >&2; exit 1; fi
+  case "$1" in
+    --pr-url) pr_url=$2 ;;
+    --repo) repo=$2 ;;
+    --branch) branch=$2 ;;
+    --head-owner) head_owner=$2 ;;
+    --base) base=$2 ;;
+    --expected-sha) expected_sha=$2 ;;
+    --review-base-url) export HARNX_REVIEW_BASE_URL=$2 ;;
+    --max-wait-seconds) max_wait_seconds=$2 ;;
+    *) printf 'Unknown waiter flag: %s\n' "$1" >&2; exit 1 ;;
+  esac
+  shift 2
+done
+# Supervisor bounds setup, sleeps and in-flight HTTP/gh processes, not only loop iterations.
+# It also forwards termination to its process group for template interruption.
+if [[ -n "$max_wait_seconds" && "${HARNX_WAIT_PR_DEADLINE_ACTIVE:-}" != 1 ]]; then
+  export HARNX_WAIT_PR_DEADLINE_ACTIVE=1
+  exec python3 "$script_dir/harnx-review-client.py" _deadline "$max_wait_seconds" \
+    bash "${BASH_SOURCE[0]}" ${original_args[@]+"${original_args[@]}"}
+fi
+review_configured=0
+[[ -z "${HARNX_REVIEW_BASE_URL:-}" ]] || review_configured=1
+# wait-review-channel.sh owns these when the channel is configured. Define them
+# anyway: bash 3.2 (macOS /bin/bash) expands every name in an arithmetic
+# expression, even after && short-circuits, so set -u would abort on them.
+review_healthy=1
+review_url=""
 
 # In protocol mode stdout carries only progress lines, so everything meant for
 # the model goes to stderr, which becomes the tool result.
@@ -132,7 +165,7 @@ sleep_until_next_poll() {
 count_check_bucket() {
   local bucket="$1"
   awk -F '\t' -v expected="$bucket" '$1 == expected { count += 1 } END { print count + 0 }' \
-    <<<"$check_rows"
+    < <(printf '%s\n' "$check_rows")
 }
 
 print_result() {
@@ -194,7 +227,15 @@ if [[ -z "$pr_url" ]]; then
     "No pull request yet. [Open pull request](${waiting_link})"
 fi
 
+if ((review_configured)); then
+  # shellcheck source=wait-review-channel.sh
+  source "$script_dir/wait-review-channel.sh"
+fi
+
 while true; do
+  if ((review_configured)); then
+    poll_review_channel
+  fi
   if [[ -z "$pr_url" ]]; then
     if matches=$(gh pr list --repo "$repo" --head "$branch" --state open --limit 20 \
       --json url,headRepositoryOwner \
@@ -214,11 +255,14 @@ while true; do
       if [[ -n "$candidate_url" && (-z "$head_owner" || "$owner" == "$head_owner") ]]; then
         matching_urls+=("$candidate_url")
       fi
-    done <<<"$matches"
+    done < <(printf '%s\n' "$matches")
 
     if ((${#matching_urls[@]} == 0)); then
-      emit_progress "Waiting for a PR · ${repo}:${branch}" \
-        "No pull request yet. [Open pull request](${waiting_link})"
+      waiting_markdown="No pull request yet. [Open pull request](${waiting_link})"
+      if ((review_configured)) && [[ -n "$review_url" ]]; then
+        waiting_markdown+=" · [Review pushed commit](${review_url})"
+      fi
+      emit_progress "Waiting for a PR · ${repo}:${branch}" "$waiting_markdown"
       sleep_until_next_poll
       continue
     fi
@@ -229,6 +273,10 @@ while true; do
     fi
 
     pr_url="${matching_urls[0]}"
+    if ((review_configured)); then
+      # A later-discovered PR can be a fork too. Never repoint the pinned review.
+      prepare_review_target
+    fi
     say "Monitoring $pr_url"
   fi
 
@@ -246,7 +294,7 @@ while true; do
   fi
 
   IFS=$'\t' read -r pr_state canonical_url head_oid updated_at comments_fingerprint \
-    reviews_fingerprint <<<"$pr_info"
+    reviews_fingerprint < <(printf '%s\n' "$pr_info")
   if [[ -z "$pr_state" || -z "$canonical_url" || -z "$head_oid" ]]; then
     retry_or_fail "parse pull request" 1 "GitHub returned incomplete pull request data"
     sleep_until_next_poll
@@ -278,12 +326,18 @@ while true; do
   fi
   consecutive_errors=0
 
-  checks_total=$(awk -F '\t' 'NF >= 4 { count += 1 } END { print count + 0 }' <<<"$check_rows")
+  checks_total=$(awk -F '\t' 'NF >= 4 { count += 1 } END { print count + 0 }' < <(printf '%s\n' "$check_rows"))
   checks_pass=$(count_check_bucket pass)
   checks_fail=$(count_check_bucket fail)
   checks_pending=$(count_check_bucket pending)
   checks_skipping=$(count_check_bucket skipping)
   checks_cancel=$(count_check_bucket cancel)
+
+  # A configured channel outage cannot become a healthy GitHub terminal result.
+  if ((review_configured && !review_healthy)); then
+    sleep_until_next_poll
+    continue
+  fi
 
   case "$pr_state" in
     CLOSED)

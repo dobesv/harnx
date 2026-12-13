@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+#[cfg(unix)]
+mod cache_privacy;
+mod cache_quota;
+mod config;
+mod edges;
+mod fixtures;
+mod git_provenance;
+#[path = "../support/github_objects.rs"]
+mod github_objects;
+mod local_config;
+mod service;
+
+mod nats_auth;
+mod nats_reviews;

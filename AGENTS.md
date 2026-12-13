@@ -35,7 +35,7 @@ or stress runs, never `cargo test`. An empty selection needs no test run.
 
 For test infrastructure details, read [test sandbox](docs/development/test-sandbox.md)
 and [writing tests](docs/development/testing.md). For frontend changes, use the
-[Web verification commands](docs/development/web.md#webfrontend-verification) from `web/`.
+[Web verification commands](docs/development/web.md#webfrontend-verification) from `web/` (or `review-web/` for the standalone diff-review UI).
 
 ## Find guidance for your change
 

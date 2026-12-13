@@ -1,4 +1,6 @@
 pub mod args;
+#[cfg(unix)]
+pub mod child_env;
 pub mod config;
 #[cfg(unix)]
 pub mod defaults;

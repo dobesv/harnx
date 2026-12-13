@@ -1,9 +1,26 @@
 use super::*;
 
+#[cfg(test)]
+#[cfg(unix)]
+mod capture_privacy;
+#[cfg(unix)]
+mod credential_env;
+#[cfg(test)]
+#[cfg(unix)]
+mod helper_boundary;
+#[cfg(test)]
+#[cfg(unix)]
+mod helper_identity;
+#[cfg(test)]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod loader_boundary;
 mod long_lines;
 mod new_message;
 mod process_eviction;
 mod process_wait;
+#[cfg(test)]
+#[cfg(unix)]
+mod review_waiter;
 #[cfg(unix)]
 mod template_new_message;
 #[cfg(unix)]

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::{
+    conflict,
+    model::{
+        CommentAnchor, DeleteComment, EditComment, ReviewComment, ReviewDoc, ReviewVersion,
+        ReviewerReady, SubmitReview,
+    },
+    random_id, validation, ReviewStore,
+};
+use crate::{
+    auth::BrowserActor,
+    error::{Error, Result},
+    model::ReviewTarget,
+};
+use chrono::Utc;
+
+impl ReviewStore {
+    pub async fn create_comment(
+        &self,
+        target: &ReviewTarget,
+        actor: &BrowserActor,
+        generation: &str,
+        body: &str,
+        anchor: CommentAnchor,
+    ) -> Result<ReviewVersion> {
+        validation::body_text(body)?;
+        if anchor.snapshot.review_target() != *target {
+            return Err(Error::invalid("anchor belongs to another review target"));
+        }
+        let now = Utc::now();
+        let comment = ReviewComment {
+            id: random_id()?,
+            author: actor.into(),
+            content_version: 1,
+            version: 1,
+            body: body.into(),
+            anchor,
+            replies: Vec::new(),
+            completed: false,
+            created_at: now,
+            updated_at: now,
+        };
+        self.mutate(target, generation, |doc, _| {
+            if doc.comments.len() >= validation::COMMENTS {
+                return Err(Error::limit(
+                    "review has 300 comments; remove feedback before adding more",
+                ));
+            }
+            doc.comments.push(comment.clone());
+            doc.reviewers.remove(&actor.github_user_id);
+            Ok(true)
+        })
+        .await
+    }
+    pub async fn edit_comment(
+        &self,
+        target: &ReviewTarget,
+        actor: &BrowserActor,
+        id: &str,
+        request: &EditComment,
+    ) -> Result<ReviewVersion> {
+        validation::body_text(&request.body)?;
+        self.mutate(target, &request.generation, |doc, _| {
+            let comment = own_comment(doc, id, actor.github_user_id, request.content_version)?;
+            if comment.body == request.body {
+                return Ok(false);
+            }
+            comment.body.clone_from(&request.body);
+            comment.content_version += 1;
+            comment.version += 1;
+            comment.updated_at = Utc::now();
+            clear_selected(doc, actor.github_user_id, id);
+            Ok(true)
+        })
+        .await
+    }
+    pub async fn delete_comment(
+        &self,
+        target: &ReviewTarget,
+        actor: &BrowserActor,
+        id: &str,
+        request: &DeleteComment,
+    ) -> Result<ReviewVersion> {
+        self.mutate(target, &request.generation, |doc, _| {
+            own_comment(doc, id, actor.github_user_id, request.content_version)?;
+            doc.comments.retain(|comment| comment.id != id);
+            clear_selected(doc, actor.github_user_id, id);
+            Ok(true)
+        })
+        .await
+    }
+    pub async fn submit(
+        &self,
+        target: &ReviewTarget,
+        actor: &BrowserActor,
+        request: &SubmitReview,
+    ) -> Result<ReviewVersion> {
+        let mut selected = request.selected.clone();
+        selected.sort_by(|a, b| a.id.cmp(&b.id));
+        if selected.len() > validation::COMMENTS
+            || selected.windows(2).any(|w| w[0].id == w[1].id)
+            || request.expected_revision == 0
+        {
+            return Err(Error::invalid(
+                "invalid Submit selection or expected revision",
+            ));
+        }
+        self.mutate(target, &request.generation, |doc, revision| {
+            for item in &selected {
+                own_comment(doc, &item.id, actor.github_user_id, item.content_version)?;
+            }
+            if doc
+                .reviewers
+                .get(&actor.github_user_id)
+                .is_some_and(|ready| ready.selected == selected)
+            {
+                return Ok(false);
+            }
+            if revision != request.expected_revision {
+                return Err(conflict());
+            }
+            if !doc.reviewers.contains_key(&actor.github_user_id)
+                && doc.reviewers.len() >= validation::REVIEWERS
+            {
+                return Err(Error::limit("review has 300 ready reviewers"));
+            }
+            doc.reviewers.insert(
+                actor.github_user_id,
+                ReviewerReady {
+                    author: actor.into(),
+                    selected: selected.clone(),
+                },
+            );
+            Ok(true)
+        })
+        .await
+    }
+}
+fn own_comment<'a>(
+    doc: &'a mut ReviewDoc,
+    id: &str,
+    user: u64,
+    content_version: u64,
+) -> Result<&'a mut ReviewComment> {
+    let comment = doc
+        .comments
+        .iter_mut()
+        .find(|comment| comment.id == id)
+        .ok_or_else(conflict)?;
+    if !comment.author.owns(user) {
+        return Err(Error::forbidden());
+    }
+    if comment.content_version != content_version {
+        return Err(conflict());
+    }
+    Ok(comment)
+}
+
+fn clear_selected(doc: &mut ReviewDoc, user: u64, id: &str) {
+    if doc.reviewers.get(&user).is_some_and(|ready| {
+        ready.selected.is_empty() || ready.selected.iter().any(|item| item.id == id)
+    }) {
+        // Readiness is the author's exact selection, not the surviving subset of it.
+        doc.reviewers.remove(&user);
+    }
+}

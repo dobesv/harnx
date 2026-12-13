@@ -6,10 +6,12 @@ Verify the Web UI and preserve live state, modal, and tool-update behavior.
 
 ### Web/Frontend Verification
 
-**Run all web/frontend commands from `web/`, never the repo root.** The root has no
+**Run frontend commands from the target package directory (`web/` or `review-web/`), never the repo root.** The root has no
 `package.json`, so corepack cannot resolve the pnpm version and attempts to download
-into a read-only cache, failing with `EROFS: read-only file system`. The `web/`
-directory has `web/package.json` with the pnpm version pinned in `packageManager`.
+into a read-only cache, failing with `EROFS: read-only file system`. Both `web/package.json`
+and `review-web/package.json` pin their pnpm version in `packageManager`.
+
+For the main session UI (`web/`):
 
 ```sh
 cd web
@@ -19,8 +21,30 @@ pnpm exec vitest run                                # Unit tests
 pnpm test:e2e                                       # Playwright end-to-end tests
 ```
 
-**Use `tsc -b`, not `tsc --noEmit`.** The root tsconfig sets `files: []` so
-`--noEmit` is hollow and always exits 0; `-b` builds the actual project references.
+**Use `tsc -b`, not `tsc --noEmit`.** Both `web/tsconfig.json` and `review-web/tsconfig.json`
+set `files: []`, so `--noEmit` is hollow and always exits 0; `-b` builds the actual project references.
+
+### Standalone review UI (`review-web/`)
+
+The standalone diff-review UI pairs with `harnx-review`; see [harnx-review](../../crates/harnx-review/README.md#browser-protocol-and-security) and [review state API](../../crates/harnx-review/docs/state-api.md) for the backend HTTP, OAuth/CSRF, 429 throttle, and NATS state contracts.
+
+```sh
+cd review-web
+pnpm exec tsc -b                                    # Typecheck project references
+pnpm exec oxlint                                    # Lint
+pnpm exec vitest run                                # Unit/component tests (setup.ts fails on console.error/window.error/unhandledrejection)
+pnpm build                                          # Production bundle into dist/ (required before packaged E2E)
+umask 0002 && pnpm test:e2e                         # Packaged Playwright E2E against harnx-review
+```
+
+Packaged E2E (`review-web/tests/e2e/packaged.spec.ts`) builds and spawns `crates/harnx-review/tests/packaged_smoke_fixture.rs` against `review-web/dist`. Prerequisites: `pnpm build` already run, Playwright Chromium installed, `git` with `git-http-backend`, `PROTOC=/usr/bin/protoc` when Cargo's registry sits on a `noexec` mount (the spec defaults `PROTOC` to `/usr/bin/protoc` if unset), and pinned `nats-server` 2.15.3 on `PATH` (`.tool-versions`; e.g., `export PATH="$(asdf where nats-server)/bin:$PATH"`). Running under `umask 0002` exercises `private_fixture_root()`'s `0o700` directory creation against `harnx-review`'s group/other-writable cache-ancestor check.
+
+Preserve these client invariants in `review-web/`:
+
+1. **Session-bound CSRF (`RequestScope`)** — `ReviewApiClient` (`review-web/src/lib/api.ts`) stores no shared/mutable `csrfToken`, and `getSession()` has no side effects. Every non-GET method (`logout`, `openReview`, `reopenSnapshot`, `getFile`, comment/reply/completion/submit mutations, `putViewed`) requires `RequestScope { csrfToken, signal }` captured from the accepted session (`sessionRef.current` / `activeSession`) at action time. A discarded `getSession()` response (closed SSE, stale `contextEpochRef` or `authCheckSeqRef`, or actor switch) must never swap the token sent by later writes; mutating shared client state there once allowed account A's retained draft to submit with account B's credentials.
+2. **Actor and epoch fences** — `contextEpochRef` + `AbortController` (`bumpContextEpoch()` / `isCurrentEpoch()`) and `authCheckSeqRef` (`review-web/src/App.tsx`) fence compare/file/review/viewed/SSE and session-check responses across route changes, auth loss, `csrf_rejected`, read `429`, and logout. `scopedDraftsRef` and `scopedEditBaselinesRef` mirror React state synchronously so post-`await` save handlers preserve newer keystrokes and advance edit baselines to the server-acknowledged `content_version`.
+3. **Draft scrubbing vs. hidden retention** — `clearAllDrafts()` scrubs drafts on logout, actor switch (`github_user_id` change or unverifiable prior actor), and true denial (`403` other than `csrf_rejected`, or `404 ref_unavailable`). Across `401`, `403 csrf_rejected` verification, `429 github_rate_limited`, and transient `5xx`/network `getSession()` errors, drafts remain hidden behind `preservedActorId` and restore only after `getSession()` confirms the same `github_user_id`.
+4. **Rate-limit cooldowns** — `scheduleCooldownExpiry` (`review-web/src/lib/rateLimit.ts`) chains `setTimeout` slices bounded by `MAX_TIMER_SLICE_MS` (`2_147_483_647`) so large `retry_after_seconds` values never overflow 32-bit timers without shortening the wait. Active cooldowns (`isRateLimitCooldownActive()`) pause SSE, abort parallel file fetches on `file` `429`, guard network handlers without auto-replaying mutations, and clear on `401`, true denial, logout, or actor switch.
 
 ### Session status vs the `/events` wake-up channel
 

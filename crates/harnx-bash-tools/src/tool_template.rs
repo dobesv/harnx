@@ -38,6 +38,9 @@ pub struct ToolTemplate {
     #[serde(default)]
     pub(crate) output: TemplateOutputOptions,
     pub(crate) env: Option<HashMap<String, String>>,
+    /// Host variables inherited only by this template, with or without sandboxing.
+    #[serde(default)]
+    pub(crate) env_passthrough: Vec<String>,
     pub(crate) sandbox: Option<SandboxConfig>,
     #[serde(default)]
     pub(crate) template: bool,
@@ -482,6 +485,12 @@ fn validate_env_name_uniqueness(template: &ToolTemplate) -> Result<()> {
     // overwrite author-fixed env values—undermining the security boundary.
     let mut parameters_by_env_name = HashMap::new();
 
+    for name in &template.env_passthrough {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            anyhow::bail!("invalid env_passthrough name: must be non-empty without '=' or NUL");
+        }
+    }
+
     for parameter in template.parameters.keys() {
         let env_name = param_to_env_name(parameter)?;
         if let Some(first_parameter) =
@@ -489,6 +498,15 @@ fn validate_env_name_uniqueness(template: &ToolTemplate) -> Result<()> {
         {
             anyhow::bail!(
                 "parameters `{first_parameter}` and `{parameter}` both map to environment variable `{env_name}`"
+            );
+        }
+        if template
+            .env_passthrough
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&env_name))
+        {
+            anyhow::bail!(
+                "parameter `{parameter}` maps to environment variable `{env_name}`, which clashes with env_passthrough"
             );
         }
         if template
@@ -923,6 +941,84 @@ script: echo ok
         assert!(message.contains("parameter `foo`"), "{message}");
         assert!(message.contains("`FOO`"), "{message}");
         assert!(message.contains("top-level `env:` entry"), "{message}");
+    }
+
+    #[test]
+    fn env_passthrough_validates_names_and_rejects_parameter_collision() {
+        for declaration in [
+            "env_passthrough: ['']",
+            "env_passthrough: ['TOKEN=secret']",
+            "env_passthrough: [\"TOKEN\\0SUFFIX\"]",
+            "env_passthrough: [TOKEN]\nparameters:\n  token: { type: string }",
+            "env_passthrough: [token]\nparameters:\n  token: { type: string }",
+        ] {
+            let yaml = format!("name: scoped\n{declaration}\nscript: echo ok\n");
+            let error = parse_template_str(&yaml, Path::new("scoped.yaml")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("env_passthrough"),
+                "{error:#}"
+            );
+        }
+        let template = parse_template_str(
+            "name: scoped\nenv_passthrough: [TOKEN, OPTIONAL]\nenv: {TOKEN: fixed}\nscript: echo ok\n",
+            Path::new("scoped.yaml"),
+        )
+        .unwrap();
+        assert_eq!(template.env_passthrough, ["TOKEN", "OPTIONAL"]);
+    }
+
+    #[test]
+    fn shipped_bash_configs_keep_credentials_template_scoped_and_mirrored() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let config = |package| {
+            let yaml =
+                fs::read_to_string(root.join(format!("packages/{package}/tool_servers/bash.yaml")))
+                    .unwrap();
+            serde_yaml::from_str::<serde_yaml::Value>(&yaml).unwrap()
+        };
+        let pantheon = config("pantheon");
+        assert_eq!(pantheon, config("coding"));
+        let args = pantheon["args"].as_sequence().unwrap();
+        // New credentials must never be opted into every ordinary command.
+        for value in args {
+            let arg = value.as_str().unwrap();
+            assert!(
+                !arg.contains("TOKEN"),
+                "global credential passthrough: {arg}"
+            );
+            assert!(
+                !arg.starts_with("HARNX_REVIEW_"),
+                "global client config: {arg}"
+            );
+        }
+        assert_eq!(pantheon["middleware"][0]["match"], "^bash_(exec|spawn)$");
+        assert_eq!(pantheon["middleware"][0]["on_error"], "deny");
+        let _guard = crate::test_support::env_lock();
+        let package = root.join("packages/pantheon");
+        let _package_env = crate::test_support::EnvVar::set("HARNX_PACKAGE_DIR", &package);
+        let templates = discover_templates(Some(&package), &[], &[]).unwrap();
+        for name in [
+            "wait_for_pr_stable",
+            "review_url",
+            "review_comments",
+            "review_reply",
+            "review_resolve",
+        ] {
+            let template = templates
+                .iter()
+                .find(|template| template.name == name)
+                .unwrap();
+            assert!(template
+                .env_passthrough
+                .contains(&"HARNX_REVIEW_TOKEN".into()));
+            assert!(template
+                .env_passthrough
+                .contains(&"HARNX_REVIEW_TOKEN_FILE".into()));
+            assert_eq!(
+                template.env_passthrough.contains(&"GH_TOKEN".into()),
+                name == "wait_for_pr_stable"
+            );
+        }
     }
 
     #[test]
