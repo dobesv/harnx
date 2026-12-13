@@ -30,6 +30,8 @@ tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
+harnx-nats-common = { path = "../harnx-nats-common" }
 harnx-toolset-server = { path = "../harnx-toolset-server", features = ["test-support"] }
 harnx-test-bins = { path = "../harnx-test-bins" }
 reqwest = { workspace = true }

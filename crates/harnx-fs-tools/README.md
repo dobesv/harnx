@@ -329,6 +329,34 @@ cargo run -p harnx-fs-tools --example outline_eval -- --max-depth 4 \
   .github/workflows/ci.yaml /0/jobs/changes
 ```
 
+### Model directory and glob listings
+
+Model `ls` and `find` responses fit within 131,072 bytes of compact serialized
+`CallToolResult`, including audience annotations, summaries and final negotiated
+execution-context metadata. Fitting responses keep their existing content.
+Oversized responses keep the longest whole prefix of count-selected display
+rows; they never cut a filename or pack later small rows around a large one.
+A shorter summary can preserve all rows when only the original summary was too
+large. Notices distinguish count-selected rows withheld for response size from
+unscanned or uncollected matches whose total is unknown. A zero-row byte cut is
+an explicit notice, not an empty-directory or no-matches result.
+
+Shared MCP, native NATS, bespoke `FsServer` and direct model helpers use the same
+row policy. Dispatch measures after capability filtering and real provenance
+attestation. If required metadata plus the minimum truthful notice cannot fit,
+delivery fails outside the normal result (`ErrorData` on MCP, recoverable
+`ToolReply.result` error on NATS); it never removes valid provenance or returns
+an oversized success. This exceptional failure does not change other tools'
+strict-budget errors or script contracts.
+
+Native `find` progress keeps the initial search-root location live, but publishes
+discovered paths only from the delivered prefix. Its recorded final progress,
+result and attestation timestamp survive cache hits and journal replay unchanged.
+Discovery still uses the existing line-based parser: filenames containing a
+newline, or starting with `[`, remain ambiguous. Byte fitting uses collected row
+boundaries, not that parser; this change does not redefine filename display or
+progress parsing.
+
 ### Output in `bash` scripts
 
 This applies when the `bash` tool calls `harnx-fs-tools` natively, behind `harnx-mcp-bridge` with `--mcp-stdio`, or through the k8s sandbox gateway. A server built before the request travelled over MCP answers in the direct-call style, and the command then prints that text.

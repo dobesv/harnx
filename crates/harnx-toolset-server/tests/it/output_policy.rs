@@ -1,6 +1,8 @@
 //! `ResultLimits` driven by `OutputPolicies`, against a real broker, real
 //! attachment storage and the real `attachment_read` handler.
 
+mod excerpt;
+
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use harnx_attachment_tools::{handlers::attachment_read, ResultStyle};

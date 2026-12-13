@@ -837,6 +837,9 @@ impl FsServer {
             .map_err(|err| internal_error(format!("cannot access '{}': {err}", params.path)))?;
 
         if !metadata.is_dir() {
+            if style == ResultStyle::Model {
+                return super::model_list::not_directory(&params.path);
+            }
             return tool_error(format!(
                 "'{}' is not a directory. Use read_file for files.",
                 params.path
@@ -856,35 +859,14 @@ impl FsServer {
             return Ok(script_ls(listing, DEFAULT_MAX_BYTES));
         }
 
-        if entries.is_empty() {
-            return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "{} (empty directory)",
-                params.path
-            ))]));
-        }
-
-        let entry_count = entries.len();
-        let mut output = entries.join("\n");
-        if limit_reached {
-            let _ = write!(
-                output,
-                "\n\n[Truncated at {} entries. Use find_files for targeted search.]",
-                DEFAULT_LS_LIMIT
-            );
-        }
-        if scan_count >= LS_SCAN_HARD_LIMIT {
-            let _ = write!(
-                output,
-                "\n[Scan stopped at {} entries to prevent excessive I/O.]",
-                LS_SCAN_HARD_LIMIT
-            );
-        }
-
-        let summary = ls_summary(&params.path, entry_count, scan_count, limit_reached);
-        Ok(CallToolResult::success(vec![
-            ContentBlock::text(output).with_audience(vec![Role::Assistant]),
-            ContentBlock::text(summary).with_audience(vec![Role::User]),
-        ]))
+        super::model_list::model_listing(
+            entries,
+            &params.path,
+            super::model_list::ListingFacts::Ls {
+                scan_count,
+                limit_reached,
+            },
+        )
     }
 
     pub(crate) async fn search_files_impl(
@@ -991,27 +973,15 @@ impl FsServer {
                 (prefix.as_deref(), DEFAULT_MAX_BYTES),
             ));
         }
-        if !found_any {
-            return Ok(CallToolResult::success(vec![ContentBlock::text(
-                "No files found matching pattern".to_string(),
-            )]));
-        }
-        let path_count = paths.len();
-
-        let mut output = paths.join("\n");
-        if limit_reached {
-            let _ = write!(
-                output,
-                "\n\n[Truncated at {} results. Use a more specific pattern.]",
-                max_results
-            );
-        }
-
-        let summary = find_summary(path_count, max_results, limit_reached);
-        Ok(CallToolResult::success(vec![
-            ContentBlock::text(output).with_audience(vec![Role::Assistant]),
-            ContentBlock::text(summary).with_audience(vec![Role::User]),
-        ]))
+        super::model_list::model_listing(
+            paths,
+            "",
+            super::model_list::ListingFacts::Find {
+                max_results,
+                limit_reached,
+                found_any,
+            },
+        )
     }
 }
 

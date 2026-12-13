@@ -40,7 +40,7 @@ impl PendingReply {
     /// `allow_images` is set) the image projection, then a retained size
     /// error. The error keeps the original outcome's category — only a
     /// successful reply becomes Recoverable. `allow_images` is `true` only
-    /// on the `complete_for_delivery` path; raw `InvocationJournal::complete`
+    /// on the `complete_presented_for_delivery` path; raw `InvocationJournal::complete`
     /// still bounds and may size-error-swap, but keeps the existing
     /// metadata contract — no `finalize_journal_reply` attestation, no
     /// image offload — so recovery callers such as deadline_recovery

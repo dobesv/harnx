@@ -13,6 +13,7 @@ mod drain;
 mod execution;
 pub mod filter;
 mod invocation;
+pub mod listing_presentation;
 use invocation::invoke_uncached_tool;
 #[cfg(test)]
 use invocation::{

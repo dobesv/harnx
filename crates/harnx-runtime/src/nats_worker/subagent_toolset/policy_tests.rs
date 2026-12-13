@@ -75,8 +75,10 @@ async fn generated_prompt_schema_preserves_strict_and_non_strict_null_semantics(
         }
         assert!(!advice.contains("token_budget"));
         assert!(!spec.description.contains("token_budget"));
-        assert!(!spec.description.contains("retry"));
-        assert!(!spec.description.contains("termination"));
+        // Deadline advice must not revive automatic retries or termination
+        // policy. Tool help separately explains completed-result recovery.
+        assert!(!advice.contains("retry"));
+        assert!(!advice.contains("termination"));
         if let Some(policy) = &policy {
             assert!(advice.contains(&format!("{} seconds", policy.timeout_secs)));
         } else {
