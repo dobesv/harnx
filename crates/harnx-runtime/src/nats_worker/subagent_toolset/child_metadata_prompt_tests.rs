@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod bounded_response_tests;
+
 /// A stub model that always answers with the same reply.
 fn reply_model() -> crate::agent_loop::AgentCallFn {
     Arc::new(|_, _, _| {

@@ -116,7 +116,7 @@ async fn script_fetch_non_2xx_is_still_an_error() {
 }
 
 #[tokio::test]
-async fn direct_fetch_results_are_unchanged() {
+async fn direct_fetch_discloses_selection_but_keeps_errors_and_shape() {
     let (_mock, url) = page("/page", "0123456789abcdefghij", "text/plain").await;
     let reply = call("fetch_txt", json!({"url": url}), false).await.unwrap();
     assert!(reply.get("structuredContent").is_none());
@@ -124,7 +124,12 @@ async fn direct_fetch_results_are_unchanged() {
         .await
         .unwrap();
     assert!(reply.get("structuredContent").is_none());
-    assert_eq!(reply["content"][0]["text"], "0123456789");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Selection omitted source content"));
+    assert!(
+        text.ends_with("start_index=10 to continue in the original source (10 more characters).")
+    );
+    assert!(text.contains("\n0123456789\n"));
 
     let (_mock, url) = page("/data", r#"{"alpha": "0123456789"}"#, "application/json").await;
     let reply = call("fetch_json", json!({"url": url, "max_length": 12}), false)
@@ -134,7 +139,7 @@ async fn direct_fetch_results_are_unchanged() {
     assert!(reply["content"][0]["text"]
         .as_str()
         .unwrap()
-        .starts_with("[JSON preview: output truncated by max_length/start_index]\n"));
+        .contains("Selected JSON is a preview, not necessarily valid JSON."));
 
     let (_mock, url) = page("/page", "aaaa\nbbbb\ncccc\n", "text/plain").await;
     let reply = call(

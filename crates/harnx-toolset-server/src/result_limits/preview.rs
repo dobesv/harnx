@@ -83,7 +83,22 @@ pub(super) fn head_tail(text: &str, budget: usize, url: Option<&str>) -> String 
     if text.len() <= budget {
         return text.to_owned();
     }
-    let marker = |start: usize, end: usize| omitted(text.len(), start, end, url);
+    fit_head_tail(text, budget, |start, end| {
+        omitted(text.len(), start, end, url)
+    })
+}
+
+/// These byte ranges describe only the displayed excerpt, never its original.
+pub(super) fn derived_head_tail(text: &str, budget: usize) -> String {
+    fit_head_tail(text, budget, |start, end| {
+        format!("\n[… excerpt-local bytes {start}:{end} omitted from this preview]\n")
+    })
+}
+
+fn fit_head_tail(text: &str, budget: usize, marker: impl Fn(usize, usize) -> String) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
     // Widest marker: every number at its largest width.
     let reserve = marker(text.len(), text.len()).len() + text.len().to_string().len();
     if reserve >= budget {

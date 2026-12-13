@@ -59,6 +59,14 @@ fn spawn_exa_server(port: u16) -> ChildGuard {
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
+        .args([
+            "--max-result-bytes=2048",
+            "--result-shape",
+            "text",
+            "--tool-result-policy=web_fetch_exa=max_bytes:1024",
+            "--no-retain-result",
+            "--no-result-outline",
+        ])
         .env_remove("EXA_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

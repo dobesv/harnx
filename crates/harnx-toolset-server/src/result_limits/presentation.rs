@@ -147,7 +147,7 @@ impl FitJob {
     /// alone doesn't fit. Runs off the async runtime: outlines may parse for
     /// up to about two seconds.
     pub async fn run(self) -> Option<Value> {
-        tokio::task::spawn_blocking(move || self.fit())
+        tokio::task::spawn_blocking(move || self.fit(false))
             .await
             .unwrap_or_else(|error| {
                 log::warn!("oversized tool result preview failed: {error}");
@@ -155,7 +155,18 @@ impl FitJob {
             })
     }
 
-    fn fit(&self) -> Option<Value> {
+    /// Fit a derived excerpt without inventing coordinates in the retained
+    /// original. Recovery belongs in `notice`, not in window-local markers.
+    pub(super) async fn run_derived(self) -> Option<Value> {
+        tokio::task::spawn_blocking(move || self.fit(true))
+            .await
+            .unwrap_or_else(|error| {
+                log::warn!("derived tool result preview failed: {error}");
+                None
+            })
+    }
+
+    fn fit(&self, derived: bool) -> Option<Value> {
         let minimal = (self.wrap)(self.notice.clone());
         let minimal_len = serialized_len(&minimal);
         if minimal_len > self.budget {
@@ -167,7 +178,11 @@ impl FitJob {
         let room = self.budget - minimal_len;
         let mut available = room;
         for _ in 0..FIT_ATTEMPTS {
-            let candidate = (self.wrap)(format!("{}\n{}", self.notice, self.preview(available)));
+            let candidate = (self.wrap)(format!(
+                "{}\n{}",
+                self.notice,
+                self.preview(available, derived)
+            ));
             let size = serialized_len(&candidate);
             if size <= self.budget {
                 return Some(candidate);
@@ -181,7 +196,10 @@ impl FitJob {
         Some(minimal)
     }
 
-    fn preview(&self, budget: usize) -> String {
+    fn preview(&self, budget: usize, derived: bool) -> String {
+        if derived {
+            return super::preview::derived_head_tail(&self.source, budget);
+        }
         preview(
             &PreviewSource {
                 text: &self.source,

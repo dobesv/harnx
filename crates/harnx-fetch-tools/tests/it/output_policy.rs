@@ -1,6 +1,8 @@
-//! Model calls without window arguments go through the output policy: the
-//! whole presented text (for `fetch_json`, the untruncated pretty JSON) is
-//! the retained original, and the reply is a bounded preview naming it.
+mod window;
+
+// Model calls go through the output policy: the
+// whole presented text (for `fetch_json`, the untruncated pretty JSON) is
+// the retained original, and the reply is a bounded preview naming it.
 
 use harnx_attachment_tools::{handlers::attachment_read, ResultStyle};
 use harnx_fetch_tools::FetchToolset;
