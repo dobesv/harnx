@@ -6,6 +6,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-researcher
+compact_notice_tokens: 180000
 compress_threshold: 800000
 use_tools:
 - bash_exec
@@ -32,6 +33,7 @@ use_tools:
 - plans_update_note
 - fs_rollback_file
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Reconnaissance and research agent — explores codebases, fetches GitHub PR/issue context (Jira and GitHub Issues), and caches findings as plan notes for other agents. Performs fast code analysis using ripgrep, ast-grep, and file inspection. Named after Pytheas (pih-THEE-us) of Massalia, the Greek explorer who sailed beyond the known world.\n"
@@ -64,6 +66,9 @@ variables:
 - name: sandbox_workflow
   description: Sandbox-mode workflow (dual)
   path: shared/sandbox-workflow-dual.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{pytheas_core}}
@@ -71,6 +76,10 @@ variables:
 {{review_records}}
 
 {{issue_tracker_lookup}}
+
+{{self_compaction}}
+
+For research, a boundary is the point where the findings for one question are saved to a plan note. Findings you haven't saved yet go in the resumption notes in full, with their file paths and line numbers.
 
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}
