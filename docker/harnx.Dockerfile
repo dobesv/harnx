@@ -37,5 +37,8 @@ COPY linux-${TARGETARCH}/harnx-proxy-auth /usr/local/bin/harnx-proxy-auth
 COPY linux-${TARGETARCH}/harnx-sandbox-run /usr/local/bin/harnx-sandbox-run
 COPY linux-${TARGETARCH}/harnx-sandbox-exec /usr/local/bin/harnx-sandbox-exec
 COPY linux-${TARGETARCH}/harnx-credentials-keygen /usr/local/bin/harnx-credentials-keygen
+COPY linux-${TARGETARCH}/harnx-review /usr/local/bin/harnx-review
 COPY web-assets/ /usr/local/share/harnx/web-assets/
+COPY review-web-assets/ /usr/local/share/harnx/review-web-assets/
 ENV HARNX_WEB_ASSETS=/usr/local/share/harnx/web-assets
+ENV HARNX_REVIEW_WEB_ASSETS=/usr/local/share/harnx/review-web-assets

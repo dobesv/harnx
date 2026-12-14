@@ -1,0 +1,3020 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  Comparison,
+  FileContent,
+  FileEntry,
+  InvalidateEvent,
+  LineSelection,
+  ReviewComment,
+  ReviewTarget,
+  ReviewVersion,
+  RuntimeConfig,
+  SessionInfo,
+  Snapshot,
+  ViewedVersion,
+} from './types.ts';
+import { ReviewApiClient, isApiError, type ApiError } from './lib/api.ts';
+import {
+  createCooldownSchedule,
+  DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+  formatCooldownDuration,
+  scheduleCooldownExpiry,
+} from './lib/rateLimit.ts';
+import {
+  buildViewedFilePayload,
+  classifyComment,
+  fileKey,
+  isOwnComment,
+  isSameReviewTarget,
+  makeCompareScopeKey,
+  makeReviewScopeKey,
+  matchViewedForFile,
+  normalizeSelection,
+} from './lib/reviewState.ts';
+import {
+  extractRelativeHref,
+  normalizeReturnTo,
+  parseCompareRoute,
+  type AppRoute,
+  type CompareRouteParams,
+} from './lib/routes.ts';
+import { HeaderBar, type LiveConnectionState } from './components/HeaderBar.tsx';
+import { LandingPage } from './components/LandingPage.tsx';
+import { FileTree } from './components/FileTree.tsx';
+import { DiffWorkspace, type ActiveLineComposer } from './components/DiffWorkspace.tsx';
+import { SubmitBar, type SubmitConflictState } from './components/SubmitBar.tsx';
+import type {
+  EditBaseline,
+  EditReconcileMode,
+  FormErrorState,
+} from './components/CommentThread.tsx';
+
+type RateLimitMode = 'read' | 'file' | 'mutation' | 'session';
+
+interface RateLimitCooldownState {
+  mode: RateLimitMode;
+  code: string;
+  message: string;
+  retryAfterSeconds: number;
+  untilMs: number;
+  elapsed: boolean;
+  actorId: number | null;
+}
+
+function combineSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!secondary) {
+    return { signal: primary, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort();
+  primary.addEventListener('abort', onAbort, { once: true });
+  secondary.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener('abort', onAbort);
+      secondary.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+export function App() {
+  const [config, setConfig] = useState<RuntimeConfig | null>(null);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authBanner, setAuthBanner] = useState<FormErrorState | null>(null);
+  const [csrfChecking, setCsrfChecking] = useState(false);
+  const [sessionRefreshError, setSessionRefreshError] = useState<FormErrorState | null>(null);
+  const [compareRefreshNonce, setCompareRefreshNonce] = useState(0);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
+  const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
+  const [rateLimitCooldown, setRateLimitCooldown] = useState<RateLimitCooldownState | null>(null);
+  const [preservedActorId, setPreservedActorId] = useState<number | null>(null);
+
+  const [locationUrl, setLocationUrl] = useState(() => ({
+    pathname: window.location.pathname,
+    search: window.location.search,
+  }));
+
+  const [comparison, setComparison] = useState<Comparison | null>(null);
+  const [retainedTarget, setRetainedTarget] = useState<ReviewTarget | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<FormErrorState | null>(null);
+
+  const [reviewVersion, setReviewVersion] = useState<ReviewVersion | null>(null);
+  const [viewedVersion, setViewedVersion] = useState<ViewedVersion | null>(null);
+
+  const [fileContents, setFileContents] = useState<Record<string, FileContent>>({});
+  const [fileLoading, setFileLoading] = useState<Record<string, boolean>>({});
+  const [fileErrors, setFileErrors] = useState<Record<string, FormErrorState>>({});
+
+  const [diffStyle, setDiffStyle] = useState<'split' | 'unified'>('split');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [activeFileKey, setActiveFileKey] = useState<string | null>(null);
+  const [liveState, setLiveState] = useState<LiveConnectionState>('offline');
+
+  // Scoped editor state isolated by (actor, target, generation[, comparison snapshot])
+  const [scopedDrafts, setScopedDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [scopedOpenFileComposers, setScopedOpenFileComposers] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const [scopedLineComposers, setScopedLineComposers] = useState<
+    Record<string, ActiveLineComposer | null>
+  >({});
+  const [createBusyKeys, setCreateBusyKeys] = useState<Record<string, boolean>>({});
+  const [scopedCreateErrors, setScopedCreateErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
+
+  const [scopedOpenEdits, setScopedOpenEdits] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const [scopedEditBaselines, setScopedEditBaselines] = useState<
+    Record<string, Record<string, EditBaseline>>
+  >({});
+  const [editBusyIds, setEditBusyIds] = useState<Record<string, boolean>>({});
+  const [scopedEditErrors, setScopedEditErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
+
+  const [deleteBusyIds, setDeleteBusyIds] = useState<Record<string, boolean>>({});
+  const [scopedDeleteErrors, setScopedDeleteErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
+
+  const [scopedOpenReplies, setScopedOpenReplies] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const [replyBusyIds, setReplyBusyIds] = useState<Record<string, boolean>>({});
+  const [scopedReplyErrors, setScopedReplyErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
+
+  const [completeBusyIds, setCompleteBusyIds] = useState<Record<string, boolean>>({});
+  const [scopedCompleteErrors, setScopedCompleteErrors] = useState<
+    Record<string, Record<string, FormErrorState>>
+  >({});
+
+  const [viewedBusyKeys, setViewedBusyKeys] = useState<Record<string, boolean>>({});
+  const [pendingViewed, setPendingViewed] = useState<
+    Record<string, { viewed: boolean; collapsed: boolean }>
+  >({});
+  const [viewedBannerError, setViewedBannerError] = useState<FormErrorState | null>(null);
+
+  const [selectedSubmitIds, setSelectedSubmitIds] = useState<Set<string>>(() => new Set());
+  const [submitBusy, setSubmitBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<FormErrorState | null>(null);
+  const [submitConflict, setSubmitConflict] = useState<SubmitConflictState | null>(null);
+
+  const client = useMemo(() => (config ? new ReviewApiClient(config) : null), [config]);
+  const sessionRef = useRef<SessionInfo | null>(null);
+  const logoutErrorRef = useRef<FormErrorState | null>(null);
+  const preservedActorIdRef = useRef<number | null>(null);
+  const reviewRevisionRef = useRef<number | null>(null);
+  const reviewGenRef = useRef<string | null>(null);
+  const reviewTargetRef = useRef<ReviewTarget | null>(null);
+  const reviewCommentsRef = useRef<ReviewComment[]>([]);
+  const scopedDraftsRef = useRef<Record<string, Record<string, string>>>({});
+  const scopedEditBaselinesRef = useRef<Record<string, Record<string, EditBaseline>>>({});
+  const viewedRevisionRef = useRef<number | null>(null);
+  const viewedGenRef = useRef<string | null>(null);
+  const viewedTargetRef = useRef<ReviewTarget | null>(null);
+  const fileContentsRef = useRef<Record<string, FileContent>>({});
+  const initializedGenRef = useRef<string | null>(null);
+  const fileAbortRef = useRef<AbortController | null>(null);
+  const contextEpochRef = useRef(0);
+  const authCheckSeqRef = useRef(0);
+  const epochControllerRef = useRef<AbortController>(new AbortController());
+  const refetchInFlightEpochRef = useRef<number | null>(null);
+  const refetchQueuedEpochRef = useRef<number | null>(null);
+  const lastRefetchFailedRef = useRef<boolean>(false);
+  const viewedQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const viewedOpSeqRef = useRef<Record<string, number>>({});
+  const rateLimitUntilRef = useRef<number>(0);
+
+  const isRateLimitCooldownActive = useCallback(() => {
+    const until = rateLimitUntilRef.current;
+    return until === Number.POSITIVE_INFINITY || Date.now() < until;
+  }, []);
+
+  const clearRateLimitCooldown = useCallback(() => {
+    rateLimitUntilRef.current = 0;
+    setRateLimitCooldown(null);
+  }, []);
+
+  const updateSession = useCallback((nextSession: SessionInfo | null) => {
+    sessionRef.current = nextSession;
+    setSession(nextSession);
+  }, []);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  useEffect(() => {
+    logoutErrorRef.current = logoutError;
+  }, [logoutError]);
+
+  useEffect(() => {
+    preservedActorIdRef.current = preservedActorId;
+  }, [preservedActorId]);
+
+  useEffect(() => {
+    fileContentsRef.current = fileContents;
+  }, [fileContents]);
+
+  const bumpContextEpoch = useCallback(() => {
+    fileAbortRef.current?.abort();
+    fileAbortRef.current = null;
+    epochControllerRef.current.abort();
+    const nextController = new AbortController();
+    epochControllerRef.current = nextController;
+    contextEpochRef.current += 1;
+    refetchInFlightEpochRef.current = null;
+    refetchQueuedEpochRef.current = null;
+    return {
+      epoch: contextEpochRef.current,
+      signal: nextController.signal,
+    };
+  }, []);
+
+  const isCurrentEpoch = useCallback((epoch: number, signal?: AbortSignal) => {
+    return contextEpochRef.current === epoch && !signal?.aborted;
+  }, []);
+
+  const clearProtectedPayloads = useCallback(() => {
+    setComparison(null);
+    setRetainedTarget(null);
+    setReviewVersion(null);
+    setViewedVersion(null);
+    setFileContents({});
+    setFileLoading({});
+    setFileErrors({});
+    setSelectedSubmitIds(new Set());
+    setSubmitConflict(null);
+    setSubmitError(null);
+    setSubmitBusy(false);
+    setViewedBannerError(null);
+    setPendingViewed({});
+    setViewedBusyKeys({});
+    setCompareError(null);
+    setCompareLoading(false);
+    setActiveFileKey(null);
+    setSidebarOpen(false);
+    setAccessDenied(null);
+    setCreateBusyKeys({});
+    setEditBusyIds({});
+    setDeleteBusyIds({});
+    setReplyBusyIds({});
+    setCompleteBusyIds({});
+    setLiveState('offline');
+    initializedGenRef.current = null;
+    reviewRevisionRef.current = null;
+    reviewGenRef.current = null;
+    reviewTargetRef.current = null;
+    reviewCommentsRef.current = [];
+    viewedRevisionRef.current = null;
+    viewedGenRef.current = null;
+    viewedTargetRef.current = null;
+    fileContentsRef.current = {};
+    lastRefetchFailedRef.current = false;
+    viewedOpSeqRef.current = {};
+  }, []);
+
+  const updateScopedDrafts = useCallback(
+    (
+      updater: (
+        prev: Record<string, Record<string, string>>,
+      ) => Record<string, Record<string, string>>,
+    ) => {
+      const next = updater(scopedDraftsRef.current);
+      scopedDraftsRef.current = next;
+      setScopedDrafts(next);
+    },
+    [],
+  );
+
+  const updateScopedEditBaselines = useCallback(
+    (
+      updater: (
+        prev: Record<string, Record<string, EditBaseline>>,
+      ) => Record<string, Record<string, EditBaseline>>,
+    ) => {
+      const next = updater(scopedEditBaselinesRef.current);
+      scopedEditBaselinesRef.current = next;
+      setScopedEditBaselines(next);
+    },
+    [],
+  );
+
+  const clearAllDrafts = useCallback(() => {
+    preservedActorIdRef.current = null;
+    setPreservedActorId(null);
+    scopedDraftsRef.current = {};
+    setScopedDrafts({});
+    setScopedOpenFileComposers({});
+    setScopedLineComposers({});
+    setScopedOpenEdits({});
+    scopedEditBaselinesRef.current = {};
+    setScopedEditBaselines({});
+    setScopedOpenReplies({});
+    setScopedCreateErrors({});
+    setScopedEditErrors({});
+    setScopedDeleteErrors({});
+    setScopedReplyErrors({});
+    setScopedCompleteErrors({});
+  }, []);
+
+  const resetCompareView = useCallback(() => {
+    bumpContextEpoch();
+    clearProtectedPayloads();
+    if (!isRateLimitCooldownActive()) {
+      clearRateLimitCooldown();
+    }
+  }, [bumpContextEpoch, clearProtectedPayloads, isRateLimitCooldownActive, clearRateLimitCooldown]);
+
+  const cooldownUntilMs = rateLimitCooldown?.untilMs ?? null;
+  const cooldownElapsed = rateLimitCooldown?.elapsed ?? true;
+  useEffect(() => {
+    if (cooldownUntilMs === null || cooldownElapsed) {
+      return;
+    }
+    return scheduleCooldownExpiry(cooldownUntilMs, () => {
+      rateLimitUntilRef.current = 0;
+      setRateLimitCooldown((prev) =>
+        prev && prev.untilMs === cooldownUntilMs ? { ...prev, elapsed: true } : prev,
+      );
+    });
+  }, [cooldownUntilMs, cooldownElapsed]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = {
+        pathname: window.location.pathname,
+        search: window.location.search,
+      };
+      setLocationUrl(next);
+      resetCompareView();
+      setAuthBanner(null);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [resetCompareView]);
+
+  // Load runtime config and current session on startup
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const loadedConfig = await ReviewApiClient.loadConfig();
+        if (!active) return;
+        setConfig(loadedConfig);
+        const api = new ReviewApiClient(loadedConfig);
+        try {
+          const loadedSession = await api.getSession();
+          if (!active) return;
+          updateSession(loadedSession);
+          setAuthChecked(true);
+        } catch (error) {
+          if (!active) return;
+          setAuthChecked(true);
+          if (isApiError(error)) {
+            if (error.status === 429) {
+              const schedule = createCooldownSchedule(
+                error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+              );
+              rateLimitUntilRef.current = schedule.untilMs;
+              setRateLimitCooldown({
+                mode: 'session',
+                code: error.code,
+                message: error.message,
+                retryAfterSeconds: schedule.retryAfterSeconds,
+                untilMs: schedule.untilMs,
+                elapsed: false,
+                actorId: null,
+              });
+            }
+            setAuthBanner({ code: error.code, message: error.message });
+          } else {
+            setAuthBanner({
+              code: 'auth_check_failed',
+              message: 'Failed to check GitHub authentication session.',
+            });
+          }
+        }
+      } catch (error) {
+        if (!active) return;
+        setConfigError(
+          isApiError(error)
+            ? error.message
+            : 'Unable to load harnx-review runtime configuration.',
+        );
+        setAuthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [updateSession]);
+
+  const route: AppRoute = useMemo(() => {
+    if (!config) {
+      return { kind: 'home' };
+    }
+    return parseCompareRoute(locationUrl.pathname, locationUrl.search, config.public_base);
+  }, [config, locationUrl]);
+
+  const navigateTo = useCallback(
+    (nextPath: string) => {
+      const url = new URL(nextPath, window.location.origin);
+      window.history.pushState(null, '', `${url.pathname}${url.search}`);
+      resetCompareView();
+      setAuthBanner(null);
+      setLocationUrl({ pathname: url.pathname, search: url.search });
+    },
+    [resetCompareView],
+  );
+
+  const target: ReviewTarget | null = useMemo(() => {
+    return comparison?.target ?? retainedTarget ?? reviewVersion?.review.target ?? null;
+  }, [comparison, retainedTarget, reviewVersion]);
+
+  const generation = reviewVersion?.review.generation ?? null;
+
+  const reviewScopeKey = useMemo(
+    () => makeReviewScopeKey(session?.actor.github_user_id, target, generation),
+    [session, target, generation],
+  );
+
+  const compareScopeKey = useMemo(
+    () =>
+      makeCompareScopeKey(
+        session?.actor.github_user_id,
+        target,
+        generation,
+        comparison?.snapshot,
+      ),
+    [session, target, generation, comparison],
+  );
+
+  const syncSelectionForNewReview = useCallback(
+    (nextReview: ReviewVersion, actorId: number | null) => {
+      const nextGen = nextReview.review.generation;
+      if (initializedGenRef.current !== nextGen) {
+        initializedGenRef.current = nextGen;
+        if (actorId !== null) {
+          const existingReady = nextReview.review.reviewers[String(actorId)];
+          if (existingReady) {
+            setSelectedSubmitIds(new Set(existingReady.selected.map((item) => item.id)));
+          } else {
+            const ownIds = nextReview.review.comments
+              .filter(
+                (c) => c.author.kind === 'github' && c.author.github_user_id === actorId,
+              )
+              .map((c) => c.id);
+            setSelectedSubmitIds(new Set(ownIds));
+          }
+        } else {
+          setSelectedSubmitIds(new Set());
+        }
+        return;
+      }
+
+      // Preserve user's explicit checkboxes across SSE/mutation updates, dropping deleted comments
+      setSelectedSubmitIds((prev) => {
+        const ownCommentIds = new Set(
+          nextReview.review.comments
+            .filter(
+              (c) =>
+                actorId !== null &&
+                c.author.kind === 'github' &&
+                c.author.github_user_id === actorId,
+            )
+            .map((c) => c.id),
+        );
+        const filtered = new Set<string>();
+        for (const id of prev) {
+          if (ownCommentIds.has(id)) {
+            filtered.add(id);
+          }
+        }
+        return filtered;
+      });
+    },
+    [],
+  );
+
+  const applyReviewState = useCallback(
+    (
+      nextReview: ReviewVersion,
+      actorId: number | null,
+      options?: { syncSelection?: boolean },
+    ): boolean => {
+      const nextTarget = nextReview.review.target;
+      const nextGen = nextReview.review.generation;
+      if (
+        reviewTargetRef.current !== null &&
+        isSameReviewTarget(reviewTargetRef.current, nextTarget) &&
+        reviewGenRef.current === nextGen &&
+        reviewRevisionRef.current !== null &&
+        nextReview.revision < reviewRevisionRef.current
+      ) {
+        return false;
+      }
+      reviewTargetRef.current = nextTarget;
+      reviewGenRef.current = nextGen;
+      reviewRevisionRef.current = nextReview.revision;
+      reviewCommentsRef.current = nextReview.review.comments;
+      setReviewVersion(nextReview);
+      if (options?.syncSelection !== false) {
+        syncSelectionForNewReview(nextReview, actorId);
+      }
+      return true;
+    },
+    [syncSelectionForNewReview],
+  );
+
+  const applyViewedState = useCallback(
+    (nextViewed: ViewedVersion, activeTarget: ReviewTarget): boolean => {
+      const nextGen = nextViewed.viewed.generation;
+      if (
+        viewedTargetRef.current !== null &&
+        isSameReviewTarget(viewedTargetRef.current, activeTarget) &&
+        viewedGenRef.current === nextGen &&
+        viewedRevisionRef.current !== null &&
+        nextViewed.revision < viewedRevisionRef.current
+      ) {
+        return false;
+      }
+      viewedTargetRef.current = activeTarget;
+      viewedGenRef.current = nextGen;
+      viewedRevisionRef.current = nextViewed.revision;
+      setViewedVersion(nextViewed);
+      return true;
+    },
+    [],
+  );
+
+  const applyRateLimitCooldown = useCallback(
+    (error: ApiError, mode: RateLimitMode) => {
+      const schedule = createCooldownSchedule(
+        error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
+      );
+      rateLimitUntilRef.current = schedule.untilMs;
+      if (mode === 'read') {
+        bumpContextEpoch();
+        clearProtectedPayloads();
+      } else if (mode === 'file') {
+        fileAbortRef.current?.abort();
+        fileAbortRef.current = null;
+      }
+      setRateLimitCooldown({
+        mode,
+        code: error.code,
+        message: error.message,
+        retryAfterSeconds: schedule.retryAfterSeconds,
+        untilMs: schedule.untilMs,
+        elapsed: false,
+        actorId:
+          sessionRef.current?.actor.github_user_id ?? preservedActorIdRef.current ?? null,
+      });
+    },
+    [bumpContextEpoch, clearProtectedPayloads],
+  );
+
+  const handleUnauthorized = useCallback(
+    (code: string, message: string) => {
+      authCheckSeqRef.current += 1;
+      const activeActorId = sessionRef.current?.actor.github_user_id ?? null;
+      if (activeActorId !== null) {
+        preservedActorIdRef.current = activeActorId;
+        setPreservedActorId(activeActorId);
+      }
+      bumpContextEpoch();
+      clearProtectedPayloads();
+      clearRateLimitCooldown();
+      updateSession(null);
+      setCsrfChecking(false);
+      setSessionRefreshError(null);
+      setLogoutError(null);
+      setAuthBanner({ code, message });
+    },
+    [bumpContextEpoch, clearProtectedPayloads, clearRateLimitCooldown, updateSession],
+  );
+
+  const handleForbidden = useCallback(
+    (code: string, message: string) => {
+      authCheckSeqRef.current += 1;
+      bumpContextEpoch();
+      clearProtectedPayloads();
+      clearRateLimitCooldown();
+      clearAllDrafts();
+      setCsrfChecking(false);
+      setSessionRefreshError(null);
+      setAuthBanner(null);
+      setAccessDenied({ code, message });
+    },
+    [bumpContextEpoch, clearProtectedPayloads, clearRateLimitCooldown, clearAllDrafts],
+  );
+
+  const handleCsrfRejected = useCallback(async () => {
+    if (!client) return;
+    const seq = ++authCheckSeqRef.current;
+    const priorActorId =
+      sessionRef.current?.actor.github_user_id ?? preservedActorIdRef.current ?? null;
+    if (priorActorId !== null) {
+      preservedActorIdRef.current = priorActorId;
+      setPreservedActorId(priorActorId);
+    }
+    bumpContextEpoch();
+    clearProtectedPayloads();
+    updateSession(null);
+    setLogoutError(null);
+    setSessionRefreshError(null);
+    setAuthBanner(null);
+    setCsrfChecking(true);
+
+    try {
+      const fresh = await client.getSession();
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+
+      if (fresh) {
+        clearRateLimitCooldown();
+        if (priorActorId !== null && fresh.actor.github_user_id === priorActorId) {
+          preservedActorIdRef.current = null;
+          setPreservedActorId(null);
+          setLogoutError(null);
+          setAccessDenied(null);
+          setSessionRefreshError(null);
+          updateSession(fresh);
+          setCompareRefreshNonce((n) => n + 1);
+          setAuthBanner({
+            code: 'csrf_refreshed',
+            message:
+              'Your session security token was refreshed from another tab. Your unsaved edits were preserved — please retry your last action.',
+          });
+        } else {
+          clearAllDrafts();
+          setLogoutError(null);
+          setAccessDenied(null);
+          setSessionRefreshError(null);
+          updateSession(fresh);
+          setCompareRefreshNonce((n) => n + 1);
+          setAuthBanner({
+            code: 'session_changed',
+            message:
+              'Signed-in GitHub account changed; cleared previous session state and drafts.',
+          });
+        }
+      } else {
+        clearRateLimitCooldown();
+        setSessionRefreshError(null);
+        setAuthBanner({
+          code: 'authentication_required',
+          message:
+            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
+        });
+      }
+    } catch (error) {
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+      if (
+        isApiError(error) &&
+        ((error.status === 403 && error.code !== 'csrf_rejected') ||
+          (error.status === 404 && error.code === 'ref_unavailable'))
+      ) {
+        handleForbidden(error.code, error.message);
+        return;
+      }
+      if (isApiError(error) && error.status === 429) {
+        applyRateLimitCooldown(error, 'session');
+      }
+      const formatted: FormErrorState = isApiError(error)
+        ? { code: error.code, message: error.message }
+        : {
+            code: 'network_error',
+            message:
+              error instanceof Error ? error.message : 'Failed to verify GitHub session.',
+          };
+      setSessionRefreshError(formatted);
+      setAuthBanner(null);
+    }
+  }, [
+    client,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    clearRateLimitCooldown,
+    applyRateLimitCooldown,
+    updateSession,
+    clearAllDrafts,
+    handleForbidden,
+  ]);
+
+  const handleApiFailure = useCallback(
+    (error: unknown, mode: 'read' | 'file' | 'mutation' = 'mutation'): FormErrorState => {
+      if (isApiError(error)) {
+        if (error.status === 401) {
+          handleUnauthorized(
+            error.code,
+            'Your GitHub session expired or was revoked. Sign in again — your unsaved editor text is preserved for this account.',
+          );
+        } else if (error.status === 403 && error.code === 'csrf_rejected') {
+          void handleCsrfRejected();
+        } else if (
+          error.status === 403 ||
+          (error.status === 404 && error.code === 'ref_unavailable')
+        ) {
+          handleForbidden(error.code, error.message);
+        } else if (error.status === 429) {
+          applyRateLimitCooldown(error, mode);
+        }
+        return { code: error.code, message: error.message };
+      }
+      return {
+        code: 'network_error',
+        message: error instanceof Error ? error.message : 'Request failed.',
+      };
+    },
+    [handleUnauthorized, handleCsrfRejected, handleForbidden, applyRateLimitCooldown],
+  );
+
+  const loadComparison = useCallback(
+    async (params: CompareRouteParams) => {
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || logoutErrorRef.current || isRateLimitCooldownActive()) {
+        return;
+      }
+
+      const capturedActorId = activeSession.actor.github_user_id;
+      const { epoch: capturedEpoch, signal: epochSignal } = bumpContextEpoch();
+      clearProtectedPayloads();
+      const requestScope = { csrfToken: activeSession.csrf_token, signal: epochSignal };
+      setCompareLoading(true);
+
+      try {
+        if (params.snapshot) {
+          const verified = await client.reopenSnapshot(params.snapshot, requestScope);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          const openedReview = await client.openReview(verified.snapshot, requestScope);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (!isSameReviewTarget(openedReview.review.target, verified.target)) return;
+
+          const syntheticComparison: Comparison = {
+            snapshot: verified.snapshot,
+            target: verified.target,
+            files: verified.files,
+            url: window.location.href,
+            branches: {
+              base: params.base_label ?? null,
+              head: params.head_label ?? null,
+              remote_head_matches_pin: false,
+            },
+            pr: {
+              pull_request: null,
+              open_url: null,
+              unavailable: false,
+            },
+          };
+          setComparison(syntheticComparison);
+          setRetainedTarget(verified.target);
+          applyReviewState(openedReview, capturedActorId);
+
+          const viewed = await client.getViewed(
+            verified.target,
+            openedReview.review.generation,
+            epochSignal,
+          );
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (viewed.viewed.github_user_id === capturedActorId) {
+            applyViewedState(viewed, verified.target);
+          }
+          clearRateLimitCooldown();
+          return;
+        }
+
+        const result = await client.compare(params, epochSignal);
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (result.review && !isSameReviewTarget(result.review.review.target, result.target)) {
+          return;
+        }
+
+        setComparison(result);
+        setRetainedTarget(result.target);
+        if (result.review) {
+          applyReviewState(result.review, capturedActorId);
+          const viewed = await client.getViewed(
+            result.target,
+            result.review.review.generation,
+            epochSignal,
+          );
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (viewed.viewed.github_user_id === capturedActorId) {
+            applyViewedState(viewed, result.target);
+          }
+        }
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'read');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setCompareError(formatted);
+
+        // If pinned code snapshot is unavailable (410) or stale (409), attempt retained review read
+        if (isApiError(error) && (error.status === 410 || error.status === 409)) {
+          let fallbackTarget: ReviewTarget | null = null;
+          if (params.snapshot?.worktree) {
+            fallbackTarget = {
+              kind: 'worktree',
+              repo_id: params.snapshot.repo.id,
+              mapping: params.snapshot.worktree.mapping,
+              head_sha: params.snapshot.head_sha,
+              fingerprint: params.snapshot.worktree.fingerprint,
+            };
+          } else if (params.snapshot && /^[0-9a-f]{40}$/.test(params.snapshot.head_sha)) {
+            fallbackTarget = {
+              kind: params.snapshot.source === 'local' ? 'local_commit' : 'commit',
+              repo_id: params.snapshot.repo.id,
+              head_sha: params.snapshot.head_sha,
+            };
+          } else if (params.repo_id && /^[0-9a-f]{40}$/.test(params.head)) {
+            fallbackTarget = {
+              kind: params.source === 'local' ? 'local_commit' : 'commit',
+              repo_id: params.repo_id,
+              head_sha: params.head,
+            };
+          }
+          if (fallbackTarget) {
+            setRetainedTarget(fallbackTarget);
+            try {
+              const retained = await client.getReview(fallbackTarget, epochSignal);
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (!isSameReviewTarget(retained.review.target, fallbackTarget)) return;
+              applyReviewState(retained, capturedActorId);
+              const viewed = await client.getViewed(
+                fallbackTarget,
+                retained.review.generation,
+                epochSignal,
+              );
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (viewed.viewed.github_user_id === capturedActorId) {
+                applyViewedState(viewed, fallbackTarget);
+              }
+              clearRateLimitCooldown();
+            } catch (innerError) {
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              if (
+                isApiError(innerError) &&
+                (innerError.status === 401 ||
+                  innerError.status === 403 ||
+                  innerError.status === 429 ||
+                  (innerError.status === 404 && innerError.code === 'ref_unavailable'))
+              ) {
+                handleApiFailure(innerError, 'read');
+              }
+            }
+          }
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setCompareLoading(false);
+        }
+      }
+    },
+    [
+      client,
+      bumpContextEpoch,
+      clearProtectedPayloads,
+      clearRateLimitCooldown,
+      isRateLimitCooldownActive,
+      isCurrentEpoch,
+      handleApiFailure,
+      applyReviewState,
+      applyViewedState,
+    ],
+  );
+
+  // Trigger compare load when route is compare and session is active
+  const sessionActorId = session?.actor.github_user_id ?? null;
+  const hasLogoutError = logoutError !== null;
+  useEffect(() => {
+    if (!config || !client || sessionActorId === null || hasLogoutError) {
+      return;
+    }
+    if (route.kind !== 'compare') {
+      bumpContextEpoch();
+      return;
+    }
+
+    const params = route.params;
+    void (async () => {
+      await Promise.resolve();
+      if (
+        sessionRef.current?.actor.github_user_id === sessionActorId &&
+        !logoutErrorRef.current &&
+        !isRateLimitCooldownActive()
+      ) {
+        await loadComparison(params);
+      }
+    })();
+  }, [
+    config,
+    client,
+    sessionActorId,
+    hasLogoutError,
+    compareRefreshNonce,
+    route,
+    bumpContextEpoch,
+    loadComparison,
+    isRateLimitCooldownActive,
+  ]);
+
+  const fetchSingleFile = useCallback(
+    async (snapshot: Snapshot, file: FileEntry, callerSignal?: AbortSignal) => {
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || isRateLimitCooldownActive()) return;
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const { signal: combinedSignal, cleanup } = combineSignals(epochSignal, callerSignal);
+      const key = fileKey(file);
+      let isRateLimitedError = false;
+
+      setFileLoading((prev) => ({ ...prev, [key]: true }));
+      setFileErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      try {
+        const content = await client.getFile(snapshot, file, {
+          csrfToken: activeSession.csrf_token,
+          signal: combinedSignal,
+        });
+        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
+        setFileContents((prev) => ({ ...prev, [key]: content }));
+        clearRateLimitCooldown();
+      } catch (error) {
+        isRateLimitedError = isApiError(error) && error.status === 429;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (callerSignal?.aborted && !isRateLimitedError) {
+          if (isRateLimitCooldownActive()) {
+            setFileErrors((prev) => ({
+              ...prev,
+              [key]: {
+                code: 'github_rate_limited',
+                message: 'GitHub rate limit reached; wait before explicitly retrying',
+              },
+            }));
+          }
+          return;
+        }
+        const formatted = handleApiFailure(error, 'file');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setFileErrors((prev) => ({ ...prev, [key]: formatted }));
+        if (isApiError(error) && (error.status === 409 || error.status === 410)) {
+          setCompareError(formatted);
+        }
+      } finally {
+        cleanup();
+        if (
+          isCurrentEpoch(capturedEpoch, epochSignal) &&
+          (!callerSignal?.aborted || isRateLimitedError || isRateLimitCooldownActive())
+        ) {
+          setFileLoading((prev) => ({ ...prev, [key]: false }));
+        }
+      }
+    },
+    [client, isCurrentEpoch, handleApiFailure, isRateLimitCooldownActive, clearRateLimitCooldown],
+  );
+
+  // Bounded concurrent fetch for visible/uncollapsed files in the loaded comparison
+  useEffect(() => {
+    if (!comparison || !client || !session || isRateLimitCooldownActive()) return;
+    const controller = new AbortController();
+    fileAbortRef.current = controller;
+
+    const queue = comparison.files.filter((file) => {
+      const key = fileKey(file);
+      if (fileContents[key]) return false;
+      const match = matchViewedForFile(
+        viewedVersion?.viewed ?? null,
+        comparison.snapshot,
+        file,
+      );
+      return !match.collapsed;
+    });
+
+    let index = 0;
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (index < queue.length && !controller.signal.aborted && !isRateLimitCooldownActive()) {
+        const nextFile = queue[index];
+        index += 1;
+        await fetchSingleFile(comparison.snapshot, nextFile, controller.signal);
+      }
+    });
+    void Promise.all(workers);
+
+    return () => {
+      controller.abort();
+      if (fileAbortRef.current === controller) {
+        fileAbortRef.current = null;
+      }
+    };
+    // Intentionally run when comparison snapshot/files change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [comparison, client, session]);
+
+  const refetchReviewAndViewed = useCallback(
+    async (overrides?: {
+      epoch?: number;
+      signal?: AbortSignal;
+      target?: ReviewTarget;
+      generation?: string;
+      actorId?: number;
+    }) => {
+      const activeSession = sessionRef.current;
+      const activeTarget = overrides?.target ?? target;
+      const activeGen = overrides?.generation ?? generation;
+      const activeActorId = overrides?.actorId ?? activeSession?.actor.github_user_id;
+      if (
+        !client ||
+        !activeSession ||
+        !activeTarget ||
+        !activeGen ||
+        activeActorId === undefined ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+
+      const capturedEpoch = overrides?.epoch ?? contextEpochRef.current;
+      const epochSignal = overrides?.signal ?? epochControllerRef.current.signal;
+      if (!isCurrentEpoch(capturedEpoch, epochSignal)) {
+        return;
+      }
+
+      if (refetchInFlightEpochRef.current === capturedEpoch) {
+        refetchQueuedEpochRef.current = capturedEpoch;
+        return;
+      }
+
+      refetchInFlightEpochRef.current = capturedEpoch;
+      let currentGen = activeGen;
+      try {
+        do {
+          refetchQueuedEpochRef.current = null;
+          const [reviewResult, viewedResult] = await Promise.allSettled([
+            client.getReview(activeTarget, epochSignal),
+            client.getViewed(activeTarget, currentGen, epochSignal),
+          ]);
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (reviewResult.status === 'rejected') {
+            throw reviewResult.reason;
+          }
+          const nextReview = reviewResult.value;
+          if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
+
+          let nextViewed: ViewedVersion;
+          if (nextReview.review.generation !== currentGen) {
+            currentGen = nextReview.review.generation;
+            nextViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          } else if (viewedResult.status === 'rejected') {
+            throw viewedResult.reason;
+          } else {
+            nextViewed = viewedResult.value;
+          }
+          if (nextViewed.viewed.github_user_id !== activeActorId) return;
+
+          lastRefetchFailedRef.current = false;
+          applyReviewState(nextReview, activeActorId);
+          applyViewedState(nextViewed, activeTarget);
+          clearRateLimitCooldown();
+        } while (
+          refetchQueuedEpochRef.current === capturedEpoch &&
+          isCurrentEpoch(capturedEpoch, epochSignal)
+        );
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        lastRefetchFailedRef.current = true;
+        handleApiFailure(error, 'read');
+      } finally {
+        if (refetchInFlightEpochRef.current === capturedEpoch) {
+          refetchInFlightEpochRef.current = null;
+        }
+        if (refetchQueuedEpochRef.current === capturedEpoch) {
+          refetchQueuedEpochRef.current = null;
+        }
+      }
+    },
+    [
+      client,
+      target,
+      generation,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+      applyViewedState,
+    ],
+  );
+
+  // Authenticated SSE invalidation stream with reconnect & tab-resume authoritative reread
+  const hasRateLimitCooldown = rateLimitCooldown !== null;
+  useEffect(() => {
+    if (
+      !client ||
+      !session ||
+      !target ||
+      !generation ||
+      logoutError ||
+      accessDenied ||
+      hasRateLimitCooldown
+    ) {
+      return;
+    }
+
+    const capturedEpoch = contextEpochRef.current;
+    const epochSignal = epochControllerRef.current.signal;
+    const capturedTarget = target;
+    const capturedGen = generation;
+    const capturedActorId = session.actor.github_user_id;
+
+    let closed = false;
+    let currentSource: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const triggerRefetch = () => {
+      if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+      void refetchReviewAndViewed({
+        epoch: capturedEpoch,
+        signal: epochSignal,
+        target: capturedTarget,
+        generation: capturedGen,
+        actorId: capturedActorId,
+      });
+    };
+
+    const connect = () => {
+      if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+      setLiveState(attempt === 0 ? 'connecting' : 'reconnecting');
+      const url = client.eventsUrl(capturedTarget, capturedGen);
+      const source = new EventSource(url, { withCredentials: true });
+      currentSource = source;
+
+      source.onopen = () => {
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        attempt = 0;
+        setLiveState('live');
+      };
+
+      source.addEventListener('invalidate', (rawEvent: MessageEvent<string>) => {
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        try {
+          const payload = JSON.parse(rawEvent.data) as InvalidateEvent;
+          if (payload.reason === 'initial' || payload.reason === 'reconcile') {
+            const hasCompleteHint =
+              typeof payload.generation === 'string' &&
+              payload.generation.length > 0 &&
+              typeof payload.review_revision === 'number' &&
+              Number.isSafeInteger(payload.review_revision) &&
+              payload.review_revision >= 0 &&
+              typeof payload.viewed_revision === 'number' &&
+              Number.isSafeInteger(payload.viewed_revision) &&
+              payload.viewed_revision >= 0;
+            const matchesApplied =
+              hasCompleteHint &&
+              !lastRefetchFailedRef.current &&
+              refetchInFlightEpochRef.current !== capturedEpoch &&
+              sessionRef.current?.actor.github_user_id === capturedActorId &&
+              reviewTargetRef.current !== null &&
+              viewedTargetRef.current !== null &&
+              isSameReviewTarget(reviewTargetRef.current, capturedTarget) &&
+              isSameReviewTarget(viewedTargetRef.current, capturedTarget) &&
+              reviewGenRef.current === payload.generation &&
+              viewedGenRef.current === payload.generation &&
+              reviewRevisionRef.current === payload.review_revision &&
+              viewedRevisionRef.current === payload.viewed_revision;
+            if (matchesApplied) {
+              return;
+            }
+          }
+          triggerRefetch();
+        } catch {
+          triggerRefetch();
+        }
+      });
+
+      source.onerror = () => {
+        source.close();
+        if (currentSource === source) {
+          currentSource = null;
+        }
+        if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setLiveState('reconnecting');
+        const delayMs = Math.min(10_000, 1000 * 2 ** Math.min(attempt, 3));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(async () => {
+          if (closed || !isCurrentEpoch(capturedEpoch, epochSignal) || isRateLimitCooldownActive()) {
+            return;
+          }
+          try {
+            // getSession has no side effects: a response discarded here (effect closed by a
+            // throttle, stale epoch) leaves both the accepted actor and its CSRF token alone.
+            const activeSession = await client.getSession(epochSignal);
+            if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (!activeSession) {
+              handleUnauthorized(
+                'authentication_required',
+                'Your GitHub session expired. Sign in again — unsaved editor text is preserved for this account.',
+              );
+              return;
+            }
+            if (activeSession.actor.github_user_id !== capturedActorId) {
+              bumpContextEpoch();
+              clearProtectedPayloads();
+              clearRateLimitCooldown();
+              clearAllDrafts();
+              updateSession(activeSession);
+              setAuthBanner({
+                code: 'session_changed',
+                message:
+                  'Signed-in GitHub account changed; cleared previous session state and drafts.',
+              });
+              return;
+            }
+            if (activeSession.csrf_token !== sessionRef.current?.csrf_token) {
+              sessionRef.current = activeSession;
+            }
+            await refetchReviewAndViewed({
+              epoch: capturedEpoch,
+              signal: epochSignal,
+              target: capturedTarget,
+              generation: capturedGen,
+              actorId: capturedActorId,
+            });
+          } catch (error) {
+            if (closed || !isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            handleApiFailure(error, 'read');
+          }
+          if (!closed && isCurrentEpoch(capturedEpoch, epochSignal) && !isRateLimitCooldownActive()) {
+            connect();
+          }
+        }, delayMs);
+      };
+    };
+
+    connect();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerRefetch();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      currentSource?.close();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [
+    client,
+    session,
+    target,
+    generation,
+    logoutError,
+    accessDenied,
+    hasRateLimitCooldown,
+    isCurrentEpoch,
+    isRateLimitCooldownActive,
+    clearRateLimitCooldown,
+    refetchReviewAndViewed,
+    handleUnauthorized,
+    handleApiFailure,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    clearAllDrafts,
+    updateSession,
+  ]);
+
+  const handleLogout = useCallback(async () => {
+    if (!client || logoutBusy) return;
+    authCheckSeqRef.current += 1;
+    setCsrfChecking(false);
+    setSessionRefreshError(null);
+    bumpContextEpoch();
+    clearProtectedPayloads();
+    clearRateLimitCooldown();
+    clearAllDrafts();
+    setAuthBanner(null);
+    setLogoutError(null);
+    setLogoutBusy(true);
+    const logoutCsrfToken = sessionRef.current?.csrf_token ?? null;
+
+    try {
+      await client.logout(logoutCsrfToken);
+      updateSession(null);
+      setLogoutError(null);
+      setAuthBanner(null);
+    } catch (error) {
+      let confirmedSignedOut = false;
+      if (isApiError(error) && error.status === 401 && error.code !== 'logout_redirected') {
+        try {
+          const remainingSession = await client.getSession();
+          confirmedSignedOut = remainingSession === null;
+        } catch {
+          confirmedSignedOut = false;
+        }
+      }
+      if (confirmedSignedOut) {
+        updateSession(null);
+        setLogoutError(null);
+        setAuthBanner(null);
+      } else {
+        const formatted: FormErrorState = isApiError(error)
+          ? { code: error.code, message: error.message }
+          : {
+              code: 'logout_failed',
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Failed to revoke session on server.',
+            };
+        setLogoutError(formatted);
+        setAuthBanner({
+          code: formatted.code,
+          message: `Sign-out failed: ${formatted.message}. Protected review data has been cleared from view; retry sign-out to revoke your server session.`,
+        });
+      }
+    } finally {
+      setLogoutBusy(false);
+    }
+  }, [
+    client,
+    logoutBusy,
+    bumpContextEpoch,
+    clearProtectedPayloads,
+    clearRateLimitCooldown,
+    clearAllDrafts,
+    updateSession,
+  ]);
+
+  const handleResumeSession = useCallback(async () => {
+    if (!client || isRateLimitCooldownActive()) return;
+    const seq = ++authCheckSeqRef.current;
+    setSessionRefreshError(null);
+    try {
+      const fresh = await client.getSession();
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+      clearRateLimitCooldown();
+      if (fresh) {
+        const priorActorId =
+          preservedActorIdRef.current ?? sessionRef.current?.actor.github_user_id ?? null;
+        if (priorActorId === null || priorActorId !== fresh.actor.github_user_id) {
+          clearAllDrafts();
+          if (priorActorId !== null) {
+            setAuthBanner({
+              code: 'session_changed',
+              message:
+                'Signed-in GitHub account changed; cleared previous session state and drafts.',
+            });
+          } else {
+            setAuthBanner(null);
+          }
+        } else {
+          preservedActorIdRef.current = null;
+          setPreservedActorId(null);
+          setAuthBanner(null);
+        }
+        setLogoutError(null);
+        setAccessDenied(null);
+        setSessionRefreshError(null);
+        updateSession(fresh);
+        setCompareRefreshNonce((n) => n + 1);
+      } else {
+        setAuthBanner({
+          code: 'authentication_required',
+          message: 'Still signed out. Complete GitHub sign-in first, then click Resume.',
+        });
+      }
+    } catch (error) {
+      if (authCheckSeqRef.current !== seq) return;
+      setCsrfChecking(false);
+      if (
+        isApiError(error) &&
+        ((error.status === 403 && error.code !== 'csrf_rejected') ||
+          (error.status === 404 && error.code === 'ref_unavailable'))
+      ) {
+        handleForbidden(error.code, error.message);
+        return;
+      }
+      if (isApiError(error) && error.status === 429) {
+        applyRateLimitCooldown(error, 'session');
+      }
+      const formatted: FormErrorState = isApiError(error)
+        ? { code: error.code, message: error.message }
+        : {
+            code: 'network_error',
+            message:
+              error instanceof Error ? error.message : 'Failed to verify GitHub session.',
+          };
+      setSessionRefreshError(formatted);
+      setAuthBanner(null);
+    }
+  }, [
+    client,
+    clearAllDrafts,
+    updateSession,
+    handleForbidden,
+    isRateLimitCooldownActive,
+    clearRateLimitCooldown,
+    applyRateLimitCooldown,
+  ]);
+
+  const drafts = useMemo(
+    () => ({
+      ...(reviewScopeKey ? scopedDrafts[reviewScopeKey] : undefined),
+      ...(compareScopeKey ? scopedDrafts[compareScopeKey] : undefined),
+    }),
+    [reviewScopeKey, compareScopeKey, scopedDrafts],
+  );
+
+  const openFileComposers = useMemo(
+    () => (compareScopeKey ? (scopedOpenFileComposers[compareScopeKey] ?? {}) : {}),
+    [compareScopeKey, scopedOpenFileComposers],
+  );
+
+  const activeLineComposer = useMemo(
+    () => (compareScopeKey ? (scopedLineComposers[compareScopeKey] ?? null) : null),
+    [compareScopeKey, scopedLineComposers],
+  );
+
+  const createErrors = useMemo(
+    () => (compareScopeKey ? (scopedCreateErrors[compareScopeKey] ?? {}) : {}),
+    [compareScopeKey, scopedCreateErrors],
+  );
+
+  const openEdits = useMemo(
+    () => (reviewScopeKey ? (scopedOpenEdits[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedOpenEdits],
+  );
+
+  const editBaselines = useMemo(
+    () => (reviewScopeKey ? (scopedEditBaselines[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedEditBaselines],
+  );
+
+  const editErrors = useMemo(
+    () => (reviewScopeKey ? (scopedEditErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedEditErrors],
+  );
+
+  const deleteErrors = useMemo(
+    () => (reviewScopeKey ? (scopedDeleteErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedDeleteErrors],
+  );
+
+  const openReplies = useMemo(
+    () => (reviewScopeKey ? (scopedOpenReplies[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedOpenReplies],
+  );
+
+  const replyErrors = useMemo(
+    () => (reviewScopeKey ? (scopedReplyErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedReplyErrors],
+  );
+
+  const completeErrors = useMemo(
+    () => (reviewScopeKey ? (scopedCompleteErrors[reviewScopeKey] ?? {}) : {}),
+    [reviewScopeKey, scopedCompleteErrors],
+  );
+
+  const handleChangeDraft = useCallback(
+    (key: string, value: string) => {
+      const targetScope =
+        key.startsWith('edit:') || key.startsWith('reply:')
+          ? reviewScopeKey
+          : compareScopeKey;
+      if (!targetScope) return;
+      updateScopedDrafts((prev) => ({
+        ...prev,
+        [targetScope]: {
+          ...prev[targetScope],
+          [key]: value,
+        },
+      }));
+    },
+    [reviewScopeKey, compareScopeKey, updateScopedDrafts],
+  );
+
+  const handleCreateComment = useCallback(
+    async (file: FileEntry, lines: LineSelection | null, draftKey: string) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !comparison ||
+        !target ||
+        !generation ||
+        !compareScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedScope = compareScopeKey;
+      const body = scopedDraftsRef.current[capturedScope]?.[draftKey] ?? '';
+      if (!body.trim()) return;
+
+      setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: true }));
+      setScopedCreateErrors((prev) => {
+        const scopeBucket = prev[capturedScope];
+        if (!scopeBucket?.[draftKey]) return prev;
+        const nextBucket = { ...scopeBucket };
+        delete nextBucket[draftKey];
+        return { ...prev, [capturedScope]: nextBucket };
+      });
+      try {
+        const beforeIds = new Set(reviewCommentsRef.current.map((c) => c.id));
+        const nextReview = await client.createComment(
+          capturedTarget,
+          {
+            generation,
+            body,
+            snapshot: comparison.snapshot,
+            file,
+            lines,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        const createdCandidates = nextReview.review.comments.filter(
+          (c) => !beforeIds.has(c.id) && isOwnComment(c, activeSession.actor),
+        );
+        const created =
+          createdCandidates.findLast(
+            (c) =>
+              c.body === body &&
+              c.anchor.file.old_path === file.old_path &&
+              c.anchor.file.new_path === file.new_path &&
+              (lines === null
+                ? c.anchor.quote === null
+                : c.anchor.quote?.side === lines.side &&
+                  c.anchor.quote?.start === lines.start &&
+                  c.anchor.quote?.end === lines.end),
+          ) ?? createdCandidates.at(-1);
+        applyReviewState(nextReview, activeSession.actor.github_user_id);
+        setSelectedSubmitIds((prev) => {
+          const next = new Set(prev);
+          if (created) {
+            next.add(created.id);
+          }
+          return next;
+        });
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[draftKey];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (!hasNewerDraft) {
+          updateScopedDrafts((prev) => {
+            const scopeBucket = prev[capturedScope];
+            if (!scopeBucket || !(draftKey in scopeBucket)) return prev;
+            const nextBucket = { ...scopeBucket };
+            delete nextBucket[draftKey];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+          if (lines === null) {
+            const fk = fileKey(file);
+            setScopedOpenFileComposers((prev) => ({
+              ...prev,
+              [capturedScope]: {
+                ...prev[capturedScope],
+                [fk]: false,
+              },
+            }));
+          } else {
+            const fk = fileKey(file);
+            setScopedLineComposers((prev) => {
+              const current = prev[capturedScope];
+              if (
+                !current ||
+                current.fileKey !== fk ||
+                current.side !== lines.side ||
+                current.start !== lines.start ||
+                current.end !== lines.end
+              ) {
+                return prev;
+              }
+              return { ...prev, [capturedScope]: null };
+            });
+          }
+        }
+        setSubmitConflict(null);
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedCreateErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [draftKey]: formatted,
+          },
+        }));
+        if (isApiError(error) && (error.status === 409 || error.status === 410)) {
+          setCompareError(formatted);
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: false }));
+        }
+      }
+    },
+    [
+      client,
+      comparison,
+      target,
+      generation,
+      compareScopeKey,
+      updateScopedDrafts,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+    ],
+  );
+
+  const handleOpenEdit = useCallback(
+    (comment: ReviewComment) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      const key = `edit:${comment.id}`;
+      updateScopedDrafts((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [key]: prev[scope]?.[key] ?? comment.body,
+        },
+      }));
+      updateScopedEditBaselines((prev) => {
+        if (prev[scope]?.[comment.id]) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [scope]: {
+            ...prev[scope],
+            [comment.id]: {
+              contentVersion: comment.content_version,
+              body: comment.body,
+            },
+          },
+        };
+      });
+      setScopedOpenEdits((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [comment.id]: true,
+        },
+      }));
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
+  );
+
+  const handleSaveEdit = useCallback(
+    async (comment: ReviewComment) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+      const key = `edit:${comment.id}`;
+      const body = scopedDraftsRef.current[capturedScope]?.[key] ?? comment.body;
+      const expectedContentVersion =
+        scopedEditBaselinesRef.current[capturedScope]?.[comment.id]?.contentVersion ??
+        comment.content_version;
+
+      setEditBusyIds((prev) => ({ ...prev, [comment.id]: true }));
+      setScopedEditErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
+      });
+      try {
+        const nextReview = await client.editComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            content_version: expectedContentVersion,
+            body,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        applyReviewState(nextReview, capturedActorId);
+        const savedComment = nextReview.review.comments.find((c) => c.id === comment.id);
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[key];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (hasNewerDraft) {
+          const nextBaseline: EditBaseline = savedComment
+            ? {
+                contentVersion: savedComment.content_version,
+                body: savedComment.body,
+              }
+            : {
+                contentVersion: expectedContentVersion + 1,
+                body,
+              };
+          updateScopedEditBaselines((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: nextBaseline,
+            },
+          }));
+        } else {
+          setScopedOpenEdits((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: false,
+            },
+          }));
+          updateScopedDrafts((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(key in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[key];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+          updateScopedEditBaselines((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(comment.id in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[comment.id];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+        }
+        setSubmitConflict(null);
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedEditErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
+        if (isApiError(error) && error.status === 409) {
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setEditBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
+      }
+    },
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      updateScopedDrafts,
+      updateScopedEditBaselines,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+      refetchReviewAndViewed,
+    ],
+  );
+
+  const handleReconcileEdit = useCallback(
+    (comment: ReviewComment, mode: EditReconcileMode) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      const key = `edit:${comment.id}`;
+      updateScopedEditBaselines((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [comment.id]: {
+            contentVersion: comment.content_version,
+            body: comment.body,
+          },
+        },
+      }));
+      if (mode === 'use-latest') {
+        updateScopedDrafts((prev) => ({
+          ...prev,
+          [scope]: {
+            ...prev[scope],
+            [key]: comment.body,
+          },
+        }));
+      }
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
+  );
+
+  const handleCancelEdit = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenEdits((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: false,
+        },
+      }));
+      setScopedEditErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+      updateScopedDrafts((prev) => {
+        const bucket = prev[scope];
+        const key = `edit:${commentId}`;
+        if (!bucket || !(key in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[key];
+        return { ...prev, [scope]: nextBucket };
+      });
+      updateScopedEditBaselines((prev) => {
+        const bucket = prev[scope];
+        if (!bucket || !(commentId in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey, updateScopedDrafts, updateScopedEditBaselines],
+  );
+
+  const handleDeleteComment = useCallback(
+    async (comment: ReviewComment, expectedContentVersion?: number) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+      const contentVersion = expectedContentVersion ?? comment.content_version;
+
+      setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: true }));
+      setScopedDeleteErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
+      });
+      try {
+        const nextReview = await client.deleteComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            content_version: contentVersion,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        applyReviewState(nextReview, capturedActorId);
+        setSubmitConflict(null);
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedDeleteErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
+        if (isApiError(error) && error.status === 409) {
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setDeleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
+      }
+    },
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+      refetchReviewAndViewed,
+    ],
+  );
+
+  const handleOpenReply = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenReplies((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: true,
+        },
+      }));
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey],
+  );
+
+  const handleSubmitReply = useCallback(
+    async (comment: ReviewComment) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+      const key = `reply:${comment.id}`;
+      const body = scopedDraftsRef.current[capturedScope]?.[key] ?? '';
+      if (!body.trim()) return;
+
+      setReplyBusyIds((prev) => ({ ...prev, [comment.id]: true }));
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
+      });
+      try {
+        const nextReview = await client.replyComment(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            version: comment.version,
+            body,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        applyReviewState(nextReview, capturedActorId);
+        const latestDraft = scopedDraftsRef.current[capturedScope]?.[key];
+        const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
+        if (!hasNewerDraft) {
+          setScopedOpenReplies((prev) => ({
+            ...prev,
+            [capturedScope]: {
+              ...prev[capturedScope],
+              [comment.id]: false,
+            },
+          }));
+          updateScopedDrafts((prev) => {
+            const bucket = prev[capturedScope];
+            if (!bucket || !(key in bucket)) return prev;
+            const nextBucket = { ...bucket };
+            delete nextBucket[key];
+            return { ...prev, [capturedScope]: nextBucket };
+          });
+        }
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedReplyErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
+        if (isApiError(error) && error.status === 409) {
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setReplyBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
+      }
+    },
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      updateScopedDrafts,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+      refetchReviewAndViewed,
+    ],
+  );
+
+  const handleCancelReply = useCallback(
+    (commentId: string) => {
+      if (!reviewScopeKey) return;
+      const scope = reviewScopeKey;
+      setScopedOpenReplies((prev) => ({
+        ...prev,
+        [scope]: {
+          ...prev[scope],
+          [commentId]: false,
+        },
+      }));
+      setScopedReplyErrors((prev) => {
+        const bucket = prev[scope];
+        if (!bucket?.[commentId]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[commentId];
+        return { ...prev, [scope]: nextBucket };
+      });
+      updateScopedDrafts((prev) => {
+        const bucket = prev[scope];
+        const key = `reply:${commentId}`;
+        if (!bucket || !(key in bucket)) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[key];
+        return { ...prev, [scope]: nextBucket };
+      });
+    },
+    [reviewScopeKey, updateScopedDrafts],
+  );
+
+  const handleToggleComplete = useCallback(
+    async (comment: ReviewComment) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !target ||
+        !generation ||
+        !reviewScopeKey ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedScope = reviewScopeKey;
+
+      setCompleteBusyIds((prev) => ({ ...prev, [comment.id]: true }));
+      setScopedCompleteErrors((prev) => {
+        const bucket = prev[capturedScope];
+        if (!bucket?.[comment.id]) return prev;
+        const nextBucket = { ...bucket };
+        delete nextBucket[comment.id];
+        return { ...prev, [capturedScope]: nextBucket };
+      });
+      try {
+        const nextReview = await client.setCompleted(
+          capturedTarget,
+          comment.id,
+          {
+            generation,
+            version: comment.version,
+            completed: !comment.completed,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        applyReviewState(nextReview, capturedActorId);
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        setScopedCompleteErrors((prev) => ({
+          ...prev,
+          [capturedScope]: {
+            ...prev[capturedScope],
+            [comment.id]: formatted,
+          },
+        }));
+        if (isApiError(error) && error.status === 409) {
+          void refetchReviewAndViewed({
+            epoch: capturedEpoch,
+            signal: epochSignal,
+            target: capturedTarget,
+            generation,
+            actorId: capturedActorId,
+          });
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setCompleteBusyIds((prev) => ({ ...prev, [comment.id]: false }));
+        }
+      }
+    },
+    [
+      client,
+      target,
+      generation,
+      reviewScopeKey,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+      refetchReviewAndViewed,
+    ],
+  );
+
+  const handleSubmitReview = useCallback(
+    async (confirmConflictRevision?: number) => {
+      const activeSession = sessionRef.current;
+      if (!client || !activeSession || !target || !reviewVersion || isRateLimitCooldownActive()) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const expectedRevision = confirmConflictRevision ?? reviewVersion.revision;
+      const selected = normalizeSelection(
+        reviewVersion.review.comments,
+        activeSession.actor,
+        selectedSubmitIds,
+      );
+
+      setSubmitBusy(true);
+      setSubmitError(null);
+      try {
+        const nextReview = await client.submitReview(
+          capturedTarget,
+          {
+            generation: reviewVersion.review.generation,
+            expected_revision: expectedRevision,
+            selected,
+          },
+          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+        );
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+
+        applyReviewState(nextReview, capturedActorId);
+        setSubmitConflict(null);
+        clearRateLimitCooldown();
+      } catch (error) {
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        const formatted = handleApiFailure(error, 'mutation');
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (isApiError(error) && error.status === 409) {
+          // Never auto-replace stale Submit selection: refetch fresh revision & require reconfirm
+          try {
+            const fresh = await client.getReview(capturedTarget, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (!isSameReviewTarget(fresh.review.target, capturedTarget)) return;
+            applyReviewState(fresh, capturedActorId, { syncSelection: false });
+            setSubmitConflict({
+              staleRevision: expectedRevision,
+              refreshedRevision: fresh.revision,
+              message: formatted.message,
+            });
+          } catch (innerError) {
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            const innerFormatted = handleApiFailure(innerError, 'read');
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            setSubmitError(innerFormatted);
+          }
+        } else {
+          setSubmitError(formatted);
+        }
+      } finally {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setSubmitBusy(false);
+        }
+      }
+    },
+    [
+      client,
+      target,
+      reviewVersion,
+      selectedSubmitIds,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      handleApiFailure,
+      applyReviewState,
+    ],
+  );
+
+  const updateViewedState = useCallback(
+    async (file: FileEntry, viewed: boolean, collapsed: boolean) => {
+      const activeSession = sessionRef.current;
+      if (
+        !client ||
+        !activeSession ||
+        !comparison ||
+        !target ||
+        !generation ||
+        isRateLimitCooldownActive()
+      ) {
+        return;
+      }
+      const capturedEpoch = contextEpochRef.current;
+      const epochSignal = epochControllerRef.current.signal;
+      const capturedTarget = target;
+      const capturedGen = generation;
+      const capturedActorId = activeSession.actor.github_user_id;
+      const capturedSnapshot = comparison.snapshot;
+      const key = fileKey(file);
+      const opSeq = (viewedOpSeqRef.current[key] ?? 0) + 1;
+      viewedOpSeqRef.current[key] = opSeq;
+
+      setViewedBusyKeys((prev) => ({ ...prev, [key]: true }));
+      setPendingViewed((prev) => ({ ...prev, [key]: { viewed, collapsed } }));
+      setViewedBannerError(null);
+
+      const run = viewedQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+          if (reviewGenRef.current !== capturedGen) return;
+          try {
+            const expectedRevision =
+              viewedGenRef.current === capturedGen ? (viewedRevisionRef.current ?? 0) : 0;
+            const payload = buildViewedFilePayload(
+              capturedSnapshot,
+              file,
+              viewed,
+              collapsed,
+            );
+            const nextViewed = await client.putViewed(
+              capturedTarget,
+              {
+                generation: capturedGen,
+                expected_revision: expectedRevision,
+                file: payload,
+              },
+              { csrfToken: activeSession.csrf_token, signal: epochSignal },
+            );
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (nextViewed.viewed.github_user_id !== capturedActorId) return;
+
+            applyViewedState(nextViewed, capturedTarget);
+            clearRateLimitCooldown();
+            if (!collapsed && !fileContentsRef.current[key]) {
+              void fetchSingleFile(capturedSnapshot, file);
+            }
+          } catch (error) {
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (isApiError(error) && error.status === 409) {
+              try {
+                const freshViewed = await client.getViewed(
+                  capturedTarget,
+                  capturedGen,
+                  epochSignal,
+                );
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                if (freshViewed.viewed.github_user_id !== capturedActorId) return;
+                applyViewedState(freshViewed, capturedTarget);
+                setViewedBannerError({
+                  code: 'review_conflict',
+                  message:
+                    'Viewed state was updated from another device; refreshed latest viewed state.',
+                });
+              } catch (innerError) {
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                const formatted = handleApiFailure(innerError, 'read');
+                if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+                setViewedBannerError(formatted);
+              }
+            } else {
+              const formatted = handleApiFailure(error, 'mutation');
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+              setViewedBannerError(formatted);
+            }
+          } finally {
+            if (
+              isCurrentEpoch(capturedEpoch, epochSignal) &&
+              viewedOpSeqRef.current[key] === opSeq
+            ) {
+              setPendingViewed((prev) => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+              setViewedBusyKeys((prev) => ({ ...prev, [key]: false }));
+            }
+          }
+        });
+      viewedQueueRef.current = run;
+      await run;
+    },
+    [
+      client,
+      comparison,
+      target,
+      generation,
+      isCurrentEpoch,
+      isRateLimitCooldownActive,
+      clearRateLimitCooldown,
+      applyViewedState,
+      fetchSingleFile,
+      handleApiFailure,
+    ],
+  );
+
+  const commentCountsByFile = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!comparison || !reviewVersion) {
+      return counts;
+    }
+    for (const comment of reviewVersion.review.comments) {
+      const { matchingFile } = classifyComment(
+        comment,
+        comparison.snapshot,
+        comparison.files,
+      );
+      if (matchingFile) {
+        const key = fileKey(matchingFile);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [comparison, reviewVersion]);
+
+  const loginHref = useMemo(() => {
+    if (!client || !config) return null;
+    const returnTo = normalizeReturnTo(
+      locationUrl.pathname,
+      locationUrl.search,
+      config.public_base,
+    );
+    return client.loginUrl(returnTo);
+  }, [client, config, locationUrl]);
+
+  const hasUnsavedDrafts = useMemo(() => {
+    return Object.values(scopedDrafts).some((bucket) =>
+      Object.values(bucket).some((text) => text.trim().length > 0),
+    );
+  }, [scopedDrafts]);
+
+  if (configError) {
+    return (
+      <div className="rv-shell">
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Configuration Error</h1>
+            <p>{configError}</p>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (!config || !authChecked) {
+    return (
+      <div className="rv-shell">
+        <main className="rv-center-stage">
+          <div className="rv-loading-panel" role="status">
+            Loading Harnx Review...
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  const visibleComparison =
+    session && !logoutError && !accessDenied ? comparison : null;
+  const visibleTarget = session && !logoutError && !accessDenied ? target : null;
+  const visibleReviewVersion =
+    session && !logoutError && !accessDenied ? reviewVersion : null;
+  const visibleViewedVersion =
+    session && !logoutError && !accessDenied ? viewedVersion : null;
+
+  const rateLimitActive = rateLimitCooldown !== null && !rateLimitCooldown.elapsed;
+  const showRateLimitReadCard = Boolean(
+    session &&
+      !logoutError &&
+      !accessDenied &&
+      route.kind === 'compare' &&
+      !visibleComparison &&
+      !visibleReviewVersion &&
+      rateLimitCooldown?.mode === 'read',
+  );
+
+  const effectiveLiveState: LiveConnectionState =
+    !client ||
+    !session ||
+    !visibleTarget ||
+    !generation ||
+    logoutError ||
+    accessDenied ||
+    hasRateLimitCooldown
+      ? 'offline'
+      : liveState;
+
+  return (
+    <div className="rv-shell">
+      <HeaderBar
+        actor={session?.actor ?? null}
+        comparison={visibleComparison}
+        target={visibleTarget}
+        diffStyle={diffStyle}
+        onDiffStyleChange={setDiffStyle}
+        liveState={effectiveLiveState}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+        onNavigateHome={() => navigateTo(config.public_base)}
+        onLogout={() => void handleLogout()}
+        logoutBusy={logoutBusy}
+        loginHref={loginHref}
+        openLoginInNewTab={hasUnsavedDrafts}
+        onCopyPermalink={
+          visibleComparison
+            ? () => {
+                void navigator.clipboard?.writeText(visibleComparison.url);
+              }
+            : null
+        }
+      />
+
+      {authBanner && (
+        <div
+          className={`rv-banner ${authBanner.code === 'csrf_refreshed' ? 'rv-banner-warn' : 'rv-banner-error'}`}
+          role={authBanner.code === 'csrf_refreshed' ? 'status' : 'alert'}
+        >
+          <div className="rv-banner-body">
+            <strong>{authBanner.code}:</strong> {authBanner.message}
+          </div>
+          <div className="rv-banner-actions">
+            {logoutError && (
+              <button
+                type="button"
+                className="rv-btn rv-btn-primary rv-btn-sm"
+                disabled={logoutBusy}
+                onClick={() => void handleLogout()}
+              >
+                {logoutBusy ? 'Signing out…' : 'Retry sign out'}
+              </button>
+            )}
+            {!session && loginHref && (
+              <>
+                <a
+                  className="rv-btn rv-btn-primary rv-btn-sm"
+                  href={loginHref}
+                  target={hasUnsavedDrafts ? '_blank' : undefined}
+                  rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                >
+                  Sign in with GitHub
+                </a>
+                {(hasUnsavedDrafts || authBanner.code === 'authentication_required') && (
+                  <button
+                    type="button"
+                    className="rv-btn rv-btn-secondary rv-btn-sm"
+                    disabled={rateLimitActive}
+                    onClick={() => void handleResumeSession()}
+                  >
+                    Resume session
+                  </button>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              className="rv-btn rv-btn-ghost rv-btn-sm"
+              onClick={() => setAuthBanner(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {rateLimitCooldown && !showRateLimitReadCard && !logoutError && !accessDenied && (
+        <div className="rv-banner rv-banner-warn" role={rateLimitActive ? 'alert' : 'status'}>
+          <div className="rv-banner-body">
+            <strong>{rateLimitCooldown.code}:</strong> {rateLimitCooldown.message}{' '}
+            {rateLimitActive
+              ? `(wait ${formatCooldownDuration(rateLimitCooldown.retryAfterSeconds)} before explicitly retrying; unsaved edits are preserved)`
+              : '(cooldown elapsed — you may explicitly retry now)'}
+          </div>
+          {!rateLimitActive && (
+            <div className="rv-banner-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost rv-btn-sm"
+                onClick={clearRateLimitCooldown}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {viewedBannerError && session && !logoutError && !accessDenied && (
+        <div className="rv-banner rv-banner-warn" role="alert">
+          <div className="rv-banner-body">{viewedBannerError.message}</div>
+          <button
+            type="button"
+            className="rv-btn rv-btn-ghost rv-btn-sm"
+            onClick={() => setViewedBannerError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {logoutError ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Sign-out incomplete</h1>
+            <p>
+              Server session revocation failed ({logoutError.code}: {logoutError.message}).
+              Protected review data has been cleared from this view; retry sign-out to revoke
+              your server session.
+            </p>
+            <div className="rv-form-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-primary"
+                disabled={logoutBusy}
+                onClick={() => void handleLogout()}
+              >
+                {logoutBusy ? 'Signing out…' : 'Retry sign out'}
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : accessDenied ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Access denied</h1>
+            <p>
+              <strong>{accessDenied.code}:</strong> {accessDenied.message}
+            </p>
+            <div className="rv-form-actions">
+              {route.kind === 'compare' && (
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
+                  onClick={() => {
+                    setAccessDenied(null);
+                    setAuthBanner(null);
+                    if (!sessionRef.current) {
+                      void handleResumeSession();
+                    } else {
+                      void loadComparison(route.params);
+                    }
+                  }}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className="rv-btn rv-btn-secondary"
+                onClick={() => navigateTo(config.public_base)}
+              >
+                Back to review home
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : !session ? (
+        csrfChecking ? (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-auth-card" role="status" aria-live="polite">
+              <h1 className="rv-card-title">Verifying GitHub session…</h1>
+              <p className="rv-card-subtitle">
+                Your session security token changed in another tab. Verifying your signed-in
+                account before restoring the review workspace.
+              </p>
+            </section>
+          </main>
+        ) : sessionRefreshError ? (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-error-card" role="alert">
+              <h1>Session verification unavailable</h1>
+              <p>
+                <strong>{sessionRefreshError.code}:</strong> {sessionRefreshError.message}
+              </p>
+              <p>
+                Your unsaved edits remain protected until the signed-in GitHub account is verified.
+              </p>
+              <div className="rv-form-actions">
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
+                  onClick={() => void handleResumeSession()}
+                >
+                  Retry session check
+                </button>
+                {loginHref && (
+                  <a
+                    className="rv-btn rv-btn-secondary"
+                    href={loginHref}
+                    target={hasUnsavedDrafts ? '_blank' : undefined}
+                    rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                  >
+                    Sign in with GitHub
+                  </a>
+                )}
+              </div>
+            </section>
+          </main>
+        ) : (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-auth-card" aria-labelledby="rv-auth-heading">
+              <h1 id="rv-auth-heading" className="rv-card-title">
+                GitHub sign-in required
+              </h1>
+              <p className="rv-card-subtitle">
+                Sign in with GitHub to verify repository Contents access before viewing diffs or
+                shared review comments.
+              </p>
+              {loginHref && (
+                <div className="rv-form-actions">
+                  <a
+                    className="rv-btn rv-btn-primary"
+                    href={loginHref}
+                    target={hasUnsavedDrafts ? '_blank' : undefined}
+                    rel={hasUnsavedDrafts ? 'noopener noreferrer' : undefined}
+                  >
+                    Sign in with GitHub
+                  </a>
+                  {!authBanner && (hasUnsavedDrafts || preservedActorId !== null) && (
+                    <button
+                      type="button"
+                      className="rv-btn rv-btn-secondary"
+                      disabled={rateLimitActive}
+                      onClick={() => void handleResumeSession()}
+                    >
+                      Resume session
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          </main>
+        )
+      ) : route.kind === 'home' ? (
+        <LandingPage publicBase={config.public_base} onNavigate={navigateTo} />
+      ) : route.kind === 'invalid' ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>Invalid review URL</h1>
+            <p>{route.message}</p>
+            <div className="rv-form-actions">
+              <button
+                type="button"
+                className="rv-btn rv-btn-primary"
+                onClick={() => navigateTo(config.public_base)}
+              >
+                Back to review home
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : showRateLimitReadCard && rateLimitCooldown ? (
+        <main className="rv-center-stage">
+          <section className="rv-card rv-error-card" role="alert">
+            <h1>GitHub rate limit reached</h1>
+            <p>
+              <strong>{rateLimitCooldown.code}:</strong> {rateLimitCooldown.message}
+            </p>
+            <p>
+              {rateLimitActive
+                ? `Wait ${formatCooldownDuration(rateLimitCooldown.retryAfterSeconds)} before explicitly retrying.`
+                : 'Cooldown elapsed — click Retry to reload the review explicitly.'}
+            </p>
+            {hasUnsavedDrafts && (
+              <p>
+                Your unsaved edits are preserved for this account and will be restored when the
+                review reloads.
+              </p>
+            )}
+            <div className="rv-form-actions">
+              {route.kind === 'compare' && (
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive}
+                  onClick={() => void loadComparison(route.params)}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className="rv-btn rv-btn-secondary"
+                onClick={() => navigateTo(config.public_base)}
+              >
+                Back to review home
+              </button>
+            </div>
+          </section>
+        </main>
+      ) : (
+        <div className="rv-main-layout">
+          {visibleComparison && (
+            <FileTree
+              key={`tree:${compareScopeKey ?? 'none'}`}
+              files={visibleComparison.files}
+              snapshot={visibleComparison.snapshot}
+              viewedState={visibleViewedVersion?.viewed ?? null}
+              pendingViewed={pendingViewed}
+              commentCounts={commentCountsByFile}
+              activeFileKey={activeFileKey}
+              sidebarOpen={sidebarOpen}
+              onSelectFile={(key) => setActiveFileKey(key)}
+              onCloseMobile={() => setSidebarOpen(false)}
+            />
+          )}
+
+          <main className="rv-content-column">
+            {compareLoading && !visibleComparison && !visibleReviewVersion && (
+              <div className="rv-loading-panel" role="status">
+                Loading comparison and review state...
+              </div>
+            )}
+
+            {compareError && (
+              <div className="rv-banner rv-banner-warn" role="alert">
+                <div className="rv-banner-body">
+                  <strong>{compareError.code}:</strong> {compareError.message}
+                </div>
+                <div className="rv-banner-actions">
+                  <button
+                    type="button"
+                    className="rv-btn rv-btn-secondary rv-btn-sm"
+                    disabled={rateLimitActive}
+                    onClick={() => {
+                      if (route.kind === 'compare') {
+                        void loadComparison(route.params);
+                      }
+                    }}
+                  >
+                    Reload comparison
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {visibleReviewVersion && (
+              <SubmitBar
+                key={`submit:${reviewScopeKey ?? 'none'}`}
+                review={visibleReviewVersion.review}
+                reviewRevision={visibleReviewVersion.revision}
+                target={visibleTarget}
+                actor={session.actor}
+                selectedIds={selectedSubmitIds}
+                onSelectAllMine={() => {
+                  const ownIds = visibleReviewVersion.review.comments
+                    .filter((c) => isOwnComment(c, session.actor))
+                    .map((c) => c.id);
+                  setSelectedSubmitIds(new Set(ownIds));
+                }}
+                onClearSelection={() => setSelectedSubmitIds(new Set())}
+                onSubmit={handleSubmitReview}
+                submitBusy={submitBusy}
+                submitError={submitError}
+                submitConflict={submitConflict}
+                onDismissConflict={() => setSubmitConflict(null)}
+                rateLimitActive={rateLimitActive}
+              />
+            )}
+
+            {(visibleComparison || visibleReviewVersion) && (
+              <DiffWorkspace
+                key={`workspace:${compareScopeKey ?? reviewScopeKey ?? 'none'}`}
+                snapshot={visibleComparison?.snapshot ?? null}
+                files={visibleComparison?.files ?? []}
+                fileContents={fileContents}
+                fileLoading={fileLoading}
+                fileErrors={fileErrors}
+                onRetryFile={(file) => {
+                  if (visibleComparison) {
+                    void fetchSingleFile(visibleComparison.snapshot, file);
+                  }
+                }}
+                review={visibleReviewVersion?.review ?? null}
+                actor={session.actor}
+                publicBase={config.public_base}
+                viewedState={visibleViewedVersion?.viewed ?? null}
+                pendingViewed={pendingViewed}
+                viewedBusyKeys={viewedBusyKeys}
+                diffStyle={diffStyle}
+                activeFileKey={activeFileKey}
+                onToggleViewed={updateViewedState}
+                onToggleCollapse={updateViewedState}
+                selectedSubmitIds={selectedSubmitIds}
+                onToggleSubmitSelect={(commentId, selected) => {
+                  setSelectedSubmitIds((prev) => {
+                    const next = new Set(prev);
+                    if (selected) {
+                      next.add(commentId);
+                    } else {
+                      next.delete(commentId);
+                    }
+                    return next;
+                  });
+                }}
+                drafts={drafts}
+                onChangeDraft={handleChangeDraft}
+                openFileComposers={openFileComposers}
+                onOpenFileComposer={(key) => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedOpenFileComposers((prev) => ({
+                    ...prev,
+                    [scope]: {
+                      ...prev[scope],
+                      [key]: true,
+                    },
+                  }));
+                }}
+                onCloseFileComposer={(key) => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedOpenFileComposers((prev) => ({
+                    ...prev,
+                    [scope]: {
+                      ...prev[scope],
+                      [key]: false,
+                    },
+                  }));
+                  setScopedCreateErrors((prev) => {
+                    const bucket = prev[scope];
+                    const errKey = `new-file:${key}`;
+                    if (!bucket?.[errKey]) return prev;
+                    const nextBucket = { ...bucket };
+                    delete nextBucket[errKey];
+                    return { ...prev, [scope]: nextBucket };
+                  });
+                }}
+                activeLineComposer={activeLineComposer}
+                onOpenLineComposer={(composer) => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedLineComposers((prev) => ({ ...prev, [scope]: composer }));
+                }}
+                onCloseLineComposer={() => {
+                  if (!compareScopeKey) return;
+                  const scope = compareScopeKey;
+                  setScopedLineComposers((prev) => ({ ...prev, [scope]: null }));
+                }}
+                createBusyKeys={createBusyKeys}
+                createErrors={createErrors}
+                onCreateComment={handleCreateComment}
+                openEdits={openEdits}
+                editBaselines={editBaselines}
+                editBusyIds={editBusyIds}
+                editErrors={editErrors}
+                onOpenEdit={handleOpenEdit}
+                onSaveEdit={handleSaveEdit}
+                onReconcileEdit={handleReconcileEdit}
+                onCancelEdit={handleCancelEdit}
+                deleteBusyIds={deleteBusyIds}
+                deleteErrors={deleteErrors}
+                onDeleteComment={handleDeleteComment}
+                openReplies={openReplies}
+                replyBusyIds={replyBusyIds}
+                replyErrors={replyErrors}
+                onOpenReply={handleOpenReply}
+                onSubmitReply={handleSubmitReply}
+                onCancelReply={handleCancelReply}
+                completeBusyIds={completeBusyIds}
+                completeErrors={completeErrors}
+                onToggleComplete={handleToggleComplete}
+                onNavigateAnchorUrl={(href) =>
+                  navigateTo(extractRelativeHref(href, config.public_base))
+                }
+                rateLimitActive={rateLimitActive}
+              />
+            )}
+          </main>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

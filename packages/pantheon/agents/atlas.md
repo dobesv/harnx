@@ -22,6 +22,10 @@ use_tools:
 - bash_gh_issue_comment
 - bash_gh_pr_comment
 - bash_gh_pr_reply
+- bash_review_url
+- bash_review_comments
+- bash_review_reply
+- bash_review_resolve
 - fs_read
 - fs_ls
 - fs_grep

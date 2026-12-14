@@ -12,6 +12,7 @@ Deploy the frontend, worker pool, NATS, and tool servers as separate components.
 | Deploy and scale session execution workers | [Deploying worker pools](deployment/workers.md) |
 | Plan the timing receipt cutover and rollback boundaries | [Timing receipt compatibility rollout](deployment/timing-rollout.md) |
 | Deploy native tool servers and the Kubernetes sandbox gateway | [Deploying tool servers](deployment/tools.md) |
+| Deploy standalone GitHub diff review (separate NATS, private mTLS ingress, UI assets) | [Deploying harnx-review](deployment/review.md) |
 
 ## Section index
 

@@ -5,21 +5,17 @@
 //! we can include `(allow file-ioctl)`, which birdcage 0.8.1 omits; see
 //! [`crate::macos_sandbox`].
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::env;
-#[cfg(unix)]
-use std::ffi::{OsStr, OsString};
 #[cfg(all(unix, not(target_os = "macos")))]
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use birdcage::{process::Command, Birdcage, Exception, Sandbox};
-#[cfg(unix)]
-use harnx_sandbox_common::IN_SANDBOX_ENV;
 
 #[cfg(target_os = "macos")]
 use harnx_sandbox_common::macos_sandbox::MacSandbox;
@@ -27,121 +23,10 @@ use harnx_sandbox_common::macos_sandbox::MacSandbox;
 use std::process::Command;
 
 #[cfg(unix)]
-struct SandboxConfig {
-    exec_paths: Vec<PathBuf>,
-    write_paths: Vec<PathBuf>,
-    read_paths: Vec<PathBuf>,
-    env_vars: Vec<(String, String)>,
-    no_network: bool,
-    working_dir: Option<PathBuf>,
-    command: Vec<OsString>,
-}
-
+#[path = "sandbox_exec/args.rs"]
+mod args;
 #[cfg(unix)]
-fn print_usage() {
-    println!(
-        "harnx-sandbox-exec [OPTIONS] -- <command> [args...]\n\nOptions:\n  --write <path>       Allow read+write (repeatable)\n  --read <path>        Allow read-only (repeatable)\n  --exec <path>        Allow read+execute (repeatable)\n  --env VAR[=VALUE]    Pass VAR from host env or set VALUE explicitly (repeatable)\n  --no-network         Disable networking (default: networking allowed)\n  --working-dir <path> Set working directory of spawned command\n  --help, -h           Print this help"
-    );
-}
-
-#[cfg(unix)]
-fn parse_path_arg<I>(args: &mut I, flag: &str) -> Result<PathBuf, String>
-where
-    I: Iterator<Item = OsString>,
-{
-    args.next()
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("sandbox-exec: missing value for {flag}"))
-}
-
-#[cfg(unix)]
-fn parse_env_arg(raw: &OsStr) -> Result<(String, Option<String>), String> {
-    let s = raw
-        .to_str()
-        .ok_or_else(|| "sandbox-exec: --env value is not valid UTF-8".to_string())?;
-    if s.is_empty() {
-        return Err("sandbox-exec: --env requires a non-empty variable name".to_string());
-    }
-    match s.split_once('=') {
-        Some((key, value)) => {
-            if key.is_empty() {
-                return Err("sandbox-exec: --env requires a non-empty variable name".to_string());
-            }
-            Ok((key.to_string(), Some(value.to_string())))
-        }
-        None => Ok((s.to_string(), None)),
-    }
-}
-
-#[cfg(unix)]
-fn parse_args() -> Result<Option<SandboxConfig>, String> {
-    let mut args = env::args_os().skip(1);
-    let mut exec_paths = Vec::new();
-    let mut write_paths = Vec::new();
-    let mut read_paths = Vec::new();
-    let mut env_vars = Vec::new();
-    let mut no_network = false;
-    let mut working_dir = None;
-
-    while let Some(arg) = args.next() {
-        if arg == OsStr::new("--") {
-            let command: Vec<OsString> = args.collect();
-            if command.is_empty() {
-                return Err("sandbox-exec: missing command after --".to_string());
-            }
-            env_vars.push((IN_SANDBOX_ENV.to_string(), "1".to_string()));
-            return Ok(Some(SandboxConfig {
-                exec_paths,
-                write_paths,
-                read_paths,
-                env_vars,
-                no_network,
-                working_dir,
-                command,
-            }));
-        }
-
-        match arg.as_os_str() {
-            flag if flag == OsStr::new("--write") => {
-                write_paths.push(parse_path_arg(&mut args, "--write")?);
-            }
-            flag if flag == OsStr::new("--read") => {
-                read_paths.push(parse_path_arg(&mut args, "--read")?);
-            }
-            flag if flag == OsStr::new("--exec") => {
-                exec_paths.push(parse_path_arg(&mut args, "--exec")?);
-            }
-            flag if flag == OsStr::new("--env") => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "sandbox-exec: missing value for --env".to_string())?;
-                let (key, value) = parse_env_arg(&raw)?;
-                if let Some(value) = value {
-                    env_vars.push((key, value));
-                } else if let Ok(value) = env::var(&key) {
-                    env_vars.push((key, value));
-                }
-            }
-            flag if flag == OsStr::new("--working-dir") => {
-                working_dir = Some(parse_path_arg(&mut args, "--working-dir")?);
-            }
-            flag if flag == OsStr::new("--no-network") => {
-                no_network = true;
-            }
-            flag if flag == OsStr::new("--help") || flag == OsStr::new("-h") => {
-                return Ok(None);
-            }
-            _ => {
-                return Err(format!(
-                    "sandbox-exec: unexpected argument: {}",
-                    arg.to_string_lossy()
-                ));
-            }
-        }
-    }
-
-    Err("sandbox-exec: missing -- before command".to_string())
-}
+use args::{parse_args, print_usage};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn add_path_exception(
@@ -191,19 +76,6 @@ fn run() -> Result<i32, String> {
         sandbox.allow_networking();
     }
 
-    for (key, value) in &config.env_vars {
-        // Put the value in the current process env so MacSandbox's
-        // env-restriction step preserves it for the child.
-        //
-        // SAFETY: `env::set_var` mutates process-global state. This binary
-        // runs single-threaded up to here (`parse_args` and the sandbox
-        // setup never spawn threads, and `MacSandbox::apply_and_spawn` has
-        // not been called yet), so no other thread can be observing the
-        // environment concurrently.
-        unsafe { env::set_var(key, value) };
-        sandbox.allow_env(key.clone());
-    }
-
     let mut command = {
         let mut command = Command::new(&config.command[0]);
         if let Some(working_dir) = &config.working_dir {
@@ -211,7 +83,15 @@ fn run() -> Result<i32, String> {
         }
         command
     };
-    command.args(&config.command[1..]);
+    // Keep the sandbox's env allowlist consistent without mutating this
+    // helper's environment. Command-local values take effect after Seatbelt.
+    for (key, _) in &config.env_vars {
+        sandbox.allow_env(key.clone());
+    }
+    command
+        .args(&config.command[1..])
+        .env_clear()
+        .envs(config.env_vars);
 
     let mut child = sandbox
         .apply_and_spawn(command)

@@ -41,6 +41,15 @@ Everything after `--` is the command to run inside the sandbox.
 | `--read <path>` | Allow read-only access to a path (repeatable). |
 | `--exec <path>` | Allow read+execute access to a path (repeatable). |
 | `--env VAR[=VALUE]` | Pass `VAR` from the host environment, or set it explicitly with `=VALUE` (repeatable). |
+| `--env-stdin` | Read child environment as a UTF-8 JSON array of `[name, value]` pairs from private stdin (maximum 1 MiB). Overrides `--env` values; consumes and replaces stdin with `/dev/null` before sandbox setup. |
 | `--no-network` | Disable networking (networking is allowed by default). |
 | `--working-dir <path>` | Set the working directory of the spawned command. |
 | `--help`, `-h` | Print the help message. |
+
+Higher-level callers should start an absolute, trusted helper with a clean environment
+and send child-only values through `--env-stdin`, not through the helper's initial
+environment. Loader controls such as `LD_PRELOAD` run before `main()` in dynamically
+linked helpers. `harnx-bash-tools` uses an anonymous, unlinked file for this channel;
+no values or credential-file paths appear in helper arguments. Without `--env-stdin`,
+normal inherited stdin (including a TTY) is unchanged. `HARNX_IN_SANDBOX=1` is always
+set last and cannot be overridden by either environment option.
