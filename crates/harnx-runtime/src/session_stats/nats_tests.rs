@@ -161,23 +161,27 @@ async fn create_filler_streams(js: &jetstream::Context, fillers: usize) -> Resul
     Ok(())
 }
 
-/// Subscribe to the JetStream API and direct-get request subjects. The pair
-/// must exist before the collector runs; `collect_request_subjects` drains
-/// them once it has finished.
-async fn subscribe_requests(
-    client: &async_nats::Client,
-) -> Result<(async_nats::Subscriber, async_nats::Subscriber)> {
-    let api = client.subscribe("$JS.API.>").await?;
-    let direct = client.subscribe("$JS.DIRECT.>").await?;
-    client.flush().await?;
-    Ok((api, direct))
-}
+/// The subject of `query_account`, the round trip [`snapshot_with_requests`]
+/// makes twice on the subscriber's connection. Both reach the subscription.
+const ROUND_TRIP_SUBJECT: &str = "$JS.API.INFO";
 
-/// Drain both request subscriptions once the collector has finished.
-async fn collect_request_subjects(
-    mut api: async_nats::Subscriber,
-    mut direct: async_nats::Subscriber,
-) -> Result<Vec<String>> {
+/// One cluster snapshot through `js`, and the JetStream API and direct-get
+/// request subjects it made, seen from `client`'s connection. A flush only
+/// writes the client's buffer, so a round trip on that connection makes sure
+/// the broker has registered both subscriptions before the snapshot's first
+/// request, and another that every request it made has been routed to them
+/// before they are drained. The round trips' own requests are dropped; any
+/// the snapshot made itself are kept.
+async fn snapshot_with_requests(
+    client: &async_nats::Client,
+    js: &jetstream::Context,
+) -> Result<(snapshot::ClusterInputs, Vec<String>)> {
+    let mut api = client.subscribe("$JS.API.>").await?;
+    let mut direct = client.subscribe("$JS.DIRECT.>").await?;
+    let subscriber = jetstream::new(client.clone());
+    subscriber.query_account().await?;
+    let inputs = snapshot::read_cluster_inputs(js).await?;
+    subscriber.query_account().await?;
     let mut subjects = Vec::new();
     for subscription in [&mut api, &mut direct] {
         while let Ok(Some(message)) =
@@ -186,7 +190,13 @@ async fn collect_request_subjects(
             subjects.push(message.subject.to_string());
         }
     }
-    Ok(subjects)
+    for _ in 0..2 {
+        let round_trip = subjects
+            .iter()
+            .position(|subject| subject == ROUND_TRIP_SUBJECT);
+        subjects.remove(round_trip.context("a round trip's request was not seen")?);
+    }
+    Ok((inputs, subjects))
 }
 
 /// Two live journal rows plus one deleted row whose marker must not count.
@@ -273,9 +283,7 @@ async fn nats_cluster_stats_snapshot_requests_scale_with_pages_not_sessions() ->
     }
     create_filler_streams(&js, fillers).await?;
 
-    let (api, direct) = subscribe_requests(&client).await?;
-    let inputs = snapshot::read_cluster_inputs(&js).await?;
-    let subjects = collect_request_subjects(api, direct).await?;
+    let (inputs, subjects) = snapshot_with_requests(&client, &js).await?;
 
     assert_snapshot_scope(&inputs, sessions, streamed);
     let scope = aggregate::ReportScope::from_inputs(&inputs, Utc::now(), Some(30));
@@ -428,9 +436,7 @@ async fn cohort_snapshot_requests(sessions: usize) -> Result<Option<Vec<String>>
         store_session(&js, with_location(&metadata, &location), 1).await;
     }
 
-    let (api, direct) = subscribe_requests(&client).await?;
-    let inputs = snapshot::read_cluster_inputs(&js).await?;
-    let subjects = collect_request_subjects(api, direct).await?;
+    let (inputs, subjects) = snapshot_with_requests(&client, &js).await?;
 
     assert_eq!(
         inputs.sessions.len(),

@@ -34,6 +34,21 @@ send this profile's passwords, so they run as the anonymous admin.
 | Backend | STREAM CREATE/UPDATE/INFO/MSG.GET/PURGE, metadata/lease KV APIs and watches, flow-control answers for those watches (`$JS.FC.KV_harnx_sessions.>`, `$JS.FC.KV_harnx_leases.>`), `a2a.tasks.>`, transcript append/read (legacy `sessions.*.log` and cohort `slog.>`), cluster activation publication, metadata/read invalidations | STREAM DELETE (task events and `SESSIONS_` streams), STREAM.LIST, worker activation consumer creation, unrelated subject |
 | Worker | Activation pull consumers/ACK, transcript lifecycle (legacy `sessions.*.log` and cohort `slog.>`), KV metadata/leases, task-event INFO/PURGE for GC, journal/blob resource APIs, `STREAM.LIST` for the hourly sweeps, cohort session purge by subject filter, follower consumers on a `SESSIONS_` stream, STREAM DELETE of any stream (`$JS.API.STREAM.DELETE.*`; the product deletes only orphan `SESSION_` streams and old empty `SESSIONS_` streams in the sweeps, and a legacy session's own `SESSION_` stream when the session is deleted), flow-control answers (`$JS.FC.>`) | `a2a.tasks.>` publication, unrelated subject |
 
+The backend has no `STREAM.DELETE`. When it has created a session's own
+`SESSION_` stream and its read of the record after the create finds a cohort
+location, it can't remove that stream: the server drops the delete request
+without an answer, so the delete fails only at the connection's request
+timeout (10 seconds by default; harnx sets no JetStream context timeout for
+it) and the backend logs the failure. Its caller then gets the same "read its
+record again" error as when the delete works, and the stream stays. If the
+record creator's lookup after its write saw the stream, the record is legacy
+by then and the stream is the session's log. Otherwise the stream sits
+beside the cohort record, where a process with no cached answer reads it as
+the session's log, until the session is deleted or an operator removes it.
+As a record creator the backend needs no delete: when it finds a stream of
+the key's own after writing a cohort record, it rewrites its own record to
+legacy.
+
 The worker's `$JS.API.STREAM.LIST` is for its two hourly sweeps: one finds
 `SESSION_` streams with no session record, the other old empty `SESSIONS_`
 streams and the session logs in them that no record names. Each finds its

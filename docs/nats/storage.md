@@ -137,8 +137,12 @@ Harnx automatically manages the following JetStream resources:
   an empty stream of its own. The new session then keeps its log in that
   stream, and where the stream refused the ID before, it still does: one that
   holds entries but has no record refuses it everywhere, and `harnx-serve`
-  refuses to claim an ID with any such stream. Generated IDs (short IDs and
-  sub-agent sessions) skip an ID whose stream exists. Hash the exact,
+  refuses to claim an ID with any such stream. A generated short ID is
+  skipped for the next one when its stream exists. A sub-agent session takes
+  such an ID and keeps its log in that stream, so a retry of the same call
+  finds the same session there. Skipping it would leave the ID without a
+  record, the orphan-stream sweep could then remove the stray stream, and a
+  retry would find the ID free and create a second session. Hash the exact,
   case-sensitive storage key to lowercase hexadecimal with
   `stream_name_for_session`. JetStream uses stream names as directory names,
   so simply preserving case still aliases distinct IDs on case-insensitive

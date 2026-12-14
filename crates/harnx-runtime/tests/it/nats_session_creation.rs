@@ -18,6 +18,7 @@ use harnx_runtime::{
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Barrier;
 
 fn config(id: &str) -> NatsSessionConfig {
@@ -520,5 +521,97 @@ async fn a_legacy_and_a_cohort_creator_racing_for_one_id_share_one_record() -> R
         both_won(&winners),
         "one layout never won in {MAX_ROUNDS} rounds: {winners:?}"
     );
+    Ok(())
+}
+
+/// One round of the race between a cohort creator and a read that may create
+/// the session's own stream: a fresh ID, both released at once, and then the
+/// creator, when `creator_delayed`, or else the reader, waits `delay` before
+/// it starts. Fails when the record names a cohort location and the own
+/// stream exists once both are done. Either side may win, and the read may
+/// fail.
+// qual:test_helper
+async fn race_record_and_own_stream_once(
+    url: &str,
+    round: usize,
+    delay: Duration,
+    creator_delayed: bool,
+) -> Result<()> {
+    let jetstream = &jetstream::new(async_nats::connect(url).await?);
+    let store = &SessionMetadataStore::ensure(jetstream, 1).await?;
+    let id = format!("racing-record-and-stream-{round}");
+    let initializer = SessionInitializer::named("test-agent", Default::default());
+    let key = initializer.session_key(&id);
+    let barrier = Arc::new(Barrier::new(2));
+    let [creator_delay, reader_delay] = if creator_delayed {
+        [delay, Duration::ZERO]
+    } else {
+        [Duration::ZERO, delay]
+    };
+    let creator = {
+        let (store, id, initializer, barrier) = (
+            store.clone(),
+            id.clone(),
+            initializer.clone(),
+            barrier.clone(),
+        );
+        tokio::spawn(async move {
+            barrier.wait().await;
+            tokio::time::sleep(creator_delay).await;
+            create_or_read_session_metadata(&store, &id, &initializer).await
+        })
+    };
+    let reader = {
+        let log = NatsSessionLog::new_with_replicas(jetstream.clone(), &key, 1);
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            tokio::time::sleep(reader_delay).await;
+            // A read through a handle with a replica count creates a missing
+            // stream once its record read says legacy. Whether it fails is
+            // up to the race.
+            let _ = log.load_events_async().await;
+        })
+    };
+    // A stream created before the creator's lookup makes the claim a
+    // legacy one, which that stream blocks: `Orphaned`, with no record.
+    let (_claim, ()) = (creator.await??, reader.await?);
+    let Some(record) = store.get(&key).await? else {
+        return Ok(());
+    };
+    let own_stream = match jetstream.get_stream(stream_name_for_session(&key)).await {
+        Ok(_) => true,
+        Err(error) if own_stream_lookup_found_none(&error.kind()) => false,
+        Err(error) => return Err(error.into()),
+    };
+    assert!(
+        session_log_location(&record.metadata)?.is_none() || !own_stream,
+        "round {round}: a cohort session has a stream of its own"
+    );
+    Ok(())
+}
+
+fn own_stream_lookup_found_none(kind: &GetStreamErrorKind) -> bool {
+    matches!(kind, GetStreamErrorKind::JetStream(error)
+        if error.kind() == jetstream::ErrorCode::STREAM_NOT_FOUND)
+}
+
+/// A cohort creator and a read that may create the session's own stream
+/// race for one new ID. Each side checks for the other's write after its
+/// own, so a session whose record names a cohort location never ends up
+/// with a stream of its own, whichever side wins. Each round starts one side
+/// up to 3.5 ms after the other, the creator in one block of eight rounds
+/// and the reader in the next, so the rounds cover different interleavings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cohort_creator_and_a_stream_creating_read_never_leave_both() -> Result<()> {
+    const ROUNDS: usize = 48;
+    require_nextest();
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    for round in 0..ROUNDS {
+        let delay = Duration::from_micros(500 * (round % 8) as u64);
+        race_record_and_own_stream_once(server.url(), round, delay, (round / 8) % 2 == 0).await?;
+    }
     Ok(())
 }

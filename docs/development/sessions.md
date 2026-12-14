@@ -147,9 +147,14 @@ Then the claim checks the storage key's own `SESSION_<hash>` stream
 (`claim_layout`): a cohort request for a key whose stream exists becomes a
 legacy session, and the caller's legacy probe decides whether the stream
 blocks the claim: any stream for `create_or_read_session_metadata`, one that
-holds entries for the opens. The reservations skip such an ID for another. A
-read of a session that has no record yet creates that empty stream, so this
-is an ordinary case, not corruption.
+holds entries for the opens. A short-ID reservation skips such an ID for
+another. An invocation's reservation takes it as a legacy session instead,
+so a replay of the same invocation finds its record there. Skipping it would
+leave the ID without a record; the orphan-stream sweep, which removes
+`SESSION_` streams that have no record, could then remove the stray stream,
+and a replay would find the ID vacant and create a second session. A read of
+a session that has no record yet creates that empty stream, so this is an
+ordinary case, not corruption.
 `with_log_layout(SessionLogLayout::Legacy)` exists for tests of the legacy
 layout; production code other than this decision doesn't call it. An existing
 record keeps the layout it names, whatever the initializer asks for.
@@ -161,21 +166,73 @@ that stream is missing is the record read, and only what was read is cached.
 This rests on one invariant: **a cohort session never has a `SESSION_<hash>`
 stream.** Nothing creates one before a fresh read of the record says the
 session is legacy, and creation writes no cohort record for a storage key
-whose own stream exists (see above). `ensure_stream`
-(`nats_session_log/legacy_stream.rs`), the one function that creates a
-session's own stream, reads the record again right before it creates one,
-and tells a record that was deleted from one that never existed: a purge
-leaves a deletion marker at the record's key, for an hour, or for good in a
-bucket that doesn't allow per-message TTLs. While the marker is the newest
-message there, the session is refused as deleted, whatever its layout was,
-and no stream is created. A log with no record and no marker, or no
-metadata bucket at all, is legacy and gets its stream. A session created
-again writes a new record over the marker and gets its stream as before.
-Creating a stream costs a lookup and a record read before the create;
-finding one that exists costs the one lookup. That record read retries a
-bucket open the broker can't answer for now, for the recovery window, as an
-append's own record read does: a broker restart must not fail a creation
-that used not to need the bucket.
+whose own stream exists (see above). Those two checks alone leave a race: a
+stream creator reads the record and finds none, a record creator finds no
+stream and writes a cohort record, and then the stream is created. So each
+side checks the other again after its own write, and for both checks to
+miss, each second look would have to come before the other side's write,
+which contradicts the order the race needs.
+
+- The record creator, once its write of a cohort record succeeded, looks
+  the own stream up again (`make_cohort_record_legacy_if_own_stream` in
+  `utils/session_name.rs`, for named claims, short IDs and invocation
+  reservations). When the stream exists, empty or not, it rewrites its
+  record to legacy with a compare-and-set patch that removes the location
+  only while the record still names the one it wrote: the rule the claim
+  applies when it sees the stream before the write. The creator has not
+  returned the session yet, but another process that knows the ID can read
+  the record between its write and this rewrite (see the open cases below).
+  It deletes no stream, and returns the record as the rewrite stored it. A
+  failed lookup or patch is logged and leaves the cohort record as created.
+- The stream creator reads the record once more after the create. If it now
+  names a cohort location, it looks the stream up again and deletes it when
+  it is empty, then fails with the same "read its record again" error as the
+  read before the create. A stream that holds messages beside a cohort
+  record may be a split log, unless the record creator has made the record
+  legacy since, and is logged as an error and left. If that second read
+  fails, it removes the stream the same way when it is empty and returns
+  the read's error: a later call would find the stream and use it as legacy
+  without reading the record.
+
+Some cases stay open. In the first three a stream can remain beside a cohort
+record, and a process with no cached answer reads it as the session's log.
+
+- A stream creator on v0.37.0 makes no second read.
+- A record write whose acknowledgement was lost gets no check: the record
+  found afterwards may be another creator's, already in use, and making it
+  legacy would orphan the entries in its cohort log. A replay that finds its
+  own record does not repeat the check either.
+- A stream creator that may not delete streams (the A2A backend role in the
+  sample permission profile) logs the failure and leaves its stream in
+  place. The stream stays beside the cohort record unless the record
+  creator's lookup saw it and made the record legacy, in which case it is
+  the session's log.
+- A message appended to the stray stream in the one round trip between the
+  stream creator's lookup and its delete is lost with the stream.
+- A process that reads the record between its write and the record
+  creator's rewrite, such as the stream creator retrying after its "read its
+  record again" error, can write entry 1 under the cohort prefix
+  (`prepare_first_entry` checks only that a fresh read names the location).
+  Its later appends follow that entry from its cached location, while every
+  other process reads the legacy record and the own stream. Those entries
+  sit under a prefix no record names until the
+  [cohort stream sweep](../nats/retention.md#cohort-stream-sweep) purges it.
+
+`ensure_stream` (`nats_session_log/legacy_stream.rs`), the one function that
+creates a session's own stream, reads the record again right before it
+creates one, and tells a record that was deleted from one that never
+existed: a purge leaves a deletion marker at the record's key, for an hour,
+or for good in a bucket that doesn't allow per-message TTLs. While the marker
+is the newest message there, the session is refused as deleted, whatever
+its layout was, and no stream is created. A log with no record and no
+marker, or no metadata bucket at all, is legacy and gets its stream. A
+session created again writes a new record over the marker and gets its
+stream as before.
+Creating a stream costs a lookup and a record read before the create, and
+another record read after it; finding one that exists costs the one lookup.
+Both record reads retry a bucket open the broker can't answer for now, for
+the recovery window, as an append's own record read does: a broker restart
+must not fail a creation that used not to need the bucket.
 
 The cache keeps each answer for the server it was read from, by the id of the
 server the connection is on: a storage key names no cluster, and the TUI and

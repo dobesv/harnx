@@ -124,18 +124,11 @@ impl SessionMetadataStore {
     /// overwrites a concurrent writer's value. The returned flag reflects
     /// the closure's decision on the record the loop settled on: a lost
     /// revision conflict discards earlier attempts' decisions.
-    pub async fn patch_if<F>(&self, session_id: &str, mut patch: F) -> Result<bool>
+    pub async fn patch_if<F>(&self, session_id: &str, patch: F) -> Result<bool>
     where
         F: FnMut(&mut SessionMetadata) -> Result<bool>,
     {
-        let mut applied = false;
-        self.patch_guarded_if_changed(session_id, PatchGuard::default(), |metadata| {
-            let settled = patch(metadata)?;
-            applied = settled;
-            Ok(settled)
-        })
-        .await?;
-        Ok(applied)
+        Ok(self.patch_if_stored(session_id, patch).await?.is_some())
     }
 
     pub(super) async fn patch_guarded<F>(

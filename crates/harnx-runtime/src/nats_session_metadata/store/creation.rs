@@ -1,6 +1,8 @@
-//! The layout a new session's first record gets on this broker.
+//! The layout a new session's first record gets on this broker, and the
+//! patch its creator rewrites that record with.
 
-use super::{SessionInitializer, SessionMetadataStore};
+use super::mutation::PatchGuard;
+use super::{MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadataStore};
 use crate::session_log_layout::{
     agent_label, cohort_logs_supported, SessionLogLayout, COHORT_LOGS_MIN_SERVER,
 };
@@ -12,6 +14,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static OLD_SERVER_WARNED: AtomicBool = AtomicBool::new(false);
 
 impl SessionMetadataStore {
+    /// [`Self::patch_if`], answering the record as stored after the write,
+    /// at its new revision, when the closure applied its patch, and `None`
+    /// when it left the record alone. A creator that finds the key's own
+    /// stream after writing a cohort record makes that record legacy with
+    /// it, and returns the record as stored without reading it again.
+    pub(crate) async fn patch_if_stored<F>(
+        &self,
+        session_id: &str,
+        mut patch: F,
+    ) -> Result<Option<MetadataRecord>>
+    where
+        F: FnMut(&mut SessionMetadata) -> Result<bool>,
+    {
+        let mut applied = false;
+        let record = self
+            .patch_guarded_if_changed(session_id, PatchGuard::default(), |metadata| {
+                applied = patch(metadata)?;
+                Ok(applied)
+            })
+            .await?;
+        Ok(applied.then_some(record))
+    }
+
     /// The initializer a new session's first record is built from on this
     /// broker. A request for the cohort layout becomes the legacy layout,
     /// with one warning per process, when the connected server is too old;

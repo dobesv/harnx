@@ -6,6 +6,7 @@ use crate::nats_session_metadata::{
     MetadataRecord, SessionInitializer, SessionMetadata, SessionMetadataStore,
 };
 use crate::session_log_layout::SessionLogLayout;
+use crate::utils::session_name::make_cohort_record_legacy_if_own_stream;
 
 /// Result of trying to reserve a resolved session ID. A returned record is the
 /// canonical record to authorize, regardless of who attempted the reservation.
@@ -144,6 +145,9 @@ where
     }
     // Failed preparation or a lost create acknowledgement may race a
     // successful creator. All winners return through the same claim path.
+    // The record found after a lost acknowledgement gets no check for a
+    // stream of the key's own: it may be another creator's, already in use,
+    // and making it legacy would orphan the entries in its cohort log.
     let failure = match prepare_and_create(store, session_id, &initializer, prepare).await {
         Ok(Some(record)) => return Ok(SessionMetadataClaim::Created(record)),
         Ok(None) => None,
@@ -172,12 +176,22 @@ async fn claim_layout(
     // one, so no cohort record is written for a key whose own stream exists
     // when this check runs. A handle that may create that stream can still
     // do so between this check and the record's creation, since it reads
-    // the record, finds none, and creates the stream. A key whose stream
-    // exists gets a legacy session instead, under the legacy rules of the
-    // caller's probe, rather than a refusal: reading a session that has no
-    // record yet creates an empty stream of its own, and refusing would
-    // leave a name someone looked at before creating it unusable until the
-    // sweep removes that stream.
+    // the record, finds none, and creates the stream. Each side looks again
+    // after its own write: `prepare_and_create` makes the record it just
+    // wrote legacy when the stream exists by then, and the stream creator
+    // reads the record after its create and, when it names a cohort
+    // location, removes the stream if it is empty and tells its caller to
+    // read the record again. The race stays open when the stream creator
+    // runs v0.37.0, which makes no second read, after a lost acknowledgement
+    // of the record write, for a message appended in the round trip between
+    // the stream creator's lookup and its delete, and for a process that may
+    // not delete streams; a process with no cached answer then reads the own
+    // stream as the session's log. A key whose stream exists gets a legacy
+    // session, under the legacy rules of the caller's probe, rather than a
+    // refusal: reading a session that has no record yet creates an empty
+    // stream of its own, and refusing would leave a name someone looked at
+    // before creating it unusable until the sweep removes that stream. An
+    // invocation's reservation does the same for a generated ID.
     let initializer = match initializer.log_layout() {
         SessionLogLayout::Cohort
             if !NatsSessionLog::new(store.jetstream().clone(), key)
@@ -214,10 +228,13 @@ where
         "preparing session '{session_id}' changed its log layout"
     );
     let metadata = SessionMetadata::new(session_id, prepared);
-    Ok(store
-        .create(&metadata)
-        .await?
-        .map(|revision| MetadataRecord { metadata, revision }))
+    let Some(revision) = store.create(&metadata).await? else {
+        return Ok(None);
+    };
+    let created = make_cohort_record_legacy_if_own_stream(store, &metadata).await;
+    Ok(Some(
+        created.unwrap_or(MetadataRecord { metadata, revision }),
+    ))
 }
 
 /// A transcript exists but the first read found no record. A creator may
@@ -240,4 +257,82 @@ fn existing(
 ) -> Result<SessionMetadataClaim> {
     record.metadata.validate_initializer(initializer)?;
     Ok(SessionMetadataClaim::Existing(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nats_session_log::{stream_name_for_session, subject_for_session};
+    use crate::nats_session_metadata::session_log_location;
+
+    /// A cohort claim whose preparation creates the key's own stream, with
+    /// `message` published to it when given. The claim looks for that
+    /// stream before preparation, and preparation is where a handle that may
+    /// create it gets in first. Asserts the claim made a legacy session,
+    /// whose log is that stream, and returns how many messages the stream
+    /// holds afterwards; `None` without a `nats-server` binary.
+    async fn claim_with_a_stream_created_while_preparing(
+        message: Option<&str>,
+    ) -> Result<Option<u64>> {
+        harnx_core::require_nextest();
+        let Some(server) = crate::nats_test_common::spawn_nats_server().await? else {
+            return Ok(None);
+        };
+        let js = async_nats::jetstream::new(async_nats::connect(server.url()).await?);
+        let store = SessionMetadataStore::ensure(&js, 1).await?;
+        let initializer = SessionInitializer::named("alpha", Default::default());
+        let id = "stream-while-preparing";
+        let key = initializer.session_key(id);
+        let log = NatsSessionLog::new(js.clone(), &key);
+
+        let claim = create_or_read_metadata(
+            &store,
+            id,
+            &initializer,
+            log.own_stream_exists(),
+            |prepared| async {
+                js.create_stream(async_nats::jetstream::stream::Config {
+                    name: stream_name_for_session(&key),
+                    subjects: vec![subject_for_session(&key)],
+                    ..Default::default()
+                })
+                .await?;
+                if let Some(message) = message {
+                    js.publish(subject_for_session(&key), message.to_owned().into())
+                        .await?
+                        .await?;
+                }
+                Ok(prepared)
+            },
+        )
+        .await?;
+
+        let SessionMetadataClaim::Created(record) = claim else {
+            panic!("the claim did not create the record: {claim:?}");
+        };
+        assert_eq!(session_log_location(&record.metadata)?, None);
+        let stored = store.get(&key).await?.expect("the claim's record");
+        assert_eq!(stored.revision, record.revision);
+        assert_eq!(session_log_location(&stored.metadata)?, None);
+        let stream = js.get_stream(stream_name_for_session(&key)).await?;
+        Ok(Some(stream.cached_info().state.messages))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_own_stream_created_while_preparing_makes_the_session_legacy() -> Result<()> {
+        let Some(held) = claim_with_a_stream_created_while_preparing(None).await? else {
+            return Ok(());
+        };
+        assert_eq!(held, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_stream_written_while_preparing_makes_the_session_legacy() -> Result<()> {
+        let Some(held) = claim_with_a_stream_created_while_preparing(Some("first")).await? else {
+            return Ok(());
+        };
+        assert_eq!(held, 1, "the message stays in the session's log");
+        Ok(())
+    }
 }
