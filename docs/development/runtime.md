@@ -241,7 +241,12 @@ switches it and the list below.
   while withheld markers pass `raw_sha256` to the call guard and
   `sha256`/`bytes` to the result guard; a withheld marker is decoded only on a
   history-read call, since on any other tool those fields came from the
-  tool), and a result that got a pointer,
+  tool, and such a result is hashed as that tool's ordinary output, as the
+  live guard does; `history_read::is_harnx_marker`). A withheld read's
+  `withheld_bytes` adds the raw output's size (`raw_bytes` on a stored
+  marker, the serialized output otherwise), the bytes the live run left out;
+  its event's `bytes` is the normalized content size the marker's note names.
+  A result that got a pointer,
   withheld marker, or repeated-result note reports no call-repeat note, matching
   `note_repeats`.
 - The guard sees the model's own tool calls. A fetch inside a `bash` script
