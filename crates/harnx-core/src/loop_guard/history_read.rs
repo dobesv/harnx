@@ -176,6 +176,9 @@ pub(super) fn stored_content(tool: &str, marker: &Value) -> Option<StoredContent
     }
     let fingerprint = from_hex(marker.get("sha256")?.as_str()?)?;
     let bytes = marker.get("bytes")?.as_u64()? as usize;
+    // Every withheld marker harnx has written carries both raw fields, so a
+    // marker missing either isn't one of ours. A fallback to the content
+    // digest would feed the call guard a digest it never saw live.
     let (raw, raw_bytes) = if mark == WITHHELD_MARK {
         (
             from_hex(marker.get("raw_sha256")?.as_str()?)?,
