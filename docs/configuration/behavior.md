@@ -136,11 +136,14 @@ fetched with a different length limit still matches. It has three parts.
   to search inside it first when a `call_id` is available, or read the bounded
   entry. An agent without `harnx_agent_session_history_read` in its
   `use_tools` could not follow a pointer, so it always gets the body and the
-  note.
-- **A stop.** The first pointer to a result tells the agent where it is. If
-  three responses in a row only ask again for results harnx has already
-  pointed to, harnx ends the turn. A parent agent receives a `termination` of
-  kind `"repetition"` with `source` set to `"repeated_results"`.
+  note. Repeated `harnx_agent_session_history_read` results are withheld with
+  a short note instead of a pointer, so pointers never nest into other history
+  reads.
+- **A stop.** The first pointer to a result (or first withholding of a history
+  read) tells the agent where it is. If three responses in a row only ask again
+  for results harnx has already pointed to or withheld, harnx ends the turn. A
+  parent agent receives a `termination` of kind `"repetition"` with `source`
+  set to `"repeated_results"`.
 
 Only results of 8 KiB or more are tracked, so a status poll is never touched,
 and a call whose result changed is returned in full. The record covers one

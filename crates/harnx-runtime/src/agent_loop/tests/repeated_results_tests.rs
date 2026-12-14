@@ -70,6 +70,39 @@ fn summarizer(turns: usize) -> Arc<MockClient> {
     Arc::new(builder.build())
 }
 
+/// Checks that `error` is the result guard's stop, reached after six model
+/// calls with compactions between them: two full results, then four marked
+/// `mark`. Returns every result the source call got, oldest first.
+fn assert_stopped_after(
+    error: &anyhow::Error,
+    config: &GlobalConfig,
+    mark: &str,
+    model_calls: &AtomicUsize,
+    summaries: &MockClient,
+) -> Vec<serde_json::Value> {
+    let stop = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RepetitionStop>())
+        .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
+    assert_eq!(stop.0.source, RepetitionSource::RepeatedResults);
+    let outputs = source_outputs(config);
+    let marked = outputs
+        .iter()
+        .filter(|output| output["loop_guard"] == json!(mark))
+        .count();
+    assert_eq!(
+        (outputs.len() - marked, marked),
+        (2, 4),
+        "two full results, then only `{mark}` markers: {outputs:#?}"
+    );
+    assert_eq!(model_calls.load(Ordering::SeqCst), 6);
+    assert!(
+        summaries.conversation_history().conversation_history.len() >= 2,
+        "the scenario must compact between calls"
+    );
+    outputs
+}
+
 /// Every result the session holds for the source tool, oldest first.
 fn source_outputs(config: &GlobalConfig) -> Vec<serde_json::Value> {
     let config = config.read();
@@ -105,26 +138,9 @@ async fn refetching_one_source_after_every_compaction_ends_the_turn() {
         panic!("the guard must end a turn that only refetches what it has");
     };
 
-    let stop = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<RepetitionStop>())
-        .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
-    assert_eq!(stop.0.source, RepetitionSource::RepeatedResults);
-
-    let outputs = source_outputs(&config);
-    let is_pointer = |output: &serde_json::Value| output["loop_guard"] == json!("unchanged");
-    let bodies = outputs.iter().filter(|output| !is_pointer(output)).count();
-    let pointers = outputs.iter().filter(|output| is_pointer(output)).count();
-    assert_eq!(
-        (bodies, pointers),
-        (2, 4),
-        "the body is sent once, once more after a compaction, and then only pointed to: {outputs:#?}"
-    );
-    assert_eq!(model_calls.load(Ordering::SeqCst), 6);
-    assert!(
-        summaries.conversation_history().conversation_history.len() >= 2,
-        "the scenario must compact between fetches"
-    );
+    // The body is sent once, once more after a compaction, then only
+    // pointed to.
+    let outputs = assert_stopped_after(&error, &config, "unchanged", &model_calls, &summaries);
 
     // The second body says it is a repeat; the pointers say how to read it.
     let reread = outputs[1].to_string();
@@ -166,4 +182,153 @@ async fn with_the_setting_off_every_fetch_returns_the_body() {
     assert!(outputs.iter().all(
         |output| output.get("loop_guard").is_none() && !output.to_string().contains("[harnx]")
     ));
+}
+
+/// A research session whose log lives on `broker`, seeded with one large
+/// result (call id `seed`) the model can read back with the history tool.
+async fn history_research_config(
+    broker: &crate::nats_test_common::NatsServerHandle,
+) -> anyhow::Result<GlobalConfig> {
+    let mut config = Config {
+        nats_routing: crate::config::NatsRouting::Cluster("history-test".into()),
+        nats_servers: vec![serde_json::from_value(
+            json!({"name": "history-test", "url": broker.url()}),
+        )?],
+        ..Default::default()
+    };
+    config.use_tools = Some(vec![crate::session_history::TOOL_NAME.to_string()]);
+    config.stream = false;
+    config.compress_threshold = 1;
+    let mut session = crate::config::session::new(&config, "research", None)?;
+    crate::config::session::attach_memory_log(&mut session);
+    let js = config.nats_jetstream("history-test").await?;
+    // A session log needs its canonical metadata record first, as session
+    // startup creates it; without one the log reads as orphaned.
+    let metadata = crate::nats_session_metadata::SessionMetadata::new(
+        session.id(),
+        crate::nats_session_metadata::SessionInitializer::inline(
+            "test",
+            Default::default(),
+            Default::default(),
+        ),
+    );
+    metadata.validate_storage_key(&session.storage_key())?;
+    crate::nats_session_metadata::SessionMetadataStore::ensure(&js, 1)
+        .await?
+        .create(&metadata)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("create test session"))?;
+    let log =
+        crate::nats_session_log::NatsSessionLog::new_with_replicas(js, metadata.storage_key(), 1);
+    let body: String = (0..400)
+        .map(|number| format!("line {number:05} of a source file pinned to one commit\n"))
+        .collect();
+    log.append_event_async(&harnx_core::session::SessionLogEntry::ToolCalls {
+        text: String::new(),
+        thought: None,
+        calls: vec![ToolCall::new(
+            SOURCE_TOOL.into(),
+            json!({"path": "src/lib.rs"}),
+            Some("seed".into()),
+            None,
+        )],
+        timestamp: None,
+        fence_token: None,
+    })
+    .await?;
+    log.append_event_async(&harnx_core::session::SessionLogEntry::ToolResults {
+        handoff_selection: None,
+        results: vec![harnx_core::session::ToolOutput {
+            id: Some("seed".into()),
+            name: SOURCE_TOOL.into(),
+            output: json!(body),
+            markdown: None,
+            content: Vec::new(),
+            user_surfaces: Vec::new(),
+            switch_agent: None,
+        }],
+        timestamp: None,
+    })
+    .await?;
+    config.session = Some(session);
+    Ok(Arc::new(ConfigLock::new(config)))
+}
+
+/// Sets the active session's compaction threshold.
+fn set_session_threshold(config: &GlobalConfig, threshold: usize) {
+    if let Some(session) = config.write().session.as_mut() {
+        session.compress_threshold = Some(threshold);
+    }
+}
+
+/// A model that reads the seeded result back from history on every call.
+/// Each call lifts the session's threshold, so the read it asks for isn't
+/// held to the 4 KiB floor of a session past its threshold; the tool round
+/// hook in the test lowers it again so the session compacts after the round.
+fn history_rereading_model(
+    config: &GlobalConfig,
+    calls: &Arc<AtomicUsize>,
+    limit: usize,
+) -> AgentCallFn {
+    let counter = calls.clone();
+    let config = config.clone();
+    Arc::new(move |_input, _config, _abort| {
+        let counter = counter.clone();
+        set_session_threshold(&config, 1_000_000);
+        Box::pin(async move {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let calls = if n < limit {
+                vec![ToolCall::new(
+                    crate::session_history::TOOL_NAME.to_string(),
+                    json!({"call_id": "seed", "index_min": 0}),
+                    Some(format!("history_{n}")),
+                    None,
+                )]
+            } else {
+                vec![]
+            };
+            Ok((String::new(), None, calls, CompletionTokenUsage::default()))
+        })
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nats_rereading_one_history_result_after_every_compaction_ends_the_turn(
+) -> anyhow::Result<()> {
+    let _sink_guard = SINK_LOCK.lock().await;
+    let Some(broker) = crate::nats_test_common::spawn_nats_server().await? else {
+        anyhow::bail!("nats-server required");
+    };
+    let summaries = summarizer(40);
+    let _mock = crate::client::TestStateGuard::new(Some(summaries.clone())).await;
+    let config = history_research_config(&broker).await?;
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    // A backstop so a broken guard fails the assertions instead of hanging.
+    let call_fn = history_rereading_model(&config, &model_calls, 30);
+    let compact_after: OnToolRoundFn = {
+        let config = config.clone();
+        Arc::new(move |_merged, _results| {
+            set_session_threshold(&config, 1);
+            Box::pin(async { Ok(()) })
+        })
+    };
+
+    let ctx = make_test_context(config.clone(), call_fn, compact_after);
+    let input = crate::config::input::from_str(&config, "research the source", None);
+    let Err(error) = run_agent_loop(&ctx, input).await else {
+        anyhow::bail!("the guard must end a turn that only rereads what it has");
+    };
+    // The rows are sent once, once more after a compaction, then withheld.
+    let outputs = assert_stopped_after(&error, &config, "withheld", &model_calls, &summaries);
+    assert!(outputs
+        .iter()
+        .all(|output| output["loop_guard"] != json!("unchanged")));
+    let reread = outputs[1].to_string();
+    assert!(
+        reread.contains("[harnx] Same history read as before compaction"),
+        "{reread}"
+    );
+    assert!(outputs[1].to_string().contains("line 00100"));
+    assert!(!outputs[2].to_string().contains("line 00100"));
+    Ok(())
 }

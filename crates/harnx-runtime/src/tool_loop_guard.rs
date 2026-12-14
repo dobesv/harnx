@@ -148,6 +148,17 @@ fn note_repeats(guard: &mut ToolRepeatGuard, config: &GlobalConfig, results: &mu
                 result.content.clear();
                 text
             }
+            ResultVerdict::Withheld(earlier) => {
+                // The marker records the raw output's digest too, so a replay
+                // can give the call guard what it saw here.
+                let marker = earlier.withheld_output(&result.output);
+                let text = harnx_core::loop_guard::pointer_note(&marker)
+                    .unwrap_or_default()
+                    .to_string();
+                result.output = marker;
+                result.content.clear();
+                text
+            }
             ResultVerdict::Reread(earlier) => {
                 let text = earlier.reread_note(entry_of(config, &earlier), guard.pointers());
                 append_note(&mut result.output, &text);
@@ -313,6 +324,99 @@ mod tests {
         );
     }
 
+    fn history_call(id: &str) -> ToolCall {
+        ToolCall::new(
+            harnx_core::loop_guard::HISTORY_TOOL.into(),
+            harnx_core::loop_guard::read_arguments(Some(3), Some("a")),
+            Some(id.to_string()),
+            None,
+        )
+    }
+
+    /// A history page whose rows stay the same while `scanned_through`
+    /// drifts, as the provider returns it.
+    fn history_page(scanned_through: u64) -> serde_json::Value {
+        let payload = json!({
+            "events": [{"index": 3, "type": "tool_results", "text": body()}],
+            "truncated": false,
+            "next_index": null,
+            "scanned_through": scanned_through,
+            "effective_index_max": scanned_through,
+        });
+        json!({
+            "content": [{"type": "text", "text": payload.to_string()}],
+            "structuredContent": payload,
+        })
+    }
+
+    fn finish_history(
+        guard: &Mutex<ToolRepeatGuard>,
+        config: &GlobalConfig,
+        id: &str,
+        scanned_through: u64,
+    ) -> FinishedRound {
+        let mut executed = ToolResult::new(history_call(id), history_page(scanned_through));
+        executed.content = vec![harnx_core::message::MessageContentPart::Text {
+            text: "body part".into(),
+        }];
+        finish_round(
+            Some(guard),
+            config,
+            vec![executed],
+            vec![],
+            &[history_call(id)],
+        )
+    }
+
+    #[test]
+    fn a_history_read_from_before_a_compaction_is_noted_then_withheld_then_stops_the_turn() {
+        let config = GlobalConfig::default();
+        let guard = Mutex::new(ToolRepeatGuard::default());
+        guard.lock().configure(GuardModes {
+            pointers: true,
+            ..GuardModes::default()
+        });
+        guard.lock().begin_round(false, 0);
+        let full = finish_history(&guard, &config, "h1", 10);
+        assert_eq!(full.results[0].output, history_page(10));
+
+        guard.lock().begin_round(false, 3);
+        let reread = finish_history(&guard, &config, "h2", 20);
+        let output = &reread.results[0].output;
+        assert_eq!(
+            output["structuredContent"],
+            history_page(20)["structuredContent"]
+        );
+        let note = output["content"][1]["text"].as_str().unwrap();
+        assert!(
+            note.starts_with("[harnx] Same history read as before compaction"),
+            "{note}"
+        );
+        assert!(reread.stop.is_none());
+
+        guard.lock().begin_round(false, 6);
+        // The first withholding, then two more requests for the same rows.
+        for (id, scanned) in [("h3", 30), ("h4", 31), ("h5", 32)] {
+            let withheld = finish_history(&guard, &config, id, scanned);
+            let marker = &withheld.results[0].output;
+            assert_eq!(marker["loop_guard"], json!("withheld"));
+            assert!(marker.get("earlier_call_id").is_none());
+            assert!(marker.get("earlier_entry").is_none());
+            assert!(marker.get("structuredContent").is_none());
+            assert!(withheld.results[0].content.is_empty());
+            assert!(withheld.stop.is_none(), "{id}");
+        }
+        let last = finish_history(&guard, &config, "h6", 33);
+        assert_eq!(last.results[0].output["loop_guard"], json!("withheld"));
+        let stop = last
+            .stop
+            .expect("asking a third time for withheld rows stops");
+        assert_eq!(
+            stop.source,
+            harnx_core::loop_guard::RepetitionSource::RepeatedResults
+        );
+    }
+
     #[test]
     fn with_repeated_results_off_the_result_is_left_alone() {
         let config = GlobalConfig::default();
@@ -336,6 +440,30 @@ mod tests {
             config, &scope,
         ))
         .await
+    }
+
+    #[tokio::test]
+    async fn drifting_history_reads_are_not_identical_results_to_the_call_guard() {
+        let eval = eval_context(&GlobalConfig::default()).await;
+        let config = GlobalConfig::default();
+        let guard = Mutex::new(ToolRepeatGuard::default());
+        guard.lock().begin_round(false, 0);
+        // Four executions of the same unpinned read: the rows are the same,
+        // the raw outputs are not.
+        for (i, id) in ["h1", "h2", "h3", "h4"].into_iter().enumerate() {
+            assert!(matches!(
+                screen_round(Some(&guard), &[history_call(id)], &eval),
+                Screened::Proceed { refused, .. } if refused.is_empty()
+            ));
+            finish_history(&guard, &config, id, 10 + i as u64);
+        }
+        let Screened::Proceed { to_eval, refused } =
+            screen_round(Some(&guard), &[history_call("h5")], &eval)
+        else {
+            panic!("a fifth read runs");
+        };
+        assert!(refused.is_empty());
+        assert_eq!(to_eval.len(), 1);
     }
 
     #[tokio::test]

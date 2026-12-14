@@ -13,9 +13,16 @@
 //! returned in full with a note. After that it is returned as a pointer to
 //! where the body sits in the session log, when the agent has a tool to read
 //! it from there. Responses that only ask again for results already pointed
-//! to end the turn.
+//! to, or for history reads already withheld, end the turn.
+//!
+//! History reads go through the same steps, keyed by the history content
+//! they delivered (see [`super::history_read`]), except the last: a pointer
+//! to a history read would name another history read, so a history read
+//! returned again after its re-read is withheld instead, with a note and no
+//! way to read it back.
 
-use super::digest::{fingerprint_sized, from_hex, to_hex, CallKey, Fingerprint};
+use super::digest::{to_hex, CallKey, Fingerprint};
+use super::history_read::{content_print, history_reread_note};
 use super::{RepetitionSource, RepetitionTerminal};
 use crate::safety::format_size;
 use crate::tool::ToolCall;
@@ -34,16 +41,24 @@ pub const RESULT_REPEAT_MIN_BYTES: usize = 8 * 1024;
 pub const RESULT_REPEAT_MAX_TRACKED: usize = 2_000;
 
 /// This many responses in a row that only ask again for results harnx has
-/// already pointed to end the turn. The first pointer to a result does not
-/// count: the model has not been told about that result yet.
+/// already pointed to or withheld end the turn. The first pointer to a
+/// result, or the first withholding, does not count: the model has not been
+/// told about that result yet.
 pub const POINTER_ROUNDS_BEFORE_STOP: usize = 3;
 
 /// The value of a pointer's `loop_guard` field.
 pub const POINTER_MARK: &str = "unchanged";
 
+/// The value of the `loop_guard` field on a withheld history read.
+pub const WITHHELD_MARK: &str = "withheld";
+
 /// How the note on a result returned again after a compaction starts, so
 /// [`super::strip_note`] can recognise one.
 pub(super) const REREAD_NOTE_PREFIX: &str = "[harnx] Same result as before compaction: ";
+
+/// [`REREAD_NOTE_PREFIX`] for a history read.
+pub(super) const HISTORY_REREAD_NOTE_PREFIX: &str =
+    "[harnx] Same history read as before compaction: ";
 
 /// The earlier call whose result a later one repeated.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +85,10 @@ pub enum ResultVerdict {
     /// Content already returned again after a compaction; the body is not
     /// sent a third time.
     Pointer(EarlierResult),
+    /// History content already returned again after a compaction; it is
+    /// replaced by a note rather than a pointer, which would name another
+    /// history read.
+    Withheld(EarlierResult),
 }
 
 #[derive(Clone, Debug)]
@@ -80,13 +99,15 @@ struct Seen {
     // The compaction count when the body was last returned in full.
     epoch: usize,
     reread: bool,
-    // A pointer to this result has been sent.
+    // A pointer to this result has been sent, or for a history read, it has
+    // been withheld.
     pointed: bool,
 }
 
 #[derive(Debug, Default)]
 struct RoundTally {
-    // Results the model had already been pointed to and asked for again.
+    // Results the model had already been pointed to, or history reads
+    // already withheld, and asked for again.
     repeat_pointers: usize,
     others: usize,
 }
@@ -115,9 +136,11 @@ impl ResultRepeatGuard {
 
     /// Record one executed result as the tool returned it. `pointers` says
     /// whether the agent can read an earlier result back; without that a
-    /// repeated result is always returned in full.
+    /// repeated result is always returned in full. A history read is keyed
+    /// by the content it delivered, and is withheld rather than pointed to
+    /// whatever `pointers` says.
     pub fn record(&mut self, call: &ToolCall, output: &Value, pointers: bool) -> ResultVerdict {
-        let (fingerprint, bytes) = fingerprint_sized(output);
+        let (fingerprint, bytes) = content_print(call, output);
         self.record_content(call, fingerprint, bytes, pointers)
     }
 
@@ -128,12 +151,12 @@ impl ResultRepeatGuard {
         bytes: usize,
         pointers: bool,
     ) -> ResultVerdict {
-        // A pointer to a history read names another history read, whose
-        // result wraps this one in a log entry: different, larger content
-        // that is never the same twice, so pointers would only nest.
-        if bytes < RESULT_REPEAT_MIN_BYTES || call.name == HISTORY_TOOL {
+        if bytes < RESULT_REPEAT_MIN_BYTES {
             self.round.others += 1;
             return ResultVerdict::Untracked;
+        }
+        if call.name == HISTORY_TOOL {
+            return self.record_history(call, fingerprint, bytes);
         }
         let epoch = self.epoch;
         let previous = self.by_call.insert(CallKey::of(call), fingerprint);
@@ -167,6 +190,48 @@ impl ResultRepeatGuard {
         verdict
     }
 
+    // The ladder for history reads. A pointer to a history read names another
+    // history read, whose result wraps this one in a log entry: different,
+    // larger content that is never the same twice, so pointers would only
+    // nest. The last step withholds the content instead. Same-call change
+    // tracking is skipped: the same arguments read different rows as the log
+    // grows, which is not a source changing.
+    fn record_history(
+        &mut self,
+        call: &ToolCall,
+        fingerprint: Fingerprint,
+        bytes: usize,
+    ) -> ResultVerdict {
+        let epoch = self.epoch;
+        let verdict = match self.seen.get_mut(&fingerprint) {
+            Some(seen) if seen.epoch == epoch => ResultVerdict::Fresh,
+            Some(seen) if seen.reread => {
+                // The first withholding tells the model something new, like a
+                // first pointer; asking again after that is a repeat.
+                let again = std::mem::replace(&mut seen.pointed, true);
+                if again {
+                    self.round.repeat_pointers += 1;
+                } else {
+                    self.round.others += 1;
+                }
+                return ResultVerdict::Withheld(earlier(seen, &fingerprint));
+            }
+            Some(seen) => {
+                let before = earlier(seen, &fingerprint);
+                seen.reread = true;
+                seen.epoch = epoch;
+                seen.call_id = call.id.clone();
+                ResultVerdict::Reread(before)
+            }
+            None => {
+                self.remember(call, fingerprint, bytes);
+                ResultVerdict::Fresh
+            }
+        };
+        self.round.others += 1;
+        verdict
+    }
+
     fn remember(&mut self, call: &ToolCall, fingerprint: Fingerprint, bytes: usize) {
         if self.order.len() >= RESULT_REPEAT_MAX_TRACKED {
             if let Some(oldest) = self.order.pop_front() {
@@ -190,8 +255,8 @@ impl ResultRepeatGuard {
 
     /// Close a round after its results were recorded. Returns the stop when
     /// this was the last of [`POINTER_ROUNDS_BEFORE_STOP`] responses in a row
-    /// that only asked again for results already pointed to. A round in
-    /// which nothing ran changes nothing.
+    /// that only asked again for results already pointed to or withheld. A
+    /// round in which nothing ran changes nothing.
     pub fn end_round(&mut self) -> Option<RepetitionTerminal> {
         let round = std::mem::take(&mut self.round);
         if round.others > 0 {
@@ -244,17 +309,6 @@ pub fn search_arguments(entry: Option<usize>, call_id: Option<&str>) -> Option<V
 /// What the `grep` value of [`search_arguments`] says: replace it.
 pub const SEARCH_PLACEHOLDER: &str = "<regex>";
 
-/// The content a stored pointer stands for: its fingerprint and size. `None`
-/// when `pointer` is not a pointer.
-pub(super) fn pointer_content(pointer: &Value) -> Option<(Fingerprint, usize)> {
-    if pointer.get("loop_guard").and_then(Value::as_str) != Some(POINTER_MARK) {
-        return None;
-    }
-    let fingerprint = from_hex(pointer.get("sha256")?.as_str()?)?;
-    let bytes = pointer.get("bytes")?.as_u64()? as usize;
-    Some((fingerprint, bytes))
-}
-
 /// The note a pointer carries, as the model reads it.
 pub fn pointer_note(pointer: &Value) -> Option<&str> {
     pointer.get("content")?.get(0)?.get("text")?.as_str()
@@ -271,7 +325,7 @@ fn earlier(seen: &Seen, fingerprint: &Fingerprint) -> EarlierResult {
 
 impl EarlierResult {
     // Where the body is, as the model can name it.
-    fn place(&self, entry: Option<usize>) -> String {
+    pub(super) fn place(&self, entry: Option<usize>) -> String {
         match (entry, &self.call_id) {
             (Some(entry), _) => format!("log entry {entry}"),
             (None, Some(id)) => format!("call `{id}`"),
@@ -308,6 +362,9 @@ impl EarlierResult {
     pub fn reread_note(&self, entry: Option<usize>, pointers: bool) -> String {
         let size = format_size(self.bytes);
         let place = self.place(entry);
+        if self.tool == HISTORY_TOOL {
+            return history_reread_note(&size, &place);
+        }
         let next = if pointers {
             format!(
                 "The next time a call returns this same content, harnx returns a pointer to it \
@@ -359,6 +416,8 @@ impl EarlierResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loop_guard::digest::fingerprint_sized;
+    use crate::loop_guard::history_read::{history_fingerprint, stored_content};
 
     fn call(id: &str, url: &str) -> ToolCall {
         ToolCall::new(
@@ -461,26 +520,340 @@ mod tests {
         }
     }
 
+    fn history(id: &str, arguments: Value) -> ToolCall {
+        ToolCall::new(
+            HISTORY_TOOL.to_string(),
+            arguments,
+            Some(id.to_string()),
+            None,
+        )
+    }
+
+    /// The pointer's read form, which leaves the scan window open.
+    fn pointer_read(id: &str) -> ToolCall {
+        history(id, read_arguments(Some(3), Some("1")))
+    }
+
+    /// A page envelope as the history provider returns it: the JSON in a
+    /// text block, and with `structured` also as `structuredContent`.
+    fn page(seed: &str, scanned_through: u64, structured: bool) -> Value {
+        page_with(seed, scanned_through, structured, json!(null), false)
+    }
+
+    fn page_with(
+        seed: &str,
+        scanned_through: u64,
+        structured: bool,
+        next_index: Value,
+        truncated: bool,
+    ) -> Value {
+        let payload = json!({
+            "events": [{
+                "index": 3,
+                "type": "tool_results",
+                "text": seed.repeat(RESULT_REPEAT_MIN_BYTES),
+                "budget": "a row field, not the envelope's",
+            }],
+            "truncated": truncated,
+            "next_index": next_index,
+            "omitted_ranges": [],
+            "scanned_through": scanned_through,
+            "effective_index_max": scanned_through,
+            "budget": {"requested": 32768, "applied": 32768 - scanned_through, "reason": "headroom"},
+        });
+        let mut output = json!({"content": [{"type": "text", "text": payload.to_string()}]});
+        if structured {
+            output["structuredContent"] = payload;
+        }
+        output
+    }
+
+    /// A `view: "body"` result: plain text under a header naming its source.
+    fn body_view(call_id: &str, entry: usize, seed: &str) -> Value {
+        let text = format!(
+            "[call_id \"{call_id}\" (fetch), entry {entry}: 1 lines]\n{}",
+            seed.repeat(RESULT_REPEAT_MIN_BYTES)
+        );
+        json!({"content": [{"type": "text", "text": text}]})
+    }
+
+    fn history_round(
+        guard: &mut ResultRepeatGuard,
+        call: &ToolCall,
+        output: &Value,
+    ) -> (ResultVerdict, Option<RepetitionTerminal>) {
+        let verdict = guard.record(call, output, true);
+        (verdict, guard.end_round())
+    }
+
     #[test]
-    fn history_reads_are_never_pointed_to() {
-        let mut guard = ResultRepeatGuard::default();
-        let history = |id: &str| {
-            ToolCall::new(
-                HISTORY_TOOL.to_string(),
-                json!({"call_id": "1", "index_min": 3, "limit": 2}),
-                Some(id.to_string()),
-                None,
-            )
-        };
-        for (epoch, id) in ["h1", "h2", "h3"].into_iter().enumerate() {
-            assert_eq!(
-                guard.record(&history(id), &body("a"), true),
-                ResultVerdict::Untracked,
-                "epoch {epoch}"
+    fn history_reads_are_never_pointed_to_and_are_withheld_on_repeat() {
+        for pointers in [true, false] {
+            let mut guard = ResultRepeatGuard::default();
+            let read = |guard: &mut ResultRepeatGuard, id: &str, scanned: u64| {
+                let verdict = guard.record(&pointer_read(id), &page("a", scanned, true), pointers);
+                guard.end_round();
+                verdict
+            };
+            assert_eq!(read(&mut guard, "h1", 10), ResultVerdict::Fresh);
+            // Still in the model's context.
+            assert_eq!(read(&mut guard, "h2", 11), ResultVerdict::Fresh);
+            guard.compacted();
+            let ResultVerdict::Reread(first) = read(&mut guard, "h3", 20) else {
+                panic!("the first return after a compaction is in full");
+            };
+            assert_eq!(first.call_id.as_deref(), Some("h1"));
+            let note = first.reread_note(Some(7), pointers);
+            assert!(note.starts_with(HISTORY_REREAD_NOTE_PREFIX), "{note}");
+            assert!(!note.contains("pointer"), "{note}");
+            guard.compacted();
+            for (id, scanned) in [("h4", 30), ("h5", 31)] {
+                let ResultVerdict::Withheld(earlier) = read(&mut guard, id, scanned) else {
+                    panic!("a history read returned again once is withheld");
+                };
+                // It names the most recent full copy.
+                assert_eq!(earlier.call_id.as_deref(), Some("h3"));
+                assert_eq!(earlier.tool, HISTORY_TOOL);
+            }
+            guard.compacted();
+            assert!(matches!(
+                read(&mut guard, "h6", 40),
+                ResultVerdict::Withheld(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_drifting_envelope_fields_differ_so_the_read_repeats() {
+        for structured in [false, true] {
+            let mut guard = ResultRepeatGuard::default();
+            let first = page("a", 10, structured);
+            let later = page("a", 99, structured);
+            assert_ne!(first, later);
+            history_round(&mut guard, &pointer_read("h1"), &first);
+            guard.compacted();
+            assert!(
+                matches!(
+                    history_round(&mut guard, &pointer_read("h2"), &later).0,
+                    ResultVerdict::Reread(_)
+                ),
+                "structured: {structured}"
             );
-            assert_eq!(guard.end_round(), None);
+        }
+    }
+
+    #[test]
+    fn a_read_that_now_offers_new_entries_is_fresh() {
+        let mut guard = ResultRepeatGuard::default();
+        let read = history("h", json!({"index_min": 3}));
+        history_round(&mut guard, &read, &page("a", 10, false));
+        guard.compacted();
+        // The same rows, but now with a continuation to entries logged since.
+        for (next_index, truncated) in [(json!(40), false), (json!(null), true)] {
+            let output = page_with("a", 40, false, next_index, truncated);
+            assert_eq!(
+                history_round(&mut guard, &read, &output).0,
+                ResultVerdict::Fresh
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_text_from_a_different_source_is_fresh() {
+        let mut guard = ResultRepeatGuard::default();
+        let search = |id: &str, of: &str| history(id, json!({"call_id": of, "view": "body"}));
+        history_round(&mut guard, &search("h1", "c1"), &body_view("c1", 4, "a"));
+        guard.compacted();
+        assert_eq!(
+            history_round(&mut guard, &search("h2", "c2"), &body_view("c2", 9, "a")).0,
+            ResultVerdict::Fresh
+        );
+        // The first source is still recognised.
+        assert!(matches!(
+            history_round(&mut guard, &search("h3", "c1"), &body_view("c1", 4, "a")).0,
+            ResultVerdict::Reread(_)
+        ));
+    }
+
+    #[test]
+    fn distinct_pages_greps_and_call_ids_are_fresh() {
+        let mut guard = ResultRepeatGuard::default();
+        let reads = [
+            (
+                "p1",
+                json!({"call_id": "c1", "view": "body", "offset": 1}),
+                "a",
+            ),
+            (
+                "p2",
+                json!({"call_id": "c1", "view": "body", "offset": 201}),
+                "b",
+            ),
+            (
+                "g1",
+                json!({"call_id": "c1", "view": "body", "grep": "x"}),
+                "c",
+            ),
+            ("c2", json!({"call_id": "c2", "view": "body"}), "d"),
+        ];
+        for pass in 0..3 {
+            for (id, arguments, seed) in &reads {
+                let call = history(&format!("{pass}{id}"), arguments.clone());
+                let output = body_view("c1", 4, &format!("{seed}{pass}"));
+                assert_eq!(
+                    history_round(&mut guard, &call, &output),
+                    (ResultVerdict::Fresh, None)
+                );
+            }
             guard.compacted();
         }
+    }
+
+    #[test]
+    fn a_history_read_never_shares_state_with_an_ordinary_result() {
+        let mut guard = ResultRepeatGuard::default();
+        // An ordinary result taken to its pointer step...
+        round(&mut guard, "1", "a", &body("a"));
+        guard.compacted();
+        round(&mut guard, "2", "a", &body("a"));
+        guard.compacted();
+        // ...is new content to a history read holding the same bytes.
+        let read = history("h1", json!({"call_id": "1", "view": "body"}));
+        assert_eq!(
+            history_round(&mut guard, &read, &body("a")).0,
+            ResultVerdict::Fresh
+        );
+        assert!(matches!(
+            round(&mut guard, "3", "a", &body("a")).0,
+            ResultVerdict::Pointer(_)
+        ));
+        // And the other way round.
+        guard.compacted();
+        assert!(matches!(
+            history_round(&mut guard, &read, &body("a")).0,
+            ResultVerdict::Reread(_)
+        ));
+        assert_eq!(
+            round(&mut guard, "4", "b", &body("b")).0,
+            ResultVerdict::Fresh
+        );
+    }
+
+    #[test]
+    fn withheld_history_reads_count_toward_the_stop() {
+        let mut guard = ResultRepeatGuard::default();
+        let read = |id: &str| history(id, json!({"call_id": "c1", "view": "body"}));
+        let source = body_view("c1", 4, "h");
+        for pass in 0..2 {
+            round(&mut guard, &format!("{pass}a"), "a", &body("a"));
+            history_round(&mut guard, &read(&format!("{pass}h")), &source);
+            guard.compacted();
+        }
+        let first_pointer = round(&mut guard, "pa1", "a", &body("a"));
+        assert!(matches!(first_pointer, (ResultVerdict::Pointer(_), None)));
+        // One response that only asks again for a pointed result.
+        assert_eq!(round(&mut guard, "pa2", "a", &body("a")).1, None);
+        // The first withholding tells the model something new: the count
+        // starts over.
+        let first = history_round(&mut guard, &read("w1"), &source);
+        assert!(matches!(first, (ResultVerdict::Withheld(_), None)));
+        assert_eq!(round(&mut guard, "pa3", "a", &body("a")).1, None);
+        let again = history_round(&mut guard, &read("w2"), &source);
+        assert!(matches!(again, (ResultVerdict::Withheld(_), None)));
+        assert!(matches!(
+            guard.record(&read("w3"), &source, true),
+            ResultVerdict::Withheld(_)
+        ));
+        guard.record(&call("pa4", "a"), &body("a"), true);
+        let stop = guard.end_round().expect("three responses only asked again");
+        assert_eq!(stop.source, RepetitionSource::RepeatedResults);
+        assert_eq!(stop.count, Some(3));
+    }
+
+    /// A history page whose normalized size is exactly `size`, padded out
+    /// past the threshold by a long envelope `budget` that normalization
+    /// drops.
+    fn page_of_normalized_size(size: usize) -> Value {
+        let output = |pad: usize| {
+            let payload = json!({
+                "events": [{"index": 3, "text": "r".repeat(pad)}],
+                "budget": {"reason": "b".repeat(RESULT_REPEAT_MIN_BYTES)},
+            });
+            json!({"content": [{"type": "text", "text": payload.to_string()}]})
+        };
+        let base = history_fingerprint(&output(0)).1;
+        let page = output(size - base);
+        assert_eq!(history_fingerprint(&page).1, size);
+        assert!(fingerprint_sized(&page).1 > RESULT_REPEAT_MIN_BYTES);
+        page
+    }
+
+    #[test]
+    fn the_size_threshold_applies_to_the_normalized_history_read() {
+        let mut guard = ResultRepeatGuard::default();
+        let small = page_of_normalized_size(RESULT_REPEAT_MIN_BYTES - 1);
+        for id in ["s1", "s2"] {
+            assert_eq!(
+                history_round(&mut guard, &pointer_read(id), &small),
+                (ResultVerdict::Untracked, None)
+            );
+            guard.compacted();
+        }
+        let large = page_of_normalized_size(RESULT_REPEAT_MIN_BYTES);
+        assert_eq!(
+            history_round(&mut guard, &pointer_read("l1"), &large).0,
+            ResultVerdict::Fresh
+        );
+        guard.compacted();
+        assert!(matches!(
+            history_round(&mut guard, &pointer_read("l2"), &large).0,
+            ResultVerdict::Reread(_)
+        ));
+    }
+
+    #[test]
+    fn a_withheld_marker_names_both_digests_and_offers_no_read_back() {
+        let mut live = ResultRepeatGuard::default();
+        let raw = |scanned| page("a", scanned, true);
+        for (id, scanned) in [("h1", 10), ("h2", 20)] {
+            history_round(&mut live, &pointer_read(id), &raw(scanned));
+            live.compacted();
+        }
+        let ResultVerdict::Withheld(earlier) =
+            history_round(&mut live, &pointer_read("h3"), &raw(30)).0
+        else {
+            panic!("expected a withholding");
+        };
+        let marker = earlier.withheld_output(&raw(30));
+        assert_eq!(marker["loop_guard"], WITHHELD_MARK);
+        // Reading the earlier entry back would wrap the content in a new
+        // envelope, so the marker doesn't say where it is.
+        assert!(marker.get("earlier_call_id").is_none());
+        assert!(marker.get("earlier_entry").is_none());
+        let note = pointer_note(&marker).unwrap();
+        assert!(note.contains("Withheld history read"), "{note}");
+        assert!(note.contains("grep"), "{note}");
+        // No arguments to repeat the read with.
+        assert!(!note.contains("{\""), "{note}");
+        assert!(!note.contains("pointer to"), "{note}");
+
+        let stored = stored_content(HISTORY_TOOL, &marker).expect("a marker names its content");
+        assert_eq!(stored.content, history_fingerprint(&raw(30)));
+        assert_eq!(stored.raw, fingerprint_sized(&raw(30)).0);
+        assert_eq!(marker["raw_bytes"], fingerprint_sized(&raw(30)).1);
+        assert_ne!(stored.content.0, stored.raw);
+
+        // Replayed from the marker, the result guard reaches the same verdict.
+        let mut replay = ResultRepeatGuard::default();
+        for (id, scanned) in [("h1", 10), ("h2", 20)] {
+            history_round(&mut replay, &pointer_read(id), &raw(scanned));
+            replay.compacted();
+        }
+        let (print, bytes) = stored.content;
+        assert!(matches!(
+            replay.record_content(&pointer_read("h3"), print, bytes, true),
+            ResultVerdict::Withheld(_)
+        ));
     }
 
     #[test]
@@ -602,15 +975,36 @@ mod tests {
         let stored = earlier.pointer_output(Some(41));
 
         // The pointer stands for exactly the content the live guard hashed.
-        let (print, bytes) = pointer_content(&stored).expect("a pointer names its content");
+        let stored = stored_content("fs_read", &stored).expect("a pointer names its content");
+        let (print, bytes) = stored.content;
         assert_eq!((print, bytes), fingerprint_sized(&body("a")));
+        // Raw and content are the same thing for a pointer.
+        assert_eq!(stored.raw, print);
         let mut replay = before_first_pointer();
         assert!(matches!(
             replay.record_content(&call("p", "a"), print, bytes, true),
             ResultVerdict::Pointer(_)
         ));
         // A body is not a pointer.
-        assert_eq!(pointer_content(&body("a")), None);
+        assert!(stored_content("fs_read", &body("a")).is_none());
+    }
+
+    #[test]
+    fn only_a_history_read_can_carry_a_withheld_marker() {
+        let print = history_fingerprint(&page("a", 1, false));
+        let earlier = EarlierResult {
+            call_id: Some("h1".into()),
+            tool: HISTORY_TOOL.into(),
+            bytes: print.1,
+            sha256: crate::loop_guard::digest::to_hex(&print.0),
+        };
+        let marker = earlier.withheld_output(&page("a", 2, false));
+        assert!(stored_content(HISTORY_TOOL, &marker).is_some());
+        // On another tool the same fields came from the tool, not harnx.
+        assert!(stored_content("fs_read", &marker).is_none());
+        // A pointer is harnx's on any tool.
+        let pointer = earlier.pointer_output(None);
+        assert!(stored_content("fs_read", &pointer).is_some());
     }
 
     #[test]
