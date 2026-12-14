@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::nats_session::cohort_layout_support::{
-    cohort_fixture, location_of_session, re_create, Injection, TailGate,
+    cohort_fixture, location_of_session, re_create, Injection, TailGate, Watch,
 };
 
 fn texts(entries: &[(u64, SessionLogEntry)]) -> Vec<(u64, String)> {
@@ -66,9 +66,11 @@ async fn cohort_admission_lands_once_behind_competing_session_and_neighbor_appen
     let (_server, mut session, log, neighbor) = cohort_fixture("cohort-admit-race").await;
     seed_idle(&log).await;
     let location = location_of_session(&session).await;
-    // Whenever the admission has read the newest entry it knows, a row lands
-    // behind it: the session's own, then a neighbor's, then the session's.
-    let gate = TailGate::start(
+    // Each time the prompt's append has read the tail and before it
+    // publishes, a row lands behind it: the session's own twice, so the
+    // fenced publish loses and the admission plans again, then a
+    // neighbor's, which shares the stream but not the session's tail.
+    let gate = TailGate::watching(
         &mut session,
         location,
         2,
@@ -79,48 +81,45 @@ async fn cohort_admission_lands_once_behind_competing_session_and_neighbor_appen
                 advances_tail: true,
             },
             Injection::Append {
-                log: neighbor.clone(),
-                entry: message("n1", MessageRole::User, "next door"),
-                advances_tail: false,
-            },
-            Injection::Append {
                 log: log.clone(),
                 entry: message("c2", MessageRole::Assistant, "competitor two"),
                 advances_tail: true,
             },
+            Injection::Append {
+                log: neighbor.clone(),
+                entry: message("n1", MessageRole::User, "next door"),
+                advances_tail: false,
+            },
         ],
+        // The admission reads the turn before its append loop plans.
+        Watch::AppendTail { skip: 1 },
     )
     .await;
     let receipt = session
         .admit_observed_input(&input("new"), None)
         .await
         .unwrap();
-    assert!(gate.fired() >= 1, "the admission raced a competitor");
+    assert_eq!(
+        gate.fired(),
+        3,
+        "three appends: two lost to the session's own rows, one beside a neighbor's"
+    );
+    assert_eq!(gate.misfired(), 0, "every row landed behind an append");
 
     let entries = log.load_events_latest_async().await.unwrap();
-    let numbers: Vec<u64> = entries.iter().map(|(seq, _)| *seq).collect();
-    assert_eq!(numbers, (1..=entries.len() as u64).collect::<Vec<_>>());
-    let prompts: Vec<_> = texts(&entries)
-        .into_iter()
-        .filter(|(_, text)| text == "new")
-        .collect();
-    assert_eq!(prompts.len(), 1, "one prompt row, no duplicate");
-    assert_eq!(prompts[0].0, receipt.user_msg_seq());
     assert_eq!(
-        receipt.initial_cut().upper_sequence(),
-        receipt.user_msg_seq()
+        texts(&entries),
+        [
+            (1, "old".into()),
+            (3, "competitor one".into()),
+            (4, "competitor two".into()),
+            (5, "new".into()),
+        ],
+        "the prompt lands once, after both competitors, numbered without gaps"
     );
-    // Every row the gate made landed once: the session's own among its
-    // entries, the neighbor's in the neighbor's log.
-    let own_fired = [true, false, true][..gate.fired()]
-        .iter()
-        .filter(|own| **own)
-        .count();
-    assert_eq!(entries.len(), 3 + own_fired);
-    assert_eq!(
-        neighbor.load_events_latest_async().await.unwrap().len(),
-        gate.fired() - own_fired
-    );
+    assert_eq!(receipt.user_msg_seq(), 5);
+    assert_eq!(receipt.initial_cut().upper_sequence(), 5);
+    assert_eq!(neighbor.load_events_latest_async().await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -192,6 +191,34 @@ async fn cohort_first_receipt_pins_the_incarnation_and_follow_refuses_a_new_one(
         format!("{error:#}").contains("incarnation changed"),
         "unexpected refusal: {error:#}"
     );
+    let entries = log.load_events_latest_async().await.unwrap();
+    assert_eq!(texts(&entries), [(1, "new incarnation".into())]);
+    assert_eq!(location_of_session(&session).await, new);
+}
+
+/// Reconnecting with a cut from before the session was created again must
+/// not hand back a receipt that would read the new incarnation's entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_reconnect_refuses_a_cut_from_an_earlier_incarnation() {
+    let (_server, session, log, _neighbor) = cohort_fixture("cohort-reconnect-recreated").await;
+    let receipt = session
+        .admit_observed_input(&input("first"), None)
+        .await
+        .unwrap();
+    let cut = receipt.initial_cut().clone();
+    let new = re_create(&session).await;
+    log.append_event_async(&message("new", MessageRole::User, "new incarnation"))
+        .await
+        .unwrap();
+
+    for sequence in [receipt.user_msg_seq(), 0] {
+        let reconnected = session.observe_existing_prompt_pinned(&cut, sequence).await;
+        let error = reconnected.expect_err("a stale cut must not reconnect");
+        assert!(
+            format!("{error:#}").contains("incarnation changed"),
+            "unexpected refusal: {error:#}"
+        );
+    }
     let entries = log.load_events_latest_async().await.unwrap();
     assert_eq!(texts(&entries), [(1, "new incarnation".into())]);
     assert_eq!(location_of_session(&session).await, new);

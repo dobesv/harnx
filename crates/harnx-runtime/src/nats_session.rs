@@ -83,7 +83,7 @@ pub mod fixed_admission;
 pub mod fixed_admission_faults;
 pub use interrupt::{interrupt_session, InterruptOutcome, InterruptRequest};
 #[cfg(test)]
-pub(crate) mod cohort_layout_support;
+mod cohort_layout_support;
 #[cfg(test)]
 mod replay_tests;
 

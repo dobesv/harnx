@@ -139,7 +139,7 @@ async fn cohort_lookup_selects_the_surface_by_entry_number_and_id() {
     assert_eq!((other, wanted), (1, 2));
 
     // The neighbor's stream sequences are not this session's entry numbers.
-    for (surface_id, publish_seq) in [("s-1", other), ("s-other", wanted), ("s-1", 5), ("s-1", 9)] {
+    for (surface_id, publish_seq) in [("s-1", other), ("s-other", wanted), ("s-1", 5), ("s-1", 7)] {
         assert_eq!(
             session
                 .submit_surface_action(&plain(surface_id, publish_seq))

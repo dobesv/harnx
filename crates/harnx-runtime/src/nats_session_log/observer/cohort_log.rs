@@ -6,7 +6,7 @@ use crate::nats_session_log::cohort::{self, CohortEntry};
 use crate::nats_session_log::window::{cohort_window_admitting, ScanRange};
 use crate::nats_session_log::LogWindow;
 use crate::session_log_layout::CohortLocation;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use harnx_core::session::SessionLogEntry;
 
 impl DurableObserver {
@@ -58,9 +58,14 @@ impl ObserverCut {
         location: &CohortLocation,
         number: u64,
     ) -> Result<SessionLogEntry> {
-        let entry = cohort::entry(&self.observer.log.jetstream, location, number)
-            .await?
-            .ok_or_else(|| anyhow!("Observer referenced entry {number} missing"))?;
+        let Some(entry) = cohort::entry(&self.observer.log.jetstream, location, number).await?
+        else {
+            // A referenced entry under an unchanged record means the prefix
+            // was purged or started again. Report a changed record first,
+            // since it says more about why the entry is gone.
+            self.observer.validate().await?;
+            return Err(ObserverIdentityLost::StreamChanged.into());
+        };
         check_incarnation(self.observer.log.storage_key(), location, &entry)?;
         Ok(cohort::decode(location, entry)?.1)
     }
@@ -70,7 +75,7 @@ impl ObserverCut {
 /// observer's session's. Each incarnation has its own prefix, so no append
 /// through a location stores one; this guards against anything else that
 /// writes under the pinned prefix.
-pub(super) fn check_incarnation(
+fn check_incarnation(
     storage_key: &str,
     location: &CohortLocation,
     entry: &CohortEntry,

@@ -44,6 +44,19 @@ fn cohort_metadata(created_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<
 }
 
 impl Cohort {
+    /// The location a session created again gets: the same stream and
+    /// session token under a new incarnation.
+    fn restarted(&self) -> Result<CohortLocation> {
+        let restarted = CohortLocation::mint(
+            Some(AGENT),
+            &self.metadata.storage_key(),
+            self.metadata.created_at,
+        )?;
+        assert_eq!(restarted.stream, self.location.stream);
+        assert_ne!(restarted.prefix, self.location.prefix);
+        Ok(restarted)
+    }
+
     async fn new() -> Result<Self> {
         Self::configured(cohort_metadata(None)?, None).await
     }
@@ -472,14 +485,7 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
 
     // A session created again keeps its stream and gets a new incarnation,
     // which is the last token of its prefix.
-    let mut restarted = fixture.location.clone();
-    restarted.incarnation = uuid::Uuid::new_v4().simple().to_string();
-    let (session, _) = fixture
-        .location
-        .prefix
-        .rsplit_once('.')
-        .context("a minted prefix ends in its incarnation")?;
-    restarted.prefix = format!("{session}.{}", restarted.incarnation);
+    let restarted = fixture.restarted()?;
     fixture.put_location(&restarted).await?;
     for error in [
         reader.capture_cut().await.err(),
@@ -515,6 +521,46 @@ async fn nats_observer_cohort_rejects_incarnation_change_and_closed_location() -
         Err(error) => error,
     };
     assert!(identity_lost(&error), "{error:#}");
+    Ok(())
+}
+
+/// An advisory that arrives after the record names another incarnation, or
+/// closes the location, is not handed to the follower: `next` fails with the
+/// stream's identity lost and keeps the advisory, which it delivers once the
+/// record names the pinned location again.
+#[tokio::test]
+async fn nats_observer_cohort_next_rejects_incarnation_change_and_closed_location() -> Result<()> {
+    let fixture = Cohort::new().await?;
+    fixture.append("one").await?;
+    let mut observer = fixture.attach().await?;
+    async fn next(observer: &mut SessionObserver) -> Result<Result<Option<AdvisoryEnvelope>>> {
+        Ok(tokio::time::timeout(Duration::from_secs(30), observer.next()).await?)
+    }
+    fixture.advise(1, "before").await?;
+    let envelope = next(&mut observer).await??.context("observer closed")?;
+    assert_eq!(envelope.after_seq, 1);
+
+    let restarted = fixture.restarted()?;
+    let mut closed = fixture.location.clone();
+    closed.closed = true;
+    for (changed, when) in [(restarted, "restarted"), (closed, "closed")] {
+        fixture.put_location(&changed).await?;
+        fixture.advise(1, when).await?;
+        let error = match next(&mut observer).await? {
+            Ok(envelope) => anyhow::bail!("{when}: delivered {envelope:?}"),
+            Err(error) => error,
+        };
+        assert!(stream_changed(&error), "{when}: {error:#}");
+        fixture.put_location(&fixture.location).await?;
+        let envelope = next(&mut observer).await??.context("observer closed")?;
+        assert!(
+            matches!(
+                &envelope.event,
+                AgentEvent::Notice(NoticeEvent::Info(text)) if text == when
+            ),
+            "{when}: the held advisory comes next, got {envelope:?}"
+        );
+    }
     Ok(())
 }
 
@@ -635,6 +681,128 @@ async fn nats_observer_cohort_rejects_entries_of_another_incarnation() -> Result
         .err()
         .context("foreign entry read")?;
     assert!(identity_lost(&error), "{error:#}");
+    Ok(())
+}
+
+fn stream_changed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::StreamChanged)
+        )
+    })
+}
+
+/// A prefix purged under an unchanged record, empty or written again by
+/// this incarnation's own writer, holds none of the entries a cut captured
+/// before the purge promised. A page whose walk runs out before the cut's
+/// upper bound, and a referenced entry that is gone, both lose the stream's
+/// identity; neither reads as a hole or an empty log.
+#[tokio::test]
+async fn nats_observer_cohort_purged_prefix_loses_the_streams_identity() -> Result<()> {
+    let fixture = Cohort::new().await?;
+    for text in ["one", "two", "three"] {
+        fixture.append(text).await?;
+    }
+    let cut = fixture.reader().capture_cut().await?;
+    assert_eq!(cut.upper_sequence(), 3);
+    let purge = || async {
+        fixture
+            .js
+            .get_stream(&fixture.location.stream)
+            .await?
+            .purge()
+            .filter(fixture.location.entries_filter())
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    assert_eq!(cut.read_window(0).await?.entries.len(), 3);
+    let mut cursor = ObserverCursor::default();
+    purge().await?;
+
+    async fn assert_stream_changed(
+        cut: &ObserverCut,
+        cursor: &mut ObserverCursor,
+        when: &str,
+    ) -> Result<()> {
+        let before = cursor.clone();
+        let errors = [
+            ("read_next", cursor.read_next(cut).await.err()),
+            ("read_window after 2", cut.read_window(2).await.err()),
+            ("read_entry 3", cut.read_entry(3).await.err()),
+        ];
+        for (call, error) in errors {
+            let error = error.with_context(|| format!("{call} succeeded {when}"))?;
+            assert!(stream_changed(&error), "{call} {when}: {error:#}");
+        }
+        assert_eq!(*cursor, before, "a failed page moved the cursor {when}");
+        cut.validate()
+            .await
+            .with_context(|| format!("the record itself is unchanged {when}"))?;
+        Ok(())
+    }
+
+    assert_stream_changed(&cut, &mut cursor, "with the prefix empty").await?;
+    let error = cut
+        .read_entry(1)
+        .await
+        .err()
+        .context("read a purged entry")?;
+    assert!(stream_changed(&error), "{error:#}");
+    // The writer starts the purged prefix over at entry 1 under the same
+    // incarnation, so the rows carry this session's own message ids.
+    assert_eq!(fixture.append("again").await?, 1);
+    assert_stream_changed(&cut, &mut cursor, "with entry 1 written again").await?;
+    // Entries 1 and 2 exist again, but the walk still stops short of 3.
+    assert_eq!(fixture.append("again too").await?, 2);
+    assert_stream_changed(&cut, &mut cursor, "with entries 1 and 2 written again").await?;
+    assert_eq!(cursor, ObserverCursor::default());
+    Ok(())
+}
+
+/// A referenced entry that is missing because the record changed reports
+/// the record's change, not the stream's: the record says more about why the
+/// entry is gone.
+#[tokio::test]
+async fn nats_observer_cohort_missing_entry_reports_a_changed_record_first() -> Result<()> {
+    let fixture = Cohort::intercepted().await?;
+    let mut sub = fixture.gate().await?;
+    fixture.append_gated(&mut sub, "one").await?;
+    let mut reader = fixture.reader();
+    let (cut, forwarded) = tokio::join!(reader.capture_cut(), async {
+        fixture
+            .forward(next_request(&mut sub, "tail read").await?)
+            .await
+    });
+    forwarded?;
+    let cut: ObserverCut = cut?;
+    fixture
+        .js
+        .get_stream(&fixture.location.stream)
+        .await?
+        .purge()
+        .filter(fixture.location.entries_filter())
+        .await?;
+    // read_entry checks the record before it reads the entry; delete the
+    // record while that read is held, so only a check after the miss sees it.
+    let (read, served) = tokio::join!(cut.read_entry(1), async {
+        let request = next_request(&mut sub, "entry read").await?;
+        fixture
+            .store
+            .kv_store()
+            .purge(metadata_key(&fixture.metadata.storage_key()))
+            .await?;
+        fixture.forward(request).await
+    });
+    served?;
+    let error = read.err().context("read a purged entry")?;
+    assert!(
+        error.chain().any(|cause| matches!(
+            cause.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::SessionMissing)
+        )),
+        "{error:#}"
+    );
     Ok(())
 }
 

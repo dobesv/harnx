@@ -321,7 +321,10 @@ whether it means to or not.
 - Find the log through the record: `session_log_location(&metadata)` gives the
   location, and its `stream`, `entries_filter()`, `entry_subject(n)` and
   `entry_number(subject)` name what to read, purge or match. harnx-serve tests
-  use `recorded_log_location` in `test_support/log_layout.rs`.
+  use `recorded_log_location` in `test_support/log_layout.rs`; the runtime
+  replay `Fixture::with_layout` in `tests/it/nats_observer_replay/fixture.rs`
+  maps interception to the stream holding the log; its cohort test checks that
+  reads reach the proxy.
 - Pin the legacy layout only when the test is about it (single-message
   deletion, a stream that vanishes under an unchanged record, the exact legacy
   request sequence): `with_log_layout(SessionLogLayout::Legacy)` on the
@@ -329,11 +332,21 @@ whether it means to or not.
   defaults on the default layout, and when a pin takes a behaviour's only test
   off it, add a cohort twin that asserts the property instead of the wire
   shape.
-- A cohort read asks for an entry by subject (`last_by_subj`), not by `seq`,
-  and a cohort append reads the tail before it publishes. A fault or counter
-  keyed on `seq` or on `STREAM.INFO` never fires on a cohort session. A proxy
-  that counts entry reads should not count the tail probe (`last_by_subj` with
-  the prefix wildcard).
+- Cohort entry reads use exact `last_by_subj` or a `next_by_subj` prefix
+  walk, not a physical `seq` lookup; an append reads the tail before it
+  publishes. A fault or counter keyed on `seq` or on `STREAM.INFO` misses these
+  reads. A proxy that counts entry reads should not count the tail probe
+  (`last_by_subj` with the prefix wildcard).
+- For an append-fence race, `TailGate::start` can consume injections on attach
+  or planning reads before the append. In `nats_session/cohort_layout_support.rs`,
+  `TailGate::watching` with `Watch::AppendTail` uses the preceding walk to target
+  the append's tail read; choose `skip` for any intervening plans and assert
+  the expected `fired()` count and zero `misfired()`. In `cohort_admission.rs`,
+  an early plan probe is indistinguishable from the append's probe after a walk.
+- Independent cases in one test that reuse a server should use distinct session
+  IDs: the process-wide location cache is keyed by server ID and storage key,
+  not by fixture or iteration. A new server ID has a cold cache. See
+  `nats_session/observed/tests/cohort_cancel.rs` and `nats_session_log/location.rs`.
 - Inject a read failure with an error code no reader retries (the serve fault
   proxy uses 10999). Cohort reads retry 10008 inside a 15-second recovery
   window, so a 503 with that code looks like a hang.

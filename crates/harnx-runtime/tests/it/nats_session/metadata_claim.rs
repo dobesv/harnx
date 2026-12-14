@@ -688,3 +688,5 @@ async fn a_cohort_claim_for_an_agent_without_a_stream_name_is_refused() -> Resul
         .is_none());
     Ok(())
 }
+
+mod observed;

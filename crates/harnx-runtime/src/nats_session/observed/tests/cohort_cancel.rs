@@ -190,7 +190,9 @@ async fn cohort_session_stop_is_not_delayed_by_a_neighbor_append() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cohort_session_stop_refuses_a_new_incarnation_for_explicit_and_handle_pins() {
     for explicit in [true, false] {
-        let (_server, session, log, _neighbor) = cohort_fixture("cohort-stop-recreated").await;
+        // Each round its own session: the location cache is process-wide.
+        let (_server, session, log, _neighbor) =
+            cohort_fixture(&format!("cohort-stop-recreated-{explicit}")).await;
         log.append_event_async(&message("first", MessageRole::User, "first"))
             .await
             .unwrap();
