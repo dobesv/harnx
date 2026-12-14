@@ -51,6 +51,17 @@ export interface RequestScope {
   signal?: AbortSignal;
 }
 
+/**
+ * A fresh key for one comment or reply draft. The server answers a repeat of the same key from
+ * the same actor with the original result, so a retry after a lost response can't post twice.
+ * Uses getRandomValues rather than randomUUID, which needs a secure context.
+ */
+export function newIdempotencyKey(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export class ReviewApiClient {
   private readonly apiBase: string;
   private readonly publicBase: string;
@@ -184,6 +195,7 @@ export class ReviewApiClient {
       lines: LineSelection | null;
     },
     scope: RequestScope,
+    idempotencyKey?: string,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'POST',
@@ -198,6 +210,7 @@ export class ReviewApiClient {
         lines: payload.lines,
       },
       scope,
+      idempotencyKey,
     );
   }
 
@@ -245,12 +258,14 @@ export class ReviewApiClient {
       body: string;
     },
     scope: RequestScope,
+    idempotencyKey?: string,
   ): Promise<ReviewVersion> {
     return this.requestJson(
       'POST',
       this.reviewUrl(target, `/comments/${encodeURIComponent(commentId)}/replies`),
       payload,
       scope,
+      idempotencyKey,
     );
   }
 
@@ -348,8 +363,9 @@ export class ReviewApiClient {
     url: string,
     body?: unknown,
     scope?: Partial<RequestScope>,
+    idempotencyKey?: string,
   ): Promise<T> {
-    const response = await this.send(method, url, body, scope);
+    const response = await this.send(method, url, body, scope, idempotencyKey);
     if (!response.ok || isRedirectResponse(response)) {
       return parseErrorResponse(response);
     }
@@ -361,6 +377,7 @@ export class ReviewApiClient {
     url: string,
     body?: unknown,
     scope?: Partial<RequestScope>,
+    idempotencyKey?: string,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -368,6 +385,9 @@ export class ReviewApiClient {
     if (method !== 'GET' && method !== 'HEAD') {
       if (scope?.csrfToken) {
         headers['X-CSRF-Token'] = scope.csrfToken;
+      }
+      if (idempotencyKey) {
+        headers['Idempotency-Key'] = idempotencyKey;
       }
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json';

@@ -118,6 +118,7 @@ impl ReviewStore {
                 reviewers: Default::default(),
                 created_at: now,
                 updated_at: now,
+                idempotency: Vec::new(),
             };
             match self
                 .docs
@@ -167,6 +168,7 @@ impl ReviewStore {
                 return Ok(version);
             }
             version.review.updated_at = Utc::now();
+            super::idempotency::fit(&mut version.review, self.docs.max_bytes())?;
             match self
                 .docs
                 .write_before(&key, &version.review, version.revision, Some(expires))

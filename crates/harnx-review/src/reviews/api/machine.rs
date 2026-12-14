@@ -6,6 +6,7 @@ use crate::{
     error::{Error, Result},
     model::{CompareRequest, Repository},
     reviews::{
+        idempotency::{self, Idempotency},
         model::{AddReply, ReviewAuthor, SetCompleted},
         projection::machine_json,
     },
@@ -72,18 +73,25 @@ pub(super) async fn reply(
     Json(request): Json<AddReply>,
 ) -> Result<Response> {
     let (repo, head) = super::super::validation::pushed_parts(&route.target)?;
+    let key = idempotency::header(&headers)?;
     let (actor, _) = api
         .auth
         .machine_repository_id(&headers, repo, Some(head), MachineScope::Reply)
         .await?;
+    let actor = ReviewAuthor::Machine {
+        principal: actor.principal,
+    };
+    let comment = route.comment()?;
+    let idempotency = key
+        .map(|key| Idempotency::reply(&actor, comment, key, &request.body))
+        .transpose()?;
     api.store
         .reply_submitted(
             &route.target,
-            &ReviewAuthor::Machine {
-                principal: actor.principal,
-            },
-            route.comment()?,
+            &actor,
+            comment,
             &request,
+            idempotency.as_ref(),
         )
         .await?;
     // Mutation success never returns the shared document (which can contain unsubmitted human text).

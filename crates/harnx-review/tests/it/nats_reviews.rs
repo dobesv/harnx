@@ -6,6 +6,7 @@ mod boundaries;
 mod client;
 mod events;
 mod fixture;
+mod idempotency;
 mod metrics;
 mod open;
 mod provenance;

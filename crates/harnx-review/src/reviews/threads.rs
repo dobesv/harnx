@@ -2,6 +2,7 @@
 
 use super::{
     conflict,
+    idempotency::Idempotency,
     model::{
         AddReply, ReviewAuthor, ReviewComment, ReviewDoc, ReviewReply, ReviewVersion, SetCompleted,
     },
@@ -13,6 +14,13 @@ use crate::{
 };
 use chrono::Utc;
 
+/// One reply request: the thread, its content and optional idempotency key.
+struct ReplyWrite<'a> {
+    id: &'a str,
+    request: &'a AddReply,
+    idempotency: Option<&'a Idempotency>,
+}
+
 impl ReviewStore {
     pub async fn reply(
         &self,
@@ -20,8 +28,14 @@ impl ReviewStore {
         actor: &ReviewAuthor,
         id: &str,
         request: &AddReply,
+        idempotency: Option<&Idempotency>,
     ) -> Result<ReviewVersion> {
-        self.reply_inner(target, actor, id, request, false).await
+        let write = ReplyWrite {
+            id,
+            request,
+            idempotency,
+        };
+        self.reply_inner(target, actor, write, false).await
     }
     pub async fn reply_submitted(
         &self,
@@ -29,18 +43,28 @@ impl ReviewStore {
         actor: &ReviewAuthor,
         id: &str,
         request: &AddReply,
+        idempotency: Option<&Idempotency>,
     ) -> Result<ReviewVersion> {
         validation::pushed_parts(target)?;
-        self.reply_inner(target, actor, id, request, true).await
+        let write = ReplyWrite {
+            id,
+            request,
+            idempotency,
+        };
+        self.reply_inner(target, actor, write, true).await
     }
     async fn reply_inner(
         &self,
         target: &ReviewTarget,
         actor: &ReviewAuthor,
-        id: &str,
-        request: &AddReply,
+        write: ReplyWrite<'_>,
         submitted_only: bool,
     ) -> Result<ReviewVersion> {
+        let ReplyWrite {
+            id,
+            request,
+            idempotency,
+        } = write;
         validation::body_text(&request.body)?;
         let reply = ReviewReply {
             id: random_id()?,
@@ -49,6 +73,14 @@ impl ReviewStore {
             created_at: Utc::now(),
         };
         self.mutate(target, &request.generation, |doc, _| {
+            if let Some(idempotency) = idempotency {
+                // Before the version and submitted checks: the reply already committed, so a
+                // retry reports that success even after a refetch bumped the version or the
+                // author unsubmitted the comment, instead of conflicting or posting again.
+                if idempotency.seen(doc)? {
+                    return Ok(false);
+                }
+            }
             check_submitted(doc, id, submitted_only)?;
             let comment = thread_comment(doc, id, request.version)?;
             if comment.replies.len() >= validation::REPLIES {
@@ -57,6 +89,9 @@ impl ReviewStore {
             comment.replies.push(reply.clone());
             comment.version += 1;
             comment.updated_at = Utc::now();
+            if let Some(idempotency) = idempotency {
+                idempotency.record(doc);
+            }
             Ok(true)
         })
         .await

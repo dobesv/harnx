@@ -4,10 +4,12 @@ use super::{ReviewApi, ReviewRoute};
 use crate::{
     error::{Error, Result},
     http::bounded_json,
+    reviews::idempotency::{self, Idempotency},
     reviews::model::{
         AddReply, CommentAnchor, CreateComment, DeleteComment, EditComment, PutViewed,
         SetCompleted, SubmitReview,
     },
+    reviews::mutation::NewComment,
 };
 use axum::{
     extract::State,
@@ -42,16 +44,53 @@ pub(super) async fn create(
         return Err(Error::invalid("anchor target differs from review"));
     }
     super::super::validation::body_text(&request.body)?;
+    let key = idempotency::header(&headers)?;
     let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
-    api.store
+    let idempotency = key
+        .map(|key| {
+            Idempotency::create(
+                &(&grant.actor).into(),
+                key,
+                &(&request.body, &request.locator, &request.lines),
+            )
+        })
+        .transpose()?;
+    let current = api
+        .store
         .require(&route.target, &request.generation)
         .await?;
+    if let Some(idempotency) = &idempotency {
+        // A committed create needs no pinned file: answer before service.file(), so the retry
+        // still succeeds when that fetch would fail. browser_gate above has already run.
+        if idempotency.seen(&current.review)? {
+            return bounded_json(&current);
+        }
+    }
+    let anchor = comment_anchor(&api, &request, grant.repository.id).await?;
+    let new = NewComment {
+        generation: &request.generation,
+        body: &request.body,
+        anchor,
+        idempotency: idempotency.as_ref(),
+    };
+    bounded_json(
+        &api.store
+            .create_comment(&route.target, &grant.actor, new)
+            .await?,
+    )
+}
+/// Resolves the request's locator to a stored anchor with the quoted lines.
+async fn comment_anchor(
+    api: &ReviewApi,
+    request: &CreateComment,
+    repository_id: u64,
+) -> Result<CommentAnchor> {
     // file() verifies the complete pinned locator on this replica, even for file-only placeholders.
     let file = api
         .service
-        .file(request.locator.clone(), grant.repository.id)
+        .file(request.locator.clone(), repository_id)
         .await?;
-    let quote = match request.lines {
+    let quote = match &request.lines {
         Some(lines) => Some(crate::diff::quote(
             &file,
             lines.side,
@@ -60,23 +99,12 @@ pub(super) async fn create(
         )?),
         None => None,
     };
-    let anchor = CommentAnchor {
+    Ok(CommentAnchor {
         url: api.snapshot_url(&request.locator.snapshot)?,
-        snapshot: request.locator.snapshot,
+        snapshot: request.locator.snapshot.clone(),
         file: file.file,
         quote,
-    };
-    bounded_json(
-        &api.store
-            .create_comment(
-                &route.target,
-                &grant.actor,
-                &request.generation,
-                &request.body,
-                anchor,
-            )
-            .await?,
-    )
+    })
 }
 pub(super) async fn edit(
     State(api): State<ReviewApi>,
@@ -123,14 +151,21 @@ pub(super) async fn reply(
     headers: HeaderMap,
     Json(request): Json<AddReply>,
 ) -> Result<Response> {
+    let key = idempotency::header(&headers)?;
     let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let actor = (&grant.actor).into();
+    let comment = route.comment()?;
+    let idempotency = key
+        .map(|key| Idempotency::reply(&actor, comment, key, &request.body))
+        .transpose()?;
     bounded_json(
         &api.store
             .reply(
                 &route.target,
-                &(&grant.actor).into(),
-                route.comment()?,
+                &actor,
+                comment,
                 &request,
+                idempotency.as_ref(),
             )
             .await?,
     )

@@ -39,6 +39,9 @@ impl ReviewBucket {
             max_bytes: bytes,
         })
     }
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
     pub async fn entry(&self, key: &str) -> Result<Option<kv::Entry>> {
         leader_reads::retry_transient(|| leader_reads::entry(&self.kv, key))
             .await

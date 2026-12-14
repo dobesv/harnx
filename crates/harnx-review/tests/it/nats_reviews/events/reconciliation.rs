@@ -3,7 +3,7 @@
 use super::{event, wait_closed};
 use crate::nats_reviews::fixture::{viewed_file, ReviewFixture};
 use axum::http::Method;
-use futures_util::{FutureExt, StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt};
 use harnx_review::reviews::ReviewPolicy;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -121,15 +121,8 @@ async fn reconcile_generation_fence_closes_stream_on_recreated_document() {
     })
     .await;
     hint(&mut stream, "initial").await;
-    let kv = f
-        .auth
-        .js
-        .get_key_value("harnx_review_documents")
-        .await
-        .unwrap();
-    let keys: Vec<_> = kv.keys().await.unwrap().try_collect().await.unwrap();
-    let key = keys.iter().find(|key| key.starts_with("r.42.")).unwrap();
-    kv.delete(key).await.unwrap();
+    let (kv, key) = f.review_document().await;
+    kv.delete(&key).await.unwrap();
     let (_, recreated_generation) = f.opened().await;
     assert_ne!(
         recreated_generation,

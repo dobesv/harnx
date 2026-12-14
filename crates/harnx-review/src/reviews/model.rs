@@ -73,11 +73,102 @@ pub struct ReviewDoc {
     pub reviewers: BTreeMap<u64, ReviewerReady>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Recent `Idempotency-Key` writes, oldest first. Stored only: API responses omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idempotency: Vec<IdempotencyRecord>,
+}
+/// One deduplicated create/reply. `key` digests actor, operation (and thread) and client key;
+/// `request` digests the request content so a reused key with other content is rejected.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    pub key: String,
+    pub request: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewVersion {
     pub revision: u64,
+    #[serde(serialize_with = "public_review")]
     pub review: ReviewDoc,
+}
+/// The response view of a stored document: everything except idempotency records.
+fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Public<'a> {
+        repository: &'a Repository,
+        target: &'a ReviewTarget,
+        generation: &'a str,
+        url: &'a str,
+        comments: &'a [ReviewComment],
+        reviewers: &'a BTreeMap<u64, ReviewerReady>,
+        created_at: &'a DateTime<Utc>,
+        updated_at: &'a DateTime<Utc>,
+    }
+    let ReviewDoc {
+        repository,
+        target,
+        generation,
+        url,
+        comments,
+        reviewers,
+        created_at,
+        updated_at,
+        idempotency: _,
+    } = doc;
+    Public {
+        repository,
+        target,
+        generation,
+        url,
+        comments,
+        reviewers,
+        created_at,
+        updated_at,
+    }
+    .serialize(serializer)
+}
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::ReviewDoc;
+
+    /// An empty review document.
+    pub fn doc() -> ReviewDoc {
+        serde_json::from_value(serde_json::json!({
+            "repository": {"id": 42, "name": {"owner": "o", "name": "r"}, "default_branch": "main"},
+            "target": {"kind": "commit", "repo_id": 42, "head_sha": "a".repeat(40)},
+            "generation": "g",
+            "url": "http://localhost/review",
+            "comments": [],
+            "reviewers": {},
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z",
+        }))
+        .unwrap()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_review_omits_idempotency_records() {
+        let mut doc = test_support::doc();
+        doc.idempotency.push(IdempotencyRecord {
+            key: "k".into(),
+            request: "r".into(),
+        });
+        let public = public_review(&doc, serde_json::value::Serializer).unwrap();
+        let stored = serde_json::to_value(&doc).unwrap();
+        assert!(stored.get("idempotency").is_some());
+        let mut expected = stored;
+        expected.as_object_mut().unwrap().remove("idempotency");
+        assert_eq!(public, expected);
+        let version = serde_json::to_value(ReviewVersion {
+            revision: 1,
+            review: doc,
+        })
+        .unwrap();
+        assert_eq!(version["review"], public);
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmittedReview {

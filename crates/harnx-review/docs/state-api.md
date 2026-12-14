@@ -70,6 +70,22 @@ quotes remain readable when history removal/cache eviction makes pinned code ret
 | PUT `/comments/{id}/completed` | `{generation, version, completed}` |
 | POST `/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` |
 
+POST `/comments` and POST `/comments/{id}/replies` accept an optional `Idempotency-Key`
+header (1-128 characters from `A-Za-z0-9._:-`). The review stores the key, scoped to the
+acting user (and the target comment for replies), inside the NATS review document, so every
+replica sees it; the newest 128 keys per review are kept, and older ones are evicted early
+when a write would otherwise push the document past its 512 KiB limit. A repeat with the same
+key and the same request returns the current `ReviewVersion` without creating another comment or reply,
+even when the reply `version` is now stale. A create replay answers before fetching the pinned
+file, so it still succeeds when that fetch would fail (pinned objects gone, worktree changed).
+It still goes through the usual browser authorization, which can call GitHub, so it isn't
+immune to a GitHub rate limit. Reusing a key
+for a different body, locator or line range returns `422 idempotency_key_reused`; refetch
+before posting again. Keys from other users never match. Omitting the header keeps the
+non-idempotent behavior. Keys aren't returned in any response. Replicas running an older
+build drop the records when they rewrite a review, so deduplication holds once every replica
+runs a version that stores them.
+
 Browser mutations return a full `ReviewVersion`. Only an author can edit/delete their text
 or select it for Submit. Any repo-authorized browser user can reply or complete/reopen a
 comment. Identity comes from GitHub's immutable user id, not the device or request body.
@@ -220,6 +236,11 @@ bound resources per replica, not aggregate GitHub quota across replicas/tabs.
 | POST `.../comments/{id}/replies` | `reviews:reply` | `{generation, version, body}` -> `{ok: true}` |
 | PUT `.../comments/{id}/completed` | `reviews:resolve` | `{generation, version, completed}` -> `{ok: true}` |
 
+Machine replies accept the same optional `Idempotency-Key` header as browser replies,
+scoped to the machine principal, and return `{ok: true}` for a replay. A replay reports the
+reply that already committed, so it succeeds even if the comment has since been unsubmitted;
+a reply under a new key still needs a submitted comment.
+
 URL operation accepts `{repo: {owner, name}, base?, head}` and optional T1 pins/branch
 labels. It resolves name, checks the canonical immutable-id grant, and returns an encoded
 public URL under configured subpath. No raw code/diff data is returned. Local sources,
@@ -242,7 +263,8 @@ No document returns HTTP 200 with `review_exists: false`, `ready: false`, empty 
 and comments, and null generation, **after** machine/repository authorization. Reads don't
 create reviews. Comment ordering is deterministic by reviewer/normalized selection, not
 necessarily browser save order. Reply/resolve require a currently submitted comment and
-check that predicate in the same CAS. Draft ids return `404 comment_not_submitted`.
+check that predicate in the same CAS. Draft ids return `404 comment_not_submitted`, except
+for a keyed replay of a reply that already committed (see Machine operations).
 Success never returns a shared document containing other reviewers' unsubmitted text.
 Scopes are independent; reply-only keys don't implicitly acquire read scope.
 

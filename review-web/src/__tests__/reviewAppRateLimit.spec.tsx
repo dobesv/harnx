@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import type { DiffLineAnnotation, SelectedLineRange } from '@pierre/diffs';
 
@@ -1059,6 +1059,1095 @@ describe('App HTTP 429 github_rate_limited cooldown and draft preservation', () 
     expect(screen.queryByDisplayValue('Alice private reply')).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue('Alice private edit')).not.toBeInTheDocument();
     expect(screen.getAllByText('@bob').length).toBeGreaterThan(0);
+  });
+
+  describe('in-flight comment writes across a read 429 cooldown', () => {
+    type WriteRecord = { body: string; key: string | undefined; signal: AbortSignal | undefined };
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    function idempotencyKey(init?: RequestInit): string | undefined {
+      return (init?.headers as Record<string, string> | undefined)?.['Idempotency-Key'];
+    }
+
+    function installFetch(options: {
+      currentReview: () => ReviewVersion;
+      onCreate?: (record: WriteRecord) => Promise<Response> | Response;
+      onReply?: (record: WriteRecord) => Promise<Response> | Response;
+      rereadRateLimited: () => boolean;
+      compareGate?: () => Promise<void> | undefined;
+    }) {
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost:3000/review/',
+            api_base: 'http://localhost:3000/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-1',
+            expires_at: '2026-12-13T00:00:00Z',
+          });
+        }
+        if (url.includes('/api/compare')) {
+          const gate = options.compareGate?.();
+          if (gate) await gate;
+          return jsonResponse(makeComparison(options.currentReview()));
+        }
+        if (url.includes('/viewed')) {
+          return jsonResponse(makeViewed(1));
+        }
+        if (url.includes('/api/file')) {
+          return jsonResponse(makeFileContent());
+        }
+        const record = (): WriteRecord => ({
+          body: (JSON.parse(String(init?.body)) as { body: string }).body,
+          key: idempotencyKey(init),
+          signal: init?.signal ?? undefined,
+        });
+        if (url.includes('/replies') && method === 'POST' && options.onReply) {
+          return options.onReply(record());
+        }
+        if (url.includes('/comments') && method === 'POST' && options.onCreate) {
+          return options.onCreate(record());
+        }
+        if (url.includes('/api/reviews/') && method === 'GET') {
+          if (options.rereadRateLimited()) {
+            return rateLimitResponse(5);
+          }
+          return jsonResponse(options.currentReview());
+        }
+        return jsonResponse({ error: 'not_found', message: `Unhandled ${method} ${url}` }, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      return fetchMock;
+    }
+
+    async function triggerReadRateLimitAndRecover(setRateLimited: (value: boolean) => void) {
+      const sse = MockEventSource.instances.at(-1)!;
+      await act(async () => {
+        sse.emit('invalidate', { reason: 'review' });
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('heading', { name: 'GitHub rate limit reached' })).toBeInTheDocument();
+      return async () => {
+        setRateLimited(false);
+        await act(async () => {
+          vi.advanceTimersByTime(5_100);
+        });
+        await flushMicrotasks();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await flushMicrotasks();
+      };
+    }
+
+    it('8. does not abort a create sent before a read 429 and never posts the draft twice', async () => {
+      let currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      let rereadRateLimited = true;
+      const creates: WriteRecord[] = [];
+      const pendingCreate = deferred<Response>();
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onCreate: (record) => {
+          creates.push(record);
+          return pendingCreate.promise;
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), {
+        target: { value: 'Create sent before cooldown' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(creates).toHaveLength(1);
+      expect(creates[0]!.key).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+
+      const recover = await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      // The read cooldown must not cancel a write the server may already have applied.
+      expect(creates[0]!.signal?.aborted).toBe(false);
+
+      currentReview = makeReview(2, [
+        ...currentReview.review.comments,
+        makeComment({ id: 'c2', body: 'Create sent before cooldown' }),
+      ]);
+      await act(async () => {
+        pendingCreate.resolve(jsonResponse(currentReview));
+      });
+      await flushMicrotasks();
+
+      await recover();
+
+      expect(creates).toHaveLength(1);
+      expect(screen.getAllByText('Create sent before cooldown')).toHaveLength(1);
+      expect(screen.queryByLabelText('File comment on edit.txt')).not.toBeInTheDocument();
+      expect(screen.queryByDisplayValue('Create sent before cooldown')).not.toBeInTheDocument();
+    });
+
+    it('9. does not abort a reply sent before a read 429, and a new reply draft gets a new key', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      let currentReview = makeReview(1, [base]);
+      let rereadRateLimited = true;
+      const replies: WriteRecord[] = [];
+      const pendingReply = deferred<Response>();
+      const withReplies = (bodies: string[]) =>
+        makeReview(currentReview.revision + 1, [
+          {
+            ...base,
+            version: bodies.length + 1,
+            replies: bodies.map((body, index) => ({
+              id: `r${index + 1}`,
+              author: { kind: 'github' as const, github_user_id: 7, login: 'alice' },
+              body,
+              created_at: '2026-12-12T10:00:10Z',
+            })),
+          },
+        ]);
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onReply: (record) => {
+          replies.push(record);
+          if (replies.length === 1) {
+            return pendingReply.promise;
+          }
+          currentReview = withReplies(replies.map((reply) => reply.body));
+          return jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Reply sent before cooldown' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(replies).toHaveLength(1);
+
+      const recover = await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      expect(replies[0]!.signal?.aborted).toBe(false);
+
+      currentReview = withReplies(['Reply sent before cooldown']);
+      await act(async () => {
+        pendingReply.resolve(jsonResponse(currentReview));
+      });
+      await flushMicrotasks();
+
+      await recover();
+
+      expect(replies).toHaveLength(1);
+      expect(screen.getAllByText('Reply sent before cooldown')).toHaveLength(1);
+      expect(screen.queryByDisplayValue('Reply sent before cooldown')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Second reply' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+      expect(screen.getByText('Second reply')).toBeInTheDocument();
+    });
+
+    it('10. reuses the same idempotency key when the user retries a create or reply after a mutation 429', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      let currentReview = makeReview(1, [base]);
+      let writesRateLimited = true;
+      const creates: WriteRecord[] = [];
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onCreate: (record) => {
+          creates.push(record);
+          if (writesRateLimited) {
+            return rateLimitResponse(5);
+          }
+          currentReview = makeReview(currentReview.revision + 1, [
+            ...currentReview.review.comments,
+            makeComment({ id: 'c2', body: record.body }),
+          ]);
+          return jsonResponse(currentReview);
+        },
+        onReply: (record) => {
+          replies.push(record);
+          if (writesRateLimited) {
+            return rateLimitResponse(5);
+          }
+          currentReview = makeReview(currentReview.revision + 1, [
+            {
+              ...currentReview.review.comments[0]!,
+              version: 2,
+              replies: [
+                {
+                  id: 'r1',
+                  author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                  body: record.body,
+                  created_at: '2026-12-12T10:00:10Z',
+                },
+              ],
+            },
+            ...currentReview.review.comments.slice(1),
+          ]);
+          return jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Retried create' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Retried reply' } });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(creates).toHaveLength(1);
+
+      writesRateLimited = false;
+      await act(async () => {
+        vi.advanceTimersByTime(5_100);
+      });
+      await flushMicrotasks();
+      writesRateLimited = true;
+
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(replies).toHaveLength(1);
+
+      writesRateLimited = false;
+      await act(async () => {
+        vi.advanceTimersByTime(5_100);
+      });
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(creates).toHaveLength(2);
+      expect(creates[1]!.key).toBeDefined();
+      expect(creates[1]!.key).toBe(creates[0]!.key);
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).toBe(replies[0]!.key);
+      expect(replies[1]!.key).not.toBe(creates[1]!.key);
+      expect(screen.getByText('Retried create')).toBeInTheDocument();
+      expect(screen.getByText('Retried reply')).toBeInTheDocument();
+    });
+
+    function fileFetches(fetchMock: ReturnType<typeof installFetch>): number {
+      return fetchMock.mock.calls.filter(([input]) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        return url.includes('/api/file');
+      }).length;
+    }
+
+    function reviewGets(fetchMock: ReturnType<typeof installFetch>): number {
+      return fetchMock.mock.calls.filter(([input, init]) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        return url.includes('/api/reviews/') && (init?.method ?? 'GET') === 'GET' && !url.includes('/viewed');
+      }).length;
+    }
+
+    it('11. keeps the Retry card when a write settles after the read cooldown expired', async () => {
+      let currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      let rereadRateLimited = true;
+      const creates: WriteRecord[] = [];
+      const pendingCreate = deferred<Response>();
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onCreate: (record) => {
+          creates.push(record);
+          return pendingCreate.promise;
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), {
+        target: { value: 'Settles after expiry' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      rereadRateLimited = false;
+      await act(async () => {
+        vi.advanceTimersByTime(5_100);
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+      currentReview = makeReview(2, [
+        ...currentReview.review.comments,
+        makeComment({ id: 'c2', body: 'Settles after expiry' }),
+      ]);
+      await act(async () => {
+        pendingCreate.resolve(jsonResponse(currentReview));
+      });
+      await flushMicrotasks();
+
+      // The payloads are still cleared, so the only way back is the Retry card.
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await flushMicrotasks();
+
+      expect(creates).toHaveLength(1);
+      expect(screen.getAllByText('Settles after expiry')).toHaveLength(1);
+    });
+
+    it('12. keeps a create busy across a Retry reload so the draft cannot be cancelled and resent', async () => {
+      let currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      let rereadRateLimited = true;
+      const creates: WriteRecord[] = [];
+      const pendingCreate = deferred<Response>();
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onCreate: (record) => {
+          creates.push(record);
+          return pendingCreate.promise;
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), {
+        target: { value: 'Still in flight' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      const recover = await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      await recover();
+
+      // The reload replaced reads only; the create is still pending.
+      expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+      currentReview = makeReview(2, [
+        ...currentReview.review.comments,
+        makeComment({ id: 'c2', body: 'Still in flight' }),
+      ]);
+      await act(async () => {
+        pendingCreate.resolve(jsonResponse(currentReview));
+      });
+      await flushMicrotasks();
+
+      expect(creates).toHaveLength(1);
+      expect(screen.getAllByText('Still in flight')).toHaveLength(1);
+      expect(screen.queryByLabelText('File comment on edit.txt')).not.toBeInTheDocument();
+    });
+
+    it.each([
+      { writeRetryAfter: 1, retryEnabledAt: 5_100 },
+      { writeRetryAfter: 30, retryEnabledAt: 30_100 },
+    ])(
+      '13. keeps the read Retry card and the later deadline when an in-flight reply gets a $writeRetryAfter s 429',
+      async ({ writeRetryAfter, retryEnabledAt }) => {
+        const base = makeComment({ id: 'c1', body: 'Existing comment' });
+        const currentReview = makeReview(1, [base]);
+        let rereadRateLimited = true;
+        const pendingReply = deferred<Response>();
+        installFetch({
+          currentReview: () => currentReview,
+          rereadRateLimited: () => rereadRateLimited,
+          onReply: () => pendingReply.promise,
+        });
+
+        render(<App />);
+        await flushMicrotasks();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+        fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Rate limited reply' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+        await flushMicrotasks();
+
+        // The read 429 carries Retry-After: 5.
+        await triggerReadRateLimitAndRecover((value) => {
+          rereadRateLimited = value;
+        });
+        rereadRateLimited = false;
+        await act(async () => {
+          pendingReply.resolve(rateLimitResponse(writeRetryAfter));
+        });
+        await flushMicrotasks();
+
+        await act(async () => {
+          vi.advanceTimersByTime(retryEnabledAt - 200);
+        });
+        await flushMicrotasks();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+
+        await act(async () => {
+          vi.advanceTimersByTime(200);
+        });
+        await flushMicrotasks();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await flushMicrotasks();
+        expect(screen.getByText('Existing comment')).toBeInTheDocument();
+        expect(screen.getByDisplayValue('Rate limited reply')).toBeInTheDocument();
+      },
+    );
+
+    it('14. a Retry reload does not clear a write 429 that arrived while it was loading', async () => {
+      const currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      let rereadRateLimited = true;
+      let compareGate: Promise<void> | undefined;
+      const creates: WriteRecord[] = [];
+      const pendingCreate = deferred<Response>();
+      const fetchMock = installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        compareGate: () => compareGate,
+        onCreate: (record) => {
+          creates.push(record);
+          return creates.length === 1 ? pendingCreate.promise : jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), {
+        target: { value: 'Waits for Retry-After' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      rereadRateLimited = false;
+      await act(async () => {
+        vi.advanceTimersByTime(5_100);
+      });
+      await flushMicrotasks();
+
+      const gate = deferred<void>();
+      compareGate = gate.promise;
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await flushMicrotasks();
+
+      await act(async () => {
+        pendingCreate.resolve(rateLimitResponse(30));
+      });
+      await flushMicrotasks();
+
+      compareGate = undefined;
+      await act(async () => {
+        gate.resolve();
+      });
+      await flushMicrotasks();
+
+      expect(screen.getByText('Existing comment')).toBeInTheDocument();
+      // The create's Retry-After still applies after the reload succeeds, so the
+      // file batch waits for it.
+      expect(screen.getByRole('button', { name: 'Save comment' })).toBeDisabled();
+      const fileFetchesDuringCooldown = fileFetches(fetchMock);
+      expect(screen.queryByTestId('mock-pierre-diff')).not.toBeInTheDocument();
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Save comment' })).toBeDisabled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(21_000);
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Save comment' })).toBeEnabled();
+      expect(creates).toHaveLength(1);
+      // Once the cooldown ends the skipped file batch runs for the loaded comparison.
+      expect(fileFetches(fetchMock)).toBeGreaterThan(fileFetchesDuringCooldown);
+      expect(screen.getByTestId('mock-pierre-diff')).toBeInTheDocument();
+    });
+
+    it('15. after 422 idempotency_key_reused, refetches the review and posts the edited text under a new key', async () => {
+      let currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const creates: WriteRecord[] = [];
+      const fetchMock = installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onCreate: (record) => {
+          creates.push(record);
+          if (creates.length === 1) {
+            // The first text was committed under this key; the client retried with edited text.
+            currentReview = makeReview(2, [
+              ...currentReview.review.comments,
+              makeComment({ id: 'c2', body: 'First text' }),
+            ]);
+            return jsonResponse(
+              { error: 'idempotency_key_reused', message: 'Idempotency-Key was already used for a different request' },
+              422,
+            );
+          }
+          currentReview = makeReview(currentReview.revision + 1, [
+            ...currentReview.review.comments,
+            makeComment({ id: 'c3', body: record.body }),
+          ]);
+          return jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+      const getsBefore = reviewGets(fetchMock);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Edited text' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      expect(screen.getByText('Idempotency-Key was already used for a different request')).toBeInTheDocument();
+      expect(reviewGets(fetchMock)).toBeGreaterThan(getsBefore);
+      expect(screen.getByText('First text')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      expect(creates).toHaveLength(2);
+      expect(creates[1]!.key).toBeDefined();
+      expect(creates[1]!.key).not.toBe(creates[0]!.key);
+      expect(screen.getByText('Edited text')).toBeInTheDocument();
+    });
+
+    it('17. refetches the review when a reply sent before a Retry reload gets 409 after it', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      let currentReview = makeReview(1, [base]);
+      let rereadRateLimited = true;
+      const pendingReply = deferred<Response>();
+      const fetchMock = installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onReply: () => pendingReply.promise,
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Conflicting reply' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      const recover = await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      await recover();
+      const getsAfterReload = reviewGets(fetchMock);
+      // The reply is still in flight after the reload, so it can't be cancelled or resent.
+      expect(screen.getByRole('button', { name: 'Replying...' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+      currentReview = makeReview(2, [{ ...base, body: 'Edited elsewhere', version: 2 }]);
+      await act(async () => {
+        pendingReply.resolve(
+          jsonResponse({ error: 'review_conflict', message: 'The review changed; reload and try again' }, 409),
+        );
+      });
+      await flushMicrotasks();
+
+      expect(reviewGets(fetchMock)).toBeGreaterThan(getsAfterReload);
+      expect(screen.getByText('Edited elsewhere')).toBeInTheDocument();
+    });
+
+    it('18. releases reply busy when a context change aborts it, and the retry keeps the key', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      const currentReview = makeReview(1, [base]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onCreate: () => jsonResponse({ error: 'unauthorized', message: 'Sign in required' }, 401),
+        onReply: (record) => {
+          replies.push(record);
+          if (replies.length > 1) {
+            return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+          }
+          return new Promise<Response>((_, reject) => {
+            record.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Aborted reply' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Replying...' })).toBeDisabled();
+
+      // A 401 elsewhere changes the auth context and aborts the in-flight reply.
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Triggers 401' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(screen.getByRole('heading', { name: 'GitHub sign-in required' })).toBeInTheDocument();
+      expect(replies[0]!.signal?.aborted).toBe(true);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Resume session' }));
+      await flushMicrotasks();
+
+      if (!screen.queryByLabelText('Write a reply')) {
+        fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      }
+      expect(screen.getByDisplayValue('Aborted reply')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Add reply' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      // The aborted request may have committed, so the retry reuses its key.
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).toBe(replies[0]!.key);
+    });
+
+    it('19. after a reply 422 idempotency_key_reused, refetches the review and sends the edited reply under a new key', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      let currentReview = makeReview(1, [base]);
+      const replies: WriteRecord[] = [];
+      const withReplies = (bodies: string[]) =>
+        makeReview(currentReview.revision + 1, [
+          {
+            ...base,
+            version: bodies.length + 1,
+            replies: bodies.map((body, index) => ({
+              id: `r${index + 1}`,
+              author: { kind: 'github' as const, github_user_id: 7, login: 'alice' },
+              body,
+              created_at: '2026-12-12T10:00:10Z',
+            })),
+          },
+        ]);
+      const fetchMock = installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          if (replies.length === 1) {
+            currentReview = withReplies(['First reply text']);
+            return jsonResponse(
+              { error: 'idempotency_key_reused', message: 'Idempotency-Key was already used for a different request' },
+              422,
+            );
+          }
+          currentReview = withReplies(['First reply text', record.body]);
+          return jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+      const getsBefore = reviewGets(fetchMock);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Edited reply' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(screen.getByText('Idempotency-Key was already used for a different request')).toBeInTheDocument();
+      expect(reviewGets(fetchMock)).toBeGreaterThan(getsBefore);
+      expect(screen.getByText('First reply text')).toBeInTheDocument();
+
+      if (!screen.queryByLabelText('Write a reply')) {
+        fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+      expect(screen.getByText('Edited reply')).toBeInTheDocument();
+    });
+
+    it('16. a cancelled reply draft gets a new key when reopened', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      const currentReview = makeReview(1, [base]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'First attempt' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(replies).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await flushMicrotasks();
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Second attempt' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+    });
+
+    it('20. a reply cancelled after a 5xx keeps its key when the same text is sent again', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      const currentReview = makeReview(1, [base]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Maybe saved' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(replies).toHaveLength(1);
+
+      // The 503 may have come after the reply committed, so the same text replays its key.
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await flushMicrotasks();
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Maybe saved' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+
+      expect(replies).toHaveLength(2);
+      expect(replies[1]!.key).toBeDefined();
+      expect(replies[1]!.key).toBe(replies[0]!.key);
+    });
+
+    it('21. an expiry timer for an older deadline does not end a longer cooldown that replaced it', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      const currentReview = makeReview(1, [base]);
+      let rereadRateLimited = true;
+      const pendingReply = deferred<Response>();
+      const pendingCreate = deferred<Response>();
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => rereadRateLimited,
+        onReply: () => pendingReply.promise,
+        onCreate: () => pendingCreate.promise,
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: 'Pending reply' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Pending create' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      // Read 429 with Retry-After: 5.
+      await triggerReadRateLimitAndRecover((value) => {
+        rereadRateLimited = value;
+      });
+      rereadRateLimited = false;
+      await act(async () => {
+        vi.advanceTimersByTime(4_900);
+      });
+
+      // A 30 s write 429 lands, and the 5 s timer fires before React re-renders and cancels it.
+      await act(async () => {
+        pendingReply.resolve(rateLimitResponse(30));
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        vi.advanceTimersByTime(200);
+      });
+      await flushMicrotasks();
+
+      // A shorter 429 must not replace the 30 s deadline the stale timer would have wiped.
+      await act(async () => {
+        pendingCreate.resolve(rateLimitResponse(1));
+      });
+      await flushMicrotasks();
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeDisabled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(25_000);
+      });
+      await flushMicrotasks();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+    });
+
+    it('22. a replayed create selects its own comment for Submit, not a newer unrelated one', async () => {
+      let currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const creates: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onCreate: (record) => {
+          creates.push(record);
+          if (creates.length === 1) {
+            // Committed, but the response is lost.
+            currentReview = makeReview(2, [
+              ...currentReview.review.comments,
+              makeComment({ id: 'c2', body: record.body }),
+            ]);
+            return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+          }
+          // The replay answers with the current document, where another tab added c3 meanwhile.
+          currentReview = makeReview(3, [
+            ...currentReview.review.comments,
+            makeComment({ id: 'c3', body: 'Other tab comment' }),
+          ]);
+          return jsonResponse(currentReview);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Replayed draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      // A refetch shows c2 before the user retries.
+      await act(async () => {
+        MockEventSource.instances.at(-1)!.emit('invalidate', { reason: 'review' });
+      });
+      await flushMicrotasks();
+      expect(screen.getByText('Replayed draft', { selector: 'p, div, span' })).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      expect(creates).toHaveLength(2);
+      expect(creates[1]!.key).toBe(creates[0]!.key);
+      const card = (text: string) => screen.getByText(text).closest('article')!;
+      expect(within(card('Replayed draft')).getByLabelText(/Include in Submit/i)).toBeChecked();
+      expect(within(card('Other tab comment')).getByLabelText(/Include in Submit/i)).not.toBeChecked();
+    });
+
+    async function sendReply(text: string) {
+      if (!screen.queryByLabelText('Write a reply')) {
+        fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+      }
+      fireEvent.change(screen.getByLabelText('Write a reply'), { target: { value: text } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+    }
+
+    async function cancelReply() {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await flushMicrotasks();
+    }
+
+    it('23. a 429 on the retry does not forget the key of an earlier attempt that may have committed', async () => {
+      const currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          if (replies.length === 2) return rateLimitResponse(1);
+          return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      await sendReply('Maybe saved');
+      fireEvent.click(screen.getByRole('button', { name: 'Add reply' }));
+      await flushMicrotasks();
+      expect(replies).toHaveLength(2);
+      await act(async () => {
+        vi.advanceTimersByTime(1_100);
+      });
+      await flushMicrotasks();
+
+      await cancelReply();
+      await sendReply('Maybe saved');
+
+      expect(replies).toHaveLength(3);
+      expect(replies[2]!.key).toBe(replies[0]!.key);
+    });
+
+    it('24. saving a different reply does not forget the key of an earlier unsettled one', async () => {
+      const base = makeComment({ id: 'c1', body: 'Existing comment' });
+      let currentReview = makeReview(1, [base]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          if (replies.length === 2) {
+            currentReview = makeReview(2, [{ ...base, version: 2 }]);
+            return jsonResponse(currentReview);
+          }
+          return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      await sendReply('First text');
+      await cancelReply();
+      await sendReply('Other text');
+      await sendReply('First text');
+
+      expect(replies).toHaveLength(3);
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+      expect(replies[2]!.key).toBe(replies[0]!.key);
+    });
+
+    function unavailable() {
+      return jsonResponse({ error: 'github_unavailable', message: 'GitHub is unavailable' }, 503);
+    }
+
+    it('25. editing an unsettled reply sends the new text under a new key and keeps the old one', async () => {
+      const currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          return unavailable();
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      await sendReply('Text A');
+      await sendReply('Text B');
+      await sendReply('Text A');
+
+      expect(replies).toHaveLength(3);
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+      expect(replies[2]!.key).toBe(replies[0]!.key);
+    });
+
+    it('26. a second unsettled reply does not replace the key of the first', async () => {
+      const currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const replies: WriteRecord[] = [];
+      installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: (record) => {
+          replies.push(record);
+          return unavailable();
+        },
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      await sendReply('Text A');
+      await cancelReply();
+      await sendReply('Text B');
+      await cancelReply();
+      await sendReply('Text A');
+      await cancelReply();
+      await sendReply('Text B');
+
+      expect(replies.map((r) => r.key)).toEqual([
+        replies[0]!.key,
+        replies[1]!.key,
+        replies[0]!.key,
+        replies[1]!.key,
+      ]);
+      expect(replies[1]!.key).not.toBe(replies[0]!.key);
+    });
+
+    it('27. a 422 during a write cooldown refetches the review once the cooldown ends', async () => {
+      const currentReview = makeReview(1, [makeComment({ id: 'c1', body: 'Existing comment' })]);
+      const pendingReply = deferred<Response>();
+      const fetchMock = installFetch({
+        currentReview: () => currentReview,
+        rereadRateLimited: () => false,
+        onReply: () => pendingReply.promise,
+        onCreate: () => rateLimitResponse(5),
+      });
+
+      render(<App />);
+      await flushMicrotasks();
+
+      await sendReply('In flight');
+      fireEvent.click(screen.getByRole('button', { name: 'Comment on file' }));
+      fireEvent.change(screen.getByLabelText('File comment on edit.txt'), { target: { value: 'Limited' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      await act(async () => {
+        pendingReply.resolve(
+          jsonResponse({ error: 'idempotency_key_reused', message: 'Idempotency-Key was already used' }, 422),
+        );
+      });
+      await flushMicrotasks();
+      const getsDuringCooldown = reviewGets(fetchMock);
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_100);
+      });
+      await flushMicrotasks();
+      expect(reviewGets(fetchMock)).toBeGreaterThan(getsDuringCooldown);
+    });
   });
 });
 

@@ -15,7 +15,7 @@ import type {
   Snapshot,
   ViewedVersion,
 } from './types.ts';
-import { ReviewApiClient, isApiError, type ApiError } from './lib/api.ts';
+import { ReviewApiClient, isApiError, newIdempotencyKey, type ApiError } from './lib/api.ts';
 import {
   createCooldownSchedule,
   DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
@@ -63,6 +63,40 @@ interface RateLimitCooldownState {
   actorId: number | null;
 }
 
+/** Keeps only the idempotency keys whose draft still exists. */
+function retainDraftKeys(
+  keys: Record<string, Record<string, string>>,
+  drafts: Record<string, Record<string, string>>,
+): Record<string, Record<string, string>> {
+  const next: Record<string, Record<string, string>> = {};
+  for (const [scope, bucket] of Object.entries(keys)) {
+    const draftBucket = drafts[scope];
+    if (!draftBucket) continue;
+    for (const [draftKey, key] of Object.entries(bucket)) {
+      if (draftKey in draftBucket) {
+        next[scope] = { ...next[scope], [draftKey]: key };
+      }
+    }
+  }
+  return next;
+}
+
+/**
+ * Whether a failed write may still have been applied: no response (abort, network) or a 5xx.
+ * A 4xx is the server refusing the request before it committed anything.
+ */
+function writeMayHaveCommitted(error: unknown): boolean {
+  return !isApiError(error) || error.status >= 500;
+}
+
+interface UnsettledAttempt {
+  key: string;
+  body: string;
+}
+
+/** Unsettled attempts kept per draft; the oldest give way first. */
+const UNSETTLED_PER_DRAFT = 8;
+
 function combineSignals(
   primary: AbortSignal,
   secondary?: AbortSignal,
@@ -100,6 +134,9 @@ export function App() {
   const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
   const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
   const [rateLimitCooldown, setRateLimitCooldown] = useState<RateLimitCooldownState | null>(null);
+  // Bumped when a blocking cooldown ends (expiry or clear) so the file batch skipped
+  // during it runs for the comparison already on screen.
+  const [cooldownReleaseNonce, setCooldownReleaseNonce] = useState(0);
   const [preservedActorId, setPreservedActorId] = useState<number | null>(null);
 
   const [locationUrl, setLocationUrl] = useState(() => ({
@@ -196,12 +233,34 @@ export function App() {
   const contextEpochRef = useRef(0);
   const authCheckSeqRef = useRef(0);
   const epochControllerRef = useRef<AbortController>(new AbortController());
+  // Comment/reply writes have their own fence. A read 429 or a comparison reload must not abort
+  // a write the server may already have committed; auth loss, account switch, CSRF rejection,
+  // route changes and logout still do (they bump both fences).
+  const writeEpochRef = useRef(0);
+  const writeControllerRef = useRef<AbortController>(new AbortController());
+  // scope -> draft key -> Idempotency-Key, kept while the draft exists so retrying the same
+  // draft reuses its key and a new draft gets a new one.
+  const idempotencyKeysRef = useRef<Record<string, Record<string, string>>>({});
+  // scope -> draft key -> key and text of a write whose outcome the client never saw (aborted,
+  // network failure, 5xx): it may have committed. Kept after the draft is discarded, so typing
+  // the same text into a reopened composer replays that key instead of posting a duplicate.
+  const unsettledKeysRef = useRef<Record<string, Record<string, UnsettledAttempt[]>>>({});
+  // Bumped by clearAllDrafts, so a write sent before a scrub can't store the old actor's text.
+  const draftsGenerationRef = useRef(0);
   const refetchInFlightEpochRef = useRef<number | null>(null);
   const refetchQueuedEpochRef = useRef<number | null>(null);
   const lastRefetchFailedRef = useRef<boolean>(false);
   const viewedQueueRef = useRef<Promise<void>>(Promise.resolve());
   const viewedOpSeqRef = useRef<Record<string, number>>({});
   const rateLimitUntilRef = useRef<number>(0);
+  // Latest create/reply request per busy key; only that request clears the busy flag.
+  const writeBusyTokenRef = useRef<Record<string, object>>({});
+  // Bumped whenever a cooldown starts. A request that succeeds may only clear the
+  // cooldown when no new one started while it was in flight; comparing deadlines
+  // doesn't work because the expiry timer resets rateLimitUntilRef to 0.
+  const rateLimitSeqRef = useRef<number>(0);
+  // Mode of the cooldown card on screen, kept after expiry until something clears it.
+  const rateLimitModeRef = useRef<RateLimitMode | null>(null);
 
   const isRateLimitCooldownActive = useCallback(() => {
     const until = rateLimitUntilRef.current;
@@ -209,9 +268,40 @@ export function App() {
   }, []);
 
   const clearRateLimitCooldown = useCallback(() => {
+    if (rateLimitUntilRef.current !== 0) {
+      setCooldownReleaseNonce((n) => n + 1);
+    }
     rateLimitUntilRef.current = 0;
+    rateLimitModeRef.current = null;
     setRateLimitCooldown(null);
   }, []);
+
+  /** Clear the cooldown only if none started since `seq` was read from rateLimitSeqRef. */
+  const clearRateLimitCooldownSince = useCallback(
+    (seq: number) => {
+      if (rateLimitSeqRef.current === seq) {
+        clearRateLimitCooldown();
+      }
+    },
+    [clearRateLimitCooldown],
+  );
+
+  /**
+   * After a successful reload: clear the cooldown, or, when a write 429 arrived during
+   * the reload, keep its deadline but stop treating it as a read cooldown since the
+   * protected payloads are back.
+   */
+  const settleCooldownAfterReload = useCallback(
+    (seq: number) => {
+      if (rateLimitSeqRef.current === seq) {
+        clearRateLimitCooldown();
+      } else if (rateLimitModeRef.current === 'read') {
+        rateLimitModeRef.current = 'mutation';
+        setRateLimitCooldown((prev) => (prev ? { ...prev, mode: 'mutation' } : prev));
+      }
+    },
+    [clearRateLimitCooldown],
+  );
 
   const updateSession = useCallback((nextSession: SessionInfo | null) => {
     sessionRef.current = nextSession;
@@ -234,7 +324,7 @@ export function App() {
     fileContentsRef.current = fileContents;
   }, [fileContents]);
 
-  const bumpContextEpoch = useCallback(() => {
+  const bumpReadEpoch = useCallback(() => {
     fileAbortRef.current?.abort();
     fileAbortRef.current = null;
     epochControllerRef.current.abort();
@@ -249,9 +339,87 @@ export function App() {
     };
   }, []);
 
+  const bumpContextEpoch = useCallback(() => {
+    writeControllerRef.current.abort();
+    writeControllerRef.current = new AbortController();
+    writeEpochRef.current += 1;
+    return bumpReadEpoch();
+  }, [bumpReadEpoch]);
+
   const isCurrentEpoch = useCallback((epoch: number, signal?: AbortSignal) => {
     return contextEpochRef.current === epoch && !signal?.aborted;
   }, []);
+
+  const isCurrentWriteEpoch = useCallback((epoch: number, signal: AbortSignal) => {
+    return writeEpochRef.current === epoch && !signal.aborted;
+  }, []);
+
+  const setUnsettledAttempts = useCallback(
+    (scope: string, draftKey: string, attempts: UnsettledAttempt[]) => {
+      const nextBucket = { ...unsettledKeysRef.current[scope] };
+      if (attempts.length === 0) {
+        delete nextBucket[draftKey];
+      } else {
+        nextBucket[draftKey] = attempts;
+      }
+      unsettledKeysRef.current = { ...unsettledKeysRef.current, [scope]: nextBucket };
+    },
+    [],
+  );
+
+  /** Forgets the unsettled attempt made under `key`, whose outcome the server confirmed. */
+  const forgetUnsettledKey = useCallback(
+    (scope: string, draftKey: string, key: string) => {
+      const attempts = unsettledKeysRef.current[scope]?.[draftKey] ?? [];
+      if (!attempts.some((a) => a.key === key)) return;
+      setUnsettledAttempts(scope, draftKey, attempts.filter((a) => a.key !== key));
+    },
+    [setUnsettledAttempts],
+  );
+
+  const draftIdempotencyKey = useCallback((scope: string, draftKey: string, body: string) => {
+    const attempts = unsettledKeysRef.current[scope]?.[draftKey] ?? [];
+    const existing = idempotencyKeysRef.current[scope]?.[draftKey];
+    // Text that may already have committed replays its own key. Otherwise keep the draft's key,
+    // unless that key belongs to an attempt with other text: reusing it would get a 422.
+    const key =
+      attempts.find((a) => a.body === body)?.key ??
+      (existing && !attempts.some((a) => a.key === existing) ? existing : newIdempotencyKey());
+    if (key === existing) return key;
+    idempotencyKeysRef.current = {
+      ...idempotencyKeysRef.current,
+      [scope]: { ...idempotencyKeysRef.current[scope], [draftKey]: key },
+    };
+    return key;
+  }, []);
+
+  /**
+   * Releases the draft's key once the server answered for it. `committedKey` is forgotten as an
+   * unsettled attempt; a 422 passes null, since the attempt it collided with stays unconfirmed.
+   */
+  const dropIdempotencyKey = useCallback((scope: string, draftKey: string, committedKey: string | null) => {
+    if (committedKey !== null) forgetUnsettledKey(scope, draftKey, committedKey);
+    const bucket = idempotencyKeysRef.current[scope];
+    if (!bucket || !(draftKey in bucket)) return;
+    const nextBucket = { ...bucket };
+    delete nextBucket[draftKey];
+    idempotencyKeysRef.current = { ...idempotencyKeysRef.current, [scope]: nextBucket };
+  }, [forgetUnsettledKey]);
+
+  /**
+   * Remembers a write that may have committed under `key`. Only a server answer for that same
+   * key clears it: a later 4xx (such as a 429) proves nothing about the earlier attempt.
+   */
+  const rememberUnsettledKey = useCallback(
+    (scope: string, draftKey: string, key: string, body: string, draftsGeneration: number) => {
+      if (draftsGeneration !== draftsGenerationRef.current) return;
+      const others = (unsettledKeysRef.current[scope]?.[draftKey] ?? []).filter(
+        (a) => a.key !== key && a.body !== body,
+      );
+      setUnsettledAttempts(scope, draftKey, [...others, { key, body }].slice(-UNSETTLED_PER_DRAFT));
+    },
+    [setUnsettledAttempts],
+  );
 
   const clearProtectedPayloads = useCallback(() => {
     setComparison(null);
@@ -273,10 +441,12 @@ export function App() {
     setActiveFileKey(null);
     setSidebarOpen(false);
     setAccessDenied(null);
-    setCreateBusyKeys({});
+    // Create and reply busy flags are cleared by their own request when it settles
+    // (see writeBusyTokenRef). A read 429 lets those writes finish, and clearing the
+    // flag here would let the draft be cancelled (dropping its idempotency key) and
+    // resent while the first request is still in flight.
     setEditBusyIds({});
     setDeleteBusyIds({});
-    setReplyBusyIds({});
     setCompleteBusyIds({});
     setLiveState('offline');
     initializedGenRef.current = null;
@@ -300,6 +470,8 @@ export function App() {
     ) => {
       const next = updater(scopedDraftsRef.current);
       scopedDraftsRef.current = next;
+      // A discarded draft's key must not leak into a new draft that reuses its draft key.
+      idempotencyKeysRef.current = retainDraftKeys(idempotencyKeysRef.current, next);
       setScopedDrafts(next);
     },
     [],
@@ -322,6 +494,9 @@ export function App() {
     preservedActorIdRef.current = null;
     setPreservedActorId(null);
     scopedDraftsRef.current = {};
+    idempotencyKeysRef.current = {};
+    unsettledKeysRef.current = {};
+    draftsGenerationRef.current += 1;
     setScopedDrafts({});
     setScopedOpenFileComposers({});
     setScopedLineComposers({});
@@ -351,7 +526,11 @@ export function App() {
       return;
     }
     return scheduleCooldownExpiry(cooldownUntilMs, () => {
+      // A newer 429 may have moved the deadline before this render's cleanup cancelled the
+      // timer; only the timer for the current deadline may end the cooldown.
+      if (rateLimitUntilRef.current !== cooldownUntilMs) return;
       rateLimitUntilRef.current = 0;
+      setCooldownReleaseNonce((n) => n + 1);
       setRateLimitCooldown((prev) =>
         prev && prev.untilMs === cooldownUntilMs ? { ...prev, elapsed: true } : prev,
       );
@@ -395,6 +574,8 @@ export function App() {
                 error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
               );
               rateLimitUntilRef.current = schedule.untilMs;
+              rateLimitSeqRef.current += 1;
+              rateLimitModeRef.current = 'session';
               setRateLimitCooldown({
                 mode: 'session',
                 code: error.code,
@@ -568,19 +749,40 @@ export function App() {
 
   const applyRateLimitCooldown = useCallback(
     (error: ApiError, mode: RateLimitMode) => {
-      const schedule = createCooldownSchedule(
+      const fresh = createCooldownSchedule(
         error.retryAfterSeconds ?? DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
       );
+      // A write 429 arriving while the read-429 card is up must not replace it: the
+      // protected payloads are gone and only that card offers Retry. Keep the later
+      // of the two deadlines so neither Retry-After is cut short.
+      const keepRead = mode !== 'read' && rateLimitModeRef.current === 'read';
+      const effectiveMode: RateLimitMode = keepRead ? 'read' : mode;
+      const schedule =
+        isRateLimitCooldownActive() && rateLimitUntilRef.current > fresh.untilMs
+          ? {
+              untilMs: rateLimitUntilRef.current,
+              retryAfterSeconds:
+                rateLimitUntilRef.current === Number.POSITIVE_INFINITY
+                  ? fresh.retryAfterSeconds
+                  : Math.max(
+                      fresh.retryAfterSeconds,
+                      Math.ceil((rateLimitUntilRef.current - Date.now()) / 1000),
+                    ),
+            }
+          : fresh;
       rateLimitUntilRef.current = schedule.untilMs;
+      rateLimitSeqRef.current += 1;
+      rateLimitModeRef.current = effectiveMode;
       if (mode === 'read') {
-        bumpContextEpoch();
+        // Reads only: an in-flight comment/reply may already be committed, so let it finish.
+        bumpReadEpoch();
         clearProtectedPayloads();
       } else if (mode === 'file') {
         fileAbortRef.current?.abort();
         fileAbortRef.current = null;
       }
       setRateLimitCooldown({
-        mode,
+        mode: effectiveMode,
         code: error.code,
         message: error.message,
         retryAfterSeconds: schedule.retryAfterSeconds,
@@ -590,7 +792,7 @@ export function App() {
           sessionRef.current?.actor.github_user_id ?? preservedActorIdRef.current ?? null,
       });
     },
-    [bumpContextEpoch, clearProtectedPayloads],
+    [bumpReadEpoch, clearProtectedPayloads, isRateLimitCooldownActive],
   );
 
   const handleUnauthorized = useCallback(
@@ -758,7 +960,10 @@ export function App() {
       }
 
       const capturedActorId = activeSession.actor.github_user_id;
-      const { epoch: capturedEpoch, signal: epochSignal } = bumpContextEpoch();
+      // Success clears the cooldown only if no write 429 arrived during the reload.
+      const capturedCooldownSeq = rateLimitSeqRef.current;
+      // A reload (including the explicit retry after a read 429) replaces reads, not writes.
+      const { epoch: capturedEpoch, signal: epochSignal } = bumpReadEpoch();
       clearProtectedPayloads();
       const requestScope = { csrfToken: activeSession.csrf_token, signal: epochSignal };
       setCompareLoading(true);
@@ -800,7 +1005,7 @@ export function App() {
           if (viewed.viewed.github_user_id === capturedActorId) {
             applyViewedState(viewed, verified.target);
           }
-          clearRateLimitCooldown();
+          settleCooldownAfterReload(capturedCooldownSeq);
           return;
         }
 
@@ -824,7 +1029,7 @@ export function App() {
             applyViewedState(viewed, result.target);
           }
         }
-        clearRateLimitCooldown();
+        settleCooldownAfterReload(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'read');
@@ -871,7 +1076,7 @@ export function App() {
               if (viewed.viewed.github_user_id === capturedActorId) {
                 applyViewedState(viewed, fallbackTarget);
               }
-              clearRateLimitCooldown();
+              settleCooldownAfterReload(capturedCooldownSeq);
             } catch (innerError) {
               if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
               if (
@@ -894,9 +1099,9 @@ export function App() {
     },
     [
       client,
-      bumpContextEpoch,
+      bumpReadEpoch,
       clearProtectedPayloads,
-      clearRateLimitCooldown,
+      settleCooldownAfterReload,
       isRateLimitCooldownActive,
       isCurrentEpoch,
       handleApiFailure,
@@ -943,6 +1148,7 @@ export function App() {
   const fetchSingleFile = useCallback(
     async (snapshot: Snapshot, file: FileEntry, callerSignal?: AbortSignal) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (!client || !activeSession || isRateLimitCooldownActive()) return;
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
@@ -964,7 +1170,7 @@ export function App() {
         });
         if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
         setFileContents((prev) => ({ ...prev, [key]: content }));
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         isRateLimitedError = isApiError(error) && error.status === 429;
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -996,7 +1202,7 @@ export function App() {
         }
       }
     },
-    [client, isCurrentEpoch, handleApiFailure, isRateLimitCooldownActive, clearRateLimitCooldown],
+    [client, isCurrentEpoch, handleApiFailure, isRateLimitCooldownActive, clearRateLimitCooldownSince],
   );
 
   // Bounded concurrent fetch for visible/uncollapsed files in the loaded comparison
@@ -1008,6 +1214,8 @@ export function App() {
     const queue = comparison.files.filter((file) => {
       const key = fileKey(file);
       if (fileContents[key]) return false;
+      // A file that failed (including a 429) waits for its own explicit Retry.
+      if (fileErrors[key]) return false;
       const match = matchViewedForFile(
         viewedVersion?.viewed ?? null,
         comparison.snapshot,
@@ -1032,9 +1240,10 @@ export function App() {
         fileAbortRef.current = null;
       }
     };
-    // Intentionally run when comparison snapshot/files change
+    // Intentionally run when comparison snapshot/files change, and again when a
+    // cooldown that skipped the batch ends (already loaded files are filtered out).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comparison, client, session]);
+  }, [comparison, client, session, cooldownReleaseNonce]);
 
   const refetchReviewAndViewed = useCallback(
     async (overrides?: {
@@ -1045,6 +1254,7 @@ export function App() {
       actorId?: number;
     }) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       const activeTarget = overrides?.target ?? target;
       const activeGen = overrides?.generation ?? generation;
       const activeActorId = overrides?.actorId ?? activeSession?.actor.github_user_id;
@@ -1101,7 +1311,7 @@ export function App() {
           lastRefetchFailedRef.current = false;
           applyReviewState(nextReview, activeActorId);
           applyViewedState(nextViewed, activeTarget);
-          clearRateLimitCooldown();
+          clearRateLimitCooldownSince(capturedCooldownSeq);
         } while (
           refetchQueuedEpochRef.current === capturedEpoch &&
           isCurrentEpoch(capturedEpoch, epochSignal)
@@ -1125,12 +1335,55 @@ export function App() {
       generation,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
       applyViewedState,
     ],
   );
+
+  // A refetch refetchShownReview couldn't run during a cooldown; runs when the cooldown ends.
+  const pendingShownRefetchRef = useRef<{ target: ReviewTarget; actorId: number } | null>(null);
+  /**
+   * Refetch review state after a write when the review it targeted is still on screen.
+   * Writes outlive read epochs, so this uses the current read epoch rather than the one
+   * captured when the write started: after a Retry reload that captured epoch is stale.
+   */
+  const refetchShownReview = useCallback(
+    (writeTarget: ReviewTarget, actorId: number | null) => {
+      if (actorId !== null && isRateLimitCooldownActive()) {
+        pendingShownRefetchRef.current = { target: writeTarget, actorId };
+        return;
+      }
+      const shownTarget = reviewTargetRef.current;
+      const shownGeneration = reviewGenRef.current;
+      if (
+        actorId === null ||
+        shownTarget === null ||
+        shownGeneration === null ||
+        !isSameReviewTarget(shownTarget, writeTarget)
+      ) {
+        return;
+      }
+      void refetchReviewAndViewed({
+        epoch: contextEpochRef.current,
+        signal: epochControllerRef.current.signal,
+        target: shownTarget,
+        generation: shownGeneration,
+        actorId,
+      });
+    },
+    [refetchReviewAndViewed, isRateLimitCooldownActive],
+  );
+
+  useEffect(() => {
+    const pending = pendingShownRefetchRef.current;
+    if (!pending || isRateLimitCooldownActive()) return;
+    pendingShownRefetchRef.current = null;
+    // Only for the actor that wrote; the shown target and generation are checked inside.
+    if (sessionRef.current?.actor.github_user_id !== pending.actorId) return;
+    refetchShownReview(pending.target, pending.actorId);
+  }, [cooldownReleaseNonce, isRateLimitCooldownActive, refetchShownReview]);
 
   // Authenticated SSE invalidation stream with reconnect & tab-resume authoritative reread
   const hasRateLimitCooldown = rateLimitCooldown !== null;
@@ -1542,11 +1795,25 @@ export function App() {
       }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
+      const capturedWriteEpoch = writeEpochRef.current;
+      const writeSignal = writeControllerRef.current.signal;
       const capturedTarget = target;
       const capturedScope = compareScopeKey;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       const body = scopedDraftsRef.current[capturedScope]?.[draftKey] ?? '';
       if (!body.trim()) return;
+      const idempotencyKey = draftIdempotencyKey(capturedScope, draftKey, body);
+      const capturedDraftsGeneration = draftsGenerationRef.current;
+      const writeIsCurrent = () => isCurrentWriteEpoch(capturedWriteEpoch, writeSignal);
+      // A read 429 or reload may have replaced the review view while this write was in flight.
+      const reviewIsCurrent = () =>
+        isCurrentEpoch(capturedEpoch, epochSignal) ||
+        (reviewTargetRef.current !== null &&
+          isSameReviewTarget(reviewTargetRef.current, capturedTarget) &&
+          reviewGenRef.current === generation);
 
+      const busyToken = {};
+      writeBusyTokenRef.current[`create:${draftKey}`] = busyToken;
       setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: true }));
       setScopedCreateErrors((prev) => {
         const scopeBucket = prev[capturedScope];
@@ -1566,34 +1833,44 @@ export function App() {
             file,
             lines,
           },
-          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+          { csrfToken: activeSession.csrf_token, signal: writeSignal },
+          idempotencyKey,
         );
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!writeIsCurrent()) {
+          // Committed, but nothing below runs: keep the key in case the draft is retyped.
+          rememberUnsettledKey(capturedScope, draftKey, idempotencyKey, body, capturedDraftsGeneration);
+          return;
+        }
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+        // The server holds this draft now; any further text is a new comment with a new key.
+        dropIdempotencyKey(capturedScope, draftKey, idempotencyKey);
 
-        const createdCandidates = nextReview.review.comments.filter(
-          (c) => !beforeIds.has(c.id) && isOwnComment(c, activeSession.actor),
-        );
+        const matchesDraft = (c: ReviewComment) =>
+          isOwnComment(c, activeSession.actor) &&
+          c.body === body &&
+          c.anchor.file.old_path === file.old_path &&
+          c.anchor.file.new_path === file.new_path &&
+          (lines === null
+            ? c.anchor.quote === null
+            : c.anchor.quote?.side === lines.side &&
+              c.anchor.quote?.start === lines.start &&
+              c.anchor.quote?.end === lines.end);
+        // Prefer a comment new to this client. A replayed key answers with a comment a refetch
+        // may already have shown, so fall back to any matching one, never to an unrelated
+        // comment that merely appeared since.
         const created =
-          createdCandidates.findLast(
-            (c) =>
-              c.body === body &&
-              c.anchor.file.old_path === file.old_path &&
-              c.anchor.file.new_path === file.new_path &&
-              (lines === null
-                ? c.anchor.quote === null
-                : c.anchor.quote?.side === lines.side &&
-                  c.anchor.quote?.start === lines.start &&
-                  c.anchor.quote?.end === lines.end),
-          ) ?? createdCandidates.at(-1);
-        applyReviewState(nextReview, activeSession.actor.github_user_id);
-        setSelectedSubmitIds((prev) => {
-          const next = new Set(prev);
-          if (created) {
-            next.add(created.id);
-          }
-          return next;
-        });
+          nextReview.review.comments.findLast((c) => !beforeIds.has(c.id) && matchesDraft(c)) ??
+          nextReview.review.comments.findLast(matchesDraft);
+        if (reviewIsCurrent()) {
+          applyReviewState(nextReview, activeSession.actor.github_user_id);
+          setSelectedSubmitIds((prev) => {
+            const next = new Set(prev);
+            if (created) {
+              next.add(created.id);
+            }
+            return next;
+          });
+        }
         const latestDraft = scopedDraftsRef.current[capturedScope]?.[draftKey];
         const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
         if (!hasNewerDraft) {
@@ -1630,12 +1907,24 @@ export function App() {
             });
           }
         }
-        setSubmitConflict(null);
-        clearRateLimitCooldown();
+        if (reviewIsCurrent()) {
+          setSubmitConflict(null);
+        }
+        // Never clear a cooldown that started while this write was in flight.
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (writeMayHaveCommitted(error)) {
+          rememberUnsettledKey(capturedScope, draftKey, idempotencyKey, body, capturedDraftsGeneration);
+        }
+        if (!writeIsCurrent()) return;
         const formatted = handleApiFailure(error, 'mutation');
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!writeIsCurrent()) return;
+        if (isApiError(error) && error.code === 'idempotency_key_reused') {
+          // The earlier text was saved; posting this edited text again is a new comment.
+          dropIdempotencyKey(capturedScope, draftKey, null);
+          // Show the saved comment so the user can see it before posting again.
+          refetchShownReview(capturedTarget, sessionRef.current?.actor.github_user_id ?? null);
+        }
         setScopedCreateErrors((prev) => ({
           ...prev,
           [capturedScope]: {
@@ -1643,11 +1932,17 @@ export function App() {
             [draftKey]: formatted,
           },
         }));
-        if (isApiError(error) && (error.status === 409 || error.status === 410)) {
+        if (
+          isApiError(error) &&
+          (error.status === 409 || error.status === 410) &&
+          reviewIsCurrent()
+        ) {
           setCompareError(formatted);
         }
       } finally {
-        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+        // Cleared even after a context change, which aborts this request.
+        if (writeBusyTokenRef.current[`create:${draftKey}`] === busyToken) {
+          delete writeBusyTokenRef.current[`create:${draftKey}`];
           setCreateBusyKeys((prev) => ({ ...prev, [draftKey]: false }));
         }
       }
@@ -1659,11 +1954,16 @@ export function App() {
       generation,
       compareScopeKey,
       updateScopedDrafts,
+      draftIdempotencyKey,
+      dropIdempotencyKey,
+      rememberUnsettledKey,
+      isCurrentWriteEpoch,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
+      refetchShownReview,
     ],
   );
 
@@ -1715,6 +2015,7 @@ export function App() {
   const handleSaveEdit = useCallback(
     async (comment: ReviewComment) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (
         !client ||
         !activeSession ||
@@ -1803,7 +2104,7 @@ export function App() {
           });
         }
         setSubmitConflict(null);
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'mutation');
@@ -1839,7 +2140,7 @@ export function App() {
       updateScopedEditBaselines,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -1921,6 +2222,7 @@ export function App() {
   const handleDeleteComment = useCallback(
     async (comment: ReviewComment, expectedContentVersion?: number) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (
         !client ||
         !activeSession ||
@@ -1961,7 +2263,7 @@ export function App() {
 
         applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'mutation');
@@ -1995,7 +2297,7 @@ export function App() {
       reviewScopeKey,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -2039,13 +2341,26 @@ export function App() {
       }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
+      const capturedWriteEpoch = writeEpochRef.current;
+      const writeSignal = writeControllerRef.current.signal;
       const capturedTarget = target;
       const capturedActorId = activeSession.actor.github_user_id;
       const capturedScope = reviewScopeKey;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       const key = `reply:${comment.id}`;
       const body = scopedDraftsRef.current[capturedScope]?.[key] ?? '';
       if (!body.trim()) return;
+      const idempotencyKey = draftIdempotencyKey(capturedScope, key, body);
+      const capturedDraftsGeneration = draftsGenerationRef.current;
+      const writeIsCurrent = () => isCurrentWriteEpoch(capturedWriteEpoch, writeSignal);
+      const reviewIsCurrent = () =>
+        isCurrentEpoch(capturedEpoch, epochSignal) ||
+        (reviewTargetRef.current !== null &&
+          isSameReviewTarget(reviewTargetRef.current, capturedTarget) &&
+          reviewGenRef.current === generation);
 
+      const busyToken = {};
+      writeBusyTokenRef.current[key] = busyToken;
       setReplyBusyIds((prev) => ({ ...prev, [comment.id]: true }));
       setScopedReplyErrors((prev) => {
         const bucket = prev[capturedScope];
@@ -2063,12 +2378,19 @@ export function App() {
             version: comment.version,
             body,
           },
-          { csrfToken: activeSession.csrf_token, signal: epochSignal },
+          { csrfToken: activeSession.csrf_token, signal: writeSignal },
+          idempotencyKey,
         );
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!writeIsCurrent()) {
+          rememberUnsettledKey(capturedScope, key, idempotencyKey, body, capturedDraftsGeneration);
+          return;
+        }
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
+        dropIdempotencyKey(capturedScope, key, idempotencyKey);
 
-        applyReviewState(nextReview, capturedActorId);
+        if (reviewIsCurrent()) {
+          applyReviewState(nextReview, capturedActorId);
+        }
         const latestDraft = scopedDraftsRef.current[capturedScope]?.[key];
         const hasNewerDraft = latestDraft !== undefined && latestDraft !== body;
         if (!hasNewerDraft) {
@@ -2087,11 +2409,18 @@ export function App() {
             return { ...prev, [capturedScope]: nextBucket };
           });
         }
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (writeMayHaveCommitted(error)) {
+          rememberUnsettledKey(capturedScope, key, idempotencyKey, body, capturedDraftsGeneration);
+        }
+        if (!writeIsCurrent()) return;
         const formatted = handleApiFailure(error, 'mutation');
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!writeIsCurrent()) return;
+        if (isApiError(error) && error.code === 'idempotency_key_reused') {
+          dropIdempotencyKey(capturedScope, key, null);
+          refetchShownReview(capturedTarget, capturedActorId);
+        }
         setScopedReplyErrors((prev) => ({
           ...prev,
           [capturedScope]: {
@@ -2100,16 +2429,11 @@ export function App() {
           },
         }));
         if (isApiError(error) && error.status === 409) {
-          void refetchReviewAndViewed({
-            epoch: capturedEpoch,
-            signal: epochSignal,
-            target: capturedTarget,
-            generation,
-            actorId: capturedActorId,
-          });
+          refetchShownReview(capturedTarget, capturedActorId);
         }
       } finally {
-        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+        if (writeBusyTokenRef.current[key] === busyToken) {
+          delete writeBusyTokenRef.current[key];
           setReplyBusyIds((prev) => ({ ...prev, [comment.id]: false }));
         }
       }
@@ -2120,12 +2444,16 @@ export function App() {
       generation,
       reviewScopeKey,
       updateScopedDrafts,
+      draftIdempotencyKey,
+      dropIdempotencyKey,
+      rememberUnsettledKey,
+      isCurrentWriteEpoch,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
-      refetchReviewAndViewed,
+      refetchShownReview,
     ],
   );
 
@@ -2162,6 +2490,7 @@ export function App() {
   const handleToggleComplete = useCallback(
     async (comment: ReviewComment) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (
         !client ||
         !activeSession ||
@@ -2201,7 +2530,7 @@ export function App() {
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
         applyReviewState(nextReview, capturedActorId);
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'mutation');
@@ -2235,7 +2564,7 @@ export function App() {
       reviewScopeKey,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
       refetchReviewAndViewed,
@@ -2245,6 +2574,7 @@ export function App() {
   const handleSubmitReview = useCallback(
     async (confirmConflictRevision?: number) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (!client || !activeSession || !target || !reviewVersion || isRateLimitCooldownActive()) {
         return;
       }
@@ -2276,7 +2606,7 @@ export function App() {
 
         applyReviewState(nextReview, capturedActorId);
         setSubmitConflict(null);
-        clearRateLimitCooldown();
+        clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'mutation');
@@ -2315,7 +2645,7 @@ export function App() {
       selectedSubmitIds,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
     ],
@@ -2324,6 +2654,7 @@ export function App() {
   const updateViewedState = useCallback(
     async (file: FileEntry, viewed: boolean, collapsed: boolean) => {
       const activeSession = sessionRef.current;
+      const capturedCooldownSeq = rateLimitSeqRef.current;
       if (
         !client ||
         !activeSession ||
@@ -2375,7 +2706,7 @@ export function App() {
             if (nextViewed.viewed.github_user_id !== capturedActorId) return;
 
             applyViewedState(nextViewed, capturedTarget);
-            clearRateLimitCooldown();
+            clearRateLimitCooldownSince(capturedCooldownSeq);
             if (!collapsed && !fileContentsRef.current[key]) {
               void fetchSingleFile(capturedSnapshot, file);
             }
@@ -2431,7 +2762,7 @@ export function App() {
       generation,
       isCurrentEpoch,
       isRateLimitCooldownActive,
-      clearRateLimitCooldown,
+      clearRateLimitCooldownSince,
       applyViewedState,
       fetchSingleFile,
       handleApiFailure,
