@@ -1,7 +1,9 @@
 //! Runtime persistence adapter for in-memory session state.
 
 mod append_status;
+mod compaction;
 pub(crate) use append_status::AppendStatus;
+pub use compaction::CompactionFence;
 
 use super::{Config, GlobalConfig};
 use crate::nats_session_metadata::{
@@ -25,7 +27,7 @@ pub trait SessionAppendSink: Send + Sync + Any {
     fn append_compaction_marker(
         &self,
         entry: &SessionLogEntry,
-        _expected_tail: u64,
+        _fence: &CompactionFence,
     ) -> Result<u64> {
         self.append(entry)
     }

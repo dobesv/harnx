@@ -304,8 +304,23 @@ fn holds_call(entry: &SessionLogEntry, id: &str) -> bool {
 }
 
 const INJECTED_PROMPT: &str = "queued-after-compact-call";
+const UNREAD_PROMPT: &str = "unread-after-injection";
 
-fn inject_prompt_after_compact(log: NatsSessionLog) -> harnx_runtime::agent_loop::OnToolRoundFn {
+async fn append_prompt(log: &NatsSessionLog, id: &str, content: MessageContent) -> Result<u64> {
+    log.append_event_async(&SessionLogEntry::Message {
+        id: Some(id.into()),
+        role: MessageRole::User,
+        content,
+        timestamp: None,
+        fence_token: None,
+    })
+    .await
+}
+
+fn inject_prompt_after_compact(
+    log: NatsSessionLog,
+    append_unread: bool,
+) -> harnx_runtime::agent_loop::OnToolRoundFn {
     Arc::new(move |input, results| {
         let log = log.clone();
         Box::pin(async move {
@@ -314,19 +329,22 @@ fn inject_prompt_after_compact(log: NatsSessionLog) -> harnx_runtime::agent_loop
                 .any(|result| result.call.id.as_deref() == Some("compact-1"))
             {
                 let content = MessageContent::Text("One more thing to time".into());
-                let seq = log
-                    .append_event_async(&SessionLogEntry::Message {
-                        id: Some(INJECTED_PROMPT.into()),
-                        role: MessageRole::User,
-                        content: content.clone(),
-                        timestamp: None,
-                        fence_token: None,
-                    })
-                    .await?;
+                let seq = append_prompt(&log, INJECTED_PROMPT, content.clone()).await?;
                 input.skip_user_log_append = true;
                 input.set_injected_user_messages(vec![Message::new(MessageRole::User, content)
                     .with_id(INJECTED_PROMPT)
                     .with_log_seq(usize::try_from(seq)?)]);
+                if append_unread {
+                    append_prompt(
+                        &log,
+                        UNREAD_PROMPT,
+                        MessageContent::Text("An additional prompt".into()),
+                    )
+                    .await?;
+                    // Preparation appends this after the unread prompt,
+                    // advancing the worker's append sequence past it.
+                    input.push_hook_context("Context from a hook");
+                }
             }
             Ok(())
         })
@@ -371,7 +389,7 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
     let requests = Requests::default();
     let mut ctx = harness.loop_context();
     ctx.call_fn = Some(compacting_model(&requests));
-    ctx.on_tool_round = Some(inject_prompt_after_compact(harness.log()));
+    ctx.on_tool_round = Some(inject_prompt_after_compact(harness.log(), false));
     let events = Arc::new(Events::default());
     let result = harnx_core::sink::with_agent_event_sink(
         events.clone(),
@@ -467,6 +485,44 @@ async fn agent_compaction_logs_results_then_compress_then_the_kept_round() -> Re
             "{round} archived"
         );
     }
+    harness.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_compaction_refuses_an_unread_prompt_behind_hook_context() -> Result<()> {
+    let harness = RoundHarness::start_with_toolset(LargeOutput, "____large")
+        .await?
+        .context("nats-server is required for this test")?;
+    harness.config.write().stream = false;
+    harness.config.write().compress_threshold = 1_000_000;
+    harness.config.write().agent = Some(compacting_agent());
+    let mut ctx = harness.loop_context();
+    ctx.call_fn = Some(compacting_model(&Requests::default()));
+    ctx.on_tool_round = Some(inject_prompt_after_compact(harness.log(), true));
+    let events = Arc::new(Events::default());
+    let result = harnx_core::sink::with_agent_event_sink(
+        events.clone(),
+        run_agent_loop(&ctx, harness.input()),
+    )
+    .await?;
+    assert!(matches!(result, LoopResult::Completed));
+    assert!(events.0.lock().unwrap().iter().any(|event| matches!(
+        event,
+        AgentEvent::Session(SessionEvent::CompactingFailed { error, .. })
+            if error == "session snapshot missed a transcript change"
+    )));
+
+    let entries = harness.log().load_events_async().await?;
+    let replayed = harnx_runtime::nats_session_log::load_session_from_entries(&entries, "replay")?;
+    assert_eq!(replayed.compaction_count, 0);
+    let user_ids: Vec<_> = replayed
+        .messages
+        .iter()
+        .filter_map(|m| m.id.as_deref())
+        .filter(|id| [INJECTED_PROMPT, UNREAD_PROMPT].contains(id))
+        .collect();
+    assert_eq!(user_ids, [INJECTED_PROMPT, UNREAD_PROMPT]);
     harness.stop().await;
     Ok(())
 }

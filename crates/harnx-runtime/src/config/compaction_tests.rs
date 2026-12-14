@@ -362,7 +362,7 @@ async fn test_apply_compaction_summary_skips_swapped_session() {
     let applied = Config::apply_compaction_summary(
         &config,
         &original_id,
-        original_session.next_seq(),
+        &session::CompactionFence::capture(&original_session),
         "summary".to_string(),
         keep_plan,
     )

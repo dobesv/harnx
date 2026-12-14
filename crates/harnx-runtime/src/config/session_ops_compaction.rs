@@ -18,7 +18,7 @@ struct CompactionSnapshot {
     keep_plan: crate::config::compaction::KeepPlan,
     covered: (Option<usize>, Option<usize>, usize),
     session_id: String,
-    expected_tail: usize,
+    fence: session::CompactionFence,
 }
 
 /// Where a compaction's summary comes from. Everything else (planning the
@@ -351,7 +351,7 @@ impl Config {
         if !Self::apply_compaction_summary(
             config,
             &snapshot.session_id,
-            snapshot.expected_tail,
+            &snapshot.fence,
             summary_with_note,
             snapshot.keep_plan,
         )? {
@@ -458,7 +458,7 @@ impl Config {
     pub(crate) fn apply_compaction_summary(
         config: &GlobalConfig,
         session_id: &str,
-        expected_tail: usize,
+        fence: &session::CompactionFence,
         summary_with_note: String,
         keep_plan: crate::config::compaction::KeepPlan,
     ) -> Result<bool> {
@@ -467,9 +467,13 @@ impl Config {
             let Some(session) = guard.session.as_ref().filter(|s| s.id == session_id) else {
                 return Ok(false);
             };
+            anyhow::ensure!(
+                fence.matches_session(session),
+                "session changed while preparing compaction"
+            );
             crate::config::session::CompactionLog::plan(session, summary_with_note, keep_plan)
         };
-        let appended = log.append_at_snapshot(expected_tail)?;
+        let appended = log.append_at_snapshot(fence)?;
         let mut guard = config.write();
         let Some(session) = guard.session.as_mut().filter(|s| s.id == session_id) else {
             log::warn!("compaction persisted for session {session_id}, which is no longer active");
@@ -591,7 +595,7 @@ impl Config {
             keep_plan,
             covered: (from, to, compacted_count),
             session_id: session.id.clone(),
-            expected_tail: session.next_seq(),
+            fence: session::CompactionFence::capture(session),
         })
     }
 }

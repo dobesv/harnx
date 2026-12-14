@@ -209,9 +209,18 @@ async fn run_compaction_scenario(queued: QueuedWork) -> Result<()> {
                 SessionLogEntry::CompactResult { compaction_id, outcome: harnx_core::session::CompactOutcome::Compacted, .. }
                     if compaction_id == "manual"
             )), "manual compaction must use the new turn's durable snapshot: {entries:?}");
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.prompts, ["remove hex", "fix export"]);
+            let replayed = &requests.replayed[1];
+            assert_eq!(replayed.compaction_count, 1);
             assert_eq!(
-                requests.lock().unwrap().prompts,
-                ["remove hex", "fix export"]
+                replayed
+                    .messages
+                    .iter()
+                    .filter(|m| m.id.as_deref() == Some("export"))
+                    .count(),
+                1,
+                "the queued prompt stays active after manual compaction"
             );
         }
         _ => {

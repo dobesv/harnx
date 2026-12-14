@@ -177,6 +177,7 @@ fn compaction_appends_without_the_config_lock() {
     });
     let session_id = active_session_id(&config);
 
+    let fence = session::CompactionFence::capture(config.read().session.as_ref().unwrap());
     let keep_plan = crate::config::compaction::KeepPlan {
         prompt_idx: None,
         tail_from: 2,
@@ -184,7 +185,7 @@ fn compaction_appends_without_the_config_lock() {
     assert!(Config::apply_compaction_summary(
         &config,
         &session_id,
-        0,
+        &fence,
         "summary".to_string(),
         keep_plan
     )

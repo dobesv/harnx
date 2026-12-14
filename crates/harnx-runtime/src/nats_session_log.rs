@@ -35,6 +35,9 @@ mod cohort;
 /// Sending a read to the session's layout.
 mod by_layout;
 
+mod compaction_append;
+pub(crate) use compaction_append::append_compaction_marker;
+
 /// Opening a legacy session's own stream.
 mod legacy_stream;
 

@@ -123,6 +123,7 @@ pub fn replay_nats_entries_into_session(
     // Compaction fences against the last durable row, including control
     // entries that never become messages.
     session.log_entry_count = raw_entries.last().map_or(0, |(seq, _)| *seq);
+    session.compaction_checked_through = session.log_entry_count;
     Ok(session)
 }
 

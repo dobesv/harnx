@@ -54,6 +54,11 @@ On NATS, the `Compress` append compares the durable tail with the sequence
 captured alongside the summarizer snapshot. A mismatch leaves the transcript
 untouched, including any prompts submitted during summarization. The worker
 blocks the next turn during compaction, while clients can still append prompts.
+Worker appends can advance the durable tail across an unread prompt. Before
+writing the marker, verify the suffix since the last replay or checked append
+against the prompt identities in the snapshot. If the broker cannot confirm
+the marker publish, look up its exact publish ID at the expected sequence
+before writing the retained rows.
 
 Tool rounds are "open" only through `interactions::pending::open_rounds`
 (`harnx-runtime/src/interactions/pending.rs`); any new derivation of open or
