@@ -2,6 +2,7 @@
 
 use super::{
     conflict,
+    idempotency::Idempotency,
     model::{
         CommentAnchor, DeleteComment, EditComment, ReviewComment, ReviewDoc, ReviewVersion,
         ReviewerReady, SubmitReview,
@@ -15,15 +16,28 @@ use crate::{
 };
 use chrono::Utc;
 
+/// A comment to add to the review at `generation`.
+pub(crate) struct NewComment<'a> {
+    pub generation: &'a str,
+    pub body: &'a str,
+    pub anchor: CommentAnchor,
+    /// Dedupes a retried create; `None` creates a comment on every call.
+    pub idempotency: Option<&'a Idempotency>,
+}
+
 impl ReviewStore {
-    pub async fn create_comment(
+    pub(crate) async fn create_comment(
         &self,
         target: &ReviewTarget,
         actor: &BrowserActor,
-        generation: &str,
-        body: &str,
-        anchor: CommentAnchor,
+        new: NewComment<'_>,
     ) -> Result<ReviewVersion> {
+        let NewComment {
+            generation,
+            body,
+            anchor,
+            idempotency,
+        } = new;
         validation::body_text(body)?;
         if anchor.snapshot.review_target() != *target {
             return Err(Error::invalid("anchor belongs to another review target"));
@@ -42,10 +56,19 @@ impl ReviewStore {
             updated_at: now,
         };
         self.mutate(target, generation, |doc, _| {
+            if let Some(idempotency) = idempotency {
+                if idempotency.seen(doc)? {
+                    // Already created: answer with the current document, which holds it.
+                    return Ok(false);
+                }
+            }
             if doc.comments.len() >= validation::COMMENTS {
                 return Err(Error::limit(
                     "review has 300 comments; remove feedback before adding more",
                 ));
+            }
+            if let Some(idempotency) = idempotency {
+                idempotency.record(doc);
             }
             doc.comments.push(comment.clone());
             doc.reviewers.remove(&actor.github_user_id);

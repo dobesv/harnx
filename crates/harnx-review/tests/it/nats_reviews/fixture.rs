@@ -414,6 +414,23 @@ impl ReviewFixture {
 }
 
 impl ReviewFixture {
+    /// The documents bucket and the key of the fixture's review document.
+    pub async fn review_document(&self) -> (async_nats::jetstream::kv::Store, String) {
+        use futures_util::TryStreamExt;
+        let kv = self
+            .auth
+            .js
+            .get_key_value("harnx_review_documents")
+            .await
+            .unwrap();
+        let keys: Vec<String> = kv.keys().await.unwrap().try_collect().await.unwrap();
+        let key = keys
+            .into_iter()
+            .find(|key| key.starts_with("r.42."))
+            .unwrap();
+        (kv, key)
+    }
+
     pub async fn replace_published_history(&self) {
         use crate::fixtures::git;
         git(

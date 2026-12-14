@@ -4,6 +4,7 @@
 
 pub mod api;
 mod events;
+pub mod idempotency;
 pub mod model;
 mod mutation;
 mod projection;
