@@ -114,7 +114,17 @@ reserved via `create_or_read_session_metadata` — live in
   existing session, and groups/roles grant scope — never ownership.
 - **Guard-to-actor incarnation binding**: When `guard_session_request` authorizes
   an existing record, it attaches `AuthorizedIncarnation(record.metadata.created_at)`
-  to the request (deferred creates carry `None`). Guarded `session/get`
+  to the request. Deferred claims take the same timestamp from the record
+  that passed `authorize_claim_record`, including a registered actor's leader
+  reread. Only unguarded requests carry `None`.
+  For prompts, decisions, surface actions, cancellation and compaction,
+  `ag_ui_rpc/actor.rs::ActorRequest::resolve` asks the actor to confirm its
+  observer before sending any command, including a prompt's resume decisions.
+  A cold actor attaches to the authorized cut. A warm actor validates its
+  existing cut. Keep the returned handle for the entire request because a
+  second lookup by key can return a replacement actor. Interaction conflict
+  recovery checks the original timestamp again on its separate read.
+  Guarded `session/get`
   (`crates/harnx-serve/src/ag_ui_rpc.rs::handle_get`) and AG-UI SSE `POST` runs
   (`crates/harnx-serve/src/ag_ui/actor_calls.rs::attach_for_run`) verify
   `AuthorizedIncarnation::admits(authorized, attached)` against
@@ -182,10 +192,9 @@ other prompt-scope callers cannot claim a partially deleted ID, and re-running
 no canonical record at start skips the final purge, so it never removes a
 record a later creator wrote. The reorder protects the canonical key only while
 the owner record remains; it does not fence later incarnations of a reused ID
-in storage — media, plans, raw transcript streams, in-flight workers, deferred
-creates, key-only RPCs, and live NATS advisories before an open stream's next
-durable cut check are not incarnation-fenced (actors, observers, and guarded
-`session/get` / AG-UI SSE runs are, as noted above). One case is caught: a
+in storage. Media, plans, raw transcript streams, in-flight workers, direct
+storage routes, and live NATS advisories before an open stream's next durable
+cut check remain outside the guard-to-actor check above. One case is caught: a
 cohort session deleted and created again between a deletion's record read and
 its close, or its second read of a record it found already closed, is left
 alone by that deletion, apart from the old prefix (see below).

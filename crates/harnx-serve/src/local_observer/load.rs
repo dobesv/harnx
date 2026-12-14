@@ -23,6 +23,7 @@ impl LocalRead {
         config: &Config,
         key: &SessionKey,
         through: Option<u64>,
+        authorized: Option<DateTime<Utc>>,
     ) -> Result<(Self, ObserverCut)> {
         crate::ensure_frontend_nats_owner(key.cluster()).await?;
         let js = crate::serve_nats_jetstream(config, key.cluster()).await?;
@@ -35,6 +36,15 @@ impl LocalRead {
             .await?
             .ok_or(ObserverIdentityLost::SessionMissing)?
             .metadata;
+        // A cohort cut can read the tail entry. Check the record before
+        // capturing it, then DurableObserver pins that same timestamp.
+        anyhow::ensure!(
+            crate::session_access::AuthorizedIncarnation::admits(
+                authorized,
+                Some(metadata.created_at)
+            ),
+            crate::ag_ui_rpc::INCARNATION_CHANGED
+        );
         anyhow::ensure!(
             metadata.base_session().agent_name.as_deref() == Some(key.agent()),
             ObserverIdentityLost::SessionChanged

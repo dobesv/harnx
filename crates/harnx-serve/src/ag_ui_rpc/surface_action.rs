@@ -1,8 +1,8 @@
 //! `session/surface_action` JSON-RPC (plan T5.1): a frontend submits a user
 //! action on a published non-modal A2UI surface.
 
-use super::{json_rpc_error, json_rpc_response, session_exists, JSON_RPC_UNKNOWN_SESSION_CODE};
-use crate::session_actor::{SessionCommand, SessionHandle, SessionKey, SessionRegistry};
+use super::{json_rpc_error, json_rpc_response, ActorRequest, Operation};
+use crate::session_actor::{SessionCommand, SessionHandle};
 use harnx_runtime::surfaces::{SurfaceActionOutcome, SurfaceActionSubmission};
 use http::StatusCode;
 use serde::Deserialize;
@@ -44,7 +44,7 @@ fn parse_params(params: Option<Value>) -> Result<SurfaceActionSubmission, &'stat
 pub(super) async fn handle(
     id: Value,
     params: Option<Value>,
-    (config, registry, key): (&harnx_runtime::config::Config, &SessionRegistry, SessionKey),
+    actor: ActorRequest<'_>,
 ) -> anyhow::Result<crate::ag_ui::AppResponse> {
     let submission = match parse_params(params) {
         Ok(submission) => submission,
@@ -60,13 +60,10 @@ pub(super) async fn handle(
             );
         }
     };
-    if !registry.has_session(&key) && !session_exists(config, &key).await? {
-        return json_rpc_response(
-            StatusCode::NOT_FOUND,
-            json_rpc_error(id, JSON_RPC_UNKNOWN_SESSION_CODE, "session not found", None),
-        );
-    }
-    let handle = registry.get_or_spawn(key.clone());
+    let handle = match actor.resolve(Operation::Decision).await {
+        Ok(handle) => handle,
+        Err(error) => return error.response(id),
+    };
     let result = route(&handle, submission).await;
     response(id, result)
 }

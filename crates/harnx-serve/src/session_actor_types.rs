@@ -155,7 +155,19 @@ pub struct SessionPromptOptions {
     pub timeout_secs: Option<u64>,
 }
 
+/// All guarded entry points require the timestamp of the authorized record.
+pub enum GuardedRequest {
+    /// Confirm the actor's pinned observer before routing a guarded control.
+    BindIncarnation(oneshot::Sender<Option<DateTime<Utc>>>),
+    Subscribe(oneshot::Sender<SubscribeResult>),
+    Get(oneshot::Sender<SessionInfo>),
+}
+
 pub enum SessionCommand {
+    Guarded {
+        authorized: DateTime<Utc>,
+        request: GuardedRequest,
+    },
     Subscribe {
         reply: oneshot::Sender<SubscribeResult>,
     },

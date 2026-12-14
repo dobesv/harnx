@@ -52,11 +52,10 @@ impl SessionActor {
         text: &str,
         mut options: SessionPromptOptions,
     ) -> Result<SessionPromptOptions, PromptResult> {
-        options.admitted = Some(self.admit_prompt(text, &options).await.map_err(|error| {
-            PromptResult::Rejected {
-                reason: format!("{error:#}"),
-            }
-        })?);
+        options.admitted = Some(match self.admit_prompt(text, &options).await {
+            Ok(admitted) => admitted,
+            Err(error) => return Err(self.reject_admission(error).await),
+        });
         match options.attachment_refs.is_empty() {
             true => {}
             false => self.broadcast_attachment_metadata().await,

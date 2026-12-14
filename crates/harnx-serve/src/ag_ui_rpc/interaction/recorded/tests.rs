@@ -158,7 +158,7 @@ async fn recorded_query_keeps_single_pass_first_answer_and_refetches_only_matchi
         metadata_before
     );
     assert_eq!(
-        response(&fixture.config, &fixture.key, "target", 3)
+        response(&fixture.config, &fixture.key, "target", 3, None)
             .await
             .unwrap()
             .unwrap()
@@ -194,7 +194,7 @@ async fn recorded_query_missing_source_and_recreated_incarnation_fail_instead_of
     assert!(from_replay(&read.replay, "target", 3).await.is_err());
     assert!(from_replay(&read.replay, "absent", 3).await.is_err());
     let wrong_agent = SessionKey::local("other-agent", fixture.key.session());
-    assert!(response(&fixture.config, &wrong_agent, "target", 3)
+    assert!(response(&fixture.config, &wrong_agent, "target", 3, None)
         .await
         .is_err());
 }
@@ -239,7 +239,7 @@ async fn recorded_query_does_not_reapply_nested_edits_or_scope_to_a_live_round()
         .find_map(|(_, row)| matching_response(row, "target", 3));
     assert!(expected.is_some());
     assert_eq!(
-        response(&fixture.config, &fixture.key, "target", 3)
+        response(&fixture.config, &fixture.key, "target", 3, None)
             .await
             .unwrap(),
         expected
