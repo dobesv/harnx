@@ -42,6 +42,20 @@ pub(crate) fn fingerprint_sized(value: &Value) -> (Fingerprint, usize) {
     (sized.hasher.finalize().into(), sized.bytes)
 }
 
+/// [`fingerprint_sized`] in a separate hash domain: the domain tag is hashed
+/// first, so a value fingerprinted here never matches the same value
+/// fingerprinted by [`fingerprint_sized`] or under another domain. The size
+/// counts only the value.
+pub(crate) fn fingerprint_sized_in(domain: &str, value: &Value) -> (Fingerprint, usize) {
+    let mut sized = SizedHasher::default();
+    sized.hasher.update(domain.as_bytes());
+    // A NUL can't appear in a domain tag or open canonical JSON, so the tag
+    // and the value can't run together.
+    sized.hasher.update([0]);
+    serde_json::to_writer(&mut sized, &sorted(value)).ok();
+    (sized.hasher.finalize().into(), sized.bytes)
+}
+
 /// A tool call's identity: its name and its arguments, whatever their key
 /// order.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

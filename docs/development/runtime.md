@@ -94,36 +94,81 @@ cannot see it, because it starts over at each compaction. `ResultRepeatGuard`
 its state through a compaction instead. `loop_detection.repeated_results`
 switches it and the list below.
 
-- Results are compared by content alone (`fingerprint_sized` of the output),
-  not by call. The repeats in real sessions used different arguments for the
-  same content, such as another `max_length` on the same URL.
-- Only results of `RESULT_REPEAT_MIN_BYTES` (8 KiB) or more are tracked, at
-  most `RESULT_REPEAT_MAX_TRACKED` per turn, so status polls and small reads
-  are never touched. A result this turn has not seen since the last compaction
-  is `Fresh`, even when it repeats: that is the call guard's business.
-- The first time content from before a compaction comes back, it is returned
-  in full with a note (`ResultVerdict::Reread`). After that it is replaced by
-  a pointer (`EarlierResult::pointer_output`, `"loop_guard": "unchanged"`)
-  carrying the arguments that read the earlier result with
-  `harnx_agent_session_history_read`. `tool_loop_guard::begin_round` allows
-  pointers only when that tool is in the round's `allowed_tool_names`; an agent
-  without it always gets the body, because a pointer it cannot follow is a
-  refusal.
-- `harnx_agent_session_history_read` results are never tracked, so they never
-  get a note or a pointer. A pointer to a history read names another history
-  read, whose result wraps the first one in a log entry: content that is never
-  the same twice, so the pointers only nested. In one Pytheas session the
-  history tool returned 5.2 MB over 288 calls this way, more than `fs_read`.
+- Ordinary results are compared by content alone (`fingerprint_sized` of the
+  output), not by call. The repeats in real sessions used different arguments
+  for the same content, such as another `max_length` on the same URL.
+- `harnx_agent_session_history_read` results are compared by delivered content
+  (`history_read::history_fingerprint`), using `normalize_history_output` to
+  strip only the top-level envelope fields that drift between identical reads:
+  `scanned_through`, `effective_index_max`, and `budget`. It strips them from
+  a page envelope in a `content[].text` JSON object; nested payload keys with
+  those names are kept, and `next_index`/`truncated`/`omitted_ranges`/source
+  fields stay so a read offering new entries is fresh. `structuredContent`,
+  the copy a script's call also gets, is dropped whenever a text block is
+  present (and stripped the same way when it's the only representation), so
+  the same read from a script and from the model hash alike. Plain-text
+  outputs (`view: "body"`) are hashed as they are, except that a header's
+  `; held to N of M bytes to leave room before compaction` budget note is
+  removed; the body, the rest of the header and the continuation stay.
+  History fingerprints use a separate hash domain
+  (`fingerprint_sized_in("harnx-history-read", ...)`), so a history read never
+  shares ladder state with an ordinary tool result holding the same bytes.
+  `ToolRepeatGuard` still receives `fingerprint_sized` of the raw output,
+  unchanged, so drifting metadata keeps unpinned history reads distinct to the
+  call guard.
+- Only results of `RESULT_REPEAT_MIN_BYTES` (8 KiB) or more are tracked (using
+  the normalized size for history reads), at most `RESULT_REPEAT_MAX_TRACKED` per
+  turn, so status polls and small reads are never touched. A result this turn has
+  not seen since the last compaction is `Fresh`, even when it repeats: that is
+  the call guard's business. History reads under 8 KiB — including 4 KiB
+  (`HEADROOM_FLOOR_BYTES`) clamped reads in sessions near or past their
+  compaction threshold — stay `Untracked`. An accepted miss: when the headroom
+  clamp (`session_history/budget.rs`) cuts a page differently (most often just
+  before compaction), the normalized output differs and counts as `Fresh`;
+  post-compaction re-reads normally run with headroom (default 32 KiB pages),
+  so cut points after each compaction match.
+- For ordinary tools, the first time content from before a compaction comes
+  back, it is returned in full with a note (`ResultVerdict::Reread`). After
+  that it is replaced by a pointer (`EarlierResult::pointer_output`,
+  `"loop_guard": "unchanged"`) carrying the arguments that read the earlier
+  result with `harnx_agent_session_history_read`. `tool_loop_guard::begin_round`
+  allows pointers only when that tool is in the round's `allowed_tool_names`;
+  an agent without it always gets the body, because a pointer it cannot follow
+  is a refusal.
+- `harnx_agent_session_history_read` follows a modified ladder
+  (`ResultRepeatGuard::record_history`): `Fresh` (full result) ->
+  `ResultVerdict::Reread` (full result plus a history-specific re-read note
+  starting with `HISTORY_REREAD_NOTE_PREFIX`, which a replay's `strip_note`
+  removes only from history-read results) ->
+  `ResultVerdict::Withheld` (`EarlierResult::withheld_output`, `"loop_guard":
+  "withheld"`). History reads are withheld rather than replaced with a pointer,
+  regardless of `pointers` mode. A pointer to a history read would name another
+  history read whose result wraps the first one in a log entry, so pointers
+  would only nest (PR #3189; the earlier exclusion hid history loops—in one
+  Pytheas session the history tool returned 5.2 MB over 288 calls). The withheld
+  marker carries no `read_arguments` or `search_arguments`, and no
+  `earlier_call_id` or `earlier_entry`: reading that entry back returns the
+  content in a new envelope, which counts as fresh and starts the nesting
+  again. The note tells the model to rely on its notes or narrow with
+  `view: "body"` + `grep`, `offset`, `index_min`, or `select`.
+  `record_history` skips `by_call` `Changed` tracking because the same
+  arguments can legitimately read different rows as the log grows.
 - Three responses in a row that only ask again for results already pointed to
-  end the turn (`POINTER_ROUNDS_BEFORE_STOP`, `RepetitionSource::RepeatedResults`).
-  A first pointer does not count. Counting every pointer ended a replayed
-  review session after three first-time pointers to three different notes,
-  before the agent had been told anything twice. The stop is raised after the
-  round's results are persisted (`FinishedRound::stop` in
+  or history reads already withheld end the turn (`POINTER_ROUNDS_BEFORE_STOP`,
+  `RepetitionSource::RepeatedResults`). A first pointer and a first
+  withholding of a given history item both count as other work (`round.others`,
+  resetting the streak); only subsequent requests for an already pointed or
+  already withheld item increment `round.repeat_pointers`. Counting every first
+  pointer ended a replayed review session after three first-time pointers to
+  three different notes, before the agent had been told anything twice. The stop
+  is raised after the round's results are persisted (`FinishedRound::stop` in
   `execute_tool_round_with_persistence`), so the transcript holds the pointers
-  it follows.
+  and withheld markers it follows.
 - A stored pointer carries `sha256` and `bytes` so the replay knows which
-  content the tool returned. Keep both when changing the pointer's shape.
+  content the tool returned. A withheld history marker carries `sha256` and
+  `bytes` for the normalized history content plus `raw_sha256` and `raw_bytes`
+  for the raw output the call guard saw (`history_read::stored_content`). Keep
+  these fields when changing either marker's shape.
 - Each request after a compaction lists the large archived results after the
   summary (`config/session/earlier_results.rs`, called from
   `config::input::build_messages`). The list is derived from
@@ -190,9 +235,15 @@ switches it and the list below.
   runtime-note row (reserved id) are ignored, as the live guard never sees
   them as messages. `Compress` is the compaction; a manual compaction's
   `CompactRequest` and `CompactResult` restart only the count of identical
-  calls. A stored pointer counts as an execution of its call with the content
-  it names (`record_stored_pointer`), and a result that got a pointer or a
-  repeated-result note reports no call-repeat note, matching `note_repeats`.
+  calls. A stored pointer or withheld marker counts as an execution of its call
+  with the digests it names (`record_stored_pointer` via
+  `history_read::stored_content`: pointers pass the same digest to both guards,
+  while withheld markers pass `raw_sha256` to the call guard and
+  `sha256`/`bytes` to the result guard; a withheld marker is decoded only on a
+  history-read call, since on any other tool those fields came from the
+  tool), and a result that got a pointer,
+  withheld marker, or repeated-result note reports no call-repeat note, matching
+  `note_repeats`.
 - The guard sees the model's own tool calls. A fetch inside a `bash` script
   is an inner call it never sees, and the script's result differs every time,
   so re-fetching through scripts is not caught.

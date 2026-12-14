@@ -8,11 +8,13 @@
 //! verdicts.
 
 pub(crate) mod digest;
+pub mod history_read;
 pub mod output_repeat;
 pub mod replay;
 pub mod result_repeat;
 pub mod tool_repeat;
 
+pub use history_read::normalize_history_output;
 pub use output_repeat::{
     check_output, detect_in_text, find_repetitive_output, OutputChannel, OutputRepeatDetector,
     RepeatedTail, RepetitiveOutput, OUTPUT_REPEAT_MAX_UNIT, OUTPUT_REPEAT_MIN_COPIES,
@@ -21,7 +23,7 @@ pub use output_repeat::{
 pub use result_repeat::{
     pointer_note, read_arguments, search_arguments, EarlierResult, ResultRepeatGuard,
     ResultVerdict, HISTORY_TOOL, POINTER_MARK, POINTER_ROUNDS_BEFORE_STOP,
-    RESULT_REPEAT_MAX_TRACKED, RESULT_REPEAT_MIN_BYTES, SEARCH_PLACEHOLDER,
+    RESULT_REPEAT_MAX_TRACKED, RESULT_REPEAT_MIN_BYTES, SEARCH_PLACEHOLDER, WITHHELD_MARK,
 };
 pub use tool_repeat::{
     append_note, strip_note, GuardModes, Refusal, RepeatNote, ToolRepeatGuard, ToolRepeatVerdict,
