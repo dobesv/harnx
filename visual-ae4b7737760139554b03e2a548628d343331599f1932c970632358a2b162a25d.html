@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>#319 compaction limit flow (rev 3)</title>
+<style>body{font-family:system-ui,sans-serif;margin:24px;color:#222}h1{font-size:20px}p,li{max-width:920px}text{font-size:13px}.n{fill:#eef4ff;stroke:#3366cc}.d{fill:#fff6e0;stroke:#cc8800}.s{fill:#ffe8e8;stroke:#cc3333}.g{fill:#e8f7e8;stroke:#339933}line,path{stroke:#444;fill:none;marker-end:url(#a)}</style></head>
+<body><h1>Issue #319: compactions_since_prompt counter, check points and resume</h1>
+<p><b>Replay rule:</b> count = <code>Compress</code> entries after the latest first-seen executable prompt (new <code>Some(id)</code>); ID-less rows never reset. Live: +1 per compaction, reset to 0 when the loop first folds new outside input. Replay may count higher than live, never lower.</p>
+<svg width="1000" height="700" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L9,3 L0,6" fill="#444" stroke="none"/></marker></defs>
+<rect class="n" x="20" y="20" width="320" height="60" rx="6"/><text x="30" y="45">Turn start / crash re-run / HITL continuation</text><text x="30" y="63">hydrate Session: replay log -&gt; count</text>
+<rect class="n" x="400" y="20" width="320" height="60" rx="6"/><text x="410" y="45">prepare_round_input: new outside input folded?</text><text x="410" y="63">yes -&gt; count = 0, mark DELIVERY ROUND</text>
+<line x1="340" y1="50" x2="398" y2="50"/>
+<polygon class="d" points="560,100 720,155 560,210 400,155"/><text x="455" y="145">check (i): not delivery round,</text><text x="455" y="163">limit set, count &gt;= limit,</text><text x="455" y="181">no unfolded prompt (peek)?</text>
+<line x1="560" y1="80" x2="560" y2="98"/>
+<rect class="n" x="400" y="240" width="320" height="50" rx="6"/><text x="410" y="270">compaction::preflight -&gt; Compress, count += 1</text>
+<line x1="560" y1="210" x2="560" y2="238"/><text x="567" y="228">no</text>
+<polygon class="d" points="560,310 720,360 560,410 400,360"/><text x="450" y="356">check (ii): pre-model boundary</text><text x="450" y="372">(same conditions)</text>
+<line x1="560" y1="290" x2="560" y2="308"/>
+<rect class="n" x="400" y="440" width="320" height="50" rx="6"/><text x="410" y="470">Model call (agent reads Progress check)</text>
+<line x1="560" y1="410" x2="560" y2="438"/><text x="567" y="428">no</text>
+<rect class="d" x="20" y="430" width="320" height="70" rx="6"/><text x="30" y="455">Overflow: overflow::recover compacts</text><text x="30" y="473">(count += 1), check (iii) before retry</text>
+<line x1="400" y1="465" x2="342" y2="465"/>
+<rect class="s" x="770" y="230" width="220" height="110" rx="6"/><text x="780" y="255">Stop turn</text><text x="780" y="275">harnx:compaction_limit</text><text x="780" y="295">kind compaction_limit</text><text x="780" y="315">CLI exit 2; child: Done</text>
+<line x1="720" y1="155" x2="768" y2="250"/><text x="735" y="190">yes</text>
+<line x1="720" y1="360" x2="768" y2="320"/><text x="735" y="355">yes</text>
+<path d="M180,500 C180,620 880,620 880,342"/><text x="420" y="610">check (iii) yes -&gt; stop</text>
+<rect class="n" x="770" y="380" width="220" height="70" rx="6"/><text x="780" y="405">Parent/operator sends</text><text x="780" y="423">message on same session</text><text x="780" y="441">-&gt; new turn, delivery round</text>
+<line x1="880" y1="340" x2="880" y2="378"/>
+<path d="M990,410 C1000,150 900,10 722,40"/>
+<path d="M400,465 C340,400 340,80 398,60"/><text x="300" y="260">next round</text>
+</svg>
+<ul>
+<li>Delivery rounds (new turn from new admitted input, first fold of steering, local fresh input) skip checks (i)-(iii); compactions there still count.</li>
+<li>Not delivery: crash re-run of last_user, HITL continuation, Stop-hook resume, async context. Bounded edge: one specific crash timing can yield one extra exempt round; count never reset.</li>
+<li>Peek: checks never stop while an admitted first-seen prompt sits unfolded in the log tail. Residual peek-to-Error window equals existing terminations' window.</li>
+<li>Post-turn maintenance and manual compactions also +1.</li>
+</ul>
+</body></html>
