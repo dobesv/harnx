@@ -310,7 +310,27 @@ impl InvocationReservation<'_> {
         candidate: &str,
         initial: &crate::SessionInitializer,
     ) -> anyhow::Result<bool> {
-        let initial = if own_stream_blocks(self.store, initial, candidate).await? {
+        let own_stream = own_stream_blocks(self.store, initial, candidate).await;
+        self.create_after_lookup(candidate, initial, own_stream)
+            .await
+    }
+
+    /// [`Self::create`] with the answer of its lookup of the key's own
+    /// stream. A failed lookup recovers like a failed create: another
+    /// attempt for the same invocation can have taken the candidate while
+    /// this one looked, and returning the lookup's error then would fail a
+    /// call whose session is already reserved.
+    async fn create_after_lookup(
+        &self,
+        candidate: &str,
+        initial: &crate::SessionInitializer,
+        own_stream: anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let own_stream = match own_stream {
+            Ok(own_stream) => own_stream,
+            Err(error) => return self.recover_failed_create(candidate, error).await,
+        };
+        let initial = if own_stream {
             initial
                 .clone()
                 .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)?
@@ -331,7 +351,8 @@ impl InvocationReservation<'_> {
     }
 
     /// `store.create` can fail after its metadata write committed (lost ACK,
-    /// or activity creation failed and rollback lost to a concurrent edit).
+    /// or activity creation failed and rollback lost to a concurrent edit),
+    /// and the lookup before it can fail after another attempt's write.
     /// Accept our own record only once its reserved activity exists too.
     async fn recover_failed_create(
         &self,
@@ -513,6 +534,67 @@ mod tests {
         );
         let _ = nats.kill();
         let _ = nats.wait();
+        Ok(())
+    }
+
+    impl OrphanReservation {
+        fn reservation<'a>(&'a self, invocation: &'a str) -> InvocationReservation<'a> {
+            InvocationReservation {
+                store: &self.store,
+                initializer: &self.initializer,
+                invocation,
+            }
+        }
+
+        /// What `create` answers for `candidate` when its lookup of the
+        /// key's own stream fails.
+        async fn create_after_failed_lookup(
+            &self,
+            invocation: &str,
+            candidate: &str,
+        ) -> anyhow::Result<bool> {
+            self.reservation(invocation)
+                .create_after_lookup(
+                    candidate,
+                    &self.initializer,
+                    Err(anyhow::anyhow!("injected lookup error")),
+                )
+                .await
+        }
+    }
+
+    /// Another attempt for the same invocation took the candidate, then this
+    /// attempt's lookup of the key's own stream fails: the session is
+    /// reserved, so the lookup's error must not fail the call. Only a
+    /// candidate still free returns that error.
+    #[tokio::test]
+    async fn nats_failed_own_stream_lookup_recovers_the_invocations_record() -> anyhow::Result<()> {
+        harnx_core::require_nextest();
+        let Some(mut seeded) = seed_metadata_without_activity().await? else {
+            return Ok(());
+        };
+        let taken = seeded.candidate.clone();
+        assert!(
+            seeded
+                .create_after_failed_lookup("parent/call", &taken)
+                .await?
+        );
+        assert!(seeded.store.get_activity(&seeded.key).await?.is_some());
+        assert!(
+            !seeded
+                .create_after_failed_lookup("parent/other", &taken)
+                .await?
+        );
+        let free = encode_timestamp_session_id(ORPHAN_SECONDS + 1);
+        let error = seeded
+            .create_after_failed_lookup("parent/call", &free)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected lookup error");
+        let free_key = seeded.initializer.session_key(&free);
+        assert!(seeded.store.get(&free_key).await?.is_none());
+        let _ = seeded.nats.kill();
+        let _ = seeded.nats.wait();
         Ok(())
     }
 
