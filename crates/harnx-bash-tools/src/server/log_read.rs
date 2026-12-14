@@ -7,12 +7,12 @@ use super::{BashServer, ErrorData, Path, PathBuf, ReadExecLogParams};
 pub(super) const DEFAULT_LOG_LIMIT: usize = 200;
 
 /// The numbered lines a read selected and the notices that came with them.
-pub(crate) type SelectedLines = (Vec<(usize, String)>, Vec<String>);
+pub(crate) type SelectedLines<T = String> = (Vec<(usize, T)>, Vec<String>);
 
 /// A log's matching lines, with notes from reading it.
-pub(crate) struct LoadedLog {
+pub(crate) struct LoadedLog<T = String> {
     pub path: PathBuf,
-    pub lines: Vec<(usize, String)>,
+    pub lines: Vec<(usize, T)>,
     pub notices: Vec<String>,
 }
 
@@ -54,10 +54,10 @@ impl BashServer {
 
     /// The lines a read selects, after checking `offset`, with the notice a
     /// `tail` window adds.
-    pub(crate) fn select_checked_log_lines(
-        numbered_lines: Vec<(usize, String)>,
+    pub(crate) fn select_checked_log_lines<T: Clone>(
+        numbered_lines: Vec<(usize, T)>,
         params: &ReadExecLogParams,
-    ) -> Result<SelectedLines, ErrorData> {
+    ) -> Result<SelectedLines<T>, ErrorData> {
         Self::reject_zero_offset(params)?;
         let limit = params.limit.unwrap_or(DEFAULT_LOG_LIMIT).max(1);
         Ok(Self::select_log_lines(

@@ -110,6 +110,15 @@ three things a tool declares decide how well it works there.
     - `output: json` passes `is_error: false` to `bounded_envelope` so a top-level `isError` key in printed JSON data never becomes an MCP error; `output: mcp` keeps `mcp_is_error(value)`.
     - `output: mcp` strips top-level user-only blocks (`harnx_core::tool_audience::without_user_only_blocks`) and direct-call `structuredContent` before both oversized previews/retention and `partial_result.stdout` (`visible_stdout`). Unparseable or capture-truncated `output: mcp` stdout cannot be filtered, so it is never retained (`stdout_original` is omitted) and `unfiltered_stdout` replaces it with `STDOUT_UNFILTERED` if it wouldn't fit uncut.
 
+Plans reads requested in structured mode return `structuredContent` with empty
+`content`, without duplicating document/page JSON in text. Complete getter
+bodies remain strings; a getter overflow preview is a distinct
+`{status:"preview", preview, recovery}` object. `on_overflow: error` preserves
+complete-or-error reads in scripts. Note/task defaults are 16 KiB; full-data
+consumers need an explicit sufficient serialized-envelope budget. Lists always
+return discovery summaries and fit whole-record page prefixes in non-error
+modes. See [plans read budgets and migration](../../crates/harnx-plans-tools/README.md#read-budgets-and-overflow).
+
 Plan mutations return line counts instead of document diffs. Their update
 confirmations include the stored KV revision: `ToolRepeatGuard` keys executions
 by tool name and arguments, then compares results. Repeating the same append
@@ -174,3 +183,16 @@ provider and parse it back, so a change to the trace's line format fails there
 until the parser follows. A worker that restarts mid-script stores
 `status: "interrupted"` with no exit code (`replay_tool_call`), a status the
 live path never produces.
+
+### Complete-or-error output
+
+Native filesystem, attachment and command/log reads, plus built-in Bash, accept
+`on_overflow: error`. Explicit selection is allowed, but an unintended preview
+or known capture loss is a tool failure, even for structured/script callers.
+Choose an explicit sufficient byte budget; existing resource and transport caps
+remain. Command output failure can follow side effects and preserves execution
+status. Native command logs can be read by execution ID; built-in Bash has no
+retained logs. See [measurement and recovery rules](../../crates/harnx-structure/README.md#explicit-complete-or-error-reads).
+MCP bridges can apply separate overflow handling; these native guarantees do not
+promise complete delivery through a bridge. Fixed-policy templates/JSONL do not
+expose this option.

@@ -164,7 +164,7 @@ async fn list_notes_previews_but_get_note_returns_full_unicode_body() {
     assert_eq!(item["id"], format!("{plan}/notes/long"));
     assert_eq!(item["summary"], "long note");
     assert_eq!(item["body"].as_str().unwrap().chars().count(), 200);
-    assert!(item["body"].as_str().unwrap().ends_with('…'));
+    assert_eq!(item["body"], "é".repeat(200));
     assert_eq!(listed["next_cursor"], Value::Null);
 
     let fetched = json_result(
@@ -1046,3 +1046,9 @@ mod mutation_output;
 
 #[path = "it/oversized_read.rs"]
 mod oversized_read;
+
+#[path = "it/read_controls.rs"]
+mod read_controls;
+
+#[path = "it/list_budgets.rs"]
+mod list_budgets;

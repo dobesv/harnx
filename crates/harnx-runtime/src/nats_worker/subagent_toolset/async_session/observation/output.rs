@@ -20,9 +20,6 @@ use serde_json::Value;
 /// reply. The reply is normally the row right before the `TurnEnd`, so a
 /// short window keeps the read cheap however long the turn ran.
 const REPLY_SCAN_ROWS: u64 = 32;
-/// Extra bytes cut from an oversized reply so the `response_truncated` flag
-/// it adds still fits; the fitting loop takes care of the rest.
-const TRUNCATION_SLACK: usize = 32;
 
 pub(super) struct Frame {
     pub(super) result: SessionPromptResult,
@@ -243,18 +240,28 @@ impl Frame {
             return;
         }
         self.result.activity = None;
-        loop {
-            let size = self.size();
-            if size <= self.max_bytes {
+        if self.size() <= self.max_bytes {
+            return;
+        }
+        if let Some(reply) = self
+            .result
+            .response
+            .clone()
+            .filter(|reply| !reply.is_empty())
+        {
+            self.result.response_truncated = true;
+            let prefix = super::super::super::response_fit::response_prefix(
+                &reply,
+                self.max_bytes,
+                |prefix| {
+                    self.result.response = Some(prefix.to_owned());
+                    self.size()
+                },
+            );
+            self.result.response = Some(prefix.unwrap_or("").to_owned());
+            if self.size() <= self.max_bytes {
                 return;
             }
-            let over = size - self.max_bytes;
-            let Some(reply) = self.result.response.as_mut().filter(|r| !r.is_empty()) else {
-                break;
-            };
-            let keep = reply.len().saturating_sub(over + TRUNCATION_SLACK);
-            reply.truncate(reply.floor_char_boundary(keep));
-            self.result.response_truncated = true;
         }
         self.result.failure = None;
     }

@@ -28,10 +28,10 @@ use_tools:
 - harnx_agent_session_history_read
 - attachments_attachment_read
 description: "Coding conventions specialist — validates adherence to project patterns, naming conventions, file organization, import ordering, type safety, and documentation standards. Named after Euterpe (yoo-TUR-pee), the Muse of music and harmony.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
-  description: Structured coverage and finding records for deterministic review validation
+  description: Plan notes for findings, Judge assessments and the final verdict
   path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

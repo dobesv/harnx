@@ -2,7 +2,7 @@
 use super::mutation_result::{diff_schema, DIFF_DESCRIPTION};
 use super::*;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReadFileParams {
     pub path: String,
     #[serde(default)]
@@ -37,7 +37,7 @@ pub struct ReadFileParams {
     pub byte_offset: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[schemars(crate = "rmcp::schemars")]
 #[schemars(inline)]
 #[serde(rename_all = "snake_case")]
@@ -110,7 +110,7 @@ impl JsonSchema for ReadFileParams {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let path = generator.subschema_for::<String>();
-        let on_overflow = rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]});
+        let on_overflow = rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline","error",null]});
         let language = generator.subschema_for::<Option<String>>();
         let offset = generator.subschema_for::<Option<usize>>();
         let limit = generator.subschema_for::<Option<usize>>();
@@ -127,7 +127,7 @@ impl JsonSchema for ReadFileParams {
         object_schema_with_desc(
             vec![
                 ("path", "Absolute path to the file to read. Prefer this tool over shell commands like sed, cat, head, tail for reading files. If the path is an image file (PNG/JPEG/GIF/WebP), it is returned as viewable image content.", path),
-                ("on_overflow", "Model-facing overflow policy: auto (default), head_tail or outline. Explicit selections disable auto; outline conflicts with them. Scripts keep source text.", on_overflow),
+                ("on_overflow", "Model-facing overflow policy: auto (default), head_tail, outline or error (fail instead of truncating, including scripts). Explicit selections disable auto; outline conflicts with them. Scripts keep source text.", on_overflow),
                 ("language", "Parser hint for outlines/overflow: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed. Also supports files with unknown extensions.", language),
                 ("offset", "Start reading at this line number (1-indexed). Use to read a specific line range instead of `sed -n 'N,Mp'`.", offset),
                 ("limit", "Maximum number of lines to return from offset. Combine with offset to read a range.", limit),

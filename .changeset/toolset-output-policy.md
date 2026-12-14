@@ -1,4 +1,0 @@
----
-harnx: minor
----
-Oversized MCP wrapper results no longer turn into errors, and `harnx-mcp-bridge` and `harnx-mcp-remote` (shared, native and `--mcp-stdio`) now share output-policy flags (`--max-result-bytes`, `--result-shape`, `--no-retain-result`, `--no-result-outline` and `--tool-result-policy`). Oversized JSON, NDJSON, Markdown and mixed text previews use structural outlines by default; when the original can't be kept (no session, `--mcp-stdio`, attachment storage unavailable or a failed write), the reply is a bounded preview marked "original not retained" instead of `isError: true`, while an upstream `isError` is kept as is. Results whose `structuredContent` or metadata can't fit are returned as text with a link to the full stored JSON and keep their success status. Stored originals use a MIME type that matches their content (JSON, NDJSON, Markdown or plain text), and recovery hints only name `attachment_read` operations that work for that type.

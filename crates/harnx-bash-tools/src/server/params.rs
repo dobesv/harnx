@@ -56,7 +56,7 @@ impl JsonSchema for ExecCommandParams {
                 ("head_lines", HEAD_LINES_DESCRIPTION, head_lines),
                 ("tail_lines", TAIL_LINES_DESCRIPTION, tail_lines),
                 ("max_output_bytes", MAX_OUTPUT_BYTES_DESCRIPTION, max_output_bytes),
-                ("on_overflow", "Model overflow: auto (default), head_tail, outline. Explicit selections disable auto; scripts retain original streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
+                ("on_overflow", "Model overflow: auto (default), head_tail, outline, error (fail instead of truncating, including scripts). Explicit selections disable auto; scripts retain original streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline","error",null]})),
                 ("env", "Additional environment variables for the command, as a list of {name, value} entries. Names must be unique. Merged on top of the server's environment; per-call overrides only.", env),
                 ("diff", DIFF_DESCRIPTION, diff_schema()),
             ],
@@ -128,7 +128,7 @@ impl JsonSchema for ReadExecLogParams {
                 ("language", "Parser hint: markdown, rust, typescript, tsx, python, json, yaml, ndjson or mixed", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["markdown","rust","typescript","tsx","python","json","yaml","ndjson","mixed",null]})),
                 ("max_depth", "Outline nesting depth", generator.subschema_for::<Option<usize>>()),
                 ("byte_offset", "Continue within selected original source at this UTF-8 byte offset", generator.subschema_for::<Option<usize>>()),
-                ("on_overflow", "Model overflow: auto (default), head_tail or outline", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
+                ("on_overflow", "Model overflow: auto (default), head_tail, outline or error (fail instead of truncating, including scripts)", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline","error",null]})),
                 (
                     "offset",
                     "Skip the first N lines of the log (1-indexed).",
@@ -291,7 +291,7 @@ impl WaitOptions {
             ("head_lines", "Return only the first N lines of output. Prefer this over post-processing with head.", head_lines),
             ("tail_lines", "Return only the last N lines of output. Prefer this over post-processing with tail.", tail_lines),
             ("max_output_bytes", "Truncate output to this many bytes. Per-line clipping is off by default; long lines are bounded by the byte cap and line window.", max_output_bytes),
-            ("on_overflow", "Model overflow: auto (default), head_tail, outline. Explicit selections disable auto; scripts retain streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline",null]})),
+            ("on_overflow", "Model overflow: auto (default), head_tail, outline, error (fail instead of truncating, including scripts). Explicit selections disable auto; scripts retain streams.", rmcp::schemars::json_schema!({"type":["string","null"],"enum":["auto","head_tail","outline","error",null]})),
             ("grep", "Filter output lines by regex.", grep),
         ]
     }

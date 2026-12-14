@@ -40,9 +40,12 @@ pub struct RemoteCleanupStats {
     pub cohort_orphans: usize,
     pub cohort_purged: usize,
     /// Idle orphan prefixes kept: held by a lease or an A2A task, named by a
-    /// record or written to during the pass, or left for the next pass by
-    /// the batch limit.
+    /// record or written to during the pass, left for the next pass by the
+    /// batch limit, or kept because a stream could not be listed.
     pub cohort_kept: usize,
+    /// Of `cohort_kept`, the prefixes whose key has no record, kept because
+    /// a `SESSIONS_` stream's prefixes could not all be listed.
+    pub cohort_kept_unlisted: usize,
     /// Cohort streams and subjects that can't be matched to a session;
     /// reported and never purged.
     pub cohort_unmapped: usize,
@@ -391,6 +394,7 @@ fn record_cohort_cleanup(stats: &mut RemoteCleanupStats, cohort: &CohortCleanupS
     stats.cohort_orphans = cohort.idle_orphans;
     stats.cohort_purged = cohort.purged;
     stats.cohort_kept = cohort.kept();
+    stats.cohort_kept_unlisted = cohort.kept_unlisted;
     stats.cohort_unmapped = cohort.unmapped;
     stats.cohort_streams_deleted = cohort.streams_deleted;
     stats.errors += cohort.errors;
@@ -605,10 +609,11 @@ pub(crate) async fn a2a_lease_present(
 mod tests {
     use super::{
         candidate_session_ids, cleanup_threshold, epoch_hour, outcome_after_marker_write,
-        run_periodic_remote_cleanup, run_periodic_remote_cleanup_with, run_remote_cleanup,
-        run_remote_cleanup_with_gc_id, session_lease_present, CleanupOutcome,
+        record_cohort_cleanup, run_periodic_remote_cleanup, run_periodic_remote_cleanup_with,
+        run_remote_cleanup, run_remote_cleanup_with_gc_id, session_lease_present, CleanupOutcome,
         PeriodicCleanupOverrides, RemoteCleanupStats, SECONDS_PER_DAY, SECONDS_PER_HOUR,
     };
+    use crate::cohort_stream_gc::CohortCleanupStats;
     use crate::config::{Config, NatsServerConfig};
     use crate::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
     use crate::nats_session_log::stream_name_for_session;
@@ -696,6 +701,34 @@ mod tests {
         assert_eq!(
             candidate_session_ids(&records, 100),
             vec![storage_key("old"), storage_key("missing-stale")]
+        );
+    }
+
+    #[test]
+    fn the_cohort_counters_carry_prefixes_kept_for_an_incomplete_listing() {
+        let mut stats = RemoteCleanupStats::default();
+        record_cohort_cleanup(
+            &mut stats,
+            &CohortCleanupStats {
+                streams: 2,
+                idle_orphans: 4,
+                purged: 1,
+                deferred: 1,
+                kept_unlisted: 2,
+                unmapped: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            stats,
+            RemoteCleanupStats {
+                cohort_orphans: 4,
+                cohort_purged: 1,
+                cohort_kept: 3,
+                cohort_kept_unlisted: 2,
+                cohort_unmapped: 1,
+                ..Default::default()
+            }
         );
     }
 

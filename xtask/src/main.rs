@@ -24,6 +24,7 @@ fn run() -> Result<()> {
     match parse_cli(env::args_os().skip(1).collect())? {
         CommandLine::Install(args) => install(args),
         CommandLine::Affected(args) => affected::affected(args),
+        CommandLine::Test(args) => affected::test::run(args),
         CommandLine::Quality(args) => quality::quality(args),
         CommandLine::Rustqual(args) => quality::rustqual(args),
         CommandLine::Help => {
@@ -36,6 +37,7 @@ fn run() -> Result<()> {
 enum CommandLine {
     Install(InstallArgs),
     Affected(affected::AffectedArgs),
+    Test(affected::test::TestArgs),
     Quality(quality::QualityArgs),
     Rustqual(Vec<OsString>),
     Help,
@@ -55,6 +57,7 @@ fn parse_cli(args: Vec<OsString>) -> Result<CommandLine> {
     match command.to_str() {
         Some("install") => parse_install_args(&args[1..]).map(CommandLine::Install),
         Some("affected") => affected::parse_affected_args(&args[1..]).map(CommandLine::Affected),
+        Some("test") => affected::test::parse_args(&args[1..]).map(CommandLine::Test),
         Some("quality") => quality::parse_quality_args(&args[1..]).map(CommandLine::Quality),
         Some("rustqual") => Ok(CommandLine::Rustqual(args[1..].to_vec())),
         Some("help") | Some("-h") | Some("--help") => Ok(CommandLine::Help),
@@ -657,7 +660,7 @@ fn print_install_help() {
 }
 
 fn help_text() -> &'static str {
-    "Workspace automation tasks\n\nUsage: cargo xtask <COMMAND>\n\nCommands:\n  install    Build and copy workspace binaries into cargo bin dir\n  affected   Print `-p` arguments for the packages a change can affect\n  quality    Fail on rustqual findings a change adds or makes worse\n  rustqual   Run the pinned rustqual with the workspace's settings\n  help       Print this message or help for given subcommand\n\nOptions:\n  -h, --help  Print help"
+    "Workspace automation tasks\n\nUsage: cargo xtask <COMMAND>\n\nCommands:\n  install    Build and copy workspace binaries into cargo bin dir\n  test       Run affected nextest suites locally, reusing passes [--base <rev>] [--force]\n  affected   Print `-p` arguments for the packages a change can affect\n  quality    Fail on rustqual findings a change adds or makes worse\n  rustqual   Run the pinned rustqual with the workspace's settings\n  help       Print this message or help for given subcommand\n\nOptions:\n  -h, --help  Print help"
 }
 
 fn install_help_text() -> &'static str {

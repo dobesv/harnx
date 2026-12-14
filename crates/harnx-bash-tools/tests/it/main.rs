@@ -4,8 +4,10 @@
 
 mod gh_comment_templates;
 mod mcp_http_client;
+#[cfg(unix)]
+mod nats_delivery_budget;
+mod plan_publishing;
 mod pr_waiter;
-mod review_records;
 mod rollback;
 mod script_results;
 mod tool_templates;

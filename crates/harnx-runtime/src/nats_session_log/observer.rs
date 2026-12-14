@@ -12,10 +12,20 @@
 //! reads the newest entry under the prefix, the one broker request that
 //! answers a prefix's tail. It discards that payload undecoded. Identity
 //! checks of a cohort observer read only the record.
+//!
+//! A writer that decides from a cut appends through
+//! [`ObserverCut::try_append`], never through `NatsSessionLog`'s own appends:
+//! those go wherever the record now points, which for a session deleted and
+//! created again is a log the cut never saw. `try_append` refuses once the
+//! pinned log is no longer the session's; the module `pinned_append` says
+//! how far that holds for each layout.
 
 mod cohort_log;
 mod identity;
 mod legacy;
+mod pinned_append;
+#[cfg(test)]
+mod pinned_append_tests;
 
 pub use identity::{ObservedLog, ObserverIdentity, ObserverIdentityLost};
 

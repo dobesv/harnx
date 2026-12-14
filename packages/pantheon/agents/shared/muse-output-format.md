@@ -1,9 +1,6 @@
 ## Output Format
 
-For an Aristarchus review with `review-snapshot` and `review-assignments` notes, use the
-Review records JSON contract instead of this prose format, including its severity fields
-and empty findings array. Domain-specific check summaries belong in `domain_summary`.
-The following format applies only to standalone reviews without those notes.
+When Aristarchus assigns a review, use the Review plan notes contract. For standalone reviews use the format below.
 
 For each finding, report:
 - **Location**: file path and line numbers

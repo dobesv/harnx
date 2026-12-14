@@ -303,15 +303,21 @@ mod tests {
     }
 
     pub(super) fn provider_switch_context() -> TurnContext {
-        let clients = ["claude", "gemini"]
-            .into_iter()
-            .map(|provider| {
-                let yaml = format!("type: {provider}\napi_key: test-key\n");
-                let mut client: ClientConfig = serde_yaml::from_str(&yaml).unwrap();
-                client.set_name(provider.to_string());
-                client
-            })
-            .collect();
+        let clients = [
+            ("claude", ""),
+            (
+                "gemini",
+                "models:\n  - name: gemini-2.5-pro\n    supports_vision: true\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(provider, models)| {
+            let yaml = format!("type: {provider}\napi_key: test-key\n{models}");
+            let mut client: ClientConfig = serde_yaml::from_str(&yaml).unwrap();
+            client.set_name(provider.to_string());
+            client
+        })
+        .collect();
         TurnContext {
             default_model_id: "claude:claude-sonnet".to_string(),
             clients,

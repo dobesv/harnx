@@ -12,6 +12,8 @@ pub const OUTLINE_ENTRY_TOO_LARGE: &str =
 
 #[derive(Debug, Default)]
 pub struct NavigationOptions {
+    /// Explicit completeness policy for native readers; other callers keep existing paging.
+    pub on_overflow: Option<crate::overflow::OverflowMode>,
     pub source_name: String,
     pub offset: Option<usize>,
     pub limit: Option<usize>,

@@ -30,6 +30,7 @@ use report::{select_candidates, CandidateRun};
 use std::sync::Arc;
 
 mod candidate;
+mod log_size;
 mod report;
 pub use report::{
     ManualCleanupMode, ManualCleanupOptions, ManualCleanupOutcome, ManualCleanupReport,
@@ -75,9 +76,9 @@ pub struct ManualCleanupOverrides {
     /// Test hook that flips the GC lease to lost once this many cascades
     /// have completed, using the lease's own loss signaling.
     pub simulate_lease_loss_after: Option<usize>,
-    /// Test hook: fail the pre-delete session-stream probe for exactly this
-    /// storage key, injecting the broker-side stream-info failure the pass
-    /// must record as a per-session error.
+    /// Test hook: fail the pre-delete log size probe, of a `SESSION_` stream
+    /// or a cohort log, for exactly this storage key, injecting the
+    /// broker-side failure the pass must record as a per-session error.
     pub fail_stream_probe_for: Option<String>,
 }
 

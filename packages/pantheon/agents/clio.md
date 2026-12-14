@@ -11,6 +11,7 @@ compress_threshold: 200000
 use_tools:
 - bash_exec
 - bash_publish_plan
+- stage_plan_visual
 - bash_read_exec_log
 - bash_spawn
 - bash_wait
@@ -29,6 +30,7 @@ use_tools:
 - plans_add_note
 - plans_get_note
 - plans_get_plan
+- plans_get_task
 - plans_list_notes
 - plans_list_tasks
 - plans_update_note
@@ -37,7 +39,7 @@ use_tools:
 - attachments_attachment_create
 description: |
   Git operations agent — commits, rebases onto origin/HEAD, squashes the branch into one clean commit, and pushes. Named after Clio (KLEE-oh), the Muse of history.
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

@@ -14,14 +14,27 @@ use crate::session_actor::{
 };
 use chrono::{DateTime, Utc};
 
-pub(super) async fn subscribe(handle: &SessionHandle) -> Result<SubscribeResult, AgUiError> {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+pub(super) async fn subscribe(
+    handle: &SessionHandle,
+    authorized: Option<DateTime<Utc>>,
+) -> Result<SubscribeResult, AgUiError> {
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    let command = match authorized {
+        Some(authorized) => SessionCommand::Guarded {
+            authorized,
+            request: crate::session_actor::GuardedRequest::Subscribe(reply),
+        },
+        None => SessionCommand::Subscribe { reply },
+    };
     handle
         .tx
-        .send(SessionCommand::Subscribe { reply: reply_tx })
+        .send(command)
         .await
         .map_err(|_| actor_unavailable())?;
-    reply_rx.await.map_err(|_| actor_unavailable())
+    reply_rx.await.map_err(|_| match authorized {
+        Some(_) => AgUiError::Unavailable(INCARNATION_CHANGED.to_string()),
+        None => actor_unavailable(),
+    })
 }
 
 /// Subscribe to the actor serving the session's current incarnation.
@@ -37,10 +50,10 @@ pub(super) async fn subscribe_current(
     authorized: Option<DateTime<Utc>>,
 ) -> Result<(SessionHandle, SubscribeResult), AgUiError> {
     let handle = registry.get_or_spawn(key.clone());
-    let subscription = subscribe(&handle).await;
+    let subscription = subscribe(&handle, authorized).await;
     let (handle, subscription) = if handle.tx.is_closed() {
         let handle = registry.get_or_spawn(key.clone());
-        let subscription = subscribe(&handle).await?;
+        let subscription = subscribe(&handle, authorized).await?;
         (handle, subscription)
     } else {
         (handle, subscription?)
@@ -97,7 +110,7 @@ pub(super) async fn attach_for_run(
     route_resume_decisions(&handle, resume).await?;
     // The stream starts from the state after the decisions, as before:
     // resubscribe on the same actor, then release the first subscription.
-    let subscription = subscribe(&handle).await?;
+    let subscription = subscribe(&handle, authorized).await?;
     // An actor that retired after taking the decisions answers with an
     // identity error and closes its mailbox; the client can retry.
     if handle.tx.is_closed() {

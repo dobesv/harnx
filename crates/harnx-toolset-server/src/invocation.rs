@@ -49,11 +49,15 @@ async fn invoke_claimed(
     let in_flight = context.in_flight.clone();
     let call_id = request.call_id.clone();
     let span = tool_exec_span(&request.tool, parent_cx);
+    let presentation = crate::listing_presentation::PresentationSlot::default();
+    let handler_presentation = presentation.clone();
     context.cleanup.spawn(async move {
         let invocation = Box::pin(
-            recovery
-                .invoke(toolset.as_ref(), invocation)
-                .instrument(span),
+            handler_presentation.scope(
+                recovery
+                    .invoke(toolset.as_ref(), invocation)
+                    .instrument(span),
+            ),
         );
         execution
             .invoke(cancel, guarantee, invocation, reply_tx)
@@ -66,22 +70,58 @@ async fn invoke_claimed(
             in_flight.remove(&call_id);
         }
     });
-    let outcome = reply_rx.await;
-    let final_progress = match progress {
-        Some(progress) => progress.finish().await,
-        None => None,
+    let result = complete_outcome(context, request, reply_rx.await, progress, presentation).await;
+    let elapsed = start.elapsed();
+    let is_ok = result.as_ref().is_ok_and(|reply| reply.result.is_ok());
+    harnx_metrics::record_tool_call(metric_tool, is_ok, elapsed);
+    result
+}
+
+async fn complete_outcome(
+    context: &ToolRequestContext,
+    request: &ToolRequest,
+    outcome: Result<Result<Value, ToolInvokeError>, tokio::sync::oneshot::error::RecvError>,
+    progress: Option<ProgressPublisher>,
+    presentation: crate::listing_presentation::PresentationSlot,
+) -> Result<ToolReply, ToolInvokeError> {
+    // Only an accepted successful handler outcome may use its presenter.
+    let presenter = if outcome.as_ref().is_ok_and(|outcome| outcome.is_ok()) {
+        presentation.take()
+    } else {
+        None
+    };
+    let deferred = presenter.is_some();
+    let (final_progress, progress) = if deferred {
+        (
+            progress.as_ref().and_then(ProgressPublisher::snapshot),
+            progress,
+        )
+    } else {
+        (
+            match progress {
+                Some(progress) => progress.finish().await,
+                None => None,
+            },
+            None,
+        )
     };
     let result = match outcome {
-        Ok(outcome) => record_outcome(context, request, outcome, final_progress).await,
+        Ok(outcome) => record_outcome(context, request, outcome, final_progress, presenter).await,
         // A lost owner task reported no outcome, so there is nothing to record:
         // whether the tool ran at all is exactly what this process cannot say.
         Err(error) => Err(ToolInvokeError::Fatal(format!(
             "tool owner task lost: {error}"
         ))),
     };
-    let elapsed = start.elapsed();
-    let is_ok = result.as_ref().is_ok_and(|reply| reply.result.is_ok());
-    harnx_metrics::record_tool_call(metric_tool, is_ok, elapsed);
+    if let Some(progress) = progress {
+        // The journal winner outranks this candidate, even after a CAS race.
+        if let Ok(reply) = &result {
+            if let Some(patch) = &reply.final_progress {
+                progress.handle().update(patch.clone());
+            }
+        }
+        progress.finish().await;
+    }
     result
 }
 
@@ -95,6 +135,7 @@ async fn record_outcome(
     request: &ToolRequest,
     outcome: Result<Value, ToolInvokeError>,
     final_progress: Option<harnx_toolset::ToolProgressPatch>,
+    presenter: Option<crate::listing_presentation::ListingPresenter>,
 ) -> Result<ToolReply, ToolInvokeError> {
     let (result, input_required) = match outcome {
         // A challenge is an outcome, not a failure: deliver it beside the
@@ -116,7 +157,7 @@ async fn record_outcome(
     };
     context
         .journal
-        .complete_for_delivery(request, reply)
+        .complete_presented_for_delivery(request, reply, presenter)
         .await
         .map_err(recovery::invoke_error)
 }

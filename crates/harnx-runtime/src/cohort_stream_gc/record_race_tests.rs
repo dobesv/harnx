@@ -1,53 +1,18 @@
 //! A record created, or a lease taken, for an orphan key while the guarded
-//! purge reads its other guards. The purge is paused at a broker request it makes anyway,
-//! the info request for the key's own `SESSION_` stream: a `mappings` rule
-//! sends it to a test subject, and a forwarder passes it on through the
-//! domain's own API once the test has written the record.
+//! purge reads its other guards. The purge is paused at the info request for
+//! the key's own `SESSION_` stream
+//! ([`crate::session_stream_gc::paused_stream_info`]) while the test writes
+//! the record or the lease.
 
 use super::*;
 use crate::nats_session_log::cohort_test_support::*;
-use crate::nats_session_log::stream_name_for_session;
 use crate::nats_session_metadata::SessionMetadataStore;
 use crate::session_log_layout::SessionLogLayout;
+use crate::session_stream_gc::paused_stream_info::{
+    change_while_paused, paused_at_own_stream_info,
+};
 use async_nats::jetstream;
-use futures_util::{StreamExt, TryStreamExt};
-use harnx_test_bins::spawn_configured_nats_server;
-use std::time::Duration;
-use tokio::sync::oneshot;
-
-const DOMAIN: &str = "sweep";
-const REDIRECTED: &str = "tests.redirected";
-const WAIT: Duration = Duration::from_secs(60);
-
-/// Forward every request the broker maps to [`REDIRECTED`] to
-/// `$JS.<domain>.API.<api>`. Before forwarding the first, say so through
-/// `paused` and wait until the test sends or drops the release.
-// qual:test_helper
-async fn forward_after_pause(
-    client: async_nats::Client,
-    api: String,
-    paused: oneshot::Sender<oneshot::Sender<()>>,
-) {
-    let mut requests = subscribe_registered(&client, REDIRECTED).await;
-    tokio::spawn(async move {
-        let target = format!("$JS.{DOMAIN}.API.{api}");
-        let mut paused = Some(paused);
-        while let Some(request) = requests.next().await {
-            if let Some(paused) = paused.take() {
-                let (release, released) = oneshot::channel();
-                if paused.send(release).is_ok() {
-                    let _ = released.await;
-                }
-            }
-            let Ok(reply) = client.request(target.clone(), request.payload).await else {
-                return;
-            };
-            if let Some(reply_to) = request.reply {
-                let _ = client.publish(reply_to, reply.payload).await;
-            }
-        }
-    });
-}
+use futures_util::TryStreamExt;
 
 // qual:test_helper
 async fn entries_under(js: &jetstream::Context, location: &CohortLocation) -> usize {
@@ -60,29 +25,6 @@ async fn entries_under(js: &jetstream::Context, location: &CohortLocation) -> us
         .try_fold(0, |total, (_, count)| async move { Ok(total + count) })
         .await
         .unwrap()
-}
-
-/// A broker whose `STREAM.INFO` request for `key`'s own `SESSION_` stream
-/// pauses until the test sends the release it is handed.
-// qual:test_helper
-async fn paused_at_own_stream_info(
-    key: &str,
-) -> Option<(
-    harnx_test_bins::NatsServerHandle,
-    jetstream::Context,
-    oneshot::Receiver<oneshot::Sender<()>>,
-)> {
-    let own_stream_info = format!("STREAM.INFO.{}", stream_name_for_session(key));
-    let config = format!(
-        "jetstream: {{ domain: {DOMAIN} }}\nmappings: {{ \"$JS.API.{own_stream_info}\": \
-         \"{REDIRECTED}\" }}"
-    );
-    let server = spawn_configured_nats_server(&config).await.unwrap()?;
-    let mut js = jetstream::new(async_nats::connect(server.url()).await.unwrap());
-    js.set_timeout(WAIT);
-    let (paused, pause) = oneshot::channel();
-    forward_after_pause(js.client(), own_stream_info, paused).await;
-    Some((server, js, pause))
 }
 
 /// A window past the default retention, so an entry written now is idle.
@@ -108,14 +50,9 @@ async fn a_record_created_while_the_guards_are_read_keeps_the_session() {
 
     // The owner read finds no record; the session is created again before
     // the own-stream guard is answered.
-    let create_again = async {
-        let release = tokio::time::timeout(WAIT, pause).await.unwrap().unwrap();
-        put_record(&js, &metadata).await;
-        let _ = release.send(());
-    };
     let (purged, ()) = tokio::join!(
         purge_orphan_prefix_guarded(&ctx, &location, Siblings::Listed(&[]), window),
-        create_again
+        change_while_paused(pause, put_record(&js, &metadata))
     );
 
     assert_eq!(purged.unwrap(), GuardedPrefixPurge::Named);
@@ -146,14 +83,12 @@ async fn a_lease_taken_while_the_other_logs_are_read_keeps_the_session() {
     let ctx = StreamGcContext::from_parts(js.clone(), metadata_store, Some(leases.clone()));
 
     let take_lease = async {
-        let release = tokio::time::timeout(WAIT, pause).await.unwrap().unwrap();
         let lease = crate::nats_lease::NatsLeaseConfig::default().key_for_session(&key);
         leases.put(lease, "held".into()).await.unwrap();
-        let _ = release.send(());
     };
     let (purged, ()) = tokio::join!(
         purge_orphan_prefix_guarded(&ctx, &location, Siblings::Listed(&[]), idle_window()),
-        take_lease
+        change_while_paused(pause, take_lease)
     );
 
     assert_eq!(purged.unwrap(), GuardedPrefixPurge::Active);

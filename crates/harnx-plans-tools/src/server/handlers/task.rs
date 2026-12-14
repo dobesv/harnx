@@ -15,6 +15,8 @@ pub(crate) async fn list(
     context: &OperationContext<'_>,
     params: ListTasksParams,
 ) -> Result<CallToolResult, ErrorData> {
+    let options = params.read_options();
+    options.validate_list()?;
     let plan = parse_plan_url(&params.plan)?;
     require_plan(context, &plan).await?;
     let prefix = format!(
@@ -29,7 +31,7 @@ pub(crate) async fn list(
         .await
         .map_err(map_internal)?;
     let mut tasks = Vec::new();
-    for (_, stored) in documents {
+    for (key, stored) in documents {
         let task = parse_task(&stored.content).map_err(map_internal)?;
         if params.filter != "all" && task.front.status != params.filter {
             continue;
@@ -41,9 +43,11 @@ pub(crate) async fn list(
         {
             continue;
         }
-        tasks.push(task_json(&task));
+        let mut value = task_json(&task);
+        value["body"] = body_preview(&task.body).into();
+        tasks.push((key, value));
     }
-    result_page(tasks, page.next_cursor, context.structured_result)
+    page.bounded(tasks, options, context.structured_result, "list_tasks")
 }
 
 pub(crate) async fn get(
@@ -65,6 +69,7 @@ pub(crate) async fn get(
             value: task_json(&task),
             resources,
         },
+        params.read_options(),
     )
     .await
 }

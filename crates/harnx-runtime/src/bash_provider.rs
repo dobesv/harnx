@@ -363,6 +363,7 @@ struct BashOutcome {
     aborted: bool,
     full_payload: bool,
     prepared_payload: Option<Value>,
+    overflow_error: Option<String>,
     /// Inner-call images whose markers reached stdout (#3200).
     images: images::StdoutImages,
 }
@@ -462,6 +463,7 @@ impl BashOutcome {
             aborted,
             full_payload,
             prepared_payload: None,
+            overflow_error: None,
             images,
         }
     }
@@ -722,6 +724,12 @@ impl BashOutcome {
             // handlers that look for it.
             return Err(ToolError::Fatal(error_with_partial_result(
                 anyhow!("{message}"),
+                payload,
+            )));
+        }
+        if let Some(reason) = &self.overflow_error {
+            return Err(ToolError::Recoverable(error_with_partial_result(
+                anyhow!("{message}; {reason}"),
                 payload,
             )));
         }

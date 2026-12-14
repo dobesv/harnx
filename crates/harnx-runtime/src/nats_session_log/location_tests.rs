@@ -1,4 +1,9 @@
+use super::cohort_test_support::{
+    create_record, location_in, new_id, purge, purge_record, record, AGENT,
+};
+use super::fenced_tests::user;
 use super::location::{resolve, Freshness, LogLocation};
+use super::{log_ended, NatsSessionLog};
 use crate::nats_admin::kv_bucket_missing;
 use crate::nats_session_metadata::{
     metadata_key, session_log_location, SessionInitializer, SessionMetadata, SessionMetadataStore,
@@ -210,5 +215,67 @@ async fn a_cache_miss_answers_legacy_without_asking_the_broker() {
     assert_eq!(
         resolve(&silent, &key, Freshness::Cached).await.unwrap(),
         fresh
+    );
+}
+
+/// A cohort session on the broker `js` connects to, holding one entry and
+/// then deleted as the cascade deletes it, through a handle that appends
+/// again and is refused: this process knows the session there as deleted.
+async fn known_deleted_on(js: &jetstream::Context, id: &str) {
+    let metadata = record(AGENT, id, SessionLogLayout::Cohort);
+    create_record(js, &metadata).await;
+    let log = NatsSessionLog::new_with_replicas(js.clone(), metadata.storage_key(), 1);
+    assert_eq!(log.append_event_async(&user("1")).await.unwrap(), 1);
+    purge(js, &location_in(&metadata)).await;
+    purge_record(js, log.storage_key()).await;
+    let error = log.append_event_async(&user("2")).await.unwrap_err();
+    assert!(log_ended(&error), "{error:#}");
+}
+
+/// The same agent and session ID on two clusters are two sessions. On B the
+/// session is legacy, with no record, as a log used without one is, or with
+/// a legacy record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_deleted_on_one_broker_is_still_created_on_another() {
+    let (Some((_a, on_a)), Some((_b, on_b))) = (broker().await, broker().await) else {
+        return;
+    };
+    for with_record in [false, true] {
+        let id = new_id();
+        known_deleted_on(&on_a, &id).await;
+        let legacy = record(AGENT, &id, SessionLogLayout::Legacy);
+        if with_record {
+            create_record(&on_b, &legacy).await;
+        }
+        let log_b = NatsSessionLog::new_with_replicas(on_b.clone(), legacy.storage_key(), 1);
+        let appended = log_b.append_event_async(&user("1")).await;
+        let number =
+            appended.unwrap_or_else(|error| panic!("record on B {with_record}: {error:#}"));
+        assert_eq!(number, 1);
+        assert!(log_b.own_stream_exists().await.unwrap());
+    }
+}
+
+/// Connections to one server share its answers, so a caller that opens a
+/// connection per request still finds what an earlier one read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_connection_to_the_same_server_shares_the_answer() {
+    let Some((server, first)) = broker().await else {
+        return;
+    };
+    let second = jetstream::new(async_nats::connect(server.url()).await.unwrap());
+    let cohort = metadata(SessionLogLayout::Cohort);
+    create_record(&first, &cohort).await;
+    let key = cohort.storage_key();
+    let expected = LogLocation::Cohort(session_log_location(&cohort).unwrap().unwrap());
+
+    assert_eq!(
+        resolve(&first, &key, Freshness::Fresh).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        resolve(&second, &key, Freshness::Cached).await.unwrap(),
+        expected,
+        "an answer read through one connection to a server is that server's"
     );
 }

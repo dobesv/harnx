@@ -127,6 +127,13 @@ fn is_minted_incarnation(incarnation: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether a stream with `subject` among its subjects could hold entries of
+/// a cohort session log: the subject's first token is the session logs' root
+/// or a wildcard.
+pub(crate) fn reaches_session_log_subjects(subject: &str) -> bool {
+    matches!(subject.split('.').next(), Some(SUBJECT_ROOT | "*" | ">"))
+}
+
 /// The entry number a subject's last token names: digits only, from 1.
 fn entry_number_token(token: &str) -> Option<u64> {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
@@ -345,9 +352,11 @@ impl CohortLocation {
 }
 
 /// The configuration of stream `name`, holding the logs of `cohort` under
-/// `subjects`. No age, count, size or per-subject limit: listing a stream's
-/// prefixes by their entry 1 relies on nothing removing one entry of a
-/// prefix on its own.
+/// `subjects`. Limits retention and no age, count, size or per-subject
+/// limit, rollup, per-message TTL or subject delete marker TTL: listing a
+/// stream's prefixes by their entry 1 relies on nothing removing one entry
+/// of a prefix on its own, and the sweep leaves out a stream whose settings
+/// differ from these.
 fn cohort_stream_config(name: String, cohort: &str, subjects: String, replicas: usize) -> Config {
     Config {
         name,
@@ -358,6 +367,13 @@ fn cohort_stream_config(name: String, cohort: &str, subjects: String, replicas: 
         duplicate_window: DUPLICATE_WINDOW,
         num_replicas: replicas,
         max_age: Duration::ZERO,
+        // Readers treat a missing entry number in the middle of a log as
+        // corruption, so the server refuses to delete one message. Deleting a
+        // session is a filtered purge of its prefix, which stays allowed.
+        // NATS lets this be turned on for an existing stream but never off.
+        // It is set at creation so no cohort stream is ever without it.
+        deny_delete: true,
+        deny_purge: false,
         ..Default::default()
     }
 }
@@ -464,6 +480,19 @@ mod tests {
         assert_eq!(cfg.max_age, Duration::ZERO);
         let description = cfg.description.unwrap();
         assert!(description.contains("pantheon__atlas") && description.contains("20261203"));
+    }
+
+    #[test]
+    fn a_cohort_stream_denies_single_message_deletion_and_allows_purge() {
+        let loc = CohortLocation::mint(
+            Some("pantheon/atlas"),
+            "abc123",
+            "2026-12-03T10:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        let config = loc.stream_config(1).unwrap();
+        assert!(config.deny_delete);
+        assert!(!config.deny_purge);
     }
 
     #[test]

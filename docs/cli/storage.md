@@ -28,10 +28,38 @@ oldest/newest effective activity, the seven shared buckets
 (`KV_harnx_sessions`, `KV_harnx_tool_invocations`, the retired
 `KV_harnx_execution_control`, `KV_harnx_interaction_checkpoints`,
 `KV_harnx_plans`, `OBJ_harnx_attachments`, `KV_harnx_leases`) with physical
-backing-stream bytes and messages, per-agent totals sorted by descending stream
-bytes, and snapshot-estimated retention eligibility. Missing buckets report
-`present: false` with zero sizes; the retired execution-control bucket's absence
-is normal.
+backing-stream bytes and messages, per-agent totals sorted by descending
+session-stream and cohort-stream bytes together, and snapshot-estimated
+retention eligibility. Missing buckets report `present: false` with zero sizes;
+the retired execution-control bucket's absence is normal.
+
+A session whose metadata names a location in a shared cohort stream
+(`SESSIONS_<yyyymmdd>_<label>`) keeps its log there instead of in a `SESSION_`
+stream. Cohort streams are counted apart from the session-stream totals, and
+the text report prints them only when the cluster has a `SESSIONS_` stream or a
+session names one:
+
+- `cohort streams: <count>, <bytes>, <messages> msgs, named by <n> sessions`
+  counts the streams that read as cohort streams and the sessions whose
+  metadata names a cohort location. Those sessions are not metadata-only.
+- `not readable as cohort streams: ...` counts `SESSIONS_` streams whose name,
+  subjects or settings are not a cohort stream's. It appears only when there are
+  some.
+- An agent's line gains `; <count> cohort streams, <bytes>, <messages> msgs,
+  <n> sessions` when it has any. A cohort stream belongs to the agent whose
+  label its name carries (the lowercased agent name with `/` as `__`, or
+  `inline`); two agent names with the same label each count the same streams.
+  A cohort stream whose label matches no agent with sessions is in the cluster
+  total and on no agent line, so the agent lines need not add up to it.
+- The heading `agents by session-stream bytes:` reads
+  `agents by session and cohort stream bytes:` when any agent has cohort
+  streams.
+
+NATS reports bytes per stream, not per subject, so a cohort session has no size
+of its own in these views. Collection still lists streams once and reads the
+metadata snapshot once; it does not list the session logs inside each cohort
+stream, so orphan prefixes (logs no session's metadata names) are not counted
+here. `harnx list orphan-streams` reports them.
 
 ### `harnx info sessions --cluster <cluster> --agent <agent> [--json]`
 
@@ -41,6 +69,12 @@ at 10 entries. `--agent` is an exact named-agent match; inline sessions never
 match it and only appear in the unfiltered cluster view. Shared-bucket bytes
 cannot be attributed per agent and stay in the cluster view.
 
+When the agent has cohort streams, or its sessions name one, a
+`cohort streams: ...` line follows the session-stream line, with one line per
+stream, newest date first: its name, bytes, messages and how many of the
+agent's sessions name it. Cohort sessions are left out of the largest-sessions
+list, since they have no size of their own.
+
 ### `harnx info sessions --cluster <cluster> --agent <agent> <session-id> [--json]`
 
 One session's storage detail: metadata revision and creation time, effective
@@ -49,6 +83,25 @@ timestamps, live holds (session lease, A2A lease, A2A unresolved context, A2A
 unsettled first-message reservation), and owned-resource counts (journal rows,
 checkpoints, plans and plan documents, attachments with logical bytes). A
 session id requires `--agent`; an unknown session is a clear error.
+
+A cohort session keeps its log in a shared stream. The view prints the log in
+place of the stream lines, or after them when the session also has a
+`SESSION_` stream; `stream: (no session stream)` appears only when it has
+neither:
+
+```text
+log: <entries> entries in cohort stream <stream>, last write <time>
+  prefix <prefix>[, closed]
+  shared stream: <bytes>, <messages> msgs
+```
+
+The entry count and last write come from the log's newest entry; the log is
+not read through. NATS reports bytes per stream, not per subject, so the view
+gives no bytes for the session's log alone: `shared stream` is the size of the
+whole cohort stream, every session in it included, or `(not created)` when the
+stream does not exist. `closed` means a deletion of the session has started. In
+`--json` the same facts are in `cohort_log`, which is `null` for a session with
+a `SESSION_` stream.
 
 For all three views, `--json` prints the typed report (stable field names,
 `null` for missing timestamps/sequences, structured agent identity —
@@ -97,7 +150,12 @@ that exactly that many candidates remain — run the command again to continue.
 The report prints scanned candidates, attempted/deleted/skipped counts,
 per-session dispositions with pre-delete session-stream bytes, and totals.
 Session-stream byte estimates cover `SESSION_` streams only, not the full disk
-a cascade can reclaim. Exit status is `0` for a clean pass, nonzero when any
+a cascade can reclaim. A cohort session's log is in a shared stream, and NATS
+reports no bytes for one session's part of it, so its line shows the log's
+entry count instead, read from the newest entry before the cascade:
+`<storage key>: would delete (<n> log entries)`. The summary adds
+`cohort log entries deleted: <n>` after the session-stream bytes when deleted
+sessions had any. Exit status is `0` for a clean pass, nonzero when any
 session errored, any partial effects are possible, or the GC lease was lost
 mid-pass — the summary still prints first. The worker's periodic cleanup,
 orphan pass and marker behavior are unchanged by this command.

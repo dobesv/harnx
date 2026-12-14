@@ -187,7 +187,7 @@ async fn submit_through_gate(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cohort_idle_action_retries_once_behind_a_competing_append() {
     let (outcome, entries, fired, _neighbor, _server) =
-        submit_through_gate("cohort-idle-race", |log, _, _| Injection {
+        submit_through_gate("cohort-idle-race", |log, _, _| Injection::Append {
             log: log.clone(),
             entry: row("queued", MessageRole::User, "queued input"),
             advances_tail: true,
@@ -211,7 +211,7 @@ async fn cohort_idle_action_sees_the_same_action_recorded_by_a_racing_client() {
                 visibility: SurfaceVisibility::Turn,
                 tool: None,
             };
-            Injection {
+            Injection::Append {
                 log: log.clone(),
                 entry: surfaces::surface_action_entry(
                     &plain("s-1", seq),
@@ -231,10 +231,12 @@ async fn cohort_idle_action_sees_the_same_action_recorded_by_a_racing_client() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cohort_idle_action_is_not_delayed_by_a_neighbor_append() {
     let (outcome, entries, fired, neighbor, _server) =
-        submit_through_gate("cohort-idle-neighbor-race", |_, neighbor, _| Injection {
-            log: neighbor.clone(),
-            entry: row("n", MessageRole::User, "next door"),
-            advances_tail: false,
+        submit_through_gate("cohort-idle-neighbor-race", |_, neighbor, _| {
+            Injection::Append {
+                log: neighbor.clone(),
+                entry: row("n", MessageRole::User, "next door"),
+                advances_tail: false,
+            }
         })
         .await;
     assert_eq!(fired, 1);

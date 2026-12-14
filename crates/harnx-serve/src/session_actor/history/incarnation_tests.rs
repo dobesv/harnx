@@ -199,7 +199,7 @@ async fn nats_subscribe_on_recreated_identity_rejects_stale_attachment() {
     let (reply, response) = tokio::sync::oneshot::channel();
     let sleep = tokio::time::sleep(Duration::from_secs(60));
     tokio::pin!(sleep);
-    f.actor.answer_subscribe(reply, &mut sleep).await;
+    f.actor.answer_subscribe(reply, &mut sleep, None).await;
     let subscription = response.await.unwrap();
     assert!(subscription.observer_error.is_some());
     assert!(subscription.observer.is_none());
@@ -224,7 +224,7 @@ async fn nats_get_with_unconfirmed_identity_fails_closed() {
     let mut f = fixture().await;
     make_identity_unconfirmable(&f).await;
     let (reply, response) = tokio::sync::oneshot::channel();
-    f.actor.answer_get(reply).await;
+    f.actor.answer_get(reply, None).await;
     // The cached AwaitingApproval may belong to a previous owner: no reply,
     // so the route answers 503 instead of serving it.
     assert!(response.await.is_err());
@@ -240,7 +240,7 @@ async fn nats_get_on_recreated_identity_answers_retired_state() {
         .await
         .unwrap();
     let (reply, response) = tokio::sync::oneshot::channel();
-    f.actor.answer_get(reply).await;
+    f.actor.answer_get(reply, None).await;
     let info = response.await.unwrap();
     assert_eq!(info.state, SessionState::Idle);
     assert_retired(&f);

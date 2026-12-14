@@ -1,3 +1,5 @@
+pub(crate) mod model_list;
+mod strict_read;
 use crate::script_result::{empty_read_result, script_read_result, ReadSelection, ResultStyle};
 use crate::script_search::{
     path_prefix, script_find, script_grep, script_ls, strip_search_root, without_verbatim_prefix,
@@ -35,7 +37,6 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};

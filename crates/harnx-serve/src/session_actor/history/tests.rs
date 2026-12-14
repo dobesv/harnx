@@ -38,7 +38,7 @@ fn plain_session(
     }
 }
 
-fn actor(config: Config) -> SessionActor {
+fn actor(config: Config) -> (SessionActor, SessionHandle) {
     make_session_actor(
         SessionKey::local("plain", "projection-failure"),
         Default::default(),
@@ -49,7 +49,22 @@ fn actor(config: Config) -> SessionActor {
             local_worker: Arc::new(Mutex::new(None)),
         },
     )
-    .0
+}
+
+#[tokio::test]
+async fn late_admission_identity_loss_closes_the_mailbox_before_rejection() {
+    let (mut actor, handle) = actor(Config::default());
+    let ordinary = actor
+        .reject_admission(anyhow::anyhow!("invalid input"))
+        .await;
+    assert!(matches!(ordinary, PromptResult::Rejected { .. }));
+    assert!(!handle.tx.is_closed());
+
+    let lost = actor
+        .reject_admission(ObserverIdentityLost::SessionChanged.into())
+        .await;
+    assert!(matches!(lost, PromptResult::Rejected { .. }));
+    assert!(handle.tx.is_closed());
 }
 
 struct LoadedActor {
@@ -107,7 +122,7 @@ async fn actor_after_load(loaded: crate::LoadedNatsSession) -> LoadedActor {
         .unwrap(),
     );
     let sandbox = TestConfigSandbox::new();
-    let mut actor = actor(sandbox.config());
+    let (mut actor, _) = actor(sandbox.config());
     actor.state = observer
         .state(actor.lease_acquisition_timeout())
         .await

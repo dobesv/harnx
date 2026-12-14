@@ -101,7 +101,8 @@ pub(super) async fn remove_empty_streams(
 }
 
 /// Delete `stream` if a `STREAM.INFO` made just before shows it holds no
-/// messages and still has a cohort's subjects. Any replica may answer that
+/// messages and still reads as a cohort stream, its subjects and its
+/// settings both ([`mapped_stream`]). Any replica may answer that
 /// request, so an answer that names no leader is refused as an error
 /// ([`StreamGcContext::fresh_stream_info`]): the delete itself goes through
 /// the meta leader and would remove entries a lagging replica has not seen.

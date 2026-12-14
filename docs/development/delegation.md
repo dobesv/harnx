@@ -101,3 +101,20 @@ Implementation: `nats_worker/subagent_toolset/async_session/`,
    advisories away silently; its durable scan builds a fresh `Budget` per
    pass (`WatchScan::refresh`) because a budget deadline is absolute from
    construction.
+
+### Shared completed-response fitting
+
+Synchronous `session_new` and `session_prompt` share `termination::result_value`.
+After its unchanged blocked/no-response branches, `completed_output::fit`
+reserves metadata, `response_truncated` and recovery guidance before fitting
+only `response`. `response_fit::response_prefix` measures complete serialized
+envelopes on UTF-8 boundaries; async observation uses the same helper and keeps
+its existing activity/reply/failure priority. Both use `RESULT_MAX_BYTES`.
+
+`run_prompt` preflights the minimal requested/checkpoint identity before metadata
+or dispatch side effects. Completed metadata overflow is a bounded recoverable
+error, never truncated identity/title/termination. Diagnostics reserve the
+engine's optional 4 KiB partial result. Normal sync recovery is unscoped
+`session_load(session_id=<returned session_id>)`, then history continuations;
+progress invocation IDs are not prompt handles. Synthetic termination text
+must not be advertised as verbatim durable history.

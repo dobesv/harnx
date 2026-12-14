@@ -91,7 +91,23 @@ pub(crate) fn script_line_page(
     mime_type: &str,
     summary: String,
 ) -> CallToolResult {
+    if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+        if let Err(error) = check_grep(text, params.grep.as_deref()) {
+            return CallToolResult::error(vec![ContentBlock::text(error)]);
+        }
+    }
     let selection = LineSelection::new(text, params);
+    if selection.overflowed
+        && params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error)
+    {
+        return CallToolResult::error(vec![ContentBlock::text(
+            harnx_structure::overflow::error_message(
+                params.max_output_bytes,
+                byte_cap(params),
+                "selected attachment text exceeds byte budget",
+            ),
+        )]);
+    }
     let fields = json!({
         "text": selection.text,
         "notes": selection.notes,
@@ -104,11 +120,13 @@ pub(crate) fn script_line_page(
 /// The lines a script sees, after grep, offset/limit, head/tail and the byte
 /// cap, with the notes explaining each cut.
 struct LineSelection {
+    overflowed: bool,
     text: String,
     notes: Vec<String>,
 }
 
 /// Where the byte cap stopped, when it stopped before the selection's end.
+#[derive(Clone, Copy)]
 enum ByteCut {
     /// Whole lines were kept; `kept` is how many.
     Lines { kept: usize },
@@ -154,7 +172,11 @@ impl LineSelection {
                 },
             ));
         }
-        Self { text, notes }
+        Self {
+            text,
+            notes,
+            overflowed: cut.is_some(),
+        }
     }
 }
 
@@ -256,10 +278,14 @@ fn byte_cut_note(cut: ByteCut, cap: usize, window: &LineWindow) -> String {
 }
 
 fn byte_cap(params: &AttachmentReadParams) -> usize {
-    params
+    let cap = params
         .max_output_bytes
-        .unwrap_or(TruncateOpts::default().max_output_bytes)
-        .max(1)
+        .unwrap_or(TruncateOpts::default().max_output_bytes);
+    if params.on_overflow == Some(harnx_structure::overflow::OverflowMode::Error) {
+        cap
+    } else {
+        cap.max(1)
+    }
 }
 
 /// Keep whole lines from the start that fit in `cap` bytes. A first line that
@@ -337,4 +363,17 @@ fn match_view(line: &str) -> &str {
     line.strip_suffix("\r\n")
         .or_else(|| line.strip_suffix('\n'))
         .unwrap_or(line)
+}
+
+fn check_grep(text: &str, pattern: Option<&str>) -> Result<(), String> {
+    let Some(pattern) = pattern else {
+        return Ok(());
+    };
+    let regex = fancy_regex::Regex::new(pattern).map_err(|e| format!("invalid grep regex: {e}"))?;
+    for line in text.split_inclusive('\n') {
+        regex
+            .is_match(match_view(line))
+            .map_err(|e| format!("grep evaluation failed: {e}"))?;
+    }
+    Ok(())
 }

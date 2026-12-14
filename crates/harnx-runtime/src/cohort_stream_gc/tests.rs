@@ -485,6 +485,191 @@ async fn an_orphan_key_with_a_recent_prefix_in_another_stream_is_kept() {
     assert_eq!(entries_under(&js, &newer).await, 1);
 }
 
+/// Stream A is a cohort stream with an idle prefix whose key has no record.
+/// Stream B has a cohort stream's name and subjects and a `max_age`, so its
+/// prefixes are not listed: the key may have a recent log there, and A's
+/// prefix is kept. B's own idle prefix, whose key has no record either, is
+/// never swept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cohort_stream_with_changed_settings_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let now = idle_clock();
+    let changed = CohortLocation::mint(
+        Some(AGENT),
+        &key_without_record(),
+        instant(now) - chrono::Duration::days(1),
+    )
+    .unwrap();
+    js.create_stream(jetstream::stream::Config {
+        max_age: std::time::Duration::from_secs(7 * 24 * 60 * 60),
+        ..changed.stream_config(1).unwrap()
+    })
+    .await
+    .unwrap();
+    store_entries(&js, &changed, 1, 3).await;
+    let orphan = prefix_days_ago(&js, &key_without_record(), instant(now), 0, 2).await;
+    assert_ne!(orphan.stream, changed.stream);
+
+    let stats = sweep(&js, now, 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 2,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+    assert_eq!(entries_under(&js, &changed).await, 3);
+}
+
+/// A `SESSIONS_` stream whose subjects are wider than a cohort's is not
+/// listed, and could hold a recent log of any key: the idle prefix of a key
+/// with no record, in a cohort stream beside it, is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_with_wider_log_subjects_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    js.create_stream(jetstream::stream::Config {
+        name: "SESSIONS_20200101_handmade".into(),
+        subjects: vec!["slog.20200101.handmade.>".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (_, orphan) = orphan_with_entries(&js, 2).await;
+
+    let stats = sweep(&js, idle_clock(), 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 2,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+}
+
+/// A first-entry subject under a prefix `mint` does not give is no listed
+/// prefix, and could be a recent log of the orphan's key: the orphan's idle
+/// prefix is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_entry_of_no_minted_prefix_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let (_, orphan) = orphan_with_entries(&js, 2).await;
+    let (session, incarnation) = orphan.prefix.rsplit_once('.').unwrap();
+    let stray = format!("{session}.{}.1", &incarnation[..31]);
+    js.publish(stray, "x".into()).await.unwrap().await.unwrap();
+
+    let stats = sweep(&js, idle_clock(), 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 1,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+}
+
+/// An old cohort stream holding only entry 2 of a prefix lists no session
+/// log: it is counted as unmapped and, holding messages, is not removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_with_messages_but_no_first_entry_is_counted_as_unmapped() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let location = stream_without_a_first_entry(&js, at(STREAM_DAY)).await;
+
+    let stats = sweep(&js, unix(OLD_ENOUGH), 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert!(stream_exists(&js, &location.stream).await);
+}
+
+/// Stream A holds an idle prefix whose key has no record. Stream B, a cohort
+/// stream of the day before, holds only entry 2 of another prefix: nothing
+/// lists those entries, and they could be the recent log of A's key, so A's
+/// prefix is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_with_entries_but_no_first_entry_defers_no_record_cascades() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let now = idle_clock();
+    let headless =
+        stream_without_a_first_entry(&js, instant(now) - chrono::Duration::days(1)).await;
+    let orphan = prefix_days_ago(&js, &key_without_record(), instant(now), 0, 2).await;
+    assert_ne!(orphan.stream, headless.stream);
+
+    let stats = sweep(&js, now, 5).await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 2,
+            prefixes: 1,
+            idle_orphans: 1,
+            kept_unlisted: 1,
+            unmapped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(entries_under(&js, &orphan).await, 2);
+}
+
+/// The stream listing saw entry 2 of a prefix, and the stream was emptied
+/// before the pass listed its subjects: it holds nothing to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_emptied_after_the_stream_listing_is_not_counted_as_unmapped() {
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let listed_before = listed_then_emptied(&js, at(STREAM_DAY)).await;
+
+    let stats = cohort_cleanup_pass(
+        &context(&js, None).await,
+        &[listed_before],
+        unix(STILL_YOUNG),
+        &options(5),
+    )
+    .await;
+
+    assert_eq!(
+        stats,
+        CohortCleanupStats {
+            streams: 1,
+            ..Default::default()
+        }
+    );
+}
+
 /// The UTC date of every stream the removal tests make, at noon.
 const STREAM_DAY: &str = "2026-12-03T12:00:00Z";
 /// The last instant a stream of [`STREAM_DAY`] is too young to remove.

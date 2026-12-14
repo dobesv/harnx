@@ -43,6 +43,14 @@ pub fn encode_timestamp_session_id(seconds: u64) -> String {
     URL_SAFE_NO_PAD.encode((seconds as u32).to_be_bytes())
 }
 
+/// A stand-in with the serialized size of any ID the timestamp generator can
+/// return. `encode_timestamp_session_id` always encodes exactly four bytes, so
+/// every result has the same length, and its base64url alphabet never needs
+/// JSON escaping. Size checks that run before reservation measure this value.
+pub(crate) fn generated_session_id_size_bound() -> String {
+    encode_timestamp_session_id(u64::from(u32::MAX))
+}
+
 /// Decode a 6-char base64url session ID back to Unix seconds. Returns None if not a valid short ID.
 pub fn decode_timestamp_session_id(id: &str) -> Option<u64> {
     if id.len() != 6 {
@@ -260,6 +268,20 @@ mod tests {
         let id = encode_timestamp_session_id(seconds);
         assert_eq!(id.len(), 6);
         assert_eq!(decode_timestamp_session_id(&id), Some(seconds));
+    }
+    #[test]
+    fn generated_session_id_size_bound_matches_every_generated_id() {
+        let bound = serde_json::to_vec(&generated_session_id_size_bound())
+            .unwrap()
+            .len();
+        // u64 inputs above u32::MAX truncate, so these span the whole domain.
+        for seconds in [0, 1, 1_780_000_000, u64::from(u32::MAX), u64::MAX] {
+            let id = encode_timestamp_session_id(seconds);
+            assert_eq!(serde_json::to_vec(&id).unwrap().len(), bound, "{id}");
+            assert_eq!(bound, id.len() + 2, "base64url needs no JSON escaping");
+        }
+        let generated = generate_session_id(|_| false);
+        assert_eq!(serde_json::to_vec(&generated).unwrap().len(), bound);
     }
 
     #[test]

@@ -68,6 +68,42 @@ fn compaction_target(config: &GlobalConfig) -> (String, session::CompactionFence
 }
 
 #[test]
+fn compaction_records_the_durable_sequence_of_a_retained_legacy_prompt() {
+    let entries = [
+        SessionLogEntry::Message {
+            id: None,
+            role: MessageRole::User,
+            content: MessageContent::Text("legacy prompt".into()),
+            timestamp: None,
+            fence_token: None,
+        },
+        entry(MessageRole::Assistant, "reply"),
+    ];
+    let (config, log) = setup(&entries, "");
+    let (id, fence) = compaction_target(&config);
+    let keep_plan = crate::config::compaction::KeepPlan {
+        prompt_idx: Some(0),
+        tail_from: 1,
+    };
+    assert!(
+        Config::apply_compaction_summary(&config, &id, &fence, "summary".into(), keep_plan)
+            .unwrap()
+    );
+    let assert_kept_prompt = || {
+        let guard = config.read();
+        let messages = &guard.session.as_ref().unwrap().messages;
+        let prompt = &messages[0];
+        assert_eq!(prompt.content.to_text(), "legacy prompt");
+        assert_eq!(prompt.id, None);
+        assert_eq!(prompt.log_seq, Some(4));
+        assert_eq!(messages[1].log_seq, Some(5));
+    };
+    assert_kept_prompt();
+    reload(&config, &log);
+    assert_kept_prompt();
+}
+
+#[test]
 fn compaction_rejects_a_replaced_window_after_snapshot() {
     let entries = [entry(MessageRole::User, "first prompt")];
     let (config, log) = setup(&entries, "");

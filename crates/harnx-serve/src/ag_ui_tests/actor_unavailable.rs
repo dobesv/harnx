@@ -187,7 +187,7 @@ async fn actor_requests_report_unavailable_instead_of_panicking() {
     let (closed, closed_rx) = fake_handle(1);
     drop(closed_rx);
     assert!(matches!(
-        actor_calls::subscribe(&closed).await,
+        actor_calls::subscribe(&closed, None).await,
         Err(AgUiError::Unavailable(_))
     ));
     assert!(matches!(
@@ -199,7 +199,7 @@ async fn actor_requests_report_unavailable_instead_of_panicking() {
     let (dropping, mut dropping_rx) = fake_handle(2);
     let drain = tokio::spawn(async move { while dropping_rx.recv().await.is_some() {} });
     assert!(matches!(
-        actor_calls::subscribe(&dropping).await,
+        actor_calls::subscribe(&dropping, None).await,
         Err(AgUiError::Unavailable(_))
     ));
     drop(dropping);
@@ -232,14 +232,20 @@ async fn subscribe_current_refuses_unconfirmed_incarnation_for_guarded_request()
     let key = SessionKey::local("plain", "ag-ui-unconfirmed-incarnation");
     let (handle, mut rx) = fake_handle(1);
     let (_config, registry) = registry_with(&key, handle);
+    let expected = chrono::DateTime::UNIX_EPOCH;
     let actor = tokio::spawn(async move {
-        let Some(SessionCommand::Subscribe { reply }) = rx.recv().await else {
-            panic!("expected subscribe");
+        let Some(SessionCommand::Guarded {
+            authorized,
+            request: crate::session_actor::GuardedRequest::Subscribe(reply),
+        }) = rx.recv().await
+        else {
+            panic!("expected guarded subscribe");
         };
+        assert_eq!(authorized, expected);
         let _ = reply.send(subscription(None));
         assert!(matches!(rx.recv().await, Some(SessionCommand::Unsubscribe)));
     });
-    let outcome = actor_calls::subscribe_current(&registry, &key, Some(chrono::Utc::now())).await;
+    let outcome = actor_calls::subscribe_current(&registry, &key, Some(expected)).await;
     let Err(AgUiError::Unavailable(message)) = outcome else {
         panic!("a guarded request must not use an unconfirmed incarnation");
     };

@@ -114,7 +114,17 @@ reserved via `create_or_read_session_metadata` — live in
   existing session, and groups/roles grant scope — never ownership.
 - **Guard-to-actor incarnation binding**: When `guard_session_request` authorizes
   an existing record, it attaches `AuthorizedIncarnation(record.metadata.created_at)`
-  to the request (deferred creates carry `None`). Guarded `session/get`
+  to the request. Deferred claims take the same timestamp from the record
+  that passed `authorize_claim_record`, including a registered actor's leader
+  reread. Only unguarded requests carry `None`.
+  For prompts, decisions, surface actions, cancellation and compaction,
+  `ag_ui_rpc/actor.rs::ActorRequest::resolve` asks the actor to confirm its
+  observer before sending any command, including a prompt's resume decisions.
+  A cold actor attaches to the authorized cut. A warm actor validates its
+  existing cut. Keep the returned handle for the entire request because a
+  second lookup by key can return a replacement actor. Interaction conflict
+  recovery checks the original timestamp again on its separate read.
+  Guarded `session/get`
   (`crates/harnx-serve/src/ag_ui_rpc.rs::handle_get`) and AG-UI SSE `POST` runs
   (`crates/harnx-serve/src/ag_ui/actor_calls.rs::attach_for_run`) verify
   `AuthorizedIncarnation::admits(authorized, attached)` against
@@ -145,7 +155,9 @@ an existing stream. Leftover orphans are collected by the periodic GC pass and
 `session_stream_orphans.rs`): an orphan goes once its last write is older than
 the retention window, empty or not, through the full session cascade, with
 metadata, leases, A2A and the stream's age re-read immediately before each
-delete, at most 100 deletions per pass. The same pass and commands sweep
+delete, at most 100 deletions per pass. The sweeps enter the cascade through
+`delete_orphan_session_state`, which reads the record from the leader itself
+and changes nothing for a key that has one. The same pass and commands sweep
 cohort logs that no record names, by prefix rather than by stream, and delete
 old, empty cohort streams, each with its own batch limit
 (`cohort_stream_gc.rs`; listing in `cohort_stream_orphans.rs`; rules in
@@ -180,10 +192,9 @@ other prompt-scope callers cannot claim a partially deleted ID, and re-running
 no canonical record at start skips the final purge, so it never removes a
 record a later creator wrote. The reorder protects the canonical key only while
 the owner record remains; it does not fence later incarnations of a reused ID
-in storage — media, plans, raw transcript streams, in-flight workers, deferred
-creates, key-only RPCs, and live NATS advisories before an open stream's next
-durable cut check are not incarnation-fenced (actors, observers, and guarded
-`session/get` / AG-UI SSE runs are, as noted above). One case is caught: a
+in storage. Media, plans, raw transcript streams, in-flight workers, direct
+storage routes, and live NATS advisories before an open stream's next durable
+cut check remain outside the guard-to-actor check above. One case is caught: a
 cohort session deleted and created again between a deletion's record read and
 its close, or its second read of a record it found already closed, is left
 alone by that deletion, apart from the old prefix (see below).
@@ -278,9 +289,12 @@ of a closed location fail is set out in
 [sessions](sessions.md#deleting-a-cohort-session).
 
 Once the record is purged, a fresh read takes the session for legacy, and
-nothing in the broker says it was cohort. What stops a `SESSION_<hash>` stream
-being created for it is per-process: see
-[sessions](sessions.md#deleting-a-cohort-session).
+nothing in the broker says it was cohort. For an hour, the deletion marker the
+purge leaves at the record's key stops a `SESSION_<hash>` stream being created
+for it in every process; after that, only a process that knew the session as
+cohort refuses it, and only through connections to the server it learned that
+from, since a process keeps what it knows of a session's location per server.
+See [sessions](sessions.md#deleting-a-cohort-session).
 
 ### Canonical `cid:` URL scheme
 

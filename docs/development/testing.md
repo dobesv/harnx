@@ -49,6 +49,19 @@ proxy, and telemetry variables cleared, and preserve `SystemRoot` via
 `crates/harnx-mcp-remote/tests/it/native_observability_nats.rs` (`SystemRoot`)
 and `crates/harnx-serve/tests/it/access_agents.rs` (`FIXTURE_ENV_KEYS`).
 
+Real-filesystem fixtures that run on Windows must use Windows-portable
+filenames (never literal `\`, `"`, or other reserved characters on disk; keep
+escaped-name tests as pure selector/unit cases or match serialized byte width
+with portable UTF-8 names as in
+`crates/harnx-fs-tools/tests/it/nats_fs/listing_budget.rs`). On Windows,
+`harnx-fs-tools` model `find` searches without the `\\?\` verbatim prefix via
+`without_verbatim_prefix`, so `collect_found_paths` fails to `strip_prefix` a
+canonical `TempDir` search root and returns plain absolute paths (`C:\...` or
+`\\host\share\...`). Tests comparing model `find` output against temp fixture
+names must strip `\\?\UNC\` or `\\?\` from the canonical root and check
+`Path::strip_prefix(&plain_root)` rather than assuming bare relative rows or
+falling back to suffix matching (`listing_budget/mcp.rs`).
+
 ### Bridged tool servers in tests
 
 Integration tests that need `bash_exec` register a bash tool server via `harnx-mcp-bridge`:
@@ -297,3 +310,31 @@ A test that subscribed and flushed missed its one listing about once in twenty
 stress runs. `journal_layout.rs` checks each journal lookup lists only its own
 round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
 the journal once.
+
+### Exact serialized-envelope tests and provenance clocks
+
+Tests that assert exact serialized `CallToolResult` byte boundaries through
+native dispatch (such as
+`crates/harnx-bash-tools/tests/it/nats_delivery_budget.rs`) face two
+non-obvious pitfalls:
+
+- **Platform clock width in `DateTime<Utc>`**: `chrono` serializes
+  `ExecutionContextObservation::observed_at` and
+  `ToolObservationProvenance::worker_received_at` using RFC 3339 with trailing
+  zero 3-digit fractional groups omitted (`...Z`, `.123Z`, `.123456Z`,
+  `.123456789Z`). Linux `CLOCK_REALTIME` emits up to 9 fractional digits (30
+  bytes), while macOS/Darwin produces microsecond-aligned timestamps (at most 6
+  fractional digits, 27 bytes). Sizing an exact cap from a synthetic 9-digit
+  timestamp or waiting for a 30-byte live wall-clock reading passes on Linux and
+  fails on macOS. Enable `harnx-toolset-server`'s opt-in `test-support` feature
+  in `[dev-dependencies]` only and call
+  `harnx_toolset_server::test_support::set_provenance_time(SystemTime)` before
+  starting the server (guarded by `require_nextest()` and `OnceLock`); keep
+  real dispatch, provenance attestation, validation, and budget enforcement
+  enabled.
+- **NATS journal replay on reused `call_id`s**: Retrying with an already
+  completed `call_id` replays the journaled completion instead of executing
+  again ([Oversized terminal tool replies](../nats/tool-results.md#oversized-terminal-tool-replies)).
+  Use distinct, equal-width `call_id`s (such as `"size"`, `"fits"`, `"over"`)
+  for sizing, exact-fit, and cap-minus-one requests so neither boundary triggers
+  a replay or shifts envelope byte length.

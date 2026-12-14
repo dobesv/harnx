@@ -1,6 +1,61 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.0 (2026-12-12)
+
+### Breaking Changes
+
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+- exported trace span names change from `llm_request`,
+`tool_call`, and `agent_turn` to `chat {model}`, `execute_tool {tool}`,
+and `invoke_agent {agent}` (or bare operation names when empty).
+
+### Features
+
+- align GenAI span names and add opt-in content export (#3235)
+- read and write cohort session logs, creation off (#3266)
+- save Aristarchus review records with script tools (#3290)
+- move direct session-stream users onto the log layer (#3291)
+- delete a cohort session's log in the deletion cascade (#3300)
+- retain oversized tool results under opt-in output policies (#3338)
+- search earlier results and index compaction sources (#3335)
+- sweep cohort streams in the session GC (#3343)
+- report cohort streams in session stats and harden the … (#3365)
+- preview UI mockups and flow diagrams from Daedalus plans (#3397)
+- harmonize plans read limits and explicit overflow errors (#3404)
+- Add an attribution footer to GitHub comments that agents post through dedicated tools. Middleware `tool_input()` now includes the current `model` (as `client:model`). The example `github-token.yaml` gains a `github-mcp-attribution` middleware for the GitHub MCP comment and review tools. Pantheon adds `bash_gh_issue_comment`, `bash_gh_pr_comment` and `bash_gh_pr_reply`, grants them to Atlas and tells it to use them instead of `gh`. Pantheon and Coding declare the `github-attribution` middleware, and their prompts no longer forbid footers that tools add. Raw `gh` and `curl` posts get no footer.
+
+### Fixes
+
+- restore the Bash prompt budget and stabilize flaky tests (#3258)
+- update rust crate jsonschema to 0.64.0 (#3248)
+- fix test races and Python host-call timeout status (#3283)
+- flush worker shutdown NAKs and fix fault-injection test races (#3292)
+- reject findings notes older than the review snapshot (#3293)
+- update rust crate process-wrap to v11 (#2993)
+- update the AG-UI adapter to 0.1.13
+- update rust crate tree-sitter to 0.27.0 (#3123)
+- update rust crate metrics-exporter-prometheus to 0.19.0 (#3254)
+- update rust crate bashkit to v0.23.0 (#3069)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.2 (#3315)
+- update rust crate fancy-regex to 0.21.0 (#3325)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.3 (#3354)
+- flag avoidable scope in pull request reviews (#3372)
+- keep observer-backed writes in the session their cut pinned (#3369)
+- update dependency @radix-ui/react-dropdown-menu to v2.2.4 (#3376)
+- update rust crate jsonschema to 0.65.0 (#3383)
+- harden session logs before cohort creation is turned on (#3387)
+- retry the record read before creating a session's stream (#3388)
+- regenerate session titles on events instead of a timer (#3395)
+- preserve review scope and paged gaps on resume (#3400)
+- keep pre-submit checks with Atlas and Sisyphus (#3407)
+- The coding compaction prompt asks the summarizer for a "Sources worth reloading" section: at most 15 one-line entries, each with what the source is, what it established and its `call_id`, copied exactly from the transcript's `<tool_result call_id="…">` attribute or from the earlier summary's section. Entries carry forward across compactions, merged and pruned to the cap. The section says how to reread a source, how to continue a scan that stopped (`status: "scanning"`, or a text reply saying the scan stopped), and how to target a listed entry with `index_min` when a `call_id` repeats.
+
 ## 0.5.2 (2026-12-02)
 
 ### Features

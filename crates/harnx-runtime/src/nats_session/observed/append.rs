@@ -126,7 +126,11 @@ impl NatsSession {
                 }
             }
             plan.cut().validate().await?;
-            if let Some(sequence) = log.try_append_fenced(entry, tail, message_id).await? {
+            if let Some(sequence) = plan
+                .cut()
+                .try_append(log, entry, Some(tail), message_id)
+                .await?
+            {
                 return Ok(sequence);
             }
             let previous_tail = tail;

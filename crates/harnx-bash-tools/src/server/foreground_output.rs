@@ -46,6 +46,22 @@ impl ForegroundOutput {
         (collected(self.stdout), collected(self.stderr))
     }
 
+    pub fn into_strings_with_integrity(
+        self,
+    ) -> Result<(String, String, [super::text_integrity::Utf8Integrity; 2]), ErrorData> {
+        // Inspect the original bytes while complete pipe captures are still owned.
+        // Loss in an excluded row need not invalidate a positional selection.
+        let integrity = [&self.stdout, &self.stderr].map(|pipe| {
+            super::text_integrity::Utf8Integrity::inspect(
+                pipe.as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .map_or(&[], Vec::as_slice),
+            )
+        });
+        let (stdout, stderr) = self.into_strings()?;
+        Ok((stdout, stderr, integrity))
+    }
+
     pub fn into_strings(self) -> Result<(String, String), ErrorData> {
         let stdout = self.stdout.expect("stdout collected")?;
         let stderr = self.stderr.expect("stderr collected")?;

@@ -10,6 +10,7 @@
 //! successful result as an error, and an upstream `isError` is kept.
 
 mod aggregate;
+mod excerpt;
 mod parts;
 mod presentation;
 mod preview;
@@ -22,6 +23,7 @@ use harnx_toolset::ToolInvokeError;
 use serde_json::{json, Value};
 
 use crate::output_policy::{OutputPolicies, OutputPolicy};
+pub use excerpt::TextExcerpt;
 use parts::{may_replace, replace_part};
 pub use presentation::{recovery_hint, result_limit_notice, text_mime, FitJob};
 use storage::{Retention, Storage};

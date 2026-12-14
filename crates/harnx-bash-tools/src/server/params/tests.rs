@@ -183,7 +183,7 @@ fn nested_wait_schema_matches_flat_wait_properties() {
     assert_eq!(nested_properties.len(), 7);
     assert_eq!(
         nested_properties["on_overflow"]["enum"],
-        json!(["auto", "head_tail", "outline", null])
+        json!(["auto", "head_tail", "outline", "error", null])
     );
     assert!(!nested_properties.contains_key("execution_id"));
     assert_eq!(nested["additionalProperties"], false);

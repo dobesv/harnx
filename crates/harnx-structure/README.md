@@ -37,6 +37,42 @@ from `resolve_format`, described below. Scalars, empty documents, prose without
 a JSON segment, incomplete parses and inputs over `MAX_SOURCE_BYTES` fall back
 without an outline.
 
+
+### Explicit complete-or-error reads
+
+Use `on_overflow: "error"` with a sufficient `max_output_bytes` when a native
+filesystem, attachment, command/log, or built-in Bash consumer must not process
+a successful preview. Explicit error survives script and structural selection
+resolution. Exact fits succeed; additional byte, line, entry, or known capture
+loss fails through the tool's normal error channel. `auto`, `head_tail`, and
+`outline` keep their existing behavior.
+
+Completeness covers the intentionally selected window: grep, explicit paging,
+head/tail, or a structural selection applies before checking its budget. An
+omitted ordinary preview line limit does not silently discard lines in error
+mode. Byte budgets and independent input/structural/transport limits still
+apply; structural line and entry safety caps can require a smaller explicit
+page. Outline depth is intentional selection, but an incomplete syntax index
+cannot become a successful strict outline. Head/tail windows concatenate
+nonoverlapping regions without adding markers, including explicit zero counts.
+
+Ordinary text reads measure selected text (including requested line prefixes);
+structural outlines count rows and, in scripts, encoded entry data under their
+120 KiB safety cap. Native command reports and built-in Bash measure their full
+serialized report, including metadata; image reads measure their serialized
+response. Error diagnostics may exceed an impossibly small success budget.
+
+Command output failure happens **after execution**, possibly after side effects.
+Inspect preserved status and exit code before deciding what to do next. Native
+Bash supplies an execution ID and `read_exec_log` recovery. Built-in Bash has no
+retained logs: discarded capture fails unless a head-only selection is provably
+present in complete captured lines. A running process is assessed against logs
+available at read time, not its future output. Don't blindly rerun commands.
+
+These guarantees cover native handlers. MCP bridges can independently replace
+upstream responses with previews; end-to-end complete-or-error behavior through
+such bridges is not guaranteed. Fixed-policy command templates and JSONL
+protocols do not gain a mode option.
 ## Format resolution
 
 `resolve_format(&FormatHint { language, mime, path }, source)` is the one

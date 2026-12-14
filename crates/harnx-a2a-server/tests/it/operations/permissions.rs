@@ -25,6 +25,7 @@ use harnx_core::crypto::sha256;
 use harnx_runtime::{
     nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease},
     nats_session_metadata::{SessionMetadataStore, SESSION_METADATA_BUCKET},
+    session_log_layout::CohortLocation,
 };
 use std::time::Duration;
 
@@ -365,6 +366,49 @@ async fn worker_permissions_flow() -> Result<()> {
     );
 
     lease.release().await?;
+    Ok(())
+}
+
+/// Each restricted role creates a cohort stream, publishes entry 1 of a session log to it with an
+/// ack, and reads it back from the stream.
+#[tokio::test]
+async fn restricted_roles_can_append_to_a_cohort_session_log() -> Result<()> {
+    harnx_core::require_nextest();
+    for (user, password) in [
+        ("a2a_backend", "a2a_backend_test_password"),
+        ("worker", "worker_test_password"),
+    ] {
+        tokio::time::timeout(DEADLINE, cohort_session_log_flow(user, password))
+            .await
+            .with_context(|| format!("{user} cohort session log deadline"))??;
+    }
+    Ok(())
+}
+
+async fn cohort_session_log_flow(user: &str, password: &str) -> Result<()> {
+    let config = load_permissions_config();
+    let (_broker, url, _) = Broker::start_with_config(&config).await?;
+    let client = async_nats::ConnectOptions::new()
+        .user_and_password(user.into(), password.into())
+        .connect(&url)
+        .await?;
+    let js = jetstream::new(client);
+
+    let location = CohortLocation::mint(Some("test-agent"), "cohort_perm_session", Utc::now())?;
+    js.create_stream(location.stream_config(1)?)
+        .await
+        .with_context(|| format!("{user} creates the cohort stream"))?;
+
+    let subject = format!("{}.1", location.prefix);
+    js.publish(subject.clone(), "entry".into())
+        .await
+        .with_context(|| format!("{user} publishes to {subject}"))?
+        .await
+        .with_context(|| format!("{user} gets an ack for {subject}"))?;
+
+    let stream = js.get_stream(&location.stream).await?;
+    let message = stream.get_last_raw_message_by_subject(&subject).await?;
+    assert_eq!(message.payload.as_ref(), b"entry");
     Ok(())
 }
 

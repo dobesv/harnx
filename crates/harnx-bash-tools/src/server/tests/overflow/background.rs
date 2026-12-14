@@ -104,3 +104,7 @@ async fn non_overflowing_log_control_bytes_keep_ordinary_content() {
     assert!(text.contains("visibletext"), "{text}");
     assert!(!text.contains("Outline unavailable"));
 }
+
+mod strict;
+
+mod strict_paths;

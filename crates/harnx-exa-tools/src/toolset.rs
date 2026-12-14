@@ -1,8 +1,14 @@
 use crate::server::{
     web_fetch_schema, web_search_schema, ExaServer, WebFetchParams, WebSearchParams,
 };
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use harnx_toolset::{ToolInvokeError, ToolProgressKind, ToolSpec, Toolset};
+use harnx_core::cid_url::SessionRef;
+use harnx_toolset::{
+    ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressKind, ToolSpec, Toolset,
+};
+use harnx_toolset_server::{output_policy::OutputPolicies, result_limits::ResultLimits};
 use rmcp::model::{CallToolResult, ErrorData};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -17,12 +23,14 @@ const WEB_FETCH_DESCRIPTION: &str =
 #[derive(Clone)]
 pub struct ExaToolset {
     server: ExaServer,
+    results: Arc<ResultLimits>,
 }
 
 impl ExaToolset {
     pub fn new() -> Self {
         Self {
             server: ExaServer::new(),
+            results: Arc::new(ResultLimits::default()),
         }
     }
 
@@ -30,7 +38,26 @@ impl ExaToolset {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             server: ExaServer::with_base_url(base_url),
+            results: Arc::new(ResultLimits::default()),
         }
+    }
+
+    /// Set presentation policies. Set storage afterwards: this replaces prior storage.
+    pub fn with_output_policies(mut self, policies: OutputPolicies) -> Self {
+        self.results = Arc::new(ResultLimits::from_policies(policies));
+        self
+    }
+
+    /// Retain oversized originals as attachments of the trusted invoking session.
+    pub fn with_result_storage(
+        mut self,
+        jetstream: async_nats::jetstream::Context,
+        replicas: usize,
+    ) -> Self {
+        let policies = self.results.policies().clone();
+        self.results =
+            Arc::new(ResultLimits::from_policies(policies).with_storage(jetstream, replicas));
+        self
     }
 }
 
@@ -43,6 +70,16 @@ impl Default for ExaToolset {
 fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, ToolInvokeError> {
     serde_json::from_value(args)
         .map_err(|error| ToolInvokeError::Recoverable(format!("invalid tool arguments: {error}")))
+}
+
+/// Invalid caller identity disables retention without logging caller-controlled IDs.
+fn owning_session(context: &ToolInvocationContext) -> Option<SessionRef> {
+    let session = context.invoking_session.as_ref()?;
+    SessionRef::new(
+        session.agent.clone().filter(|agent| !agent.is_empty()),
+        session.session_id.clone(),
+    )
+    .ok()
 }
 
 fn map_result(result: Result<CallToolResult, ErrorData>) -> Result<Value, ToolInvokeError> {
@@ -100,7 +137,27 @@ impl Toolset for ExaToolset {
         args: Value,
         _cancel: CancellationToken,
     ) -> Result<Value, ToolInvokeError> {
-        match tool {
+        self.invoke_contextual(tool, args, None).await
+    }
+
+    async fn invoke_with_context(
+        &self,
+        invocation: ToolInvocation,
+    ) -> Result<Value, ToolInvokeError> {
+        let session = owning_session(&invocation.context);
+        self.invoke_contextual(&invocation.tool, invocation.args, session.as_ref())
+            .await
+    }
+}
+
+impl ExaToolset {
+    async fn invoke_contextual(
+        &self,
+        tool: &str,
+        args: Value,
+        session: Option<&SessionRef>,
+    ) -> Result<Value, ToolInvokeError> {
+        let result = match tool {
             "web_search_exa" => {
                 let params = parse_args::<WebSearchParams>(args)?;
                 map_result(self.server.web_search_impl(params).await)
@@ -112,7 +169,8 @@ impl Toolset for ExaToolset {
             _ => Err(ToolInvokeError::Recoverable(format!(
                 "unknown exa tool: {tool}"
             ))),
-        }
+        }?;
+        self.results.normalize_tool(tool, result, session).await
     }
 }
 

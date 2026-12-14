@@ -1,5 +1,6 @@
 use crate::script_result::ResultStyle;
 use crate::script_schema;
+use crate::server::model_list::find_locations;
 use crate::server::{
     location_args, EditFileParams, FindFilesParams, FsServer, InsertParams, ListDirectoryParams,
     ReReplaceParams, ReadFileParams, RollbackParams, SearchFilesParams, WriteAttachmentParams,
@@ -18,6 +19,11 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+tokio::task_local! {
+    /// Native dispatch will finalize metadata and consume deferred result budgets.
+    pub(crate) static NATIVE_DISPATCH: ();
+}
 
 /// Toolset exposing the filesystem tools (read, write, write_attachment,
 /// edit, insert, re_replace, ls, grep, find, rollback_file) backed by [`FsServer`].
@@ -184,17 +190,6 @@ fn discovered_locations(
     })
 }
 
-fn find_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
-    text.lines()
-        .take_while(|line| !line.is_empty() && !line.starts_with('['))
-        .filter(|line| !line.starts_with("No files found"))
-        .map(|line| ToolProgressLocation {
-            path: root.join(line),
-            line: None,
-        })
-        .collect()
-}
-
 fn grep_locations(root: &Path, text: &str) -> Vec<ToolProgressLocation> {
     let mut locations = std::collections::BTreeMap::new();
     for line in text.lines() {
@@ -292,7 +287,7 @@ impl Toolset for FsToolset {
     ) -> Result<Value, ToolInvokeError> {
         let result = self
             .server
-            .invoke_tool_value(tool, args, ResultStyle::Model)
+            .invoke_tool_value_presented(tool, args, ResultStyle::Model)
             .await;
         map_result(result)
     }
@@ -310,15 +305,23 @@ impl Toolset for FsToolset {
         } else {
             ResultStyle::Model
         };
-        let result = self
-            .server
-            .invoke_tool_value(&invocation.tool, invocation.args, style)
+        let result = NATIVE_DISPATCH
+            .scope(
+                (),
+                self.server
+                    .invoke_tool_value_presented(&invocation.tool, invocation.args, style),
+            )
             .await;
-        if let Ok(result) = &result {
-            if let Some(patch) =
-                discovered_locations(&self.server, &invocation.tool, &location_args, result)
-            {
-                invocation.context.progress.update(patch);
+        let deferred_find = style == ResultStyle::Model
+            && invocation.tool == "find"
+            && crate::server::model_list::defer_find(&self.server, &location_args);
+        if !deferred_find {
+            if let Ok(result) = &result {
+                if let Some(patch) =
+                    discovered_locations(&self.server, &invocation.tool, &location_args, result)
+                {
+                    invocation.context.progress.update(patch);
+                }
             }
         }
         map_result(result)

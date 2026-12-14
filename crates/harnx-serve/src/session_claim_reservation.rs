@@ -17,6 +17,7 @@ use harnx_runtime::nats_session_metadata::{
     session_properties, MetadataRecord, SessionInitializer, SessionMetadataStore,
 };
 
+use crate::session_access::AuthorizedIncarnation;
 use crate::session_actor::{ResolvedAgentTarget, SessionKey};
 use crate::session_claim::guard_not_found;
 use crate::{ensure_frontend_nats_owner, serve_nats_jetstream, Server};
@@ -58,7 +59,7 @@ impl Server {
         identity: &crate::request_identity::RequestIdentity,
         session: &str,
         scoped: &harnx_runtime::config::GlobalConfig,
-    ) -> Result<()> {
+    ) -> Result<AuthorizedIncarnation> {
         let key = SessionKey::new(target.clone(), session);
         // Row h: a live actor registered in this serve process without
         // metadata means the ID is not claimable (R10); a record found on
@@ -84,7 +85,7 @@ impl Server {
         target: &ResolvedAgentTarget,
         key: &SessionKey,
         identity: &crate::request_identity::RequestIdentity,
-    ) -> Result<()> {
+    ) -> Result<AuthorizedIncarnation> {
         let record = self
             .read_session_record(target.cluster(), &key.storage_key())
             .await
@@ -117,7 +118,7 @@ impl Server {
         identity: &crate::request_identity::RequestIdentity,
         session: &str,
         scoped: &harnx_runtime::config::GlobalConfig,
-    ) -> Result<()> {
+    ) -> Result<AuthorizedIncarnation> {
         let claim = self
             .reserve_session_metadata(target, identity, session, scoped)
             .await?;
@@ -204,11 +205,11 @@ fn authorize_claim_record(
     agent_ref: &str,
     caller: harnx_core::access_rules::CallerView<'_>,
     record: &MetadataRecord,
-) -> Result<()> {
+) -> Result<AuthorizedIncarnation> {
     let owner = claim_record_owner(record)?;
     rules
         .can_access_session(agent_ref, caller, owner.as_deref())
-        .then_some(())
+        .then_some(AuthorizedIncarnation(record.metadata.created_at))
         .ok_or_else(guard_not_found)
 }
 
@@ -283,7 +284,10 @@ mod tests {
             revision: 1,
         };
 
-        assert!(authorize_claim_record(&rules, "plain", caller, &record).is_ok());
+        assert_eq!(
+            authorize_claim_record(&rules, "plain", caller, &record)?,
+            AuthorizedIncarnation(record.metadata.created_at)
+        );
 
         record.metadata.extensions.insert(
             harnx_runtime::nats_session_metadata::SESSION_PROPERTIES_NAMESPACE.to_string(),

@@ -2,6 +2,7 @@
 //! guards, the preview, and the guarded deletion cascade. Split from the
 //! module root so the pass loop (lease ownership, bounds) and the
 //! per-candidate rules stay separately readable.
+use super::log_size::{log_size, stream_probe_error, LogSize};
 use super::report::{CandidateRun, CleanupCandidate, PassAdmission};
 use super::{
     ManualCleanupOptions, ManualCleanupOverrides, SessionCleanupResult, SessionCleanupStatus,
@@ -94,17 +95,11 @@ impl CandidateProcessor<'_> {
                 revision_changed(&candidate, missing, false, false)
             }
             Ok(PassAdmission::Ready) if self.options.dry_run => {
-                match session_stream_bytes(self.jetstream, &candidate.storage_key, self.overrides)
-                    .await
-                {
-                    Ok(stream_bytes) => {
-                        let mut preview = SessionCleanupResult::new(
-                            candidate.storage_key,
-                            SessionCleanupStatus::WouldDelete,
-                        );
-                        preview.stream_bytes = stream_bytes;
-                        preview
-                    }
+                match log_size(self.jetstream, &candidate, self.overrides).await {
+                    Ok(size) => size.on(SessionCleanupResult::new(
+                        candidate.storage_key,
+                        SessionCleanupStatus::WouldDelete,
+                    )),
                     // Pre-mutation, no admission: a per-session error that
                     // still lets the preview cover the remaining candidates.
                     Err(error) => stream_probe_error(&candidate.storage_key, &error),
@@ -140,11 +135,10 @@ impl CandidateProcessor<'_> {
         candidate: CleanupCandidate,
     ) -> SessionCleanupResult {
         let storage_key = candidate.storage_key.clone();
-        let stream_bytes =
-            match session_stream_bytes(self.jetstream, &storage_key, self.overrides).await {
-                Ok(stream_bytes) => stream_bytes,
-                Err(error) => return stream_probe_error(&storage_key, &error),
-            };
+        let size = match log_size(self.jetstream, &candidate, self.overrides).await {
+            Ok(size) => size,
+            Err(error) => return stream_probe_error(&storage_key, &error),
+        };
         run.attempted += 1;
         if let Some(hook) = &self.overrides.after_admission {
             hook(&storage_key).await;
@@ -168,7 +162,7 @@ impl CandidateProcessor<'_> {
                     .finish(self.jetstream, self.lease_store.cloned(), &storage_key)
                     .await;
                 run.completed_cascades += 1;
-                cascade_outcome(completed, &candidate, stream_bytes)
+                cascade_outcome(completed, &candidate, size)
             }
             Err(error) if fence_refused(&error) => {
                 log::warn!(
@@ -180,9 +174,10 @@ impl CandidateProcessor<'_> {
                 log::warn!(
                     "manual expired-session cleanup cascade entry failed: session_id={storage_key} err={error:#}"
                 );
-                let mut failed =
-                    SessionCleanupResult::new(storage_key, SessionCleanupStatus::Failed);
-                failed.stream_bytes = stream_bytes;
+                let mut failed = size.on(SessionCleanupResult::new(
+                    storage_key,
+                    SessionCleanupStatus::Failed,
+                ));
                 failed.partial_possible = entry_failed_partway(&error);
                 failed.detail = SessionCleanupResult::error_detail(&error);
                 failed
@@ -243,17 +238,15 @@ impl CandidateProcessor<'_> {
 fn cascade_outcome(
     completed: Result<SessionDeleteResult>,
     candidate: &CleanupCandidate,
-    stream_bytes: u64,
+    size: LogSize,
 ) -> SessionCleanupResult {
     match completed {
         Ok(deleted) => match deleted.canonical_metadata {
             CanonicalMetadataPurge::Purged | CanonicalMetadataPurge::Absent => {
-                let mut deleted = SessionCleanupResult::new(
+                size.on(SessionCleanupResult::new(
                     candidate.storage_key.clone(),
                     SessionCleanupStatus::Deleted,
-                );
-                deleted.stream_bytes = stream_bytes;
-                deleted
+                ))
             }
             CanonicalMetadataPurge::RevisionChanged => {
                 revision_changed(candidate, false, true, true)
@@ -264,11 +257,10 @@ fn cascade_outcome(
                 "manual expired-session cleanup cascade failed: session_id={} err={error:#}",
                 candidate.storage_key
             );
-            let mut failed = SessionCleanupResult::new(
+            let mut failed = size.on(SessionCleanupResult::new(
                 candidate.storage_key.clone(),
                 SessionCleanupStatus::Failed,
-            );
-            failed.stream_bytes = stream_bytes;
+            ));
             failed.partial_possible = true;
             failed.detail = SessionCleanupResult::error_detail(&error);
             failed
@@ -321,38 +313,4 @@ fn revision_changed(
     result.missing_metadata = missing;
     result.partial_possible = partial_possible;
     result
-}
-
-/// A per-session error from the pre-mutation stream probe: recorded, never
-/// fatal, and (in real runs) never charged as an admission.
-fn stream_probe_error(storage_key: &str, error: &anyhow::Error) -> SessionCleanupResult {
-    log::warn!(
-        "manual expired-session cleanup: session stream inspection failed: session_id={storage_key} err={error:#}"
-    );
-    let mut result =
-        SessionCleanupResult::new(storage_key.to_string(), SessionCleanupStatus::Error);
-    result.detail = SessionCleanupResult::error_detail(error);
-    result
-}
-
-/// Pre-delete session-stream bytes; a metadata-only session (no stream)
-/// contributes zero, never an error. The `fail_stream_probe_for` test hook
-/// injects the broker-side stream-info failure nothing in this cluster can
-/// produce on demand.
-async fn session_stream_bytes(
-    jetstream: &async_nats::jetstream::Context,
-    storage_key: &str,
-    overrides: &ManualCleanupOverrides,
-) -> Result<u64> {
-    if overrides.fail_stream_probe_for.as_deref() == Some(storage_key) {
-        anyhow::bail!("injected stream probe failure for '{storage_key}'");
-    }
-    let name = crate::nats_session_log::stream_name_for_session(storage_key);
-    match jetstream.get_stream(&name).await {
-        Ok(stream) => Ok(stream.cached_info().state.bytes),
-        Err(error) if crate::nats_admin::stream_missing(&error.kind()) => Ok(0),
-        Err(error) => Err(error).with_context(|| {
-            format!("Failed to inspect session stream '{name}' for '{storage_key}'")
-        }),
-    }
 }

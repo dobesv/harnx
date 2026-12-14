@@ -12,7 +12,7 @@ You MUST run the full verification pipeline before committing:
 cargo build --workspace                                       # Compile the project, including sibling bins the e2e tests spawn
 cargo fmt --all                                               # Auto-format code (rustup uses rust-toolchain.toml version — matches CI)
 cargo clippy --workspace --all-targets -- -D warnings         # Lint — treat warnings as errors
-cargo nextest run $(cargo xtask affected)                    # Run the tests of every package the change can affect, once
+cargo xtask test                                              # Run affected packages without a reusable pass
 cargo nextest run --workspace -E 'test(=<name>) | ...' --stress-count=20  # Stress only the tests you added or changed
 cargo xtask quality                                           # Fail on rustqual findings the change adds or makes worse
 python3 scripts/check_changesets.py                           # Check that every changeset will reach a changelog
@@ -27,7 +27,27 @@ If the workspace build fails with `Permission denied (os error 13)` from
 `a2a-pb`'s vendored protoc binary can't run. Prefix cargo commands with
 `PROTOC=/usr/bin/protoc` to use the system protoc instead.
 
-**Scope the test run to the affected packages.** `cargo xtask affected` diffs
+**Reuse local passes.** Run `cargo xtask test` after the workspace build, even
+when you expect no affected packages. It applies the same selection as
+`cargo xtask affected` and supports the same `--base <rev>` override. It
+reports the affected, cached and remaining package counts, then runs nextest
+once for the remaining packages. An empty selection skips nextest.
+
+The last successful run lives in the Cargo target directory under
+`xtask/test-v1.json`. The runner hashes the files that differ from the base,
+including untracked files, and applies the dependency and test rules below
+to edits since that run. Staging or committing unchanged content keeps the
+cache useful. Changing the base commit, checkout, tool versions, sandbox mode,
+Cargo manifests or lockfile makes the runner retest the affected selection.
+Failed runs record no new passes. If files change during testing, rerun the
+command on the new tree.
+
+Use `cargo xtask test --force` to refresh every affected package, including
+after changes outside the checkout such as installing a different broker.
+For a specific test, a flake investigation or a custom nextest profile, run
+nextest directly. Direct runs and CI ignore the cache and never populate it.
+
+**Inspect the selection.** `cargo xtask affected` diffs
 the working tree, uncommitted and untracked files included, against its merge
 base with `origin/HEAD` (or `--base <rev>`) and prints `-p` arguments for every
 package whose tests the change can break, or `--workspace` when that is all of

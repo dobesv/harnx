@@ -49,10 +49,11 @@ never used as a persistence or routing key.
 - Resolves via `harnx_blob_store::resolve`, which handles both media object store and plan KV rendering.
 - **Security headers** on all responses:
   - `X-Content-Type-Options: nosniff`
-  - `Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox`
+  - The default CSP applies a sandbox, blocks scripts, and allows inline styles and same-origin images.
 - **Content-Disposition**:
   - `inline`: `text/plain` and non-SVG raster images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`).
-  - `attachment`: HTML, SVG, PDF, markdown, and all other types (forced download).
+  - HTML downloads by default. The Web UI appends `?preview` to the HTTP URL to open `text/html` inline in a new tab. The sandboxed preview permits inline styles and data images and blocks scripts, form submissions and base URLs. Store the canonical CID in plan links so each client can choose its viewer.
+  - SVG, PDF, markdown and other types use `attachment`.
 - **Caching**:
   - **Rules disabled**: `cid:media` emits `public, max-age=31536000, immutable`; `cid:plan` emits `no-cache` with ETag (`If-None-Match` returns `304 Not Modified`).
   - **Rules enabled**: Protected responses (including conditional `304 Not Modified` on plans) emit `Cache-Control: private, no-store`. Shared reverse proxies and CDNs should be purged when enabling access rules.

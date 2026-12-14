@@ -39,6 +39,10 @@ name = "harnx-bash-tools"
 path = "src/main.rs"
 
 [dev-dependencies]
+harnx-toolset-server = { path = "../harnx-toolset-server", features = ["test-support"] }
+async-nats = { workspace = true }
+harnx-nats-common = { workspace = true }
+harnx-test-bins = { path = "../harnx-test-bins" }
 chrono = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }

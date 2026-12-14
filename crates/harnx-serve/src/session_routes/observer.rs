@@ -65,7 +65,14 @@ pub(crate) fn updates(
                         Bytes::from_static(b"event: read-updated\ndata: {}\n\n")
                     }
                     _ = ticker.tick() => {
-                        observer.capture_cut().await.map_err(std::io::Error::other)?;
+                        // The tick only needs to notice a session that is
+                        // gone or was created again. A cut would read a
+                        // cohort session's newest entry on every tick of
+                        // every idle client.
+                        observer
+                            .refresh_identity()
+                            .await
+                            .map_err(std::io::Error::other)?;
                         ticks = (ticks + 1) % 3;
                         if ticks != 0 {
                             continue;

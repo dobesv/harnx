@@ -108,9 +108,8 @@ impl AuthorizedIncarnation {
     }
 
     /// Whether a request authorized against `authorized` may use an actor
-    /// attached to `attached`. Unguarded requests (no access rules, or a
-    /// session the request itself creates) carry no incarnation and are
-    /// unaffected; a guarded request needs a confirmed match.
+    /// attached to `attached`. Only unguarded requests carry no incarnation.
+    /// Deferred claims use the record authorized after reservation.
     pub(crate) fn admits(
         authorized: Option<DateTime<Utc>>,
         attached: Option<DateTime<Utc>>,
@@ -304,6 +303,20 @@ pub(crate) async fn list_target_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_requests_require_a_confirmed_incarnation() {
+        let expected = DateTime::UNIX_EPOCH;
+        let other = expected + chrono::Duration::seconds(1);
+        assert!(AuthorizedIncarnation::admits(
+            Some(expected),
+            Some(expected)
+        ));
+        assert!(!AuthorizedIncarnation::admits(Some(expected), None));
+        assert!(!AuthorizedIncarnation::admits(Some(expected), Some(other)));
+        assert!(AuthorizedIncarnation::admits(None, None));
+        assert!(AuthorizedIncarnation::admits(None, Some(other)));
+    }
 
     /// A private throwaway KV bucket, so breaking its stream cannot disturb
     /// the other tests sharing the local broker. `SourceCheck` reads whatever

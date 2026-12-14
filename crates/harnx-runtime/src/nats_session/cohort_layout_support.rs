@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::nats_session_log::cohort_test_support::{
-    another_incarnation, create_record, location_in, re_create_at, record, with_location,
+    another_incarnation, create_record, location_in, re_create_at, record, store_entries,
+    with_location,
 };
 use crate::nats_session_metadata::SessionMetadata;
 use crate::nats_test_common::NatsServerHandle;
@@ -105,19 +106,54 @@ pub(crate) async fn neighbor_of(session: &NatsSession) -> NatsSessionLog {
 /// process would: the same stream and prefix under a new incarnation and
 /// with no entries. The caller's `session` still holds the old identity.
 pub(crate) async fn re_create(session: &NatsSession) -> CohortLocation {
-    let metadata = session_metadata(session).await;
-    let new = another_incarnation(&location_in(&metadata));
-    re_create_at(&session.jetstream, &metadata, &new).await;
+    re_create_from(&session.jetstream, &session_metadata(session).await).await
+}
+
+async fn re_create_from(js: &jetstream::Context, metadata: &SessionMetadata) -> CohortLocation {
+    let new = another_incarnation(&location_in(metadata));
+    re_create_at(js, metadata, &new).await;
     new
 }
 
-/// One append for a [`TailGate`] to make behind a reader's back.
-pub(crate) struct Injection {
-    pub log: NatsSessionLog,
-    pub entry: SessionLogEntry,
-    /// Whether the append lands in the observed session's own log, moving the
-    /// entry the gate watches for; a neighbor's append does not.
-    pub advances_tail: bool,
+/// One write for a [`TailGate`] to make behind a reader's back.
+pub(crate) enum Injection {
+    Append {
+        log: NatsSessionLog,
+        entry: SessionLogEntry,
+        /// Whether the append lands in the observed session's own log,
+        /// moving the entry the gate watches for; a neighbor's append does
+        /// not.
+        advances_tail: bool,
+    },
+    /// Delete the session `metadata` describes and create it again, as
+    /// [`re_create`] does, then store `entries` entries under the new
+    /// incarnation. The watched prefix is purged, so the gate fires no more.
+    ReCreate {
+        metadata: SessionMetadata,
+        entries: u64,
+    },
+}
+
+impl Injection {
+    /// Make the write; `true` when it moved the watched tail.
+    async fn make(self, client: &async_nats::Client) -> bool {
+        match self {
+            Self::Append {
+                log,
+                entry,
+                advances_tail,
+            } => {
+                log.append_event_async(&entry).await.unwrap();
+                advances_tail
+            }
+            Self::ReCreate { metadata, entries } => {
+                let js = jetstream::new(client.clone());
+                let new = re_create_from(&js, &metadata).await;
+                store_entries(&js, &new, 1, entries).await;
+                false
+            }
+        }
+    }
 }
 
 /// Routes the session's JetStream API through a proxy that forwards every
@@ -171,8 +207,7 @@ impl TailGate {
                     .and_then(|body| body["message"]["subject"].as_str().map(str::to_owned));
                 if read.as_deref() == Some(location.entry_subject(tail).as_str()) {
                     if let Some(next) = pending.pop_front() {
-                        next.log.append_event_async(&next.entry).await.unwrap();
-                        tail += u64::from(next.advances_tail);
+                        tail += u64::from(next.make(&client).await);
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }

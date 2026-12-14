@@ -1,23 +1,26 @@
 //! Pure aggregation over collected inputs. No I/O here, so the synthetic
 //! 10,000-record test exercises the exact production joins, buckets and
 //! sortings without a broker.
+use super::cohort;
 use super::report::{
     largest_sessions, oldest_sessions, ActivitySummary, AgeCounts, AgentStatsReport, AgentTotals,
     ClusterStatsReport, RetentionReport, SessionStreamTotals, SharedBucketReport, StatsAgentSource,
     StreamBreakdown,
 };
 use super::retention::{age_bucket, retention_report};
-use super::snapshot::{SessionInput, StreamInput};
+use super::snapshot::{CohortStreamInput, SessionInput, StreamInput};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Scope inputs the cluster and agent reports share: the captured clock,
-/// the bulk session/stream snapshots and the resolved retention days. The
-/// collection entry points build this once per report.
+/// the bulk session/stream snapshots, the listed `SESSIONS_` streams and the
+/// resolved retention days. The collection entry points build this once per
+/// report.
 pub(crate) struct ReportScope<'a> {
     pub(crate) now: DateTime<Utc>,
     pub(crate) sessions: &'a [SessionInput],
     pub(crate) streams: &'a [StreamInput],
+    pub(crate) cohort_streams: &'a [CohortStreamInput],
     pub(crate) live_lease_keys: &'a HashSet<String>,
     pub(crate) retention_days: Option<u64>,
 }
@@ -34,6 +37,7 @@ impl<'a> ReportScope<'a> {
             now,
             sessions: &inputs.sessions,
             streams: &inputs.streams,
+            cohort_streams: &inputs.cohort_streams,
             live_lease_keys: &inputs.live_lease_keys,
             retention_days,
         }
@@ -52,8 +56,18 @@ impl<'a> ReportScope<'a> {
             now,
             sessions,
             streams,
+            cohort_streams: &[],
             live_lease_keys,
             retention_days,
+        }
+    }
+
+    /// The same scope with `cohort_streams` listed.
+    #[cfg(test)]
+    pub(crate) fn with_cohort_streams(self, cohort_streams: &'a [CohortStreamInput]) -> Self {
+        Self {
+            cohort_streams,
+            ..self
         }
     }
 }
@@ -64,6 +78,14 @@ pub(super) struct ScopedSession<'a> {
     pub(super) bytes: u64,
     pub(super) messages: u64,
     pub(super) stream_present: bool,
+}
+
+impl ScopedSession<'_> {
+    /// Neither a matched `SESSION_` stream nor a record naming a cohort
+    /// location: the session has no log.
+    fn metadata_only(&self) -> bool {
+        !self.stream_present && self.session.cohort_stream.is_none()
+    }
 }
 
 /// Streams whose subject mapped to a session key, summed per key.
@@ -108,10 +130,11 @@ pub(crate) fn build_cluster_report(
                 .add_stream(stream.bytes, stream.messages),
         }
     }
+    totals.cohort = cohort::cluster_totals(scope.sessions, scope.cohort_streams);
     let scoped = scoped_sessions(scope.sessions, &matched);
     totals.metadata_only_sessions = scoped
         .iter()
-        .filter(|session| !session.stream_present)
+        .filter(|session| session.metadata_only())
         .count() as u64;
     let mut agents: BTreeMap<StatsAgentSource, AgentTotals> = BTreeMap::new();
     let mut activity = ActivitySummary::default();
@@ -119,6 +142,7 @@ pub(crate) fn build_cluster_report(
         record_activity(&mut activity, scope.now, session.session);
         record_agent(&mut agents, session, scope.now);
     }
+    cohort::add_agent_streams(agents.values_mut(), scope.cohort_streams);
     ClusterStatsReport {
         view: "cluster",
         cluster: cluster.to_string(),
@@ -139,35 +163,27 @@ pub(crate) fn build_cluster_report(
 
 /// Build one named agent's scoped report. Only that agent's named sessions are
 /// in scope; inline sessions and other agents never join its totals, and
-/// orphan streams are attributed to nobody.
+/// orphan streams are attributed to nobody. Cohort streams are the agent's by
+/// the label their names carry.
 pub(crate) fn build_agent_report(
     cluster: &str,
     agent: &str,
     scope: &ReportScope<'_>,
 ) -> AgentStatsReport {
-    let scoped_keys: HashSet<&str> = scope
-        .sessions
-        .iter()
-        .filter(|session| named_like(session, agent))
-        .map(|session| session.storage_key.as_str())
-        .collect();
-    let matched: HashMap<&str, (u64, u64)> = matched_stream_bytes(scope.streams)
-        .into_iter()
-        .filter(|(key, _)| scoped_keys.contains(key))
-        .collect();
-    let scoped: Vec<ScopedSession> = scope
-        .sessions
-        .iter()
-        .filter(|session| named_like(session, agent))
-        .map(|session| scoped_session(session, &matched))
-        .collect();
+    let scoped = agent_sessions(scope, agent);
+    let agent_source = StatsAgentSource::Named {
+        name: agent.to_string(),
+    };
+    let cohort_streams = cohort::agent_streams(
+        cohort::label_of(&agent_source).as_deref(),
+        scope.cohort_streams,
+        scoped.iter().map(|session| session.session),
+    );
     let mut report = AgentStatsReport {
         view: "agent",
         cluster: cluster.to_string(),
         collected_at: scope.now,
-        agent: StatsAgentSource::Named {
-            name: agent.to_string(),
-        },
+        agent: agent_source,
         session_count: scoped.len() as u64,
         streams: StreamBreakdown::default(),
         metadata_only_sessions: 0,
@@ -175,15 +191,18 @@ pub(crate) fn build_agent_report(
         retention: RetentionReport::default(),
         largest_sessions: largest_sessions(&scoped),
         oldest_sessions: oldest_sessions(&scoped),
+        cohort: cohort::total(&cohort_streams),
+        cohort_sessions: 0,
+        cohort_streams,
     };
     for session in &scoped {
         // Only sessions a stream matched count as streams: a metadata-only
         // session owns no SESSION_* stream, so its totals stay zero.
         if session.stream_present {
             report.streams.add_stream(session.bytes, session.messages);
-        } else {
-            report.metadata_only_sessions += 1;
         }
+        report.metadata_only_sessions += u64::from(session.metadata_only());
+        report.cohort_sessions += u64::from(session.session.cohort_stream.is_some());
         record_activity(&mut report.activity, scope.now, session.session);
     }
     report.retention = retention_report(
@@ -196,6 +215,26 @@ pub(crate) fn build_agent_report(
         scope.retention_days,
     );
     report
+}
+
+/// The named agent's sessions, each joined with the stream matched to it.
+fn agent_sessions<'a>(scope: &ReportScope<'a>, agent: &str) -> Vec<ScopedSession<'a>> {
+    let scoped_keys: HashSet<&str> = scope
+        .sessions
+        .iter()
+        .filter(|session| named_like(session, agent))
+        .map(|session| session.storage_key.as_str())
+        .collect();
+    let matched: HashMap<&str, (u64, u64)> = matched_stream_bytes(scope.streams)
+        .into_iter()
+        .filter(|(key, _)| scoped_keys.contains(key))
+        .collect();
+    scope
+        .sessions
+        .iter()
+        .filter(|session| named_like(session, agent))
+        .map(|session| scoped_session(session, &matched))
+        .collect()
 }
 
 fn named_like(session: &SessionInput, agent: &str) -> bool {
@@ -258,8 +297,11 @@ fn record_agent(
             session_count: 0,
             streams: StreamBreakdown::default(),
             age_counts: AgeCounts::default(),
+            cohort: StreamBreakdown::default(),
+            cohort_sessions: 0,
         });
     entry.session_count += 1;
+    entry.cohort_sessions += u64::from(session.session.cohort_stream.is_some());
     // Same rule as the agent report: a metadata-only session is not a stream.
     if session.stream_present {
         entry.streams.add_stream(session.bytes, session.messages);
@@ -271,12 +313,12 @@ fn record_agent(
 
 fn sorted_agent_totals(agents: BTreeMap<StatsAgentSource, AgentTotals>) -> Vec<AgentTotals> {
     let mut agents: Vec<AgentTotals> = agents.into_values().collect();
-    // Descending stream bytes, agent identity as tie-breaker.
+    // Descending session and cohort stream bytes, agent identity as
+    // tie-breaker.
+    let bytes = |agent: &AgentTotals| agent.streams.bytes.saturating_add(agent.cohort.bytes);
     agents.sort_by(|left, right| {
-        right
-            .streams
-            .bytes
-            .cmp(&left.streams.bytes)
+        bytes(right)
+            .cmp(&bytes(left))
             .then_with(|| left.agent.cmp(&right.agent))
     });
     agents

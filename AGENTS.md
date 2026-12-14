@@ -29,8 +29,9 @@ relevant to the task. For work spanning crates, use the routing table below.
 Before committing, run the full [required verification pipeline](docs/development/verification.md)
 (build, format, Clippy, affected tests, stress any changed timing-sensitive tests,
 quality gate, and changeset check). Do not ignore warnings or worsen rustqual findings.
-Use `cargo nextest`, never `cargo test`. An empty affected-package selection means
-no Rust tests are affected; never expand it into an unfiltered workspace run.
+Use `cargo xtask test` for routine local verification. It runs nextest for affected
+packages and reuses passing results. Use `cargo nextest run` directly for targeted
+or stress runs, never `cargo test`. An empty selection needs no test run.
 
 For test infrastructure details, read [test sandbox](docs/development/test-sandbox.md)
 and [writing tests](docs/development/testing.md). For frontend changes, use the

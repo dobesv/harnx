@@ -1,5 +1,6 @@
 use super::*;
 use crate::ag_ui_rpc::{handle_ag_ui_rpc_bytes, PersistenceKind};
+use crate::session_actor::{SessionKey, SessionRegistry};
 use crate::{ag_ui_interactions, test_support::TestConfigSandbox};
 use bytes::Bytes;
 use harnx_core::session::SessionLogEntry;

@@ -87,7 +87,7 @@ PY
     assert_eq!(output["status"], "ok", "{output}");
     assert_eq!(stdout_block(&output), expected.join("\n"), "{output}");
 
-    // review_save_plan tells an absent note from a failed read by this text.
+    // Callers distinguish an absent note from a failed read.
     let output = run_bash_script(
         &config,
         &scope,

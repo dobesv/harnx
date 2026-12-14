@@ -205,7 +205,7 @@ async fn get_cid_plan_matching_etag_returns_not_modified() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_cid_html_forces_download() -> Result<()> {
+async fn get_cid_html_downloads_unless_preview_requested() -> Result<()> {
     harnx_core::require_nextest();
     let Some(fixture) = cid_route_fixture().await? else {
         return Ok(());
@@ -219,6 +219,19 @@ async fn get_cid_html_forces_download() -> Result<()> {
         "attachment"
     );
     assert_security_headers(&response);
+    let request = hyper::Request::get(format!("{}?preview", cid_path(&fixture.html)))
+        .body(Full::new(Bytes::new()))?;
+    let preview = fixture.server.get_cid_blob(request).await?;
+    assert_eq!(preview.headers()[header::CONTENT_DISPOSITION], "inline");
+    assert_eq!(preview.headers()[header::CONTENT_TYPE], "text/html");
+    let policy = preview.headers()["Content-Security-Policy"].to_str()?;
+    assert!(policy
+        .split(';')
+        .any(|directive| directive.trim() == "sandbox"));
+    assert_eq!(
+        response_body(preview).await?.as_ref(),
+        b"<script>alert(1)</script>"
+    );
     Ok(())
 }
 

@@ -22,6 +22,8 @@ use tempfile::TempDir;
 use crate::export;
 use crate::git::{self, output as git_output};
 
+pub mod test;
+
 const CONFIG_PATH: &str = ".config/affected.toml";
 
 pub struct AffectedArgs {
@@ -210,11 +212,16 @@ fn deserialize_globs<'de, D: serde::Deserializer<'de>>(
 /// Tracked changes since `base` in the working tree, plus untracked files, so
 /// uncommitted work is covered too.
 fn changed_paths(root: &Path, base: &str) -> Result<Vec<String>> {
-    let tracked = git_output(root, &["diff", "--name-only", "--no-renames", base])?;
-    let untracked = git_output(root, &["ls-files", "--others", "--exclude-standard"])?;
-    let untracked = untracked.lines().filter(|path| trackable(&root.join(path)));
+    let tracked = git_output(
+        root,
+        &["diff", "-z", "--name-only", "--no-renames", base, "--"],
+    )?;
+    let untracked = git_output(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let untracked = untracked
+        .split_terminator('\0')
+        .filter(|path| trackable(&root.join(path)));
     Ok(tracked
-        .lines()
+        .split_terminator('\0')
         .chain(untracked)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
@@ -273,6 +280,8 @@ fn utf8(value: &std::ffi::OsStr) -> Result<&str> {
 mod tests {
     use super::*;
     use std::sync::OnceLock;
+
+    mod cache;
 
     fn workspace_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -387,6 +396,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_rules("")
+        }
+
+        fn with_rules(rules: &str) -> Self {
             let fixture = Self {
                 scratch: export::scratch_dir("affected-test").expect("scratch dir"),
             };
@@ -394,6 +407,7 @@ mod tests {
                 "Cargo.toml",
                 "[workspace]\nmembers = [\"app\", \"lib\", \"tool\"]\nresolver = \"2\"\n",
             );
+            fixture.write(CONFIG_PATH, rules);
             fixture.write_manifest("app", "lib = { path = \"../lib\" }\n");
             fixture.write_manifest("lib", "");
             fixture.write_manifest("tool", "");

@@ -58,6 +58,12 @@ fn workspace_root() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+fn contains_prompt_text(prompt: &str, expected: &str) -> bool {
+    prompt
+        .replace("\r\n", "\n")
+        .contains(&expected.replace("\r\n", "\n"))
+}
+
 /// Load an agent, resolve its variables, and render the prompt with tools.
 fn render_agent_prompt(qualified_name: &str, tools: &[ToolDeclaration]) -> Result<String, String> {
     let agent_path = Config::agent_file(qualified_name);
@@ -635,6 +641,22 @@ fn clio_prompt_checks_for_an_existing_pull_request_after_push() {
     );
 }
 
+#[test]
+fn prompt_text_matching_accepts_lf_and_crlf_without_false_positives() {
+    const REQUIRED: &str = "List bodies\nare first-line previews, not full records";
+
+    let lf_prompt = REQUIRED.to_owned();
+    let crlf_prompt = REQUIRED.replace('\n', "\r\n");
+    for prompt in [&lf_prompt, &crlf_prompt] {
+        assert!(contains_prompt_text(prompt, REQUIRED));
+    }
+
+    let missing_text = REQUIRED
+        .replace("not full records", "different records")
+        .replace('\n', "\r\n");
+    assert!(!contains_prompt_text(&missing_text, REQUIRED));
+}
+
 /// Check Clio's publisher binding and delivery fields after resolving its prompt.
 #[test]
 fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
@@ -642,19 +664,66 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     let Some(workspace_root) = workspace_root() else {
         return;
     };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let (temp, _config_guard) = install_packages(&workspace_root);
 
     let agent_path = Config::agent_file("pantheon/clio");
     let mut agent = load_with_qualified_name(&agent_path, "pantheon/clio").expect("load Clio");
-    let tools = agent.use_tools().expect("Clio tools");
-    for required in ["plans_get_plan", "bash_publish_plan"] {
+    let required_tools = [
+        "plans_get_plan",
+        "plans_get_task",
+        "plans_get_note",
+        "plans_list_tasks",
+        "plans_list_notes",
+        "bash_publish_plan",
+    ];
+    // Seed worker-discovered declarations, then exercise the production grant
+    // selector: list previews cannot replace getters for publication.
+    let config = Config::load_from_file(&temp.path().join("config.yaml")).expect("load config");
+    *config.nats_tool_declarations.write() = required_tools
+        .iter()
+        .map(|name| ToolDeclaration {
+            prompt: None,
+            name: (*name).to_string(),
+            description: "plan publication tool".to_string(),
+            parameters: Default::default(),
+            mcp_tool_name: None,
+            mcp_server_name: None,
+            call_template: None,
+            result_template: None,
+            idempotent_hint: None,
+            read_only_hint: None,
+            kind: None,
+        })
+        .collect();
+    let tools = config.select_tools(&agent).expect("select Clio tools");
+    // The visual stager must come from the shipped script catalog, not a fake
+    // NATS declaration that would hide a missing or rejected script tool.
+    for required in required_tools.into_iter().chain(["stage_plan_visual"]) {
         assert!(
-            tools.iter().any(|tool| tool == required),
+            tools.iter().any(|tool| tool.name == required),
             "Clio must have the registered `{required}` tool"
         );
     }
     resolve_variables(&mut agent).expect("resolve Clio variables");
-    let prompt = agent.system_text().expect("render Clio prompt");
+    let prompt = agent
+        .system_text_with_tools(&tools)
+        .expect("render Clio prompt");
+
+    for required in ["plans_get_plan", "plans_get_task", "plans_get_note"] {
+        assert!(
+            prompt.contains(required),
+            "Clio publication instructions must use `{required}` for complete records"
+        );
+    }
+    assert!(
+        contains_prompt_text(
+            &prompt,
+            "List bodies\nare first-line previews, not full records"
+        ),
+        "Clio prompt must identify list bodies as previews, not complete records"
+    );
+    assert!(prompt.contains("on_overflow: \"error\""));
+    assert!(prompt.contains("instead of publishing incomplete content"));
 
     // Callers consume these delivery fields; publication prose can change.
     for field in ["plan_url:", "head_sha:"] {
@@ -665,8 +734,62 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     }
 }
 
-/// Check that caller configurations can delegate to Clio; handoff prose is
-/// intentionally left free to change with the workflow.
+#[test]
+fn delivery_verification_stays_with_the_coordinator() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let normalized = |name| {
+        render_agent_prompt(name, &[])
+            .expect("render delivery prompt")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for name in ["pantheon/atlas", "pantheon/sisyphus"] {
+        let prompt = normalized(name);
+        for rule in [
+            "a standalone rebase",
+            "Never ask Clio to run pre-submit checks",
+            "Reuse passing results when the branch's patches are unchanged",
+            "If Clio stops for fresh checks, run them yourself",
+            "Reconcile any remote feature branch changes",
+        ] {
+            assert!(prompt.contains(rule), "{name}: missing rule: {rule}");
+        }
+    }
+    let clio = normalized("pantheon/clio");
+    // A plain rebase can drop a merge resolution that range-diff never compares.
+    let (before_rebase, _) = clio
+        .split_once("git rebase $target")
+        .expect("Clio must rebase onto the remote base");
+    for guard in [
+        "git rev-list --merges <old-base>..<approved-head>",
+        "stop before rebasing",
+        "return the history to the caller for integration and verification",
+    ] {
+        assert!(
+            before_rebase.contains(guard),
+            "Clio: missing guard: {guard}"
+        );
+    }
+    for rule in [
+        "Never run builds, tests, linters or other pre-submit checks during delivery",
+        "stop before squashing or pushing",
+        "restored head, target commit ID and conflicting files",
+        "git range-diff <old-base>..<approved-head> $target..HEAD",
+        "--force-with-lease=refs/heads/<branch>:<recorded-tip>",
+        "only if the caller allows it and every patch matches",
+        "stop and return the comparison to the caller",
+    ] {
+        assert!(clio.contains(rule), "Clio: missing rule: {rule}");
+    }
+}
+
+/// Check that caller configurations can delegate to Clio.
 #[test]
 fn delivery_callers_have_clio_delegation_tools() {
     harnx_core::require_nextest();
@@ -975,6 +1098,7 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
             .expect("review contract");
     for name in [
         "aristarchus",
+        "pytheas",
         "calliope",
         "euterpe",
         "thalia",
@@ -994,54 +1118,26 @@ fn review_record_contract_is_installed_with_the_accounting_tools() {
         let qualified = ["pantheon", name].join("/");
         let prompt = render_agent_prompt(&qualified, &[]).expect("reviewer prompt");
         assert_eq!(prompt.matches(contract.trim()).count(), 1, "{name}");
-    }
-    for (qualified, tool) in [
-        ("pantheon/aristarchus", "review_save_snapshot"),
-        ("pantheon/aristarchus", "review_save_plan"),
-        ("pantheon/aristarchus", "review_save_validation"),
-        ("pantheon/pytheas", "review_save_snapshot"),
-    ] {
-        let path = Config::agent_file(qualified);
-        let agent = load_with_qualified_name(&path, qualified).expect("agent");
-        assert!(agent
-            .use_tools()
-            .expect("tools")
-            .iter()
-            .any(|name| name == tool));
-    }
-}
-
-/// The review script tools save accounting JSON so no agent copies it. They
-/// must load from the package, and the Bash templates they call must ship.
-#[test]
-fn review_save_script_tools_load_and_call_shipped_templates() {
-    harnx_core::require_nextest();
-    let workspace = workspace_root().expect("workspace root");
-    let (temp, _guard) = install_packages(&workspace);
-    let config = Config::load_from_file(&temp.path().join("config.yaml")).expect("load config");
-    let accepted = config.accepted_script_tools();
-    for name in [
-        "review_save_snapshot",
-        "review_save_plan",
-        "review_save_validation",
-    ] {
-        let tool = accepted
-            .iter()
-            .find(|tool| tool.definition().name == name)
-            .unwrap_or_else(|| panic!("{name} is not an accepted script tool"));
-        for inner in &tool.definition().tools {
-            if let Some(template) = inner.strip_prefix("bash_") {
-                let path = workspace.join(format!("packages/pantheon/bash_tools/{template}.yaml"));
-                assert!(
-                    path.is_file(),
-                    "{name} calls {inner}, which no template defines"
-                );
-            } else {
-                assert!(
-                    inner.starts_with("plans_") || inner == "fs_write",
-                    "{name} calls unexpected tool {inner}"
-                );
-            }
+        for required in [
+            "on_overflow: \"error\"",
+            "`max_output_bytes` (start with 131072)",
+            "List bodies are first-line discovery previews",
+            "overflow, transport",
+            "never claim a complete",
+        ] {
+            assert!(prompt.contains(required), "{name}: {required}");
+        }
+        let agent = load_with_qualified_name(&Config::agent_file(&qualified), &qualified)
+            .expect("load reviewer agent");
+        let tools = agent.use_tools().expect("reviewer tools");
+        assert!(!tools.iter().any(|tool| tool.starts_with("review_save_")
+            || tool.starts_with("bash_review_")
+            || tool == "review_read"));
+        for tool_name in ["plans_get_note", "plans_add_note", "plans_update_note"] {
+            assert!(
+                tools.iter().any(|tool| tool == tool_name),
+                "{qualified}: {tool_name}"
+            );
         }
     }
 }

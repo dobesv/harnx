@@ -1,50 +1,10 @@
-use super::{
-    json_rpc_error, json_rpc_response, session_exists, AppResponse, SessionCommand, SessionHandle,
-    SessionKey, SessionRegistry, JSON_RPC_UNKNOWN_SESSION_CODE,
-};
+use super::{SessionCommand, SessionHandle};
 use harnx_runtime::nats_session::InterruptOutcome;
-use http::StatusCode;
-use serde_json::{json, Value};
-
-type SessionContext<'a> = (
-    &'a harnx_runtime::config::Config,
-    &'a SessionRegistry,
-    SessionKey,
-);
 
 /// `session/cancel` takes no parameters: an interrupt always targets the
 /// session's current turn, whatever it is, and the result names the `Cancel`
 /// the session log accepted.
-pub(super) async fn handle(id: Value, session: SessionContext<'_>) -> anyhow::Result<AppResponse> {
-    let (config, registry, key) = session;
-    if !registry.has_session(&key) && !session_exists(config, &key).await? {
-        return json_rpc_response(
-            StatusCode::NOT_FOUND,
-            json_rpc_error(
-                id,
-                JSON_RPC_UNKNOWN_SESSION_CODE,
-                "session not found",
-                Some(json!({ "agent": key.agent(), "session": key.session })),
-            ),
-        );
-    }
-
-    // A promptless attached actor can cancel as an idle no-op. The actor must
-    // check canonical metadata instead of creating it for this control command.
-    let handle = registry.get_or_spawn(key);
-    match submit(&handle).await {
-        Ok(outcome) => json_rpc_response(
-            StatusCode::OK,
-            json!({ "jsonrpc": "2.0", "id": id, "result": outcome }),
-        ),
-        Err(message) => json_rpc_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json_rpc_error(id, -32003, &message, None),
-        ),
-    }
-}
-
-async fn submit(handle: &SessionHandle) -> Result<InterruptOutcome, String> {
+pub(super) async fn submit(handle: &SessionHandle) -> Result<InterruptOutcome, String> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     handle
         .tx

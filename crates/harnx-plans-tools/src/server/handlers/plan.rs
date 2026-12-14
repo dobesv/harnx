@@ -15,6 +15,8 @@ pub(crate) async fn list(
     context: &OperationContext<'_>,
     params: ListPlansParams,
 ) -> Result<CallToolResult, ErrorData> {
+    let options = params.read_options();
+    options.validate_list()?;
     if params.owner.is_some() && params.all_sessions {
         return Err(ErrorData::invalid_params(
             "owner and all_sessions: true cannot be used together",
@@ -46,9 +48,9 @@ pub(crate) async fn list(
         let plan_prefix = key.strip_suffix("plan").expect("selected plan root");
         let task_count = count_children(&keys, plan_prefix, "tasks");
         let note_count = count_children(&keys, plan_prefix, "notes");
-        plans.push(plan_json(&document, task_count, note_count));
+        plans.push((key, plan_json(&document, task_count, note_count)));
     }
-    result_page(plans, page.next_cursor, context.structured_result)
+    page.bounded(plans, options, context.structured_result, "list_plans")
 }
 
 fn validate_owner(owner: Option<&String>) -> Result<String, ErrorData> {
@@ -242,6 +244,7 @@ pub(crate) async fn get(
             value,
             resources,
         },
+        params.read_options(),
     )
     .await
 }

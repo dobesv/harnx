@@ -70,13 +70,41 @@ The most recent 1,024 evicted execution IDs report that the process finished and
 longer tracked. Older evicted IDs return the same error as unknown IDs. Eviction does
 not delete log files; `read_exec_log` can still read them.
 
+## Explicit output overflow errors
+
+`exec`, `spawn.wait`, `wait`, `status`, and `read_exec_log` accept
+`on_overflow: error`, including in scripts. Explicit head/tail, grep and paging
+select content before checking for overflow. Command reports must fit their full
+serialized byte budget; strict log reads check selected text. Failure retains
+command status, exit code and an execution ID for `read_exec_log` recovery.
+Output failure doesn't undo execution: inspect status and logs rather than
+blindly rerunning a command with side effects. Unreadable or incomplete captures
+fail instead of reporting complete output. For fully captured streams, positional
+windows validate UTF-8 in selected rows; malformed bytes in excluded rows don't
+invalidate a clean selection. Full reads and grep-dependent selections require
+valid UTF-8 throughout the source, even with an empty requested window. Running
+processes are assessed against available logs, not future output.
+Strict retained-stream reads have an independent
+4 MiB input ceiling per stream, enforced while reading even if a log grows.
+Exceeding this ceiling fails before selection; `max_output_bytes` cannot raise it.
+For larger sources, use ordinary `read_exec_log` paging (`on_overflow: head_tail`
+with `offset`/`limit`) or process the retained file externally. Ordinary paging
+is not a complete-or-error read and can still load the whole source.
+
+While running, strict script `wait`/`status` results include `available_stdout`
+and `available_stderr` with the selected retained text at read time. They keep
+`status: running`, stop reason and log paths, without an `exit_code`. Shell
+output remains status JSON, not finished-command stdout/stderr. Non-strict
+running script results remain status-only. Fixed-policy templates and JSONL are unchanged.
+See [shared semantics and native/MCP boundaries](../harnx-structure/README.md#explicit-complete-or-error-reads).
+
 ## Output in `bash` scripts
 
 Inside a `bash` tool script, `bash_exec` and the command templates behave like `bash -c`. The command's stdout goes to the script's stdout, its stderr to the script's stderr, and the script sees the command's exit status. A direct call is unchanged: it returns the model-facing report.
 
 - A signal that ends the command gives 128 plus the signal number. The command's own `timeout_secs` gives 124, and it is not a tool error in a script, so output produced before the deadline still reaches a pipe. A new message that stops the command gives 130. Any error from `bash_exec`, a template, `bash_spawn`, `bash_wait` or `bash_status` gives 125 with the reason on stderr: a command that could not start (an empty command, an unusable `working_dir`, a rejected `env` key), an unknown execution id, or a bridged result over the bridge's limit. `bash_read_exec_log` errors exit 1.
 - Scripts run with `set -e`, so a failing command ends the script unless it is used in `if`, followed by `||`, or followed by `|| true`: `bash_exec --command 'grep -q x f' || echo missing`.
-- A stream longer than `max_output_bytes` (default 131072) keeps whole lines from its start. A note on stderr, `bash_exec: stdout cut at N of M bytes; full log: bash_read_exec_log --execution-id ID --stream stdout --offset K`, says so, names the log to read and the line to continue from; `--offset` is left off when a single over-long first line was cut mid-line, and from a wait or status that used `grep`. `head_lines` and `tail_lines` are ignored in a script, with a note saying so (`bash_exec: tail_lines is ignored in a script; pipe to tail`); `grep` on `bash_wait` and `bash_status` still applies.
+- A stream longer than `max_output_bytes` (default 131072) keeps whole lines from its start. A note on stderr, `bash_exec: stdout cut at N of M bytes; full log: bash_read_exec_log --execution-id ID --stream stdout --offset K`, says so, names the log to read and the line to continue from; `--offset` is left off when a single over-long first line was cut mid-line, and from a wait or status that used `grep`. Except with `on_overflow: error`, `head_lines` and `tail_lines` are ignored in a script, with a note saying so (`bash_exec: tail_lines is ignored in a script; pipe to tail`); `grep` on `bash_wait` and `bash_status` still applies.
 - `-o json` prints `execution_id`, `status` (`exited`, `timeout` or `interrupted`), `exit_code`, `stdout`, `stderr`, `notes`, `stdout_log_path`, `stderr_log_path` and `diff` (see below).
 - What the command changed in the git repositories under its working directory is reported at the level of the `diff` option (`--diff LEVEL`) of `bash_exec`, `bash_spawn`, `bash_wait` and `bash_status`. In a script the default is `summary`; a direct call defaults to `full`. `none` on `bash_exec` and `bash_spawn` takes no snapshot, so nothing is reported and there is nothing to roll back to (a process spawned at `none` stays unreported at every level). On `bash_wait` and `bash_status`, `none` only reports nothing for that call: the process was or was not snapshotted when it was spawned, and the first report of an exit takes the after-exit snapshot whatever the level. `summary` is one line per changed repository, `2 files changed, 12 insertions(+), 4 deletions(-): git -C /path/to/repo diff 1a2b3c4d5e6f 7a8b9c0d1e2f`, with the first 12 digits of the snapshot ids. The first id is the snapshot before the command and the second is the snapshot just after it; to undo the change, add `--binary` to the line's command and pipe it into `git -C /path/to/repo apply -R`. `files` adds git's `--stat` lines for up to 50 files. `full` is the whole diff, headed by a `commit <sha>` line. The text is the `diff` field of the result, printed on stderr after the notes, and `-o json` has the field. It holds whole repositories while the total stays within 50,000 bytes (the first is always kept), with a note naming how many were left out. `bash_rollback_file` restores the paths recorded in the snapshot named by `commit_id`, in full or as a prefix of at least 7 hex digits, into the working tree, leaving other files, the staged index and the branch alone; a snapshot with an empty tree records no paths and restores nothing, so it cannot undo the creation of a file; the second id on a `summary` line and the `commit` line of a `full` diff are the state after the change, the first id is the state before. A command template with no `protocol` reports a `summary` in a script and takes no `diff` argument.
 

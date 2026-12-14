@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result};
 use async_nats::jetstream::{
     context::{DeleteStreamErrorKind, GetStreamErrorKind, KeyValueErrorKind},
-    kv::{Operation, PurgeErrorKind},
+    kv::{Entry, Operation, PurgeErrorKind},
     ErrorCode,
 };
 use std::error::Error as _;
@@ -107,22 +107,33 @@ pub(crate) async fn delete_session_state(
     session_id: &str,
     stream: StreamDeletion,
 ) -> Result<SessionDeleteResult> {
-    let mut metadata = SessionMetadataDeletion::begin(jetstream, session_id).await?;
-    if metadata.superseded {
-        return metadata.finish_superseded(jetstream).await;
-    }
-    let mut stream_deleted = stream == StreamDeletion::First
-        && metadata.delete_transcript(jetstream, session_id).await?;
-    let mut result = delete_session_leftovers(jetstream, lease_bucket, session_id).await?;
-    metadata.finish_a2a(session_id).await?;
-    if stream == StreamDeletion::Last {
-        stream_deleted = metadata.delete_transcript(jetstream, session_id).await?;
-    }
-    result.stream_deleted = stream_deleted;
-    result.canonical_metadata = metadata.purge_canonical(session_id).await?;
-    result.metadata_keys_deleted +=
-        usize::from(result.canonical_metadata == CanonicalMetadataPurge::Purged);
-    Ok(result)
+    let metadata = SessionMetadataDeletion::begin(jetstream, session_id).await?;
+    metadata
+        .delete_rest(jetstream, lease_bucket, session_id, stream)
+        .await
+}
+
+/// The session cascade for a key an orphan sweep found with no record, the
+/// stream last. `None` when the key has a live record after all: nothing
+/// was read past the record or changed.
+///
+/// The sweep's own reads of the record come several requests before the
+/// cascade, and a session created for the key in between would be deleted
+/// with the orphan's leftovers. Deciding on the cascade's own read leaves
+/// only a record created after it, which the cascade does not purge,
+/// though the rest of the key's state goes.
+pub(crate) async fn delete_orphan_session_state(
+    jetstream: &async_nats::jetstream::Context,
+    lease_bucket: Option<async_nats::jetstream::kv::Store>,
+    session_id: &str,
+) -> Result<Option<SessionDeleteResult>> {
+    let Some(metadata) = SessionMetadataDeletion::begin_orphan(jetstream, session_id).await? else {
+        return Ok(None);
+    };
+    metadata
+        .delete_rest(jetstream, lease_bucket, session_id, StreamDeletion::Last)
+        .await
+        .map(Some)
 }
 
 /// Holds the A2A fence during cleanup and remembers which canonical record can
@@ -177,33 +188,95 @@ pub(crate) enum GuardedSessionDeletion {
 
 impl SessionMetadataDeletion {
     async fn begin(jetstream: &async_nats::jetstream::Context, session_id: &str) -> Result<Self> {
-        let mut deletion = Self {
+        let (mut deletion, entry) = Self::read_record(jetstream, session_id).await?;
+        deletion.fence_and_close(session_id, entry).await?;
+        Ok(deletion)
+    }
+
+    /// [`begin`] for a key an orphan sweep found with no record: `None`,
+    /// before the A2A fence or anything else, when the record read here is
+    /// live.
+    async fn begin_orphan(
+        jetstream: &async_nats::jetstream::Context,
+        session_id: &str,
+    ) -> Result<Option<Self>> {
+        let (mut deletion, None) = Self::read_record(jetstream, session_id).await? else {
+            return Ok(None);
+        };
+        deletion.fence_and_close(session_id, None).await?;
+        Ok(Some(deletion))
+    }
+
+    /// A deletion that has changed nothing yet, and the session's live
+    /// canonical record read from the stream leader, if it has one.
+    async fn read_record(
+        jetstream: &async_nats::jetstream::Context,
+        session_id: &str,
+    ) -> Result<(Self, Option<Entry>)> {
+        let deletion = Self {
             metadata: a2a::metadata(jetstream).await?,
             canonical_revision: None,
             cohort_log: None,
             fence: None,
             superseded: false,
         };
-        if let Some(store) = &deletion.metadata {
-            // Nothing but the log location is decoded, and a location that
-            // can't be read is only logged: an operator can still delete
-            // malformed metadata.
-            let key = metadata_key(session_id);
-            let entry = store
-                .leader_entry(&key)
-                .await
-                .with_context(|| format!("Failed to inspect session metadata key '{key}'"))?
-                .filter(|entry| entry.operation == Operation::Put);
-            deletion.canonical_revision = entry.as_ref().map(|entry| entry.revision);
-            deletion.fence = a2a::fence(store, session_id).await?;
-            if let Err(error) = deletion
-                .close_recorded_log(session_id, entry, OnChangedRecord::Retry)
-                .await
-            {
-                return Err(deletion.release_fence(error).await);
-            }
+        let Some(store) = &deletion.metadata else {
+            return Ok((deletion, None));
+        };
+        let key = metadata_key(session_id);
+        let entry = store
+            .leader_entry(&key)
+            .await
+            .with_context(|| format!("Failed to inspect session metadata key '{key}'"))?
+            .filter(|entry| entry.operation == Operation::Put);
+        Ok((deletion, entry))
+    }
+
+    /// Take the A2A fence, then close the cohort log location `entry`, the
+    /// record [`Self::read_record`] read, names. Nothing but the log
+    /// location is decoded, and a location that can't be read is only
+    /// logged: an operator can still delete malformed metadata.
+    async fn fence_and_close(&mut self, session_id: &str, entry: Option<Entry>) -> Result<()> {
+        let Some(store) = &self.metadata else {
+            return Ok(());
+        };
+        self.canonical_revision = entry.as_ref().map(|entry| entry.revision);
+        self.fence = a2a::fence(store, session_id).await?;
+        if let Err(error) = self
+            .close_recorded_log(session_id, entry, OnChangedRecord::Retry)
+            .await
+        {
+            return Err(self.release_fence(error).await);
         }
-        Ok(deletion)
+        Ok(())
+    }
+
+    /// The cascade after [`begin`] or [`begin_orphan`]: the transcript at
+    /// `stream`'s step, the leftovers, the A2A cleanup and the conditional
+    /// purge of the record read, or only the prefix first read when the
+    /// session was found created again.
+    async fn delete_rest(
+        mut self,
+        jetstream: &async_nats::jetstream::Context,
+        lease_bucket: Option<async_nats::jetstream::kv::Store>,
+        session_id: &str,
+        stream: StreamDeletion,
+    ) -> Result<SessionDeleteResult> {
+        if self.superseded {
+            return self.finish_superseded(jetstream).await;
+        }
+        let mut stream_deleted = stream == StreamDeletion::First
+            && self.delete_transcript(jetstream, session_id).await?;
+        let mut result = delete_session_leftovers(jetstream, lease_bucket, session_id).await?;
+        self.finish_a2a(session_id).await?;
+        if stream == StreamDeletion::Last {
+            stream_deleted = self.delete_transcript(jetstream, session_id).await?;
+        }
+        result.stream_deleted = stream_deleted;
+        result.canonical_metadata = self.purge_canonical(session_id).await?;
+        result.metadata_keys_deleted +=
+            usize::from(result.canonical_metadata == CanonicalMetadataPurge::Purged);
+        Ok(result)
     }
 
     /// [`begin`]'s manual-cleanup counterpart: the freshly read canonical
@@ -459,8 +532,8 @@ async fn load_optional_lease_bucket(
 /// Delete one session's own JetStream stream by its storage key; only a
 /// legacy session has one. The deletion cascade reaches it through
 /// `delete_transcript`, which also purges a cohort session's log, and so
-/// does orphan-stream reconciliation, through [`delete_session_state`] with
-/// [`StreamDeletion::Last`].
+/// does orphan-stream reconciliation, through
+/// [`delete_orphan_session_state`].
 pub(crate) async fn delete_session_stream(
     jetstream: &async_nats::jetstream::Context,
     storage_key: &str,

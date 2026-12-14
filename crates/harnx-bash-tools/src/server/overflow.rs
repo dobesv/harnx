@@ -4,6 +4,8 @@ use harnx_core::safety::{sanitize_output_text, truncate_output, TruncateOpts};
 use harnx_structure::overflow::{self, OverflowMode, OverflowOutline};
 use serde_json::json;
 
+pub(super) use super::strict_output::{command_opts, enforce, selected_streams, DeliveryState};
+
 const FALLBACK_BUDGET_DIVISORS: [usize; 3] = [2, 4, 8];
 
 pub(super) fn policy(
@@ -54,6 +56,9 @@ struct Fitted {
 
 pub(super) async fn present(skeleton: CallToolResult, report: Report<'_>) -> CallToolResult {
     let original = insert(skeleton.clone(), report.marker, report.fallback);
+    if report.mode == OverflowMode::Error {
+        return strict_result(skeleton, &report);
+    }
     if report.mode == OverflowMode::HeadTail {
         return original;
     }
@@ -254,6 +259,35 @@ fn compact_result(skeleton: &CallToolResult, report: &Report<'_>, notice: &str) 
     result
 }
 
-fn fits(result: &CallToolResult, budget: usize) -> bool {
+pub(super) fn fits(result: &CallToolResult, budget: usize) -> bool {
     serde_json::to_vec(result).is_ok_and(|bytes| bytes.len() <= budget)
+}
+
+fn strict_result(skeleton: CallToolResult, report: &Report<'_>) -> CallToolResult {
+    let streams = [report.stdout, report.stderr].map(|source| {
+        overflow::line_window(
+            &sanitize_output_text(source),
+            Some(report.opts.head_lines),
+            Some(report.opts.tail_lines),
+        )
+    });
+    let result = insert(
+        skeleton,
+        report.marker,
+        &format!(
+            "{}\n\n{}",
+            frame("stdout", &streams[0]),
+            frame("stderr", &streams[1])
+        ),
+    );
+    enforce(
+        result,
+        report.opts.max_output_bytes,
+        DeliveryState {
+            status: report.status,
+            exit_code: report.exit_code,
+            execution_id: report.execution_id,
+        },
+        None,
+    )
 }

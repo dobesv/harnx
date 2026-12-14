@@ -96,17 +96,30 @@ impl SessionActor {
     }
 
     pub(super) async fn refresh_history_snapshot(&mut self) {
-        match self.identity_lost {
-            true => {}
-            false => self.refresh_attached_history().await,
-        }
+        self.refresh_for_request(None).await;
     }
 
-    async fn refresh_attached_history(&mut self) {
-        match self.load_history_snapshot().await {
-            Ok(loaded) => self.apply_loaded_history(loaded),
-            Err(error) => self.handle_history_refresh_error(error),
+    /// Check before materializing a Get or republishing an activation on
+    /// Subscribe. Dropping a guarded reply here gives the route a retryable
+    /// failure without acquiring a subscription.
+    pub(super) async fn refresh_for_request(&mut self, authorized: Option<DateTime<Utc>>) -> bool {
+        if self.identity_lost {
+            return authorized.is_none();
         }
+        match self.load_history_snapshot(authorized).await {
+            Ok(loaded) => self.apply_loaded_history(loaded),
+            Err(error) => {
+                // A request mismatch must not replace a warm actor's warnings.
+                if authorized.is_none() || error.is::<ObserverIdentityLost>() {
+                    self.handle_history_refresh_error(error);
+                }
+                return authorized.is_none();
+            }
+        }
+        crate::session_access::AuthorizedIncarnation::admits(
+            authorized,
+            self.attached_incarnation(),
+        )
     }
 
     fn apply_loaded_history(&mut self, loaded: LoadedHistorySnapshot) {
@@ -161,8 +174,14 @@ impl SessionActor {
         self.deregister();
     }
 
-    pub(super) async fn answer_get(&mut self, reply: tokio::sync::oneshot::Sender<SessionInfo>) {
-        self.refresh_history_snapshot().await;
+    pub(super) async fn answer_get(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<SessionInfo>,
+        authorized: Option<DateTime<Utc>>,
+    ) {
+        if !self.refresh_for_request(authorized).await {
+            return;
+        }
         if self.identity_lost {
             let _ = reply.send(self.session_info().await);
             return;
@@ -183,6 +202,36 @@ impl SessionActor {
         self.observer.as_deref().map(LocalObserver::incarnation)
     }
 
+    /// A cold control must attach before it can use the actor's pinned
+    /// admission and control paths. A warm actor can validate its existing
+    /// cut without replaying history. Identity loss closes this mailbox.
+    pub(super) async fn bind_incarnation(
+        &mut self,
+        authorized: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        if self.observer.is_none() {
+            self.refresh_for_request(Some(authorized)).await;
+        } else {
+            self.validate_attached_identity().await.ok()?;
+        }
+        self.attached_incarnation()
+    }
+
+    /// Admission can lose the pin after its initial check. Close the
+    /// mailbox before replying so the routes report a retryable failure.
+    /// Some admission steps return untyped errors, so recheck the cut
+    /// instead of inferring identity loss from an error message.
+    pub(super) async fn reject_admission(&mut self, error: anyhow::Error) -> PromptResult {
+        if error.is::<ObserverIdentityLost>() {
+            self.retire_identity();
+        } else if let Err(check) = self.validate_attached_identity().await {
+            log::warn!("could not confirm session identity after prompt rejection: {check:#}");
+        }
+        PromptResult::Rejected {
+            reason: format!("{error:#}"),
+        }
+    }
+
     /// Check the attached observer still names the current incarnation,
     /// retiring this actor when the check confirms it doesn't. Every error
     /// passes through; only a typed identity loss retires.
@@ -200,17 +249,30 @@ impl SessionActor {
         result
     }
 
-    async fn load_history_snapshot(&self) -> anyhow::Result<LoadedHistorySnapshot> {
+    async fn load_history_snapshot(
+        &self,
+        authorized: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<LoadedHistorySnapshot> {
         match self.actor_config.call_fn.is_some() {
             true => Ok(LoadedHistorySnapshot::default()),
-            false => self.load_observed_history().await,
+            false => self.load_observed_history(authorized).await,
         }
     }
 
-    async fn load_observed_history(&self) -> anyhow::Result<LoadedHistorySnapshot> {
+    async fn load_observed_history(
+        &self,
+        authorized: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<LoadedHistorySnapshot> {
         self.validate_cached_history().await?;
-        let observer =
-            Arc::new(LocalObserver::load(&self.actor_config.base_config, &self.key, None).await?);
+        let observer = Arc::new(
+            LocalObserver::load_authorized(
+                &self.actor_config.base_config,
+                &self.key,
+                None,
+                authorized,
+            )
+            .await?,
+        );
         self.validate_cached_history().await?;
         crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
         let state = observer.state(self.lease_acquisition_timeout()).await?;

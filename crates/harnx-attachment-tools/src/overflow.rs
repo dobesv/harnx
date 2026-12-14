@@ -38,7 +38,7 @@ pub(crate) async fn read(
     params: &AttachmentReadParams,
     mode: OverflowMode,
 ) -> Option<CallToolResult> {
-    if mode == OverflowMode::HeadTail
+    if matches!(mode, OverflowMode::HeadTail | OverflowMode::Error)
         || (mode == OverflowMode::Auto && blob.bytes.len() > harnx_structure::MAX_SOURCE_BYTES)
         || (!crate::handlers::is_text_mime(&crate::handlers::normalize_mime_base(&blob.mime_type))
             && overflow::mime_format(&blob.mime_type).is_none())

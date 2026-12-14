@@ -121,7 +121,7 @@ async fn a_stream_whose_listing_names_no_leader_is_counted_kept_and_not_removed(
             idle_orphans: 2,
             purged: 1,
             entries_purged: 2,
-            deferred: 1,
+            kept_unlisted: 1,
             errors: 1,
             ..Default::default()
         }

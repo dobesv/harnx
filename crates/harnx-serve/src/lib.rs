@@ -1627,6 +1627,12 @@ impl Server {
         let web_base_url = web_url::inferred_base_url(req.headers(), req.uri());
         let snapshot_features = transcript_snapshot::SnapshotFeatures::from_headers(req.headers());
         let authorized_incarnation = session_access::AuthorizedIncarnation::of(&req);
+        if self.access_rules.is_some() && authorized_incarnation.is_none() {
+            return Err(error_with_status(
+                ag_ui_rpc::INCARNATION_CHANGED,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ));
+        }
         let body = req.collect().await?.to_bytes();
         let request = ag_ui::AgUiRunRequest {
             target,

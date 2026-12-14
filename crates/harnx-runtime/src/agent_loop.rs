@@ -914,7 +914,8 @@ async fn advance_tool_round(
             tool_call_id: switch.tool_call_id,
         }));
     }
-    // Mid-loop title generation fires after each tool round on the continue path.
+    // Each tool round on the continue path checks whether the title needs a
+    // refresh; most rounds don't, see `Session::need_title_after_tool_round`.
     // Kept out of run_agent_loop_inner to avoid adding LoC to that already-complex method.
     Config::maybe_generate_title_mid_loop(Arc::clone(&ctx.config));
     Ok(ToolRoundAdvance::Continue(Box::new(merged_input)))

@@ -9,9 +9,6 @@ model_fallbacks:
 compaction_agent: compact-reviewer
 compress_threshold: 200000
 use_tools:
-  - review_save_snapshot
-  - review_save_plan
-  - review_save_validation
   - aeacus_session_prompt
   - aeacus_session_send
   - aeacus_session_wait
@@ -139,10 +136,10 @@ description: "Code review coordinator \u2014 orchestrates multi-agent code revie
   \ of pull requests and codebases, aggregating specialist findings into structured\
   \ verdicts. Named after Aristarchus (ar-ih-STAR-kus) of Samothrace, the greatest\
   \ textual critic of antiquity.\n"
-version: '0.5.2'
+version: '0.6.0'
 variables:
 - name: review_records
-  description: Structured coverage and finding records for deterministic review validation
+  description: Plan notes for findings, Judge assessments and the final verdict
   path: shared/review-records.md
 - name: shell_execution
   description: Shared shell execution guidance for commands, tests, and diagnostics

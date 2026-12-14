@@ -48,12 +48,13 @@ async fn nats_document_getters_return_script_fields_and_keep_direct_links() {
         assert_linked_resource(&direct, id, kind);
         assert_eq!(scripted["structuredContent"], document, "{tool}");
         let content = scripted["content"].as_array().expect("content blocks");
-        assert_eq!(content.len(), 1, "{scripted}");
-        assert_eq!(content[0]["type"], "text", "{scripted}");
-        assert_eq!(json_result(&scripted), document, "{tool}");
+        assert!(content.is_empty(), "{scripted}");
 
         let spec = specs.iter().find(|spec| spec.name == tool).expect(tool);
-        assert_schema_parity(spec.output_schema().expect("output schema"), &document);
+        assert_schema_parity(
+            &spec.output_schema().expect("output schema")["oneOf"][0],
+            &document,
+        );
     }
 }
 
@@ -99,7 +100,7 @@ async fn nats_list_tools_return_script_pages_without_changing_direct_json() {
             assert_eq!(item["note_count"], 2);
             assert!(item.get("body").is_none());
         } else if tool == "list_notes" {
-            assert_eq!(last["items"][0]["body"], format!("{}…", "é".repeat(199)));
+            assert_eq!(last["items"][0]["body"], "é".repeat(200));
         }
     }
 }
@@ -128,11 +129,7 @@ async fn assert_list_page(
         "{tool}"
     );
     assert_eq!(script["structuredContent"], page, "{tool}");
-    assert_eq!(
-        script["content"],
-        json!([{"type": "text", "text": page.to_string()}]),
-        "{tool}"
-    );
+    assert_eq!(script["content"], json!([]), "{tool}");
     assert_schema_parity(schema, &page);
     let items = page["items"].as_array().expect("page items");
     assert_eq!(items.len(), 1, "{tool}: {page}");
@@ -181,7 +178,7 @@ async fn seed_documents(context: &TestContext) -> (String, String, String) {
     (plan, cid_from(&note), cid_from(&task))
 }
 
-async fn invoke_for_script(context: &TestContext, tool: &str, args: Value) -> Value {
+pub(super) async fn invoke_for_script(context: &TestContext, tool: &str, args: Value) -> Value {
     context
         .toolset
         .invoke_with_context(ToolInvocation {

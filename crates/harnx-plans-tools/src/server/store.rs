@@ -232,6 +232,21 @@ fn apply_replace_in(body: &str, edit: &ReplaceInContent) -> Result<String, Error
     }
 }
 
+/// Keep script data out of text: `CallToolResult::structured` echoes it there.
+pub(crate) fn result_structured(value: Value) -> CallToolResult {
+    let mut result = CallToolResult::success(Vec::new());
+    result.structured_content = Some(value);
+    result
+}
+
+/// Discovery bodies are literal first lines, not generated summaries.
+pub(crate) fn body_preview(body: &str) -> String {
+    let first = body
+        .split_once('\n')
+        .map_or(body, |(line, _)| line.strip_suffix('\r').unwrap_or(line));
+    first.chars().take(200).collect()
+}
+
 pub(crate) fn result_page(
     items: Vec<Value>,
     next_cursor: Option<String>,
@@ -239,7 +254,7 @@ pub(crate) fn result_page(
 ) -> Result<CallToolResult, ErrorData> {
     let value = serde_json::json!({"items": items, "next_cursor": next_cursor});
     if structured_result {
-        Ok(CallToolResult::structured(value))
+        Ok(result_structured(value))
     } else {
         result_json(value)
     }
@@ -294,7 +309,7 @@ pub(crate) fn result_document(
     structured_result: bool,
 ) -> Result<CallToolResult, ErrorData> {
     if structured_result {
-        Ok(CallToolResult::structured(value))
+        Ok(result_structured(value))
     } else {
         result_json_with_resources(value, resources)
     }

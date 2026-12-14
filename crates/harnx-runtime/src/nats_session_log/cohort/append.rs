@@ -6,12 +6,14 @@ use super::{
     cohort_entry, entry, entry_of_another_incarnation, open_or_create_stream, require_stream, tail,
     Appended, CohortEntry, Position, Writer,
 };
-use crate::nats_session_log::conflict::transient_cohort_publish;
+use crate::nats_session_log::conflict::{transient_cohort_publish, transient_first_publish};
 use crate::nats_session_log::is_sequence_conflict;
 use crate::nats_session_log::location::{resolve_fresh_for_append, LogLocation};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{Context as _, Result};
-use async_nats::jetstream::{message::PublishMessage, publish::PublishAck, Context};
+use async_nats::jetstream::{
+    context::PublishError, message::PublishMessage, publish::PublishAck, Context,
+};
 use bytes::Bytes;
 use harnx_nats_common::leader_reads;
 use harnx_nats_common::recovery::{retry_until, RecoveryDeadlineExceeded, RECOVERY_TIMEOUT};
@@ -277,8 +279,8 @@ async fn tail_after_refusal(
 /// replica count creates the stream. A handle that only opens logs writes
 /// entry 1 into a stream that is already there, which
 /// `NatsSessionLog::ensure_log_async` makes, and is refused when it is
-/// missing. That is checked here, before the publish: a publish to a
-/// subject no stream covers is retried for the whole recovery window.
+/// missing. That is checked here, before the publish, because entry 1's
+/// publish retries a subject no stream covers for the whole recovery window.
 async fn prepare_first_entry(
     writer: &Writer<'_>,
     loc: &CohortLocation,
@@ -297,6 +299,12 @@ async fn prepare_first_entry(
 /// Publish the entry after `after`, accepted only while `after` is the
 /// newest under the prefix. A retry after a lost ack repeats the same id and
 /// expectation, so it can't store a second copy.
+///
+/// Entry 1 is published straight after this handle found or created the
+/// stream. On a cluster a server learns of a new stream a moment after the
+/// one that created it, and until then answers a publish as if there were
+/// no stream, so for entry 1 that answer is retried too. For later entries
+/// it still means the stream is gone.
 async fn publish(
     js: &Context,
     loc: &CohortLocation,
@@ -320,7 +328,13 @@ async fn publish(
                 .await?
                 .await
         },
-        transient_cohort_publish,
+        |error: &PublishError| {
+            if number == 1 {
+                transient_first_publish(error)
+            } else {
+                transient_cohort_publish(error)
+            }
+        },
     )
     .await
     .with_context(|| format!("JetStream did not ack session log entry '{subject}'"))

@@ -205,9 +205,11 @@ impl NatsSessionLog {
         }
     }
 
-    /// Same tail CAS without materializing a conflict suffix. Observer callers
-    /// must validate their pinned bounded view before deciding whether to retry.
-    pub(crate) async fn try_append_fenced(
+    /// [`Self::append_fenced`] without loading the entries after
+    /// `expected_tail` on a conflict: `Ok(None)` instead. It appends wherever
+    /// the session's record points now; a writer that decides from an
+    /// observer cut uses [`ObserverCut::try_append`].
+    async fn try_append_fenced(
         &self,
         entry: &SessionLogEntry,
         expected_tail: u64,
@@ -222,8 +224,18 @@ impl NatsSessionLog {
             .await
         {
             Ok(seq) => Ok(Some(seq)),
-            Err(error) if is_sequence_conflict(&error) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => match by_layout::off_stack(|| {
+                compaction_append::confirm_legacy_prompt(self, entry, expected_tail, message_id)
+            })
+            .await
+            {
+                Ok(Some(seq)) => Ok(Some(seq)),
+                Ok(None) if is_sequence_conflict(&error) => Ok(None),
+                Ok(None) => Err(error),
+                Err(read_error) => Err(error.context(format!(
+                    "could not confirm the retained prompt: {read_error:#}"
+                ))),
+            },
         }
     }
 

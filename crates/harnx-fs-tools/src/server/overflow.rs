@@ -41,7 +41,7 @@ pub(super) async fn read(
     params: &ReadFileParams,
     mode: OverflowMode,
 ) -> Option<CallToolResult> {
-    if mode == OverflowMode::HeadTail
+    if matches!(mode, OverflowMode::HeadTail | OverflowMode::Error)
         || (mode == OverflowMode::Auto && bytes.len() > harnx_structure::MAX_SOURCE_BYTES)
     {
         return None;

@@ -67,7 +67,12 @@ impl Server {
                 return cid_error_response(StatusCode::NOT_FOUND, "cid blob not found", protected);
             }
         };
-        cid_blob_response(req.headers(), resolved, protected)
+        cid_blob_response(
+            req.headers(),
+            resolved,
+            protected,
+            req.uri().query() == Some("preview"),
+        )
     }
 
     async fn can_access_cid<B>(&self, req: &hyper::Request<B>, url: &CidUrl) -> bool {
@@ -123,6 +128,7 @@ fn cid_blob_response(
     request_headers: &http::HeaderMap,
     resolved: harnx_blob_store::ResolvedBlob,
     protected: bool,
+    preview: bool,
 ) -> Result<AppResponse> {
     let etag = resolved.etag.as_deref().map(|value| format!("\"{value}\""));
     let cache_control = if protected {
@@ -146,10 +152,11 @@ fn cid_blob_response(
     } else {
         Bytes::from(resolved.bytes)
     };
+    let (disposition, policy) = cid_presentation(&resolved.mime_type, preview);
     let mut response = Response::builder()
         .status(status)
         .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", CID_CONTENT_SECURITY_POLICY)
+        .header("Content-Security-Policy", policy)
         .header(http::header::CACHE_CONTROL, cache_control)
         .body(crate::full_body(body))?;
     if let Some(etag) = etag {
@@ -159,7 +166,6 @@ fn cid_blob_response(
         );
     }
     if !not_modified {
-        let disposition = cid_content_disposition(&resolved.mime_type);
         response.headers_mut().insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_str(&resolved.mime_type)
@@ -171,6 +177,14 @@ fn cid_blob_response(
         );
     }
     Ok(response)
+}
+
+fn cid_presentation(mime: &str, preview: bool) -> (&'static str, &'static str) {
+    let base = mime.split(';').next().unwrap_or_default().trim();
+    if preview && base.eq_ignore_ascii_case("text/html") {
+        return ("inline", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox");
+    }
+    (cid_content_disposition(mime), CID_CONTENT_SECURITY_POLICY)
 }
 
 fn if_none_match(headers: &http::HeaderMap, etag: &str) -> bool {

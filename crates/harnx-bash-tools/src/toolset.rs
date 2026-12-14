@@ -52,6 +52,11 @@ pub(crate) fn invocation_wants_structured_result() -> bool {
         .unwrap_or(false)
 }
 
+/// Native dispatch will finalize metadata and consume deferred result budgets.
+pub(crate) fn invocation_has_context() -> bool {
+    INVOCATION_CONTEXT.try_with(|_| ()).is_ok()
+}
+
 /// How long the running call may wait before it must stop for the caller's run
 /// deadline. `None` outside a native invocation (the MCP route has no run
 /// context) or when the caller has no deadline.

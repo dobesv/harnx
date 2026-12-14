@@ -12,6 +12,7 @@ use anyhow::Result;
 use chrono::Utc;
 
 mod aggregate;
+mod cohort;
 pub mod report;
 mod retention;
 mod snapshot;
@@ -20,10 +21,11 @@ pub(crate) use snapshot::open_metadata_store;
 
 use crate::nats_session_metadata::{SessionActivity, SessionAgentSource};
 pub use report::{
-    AgeCounts, AgentStatsReport, AgentTotals, ClusterStatsReport, OwnedAttachments, OwnedCount,
-    OwnedPlans, RetentionReport, SessionAgeEntry, SessionHolds, SessionSizeEntry,
-    SessionStatsDetail, SessionStreamSummary, SessionStreamTotals, SharedBucketReport,
-    StatsAgentSource, StreamBreakdown, AGENT_TOP_LIST_LIMIT,
+    AgeCounts, AgentStatsReport, AgentTotals, ClusterStatsReport, CohortLogSummary,
+    CohortStreamEntry, CohortStreamTotals, OwnedAttachments, OwnedCount, OwnedPlans,
+    RetentionReport, SessionAgeEntry, SessionHolds, SessionSizeEntry, SessionStatsDetail,
+    SessionStreamSummary, SessionStreamTotals, SharedBucketReport, StatsAgentSource,
+    StreamBreakdown, AGENT_TOP_LIST_LIMIT,
 };
 
 /// Cluster-wide storage report: metadata-backed session count, session-stream

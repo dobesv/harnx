@@ -160,7 +160,7 @@ fn shrink_to_kept(params: &ReadFileParams, (start, end): (usize, usize)) -> (usi
 
 /// Keep the first `head_lines` and last `tail_lines` lines when the caller set
 /// either, with nothing between. Returns how many lines were dropped.
-fn apply_head_tail(lines: &mut Vec<(usize, &str)>, params: &ReadFileParams) -> usize {
+pub(crate) fn apply_head_tail<T>(lines: &mut Vec<(usize, T)>, params: &ReadFileParams) -> usize {
     if params.head_lines.is_none() && params.tail_lines.is_none() {
         return 0;
     }

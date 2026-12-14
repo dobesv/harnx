@@ -1,6 +1,9 @@
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+mod read;
+pub(crate) use read::*;
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplaceInContent {
@@ -8,25 +11,6 @@ pub(crate) struct ReplaceInContent {
     pub(crate) new_text: String,
     #[serde(default)]
     pub(crate) replace_all: Option<bool>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ListPlansParams {
-    /// Optional 64-character session owner key. Defaults to the caller's session
-    /// when present; otherwise lists every session. Conflicts with all_sessions: true.
-    #[serde(default, deserialize_with = "blank_as_none")]
-    pub(crate) owner: Option<String>,
-    /// List every session instead of defaulting to the caller's session (default false).
-    #[serde(default)]
-    pub(crate) all_sessions: bool,
-    /// Maximum plans per page. Defaults to 20; clamped to 1..100.
-    #[serde(default)]
-    pub(crate) limit: Option<u64>,
-    /// Opaque next_cursor from the previous page with the same scope. Omit for
-    /// the first page. Returns {items, next_cursor}; null next_cursor means done.
-    #[serde(default, deserialize_with = "blank_as_none")]
-    pub(crate) cursor: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
@@ -64,13 +48,6 @@ pub(crate) struct AddPlanParams {
     /// Markdown body of the plan. Omit to start with an empty body.
     #[serde(default, deserialize_with = "blank_as_none")]
     pub(crate) content: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GetPlanParams {
-    /// Full plan URL, for example `cid:plan:pantheon%2Fatlas/armDRA/my-plan`.
-    pub(crate) plan: String,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
@@ -124,35 +101,6 @@ pub(crate) struct UpdatePlanParams {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeletePlanParams {
     pub(crate) plan: String,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ListTasksParams {
-    /// Full plan URL. Only tasks in this plan are listed.
-    pub(crate) plan: String,
-    /// Status filter (default open; all disables it). Applied within each key
-    /// page, so even an empty items array may have a next_cursor.
-    #[serde(default = "default_open_status")]
-    pub(crate) filter: String,
-    /// Optional tag filter, applied within each key page.
-    #[serde(default, deserialize_with = "blank_as_none")]
-    pub(crate) tag: Option<String>,
-    /// Maximum task keys examined per page. Defaults to 20; clamped to 1..100.
-    #[serde(default)]
-    pub(crate) limit: Option<u64>,
-    /// Opaque next_cursor from the previous page for this plan. Keep filters
-    /// unchanged. Returns {items, next_cursor}; null next_cursor means done.
-    #[serde(default, deserialize_with = "blank_as_none")]
-    pub(crate) cursor: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GetTaskParams {
-    pub(crate) plan: String,
-    /// Full task URL belonging to `plan`.
-    pub(crate) id: String,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
@@ -249,20 +197,6 @@ pub(crate) struct TaskSpec {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ListNotesParams {
-    /// Full plan URL. Only notes in this plan are listed.
-    pub(crate) plan: String,
-    /// Maximum notes per page. Defaults to 20; clamped to 1..100.
-    #[serde(default)]
-    pub(crate) limit: Option<u64>,
-    /// Opaque next_cursor from the previous page for this plan. Omit for the
-    /// first page. Returns {items, next_cursor}; null next_cursor means done.
-    #[serde(default, deserialize_with = "blank_as_none")]
-    pub(crate) cursor: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct AddNoteParams {
     /// Plan URL containing this note.
     pub(crate) plan: String,
@@ -274,14 +208,6 @@ pub(crate) struct AddNoteParams {
     pub(crate) summary: Option<String>,
     #[serde(default, deserialize_with = "blank_as_none")]
     pub(crate) author: Option<String>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GetNoteParams {
-    pub(crate) plan: String,
-    /// Bare note ID or full note URL belonging to `plan`.
-    pub(crate) note_id: String,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]

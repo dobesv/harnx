@@ -3,7 +3,7 @@
 //! Both the MCP `list_tools` handler and the native `Toolset` read these, so a
 //! tool renders the same way over either transport.
 
-/// Every plans tool answers with one text block, so they share a result template.
+/// Direct calls share text rendering; structured script results carry no duplicate text.
 pub(crate) const RESULT: &str = "{{ result.content[0].text | default('') }}";
 
 // List results are {items, next_cursor}. Reuse next_cursor as cursor until null.
