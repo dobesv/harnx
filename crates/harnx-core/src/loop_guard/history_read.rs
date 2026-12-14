@@ -143,6 +143,21 @@ pub(super) struct StoredContent {
     /// The fingerprint of the output the tool returned, as the call guard
     /// saw it. A pointer's content is the raw output, so the two match.
     pub(super) raw: Fingerprint,
+    /// The size of that output, which is what the live run left out of the
+    /// conversation when it stored the marker instead.
+    pub(super) raw_bytes: usize,
+}
+
+/// Whether harnx wrote `stored` in place of what a call to `tool` returned:
+/// a refusal, a stop, a pointer or a withheld marker. A withheld-shaped
+/// result from any tool but a history read is the tool's own output, since
+/// harnx only withholds history reads, and the live guards judged it as
+/// such.
+pub(super) fn is_harnx_marker(tool: &str, stored: &Value) -> bool {
+    match stored.get("loop_guard") {
+        None => false,
+        Some(mark) => tool == HISTORY_TOOL || mark.as_str() != Some(WITHHELD_MARK),
+    }
 }
 
 /// The content a stored pointer or withheld marker stands for, as the
@@ -161,14 +176,21 @@ pub(super) fn stored_content(tool: &str, marker: &Value) -> Option<StoredContent
     }
     let fingerprint = from_hex(marker.get("sha256")?.as_str()?)?;
     let bytes = marker.get("bytes")?.as_u64()? as usize;
-    let raw = if mark == WITHHELD_MARK {
-        from_hex(marker.get("raw_sha256")?.as_str()?)?
+    // Every withheld marker harnx has written carries both raw fields, so a
+    // marker missing either isn't one of ours. A fallback to the content
+    // digest would feed the call guard a digest it never saw live.
+    let (raw, raw_bytes) = if mark == WITHHELD_MARK {
+        (
+            from_hex(marker.get("raw_sha256")?.as_str()?)?,
+            marker.get("raw_bytes")?.as_u64()? as usize,
+        )
     } else {
-        fingerprint
+        (fingerprint, bytes)
     };
     Some(StoredContent {
         content: (fingerprint, bytes),
         raw,
+        raw_bytes,
     })
 }
 
@@ -358,6 +380,19 @@ mod tests {
     fn plain_text_is_left_alone() {
         let output = json!({"content": [{"type": "text", "text": "[call_id \"c1\" (fs_read), entry 4]\n{\"scanned_through\": 1}"}]});
         assert_eq!(normalize_history_output(&output), output);
+    }
+
+    #[test]
+    fn only_a_history_read_stores_a_withheld_marker_of_harnx() {
+        let withheld = json!({"loop_guard": WITHHELD_MARK, "bytes": 1});
+        assert!(is_harnx_marker(HISTORY_TOOL, &withheld));
+        assert!(!is_harnx_marker("fs_read", &withheld));
+        for mark in [POINTER_MARK, "refused", "stopped"] {
+            let stored = json!({"loop_guard": mark});
+            assert!(is_harnx_marker("fs_read", &stored), "{mark}");
+            assert!(is_harnx_marker(HISTORY_TOOL, &stored), "{mark}");
+        }
+        assert!(!is_harnx_marker("fs_read", &json!({"content": []})));
     }
 
     #[test]
