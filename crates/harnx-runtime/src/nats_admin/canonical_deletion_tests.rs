@@ -1,5 +1,6 @@
 use super::*;
 use crate::nats_session_metadata::{SessionInitializer, SessionMetadata};
+use crate::session_log_layout::SessionLogLayout;
 use async_nats::jetstream::{self, stream};
 use futures_util::StreamExt;
 use harnx_test_bins::{spawn_configured_nats_server, NatsServerHandle};
@@ -18,11 +19,15 @@ struct DeletionFixture {
 }
 
 impl DeletionFixture {
+    /// A legacy-layout session: the fixture intercepts the delete of its own
+    /// `SESSION_` stream. The cohort case is in `cohort_deletion_tests`.
     // qual:test_helper
     async fn start() -> Result<Option<Self>> {
         let metadata = SessionMetadata::new(
             "delete-canonical",
-            SessionInitializer::named("oracle", Default::default()).with_user_id("alice"),
+            SessionInitializer::named("oracle", Default::default())
+                .with_user_id("alice")
+                .with_log_layout(SessionLogLayout::Legacy)?,
         );
         let key = metadata.storage_key();
         let stream_name = stream_name_for_session(&key);

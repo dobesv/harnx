@@ -21,14 +21,18 @@ async fn frames(response: crate::AppResponse) -> Vec<Value> {
 /// Ack every chunk like the HTTP delivery owner and return all bytes.
 async fn drain(mut stream: sse_output::OutputStream) -> String {
     let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        if let Ok(chunk) = chunk {
-            bytes.extend_from_slice(&chunk.bytes);
-            if let Some(ack) = chunk.accepted {
-                let _ = ack.send(());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(chunk) = stream.next().await {
+            if let Ok(chunk) = chunk {
+                bytes.extend_from_slice(&chunk.bytes);
+                if let Some(ack) = chunk.accepted {
+                    let _ = ack.send(());
+                }
             }
         }
-    }
+    })
+    .await
+    .expect("the output must end");
     String::from_utf8(bytes).unwrap()
 }
 
@@ -113,7 +117,10 @@ async fn lag_flow(
         "lag-run",
     );
     let events = frames(sse_output::response(stream, "lag-thread", ()).unwrap()).await;
-    actor.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), actor)
+        .await
+        .unwrap()
+        .unwrap();
     events
 }
 
@@ -323,7 +330,7 @@ async fn local_nats_build_rejects_subscription_observer_error_before_response() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_nats_build_rejects_recreated_stream_before_response() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::legacy().await;
     let stale = subscription(
         fixture.read().await,
         LocalEventSender::channel(8).subscribe(),

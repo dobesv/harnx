@@ -266,15 +266,29 @@ async fn rereads_metadata_after_observing_a_transcript() -> Result<()> {
     let Some((fixture, mut requests)) = start_with_redirect(&api).await? else {
         return Ok(());
     };
-    let race = async {
-        let request = requests.receive().await?;
-        let revision = fixture.seed_winner().await?;
-        fixture.seed_empty_stream().await?;
-        let reply = requests.broker_reply(&request).await?;
-        requests.respond(request, reply).await?;
-        Ok(revision)
+    let claim = fixture.claim("bob");
+    tokio::pin!(claim);
+    let request = tokio::select! {
+        outcome = &mut claim => panic!("the claim never looked at the stream: {outcome:?}"),
+        request = requests.receive() => request?,
     };
-    let (outcome, revision) = tokio::try_join!(fixture.claim("bob"), race)?;
+    let revision = fixture.seed_winner().await?;
+    fixture.seed_empty_stream().await?;
+    let reply = requests.broker_reply(&request).await?;
+    requests.respond(request, reply).await?;
+    // A cohort claim that finds a stream of its own falls back to the legacy
+    // probe, which looks at the stream again: later lookups pass straight
+    // through to the broker.
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut claim => break outcome?,
+            request = requests.receive() => {
+                let request = request?;
+                let reply = requests.broker_reply(&request).await?;
+                requests.respond(request, reply).await?;
+            }
+        }
+    };
     let SessionMetadataClaim::Existing(record) = outcome else {
         panic!("the winner's stream was mistaken for an orphan: {outcome:?}");
     };
@@ -405,14 +419,7 @@ async fn orphan_cohort_entries(
         .context("create the cohort session's record")?;
     let log = NatsSessionLog::new_with_replicas(store.jetstream().clone(), &key, 1);
     log.ensure_log_async().await?;
-    let entry = SessionLogEntry::Message {
-        id: Some("first".to_string()),
-        role: MessageRole::User,
-        content: MessageContent::Text("hello".to_string()),
-        timestamp: None,
-        fence_token: None,
-    };
-    assert_eq!(log.append_event_async(&entry).await?, 1);
+    assert_eq!(log.append_event_async(&first_entry()).await?, 1);
     store.kv_store().purge(metadata_key(&key)).await?;
     assert!(store.get(&key).await?.is_none());
     Ok((key, location))
@@ -481,7 +488,8 @@ async fn a_legacy_claim_ignores_orphaned_cohort_entries() -> Result<()> {
     let agent = "legacy-agent";
     let (key, _) = orphan_cohort_entries(&fixture.store, agent).await?;
 
-    let legacy = SessionInitializer::named(agent, Default::default());
+    let legacy = SessionInitializer::named(agent, Default::default())
+        .with_log_layout(SessionLogLayout::Legacy)?;
     let outcome = create_or_read_session_metadata(&fixture.store, SESSION_ID, &legacy).await?;
     let SessionMetadataClaim::Created(record) = outcome else {
         panic!("a legacy session has no cohort prefix to find entries under: {outcome:?}");
@@ -536,41 +544,147 @@ async fn open_session(fixture: &ClaimFixture, initializer: SessionInitializer) -
     .map(drop)
 }
 
-/// A cohort session never shares its key with a `SESSION_<hash>` stream,
-/// even an empty one: every operation that looks at that stream first would
-/// take the session for a legacy one.
-#[tokio::test]
-async fn a_cohort_claim_over_an_empty_session_stream_is_refused() -> Result<()> {
-    let Some(fixture) = ClaimFixture::start(None).await? else {
-        return Ok(());
-    };
-    fixture.seed_empty_stream().await?;
+/// The first entry of a session log, for tests that write one.
+fn first_entry() -> SessionLogEntry {
+    SessionLogEntry::Message {
+        id: Some("first".to_string()),
+        role: MessageRole::User,
+        content: MessageContent::Text("hello".to_string()),
+        timestamp: None,
+        fence_token: None,
+    }
+}
 
-    let error = open_session(&fixture, cohort_initializer("test-agent")?)
-        .await
-        .expect_err("a cohort session must not be created over its key's own stream");
-    assert!(
-        format!("{error:#}").contains("no canonical metadata"),
-        "{error:#}"
-    );
-    assert!(fixture.store.get(&fixture.key).await?.is_none());
-    let cohort_streams: Vec<String> = fixture
-        .js
+/// The names of the cohort streams on the broker.
+// qual:test_helper
+async fn cohort_stream_names(js: &jetstream::Context) -> Result<Vec<String>> {
+    Ok(js
         .stream_names()
         .try_collect::<Vec<_>>()
         .await?
         .into_iter()
         .filter(|name| name.starts_with("SESSIONS_"))
-        .collect();
-    assert!(cohort_streams.is_empty(), "{cohort_streams:?}");
+        .collect())
+}
 
-    // A legacy session's log is that stream, so its claim goes ahead.
-    open_session(&fixture, initializer("alice")).await?;
+/// A cohort session never shares its key with a `SESSION_<hash>` stream,
+/// even an empty one: every operation that looks at that stream first would
+/// take the session for a legacy one. Reading a name before creating it
+/// leaves such an empty stream, so a cohort request there makes a legacy
+/// session under the legacy rules instead of refusing the name.
+#[tokio::test]
+async fn a_claim_over_an_empty_session_stream_creates_a_legacy_session() -> Result<()> {
+    let Some(fixture) = ClaimFixture::start(None).await? else {
+        return Ok(());
+    };
+    fixture.seed_empty_stream().await?;
+    // This claim's legacy rule refuses any stream of the key's own.
+    let outcome = create_or_read_session_metadata(
+        &fixture.store,
+        SESSION_ID,
+        &cohort_initializer("test-agent")?,
+    )
+    .await?;
+    assert!(
+        matches!(outcome, SessionMetadataClaim::Orphaned),
+        "{outcome:?}"
+    );
+    assert!(fixture.store.get(&fixture.key).await?.is_none());
+
+    // Opening a session adopts an empty stream of its own.
+    open_session(&fixture, cohort_initializer("test-agent")?).await?;
     let record = fixture
         .store
         .get(&fixture.key)
         .await?
-        .context("the legacy claim created a record")?;
+        .context("the claim created a record")?;
     assert!(session_log_location(&record.metadata)?.is_none());
+    let log = NatsSessionLog::new_with_replicas(fixture.store.jetstream().clone(), &fixture.key, 1);
+    assert_eq!(log.append_event_async(&first_entry()).await?, 1);
+    let stream = fixture.js.get_stream(&fixture.stream_name).await?;
+    assert_eq!(stream.cached_info().state.messages, 1);
+    let cohort_streams = cohort_stream_names(&fixture.js).await?;
+    assert!(cohort_streams.is_empty(), "{cohort_streams:?}");
+
+    // The record now exists, so a later open reads it whatever layout it
+    // asks for, and the session stays legacy.
+    open_session(&fixture, initializer("alice")).await?;
+    let reopened = fixture.store.get(&fixture.key).await?.context("record")?;
+    assert_eq!(reopened.revision, record.revision);
+    Ok(())
+}
+
+/// A stream of the key's own that holds entries, with no record naming it,
+/// is refused for a cohort request just as for a legacy one.
+#[tokio::test]
+async fn a_cohort_claim_over_session_stream_entries_is_refused() -> Result<()> {
+    let Some(fixture) = ClaimFixture::start(None).await? else {
+        return Ok(());
+    };
+    NatsSessionLog::new_with_replicas(fixture.store.jetstream().clone(), &fixture.key, 1)
+        .append_event_async(&first_entry())
+        .await?;
+
+    let error = open_session(&fixture, cohort_initializer("test-agent")?)
+        .await
+        .expect_err("entries no record names must block the claim");
+    assert!(
+        format!("{error:#}").contains("no canonical metadata"),
+        "{error:#}"
+    );
+    assert!(fixture.store.get(&fixture.key).await?.is_none());
+    let cohort_streams = cohort_stream_names(&fixture.js).await?;
+    assert!(cohort_streams.is_empty(), "{cohort_streams:?}");
+    Ok(())
+}
+
+/// The layout an initializer asks for is for a new record only: a session
+/// that exists as legacy opens as legacy, even for an agent whose name
+/// can't form a stream name.
+#[tokio::test]
+async fn a_cohort_request_for_an_existing_legacy_session_reads_it() -> Result<()> {
+    let Some(fixture) = ClaimFixture::start(None).await? else {
+        return Ok(());
+    };
+    for agent in ["test-agent".to_string(), "a".repeat(101)] {
+        let legacy = SessionMetadata::new(
+            SESSION_ID,
+            SessionInitializer::named(agent.as_str(), Default::default())
+                .with_log_layout(SessionLogLayout::Legacy)?,
+        );
+        let revision = fixture.store.create(&legacy).await?.context("seed")?;
+        let outcome = create_or_read_session_metadata(
+            &fixture.store,
+            SESSION_ID,
+            &cohort_initializer(&agent)?,
+        )
+        .await?;
+        let SessionMetadataClaim::Existing(record) = outcome else {
+            panic!("an existing legacy session must be read: {outcome:?}");
+        };
+        assert_eq!(record.revision, revision);
+        assert!(session_log_location(&record.metadata)?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cohort_claim_for_an_agent_without_a_stream_name_is_refused() -> Result<()> {
+    let Some(fixture) = ClaimFixture::start(None).await? else {
+        return Ok(());
+    };
+    let agent = "a".repeat(101);
+    let initializer = cohort_initializer(&agent)?;
+    let error = create_or_read_session_metadata(&fixture.store, SESSION_ID, &initializer)
+        .await
+        .expect_err("an agent name that can't form a stream name must be refused");
+    assert!(format!("{error:#}").contains(&agent), "{error:#}");
+    let key = initializer.session_key(SESSION_ID);
+    assert!(fixture
+        .store
+        .kv_store()
+        .entry(metadata_key(&key))
+        .await?
+        .is_none());
     Ok(())
 }

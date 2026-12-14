@@ -67,7 +67,7 @@ async fn nats_actor_interaction_broadcast_emits_ready_then_explicit_clear() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nats_local_interaction_read_error_does_not_clear_card_or_end_stream() {
-    let mut f = Fixture::new(&[calls()]).await;
+    let mut f = Fixture::legacy(&[calls()]).await;
     let subscription = f.actor.subscription().await;
     let seq = f.append(request()).await;
     f.append(ready(&["confirm-local"])).await;

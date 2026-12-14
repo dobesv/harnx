@@ -213,7 +213,7 @@ async fn prompt_identity_is_not_execution_identity() -> Result<()> {
 #[tokio::test]
 async fn retained_or_missing_original_and_gaps_never_substitute_a_compaction_copy_or_later_result(
 ) -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     f.dispatch().await?;
     f.append(message("answer", MessageRole::Assistant, "old answer"))
         .await?;

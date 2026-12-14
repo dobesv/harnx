@@ -29,23 +29,40 @@ struct Fixture {
 
 impl Fixture {
     async fn new(entries: &[SessionLogEntry]) -> Self {
+        Self::create(entries, false).await
+    }
+
+    /// A session on the legacy layout, for tests that delete one message
+    /// from the middle of the log, which a cohort stream refuses.
+    async fn legacy(entries: &[SessionLogEntry]) -> Self {
+        Self::create(entries, true).await
+    }
+
+    async fn create(entries: &[SessionLogEntry], legacy: bool) -> Self {
         harnx_core::require_nextest();
         let sandbox = TestConfigSandbox::new();
         sandbox.write_agent("plain", "Observe local refresh tickets.");
         let config = sandbox.config();
         let key = SessionKey::local("plain", uuid::Uuid::new_v4().to_string());
-        assert!(
-            seed_nats_session(
-                &config,
-                NatsSessionSeed {
-                    agent: "plain",
-                    session_id: key.session(),
-                    messages: &[],
-                }
-            )
-            .await,
-            "R9 requires real NATS"
-        );
+        if legacy {
+            assert!(
+                crate::test_support::ensure_test_nats().await,
+                "R9 requires real NATS"
+            );
+            crate::test_support::create_legacy_session(&config, "plain", key.session())
+                .await
+                .unwrap();
+        } else {
+            let seed = NatsSessionSeed {
+                agent: "plain",
+                session_id: key.session(),
+                messages: &[],
+            };
+            assert!(
+                seed_nats_session(&config, seed).await,
+                "R9 requires real NATS"
+            );
+        }
         let log = NatsSessionLog::new(
             config.nats_jetstream(LOCAL_CLUSTER_KEY).await.unwrap(),
             key.storage_key(),

@@ -24,6 +24,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::create(false).await
+    }
+
+    /// A session on the legacy layout, for tests that delete the session's
+    /// own stream under an unchanged record.
+    async fn legacy() -> Self {
+        Self::create(true).await
+    }
+
+    async fn create(legacy: bool) -> Self {
         harnx_core::require_nextest();
         assert!(
             crate::test_support::ensure_test_nats().await,
@@ -31,8 +41,17 @@ impl Fixture {
         );
         let sandbox = TestConfigSandbox::new();
         let key = SessionKey::local("plain", "local-lag-delivery");
-        let (config, js) =
-            crate::test_support::create_plain_nats_session(&sandbox, key.session()).await;
+        let (config, js) = if legacy {
+            sandbox.write_agent("plain", "Read history.");
+            let mut config = sandbox.config();
+            config.use_agent_by_name("plain").unwrap();
+            let js = crate::test_support::create_legacy_session(&config, "plain", key.session())
+                .await
+                .unwrap();
+            (config, js)
+        } else {
+            crate::test_support::create_plain_nats_session(&sandbox, key.session()).await
+        };
         let log = NatsSessionLog::new(js, key.storage_key()).with_replicas(1);
         log.append_event_async(&SessionLogEntry::Message {
             id: Some("initial".into()),
@@ -140,13 +159,17 @@ async fn local_nats_lag_failed_source_preserves_delivery_authority() {
         result
     });
     // Drain through production writer so even a wrongly accepted replacement cannot hang.
-    while let Some(chunk) = stream.next().await {
-        if let Ok(chunk) = chunk {
-            if let Some(ack) = chunk.accepted {
-                let _ = ack.send(());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(chunk) = stream.next().await {
+            if let Ok(chunk) = chunk {
+                if let Some(ack) = chunk.accepted {
+                    let _ = ack.send(());
+                }
             }
         }
-    }
+    })
+    .await
+    .expect("the output must end");
     assert_eq!(
         rx.await.unwrap(),
         (true, true, true),
@@ -196,7 +219,7 @@ async fn local_nats_lag_replacement_acknowledges_companions_before_advancing() {
     );
     let mut bytes = Vec::new();
     loop {
-        let chunk = stream.next().await.unwrap().unwrap();
+        let chunk = next_chunk(&mut stream).await.unwrap();
         bytes.extend_from_slice(&chunk.bytes);
         if let Some(ack) = chunk.accepted {
             ack.send(()).unwrap();
@@ -208,11 +231,7 @@ async fn local_nats_lag_replacement_acknowledges_companions_before_advancing() {
     let frames = String::from_utf8(bytes).unwrap();
     assert!(frames.contains("MESSAGES_SNAPSHOT"));
     assert!(frames.contains("history_reasoning"));
-    let barrier = stream
-        .next()
-        .await
-        .expect("replacement must await delivery acknowledgement")
-        .unwrap();
+    let barrier = next_chunk(&mut stream).await.unwrap();
     assert!(barrier.bytes.is_empty());
     assert!(matches!(
         rx.try_recv(),
@@ -223,7 +242,18 @@ async fn local_nats_lag_replacement_acknowledges_companions_before_advancing() {
         .expect("barrier must acknowledge complete replacement unit")
         .send(())
         .unwrap();
-    assert_eq!(rx.await.unwrap(), (tail, true));
+    let replaced = tokio::time::timeout(Duration::from_secs(30), rx).await;
+    assert_eq!(replaced.unwrap().unwrap(), (tail, true));
+}
+
+/// The output's next chunk, which must come within 30 seconds.
+async fn next_chunk(
+    stream: &mut sse_output::OutputStream,
+) -> std::io::Result<sse_output::OutputChunk> {
+    tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .expect("the output stalled")
+        .expect("the output ended early")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -283,7 +313,10 @@ async fn local_nats_real_broadcast_lag_failed_source_errors_committed_body() {
     .await
     .unwrap()
     .expect("failed lag source must fail committed body, not end cleanly");
-    actor.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), actor)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(error.contains("lag recovery"), "{error}");
     assert!(
         error.contains("Failed to build session transcript"),

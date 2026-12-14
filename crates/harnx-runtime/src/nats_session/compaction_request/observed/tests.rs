@@ -1,7 +1,12 @@
+//! Observed manual compaction on a session with a stream of its own, whose
+//! appends these tests watch on that stream's subject along with the
+//! expected-last-sequence fence each one carries. `cohort` holds the same
+//! cases for a session in a shared stream.
+
 mod cohort;
 
 use super::*;
-use crate::nats_session::test_support::session_with_log;
+use crate::nats_session::test_support::legacy_session_with_log;
 use crate::nats_test_common::{spawn_nats_server, NatsServerHandle};
 use crate::nats_worker::{control_subject, notify_subject, ControlCommand, SessionActivate};
 use futures_util::{FutureExt, StreamExt};
@@ -14,7 +19,7 @@ async fn fixture(name: &str) -> (NatsServerHandle, NatsSession, NatsSessionLog) 
         .await
         .unwrap()
         .expect("real NATS required");
-    let (session, log) = Box::pin(session_with_log(&server, "agent", name)).await;
+    let (session, log) = Box::pin(legacy_session_with_log(&server, "agent", name)).await;
     log.append_event_async(&SessionLogEntry::Clear)
         .await
         .unwrap();

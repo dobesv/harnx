@@ -53,7 +53,7 @@ async fn nats_contains_message_id_matches_persisted_and_generated_cut_ids() -> R
 
 #[tokio::test]
 async fn nats_contains_message_id_propagates_matching_group_refetch_failure() -> Result<()> {
-    let mut fixture = Fixture::new(&[message(
+    let mut fixture = Fixture::legacy(&[message(
         Some("persisted-user"),
         MessageRole::User,
         "durable prompt",

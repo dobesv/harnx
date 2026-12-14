@@ -15,38 +15,15 @@ use std::collections::VecDeque;
 /// The agent every cohort-layout write-path test uses.
 pub(crate) const AGENT: &str = "agent";
 
-/// [`super::test_support::session_with_log`] for a cohort-layout session.
-/// Opening it by an explicit id creates the shared stream, and the returned
-/// log resolves the session's prefix through its metadata record.
+/// [`super::test_support::session_with_log`] for [`AGENT`]: a new session
+/// gets the cohort layout by default, so opening it by an explicit id
+/// creates the shared stream, and the returned log resolves the session's
+/// prefix through its metadata record.
 pub(crate) async fn cohort_session_with_log(
     server: &NatsServerHandle,
     id: &str,
 ) -> (NatsSession, NatsSessionLog) {
-    let client = async_nats::connect(server.url()).await.unwrap();
-    let js = jetstream::new(client.clone());
-    let config = NatsSessionConfig {
-        cluster: "local".into(),
-        initializer: SessionInitializer::named(AGENT, Default::default())
-            .with_log_layout(SessionLogLayout::Cohort)
-            .unwrap(),
-        session_id: Some(id.into()),
-        activation_route: SessionActivationRoute::ClusterShared,
-    };
-    let session = NatsSession::new(
-        config,
-        client,
-        js.clone(),
-        harnx_core::abort::create_abort_signal(),
-    )
-    .await
-    .unwrap()
-    .with_external_admission();
-    let log = NatsSessionLog::new_with_replicas(
-        js,
-        session.storage_key.clone(),
-        session.attachment_replicas,
-    );
-    (session, log)
+    super::test_support::session_with_log(server, AGENT, id).await
 }
 
 /// A cohort session, its log, and a neighbor's log in the same stream. The

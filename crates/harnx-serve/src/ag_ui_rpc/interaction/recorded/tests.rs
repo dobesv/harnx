@@ -4,6 +4,7 @@ use harnx_runtime::{
     config::{Config, LOCAL_CLUSTER_KEY},
     nats_session_log::{stream_name_for_session, NatsSessionLog},
     nats_session_metadata::{SessionMetadata, SessionMetadataStore},
+    session_log_layout::{CohortLocation, SessionLogLayout},
     SessionInitializer,
 };
 use serde_json::json;
@@ -18,6 +19,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new(sandbox: &TestConfigSandbox) -> Self {
+        Self::create(sandbox, None).await
+    }
+
+    /// A session on the legacy layout, for tests that delete one message or
+    /// the session's own stream under an unchanged record.
+    async fn legacy(sandbox: &TestConfigSandbox) -> Self {
+        Self::create(sandbox, Some(SessionLogLayout::Legacy)).await
+    }
+
+    async fn create(sandbox: &TestConfigSandbox, layout: Option<SessionLogLayout>) -> Self {
         assert!(
             crate::test_support::ensure_test_nats().await,
             "NATS required"
@@ -28,13 +39,14 @@ impl Fixture {
         // qual:allow(dry, fragment) reason: "Independent broker fixtures keep session identity and configuration setup visible in each subsystem test."
         let js = config.nats_jetstream(LOCAL_CLUSTER_KEY).await.unwrap();
         let key = SessionKey::local("plain", "recorded-answer");
+        let mut initializer = SessionInitializer::from_config(&config).unwrap();
+        if let Some(layout) = layout {
+            initializer = initializer.with_log_layout(layout).unwrap();
+        }
         SessionMetadataStore::ensure(&js, 1)
             .await
             .unwrap()
-            .create(&SessionMetadata::new(
-                key.session(),
-                SessionInitializer::from_config(&config).unwrap(),
-            ))
+            .create(&SessionMetadata::new(key.session(), initializer))
             .await
             .unwrap();
         let log = NatsSessionLog::new(js, key.storage_key()).with_replicas(1);
@@ -50,6 +62,32 @@ impl Fixture {
             .await
             .unwrap()
     }
+}
+
+/// The entry number a raw read asks for: its stream sequence in a legacy
+/// stream, or the number in the entry subject it names in a cohort stream.
+/// `None` for a cohort tail read, which names the session's prefix with a
+/// wildcard and stands in for the STREAM.INFO a legacy log reads its bounds
+/// from.
+fn requested_entry(location: Option<&CohortLocation>, request: &serde_json::Value) -> Option<u64> {
+    let Some(location) = location else {
+        return Some(
+            request["seq"]
+                .as_u64()
+                .expect("a legacy read names a sequence"),
+        );
+    };
+    let subject = request["last_by_subj"]
+        .as_str()
+        .expect("a cohort read names a subject");
+    if subject == location.entries_filter() {
+        return None;
+    }
+    Some(
+        location
+            .entry_number(subject)
+            .expect("a cohort read names one of this session's entries"),
+    )
 }
 
 fn answer(id: &str, seq: u64, note: &str) -> SessionLogEntry {
@@ -116,10 +154,19 @@ async fn recorded_query_keeps_single_pass_first_answer_and_refetches_only_matchi
         .unwrap();
     assert_eq!(expected.note.as_deref(), Some("edited exact answer"));
     let client = fixture.config.nats_client(LOCAL_CLUSTER_KEY).await.unwrap();
-    let subject = format!(
-        "$JS.API.STREAM.MSG.GET.{}",
-        stream_name_for_session(&fixture.key.storage_key())
+    let js = fixture
+        .config
+        .nats_jetstream(LOCAL_CLUSTER_KEY)
+        .await
+        .unwrap();
+    let location = crate::test_support::recorded_log_location(&js, &fixture.key.storage_key())
+        .await
+        .unwrap();
+    let stream = location.as_ref().map_or_else(
+        || stream_name_for_session(&fixture.key.storage_key()),
+        |location| location.stream.clone(),
     );
+    let subject = format!("$JS.API.STREAM.MSG.GET.{stream}");
     let mut gets = client.subscribe(subject.clone()).await.unwrap();
     client.flush().await.unwrap();
     assert_eq!(
@@ -142,11 +189,8 @@ async fn recorded_query_keeps_single_pass_first_answer_and_refetches_only_matchi
         if message.payload.as_ref() == b"query-finished" {
             break;
         }
-        sequences.push(
-            serde_json::from_slice::<serde_json::Value>(&message.payload).unwrap()["seq"]
-                .as_u64()
-                .unwrap(),
-        );
+        let request = serde_json::from_slice::<serde_json::Value>(&message.payload).unwrap();
+        sequences.extend(requested_entry(location.as_ref(), &request));
     }
     assert_eq!(
         sequences,
@@ -171,7 +215,7 @@ async fn recorded_query_keeps_single_pass_first_answer_and_refetches_only_matchi
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_query_missing_source_and_recreated_incarnation_fail_instead_of_omitting_answer() {
     let sandbox = TestConfigSandbox::new();
-    let fixture = Fixture::new(&sandbox).await;
+    let fixture = Fixture::legacy(&sandbox).await;
     let seq = fixture.append(&answer("target", 3, "durable answer")).await;
     let read = fixture.read().await;
     let js = fixture

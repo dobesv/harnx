@@ -8,6 +8,7 @@ use harnx_runtime::{
     nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease},
     nats_session_log::NatsSessionLog,
     nats_session_metadata::SessionMetadataStore,
+    session_log_layout::SessionLogLayout,
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
 
@@ -125,17 +126,41 @@ async fn reserved_inline_name_cannot_create_a_named_session() -> Result<()> {
     };
     let client = async_nats::connect(server.url()).await?;
     let js = async_nats::jetstream::new(client.clone());
-    let result = NatsSession::new(
-        config(harnx_core::agent_config::TEMP_AGENT_NAME),
-        client,
-        js,
-        harnx_runtime::utils::create_abort_signal(),
-    )
-    .await;
+    let name = harnx_core::agent_config::TEMP_AGENT_NAME;
+    let create = |config| {
+        NatsSession::new(
+            config,
+            client.clone(),
+            js.clone(),
+            harnx_runtime::utils::create_abort_signal(),
+        )
+    };
+    // A new session asks for a cohort log, whose stream name the reserved
+    // name can't form, so it is refused before any record is built.
+    let error = create(config(name))
+        .await
+        .err()
+        .expect("reserved inline name must not create a second storage identity");
     assert!(
-        result.is_err(),
-        "reserved inline name must not create a second storage identity"
+        format!("{error:#}").contains(&format!("cannot create a session for agent '{name}'")),
+        "{error:#}"
     );
+    // A legacy log names no stream after the agent, so a legacy request
+    // reaches the record's validation, which refuses the reserved name too.
+    let mut legacy = config(name);
+    legacy.initializer = legacy
+        .initializer
+        .with_log_layout(SessionLogLayout::Legacy)?;
+    let error = create(legacy)
+        .await
+        .err()
+        .expect("reserved inline name must not create a second storage identity");
+    assert!(
+        format!("{error:#}").contains("reserved inline-agent name"),
+        "{error:#}"
+    );
+    let metadata = SessionMetadataStore::ensure(&js, 1).await?;
+    assert!(metadata.list().await?.is_empty());
     Ok(())
 }
 

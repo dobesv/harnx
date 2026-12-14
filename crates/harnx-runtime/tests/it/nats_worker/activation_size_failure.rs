@@ -1,5 +1,6 @@
 //! Size rejections end a delivery, not the session or its next activation.
 use super::*;
+use anyhow::Context as _;
 use async_nats::jetstream::{
     consumer::{Info as ConsumerInfo, PullConsumer},
     stream::Stream,
@@ -9,6 +10,22 @@ use async_nats::jetstream::{
 mod in_turn;
 #[path = "activation_size_failure/pre_turn.rs"]
 mod pre_turn;
+
+/// The stream the session's log is in, as its record says: the cohort stream
+/// its location names, or the session's own `SESSION_` stream. Each test here
+/// has one session, so a limit set on that stream reaches only its log.
+async fn log_stream(js: &async_nats::jetstream::Context, key: &str) -> Result<Stream> {
+    let record = SessionMetadataStore::ensure(js, 1)
+        .await?
+        .get(key)
+        .await?
+        .context("the session has a record")?;
+    let name = match harnx_runtime::nats_session_metadata::session_log_location(&record.metadata)? {
+        Some(location) => location.stream,
+        None => harnx_runtime::nats_session_log::stream_name_for_session(key),
+    };
+    Ok(js.get_stream(name).await?)
+}
 
 fn expected_deliveries_are_acked(info: &ConsumerInfo, deliveries: u64) -> bool {
     info.delivered.consumer_sequence >= deliveries && info.num_ack_pending == 0
@@ -156,9 +173,7 @@ async fn pre_turn_size_error_skips_retry_budget() -> Result<()> {
     pre_turn::seed_journaled_reply(&js, &log, &key, session_id).await?;
     // Recovery runs before the turn body. The stream's stricter ceiling makes
     // its append fail even though the result fits the broker-level budget.
-    let stream_name = harnx_runtime::nats_session_log::stream_name_for_session(&key);
-    let stream = js.get_stream(&stream_name).await?;
-    let original = stream.get_info().await?.config;
+    let original = log_stream(&js, &key).await?.get_info().await?.config;
     let mut limited = original.clone();
     limited.max_message_size = 2048;
     js.update_stream(limited).await?;

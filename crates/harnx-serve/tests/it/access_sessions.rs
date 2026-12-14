@@ -30,6 +30,27 @@ struct Fixture {
     _nats: common::NatsServerHandle,
 }
 
+/// A minimal config against the fixture's own broker, the entry point
+/// `harnx delete session` uses for remote deletions.
+fn deletion_config(f: &Fixture) -> harnx_runtime::config::Config {
+    harnx_runtime::config::Config {
+        nats_servers: vec![harnx_runtime::config::NatsServerConfig {
+            user_id: None,
+            name: "local".to_string(),
+            url: f._nats.url().to_string(),
+            token: None,
+            replicas: None,
+            tls: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            ignore_discovered_servers: None,
+            agents: vec![],
+        }],
+        ..Default::default()
+    }
+}
+
 async fn fixture(rules_on: bool) -> Result<Option<Fixture>> {
     harnx_core::require_nextest();
     let Some(nats) = common::spawn_nats_server().await? else {

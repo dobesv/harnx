@@ -2615,11 +2615,33 @@ pub(crate) mod test_support {
         agent: &str,
         id: &str,
     ) -> (NatsSession, NatsSessionLog) {
+        let initializer = SessionInitializer::named(agent, Default::default());
+        Box::pin(session_with_log_from(server, initializer, id)).await
+    }
+
+    /// [`session_with_log`] with a stream of its own, for tests of what only
+    /// that layout allows: deleting the stream or single messages from it.
+    pub(crate) async fn legacy_session_with_log(
+        server: &crate::nats_test_common::NatsServerHandle,
+        agent: &str,
+        id: &str,
+    ) -> (NatsSession, NatsSessionLog) {
+        let initializer = SessionInitializer::named(agent, Default::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)
+            .unwrap();
+        Box::pin(session_with_log_from(server, initializer, id)).await
+    }
+
+    async fn session_with_log_from(
+        server: &crate::nats_test_common::NatsServerHandle,
+        initializer: SessionInitializer,
+        id: &str,
+    ) -> (NatsSession, NatsSessionLog) {
         let client = async_nats::connect(server.url()).await.unwrap();
         let js = jetstream::new(client.clone());
         let config = NatsSessionConfig {
             cluster: "local".into(),
-            initializer: SessionInitializer::named(agent, Default::default()),
+            initializer,
             session_id: Some(id.into()),
             activation_route: SessionActivationRoute::ClusterShared,
         };

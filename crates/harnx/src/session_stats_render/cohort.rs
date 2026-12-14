@@ -2,7 +2,7 @@
 //! the report has cohort streams or a record naming one, so the text for a
 //! cluster without them is what it was before cohort streams existed.
 
-use super::{format_bytes, optional_rfc3339};
+use super::{counted, format_bytes, optional_rfc3339, sessions};
 use harnx_runtime::session_stats::{
     AgentStatsReport, AgentTotals, CohortLogSummary, CohortStreamTotals,
 };
@@ -13,11 +13,11 @@ pub(super) fn cohort_totals_lines(cohort: &CohortStreamTotals) -> String {
         return String::new();
     }
     let mut out = format!(
-        "cohort streams: {}, {}, {} msgs, named by {} sessions\n",
+        "cohort streams: {}, {}, {} msgs, named by {}\n",
         cohort.streams.count,
         format_bytes(cohort.streams.bytes),
         cohort.streams.messages,
-        cohort.sessions
+        sessions(cohort.sessions)
     );
     if cohort.unmapped.count > 0 {
         out.push_str(&format!(
@@ -47,11 +47,11 @@ pub(super) fn agent_cohort_suffix(agent: &AgentTotals) -> String {
         return String::new();
     }
     format!(
-        "; {} cohort streams, {}, {} msgs, {} sessions",
-        agent.cohort.count,
+        "; {}, {}, {} msgs, {}",
+        counted(agent.cohort.count, "cohort stream"),
         format_bytes(agent.cohort.bytes),
         agent.cohort.messages,
-        agent.cohort_sessions
+        sessions(agent.cohort_sessions)
     )
 }
 
@@ -61,19 +61,19 @@ pub(super) fn agent_cohort_lines(report: &AgentStatsReport) -> String {
         return String::new();
     }
     let mut out = format!(
-        "cohort streams: {}, {}, {} msgs, named by {} sessions\n",
+        "cohort streams: {}, {}, {} msgs, named by {}\n",
         report.cohort.count,
         format_bytes(report.cohort.bytes),
         report.cohort.messages,
-        report.cohort_sessions
+        sessions(report.cohort_sessions)
     );
     for entry in &report.cohort_streams {
         out.push_str(&format!(
-            "  {}: {}, {} msgs, {} sessions\n",
+            "  {}: {}, {} msgs, {}\n",
             entry.name,
             format_bytes(entry.bytes),
             entry.messages,
-            entry.sessions
+            sessions(entry.sessions)
         ));
     }
     out

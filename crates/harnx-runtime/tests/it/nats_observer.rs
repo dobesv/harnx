@@ -1,4 +1,8 @@
 //! Required real-broker observer cut/cursor tests. No capability skips.
+//!
+//! These run on legacy-layout sessions, one stream per session: they map that
+//! stream's API subjects, delete and purge it, and count its sequences. The
+//! cohort cases are in `cohort`.
 
 mod attach;
 mod cohort;
@@ -17,8 +21,19 @@ use harnx_runtime::{
         stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCursor, SCAN_RECORD_LIMIT,
     },
     nats_session_metadata::{SessionInitializer, SessionMetadata, SessionMetadataStore},
+    session_log_layout::SessionLogLayout,
 };
 use std::time::Duration;
+
+/// How long a test waits for a read it intercepts before it fails.
+const INTERCEPT_BUDGET: Duration = Duration::from_secs(30);
+
+async fn next_request(sub: &mut async_nats::Subscriber, what: &str) -> Result<async_nats::Message> {
+    tokio::time::timeout(INTERCEPT_BUDGET, sub.next())
+        .await
+        .with_context(|| format!("timed out waiting for the {what}"))?
+        .with_context(|| format!("missing {what}"))
+}
 
 struct Fixture {
     _server: NatsServerHandle,
@@ -45,7 +60,9 @@ impl Fixture {
     fn metadata() -> SessionMetadata {
         SessionMetadata::new(
             "observer",
-            SessionInitializer::named("agent", Default::default()),
+            SessionInitializer::named("agent", Default::default())
+                .with_log_layout(SessionLogLayout::Legacy)
+                .expect("choosing a layout cannot fail"),
         )
     }
 
@@ -306,7 +323,7 @@ async fn nats_observer_read_error_and_cancel_do_not_advance_or_spawn_work() -> R
     let mut cursor = ObserverCursor::default();
     let initial = cursor.clone();
     let respond = async {
-        let request = sub.next().await.context("missing intercepted fetch")?;
+        let request = next_request(&mut sub, "intercepted fetch").await?;
         fixture
             .client
             .publish(
@@ -326,7 +343,7 @@ async fn nats_observer_read_error_and_cancel_do_not_advance_or_spawn_work() -> R
         tokio::pin!(read);
         tokio::select! {
             _ = &mut read => anyhow::bail!("read completed before intercepted reply"),
-            request = sub.next() => { request.context("cancelled read must start a request")?; }
+            request = next_request(&mut sub, "request the cancelled read starts") => { request?; }
         }
         // Drop the pending future with its staged page. No spawned producer can
         // continue reading after the caller disconnects/cancels.
@@ -337,7 +354,7 @@ async fn nats_observer_read_error_and_cancel_do_not_advance_or_spawn_work() -> R
         .is_err());
     let (read, reply) = tokio::join!(cursor.read_next(&cut), async {
         fixture
-            .forward(sub.next().await.context("missing retry request")?)
+            .forward(next_request(&mut sub, "retry request").await?)
             .await
     });
     reply?;
@@ -354,7 +371,7 @@ async fn nats_observer_recreation_during_fetch_rejects_staged_batch() -> Result<
     let cut = fixture.reader().capture_cut().await?;
     let mut cursor = ObserverCursor::default();
     let (read, swapped) = tokio::join!(cursor.read_next(&cut), async {
-        let request = sub.next().await.context("missing intercepted request")?;
+        let request = next_request(&mut sub, "intercepted request").await?;
         fixture
             .js
             .delete_stream(stream_name_for_session(&fixture.metadata.storage_key()))

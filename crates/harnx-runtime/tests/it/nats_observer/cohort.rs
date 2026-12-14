@@ -395,6 +395,70 @@ async fn nats_observer_cohort_pages_are_capped_and_resume_exactly() -> Result<()
     Ok(())
 }
 
+/// An entry that does not decode fails the page it is on: the entries read
+/// before it on that page are discarded and the cursor does not move, so
+/// the next read meets the same entry again rather than skipping it. A
+/// cohort stream refuses deleting the entry, so unlike on a stream of the
+/// session's own, the log can't be repaired under the cursor.
+#[tokio::test]
+async fn cohort_decode_error_discards_partial_page_and_does_not_advance() -> Result<()> {
+    let fixture = Cohort::new().await?;
+    fixture.append("valid first row").await?;
+    fixture
+        .js
+        .publish(fixture.location.entry_subject(2), "invalid: [yaml".into())
+        .await?
+        .await?;
+    let cut = fixture.reader().capture_cut().await?;
+    assert_eq!(cut.upper_sequence(), 2);
+    let mut cursor = ObserverCursor::default();
+    for attempt in 1..=2 {
+        assert!(cursor.read_next(&cut).await.is_err(), "read {attempt}");
+        assert_eq!(
+            cursor,
+            ObserverCursor::default(),
+            "read {attempt}: partial success must not advance either cursor"
+        );
+    }
+    Ok(())
+}
+
+/// One record larger than the scan's byte budget is still read, alone on
+/// its page, rather than waiting for credit it can never get; the next page
+/// resumes after it.
+#[tokio::test]
+async fn cohort_byte_accounting_allows_one_largest_record_not_full_history() -> Result<()> {
+    use harnx_runtime::nats_session_log::{serialize_entry, SCAN_BYTE_LIMIT};
+    let fixture = Cohort::configured(
+        cohort_metadata(None)?,
+        Some("max_payload: 16777216\n".into()),
+    )
+    .await?;
+    let body = "x".repeat(SCAN_BYTE_LIMIT + 1024);
+    fixture.append(&body).await?;
+    fixture.append("next page").await?;
+    let cut = fixture.reader().capture_cut().await?;
+    let mut cursor = ObserverCursor::default();
+    let page = cursor.read_next(&cut).await?;
+    assert!(page.capped);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.scanned_bytes(),
+        serialize_entry(&page.entries[0].1)?.len()
+    );
+    assert!(
+        page.scanned_bytes() > SCAN_BYTE_LIMIT,
+        "one oversized record cannot wait for impossible credit"
+    );
+    drop(page);
+    let page = cursor.read_next(&cut).await?;
+    assert_eq!(texts(&page), [(2, "next page".to_string())]);
+    assert!(page.scanned_bytes() < 1024);
+    assert!(!page.capped);
+    assert_eq!(cursor.scanned_through(), 2);
+    Ok(())
+}
+
 /// A record naming another incarnation (the session created again, under the
 /// prefix that incarnation gets) or a closed location (the transcript
 /// deleted) invalidates every cut and read of the pinned one; the cursor
@@ -585,7 +649,7 @@ async fn nats_observer_cohort_read_error_and_cancel_do_not_advance() -> Result<(
     let mut reader = fixture.reader();
     let (cut, forwarded) = tokio::join!(reader.capture_cut(), async {
         fixture
-            .forward(sub.next().await.context("missing tail read")?)
+            .forward(next_request(&mut sub, "tail read").await?)
             .await
     });
     forwarded?;
@@ -595,7 +659,7 @@ async fn nats_observer_cohort_read_error_and_cancel_do_not_advance() -> Result<(
     // Not an outage the cohort leader read retries (cluster or stream
     // unavailable): one failed request fails the read.
     let (read, reply) = tokio::join!(cursor.read_next(&cut), async {
-        let request = sub.next().await.context("missing intercepted read")?;
+        let request = next_request(&mut sub, "intercepted read").await?;
         fixture
             .client
             .publish(
@@ -614,7 +678,7 @@ async fn nats_observer_cohort_read_error_and_cancel_do_not_advance() -> Result<(
         tokio::pin!(read);
         tokio::select! {
             _ = &mut read => anyhow::bail!("read completed before intercepted reply"),
-            request = sub.next() => { request.context("cancelled read must start a request")?; }
+            request = next_request(&mut sub, "request the cancelled read starts") => { request?; }
         }
     }
     assert_eq!(cursor, initial);
@@ -623,7 +687,7 @@ async fn nats_observer_cohort_read_error_and_cancel_do_not_advance() -> Result<(
         .is_err());
     let (read, forwarded) = tokio::join!(cursor.read_next(&cut), async {
         fixture
-            .forward(sub.next().await.context("missing retry request")?)
+            .forward(next_request(&mut sub, "retry request").await?)
             .await
     });
     forwarded?;

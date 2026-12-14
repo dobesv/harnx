@@ -50,7 +50,7 @@ async fn access_nats_recreated_session_never_returns_previous_owner_pending_stat
         .contains(PRIVATE_CHALLENGE));
 
     // Simulate deletion on another replica: this process's registry stays alive.
-    recreate_for_bob(&f, &storage, id).await?;
+    recreate_for_bob(&f, id).await?;
     log.append_event_async(&SessionLogEntry::Message {
         id: Some("new-owner-message".into()),
         role: MessageRole::Assistant,
@@ -105,7 +105,7 @@ async fn access_nats_prompted_run_after_recreation_reaches_new_incarnation() -> 
     // Attach this replica's actor to the first incarnation.
     f.session(id, "alice").rpc("session/get").await?;
 
-    recreate_for_bob(&f, &storage, id).await?;
+    recreate_for_bob(&f, id).await?;
 
     let events = sse_run(
         &f,
@@ -134,13 +134,9 @@ async fn access_nats_prompted_run_after_recreation_reaches_new_incarnation() -> 
 
 /// Simulate deletion on another replica and recreation for bob: this
 /// process's registry and actors stay alive.
-async fn recreate_for_bob(f: &Fixture, storage: &str, id: &str) -> Result<()> {
-    f.jetstream
-        .delete_stream(harnx_runtime::nats_session_log::stream_name_for_session(
-            storage,
-        ))
+async fn recreate_for_bob(f: &Fixture, id: &str) -> Result<()> {
+    harnx_runtime::nats_admin::delete_remote_session(&deletion_config(f), "local", "allowed", id)
         .await?;
-    f.store.purge_session_prefix(storage).await?;
     f.store
         .create(&SessionMetadata::new(
             id,

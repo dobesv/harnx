@@ -80,19 +80,22 @@ Harnx automatically manages the following JetStream resources:
   waiting out the 30 s discovery cache; the async KV watch is only best-effort
   early invalidation, never the guarantee (`crates/harnx-runtime/src/tool_registry_watch.rs`).
   See [Tool Server Credentials](../tool-credentials.md).
-- **Streams**: `SESSION_<sha256(id)>` (Subject: `sessions.{id}.log`) stores only the
-  durable append-only conversation history. Agent identity, settings, rendered
-  prompts, and titles do not belong in this stream. Hash the exact, case-sensitive
-  storage key to lowercase hexadecimal with `stream_name_for_session`. JetStream
-  uses stream names as directory names, so simply preserving case still aliases
-  distinct IDs on case-insensitive filesystems. The fixed-length digest also
-  avoids filename length limits. Subjects carry the storage key; user-visible
-  local IDs remain unchanged. Honours the cluster's configured `replicas` count
-  at creation.
-  Earlier stream names are not migrated; start fresh sessions after upgrading.
-- **Cohort streams (present, not yet used)**: `SESSIONS_<yyyymmdd>_<label>`
+- **Session log streams**: a session's log, the durable append-only
+  conversation history, is in one of two layouts. Agent identity, settings,
+  rendered prompts, and titles do not belong in either. New sessions use a
+  shared stream; the session's metadata record says which layout it has, and
+  a record that names no location is a session with its own stream. Harnx
+  reads, writes, deletes, sweeps and reports both layouts, and a session keeps
+  its layout for its whole life, so sessions with their own stream stay where
+  they are until they are deleted or expire. Both kinds of stream honour the
+  cluster's configured `replicas` count at creation. To move a deployment to
+  shared streams, see
+  [Upgrading to shared session streams](#upgrading-to-shared-session-streams).
+- **Shared session streams**: `SESSIONS_<yyyymmdd>_<label>`
   (Subjects: `slog.<yyyymmdd>.<label>.*.*.*`) holds the logs of one agent's
-  sessions created on one UTC day. `<label>` is the agent name lowercased with
+  sessions created on one UTC day, so a broker holds a few streams per agent
+  per day instead of one per session. The code and the contributor docs call
+  this the cohort layout. `<label>` is the agent name lowercased with
   `/` replaced by `__`, or `inline` for a session with no agent. A session's
   prefix is `slog.<yyyymmdd>.<label>.<storage key>.<incarnation>`, where
   `<incarnation>` is a 32-character lowercase hex token minted with the
@@ -102,30 +105,58 @@ Harnx automatically manages the following JetStream resources:
   within the session. Readers treat a missing number in the middle of a log as
   corruption, so the stream is created with `deny_delete` set and the server
   refuses to delete a single message; purges stay allowed. The session GC
-  reports a `SESSIONS_` stream without `deny_delete` (one made by a build
-  older than the setting, or by hand) as "it allows single messages to be
-  deleted" and leaves it alone, while the sessions in it are read and written
-  as before. To have it listed as a cohort stream, run
+  reports a `SESSIONS_` stream without `deny_delete` (one made by hand, or by
+  a development build older than the setting) as "it allows single messages
+  to be deleted" and leaves it alone, while the sessions in it are read and
+  written as before. To have it listed as a shared stream, run
   `nats stream edit <stream> --deny-delete`. NATS lets `deny_delete` be turned
   on for an existing stream but never off again. A session uses this layout
-  only when its metadata record carries the `dev.harnx.session_log` extension
-  naming the stream and prefix;
-  a record without it is a `SESSION_<sha256(id)>` session. Generic extension
+  when its metadata record carries the `dev.harnx.session_log` extension
+  naming the stream and prefix. Generic extension
   APIs cannot replace or delete this namespace, and redacted HTTP session
   metadata omits it. Earlier releases let clients write any namespace, so a
   stored location is used only when it names the stream and prefix its own
   session would be given (that session's storage key, agent label and
   creation date, with the prefix ending in the location's own incarnation,
   which must be 32 lowercase hex characters as minted); any other is an
-  error, never a fall back to the legacy stream. Deleting a cohort session
+  error, never a fall back to the session's own stream. Deleting such a session
   marks its location closed in the record, purges the entries under its prefix
   and then the record; the stream stays, even once it holds no sessions, until
   the session GC finds it old and empty (see
-  [Cohort Stream Sweep](retention.md#cohort-stream-sweep)). No released
-  configuration creates cohort sessions yet. The layout needs nats-server 2.15
-  or newer: appends are fenced with
+  [Cohort Stream Sweep](retention.md#cohort-stream-sweep)). The layout needs
+  nats-server 2.15 or newer: appends are fenced with
   `Nats-Expected-Last-Subject-Sequence-Subject` set to the wildcard
   `<prefix>.*`, which nats-server 2.11 doesn't enforce reliably.
+- **Streams of their own**: `SESSION_<sha256(id)>` (Subject:
+  `sessions.{id}.log`) holds one session's log. Sessions created before the
+  release that creates shared streams have one, and a new session gets one in
+  two cases: the connected nats-server is older than 2.15 (harnx logs one
+  warning per process, saying new sessions keep a stream of their own), or a
+  `SESSION_<sha256(id)>` stream already exists for its ID. The second is
+  ordinary, not corruption: reading a session that has no record yet creates
+  an empty stream of its own. The new session then keeps its log in that
+  stream, and where the stream refused the ID before, it still does: one that
+  holds entries but has no record refuses it everywhere, and `harnx-serve`
+  refuses to claim an ID with any such stream. A generated short ID is
+  skipped for the next one when its stream exists. A sub-agent session takes
+  such an ID and keeps its log in that stream, so a retry of the same call
+  finds the same session there. Skipping it would leave the ID without a
+  record, the orphan-stream sweep could then remove the stray stream, and a
+  retry would find the ID free and create a second session. Hash the exact,
+  case-sensitive storage key to lowercase hexadecimal with
+  `stream_name_for_session`. JetStream uses stream names as directory names,
+  so simply preserving case still aliases distinct IDs on case-insensitive
+  filesystems. The fixed-length digest also avoids filename length limits.
+  Subjects carry the storage key; user-visible local IDs remain unchanged.
+  Releases before v0.34.0 named these streams differently, and their streams
+  are not migrated.
+
+  On nats-server 2.15 or newer, a new session for an agent whose name can't
+  form a label (empty, longer than 100 bytes, or with a character other than
+  an ASCII letter or digit, `-`, `_` or `/`) is refused with
+  `cannot create a session for agent '<name>': <reason>`. Rename the agent to
+  create new sessions. Sessions created earlier for an agent whose name is
+  only too long keep working.
 - **A2A event stream**: `HARNX_A2A_TASK_EVENTS` (`a2a.tasks.>`) uses finite 128 MiB Limits/DiscardNew storage, configured replicas, checkpoint cleanup and coordinated session GC. No event TTL or silent eviction. See [A2A replica operations](../a2a-operations.md) for supported versions, budgets, permissions and rollout.
 - **Object Store**: `harnx_attachments` stores binary attachment payloads under
   session-scoped object names. Conversation entries contain only `cid:`
@@ -170,7 +201,8 @@ count (`None` means 1, no HA):
     and `harnx_tool_invocations`)
   - Attachment object store (`harnx_attachments`)
   - Plans KV bucket (`harnx_plans`)
-  - Session transcript streams (`SESSION_<sha256(id)>`)
+  - Session log streams, shared (`SESSIONS_<yyyymmdd>_<label>`) and
+    of their own (`SESSION_<sha256(id)>`)
   - Cluster activation stream (`WORK_NOTIFY_<cluster>`)
   - A2A task events (`HARNX_A2A_TASK_EVENTS`)
 - **Do not honour `replicas` (by design)**:
@@ -228,10 +260,10 @@ higher one gets raised in place instead.
 
 Because KV buckets are created at startup at the configured `replicas` count,
 a cluster that cannot support the count fails loudly at startup before any
-session transcript stream is created. Per-session streams are created lazily on
-first write at the same replica count; if the cluster later loses placement
-capacity, stream creation surfaces the error rather than silently falling back
-to R1.
+session log stream is created. Session log streams, shared or of their own,
+are created lazily, when a session first needs one, at the same replica count;
+if the cluster later loses placement capacity, stream creation surfaces the
+error rather than silently falling back to R1.
 
 **Reconcile only ever raises `replicas`, never lowers it.** Some callers
 (the hourly remote-session GC lease, for one) don't necessarily know the
@@ -239,6 +271,72 @@ cluster's actual configured value at the point they touch a bucket; if
 reconcile lowered on request, one of those callers could silently downgrade
 an already-correctly-replicated bucket's fault tolerance. Genuinely scaling
 a bucket down requires recreating it.
+
+### Upgrading to shared session streams
+
+From the release that creates shared streams on, new sessions keep their log in
+a shared `SESSIONS_<yyyymmdd>_<label>` stream instead of a `SESSION_` stream of
+their own (see [JetStream Resources](#jetstream-resources)). Existing sessions
+keep their streams and expire as before; nothing is migrated. Follow these steps
+before deploying that release to a cluster that already runs harnx.
+
+1. **Run v0.37.0 in every process that uses the broker.** That means every
+   `harnx-worker`, `harnx-serve`, `harnx-a2a-server`, tool server, CLI and
+   TUI. Restart any TUI or `harnx-serve` that has been running since before
+   v0.37.0 was installed. v0.37.0 is the first release that reads, writes,
+   deletes and sweeps sessions in shared streams; an older process knows only
+   streams of their own. It takes a session in a shared stream for one with
+   its own stream: it reads its transcript as empty, and the first time it
+   opens or writes to the session, it creates a `SESSION_<sha256(id)>` stream
+   for it, a second log beside the shared one. A process of a later release
+   that has not read the session's record looks for that stream first, so it
+   can read the second log in place of the shared one. An older process's
+   deletion of such a session leaves its entries in the shared stream until
+   the [cohort stream sweep](retention.md#cohort-stream-sweep) removes them.
+2. **Run nats-server 2.15 or newer on every server of the cluster.** harnx
+   checks only the version of the server it is connected to, when it creates
+   a session. The server that leads a stream applies the append check that
+   shared streams depend on, and any server can lead one, so upgrade every
+   server to 2.15 before deploying the release that creates shared streams.
+   A harnx process connected to an older server keeps creating sessions with
+   a stream of their own and logs once per process:
+   `nats-server "<version>" is older than 2.15, so new sessions keep a stream of
+   their own instead of sharing their agent's stream for the day; a later harnx
+   release requires nats-server 2.15 or newer`.
+3. **Give the worker's NATS user `$JS.API.STREAM.LIST`** if your deployment
+   restricts NATS permissions, for example with a copy of an earlier
+   permission sample. The hourly session GC finds `SESSION_` and `SESSIONS_`
+   streams in a stream listing, and a failed listing fails both sweeps before
+   anything is deleted. Without it, old empty shared streams, orphan
+   `SESSION_` streams and logs that no session record names are never removed.
+   Also add the flow-control subjects, `$JS.FC.>` for the worker and
+   `$JS.FC.KV_harnx_sessions.>` and `$JS.FC.KV_harnx_leases.>` for the A2A
+   backend: without them a session log follower or KV watch stops after its
+   first window of messages, whichever layout the session has. See
+   [A2A permissions](../a2a-operations.md#permissions) for the full sample.
+4. **Deploy the release that creates shared streams**, once nothing older than
+   v0.37.0 is left, every server runs nats-server 2.15 or newer, and, where
+   NATS permissions are restricted, the users have the permissions in step 3.
+
+To check the result, list the streams with `nats stream ls --names`.
+`SESSIONS_<yyyymmdd>_<label>` streams appear as agents create sessions, and
+with session retention configured the number of `SESSION_` streams falls as
+the older sessions expire. `harnx info sessions --cluster <cluster>` prints a
+`cohort streams: ...` line once the cluster has one (see
+[session storage commands](../cli/storage.md)).
+
+If `harnx list orphan-streams --cluster <cluster>` lists a `SESSIONS_` stream
+as unmapped with the reason "it allows single messages to be deleted" (`harnx
+info sessions` counts it under `not readable as cohort streams`), the sweep
+leaves it alone, though its sessions are read and written as usual. Run
+`nats stream edit <stream> --deny-delete` to have it swept again. NATS can't
+turn that setting off afterwards.
+
+To go back, deploy v0.37.0. It keeps reading, writing and deleting the
+sessions that are in shared streams, and the sweep keeps removing those
+streams once they are old and empty; new sessions get a stream of their own
+again. Don't go back to a release older than v0.37.0 while any session is in a
+shared stream, for the reasons in step 1.
 
 ### Session properties
 

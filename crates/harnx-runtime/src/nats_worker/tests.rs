@@ -1377,6 +1377,23 @@ fn nested_subagent_prompt_returns_final_message_over_nats() {
     run_with_bounded_worker_stack(nested_subagent_prompt());
 }
 
+/// A session created now records where its log is on its metadata record.
+async fn assert_log_location_recorded(jetstream: &async_nats::jetstream::Context, key: &str) {
+    let record = crate::nats_session_metadata::SessionMetadataStore::ensure(jetstream, 1)
+        .await
+        .unwrap()
+        .get(key)
+        .await
+        .unwrap()
+        .expect("the session has a metadata record");
+    assert!(
+        crate::nats_session_metadata::session_log_location(&record.metadata)
+            .unwrap()
+            .is_some(),
+        "the record of session '{key}' must name where its log is"
+    );
+}
+
 async fn nested_subagent_prompt() {
     const CHILD_PROMPT: &str = "complete the delegated child work";
     const CHILD_FINAL: &str = "child final message over nats";
@@ -1506,12 +1523,8 @@ async fn nested_subagent_prompt() {
     })
     .await
     .expect("no child session event was visible on sessions.{child_id}.events");
-    let child_stream_name = crate::nats_session_log::stream_name_for_session(&child_session_id);
     let jetstream = async_nats::jetstream::new(client);
-    jetstream
-        .get_stream(&child_stream_name)
-        .await
-        .expect("child SESSION_<id> JetStream log must exist");
+    assert_log_location_recorded(&jetstream, &child_session_id).await;
     let child_entries = NatsSessionLog::new_with_replicas(jetstream, child_session_id, 1)
         .load_events_async()
         .await

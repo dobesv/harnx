@@ -28,7 +28,7 @@ Browser / API client
 
 ## Prerequisites
 
-- **NATS 2.11+ with JetStream enabled** (mandatory). Harnx relies on JetStream key-value buckets, work-queue streams, and object stores.
+- **NATS 2.15+ with JetStream enabled** (mandatory). Harnx relies on JetStream key-value buckets, work-queue streams, and object stores. New sessions keep their logs in streams shared by an agent's sessions of the same day, which need 2.15 on every server of the cluster. On 2.11 to 2.14 harnx still runs, logs a warning once per process and keeps creating a stream per session; a later release removes that fallback. Before upgrading a cluster that already runs harnx, follow [Upgrading to shared session streams](../nats/storage.md#upgrading-to-shared-session-streams).
 - **Configuration directory (`HARNX_CONFIG_DIR`)**: Contains `config.yaml`, plus subdirectories `clients/`, `agents/`, `tool_servers/`, and `nats_servers/` (e.g., `nats_servers/prod.yaml`). Typically mounted into pods via a ConfigMap.
 - **Secrets (`HARNX_ENV_FILE` or environment variables)**: Model provider API keys (such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), mounted from Kubernetes Secrets.
 - **Container images**:

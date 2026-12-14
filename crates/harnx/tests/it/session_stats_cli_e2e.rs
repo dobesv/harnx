@@ -7,15 +7,18 @@
 
 use anyhow::{Context as _, Result};
 use chrono::{TimeZone, Utc};
+use harnx_core::message::{MessageContent, MessageRole};
 use harnx_core::require_nextest;
+use harnx_core::session::SessionLogEntry;
 use harnx_runtime::config::{Config, NatsServerConfig};
 use harnx_runtime::manual_session_cleanup::DEFAULT_MANUAL_CLEANUP_MAX;
-use harnx_runtime::nats_session_log::stream_name_for_session;
+use harnx_runtime::nats_session_log::{stream_name_for_session, NatsSessionLog};
 use harnx_runtime::nats_session_metadata::{
     activity_key, SessionActivity, SessionAgentSource, SessionInitializer, SessionMetadata,
     SessionMetadataStore,
 };
 use harnx_runtime::remote_session_cleanup::{acquire_session_gc_lease, GC_LAST_RUN_EPOCH_HOUR_KEY};
+use harnx_runtime::session_log_layout::SessionLogLayout;
 use std::process::Output;
 
 use crate::cli_runner::run_harnx;
@@ -201,9 +204,11 @@ async fn seed_sessions(
     Ok(seeded)
 }
 
-/// Seed one session record: canonical metadata, an activity record at
-/// `activity_secs` (the cleanup/age semantics source) and, optionally, a
-/// session stream with one message.
+/// Seed one legacy-layout session record: canonical metadata, an activity
+/// record at `activity_secs` (the cleanup/age semantics source) and,
+/// optionally, its own `SESSION_` stream with one message. Legacy because
+/// `seed_record` makes that stream by hand, and the views count it as the
+/// session's stream; a cohort record would name a log elsewhere.
 // qual:test_helper
 async fn seed_session(
     jetstream: &async_nats::jetstream::Context,
@@ -214,12 +219,14 @@ async fn seed_session(
 ) -> Result<Seeded> {
     let metadata = SessionMetadata::new(
         session_id,
-        SessionInitializer::named(agent, Default::default()),
+        SessionInitializer::named(agent, Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)?,
     );
     seed_record(jetstream, metadata, activity_secs, with_stream).await
 }
 
-/// Seed one inline-agent session (metadata + activity, no stream).
+/// Seed one legacy-layout inline-agent session (metadata + activity, no
+/// stream), like `seed_session`.
 // qual:test_helper
 async fn seed_inline_session(
     jetstream: &async_nats::jetstream::Context,
@@ -228,7 +235,8 @@ async fn seed_inline_session(
 ) -> Result<Seeded> {
     let mut metadata = SessionMetadata::new(
         session_id,
-        SessionInitializer::named("unused", Default::default()),
+        SessionInitializer::named("unused", Default::default())
+            .with_log_layout(SessionLogLayout::Legacy)?,
     );
     metadata.agent = SessionAgentSource::Inline {
         instructions: "inline test agent".to_string(),
@@ -348,7 +356,7 @@ async fn cli_info_sessions_cluster_report_text_and_json() -> Result<()> {
         "{rendered}"
     );
     assert!(rendered.contains("alpha: 2 sessions"), "{rendered}");
-    assert!(rendered.contains("beta: 1 sessions"), "{rendered}");
+    assert!(rendered.contains("beta: 1 session,"), "{rendered}");
 
     let output = fixture.info_sessions(&["--json"])?;
     assert_success(&output);
@@ -482,6 +490,105 @@ async fn cli_info_sessions_agent_and_session_scopes() -> Result<()> {
         stderr(&output).to_lowercase().contains("not found"),
         "stderr: {}",
         stderr(&output)
+    );
+    Ok(())
+}
+
+/// A session created on the default layout keeps its log in a shared cohort
+/// stream. The agent view counts it with that stream and leaves it out of
+/// `largest_sessions`, which needs bytes per session that a shared stream
+/// can't give; the session view describes its log from the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_info_sessions_reports_a_session_in_a_shared_stream() -> Result<()> {
+    let Some(fixture) = broker_fixture().await? else {
+        return Ok(());
+    };
+    let metadata = SessionMetadata::new(
+        "shared-1",
+        SessionInitializer::named("alpha", Default::default()),
+    );
+    seed_record(fixture.js(), metadata, secs_ago(AGE_ACTIVE_SECS), false).await?;
+    let key = harnx_core::session_identity::session_key(Some("alpha"), "shared-1");
+    let log = NatsSessionLog::new_with_replicas(fixture.js().clone(), &key, 1);
+    for text in ["first", "second"] {
+        log.append_event_async(&SessionLogEntry::Message {
+            id: None,
+            role: MessageRole::User,
+            content: MessageContent::Text(text.into()),
+            timestamp: None,
+            fence_token: None,
+        })
+        .await?;
+    }
+
+    let output = fixture.info_sessions(&["--agent", "alpha", "--json"])?;
+    assert_success(&output);
+    let report = json_of(&output);
+    assert_eq!(report["session_count"], 1);
+    assert_eq!(report["metadata_only_sessions"], 0);
+    assert_eq!(report["streams"]["count"], 0, "no stream of its own");
+    assert_eq!(report["cohort_sessions"], 1);
+    assert_eq!(report["cohort"]["count"], 1);
+    assert_eq!(report["cohort"]["messages"], 2);
+    let streams = report["cohort_streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1, "{streams:#?}");
+    let stream = streams[0]["name"].as_str().unwrap();
+    assert!(stream.starts_with("SESSIONS_"), "{stream}");
+    assert_eq!(streams[0]["sessions"], 1);
+    assert_eq!(streams[0]["messages"], 2);
+    assert!(streams[0]["bytes"].as_u64().unwrap() > 0);
+    assert!(report["largest_sessions"].as_array().unwrap().is_empty());
+    assert_eq!(report["oldest_sessions"][0]["session_id"], "shared-1");
+
+    let text = fixture.info_sessions(&["--agent", "alpha"])?;
+    assert_success(&text);
+    let rendered = stdout(&text);
+    assert!(
+        rendered.contains("sessions: 1 metadata-backed"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("  {stream}: ")),
+        "the agent's cohort stream is listed: {rendered}"
+    );
+    assert!(
+        rendered.contains(" msgs, 1 session\n"),
+        "the stream's one session is not counted as several: {rendered}"
+    );
+    assert!(
+        rendered.contains("named by 1 session\n"),
+        "one session is not counted as several: {rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "largest sessions (top 0 of 0):\n  1 session in a shared stream is not ranked: "
+        ),
+        "the list says which session it leaves out: {rendered}"
+    );
+
+    let output = fixture.info_sessions(&["--agent", "alpha", "shared-1", "--json"])?;
+    assert_success(&output);
+    let detail = json_of(&output);
+    assert_eq!(detail["session_id"], "shared-1");
+    assert_eq!(detail["stream_present"], false);
+    assert!(detail["stream"].is_null());
+    let log = &detail["cohort_log"];
+    assert_eq!(log["stream"], stream);
+    assert!(
+        log["prefix"].as_str().unwrap().starts_with("slog."),
+        "{log:#?}"
+    );
+    assert_eq!(log["closed"], false);
+    assert_eq!(log["entries"], 2);
+    assert!(log["last_write"].is_string());
+    assert_eq!(log["stream_messages"], 2);
+
+    let text = fixture.info_sessions(&["--agent", "alpha", "shared-1"])?;
+    assert_success(&text);
+    let rendered = stdout(&text);
+    assert!(
+        rendered.contains(&format!("log: 2 entries in cohort stream {stream}")),
+        "{rendered}"
     );
     Ok(())
 }

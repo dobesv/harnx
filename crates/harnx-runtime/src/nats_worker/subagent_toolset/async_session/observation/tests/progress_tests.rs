@@ -92,7 +92,7 @@ async fn missing_binding_for_existing_raw_prompt_fails_before_scanning_or_repair
 
 #[tokio::test]
 async fn content_mismatch_cannot_be_replaced_by_a_later_correct_copy_or_terminal() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::legacy().await?;
     f.dispatch().await?;
     let stream =
         f.js.get_stream(crate::nats_session_log::stream_name_for_session(
@@ -129,7 +129,15 @@ struct LogReads {
 impl LogReads {
     async fn watch(f: &Fixture) -> Result<Self> {
         let client = f.js.client();
-        let stream = crate::nats_session_log::stream_name_for_session(f.log.storage_key());
+        let record = crate::nats_session_metadata::SessionMetadataStore::ensure(&f.js, 1)
+            .await?
+            .get(f.log.storage_key())
+            .await?
+            .context("the child session has a record")?;
+        let stream = match crate::nats_session_metadata::session_log_location(&record.metadata)? {
+            Some(location) => location.stream,
+            None => crate::nats_session_log::stream_name_for_session(f.log.storage_key()),
+        };
         let requests = client.subscribe("$JS.API.>").await?;
         // Same-connection ordering: once the probe arrives, the subscription exists.
         let mut probe = client.subscribe("probe.registered").await?;

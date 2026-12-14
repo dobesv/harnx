@@ -62,23 +62,121 @@ pub fn decode_timestamp_session_id(id: &str) -> Option<u64> {
 }
 
 /// Atomically reserve a collision-safe short session ID in canonical metadata.
+/// The record gets the layout `creation_initializer` resolves for
+/// `initializer`; a cohort session skips an ID whose own stream exists.
 pub async fn reserve_short_session_id(
     store: &crate::nats_session_metadata::SessionMetadataStore,
     initializer: &crate::nats_session_metadata::SessionInitializer,
 ) -> anyhow::Result<String> {
-    let mut seconds = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    reserve_short_session_id_from(store, initializer, now).await
+}
+
+/// [`reserve_short_session_id`] with `first_second` as the first candidate.
+async fn reserve_short_session_id_from(
+    store: &crate::nats_session_metadata::SessionMetadataStore,
+    initializer: &crate::nats_session_metadata::SessionInitializer,
+    first_second: u64,
+) -> anyhow::Result<String> {
+    let initializer = store.creation_initializer(initializer)?;
+    let mut seconds = first_second;
     loop {
         let candidate = encode_timestamp_session_id(seconds);
+        seconds = seconds.saturating_add(1);
+        if own_stream_blocks(store, &initializer, &candidate).await? {
+            continue;
+        }
         let metadata =
             crate::nats_session_metadata::SessionMetadata::new(&candidate, initializer.clone());
-        match store.create(&metadata).await? {
-            Some(_) => return Ok(candidate),
-            None => seconds = seconds.saturating_add(1),
+        if store.create(&metadata).await?.is_some() {
+            make_cohort_record_legacy_if_own_stream(store, &metadata).await;
+            return Ok(candidate);
         }
     }
+}
+
+/// Whether a new session asking for `initializer`'s layout can't be a cohort
+/// session at the generated ID `candidate` because the key's own
+/// `SESSION_<hash>` stream exists. A cohort session never has a stream of
+/// its own, and every operation that looks at that stream first would take
+/// it for a legacy one. A short ID is skipped for another, which is free; an
+/// invocation's session takes the ID as a legacy session instead, so a
+/// replay that scans from the same start finds its record there. A legacy
+/// session's log is that stream, so it never blocks one.
+async fn own_stream_blocks(
+    store: &crate::nats_session_metadata::SessionMetadataStore,
+    initializer: &crate::SessionInitializer,
+    candidate: &str,
+) -> anyhow::Result<bool> {
+    if initializer.log_layout() != crate::session_log_layout::SessionLogLayout::Cohort {
+        return Ok(false);
+    }
+    crate::nats_session_log::NatsSessionLog::new(
+        store.jetstream().clone(),
+        initializer.session_key(candidate),
+    )
+    .own_stream_exists()
+    .await
+}
+
+/// After this call created `created`, check whether the key's own
+/// `SESSION_<hash>` stream exists after all, and if so make the record a
+/// legacy one, whose log that stream is. Answers the record as stored after
+/// that rewrite, at its new revision, and `None` when it left the record
+/// alone. A handle that may create that stream reads the record before it
+/// creates one, and can have read it before this record existed; this
+/// lookup, made after the write, catches a create that came later. It is
+/// the rule `claim_layout` applies when it sees the stream before the
+/// write: a key whose own stream exists gets a legacy session. The creator
+/// has not returned the session yet, but another process that knows the ID
+/// can read the record between its write and this rewrite, such as the
+/// stream creator retrying after its "read its record again" error, and
+/// write entry 1 under the cohort prefix; its later appends follow that
+/// entry, while every other process reads the legacy record and the own
+/// stream. The rewrite happens only while the record still names the
+/// location this call wrote, so a record that has since been replaced is
+/// left alone. Nothing is deleted, so a message already in the stream stays
+/// the session's entry. A failed lookup or rewrite is logged and leaves the
+/// cohort record as created: it is written and valid.
+///
+/// Only for a record this call is known to have created: after a lost
+/// acknowledgement the record found may be another creator's, already in
+/// use, and making it legacy would orphan the entries in its cohort log.
+pub(crate) async fn make_cohort_record_legacy_if_own_stream(
+    store: &crate::nats_session_metadata::SessionMetadataStore,
+    created: &crate::nats_session_metadata::SessionMetadata,
+) -> Option<crate::nats_session_metadata::MetadataRecord> {
+    let location = crate::nats_session_metadata::session_log_location(created).ok()??;
+    let key = created.storage_key();
+    let session_log = crate::nats_session_log::NatsSessionLog::new(store.jetstream().clone(), &key);
+    match session_log.own_stream_exists().await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            log::warn!("Created cohort session '{key}', but looking for a stream of its own failed: {error:#}");
+            return None;
+        }
+    }
+    let rewritten = store
+        .patch_if_stored(&key, |metadata| {
+            if crate::nats_session_metadata::session_log_location(metadata)?.as_ref()
+                != Some(&location)
+            {
+                return Ok(false);
+            }
+            metadata
+                .extensions
+                .remove(crate::nats_session_metadata::SESSION_LOG_NAMESPACE);
+            Ok(true)
+        })
+        .await;
+    rewritten.unwrap_or_else(|error| {
+        log::warn!("Created cohort session '{key}' beside a stream of its own, but making it legacy failed: {error:#}");
+        None
+    })
 }
 
 /// Replay an allocation from the same starting timestamp. The winning metadata
@@ -102,7 +200,14 @@ pub async fn reserve_invocation_session_id(
 
 /// Prepare initial state once, after checking for a same-invocation reservation.
 /// Candidate collisions reuse preparation, never another invocation's record.
-/// A failed preparation may reuse only a same-invocation race winner.
+/// A failed preparation may reuse only a same-invocation race winner. The
+/// candidate is checked again once preparation completes, since another
+/// attempt may have taken it meanwhile. The scan skips only candidates that
+/// hold another invocation's record: a cohort session whose candidate has a
+/// stream of its own takes that candidate as a legacy session. Skipping it
+/// would leave the candidate without a record, the orphan-stream sweep could
+/// later remove that stream, and a replay would then find the candidate
+/// vacant and create a second session for the same invocation.
 pub(crate) async fn reserve_invocation_session_id_with_initializer<F, Fut>(
     store: &crate::nats_session_metadata::SessionMetadataStore,
     initializer: &crate::nats_session_metadata::SessionInitializer,
@@ -139,12 +244,20 @@ where
             }
             ReservationStatus::Vacant => {}
         }
-        let initial = match &prepared {
-            Some(initial) => initial,
-            None => match prepare.as_mut().await {
-                Ok(initial) => prepared.insert(initial),
+        // Resolved once, after preparation, so a replay that finds its own
+        // record never reaches the agent name check.
+        let Some(initial) = &prepared else {
+            match prepare
+                .as_mut()
+                .await
+                .and_then(|initial| store.creation_initializer(&initial))
+            {
+                Ok(initial) => prepared = Some(initial),
                 Err(error) => return reservation.recover_preparation(seconds, error).await,
-            },
+            }
+            // Preparation awaits I/O, during which another attempt can take
+            // this candidate: check it again.
+            continue;
         };
         if reservation.create(&candidate, initial).await? {
             return Ok(candidate);
@@ -167,6 +280,13 @@ struct InvocationReservation<'a> {
 }
 
 impl InvocationReservation<'_> {
+    /// A candidate without a record is `Vacant`, whatever streams exist:
+    /// only a record moves the scan on. A skip for a stream would leave the
+    /// candidate without a record, so the orphan-stream sweep, which removes
+    /// `SESSION_` streams that have none, could later remove that stream,
+    /// and a replay would then find the candidate vacant and create a second
+    /// session for the same invocation. [`Self::create`] decides the layout
+    /// instead.
     async fn existing(&self, candidate: &str) -> anyhow::Result<ReservationStatus> {
         let Some(existing) = self
             .store
@@ -182,16 +302,30 @@ impl InvocationReservation<'_> {
         Ok(ReservationStatus::Own)
     }
 
+    /// Create `candidate`'s record from `initial`, a legacy one when a
+    /// cohort session was asked for but the key's own stream exists, as
+    /// `claim_layout` does for a named session.
     async fn create(
         &self,
         candidate: &str,
         initial: &crate::SessionInitializer,
     ) -> anyhow::Result<bool> {
+        let initial = if own_stream_blocks(self.store, initial, candidate).await? {
+            initial
+                .clone()
+                .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)?
+        } else {
+            initial.clone()
+        };
         let mut metadata =
             crate::nats_session_metadata::SessionMetadata::new(candidate, initial.clone());
         metadata.creation_invocation = Some(self.invocation.into());
         match self.store.create(&metadata).await {
-            Ok(revision) => Ok(revision.is_some()),
+            Ok(Some(_)) => {
+                make_cohort_record_legacy_if_own_stream(self.store, &metadata).await;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
             Err(error) => self.recover_failed_create(candidate, error).await,
         }
     }
@@ -413,6 +547,377 @@ mod tests {
         );
         let _ = nats.kill();
         let _ = nats.wait();
+        Ok(())
+    }
+
+    const FIRST_SECOND: u64 = 1_780_000_100;
+
+    /// A broker and its metadata store; `None` (skip) without `nats-server`.
+    async fn creation_broker() -> anyhow::Result<
+        Option<(
+            crate::nats_test_common::NatsServerHandle,
+            crate::nats_session_metadata::SessionMetadataStore,
+        )>,
+    > {
+        let Some(server) = crate::nats_test_common::spawn_nats_server().await? else {
+            return Ok(None);
+        };
+        let js = async_nats::jetstream::new(async_nats::connect(server.url()).await?);
+        let store = crate::nats_session_metadata::SessionMetadataStore::ensure(&js, 1).await?;
+        Ok(Some((server, store)))
+    }
+
+    /// Create the empty `SESSION_<hash>` stream reading `candidate` before
+    /// it has a record leaves behind.
+    async fn seed_own_stream(
+        store: &crate::nats_session_metadata::SessionMetadataStore,
+        initializer: &crate::SessionInitializer,
+        candidate: &str,
+    ) -> anyhow::Result<()> {
+        let key = initializer.session_key(candidate);
+        store
+            .jetstream()
+            .create_stream(async_nats::jetstream::stream::Config {
+                name: crate::nats_session_log::stream_name_for_session(&key),
+                subjects: vec![crate::nats_session_log::subject_for_session(&key)],
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// A broker whose first candidate, `FIRST_SECOND`, has an empty stream
+    /// of its own and no record, with a cohort initializer for one agent.
+    struct SeededCandidate {
+        _server: crate::nats_test_common::NatsServerHandle,
+        store: crate::nats_session_metadata::SessionMetadataStore,
+        cohort: crate::SessionInitializer,
+        first: String,
+    }
+
+    async fn seeded_candidate() -> anyhow::Result<Option<SeededCandidate>> {
+        harnx_core::require_nextest();
+        let Some((server, store)) = creation_broker().await? else {
+            return Ok(None);
+        };
+        let cohort = crate::SessionInitializer::named("alpha", Default::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Cohort)?;
+        let first = encode_timestamp_session_id(FIRST_SECOND);
+        seed_own_stream(&store, &cohort, &first).await?;
+        Ok(Some(SeededCandidate {
+            _server: server,
+            store,
+            cohort,
+            first,
+        }))
+    }
+
+    async fn recorded_location(
+        store: &crate::nats_session_metadata::SessionMetadataStore,
+        initializer: &crate::SessionInitializer,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::session_log_layout::CohortLocation>> {
+        let record = store
+            .get(&initializer.session_key(id))
+            .await?
+            .expect("the reservation created a record");
+        crate::nats_session_metadata::session_log_location(&record.metadata)
+    }
+
+    /// A generated ID is skipped for a cohort session when its key's own
+    /// stream exists, since another ID is free; a legacy session's log is
+    /// that stream, so it takes the ID.
+    #[tokio::test]
+    async fn nats_short_reservation_skips_an_id_whose_own_stream_exists() -> anyhow::Result<()> {
+        let Some(SeededCandidate {
+            _server,
+            store,
+            cohort,
+            first,
+        }) = seeded_candidate().await?
+        else {
+            return Ok(());
+        };
+        let legacy = cohort
+            .clone()
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Legacy)?;
+
+        let reserved = reserve_short_session_id_from(&store, &cohort, FIRST_SECOND).await?;
+        assert_eq!(reserved, encode_timestamp_session_id(FIRST_SECOND + 1));
+        assert!(recorded_location(&store, &cohort, &reserved)
+            .await?
+            .is_some());
+
+        let reserved = reserve_short_session_id_from(&store, &legacy, FIRST_SECOND).await?;
+        assert_eq!(reserved, first);
+        assert!(recorded_location(&store, &legacy, &reserved)
+            .await?
+            .is_none());
+
+        let name = "a".repeat(101);
+        let unnamable = crate::SessionInitializer::named(name.clone(), Default::default())
+            .with_log_layout(crate::session_log_layout::SessionLogLayout::Cohort)?;
+        let message = reserve_short_session_id_from(&store, &unnamable, FIRST_SECOND)
+            .await
+            .expect_err("an unnamable agent's session must be refused")
+            .to_string();
+        assert!(
+            message.contains(&format!("cannot create a session for agent '{name}'")),
+            "{message}"
+        );
+        assert!(message.contains("longer than 100 bytes"), "{message}");
+        Ok(())
+    }
+
+    /// Replay `parent/call`'s reservation from `started_at_ms` with a
+    /// preparation that counts its calls, and return the ID and the count.
+    async fn replay_counting_preparation(
+        store: &crate::nats_session_metadata::SessionMetadataStore,
+        initializer: &crate::SessionInitializer,
+        started_at_ms: u64,
+    ) -> anyhow::Result<(String, usize)> {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let replayed = reserve_invocation_session_id_with_initializer(
+            store,
+            initializer,
+            "parent/call",
+            started_at_ms,
+            |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async { anyhow::bail!("a replay must not prepare the session again") }
+            },
+        )
+        .await?;
+        Ok((replayed, calls.into_inner()))
+    }
+
+    /// An invocation's cohort session whose first candidate has a stream of
+    /// its own takes that candidate as a legacy session, and a replay finds
+    /// it there without running any part of preparation. The scan looks only
+    /// at records, so the replay still finds it with the stream gone, rather
+    /// than creating a second session there.
+    #[tokio::test]
+    async fn nats_invocation_reservation_takes_an_id_whose_own_stream_exists_as_legacy(
+    ) -> anyhow::Result<()> {
+        let Some(SeededCandidate {
+            _server,
+            store,
+            cohort,
+            first,
+        }) = seeded_candidate().await?
+        else {
+            return Ok(());
+        };
+        let started_at_ms = FIRST_SECOND * 1000;
+
+        let reserved =
+            reserve_invocation_session_id(&store, &cohort, "parent/call", started_at_ms).await?;
+        assert_eq!(reserved, first);
+        assert!(recorded_location(&store, &cohort, &reserved)
+            .await?
+            .is_none());
+        let replayed = replay_counting_preparation(&store, &cohort, started_at_ms).await?;
+        assert_eq!(replayed, (first.clone(), 0));
+
+        store
+            .jetstream()
+            .delete_stream(crate::nats_session_log::stream_name_for_session(
+                &cohort.session_key(&first),
+            ))
+            .await?;
+        let replayed = replay_counting_preparation(&store, &cohort, started_at_ms).await?;
+        assert_eq!(replayed, (first, 0));
+        Ok(())
+    }
+
+    /// A stream of the candidate's own appears while this attempt prepares,
+    /// a concurrent attempt of the same invocation takes that candidate as
+    /// a legacy session, and this attempt's preparation fails: recovery
+    /// finds the winner instead of returning the error.
+    #[tokio::test]
+    async fn nats_failed_preparation_recovers_a_winner_at_an_id_with_its_own_stream(
+    ) -> anyhow::Result<()> {
+        let Some(SeededCandidate {
+            _server,
+            store,
+            cohort,
+            ..
+        }) = seeded_candidate().await?
+        else {
+            return Ok(());
+        };
+        let second = FIRST_SECOND + 10;
+        let started_at_ms = second * 1000;
+        let candidate = encode_timestamp_session_id(second);
+        let reserved = reserve_invocation_session_id_with_initializer(
+            &store,
+            &cohort,
+            "parent/call",
+            started_at_ms,
+            |_| async {
+                seed_own_stream(&store, &cohort, &candidate).await?;
+                let winner =
+                    reserve_invocation_session_id(&store, &cohort, "parent/call", started_at_ms)
+                        .await?;
+                assert_eq!(winner, candidate);
+                anyhow::bail!("this attempt's preparation fails")
+            },
+        )
+        .await?;
+        assert_eq!(reserved, candidate);
+        assert!(recorded_location(&store, &cohort, &reserved)
+            .await?
+            .is_none());
+        Ok(())
+    }
+
+    /// Reserve for `parent/call` from the start of `second`, with `prepare`
+    /// as preparation.
+    async fn reserve_from_second<F, Fut>(
+        store: &crate::nats_session_metadata::SessionMetadataStore,
+        initializer: &crate::SessionInitializer,
+        second: u64,
+        prepare: F,
+    ) -> anyhow::Result<String>
+    where
+        F: FnOnce(crate::SessionInitializer) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<crate::SessionInitializer>>,
+    {
+        reserve_invocation_session_id_with_initializer(
+            store,
+            initializer,
+            "parent/call",
+            second * 1000,
+            prepare,
+        )
+        .await
+    }
+
+    /// This attempt finds a candidate vacant, and while it prepares, the
+    /// candidate's own stream appears, or a concurrent attempt of the same
+    /// invocation reserves it. Once prepared, this attempt checks the
+    /// candidate again: it takes the first as a legacy session, and finds
+    /// the concurrent attempt's record at the second, so both attempts
+    /// return the one reservation.
+    #[tokio::test]
+    async fn nats_prepared_attempt_rechecks_a_candidate_changed_while_it_prepared(
+    ) -> anyhow::Result<()> {
+        let Some(SeededCandidate {
+            _server,
+            store,
+            cohort,
+            ..
+        }) = seeded_candidate().await?
+        else {
+            return Ok(());
+        };
+        // Clear of the seeded candidate and the race test's candidates.
+        let [streamed, taken] = [FIRST_SECOND + 20, FIRST_SECOND + 30];
+        let with_stream = encode_timestamp_session_id(streamed);
+        let reserved = reserve_from_second(&store, &cohort, streamed, |initializer| async {
+            seed_own_stream(&store, &cohort, &with_stream).await?;
+            Ok(initializer)
+        })
+        .await?;
+        assert_eq!(reserved, with_stream);
+        assert!(recorded_location(&store, &cohort, &reserved)
+            .await?
+            .is_none());
+
+        let winner = std::sync::Mutex::new(None);
+        let reserved = reserve_from_second(&store, &cohort, taken, |initializer| async {
+            let concurrent =
+                reserve_invocation_session_id(&store, &cohort, "parent/call", taken * 1000);
+            *winner.lock().unwrap() = Some(concurrent.await?);
+            Ok(initializer)
+        })
+        .await?;
+        assert_eq!(reserved, encode_timestamp_session_id(taken));
+        assert_eq!(winner.into_inner().unwrap(), Some(reserved.clone()));
+        assert!(recorded_location(&store, &cohort, &reserved)
+            .await?
+            .is_some());
+        Ok(())
+    }
+
+    /// A cohort record this call created, for `FIRST_SECOND + offset`.
+    async fn created_cohort_record(
+        store: &crate::nats_session_metadata::SessionMetadataStore,
+        cohort: &crate::SessionInitializer,
+        offset: u64,
+    ) -> anyhow::Result<crate::nats_session_metadata::SessionMetadata> {
+        let id = encode_timestamp_session_id(FIRST_SECOND + offset);
+        let metadata = crate::nats_session_metadata::SessionMetadata::new(&id, cohort.clone());
+        anyhow::ensure!(store.create(&metadata).await?.is_some(), "{id} was taken");
+        Ok(metadata)
+    }
+
+    /// The record creator's check after its write. Without a stream of the
+    /// key's own it leaves the cohort record alone. With one, it makes the
+    /// record legacy, at a new revision, but only while the record still
+    /// names the location this call wrote: one replaced by another
+    /// incarnation's is left alone. No reservation leaves a gap between its
+    /// lookup and its write to create the stream in, so this calls the check
+    /// directly.
+    #[tokio::test]
+    async fn nats_the_record_creator_makes_only_its_own_new_record_legacy() -> anyhow::Result<()> {
+        let Some(SeededCandidate {
+            _server,
+            store,
+            cohort,
+            ..
+        }) = seeded_candidate().await?
+        else {
+            return Ok(());
+        };
+        let created = created_cohort_record(&store, &cohort, 40).await?;
+        let id = created.session_id.clone();
+        assert!(make_cohort_record_legacy_if_own_stream(&store, &created)
+            .await
+            .is_none());
+        assert!(recorded_location(&store, &cohort, &id).await?.is_some());
+        let before = store.get(&created.storage_key()).await?.unwrap().revision;
+        seed_own_stream(&store, &cohort, &id).await?;
+        let rewritten = make_cohort_record_legacy_if_own_stream(&store, &created)
+            .await
+            .expect("the record was made legacy");
+        assert!(crate::nats_session_metadata::session_log_location(&rewritten.metadata)?.is_none());
+        let stored = store.get(&created.storage_key()).await?.unwrap();
+        assert_eq!(rewritten.revision, stored.revision);
+        assert!(
+            stored.revision > before,
+            "revision {before} -> {}",
+            stored.revision
+        );
+        assert!(recorded_location(&store, &cohort, &id).await?.is_none());
+
+        let overwritten = created_cohort_record(&store, &cohort, 50).await?;
+        let replacement = crate::nats_session_metadata::SessionMetadata::new(
+            &overwritten.session_id,
+            cohort.clone(),
+        );
+        let replaced = crate::nats_session_metadata::session_log_location(&replacement)?;
+        assert_ne!(
+            replaced,
+            crate::nats_session_metadata::session_log_location(&overwritten)?
+        );
+        store
+            .kv_store()
+            .put(
+                crate::nats_session_metadata::metadata_key(&overwritten.storage_key()),
+                serde_json::to_vec(&replacement)?.into(),
+            )
+            .await?;
+        seed_own_stream(&store, &cohort, &overwritten.session_id).await?;
+        assert!(
+            make_cohort_record_legacy_if_own_stream(&store, &overwritten)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            recorded_location(&store, &cohort, &overwritten.session_id).await?,
+            replaced
+        );
         Ok(())
     }
 

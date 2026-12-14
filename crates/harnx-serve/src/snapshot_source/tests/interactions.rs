@@ -130,7 +130,7 @@ async fn pending_interaction_fetch_and_stream_identity_failures_are_not_skipped(
                 json!({"type":"suspension_ready","tool_round_seq":1,"pending":["first"],"fence_token":1}),
             ),
         ];
-        let mut fixture = Fixture::new(&entries).await?;
+        let mut fixture = Fixture::legacy(&entries).await?;
         let source = fixture.source(true).await?;
         if delete_stream {
             fixture.js.delete_stream(&fixture.stream_name).await?;

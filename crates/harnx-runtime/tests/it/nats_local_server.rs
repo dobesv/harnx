@@ -9,6 +9,8 @@ mod failover;
 #[cfg(unix)]
 #[path = "nats_local_server/patient.rs"]
 mod patient;
+#[path = "nats_local_server/reservation.rs"]
+mod reservation;
 
 struct DataDirGuard {
     previous: Option<OsString>,

@@ -1,8 +1,10 @@
 //! Test-only JetStream API proxy that fails selected requests.
 //!
 //! Reads through the proxy's `context` reach the real broker unless `fail`
-//! returns true for the API suffix (for example `STREAM.INFO.<name>`) and the
-//! request payload, in which case the caller gets a JetStream 503 error.
+//! returns true for the API suffix (for example `STREAM.MSG.GET.<name>`) and
+//! the request payload, in which case the caller gets a JetStream error. Its
+//! code, 10999, is one no session log reader retries: a cohort log's reads
+//! retry the transient 10008 for many seconds, which would hide the fault.
 
 use harnx_runtime::nats_event_sink::JetstreamContext;
 use std::sync::Arc;
@@ -45,8 +47,8 @@ impl FaultProxy {
                     let payload = if injected {
                         serde_json::to_vec(&serde_json::json!({
                             "error": {
-                                "code": 503,
-                                "err_code": 10008,
+                                "code": 500,
+                                "err_code": 10999,
                                 "description": "injected jetstream failure"
                             }
                         }))

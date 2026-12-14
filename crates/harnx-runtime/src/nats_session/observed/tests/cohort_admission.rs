@@ -158,3 +158,41 @@ async fn cohort_admission_refuses_a_new_incarnation_for_an_explicit_pin() {
     );
     assert_eq!(location_of_session(&session).await, new);
 }
+
+/// The first receipt pins the incarnation its prompt was written under. A
+/// session created again since has its own prefix, so a follow of the old
+/// prompt is refused rather than reading the new incarnation's entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohort_first_receipt_pins_the_incarnation_and_follow_refuses_a_new_one() {
+    let (_server, session, log, _neighbor) = cohort_fixture("cohort-first-pin").await;
+    let receipt = session
+        .admit_observed_input(&input("first"), None)
+        .await
+        .unwrap();
+    let pinned = crate::nats_session_log::ObservedLog::from(location_of_session(&session).await);
+    assert_eq!(receipt.initial_cut().identity().log, Some(pinned));
+    assert_eq!(receipt.user_msg_seq(), 1);
+    assert_eq!(receipt.initial_cut().upper_sequence(), 1);
+    let new = re_create(&session).await;
+    log.append_event_async(&message("new", MessageRole::User, "new incarnation"))
+        .await
+        .unwrap();
+
+    let validated = receipt.initial_cut().validate().await;
+    let error = validated.expect_err("the old cut must not validate");
+    assert!(
+        format!("{error:#}").contains("incarnation changed"),
+        "unexpected refusal: {error:#}"
+    );
+    let followed = session
+        .follow_observed_prompt(receipt, Arc::new(Sink::default()), None, Default::default())
+        .await;
+    let error = followed.expect_err("an old prompt must not follow the new incarnation");
+    assert!(
+        format!("{error:#}").contains("incarnation changed"),
+        "unexpected refusal: {error:#}"
+    );
+    let entries = log.load_events_latest_async().await.unwrap();
+    assert_eq!(texts(&entries), [(1, "new incarnation".into())]);
+    assert_eq!(location_of_session(&session).await, new);
+}

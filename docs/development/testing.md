@@ -311,6 +311,43 @@ stress runs. `journal_layout.rs` checks each journal lookup lists only its own
 round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
 the journal once.
 
+### Tests that touch a session's log
+
+A new session keeps its log in a shared stream, at the location its metadata
+record names (see [Sessions](sessions.md)). A test that opens, deletes or
+counts requests on `SESSION_<hash>` directly is testing the legacy layout
+whether it means to or not.
+
+- Find the log through the record: `session_log_location(&metadata)` gives the
+  location, and its `stream`, `entries_filter()`, `entry_subject(n)` and
+  `entry_number(subject)` name what to read, purge or match. harnx-serve tests
+  use `recorded_log_location` in `test_support/log_layout.rs`.
+- Pin the legacy layout only when the test is about it (single-message
+  deletion, a stream that vanishes under an unchanged record, the exact legacy
+  request sequence): `with_log_layout(SessionLogLayout::Legacy)` on the
+  initializer, or the fixture's `legacy()` constructor. Leave shared fixture
+  defaults on the default layout, and when a pin takes a behaviour's only test
+  off it, add a cohort twin that asserts the property instead of the wire
+  shape.
+- A cohort read asks for an entry by subject (`last_by_subj`), not by `seq`,
+  and a cohort append reads the tail before it publishes. A fault or counter
+  keyed on `seq` or on `STREAM.INFO` never fires on a cohort session. A proxy
+  that counts entry reads should not count the tail probe (`last_by_subj` with
+  the prefix wildcard).
+- Inject a read failure with an error code no reader retries (the serve fault
+  proxy uses 10999). Cohort reads retry 10008 inside a 15-second recovery
+  window, so a 503 with that code looks like a hang.
+- Deleting a cohort session through `delete_remote_session` closes its
+  location, purges its entries and removes its record. A shared stream refuses
+  single-message deletion (`deny_delete`), so "one entry disappears" has no
+  cohort form.
+- "Nothing was created" must hold for both prefixes. An assertion that names
+  only `SESSION_` passes on a cohort session whatever happened: compare the
+  broker's stream names before and after.
+- To restore a record a test removed, write back the bytes it read.
+  `SessionMetadata::new` mints a new log location, so a rebuilt record points
+  at an empty log.
+
 ### Exact serialized-envelope tests and provenance clocks
 
 Tests that assert exact serialized `CallToolResult` byte boundaries through

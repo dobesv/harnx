@@ -2,16 +2,15 @@ use super::{
     ParentLink, SessionAgentSource, SessionMetadataPatch, SessionOverrides, SessionProperties,
     ToolContext,
 };
-use crate::session_log_layout::{agent_label, SessionLogLayout};
+use crate::session_log_layout::SessionLogLayout;
 use anyhow::Result;
 use harnx_core::agent_config::AgentVariables;
 use harnx_core::cid_url::SessionRef;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInitializer {
-    /// Private for the same reason as `log_layout`: a cohort layout is
-    /// checked against the agent's name, so the agent is fixed at
-    /// construction.
+    /// Fixed at construction: the session's storage key and the stream
+    /// name a cohort layout gets are both derived from it.
     pub(super) agent: SessionAgentSource,
     pub variables: AgentVariables,
     pub overrides: SessionOverrides,
@@ -32,9 +31,12 @@ pub struct SessionInitializer {
     /// to the initial canonical record before it is first persisted. The
     /// initializer is not serialized, so this never reaches the wire schema.
     pub metadata_patch: Option<SessionMetadataPatch>,
-    /// Where the new session's log lives. Private so every choice goes
-    /// through `with_log_layout`, which checks the agent name can form a
-    /// stream name.
+    /// The layout asked for the new session's log; `for_agent` asks for
+    /// cohort. It is only a request: the creation functions resolve it
+    /// through `SessionMetadataStore::creation_initializer`, which turns
+    /// cohort into legacy on a server too old for it and refuses an agent
+    /// name that can't form a stream name. A session that exists keeps the
+    /// layout its record names, whatever this asks for.
     log_layout: SessionLogLayout,
 }
 
@@ -53,8 +55,9 @@ impl SessionInitializer {
         .expect("session_id is valid")
     }
 
-    /// An initializer for `agent` with the legacy log layout and nothing
-    /// else set, such as one rebuilt from an existing session's record.
+    /// An initializer for `agent` with nothing else set, such as one rebuilt
+    /// from an existing session's record. It asks for the cohort log layout;
+    /// the creation functions decide the layout a new session actually gets.
     pub fn for_agent(agent: SessionAgentSource, variables: AgentVariables) -> Self {
         Self {
             agent,
@@ -65,7 +68,7 @@ impl SessionInitializer {
             parent: None,
             creation_invocation: None,
             metadata_patch: None,
-            log_layout: SessionLogLayout::Legacy,
+            log_layout: SessionLogLayout::Cohort,
         }
     }
 
@@ -98,13 +101,11 @@ impl SessionInitializer {
         self
     }
 
-    // qual:api — only tests choose the cohort layout until it is enabled
-    /// Choose the log layout for the session this creates. Fails for a
-    /// cohort layout when the agent name can't form a stream name.
+    /// Ask for a log layout for the session this creates. It exists for
+    /// tests of the legacy layout, which stays supported while legacy
+    /// sessions exist; in production only the creation functions' layout
+    /// decision calls it. It cannot fail.
     pub fn with_log_layout(mut self, layout: SessionLogLayout) -> Result<Self> {
-        if layout == SessionLogLayout::Cohort {
-            agent_label(self.agent_name())?;
-        }
         self.log_layout = layout;
         Ok(self)
     }

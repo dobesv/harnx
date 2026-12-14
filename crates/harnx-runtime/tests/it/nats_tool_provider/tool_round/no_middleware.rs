@@ -1,6 +1,7 @@
 //! Default worker rounds must not reread the transcript to check ownership.
 use super::*;
 use harnx_runtime::nats_lease::{NatsLeaseAcquireParams, NatsLeaseConfig, NatsSessionLease};
+use harnx_runtime::nats_session_metadata::session_log_location;
 use harnx_runtime::nats_worker::FencedSessionLogSink;
 
 async fn install_worker_sink(harness: &RoundHarness) -> Result<Arc<NatsSessionLease>> {
@@ -30,14 +31,29 @@ async fn install_worker_sink(harness: &RoundHarness) -> Result<Arc<NatsSessionLe
     Ok(lease)
 }
 
+/// The stream the session's log is in, as its record says: the cohort stream
+/// its location names, or the session's own `SESSION_` stream. The session is
+/// the only one in the test, so every request naming that stream is its own.
+async fn log_stream(harness: &RoundHarness) -> Result<String> {
+    let record = SessionMetadataStore::ensure(&harness.jetstream, 1)
+        .await?
+        .get(&harness.storage_key)
+        .await?
+        .context("the session has a record")?;
+    Ok(match session_log_location(&record.metadata)? {
+        Some(location) => location.stream,
+        None => harnx_runtime::nats_session_log::stream_name_for_session(&harness.storage_key),
+    })
+}
+
 async fn round_log_requests(harness: &RoundHarness, call_id: &str) -> Result<(usize, usize)> {
+    let stream = log_stream(harness).await?;
     let mut requests = harness.jetstream.client().subscribe("$JS.API.>").await?;
     harness.jetstream.query_account().await?;
     harness
         .run_round(vec![time_call(call_id)], ToolRoundPersistence::AppendCalls)
         .await?;
     harness.jetstream.query_account().await?;
-    let stream = harnx_runtime::nats_session_log::stream_name_for_session(&harness.storage_key);
     let mut reads = 0;
     let mut total = 0;
     while let Ok(Some(request)) =
@@ -80,20 +96,27 @@ async fn no_middleware_round_log_reads_do_not_scale_with_history() -> Result<()>
     }
     let long = round_log_requests(&harness, "long-history").await?;
     eprintln!("session-log (message reads, API requests): short={short:?}, long={long:?}");
+    assert_eq!(
+        short.0, long.0,
+        "history length must not change message read cost"
+    );
+    // The ceiling on reads: the round makes three fenced appends (the
+    // prompt, its ToolCalls and the ToolResults), and each reads the tail
+    // twice, once for the sink's expectation of the entry it follows and
+    // once for the append's own check of that entry before it publishes.
+    // Dispatch checks ownership against the tail once more. Beyond reads,
+    // the first round's first entry also finds and creates the stream.
+    const TAIL_READS: usize = 3 * 2 + 1;
     for (reads, total) in [short, long] {
         assert!(
-            (1..=4).contains(&reads),
-            "expected at most four tail reads, got {reads}"
+            (1..=TAIL_READS).contains(&reads),
+            "expected at most {TAIL_READS} tail reads, got {reads}"
         );
         assert!(
             total <= 16,
             "expected at most sixteen session-log API requests, got {total}"
         );
     }
-    assert_eq!(
-        short.0, long.0,
-        "history length must not change message read cost"
-    );
     let entries = harness.log().load_events_async().await?;
     assert!(
         entries.len() >= 516,

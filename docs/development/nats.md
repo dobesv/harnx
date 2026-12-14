@@ -102,6 +102,36 @@ every stream, and a single-server test shows only one of the answers:
 against a real server, the replicated ones on a three-node cluster. Add to it
 before relying on another publish answer.
 
+### A lookup racing a stream's creation can go unanswered
+
+On a cluster, once the meta leader has accepted a stream's creation, only the
+stream's leader or its preferred replica answers a `STREAM.INFO` for it. Until
+that replica has applied the assignment, a few milliseconds later, neither
+exists, and a lookup arriving in that gap gets no answer at all, not "stream
+not found". The client waits its full request timeout: a JetStream context
+that sets none uses the connection's request timeout, 10 seconds by default.
+`STREAM.CREATE` is always answered, for an equal create racing the first one
+too.
+
+`get_or_create_stream` looks the stream up before creating it, so several
+processes creating the same new cohort stream through different servers hit
+this often (3 of 9 in one measurement on nats-server 2.15). The cohort layer
+(`RequestTimeouts` in `crates/harnx-runtime/src/nats_session_log/cohort.rs`)
+bounds the first lookup and create at 2 seconds and retries, doubling the
+bound after each attempt that timed out, up to 8 seconds, all within the
+15-second recovery window. The retry's lookup is answered because the stream
+has a leader by then; the growing bound keeps a cluster that is slow to
+answer, but does answer, from failing. A failure that comes back at once,
+such as no responders while the cluster starts or fails over, leaves the
+bound where it was, so a lookup dropped after it is still cut off at 2
+seconds. Sending the create first would avoid the lookup, but the server
+re-proposes the assignment to the meta group for every equal create, which
+would make every session start a write to the meta log.
+
+Any other `STREAM.INFO` that races a stream's creation has the same gap and
+waits the client's full timeout. Bound it the same way if it can run while
+another process creates the stream.
+
 ### Reading KV state that was just written
 
 async-nats creates every KV bucket with `allow_direct`, so `kv::Store::get`
