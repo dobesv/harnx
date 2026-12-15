@@ -77,6 +77,7 @@ fi"#
             description: None,
             package: None,
             hooks: None,
+            linger: None,
             middleware: Default::default(),
         }];
         assert!(config.agent.is_none());

@@ -658,6 +658,7 @@ mod tests {
             description: None,
             package: package.map(str::to_string),
             hooks: None,
+            linger: None,
         }
     }
 

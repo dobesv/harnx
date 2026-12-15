@@ -40,6 +40,7 @@ fn server_config(name: &str, bin: &str) -> Result<ToolServerConfig> {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     })
 }
 

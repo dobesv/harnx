@@ -59,6 +59,7 @@ fn configure_managed_tools(
         description: None,
         package: package.then(|| "pkg".into()),
         hooks: None,
+        linger: None,
         middleware: Default::default(),
     }];
     let path = if package {

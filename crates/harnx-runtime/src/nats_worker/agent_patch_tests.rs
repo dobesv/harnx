@@ -505,6 +505,7 @@ fn tool_server(name: &str) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     }
 }
 

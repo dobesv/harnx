@@ -60,6 +60,7 @@ fn test_tool_server(name: &str) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
         middleware: Default::default(),
     }
 }

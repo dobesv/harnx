@@ -82,6 +82,7 @@ pub(crate) fn time_server_config(command: &str) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     }
 }
 

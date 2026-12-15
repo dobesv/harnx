@@ -200,6 +200,7 @@ fn e2e_worker_config(time_binary: PathBuf, plans_binary: PathBuf) -> GlobalConfi
                 description: None,
                 package: None,
                 hooks: None,
+                linger: None,
                 middleware: Default::default(),
             },
             ToolServerConfig {
@@ -211,6 +212,7 @@ fn e2e_worker_config(time_binary: PathBuf, plans_binary: PathBuf) -> GlobalConfi
                 description: None,
                 package: None,
                 hooks: None,
+                linger: None,
                 middleware: Default::default(),
             },
         ],
@@ -279,6 +281,7 @@ fn single_time_server_config(time_binary: PathBuf) -> GlobalConfig {
             description: None,
             package: None,
             hooks: None,
+            linger: None,
             middleware: Default::default(),
         }],
         ..Config::default()
@@ -690,6 +693,7 @@ async fn stopping_a_server_actually_removes_its_registration() -> anyhow::Result
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     };
 
     reconciler.session_started("s1", vec![time_server]).await;

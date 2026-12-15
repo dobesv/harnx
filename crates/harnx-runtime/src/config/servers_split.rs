@@ -76,6 +76,7 @@ mod tests {
             description: None,
             package: Some("pkg".to_string()),
             hooks: None,
+            linger: None,
         }
     }
 
