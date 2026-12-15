@@ -47,7 +47,7 @@ pub use self::nats_split::{
     nats_routing_from_env, resolve_local_nats_server_config, NatsRouting, NatsServerConfig,
 };
 pub use self::paths_split::SessionAttachmentPath;
-pub use self::tool_servers_split::ToolServerConfig;
+pub use self::tool_servers_split::{ToolServerConfig, ToolServerLinger};
 
 // Re-export for test access to classify_compaction_error
 pub use self::session_ops_compaction::classify_compaction_error;

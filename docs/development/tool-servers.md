@@ -127,6 +127,25 @@ Toolsets that need the hosting NATS connection at construction time (like `harnx
 
 Binaries with `-mcp-` in the name are genuine MCP infrastructure (`harnx-mcp-bridge`, `harnx-mcp-remote`, `harnx-mcp-server`) or test fixtures (`harnx-mock-mcp`), not native toolsets.
 
+### Worker-managed server lifetime
+
+User-facing behavior of `linger` (values, defaults, crash and restart
+semantics) is documented in
+[Idle Lifetime](../configuration/tool-servers.md#idle-lifetime-linger). This
+section covers only the implementation.
+
+`ServerReconciler` (`crates/harnx-runtime/src/nats_worker/server_reconciler.rs`)
+reference-counts managed servers by config name. When the last user is released
+it records `idle_since`, and `sweep` stops the server once the idle time reaches
+its linger. Each `Slot::Running` carries the linger `ToolServerConfig::idle_linger`
+resolved when the entry was created;
+`ToolServerLinger::Never` resolves to `None`, which `sweep` never expires.
+`sweep` also skips a slot whose start is still in flight, so a short linger
+can't stop a server before `SupervisorLauncher` has it. Worker shutdown drops
+the reconciler and launcher, and the supervised child is `kill_on_drop`. The
+reconciler uses `tokio::time::Instant`, so tests can pause and advance the clock
+(`crates/harnx-runtime/tests/it/tool_reconciler.rs`).
+
 ### Frontend processes cannot enumerate tool-server tools
 
 Tool servers register with the NATS broker, and only workers discover their

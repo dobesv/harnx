@@ -143,6 +143,7 @@ async fn a_consuming_worker_launches_no_child_servers() {
             description: None,
             package: None,
             hooks: None,
+            linger: None,
             middleware: Default::default(),
         }];
     }

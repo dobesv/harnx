@@ -510,6 +510,7 @@ mod tests {
             description: None,
             package: None,
             hooks: None,
+            linger: None,
         }
     }
 

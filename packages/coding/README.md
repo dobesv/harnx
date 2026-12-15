@@ -157,3 +157,4 @@ Available fields you can set per server with jq:
 | `.args` | Replace the args list entirely |
 | `.args += [...]` | Append args after the existing args |
 | `.env.KEY = "value"` | Set an environment variable on the server process |
+| `.linger` | Set idle timeout in seconds or `"never"`; `null` uses worker default |

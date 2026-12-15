@@ -21,6 +21,11 @@ harnx-worker --cluster local --worker-id worker-1
   [Independently Deployed Tool Servers](#independently-deployed-tool-servers)
   below.
 
+A managed server starts when the first turn needs it and stops 60 seconds after
+its last user is released. Set `linger: <seconds>` or `linger: never` in the
+server's `tool_servers/*.yaml` to override that for one server; see
+[Idle Lifetime](../configuration/tool-servers.md#idle-lifetime-linger).
+
 For the default local cluster you don't run this yourself: `harnx` and
 `harnx-serve` spawn `harnx-worker` themselves, always with `--manage-servers`.
 They look for it at `HARNX_WORKER_BIN` first, then next to the running

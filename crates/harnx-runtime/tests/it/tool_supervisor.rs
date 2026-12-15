@@ -33,6 +33,7 @@ fn time_server_config(command: impl Into<String>) -> ToolServerConfig {
         description: None,
         package: None,
         hooks: None,
+        linger: None,
     }
 }
 const TOKEN: &str = "tool-supervisor-test-token";
