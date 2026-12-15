@@ -59,6 +59,7 @@ pub struct FixtureState {
     pub metadata_redirect: Mutex<Option<String>>,
     pub short_token: AtomicBool,
     pub installation_calls: AtomicU64,
+    pub installation_lookups: AtomicU64,
     pub git_calls: AtomicU64,
     pub git_authenticated: AtomicU64,
     pub requests: Mutex<Vec<(String, String)>>,
@@ -166,6 +167,7 @@ impl Fixture {
             unauthorized_once: AtomicBool::new(false),
             metadata_redirect: Mutex::new(None),
             installation_calls: AtomicU64::new(0),
+            installation_lookups: AtomicU64::new(0),
             git_calls: AtomicU64::new(0),
             git_authenticated: AtomicU64::new(0),
             requests: Mutex::new(Vec::new()),
@@ -229,6 +231,10 @@ impl Fixture {
         config
     }
     pub async fn app_github(&self) -> Arc<Github> {
+        self.app_github_with(Some(456)).await
+    }
+    /// `None` resolves the installation per repository through the mock lookup routes.
+    pub async fn app_github_with(&self, installation_id: Option<u64>) -> Arc<Github> {
         let key = self.root.path().join("app-key.pem");
         tokio::fs::write(&key, include_bytes!("data/app-test-key.pem"))
             .await
@@ -236,7 +242,7 @@ impl Fixture {
         Github::with_endpoints(
             Backend::App {
                 app_id: "123".into(),
-                installation_id: 456,
+                installation_id,
                 private_key_file: key,
             },
             Endpoints::loopback_fixture(self.url.clone(), self.url.clone()).unwrap(),
@@ -406,6 +412,16 @@ async fn installation(State(state): State<Arc<FixtureState>>, request: Request) 
     (StatusCode::CREATED, Json(json!({"token":TOKEN,"expires_at":(chrono::Utc::now()+chrono::Duration::seconds(seconds)).to_rfc3339()}))).into_response()
 }
 
+async fn installation_lookup(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
+    assert_eq!(
+        bearer(request.headers()).split('.').count(),
+        3,
+        "installation lookup must use the App JWT"
+    );
+    state.installation_lookups.fetch_add(1, Ordering::SeqCst);
+    Json(json!({"id": 456})).into_response()
+}
+
 async fn git_http(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
     state.git_calls.fetch_add(1, Ordering::SeqCst);
     let expected = format!(
@@ -557,6 +573,11 @@ async fn mock_github_server(state: Arc<FixtureState>) -> (Url, tokio::task::Join
         .route("/repos/{owner}/{repo}/pulls", get(pulls))
         .route("/repos/{owner}/{repo}/compare/{range}", get(compare_base))
         .route("/app/installations/{id}/access_tokens", post(installation))
+        .route(
+            "/repos/{owner}/{repo}/installation",
+            get(installation_lookup),
+        )
+        .route("/repositories/{id}/installation", get(installation_lookup))
         .fallback(git_http)
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

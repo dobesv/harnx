@@ -64,7 +64,10 @@ Packaging and asset resolution:
 
 2. **GitHub backend credentials (service-side Git and API access):** Configured independently of browser OAuth via either:
    - **PAT file:** `--github-token-file <path>` (`HARNX_REVIEW_GITHUB_TOKEN_FILE`). The file is reread so operators can rotate tokens without restarting replicas.
-   - **GitHub App installation:** `--github-app-id`, `--github-installation-id`, and `--github-private-key-file` (or `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`, `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`). Mints an RS256 JWT, caches installation tokens until 60 seconds before expiry, and refreshes once on `401`.
+   - **GitHub App:** `--github-app-id` and `--github-private-key-file`, plus optional `--github-installation-id` (or `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`). Mints an RS256 JWT, caches one installation token per installation, refreshes it 5 minutes before expiry, and evicts and retries once on `401`.
+     - Without an installation id, the App may be installed on any number of accounts. Each repository's installation is looked up with the App JWT: `GET /repos/{owner}/{repo}/installation` when the request names the repository, and `GET /repositories/{id}/installation` otherwise (id-only requests, and already-authorized repositories whose binding expired or was dropped). Repository authorization binds the id and name only after that installation's token has read the repository and its id was checked; work on an already-authorized repository binds just the id (found by `/repositories/{id}/installation`) after any successful read with that token. A binding only chooses a token and never grants access by itself. Bindings last 30 minutes and misses are not cached. A repository `404` under a cached binding, or a token mint `404`/`403` for a cached installation (uninstall, reinstall, suspension), drops the binding and re-resolves once. Install the App on every account whose repositories should be reviewable.
+     - Automatic mode trusts every installation of the App: anyone who can install it chooses which repositories the backend credential reaches (browser users still need their own access). Keep the App private, or pin `--github-installation-id`.
+     - With an installation id, every repository uses that installation and no lookups are made.
 
    Backend access requires repository metadata and **Contents read** (probed against the requested commit, or a published default branch ref for retained/unpublished targets). Add **Pull requests read** for PR links; PR lookup failures report `pr.unavailable` without blocking comparisons. Backend credentials never grant browser users access to any repository.
 
@@ -149,8 +152,8 @@ Packaging and asset resolution:
 | `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `.harnx-review-cache` | Per-replica OS-locked Git bare cache root. |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
 | `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
-| `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires installation ID and key file). |
-| `--github-installation-id` | `HARNX_REVIEW_GITHUB_INSTALLATION_ID` | None | GitHub App installation ID. |
+| `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires key file). |
+| `--github-installation-id` | `HARNX_REVIEW_GITHUB_INSTALLATION_ID` | None | Optional GitHub App installation ID. Omit to resolve the installation per repository. |
 | `--github-private-key-file` | `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE` | None | Path to GitHub App PEM private key. |
 | `--review-retention-seconds` | `HARNX_REVIEW_RETENTION_SECONDS` | `2592000` (30d) | Inactive review/viewed retention (max 365d). Must match across replicas. |
 | `--review-stream-limit` | `HARNX_REVIEW_STREAM_LIMIT` | `128` | Max concurrent SSE streams per replica (`1..=1024`). |
@@ -178,7 +181,6 @@ harnx-review \
   --cache-root /var/lib/harnx-review/cache-a \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
-  --github-installation-id 456 \
   --github-private-key-file /run/secrets/harnx-review/app-key.pem \
   --auth-config /run/secrets/harnx-review/auth.json
 
@@ -189,7 +191,6 @@ harnx-review \
   --cache-root /var/lib/harnx-review/cache-b \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
-  --github-installation-id 456 \
   --github-private-key-file /run/secrets/harnx-review/app-key.pem \
   --auth-config /run/secrets/harnx-review/auth.json
 ```

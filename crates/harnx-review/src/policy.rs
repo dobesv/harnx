@@ -36,6 +36,17 @@ pub(crate) const CREDENTIAL_BYTES: usize = 16 * KIB;
 pub(crate) const APP_KEY_BYTES: usize = 64 * KIB;
 pub(crate) const APP_TOKEN_SKEW_SECONDS: i64 = 60;
 pub(crate) const APP_JWT_SECONDS: i64 = 540;
+/// Cached installation tokens are replaced this long before GitHub's expiry.
+pub(crate) const APP_TOKEN_REFRESH_SECONDS: i64 = 300;
+/// Positive repository → installation bindings. Misses are never cached.
+pub(crate) const APP_INSTALLATION_CACHE_SECONDS: u64 = 30 * 60;
+pub(crate) const APP_INSTALLATION_CACHE_ENTRIES: usize = 4096;
+/// When the binding cache is full of live entries, evict the oldest 1/N of them at once.
+pub(crate) const APP_INSTALLATION_CACHE_EVICT_FRACTION: usize = 16;
+/// Prune threshold for per-installation token slots. When the map reaches it, inserting a
+/// new installation first removes slots with no holder and no reusable token (missing or
+/// inside the refresh window); insertion proceeds even if no slots are removed.
+pub(crate) const APP_TOKEN_SLOTS: usize = 4096;
 pub(crate) const HTTP_REQUESTS: usize = 32;
 pub(crate) const HTTP_BODY_BYTES: usize = 128 * KIB;
 pub(crate) const HTTP_URL_BYTES: usize = 64 * KIB;

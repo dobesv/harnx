@@ -13,7 +13,7 @@ use axum::{
 use harnx_review::{
     config::{LocalRepo, SourceMode},
     error::Result,
-    github::{Endpoints, Secret},
+    github::{Endpoints, RepoContext, Secret},
     http::{self, AccessControl, AppState, DenyAccess},
     model::*,
     Service,
@@ -718,9 +718,9 @@ fn input_validation() {
 async fn app_token_cache_refresh_failure_and_pat_rotation() {
     let fixture = Fixture::new().await;
     let github = fixture.app_github().await;
-    let a = github.credential().await.unwrap();
+    let a = github.credential(RepoContext::ById(42)).await.unwrap();
     assert_eq!(a.expose(), TOKEN);
-    github.credential().await.unwrap();
+    github.credential(RepoContext::ById(42)).await.unwrap();
     assert_eq!(
         fixture.state.installation_calls.load(Ordering::SeqCst),
         1,
@@ -739,16 +739,20 @@ async fn app_token_cache_refresh_failure_and_pat_rotation() {
         2,
         "401 invalidates cached installation token and retries once"
     );
-    github.invalidate_credential().await;
+    github.invalidate_credential(RepoContext::ById(42)).await;
     fixture.state.short_token.store(true, Ordering::SeqCst);
     assert_eq!(
-        github.credential().await.unwrap_err().code,
+        github
+            .credential(RepoContext::ById(42))
+            .await
+            .unwrap_err()
+            .code,
         "github_unavailable",
         "expired/near-expiry token rejected"
     );
     fixture.state.short_token.store(false, Ordering::SeqCst);
     fixture.state.token_fail.store(true, Ordering::SeqCst);
-    let error = github.credential().await.unwrap_err();
+    let error = github.credential(RepoContext::ById(42)).await.unwrap_err();
     assert_eq!(error.code, "github_unavailable");
     assert!(!error.to_string().contains("sentinel"));
     fixture.state.token_fail.store(false, Ordering::SeqCst);
@@ -757,12 +761,21 @@ async fn app_token_cache_refresh_failure_and_pat_rotation() {
         .unwrap();
     service.compare(request(&fixture), 42).await.unwrap();
     let pat = fixture.github();
-    assert_eq!(pat.credential().await.unwrap().expose(), TOKEN);
+    assert_eq!(
+        pat.credential(RepoContext::ById(42))
+            .await
+            .unwrap()
+            .expose(),
+        TOKEN
+    );
     tokio::fs::write(fixture.root.path().join("token"), "rotated-token")
         .await
         .unwrap();
     assert_eq!(
-        pat.credential().await.unwrap().expose(),
+        pat.credential(RepoContext::ById(42))
+            .await
+            .unwrap()
+            .expose(),
         "rotated-token",
         "PAT file rotation needs no restart"
     );
