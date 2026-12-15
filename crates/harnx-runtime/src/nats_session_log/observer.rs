@@ -228,8 +228,11 @@ impl ObserverCut {
             .await
     }
 
-    /// One bounded page through immutable H. Confirmed holes advance
-    /// scanned_through; transport/decode/identity failures expose no partial page.
+    /// One bounded page through immutable H. In a legacy stream, confirmed
+    /// holes in the stream sequence advance scanned_through. A cohort log
+    /// numbers its entries without gaps, so a missing entry number fails the
+    /// page with [`ObserverIdentityLost`] instead, after a record recheck.
+    /// Transport/decode/identity failures expose no partial page.
     pub async fn read_window(&self, after_sequence: u64) -> Result<LogWindow> {
         let current = self.observer.validated_log().await?;
         let window = if after_sequence >= self.bounds.upper_sequence {

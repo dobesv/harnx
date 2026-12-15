@@ -760,14 +760,121 @@ async fn nats_observer_cohort_purged_prefix_loses_the_streams_identity() -> Resu
     Ok(())
 }
 
-/// A referenced entry that is missing because the record changed reports
-/// the record's change, not the stream's: the record says more about why the
-/// entry is gone.
+/// Entries are numbered without gaps, so an entry removed from the middle
+/// of a prefix under an unchanged record loses the stream's identity for any
+/// page that should hold it: the page neither skips the hole nor ends early
+/// as if the log ended there. A page after the hole still reads, until the
+/// cut's last entry goes too.
 #[tokio::test]
-async fn nats_observer_cohort_missing_entry_reports_a_changed_record_first() -> Result<()> {
+async fn nats_observer_cohort_page_over_a_removed_entry_loses_the_streams_identity() -> Result<()> {
+    let fixture = Cohort::new().await?;
+    for text in ["one", "two", "three", "four"] {
+        fixture.append(text).await?;
+    }
+    let cut = fixture.reader().capture_cut().await?;
+    fixture
+        .js
+        .get_stream(&fixture.location.stream)
+        .await?
+        .purge()
+        .filter(fixture.location.entry_subject(2))
+        .await?;
+    // Pages that start before the hole and at it.
+    for after in [0, 1] {
+        let error = cut
+            .read_window(after)
+            .await
+            .err()
+            .with_context(|| format!("a page after {after} skipped the removed entry"))?;
+        assert!(stream_changed(&error), "after {after}: {error:#}");
+    }
+    let mut cursor = ObserverCursor::default();
+    let error = cursor.read_next(&cut).await.err().context("read_next")?;
+    assert!(stream_changed(&error), "{error:#}");
+    assert_eq!(cursor, ObserverCursor::default());
+    assert_eq!(
+        texts(&cut.read_window(2).await?),
+        [(3, "three".into()), (4, "four".into())]
+    );
+    // The cut's last entry removed while the log goes on past it: the walk
+    // meets entry 5 and ends, but the page still lacks entry 4.
+    fixture.append("five").await?;
+    fixture
+        .js
+        .get_stream(&fixture.location.stream)
+        .await?
+        .purge()
+        .filter(fixture.location.entry_subject(4))
+        .await?;
+    let error = cut
+        .read_window(2)
+        .await
+        .err()
+        .context("a page lacking the cut's last entry")?;
+    assert!(stream_changed(&error), "{error:#}");
+    cut.validate().await?;
+    Ok(())
+}
+
+/// A referenced entry, or a page's entries, missing because the record
+/// changed report the record's change, not the stream's: the record says
+/// more about why the entries are gone.
+#[tokio::test]
+async fn nats_observer_cohort_missing_entries_report_a_changed_record_first() -> Result<()> {
+    for read_page in [false, true] {
+        let fixture = Cohort::intercepted().await?;
+        let mut sub = fixture.gate().await?;
+        fixture.append_gated(&mut sub, "one").await?;
+        let mut reader = fixture.reader();
+        let (cut, forwarded) = tokio::join!(reader.capture_cut(), async {
+            fixture
+                .forward(next_request(&mut sub, "tail read").await?)
+                .await
+        });
+        forwarded?;
+        let cut: ObserverCut = cut?;
+        fixture
+            .js
+            .get_stream(&fixture.location.stream)
+            .await?
+            .purge()
+            .filter(fixture.location.entries_filter())
+            .await?;
+        // Both reads check the record before they read the prefix; delete
+        // the record while the first prefix read is held, so only a check
+        // after the miss sees it.
+        let read = async {
+            match read_page {
+                true => cut.read_window(0).await.map(drop),
+                false => cut.read_entry(1).await.map(drop),
+            }
+        };
+        let error = read_deleting_the_record(&fixture, &mut sub, read)
+            .await?
+            .err()
+            .with_context(|| format!("page {read_page}: read purged entries"))?;
+        assert!(
+            error.chain().any(|cause| matches!(
+                cause.downcast_ref::<ObserverIdentityLost>(),
+                Some(ObserverIdentityLost::SessionMissing)
+            )),
+            "page {read_page}: {error:#}"
+        );
+    }
+    Ok(())
+}
+
+/// A page that finds a number missing reports a changed record first even
+/// when the entry after the gap belongs to another incarnation: the gap,
+/// not the foreign entry, decides why the page failed.
+#[tokio::test]
+async fn nats_observer_cohort_gap_before_a_foreign_entry_reports_a_changed_record_first(
+) -> Result<()> {
     let fixture = Cohort::intercepted().await?;
     let mut sub = fixture.gate().await?;
-    fixture.append_gated(&mut sub, "one").await?;
+    for text in ["one", "two", "three"] {
+        fixture.append_gated(&mut sub, text).await?;
+    }
     let mut reader = fixture.reader();
     let (cut, forwarded) = tokio::join!(reader.capture_cut(), async {
         fixture
@@ -776,26 +883,21 @@ async fn nats_observer_cohort_missing_entry_reports_a_changed_record_first() -> 
     });
     forwarded?;
     let cut: ObserverCut = cut?;
-    fixture
-        .js
-        .get_stream(&fixture.location.stream)
-        .await?
-        .purge()
-        .filter(fixture.location.entries_filter())
-        .await?;
-    // read_entry checks the record before it reads the entry; delete the
-    // record while that read is held, so only a check after the miss sees it.
-    let (read, served) = tokio::join!(cut.read_entry(1), async {
-        let request = next_request(&mut sub, "entry read").await?;
-        fixture
-            .store
-            .kv_store()
-            .purge(metadata_key(&fixture.metadata.storage_key()))
+    assert_eq!(cut.upper_sequence(), 3);
+    let stream = fixture.js.get_stream(&fixture.location.stream).await?;
+    for number in [2, 3] {
+        stream
+            .purge()
+            .filter(fixture.location.entry_subject(number))
             .await?;
-        fixture.forward(request).await
-    });
-    served?;
-    let error = read.err().context("read a purged entry")?;
+    }
+    fixture.publish_foreign(3).await?;
+
+    let read = async { cut.read_window(0).await.map(drop) };
+    let error = read_deleting_the_record(&fixture, &mut sub, read)
+        .await?
+        .err()
+        .context("a page read past a gap")?;
     assert!(
         error.chain().any(|cause| matches!(
             cause.downcast_ref::<ObserverIdentityLost>(),
@@ -804,6 +906,35 @@ async fn nats_observer_cohort_missing_entry_reports_a_changed_record_first() -> 
         "{error:#}"
     );
     Ok(())
+}
+
+/// Run `read`, deleting the session's record once its first gated request
+/// arrives and forwarding every gated request until it finishes.
+async fn read_deleting_the_record(
+    fixture: &Cohort,
+    gate: &mut async_nats::Subscriber,
+    read: impl std::future::Future<Output = Result<()>>,
+) -> Result<Result<()>> {
+    tokio::pin!(read);
+    let mut deleted = false;
+    loop {
+        tokio::select! {
+            result = &mut read => {
+                anyhow::ensure!(deleted, "the read made no gated request");
+                return Ok(result);
+            }
+            request = gate.next() => {
+                if !std::mem::replace(&mut deleted, true) {
+                    fixture
+                        .store
+                        .kv_store()
+                        .purge(metadata_key(&fixture.metadata.storage_key()))
+                        .await?;
+                }
+                fixture.forward(request.context("gate closed")?).await?;
+            }
+        }
+    }
 }
 
 /// A failed read leaves the cursor where it was, and a cancelled one stops

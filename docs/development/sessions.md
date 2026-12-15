@@ -588,11 +588,13 @@ Implementation details in [Session unread state](../nats/unread.md#session-unrea
 `harnx-serve` attach/follow uses `SessionObserver`, an immutable incarnation-bound
 cut and payload-light `ReplayPlan`, not `SessionEventStream::history()`.
 Subscription precedes discovery. For a cohort cut, an uncapped page walk that
-stops short of its bound or a missing referenced entry fails with
-`ObserverIdentityLost::StreamChanged`. On an entry miss, the observer rechecks
-the record first, so a record identity change takes precedence. A
-same-incarnation purge and rewrite can still replace an entry that exists when
-refetched; the entry alone cannot reveal that rewrite. See
+stops short of its bound, a walk that finds an entry number missing in its
+range, and a missing referenced entry all fail with
+`ObserverIdentityLost::StreamChanged`. Before reporting that, the observer
+rechecks the record, so a record identity change takes precedence. The walk
+catches a same-incarnation purge and rewrite only when it meets the rewrite
+mid-way; a prefix purged and rewritten in full before the walk starts, or an
+entry replaced before it is refetched, looks like the original. See
 `nats_session_log/observer/cohort_log.rs` and `tests/it/nats_observer/cohort.rs`.
 
 Bounded polling runs independently of HTTP output until a watched outcome wins;

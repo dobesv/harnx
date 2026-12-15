@@ -3,11 +3,17 @@
 //! `next_by_subject` over `<prefix>.*`, so a neighbouring session's messages
 //! are never read and each entry costs one request.
 //!
+//! A walk detects a purge and rewrite only when it meets the rewrite: a
+//! number that doesn't rise while it runs ([`WalkStep::Restarted`]). A
+//! prefix purged and rewritten in full before the walk starts looks like
+//! the original. A number missing from the range is handed back as a lost
+//! entry; callers that promise every entry, such as an observer cut, check
+//! for gaps themselves.
+//!
 //! There is no fast path that asks for `<prefix>.<n+1>` by exact subject:
 //! the server already skips neighbours through its per-block subject index,
 //! so measured lookups cost no less, and an exact lookup would step over a
-//! purge and rewrite under the same incarnation that the walk detects as
-//! [`WalkStep::Restarted`].
+//! rewrite that the walk meets mid-way.
 
 use super::{cohort_entry, decode, leader_read, open_stream, tail, CohortEntry};
 use crate::nats_session_log::{READ_POLL_INTERVAL, READ_TIMEOUT};
