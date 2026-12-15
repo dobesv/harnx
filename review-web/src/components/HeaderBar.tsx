@@ -20,7 +20,8 @@ interface HeaderBarProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onNavigateHome: () => void;
-  onLogout: () => void;
+  /** Omitted when the server has no sign-in (local mode), which hides Sign out. */
+  onLogout?: () => void;
   logoutBusy?: boolean;
   loginHref: string | null;
   openLoginInNewTab?: boolean;
@@ -165,14 +166,16 @@ export function HeaderBar({
         {actor ? (
           <div className="rv-user-menu">
             <span className="rv-user-login">@{actor.login}</span>
-            <button
-              type="button"
-              className="rv-btn rv-btn-ghost"
-              disabled={logoutBusy}
-              onClick={onLogout}
-            >
-              {logoutBusy ? 'Signing out…' : 'Sign out'}
-            </button>
+            {onLogout && (
+              <button
+                type="button"
+                className="rv-btn rv-btn-ghost"
+                disabled={logoutBusy}
+                onClick={onLogout}
+              >
+                {logoutBusy ? 'Signing out…' : 'Sign out'}
+              </button>
+            )}
           </div>
         ) : (
           loginHref && (

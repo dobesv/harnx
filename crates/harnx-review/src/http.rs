@@ -63,9 +63,15 @@ pub struct AppState {
     pub service: Arc<Service>,
     pub access: Arc<dyn AccessControl>,
     pub reviews: Option<Arc<crate::reviews::ReviewStore>>,
+    /// Local mode: no browser login (the web app hides sign-in).
+    pub local: bool,
     requests: Arc<Semaphore>,
 }
 impl AppState {
+    pub fn local(mut self) -> Self {
+        self.local = true;
+        self
+    }
     pub fn with_reviews(mut self, reviews: Arc<crate::reviews::ReviewStore>) -> Self {
         self.reviews = Some(reviews);
         self
@@ -75,6 +81,7 @@ impl AppState {
             service,
             access,
             reviews: None,
+            local: false,
             requests: Arc::new(Semaphore::new(policy::HTTP_REQUESTS)),
         }
     }

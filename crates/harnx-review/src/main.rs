@@ -37,8 +37,12 @@ fn main() -> ExitCode {
     }
 }
 
+// qual:allow(iosp) reason: "the local-mode branch only picks which server to run; the hosted path is unchanged"
 async fn run() -> anyhow::Result<()> {
     let mut cli = Cli::parse();
+    if cli.local_mode {
+        return run_local(cli).await;
+    }
     let addr = cli.addr;
     let auth_config = cli.auth_config.take();
     let review_policy = cli.review.policy();
@@ -62,6 +66,25 @@ async fn run() -> anyhow::Result<()> {
             if let Some(store) = reviews {
                 store.events.stop();
             }
+        })
+        .await?;
+    sweeper.abort();
+    Ok(())
+}
+
+async fn run_local(cli: Cli) -> anyhow::Result<()> {
+    let settings = harnx_review::local::settings_from_cli(cli)?;
+    let (runtime, listener) = harnx_review::local::LocalRuntime::start(settings).await?;
+    eprintln!(
+        "harnx-review local mode listening on http://{}/",
+        runtime.addr
+    );
+    let sweeper = startup::maintenance(runtime.service.clone(), Some(runtime.store.clone()));
+    let store = runtime.store.clone();
+    axum::serve(listener, runtime.router())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            store.events.stop();
         })
         .await?;
     sweeper.abort();

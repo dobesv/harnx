@@ -117,6 +117,11 @@ pub struct ServiceConfig {
     pub web_assets: Option<PathBuf>,
     pub limits: Limits,
     pub askpass: PathBuf,
+    /// The local-mode cache base (the user's cache directory or `--local-cache-base`) when
+    /// `cache_root` lies beneath it. It may be group-writable when the user owns it and its
+    /// group is the user's private group; see `cache::privacy::prepare_root_in_owned`. `None`
+    /// keeps the strict ancestor rule.
+    pub owned_cache_base: Option<PathBuf>,
 }
 
 impl ServiceConfig {
@@ -152,20 +157,28 @@ pub struct Cli {
     pub review: crate::reviews::ReviewOptions,
     #[arg(long, env = "HARNX_REVIEW_AUTH_CONFIG")]
     pub auth_config: Option<PathBuf>,
+    /// Run as a per-session local tool server: loopback only, no OAuth, the browser acts as the
+    /// GitHub token's owner, and reviews are stored in the NATS named by HARNX_NATS_*.
+    #[arg(long, env = "HARNX_REVIEW_LOCAL_MODE")]
+    pub local_mode: bool,
     #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
     pub addr: SocketAddr,
+    /// Default http://127.0.0.1:8086/. Local mode derives it from the bound address instead.
+    #[arg(long, env = "HARNX_REVIEW_PUBLIC_BASE")]
+    pub public_base: Option<Url>,
+    /// Default .harnx-review-cache. Local mode defaults to a per-process directory under the
+    /// user cache directory.
+    #[arg(long, env = "HARNX_REVIEW_CACHE_ROOT")]
+    pub cache_root: Option<PathBuf>,
+    /// Local mode only: keep the per-process cache roots under this directory instead of the
+    /// user cache directory. Unlike --cache-root, several instances can share it.
     #[arg(
         long,
-        env = "HARNX_REVIEW_PUBLIC_BASE",
-        default_value = "http://127.0.0.1:8086/"
+        env = "HARNX_REVIEW_LOCAL_CACHE_BASE",
+        requires = "local_mode",
+        conflicts_with = "cache_root"
     )]
-    pub public_base: Url,
-    #[arg(
-        long,
-        env = "HARNX_REVIEW_CACHE_ROOT",
-        default_value = ".harnx-review-cache"
-    )]
-    pub cache_root: PathBuf,
+    pub local_cache_base: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "github-only")]
     pub source_mode: SourceMode,
     #[arg(long)]
@@ -195,17 +208,27 @@ pub struct Cli {
     pub cache_idle_seconds: u64,
 }
 
+const DEFAULT_PUBLIC_BASE: &str = "http://127.0.0.1:8086/";
+const DEFAULT_CACHE_ROOT: &str = ".harnx-review-cache";
+
 impl Cli {
     pub fn service_config(self) -> anyhow::Result<ServiceConfig> {
         let web_assets = self.web_assets.or_else(default_web_assets_dir);
+        let public_base = match self.public_base {
+            Some(base) => base,
+            None => DEFAULT_PUBLIC_BASE.parse()?,
+        };
         let mut config = ServiceConfig {
-            public_base: self.public_base,
-            cache_root: self.cache_root,
+            public_base,
+            cache_root: self
+                .cache_root
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_ROOT)),
             source_mode: self.source_mode,
             local_repos: self.local_repo,
             local_root: self.local_root,
             web_assets,
             askpass: std::env::current_exe()?,
+            owned_cache_base: None,
             limits: Limits {
                 git_processes: self.git_processes,
                 git_timeout: Duration::from_secs(self.git_timeout_seconds),

@@ -39,12 +39,25 @@ impl std::fmt::Debug for Secret {
 #[derive(Clone, Debug)]
 pub enum Backend {
     PatFile(PathBuf),
+    /// A token read once at startup (local mode). `None` means the file was missing or invalid,
+    /// so every backend request fails until the process restarts with a usable token.
+    Pat(Option<Secret>),
     App {
         app_id: String,
         /// `None` looks up each repository's installation with the App JWT.
         installation_id: Option<u64>,
         private_key_file: PathBuf,
     },
+}
+
+/// Reads a personal access token file; every failure maps to the same upstream error.
+pub async fn read_token_file(path: &std::path::Path) -> Result<Secret> {
+    let bytes = tokio::fs::read(path).await.map_err(|_| Error::upstream())?;
+    if bytes.len() > policy::CREDENTIAL_BYTES {
+        return Err(Error::upstream());
+    }
+    Secret::new(String::from_utf8(bytes).map_err(|_| Error::upstream())?)
+        .map_err(|_| Error::upstream())
 }
 
 pub(super) struct CachedToken {
@@ -88,15 +101,11 @@ impl Github {
 
     pub(crate) async fn scoped_credential(&self, repo: RepoContext<'_>) -> Result<Credential> {
         match &self.backend {
-            Backend::PatFile(path) => {
-                let bytes = tokio::fs::read(path).await.map_err(|_| Error::upstream())?;
-                if bytes.len() > policy::CREDENTIAL_BYTES {
-                    return Err(Error::upstream());
-                }
-                Secret::new(String::from_utf8(bytes).map_err(|_| Error::upstream())?)
-                    .map(Credential::plain)
-                    .map_err(|_| Error::upstream())
-            }
+            Backend::PatFile(path) => read_token_file(path).await.map(Credential::plain),
+            Backend::Pat(secret) => secret
+                .clone()
+                .map(Credential::plain)
+                .ok_or_else(Error::upstream),
             Backend::App {
                 app_id,
                 installation_id: Some(installation_id),
@@ -218,7 +227,7 @@ impl Github {
     // qual:test_helper
     pub async fn invalidate_credential(&self, repo: RepoContext<'_>) {
         let installation = match &self.backend {
-            Backend::PatFile(_) => return,
+            Backend::PatFile(_) | Backend::Pat(_) => return,
             Backend::App {
                 installation_id: Some(id),
                 ..

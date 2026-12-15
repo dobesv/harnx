@@ -26,7 +26,7 @@ pub(super) async fn runtime_config(State(state): State<AppState>) -> Json<Runtim
     Json(RuntimeConfig {
         public_base: base.to_string(),
         api_base: format!("{base}api/"),
-        auth_required: true,
+        auth_required: !state.local,
     })
 }
 pub(super) async fn compare_page(

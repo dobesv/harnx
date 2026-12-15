@@ -131,6 +131,7 @@ export function App() {
   const [sessionRefreshError, setSessionRefreshError] = useState<FormErrorState | null>(null);
   const [compareRefreshNonce, setCompareRefreshNonce] = useState(0);
   const [logoutBusy, setLogoutBusy] = useState(false);
+  const [localRetryBusy, setLocalRetryBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
   const [accessDenied, setAccessDenied] = useState<FormErrorState | null>(null);
   const [rateLimitCooldown, setRateLimitCooldown] = useState<RateLimitCooldownState | null>(null);
@@ -554,6 +555,7 @@ export function App() {
   // Load runtime config and current session on startup
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     (async () => {
       try {
         const loadedConfig = await ReviewApiClient.loadConfig();
@@ -561,7 +563,7 @@ export function App() {
         setConfig(loadedConfig);
         const api = new ReviewApiClient(loadedConfig);
         try {
-          const loadedSession = await api.getSession();
+          const loadedSession = await api.getSessionWhenReady(controller.signal);
           if (!active) return;
           updateSession(loadedSession);
           setAuthChecked(true);
@@ -606,6 +608,7 @@ export function App() {
     })();
     return () => {
       active = false;
+      controller.abort();
     };
   }, [updateSession]);
 
@@ -2788,8 +2791,19 @@ export function App() {
     return counts;
   }, [comparison, reviewVersion]);
 
+  // Local mode has no sign-in: when the server can't report its token owner, show why instead
+  // of a sign-in prompt with nothing to click.
+  const localSessionError: FormErrorState | null =
+    config && !config.auth_required && authChecked && !session
+      ? (sessionRefreshError ??
+        authBanner ?? {
+          code: 'session_unavailable',
+          message: 'The local review server did not report a GitHub identity.',
+        })
+      : null;
+
   const loginHref = useMemo(() => {
-    if (!client || !config) return null;
+    if (!client || !config || !config.auth_required) return null;
     const returnTo = normalizeReturnTo(
       locationUrl.pathname,
       locationUrl.search,
@@ -2871,7 +2885,7 @@ export function App() {
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
         onNavigateHome={() => navigateTo(config.public_base)}
-        onLogout={() => void handleLogout()}
+        onLogout={config.auth_required ? () => void handleLogout() : undefined}
         logoutBusy={logoutBusy}
         loginHref={loginHref}
         openLoginInNewTab={hasUnsavedDrafts}
@@ -2884,7 +2898,7 @@ export function App() {
         }
       />
 
-      {authBanner && (
+      {authBanner && !localSessionError && (
         <div
           className={`rv-banner ${authBanner.code === 'csrf_refreshed' ? 'rv-banner-warn' : 'rv-banner-error'}`}
           role={authBanner.code === 'csrf_refreshed' ? 'status' : 'alert'}
@@ -3037,6 +3051,33 @@ export function App() {
                 Your session security token changed in another tab. Verifying your signed-in
                 account before restoring the review workspace.
               </p>
+            </section>
+          </main>
+        ) : localSessionError ? (
+          <main className="rv-center-stage">
+            <section className="rv-card rv-error-card" role="alert">
+              <h1>GitHub token check failed</h1>
+              <p>
+                <strong>{localSessionError.code}:</strong> {localSessionError.message}
+              </p>
+              <p>
+                This local review server acts as the owner of its GitHub token. Fix the token and
+                restart harnx-review, or retry if it was still starting.
+              </p>
+              <div className="rv-form-actions">
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-primary"
+                  disabled={rateLimitActive || localRetryBusy}
+                  aria-busy={localRetryBusy}
+                  onClick={() => {
+                    setLocalRetryBusy(true);
+                    void handleResumeSession().finally(() => setLocalRetryBusy(false));
+                  }}
+                >
+                  {localRetryBusy ? 'Checking…' : 'Retry'}
+                </button>
+              </div>
             </section>
           </main>
         ) : sessionRefreshError ? (

@@ -8,6 +8,7 @@ pub mod error;
 pub mod git;
 pub mod github;
 pub mod http;
+pub mod local;
 pub mod model;
 pub mod reviews;
 

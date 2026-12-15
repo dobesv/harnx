@@ -146,10 +146,12 @@ Packaging and asset resolution:
 
 | Flag | Environment variable | Default | Purpose |
 | --- | --- | --- | --- |
+| `--local-mode` | `HARNX_REVIEW_LOCAL_MODE` | `false` | Single-user loopback mode; see [Local mode](#local-mode-single-user-tool-server). |
 | `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON; required for repository content and shared state. |
 | `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for HTTP listener. |
 | `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | `http://127.0.0.1:8086/` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. |
 | `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `.harnx-review-cache` | Per-replica OS-locked Git bare cache root. |
+| `--local-cache-base` | `HARNX_REVIEW_LOCAL_CACHE_BASE` | user cache dir | Local mode only: base for per-instance cache directories (conflicts with `--cache-root`). |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
 | `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
 | `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires key file). |
@@ -327,6 +329,61 @@ Agents do not use browser cookies, edge OAuth redirects, or `harnx-proxy-auth`. 
   - Exceeding `--max-wait-seconds` terminates any held HTTP or `gh` process groups and emits `PR_PENDING reason=max_wait_exceeded state=pending` with exit `2`.
   - Helper wire and rendered JSON outputs are independently capped at 64 KiB (`review_output_too_large` + permalink, exit `1`).
   - Built-in cloud `bash_exec` ignores incoming user messages and renders plain text without JSONL progress; cancel via invocation cancellation or `bash_spawn` + `bash_terminate`. (Pantheon's YAML `wait_for_pr_stable` tool retains `on_user_message: terminate` and JSONL progress.)
+
+## Local mode (single-user tool server)
+
+`--local-mode` is for running harnx-review on a developer machine, typically as a harnx
+tool server, rather than as a hosted deployment. It needs only a NATS connection and a
+PAT; there's no OAuth app, `--auth-config` or keyring.
+
+```sh
+HARNX_NATS_URL=nats://nats.internal:4222 \
+HARNX_NATS_TOKEN=... \
+HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token \
+harnx-review --local-mode --addr 127.0.0.1:0
+```
+
+- **Identity.** Every browser request acts as the PAT's owner, resolved once in the
+  background at startup (10 second bound). Repository access is checked with that PAT.
+  Until the probe finishes, session and review routes answer `503 initializing`; a
+  rejected or stalled probe answers `503 github_identity_failed`.
+- **Token rotation.** The token file is read once. Replacing the token needs a restart
+  (hosted mode rereads PAT files instead). If the file is missing at startup the service
+  still listens and answers `503 github_token_unavailable`.
+- **NATS.** Connection settings come from `HARNX_NATS_URL`, `HARNX_NATS_TOKEN` and
+  `HARNX_NATS_TLS*`. Reviews use the same buckets as hosted replicas, so annotations are
+  shared with them and with other local instances.
+- **Single user only.** Anything that can reach the port acts as the PAT's owner: other
+  local processes, other users on a shared host, containers sharing the network
+  namespace, and anyone reaching it through SSH or IDE port forwarding. Run it only on a
+  machine (or sandbox) you don't share, and don't forward the port.
+- **Listener.** `--addr` must be loopback. The public base is derived from the bound
+  port. Review and comment URLs in browser review responses and `/api/compare` are
+  rewritten to it, dropping any path prefix of the deployment that saved them. (Hosted
+  replicas rewrite those responses to their own public base the same way; the machine
+  API returns stored URLs unchanged.) All requests must use the
+  exact `Host`; writes also need the matching `Origin` and the session's CSRF token, and
+  API reads that a browser marks as cross-site (`Sec-Fetch-Site`) are refused, so other
+  web pages can't open reviews through the port.
+- **Cache.** By default each process gets its own directory under
+  `<user cache dir>/harnx-review/instances/` (with `<temp dir>/harnx-review-<uid>` as the user
+  cache dir when the OS reports none) and removes directories of instances that exited. `--local-cache-base` (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache
+  dir. The base is accepted when it isn't group- or other-writable (its owner, whoever
+  that is, is trusted), when it's sticky like `/tmp`, or when you own it, it isn't
+  other-writable, and its group is your user-private group: your effective group, named
+  after you, listing no other members. That covers the usual Ubuntu layout with umask
+  002. The check doesn't scan the passwd database, so it can't tell if another account
+  uses the same gid as its primary group; only an administrator can set that up.
+  A base below a 0700 directory you own is always accepted. Anything else fails at
+  startup and asks for `--cache-root`. `harnx-review/` inside the base is created with
+  mode 0700 and must stay private. Set `--cache-root` only when one process owns that directory; it keeps the
+  hosted rule that no ancestor may be group/other-writable unless sticky or below a
+  private one. A generated `i-<random>` directory under `harnx-review/instances/` is
+  refused as `--cache-root`, since another instance's cleanup could remove it. On Windows none of this is checked and ACLs aren't inspected: the default
+  `%LOCALAPPDATA%` is private to the user, and a custom base must be too (see the
+  non-Unix prerequisite above).
+- **Rejected options.** `--auth-config`, `--public-base` and GitHub App flags fail at
+  startup. OAuth and machine API routes aren't served.
 
 ## Safe isolated local startup verification
 

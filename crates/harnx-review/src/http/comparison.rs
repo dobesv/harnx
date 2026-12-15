@@ -69,7 +69,8 @@ async fn compare(state: AppState, headers: HeaderMap, request: CompareRequest) -
                     &comparison.snapshot.repo,
                     &comparison.url,
                 )
-                .await?,
+                .await
+                .map(|review| review.rebased(&state.service.cache.config().public_base))?,
         ),
         None => None,
     };

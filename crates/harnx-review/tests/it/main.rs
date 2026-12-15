@@ -11,6 +11,7 @@ mod git_provenance;
 mod github_objects;
 mod installations;
 mod local_config;
+mod local_mode;
 mod service;
 
 mod nats_auth;
