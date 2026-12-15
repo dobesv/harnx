@@ -90,6 +90,44 @@ pub struct ReviewVersion {
     #[serde(serialize_with = "public_review")]
     pub review: ReviewDoc,
 }
+impl ReviewVersion {
+    /// Moves the review and anchor URLs onto `base`, keeping the route path, query and fragment.
+    /// Instances share one store but each serves on its own origin (a local port or a hosted
+    /// base with its own path prefix).
+    pub fn rebased(mut self, base: &url::Url) -> Self {
+        rebase_url(&mut self.review.url, base);
+        for comment in &mut self.review.comments {
+            rebase_url(&mut comment.anchor.url, base);
+        }
+        self
+    }
+}
+fn rebase_url(value: &mut String, base: &url::Url) {
+    let Ok(stored) = url::Url::parse(value) else {
+        return;
+    };
+    let mut url = base.clone();
+    match compare_route(stored.path()) {
+        Some(route) => url.set_path(&format!("{}{route}", base.path())),
+        None => url.set_path(stored.path()),
+    }
+    url.set_query(stored.query());
+    url.set_fragment(stored.fragment());
+    *value = url.into();
+}
+/// The `<owner>/<repo>/compare/<range>` tail of a review URL path, without the base path
+/// prefix of the deployment that stored it. `None` for paths without that shape.
+fn compare_route(path: &str) -> Option<&str> {
+    let segments: Vec<&str> = path.split('/').collect();
+    // The last `compare` before the range: owner or repo may also be named `compare`.
+    let compare = segments[..segments.len().saturating_sub(1)]
+        .iter()
+        .rposition(|segment| *segment == "compare")?;
+    let owner = compare.checked_sub(2)?;
+    let skipped: usize = segments[..owner].iter().map(|s| s.len() + 1).sum();
+    let route = &path[skipped..];
+    (!segments[owner].is_empty() && !segments[owner + 1].is_empty()).then_some(route)
+}
 /// The response view of a stored document: everything except idempotency records.
 fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
@@ -148,6 +186,53 @@ pub(super) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rebased(stored: &str, base: &str) -> String {
+        let mut value = stored.to_owned();
+        rebase_url(&mut value, &base.parse().unwrap());
+        value
+    }
+
+    #[test]
+    fn rebasing_replaces_the_stored_base_prefix_with_the_new_one() {
+        let range = "o/r/compare/a...b?repo_id=1#c-1";
+        let hosted = format!("https://review.example/review/{range}");
+        let local = format!("http://127.0.0.1:4000/{range}");
+        assert_eq!(
+            rebased(&hosted, "http://127.0.0.1:5000/"),
+            format!("http://127.0.0.1:5000/{range}")
+        );
+        assert_eq!(rebased(&local, "https://review.example/review/"), hosted);
+        assert_eq!(rebased(&hosted, "https://review.example/review/"), hosted);
+        // Owners and repositories named `compare` keep their segments.
+        assert_eq!(
+            rebased("https://h/p/compare/compare/compare/abc", "http://l/"),
+            "http://l/compare/compare/compare/abc"
+        );
+        // Paths that aren't review routes keep their path.
+        assert_eq!(
+            rebased("https://h/p/other", "http://l/x/"),
+            "http://l/p/other"
+        );
+        assert_eq!(
+            rebased("https://h/compare/abc", "http://l/x/"),
+            "http://l/compare/abc"
+        );
+        // An empty owner segment or a missing range isn't a review route.
+        assert_eq!(
+            rebased("https://h/p//r/compare/abc", "http://l/x/"),
+            "http://l/p//r/compare/abc"
+        );
+        assert_eq!(
+            rebased("https://h/p/o/r/compare", "http://l/x/"),
+            "http://l/p/o/r/compare"
+        );
+        // One prefixed deployment to another swaps the prefix.
+        assert_eq!(
+            rebased("https://h/a/b/o/r/compare/abc?x=1", "https://n/c/"),
+            "https://n/c/o/r/compare/abc?x=1"
+        );
+    }
 
     #[test]
     fn public_review_omits_idempotency_records() {

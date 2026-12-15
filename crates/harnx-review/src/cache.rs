@@ -60,8 +60,18 @@ impl Cache {
     ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
         let root = config.cache_root.clone();
+        let owned = config.owned_cache_base.clone();
         let (root, ownership) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let root = privacy::prepare_root(&root)?;
+            let root = match owned {
+                Some(owned) => privacy::prepare_root_in_owned(&root, &owned)?,
+                None => {
+                    let root = privacy::prepare_root(&root)?;
+                    // Only an instance claim (which sets `owned_cache_base`) may use a
+                    // generated instance root: it holds the parent lock that scavenging honors.
+                    instances::ensure_not_managed(&root)?;
+                    root
+                }
+            };
             let ownership = privacy::lock_root(&root)?;
             Ok((root, ownership))
         })
@@ -168,6 +178,7 @@ impl Cache {
 mod disk;
 mod fetch;
 mod heads;
+pub mod instances;
 mod privacy;
 mod update;
 use disk::write_binding;

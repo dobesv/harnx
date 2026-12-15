@@ -332,6 +332,7 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
             ..Limits::default()
         },
         askpass: std::env::current_exe()?,
+        owned_cache_base: None,
     };
     let service = Service::new(service_config, github).await?;
     let api = ReviewApi {

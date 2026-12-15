@@ -82,8 +82,62 @@ into `index.html`; build assets with relative URLs. `GET api/config` supplies ab
 Run `harnx-review --help` for flags. Environment options:
 `HARNX_REVIEW_ADDR`, `HARNX_REVIEW_PUBLIC_BASE`, `HARNX_REVIEW_CACHE_ROOT`,
 `HARNX_REVIEW_WEB_ASSETS`, `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
-`HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`, and
-`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`.
+`HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`,
+`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_LOCAL_MODE` and
+`HARNX_REVIEW_LOCAL_CACHE_BASE` (see [Local mode](#local-mode)).
+
+## Local mode
+
+`--local-mode` (`HARNX_REVIEW_LOCAL_MODE=true`) runs one user's review service on a
+loopback port, for example as a harnx tool server, with no OAuth app, auth JSON or
+keyring. The browser acts as the owner of the PAT in `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
+and reviews still live in shared NATS, so several local instances (and a hosted
+deployment on the same NATS) see the same annotations.
+
+```sh
+export HARNX_NATS_URL=nats://127.0.0.1:4222   # plus HARNX_NATS_TOKEN / HARNX_NATS_TLS_* as needed
+export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token
+harnx-review --local-mode --addr 127.0.0.1:0
+# harnx-review local mode listening on http://127.0.0.1:43117/
+```
+
+- The NATS connection comes from the `HARNX_NATS_*` environment, the same variables
+  harnx tool servers receive. Hosted mode ignores them.
+- `--addr` must be loopback; port `0` picks a free port. The public base is always
+  `http://<bound addr>/`. Review and comment URLs in browser review responses and
+  `/api/compare` are rewritten to that base, so links saved by another instance (or a
+  hosted deployment under a path prefix) open on this one. Hosted browser responses do
+  the same with their configured public base; the machine API still returns stored URLs.
+- The token file is read once at startup. Replacing the token needs a restart. A missing
+  or unreadable file doesn't stop startup: HTTP comes up and session/review routes answer
+  `503 github_token_unavailable` naming the variable.
+- Startup resolves the token owner in the background (bounded at 10 seconds). Until then
+  session and review routes answer `503 initializing`; the web app retries with backoff. A
+  rejected or stalled probe turns into `503 github_identity_failed` until restart; the
+  cause is printed to stderr.
+- Without `--cache-root`, each process claims a private `i-<random>` cache directory
+  under `<user cache dir>/harnx-review/instances/` (with
+  `<temp dir>/harnx-review-<uid>` as the user cache dir when the OS reports none) and removes directories left by instances that are no
+  longer running. `--local-cache-base`
+  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. The base is accepted if
+  it isn't group- or other-writable (whoever owns it), if it's sticky like `/tmp`, if
+  it's below a 0700 directory you own, or if you own it, it isn't other-writable and its
+  group is your user-private group (umask 002 setups). Otherwise startup fails and asks
+  for `--cache-root`. `harnx-review/` below it is created 0700. `--cache-root` pins one
+  root, which only one process may use at a time, and keeps the strict rule that no
+  ancestor is group/other-writable. It can't be a generated `i-<random>` directory under
+  `harnx-review/instances/`, because another instance's cleanup could remove it. On Windows these checks don't run and ACLs aren't
+  inspected: the default `%LOCALAPPDATA%` is private to the user, and a custom base must
+  be too.
+- `--auth-config`, `--public-base`, non-loopback `--addr` and GitHub App credentials are
+  rejected. OAuth (`/auth/*`) and machine (`api/machine/*`) routes aren't mounted.
+- Every request must carry `Host: <bound addr>`. Writes also need
+  `Origin: http://<bound addr>` and the `x-csrf-token` from `GET api/auth/session`, and
+  API reads marked cross-site by `Sec-Fetch-Site` are refused. This protects the port
+  from other local web pages.
+- It's single-user. Anything that reaches the port acts as the PAT owner: other local
+  processes and users, containers sharing the network namespace, and SSH or IDE port
+  forwards. Don't run it on shared hosts and don't forward the port.
 
 ## Repository sources
 

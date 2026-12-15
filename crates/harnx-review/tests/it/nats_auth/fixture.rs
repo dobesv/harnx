@@ -40,6 +40,8 @@ pub const MACHINE_KEY: &str = "test-machine-key-with-at-least-32-random-bytes";
 pub const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
 pub const REFRESH_TOKEN: &str = "rotating-refresh-secret-marker";
 pub const ACCESS_TOKEN: &str = "user-access-secret-marker";
+/// The GitHub user who owns the service PAT (`fixtures::TOKEN`).
+pub const SERVICE_USER_ID: u64 = 99;
 
 #[derive(Default)]
 pub struct OAuthState {
@@ -72,6 +74,8 @@ pub struct OAuthState {
     pub remote: std::path::PathBuf,
     pub user_contents_id: AtomicU64,
     pub service_contents_id: AtomicU64,
+    /// GET /user with the service token never answers (local-mode identity probe).
+    pub hold_user: AtomicBool,
 }
 pub struct AuthFixture {
     pub git: Fixture,
@@ -390,6 +394,12 @@ async fn user(State(state): State<Arc<OAuthState>>, request: Request) -> Respons
     let token = auth_header(&request);
     if state.user_revoked.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if token == TOKEN {
+        if state.hold_user.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        return Json(json!({"id":SERVICE_USER_ID,"login":"service-owner"})).into_response();
     }
     let id = token
         .strip_prefix(&format!("{ACCESS_TOKEN}-"))

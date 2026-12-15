@@ -62,6 +62,33 @@ export function newIdempotencyKey(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Waits between session retries while a local-mode server is still resolving its
+ * GitHub identity (503 `initializing`). The server bounds that probe at about
+ * ten seconds, so these delays cover it with margin before giving up.
+ */
+export const SESSION_INITIALIZING_DELAYS_MS: readonly number[] = [
+  250, 500, 1000, 2000, 4000, 4000, 4000,
+];
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class ReviewApiClient {
   private readonly apiBase: string;
   private readonly publicBase: string;
@@ -109,6 +136,28 @@ export class ReviewApiClient {
       return parseErrorResponse(response);
     }
     return (await response.json()) as SessionInfo;
+  }
+
+  /**
+   * Like getSession, but retries with backoff while the server reports
+   * `initializing`. Any other error, or `initializing` after the last delay,
+   * is thrown unchanged.
+   */
+  async getSessionWhenReady(
+    signal?: AbortSignal,
+    delaysMs: readonly number[] = SESSION_INITIALIZING_DELAYS_MS,
+  ): Promise<SessionInfo | null> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.getSession(signal);
+      } catch (error) {
+        const delay = delaysMs[attempt];
+        if (!isApiError(error) || error.code !== 'initializing' || delay === undefined) {
+          throw error;
+        }
+        await sleep(delay, signal);
+      }
+    }
   }
 
   async logout(csrfToken: string | null): Promise<void> {

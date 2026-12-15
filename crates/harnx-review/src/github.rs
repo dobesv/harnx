@@ -7,7 +7,7 @@ use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 mod credentials;
 mod installations;
-pub use credentials::{Backend, Secret};
+pub use credentials::{read_token_file, Backend, Secret};
 pub use installations::RepoContext;
 use installations::{InstallationBindings, TokenSlots};
 use url::Url;

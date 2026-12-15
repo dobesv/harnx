@@ -6,7 +6,7 @@ mod session;
 mod watch;
 
 use super::{
-    api::{target::ReviewRoute, ReviewApi},
+    api::{target::ReviewRoute, ReviewState},
     model::ViewedVersion,
     unavailable, validation, ReviewStore,
 };
@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use watch::InvalidationWatch;
 
 pub(super) struct EventSession {
-    api: ReviewApi,
+    api: ReviewState,
     route: ReviewRoute,
     headers: HeaderMap,
     grant: BrowserGrant,
@@ -40,7 +40,7 @@ pub(super) struct EventSession {
     authorized_at: tokio::time::Instant,
 }
 pub(super) async fn events(
-    State(api): State<ReviewApi>,
+    State(api): State<ReviewState>,
     route: ReviewRoute,
     headers: HeaderMap,
 ) -> Result<Response> {
