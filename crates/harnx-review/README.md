@@ -83,8 +83,10 @@ Run `harnx-review --help` for flags. Environment options:
 `HARNX_REVIEW_ADDR`, `HARNX_REVIEW_PUBLIC_BASE`, `HARNX_REVIEW_CACHE_ROOT`,
 `HARNX_REVIEW_WEB_ASSETS`, `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
 `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`,
-`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_LOCAL_MODE` and
-`HARNX_REVIEW_LOCAL_CACHE_BASE` (see [Local mode](#local-mode)).
+`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_LOCAL_MODE`,
+`HARNX_REVIEW_LOCAL_CACHE_BASE` (see [Local mode](#local-mode)),
+`HARNX_REVIEW_HARNX_TOOLS` and `HARNX_REVIEW_SESSION_CLUSTER` (see
+[Agent tools](#agent-tools)).
 
 ## Local mode
 
@@ -511,3 +513,14 @@ composes complete routes before Origin/CSRF enforcement. Extra service options:
 No application batch history, submission sequence, journal, cursor or consumption state
 is stored. Readiness is current state, not proof of delivery. Replies/completion don't
 submit reviews. After editing selected text, author must explicitly resubmit.
+
+## Agent tools
+
+harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
+`reviews_reply`, `reviews_resolve`): always in local mode, and in hosted mode with
+`--harnx-tools`. `reviews_link` records which harnx session opened a review in the
+`harnx_review_registrations` bucket, and a Submit that changes a reviewer's ready selection
+prompts every linked session with the submitted feedback. Pantheon starts the local server through
+`packages/pantheon/tool_servers/reviews.yaml`. See
+[docs/deployment/review.md](../../docs/deployment/review.md#agent-tools-reviews-toolset)
+for routing, delivery and NATS permissions.

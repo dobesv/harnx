@@ -44,7 +44,7 @@ impl CredentialsBroker {
             &account,
             json!({
                 "type":"account", "limits": {
-                    "mem_storage": 134217728, "disk_storage": 536870912,
+                    "mem_storage": 134217728, "disk_storage": 1073741824,
                     "streams": -1, "consumer": -1, "conn": -1,
                     "subs": -1, "data": -1, "payload": -1
                 }

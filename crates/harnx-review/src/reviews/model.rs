@@ -165,7 +165,7 @@ fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result
     .serialize(serializer)
 }
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::ReviewDoc;
 
     /// An empty review document.

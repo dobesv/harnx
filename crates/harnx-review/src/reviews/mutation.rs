@@ -113,6 +113,17 @@ impl ReviewStore {
         })
         .await
     }
+    /// Turns on submit delivery. Only the first call takes effect.
+    pub(crate) fn enable_delivery(&self, delivery: std::sync::Arc<crate::delivery::Delivery>) {
+        let _ = self.delivery.set(delivery);
+    }
+    fn deliver_submitted(&self, committed: &ReviewVersion) {
+        if let Some(delivery) = self.delivery.get() {
+            crate::delivery::spawn(delivery, committed.clone());
+        }
+    }
+    /// Records the actor's ready selection. When it changed on a pushed review, the linked
+    /// sessions are prompted in the background; that never fails the submit.
     pub async fn submit(
         &self,
         target: &ReviewTarget,
@@ -129,35 +140,40 @@ impl ReviewStore {
                 "invalid Submit selection or expected revision",
             ));
         }
-        self.mutate(target, &request.generation, |doc, revision| {
-            for item in &selected {
-                own_comment(doc, &item.id, actor.github_user_id, item.content_version)?;
-            }
-            if doc
-                .reviewers
-                .get(&actor.github_user_id)
-                .is_some_and(|ready| ready.selected == selected)
-            {
-                return Ok(false);
-            }
-            if revision != request.expected_revision {
-                return Err(conflict());
-            }
-            if !doc.reviewers.contains_key(&actor.github_user_id)
-                && doc.reviewers.len() >= validation::REVIEWERS
-            {
-                return Err(Error::limit("review has 300 ready reviewers"));
-            }
-            doc.reviewers.insert(
-                actor.github_user_id,
-                ReviewerReady {
-                    author: actor.into(),
-                    selected: selected.clone(),
-                },
-            );
-            Ok(true)
-        })
-        .await
+        let (committed, changed) = self
+            .mutate_changed(target, &request.generation, |doc, revision| {
+                for item in &selected {
+                    own_comment(doc, &item.id, actor.github_user_id, item.content_version)?;
+                }
+                if doc
+                    .reviewers
+                    .get(&actor.github_user_id)
+                    .is_some_and(|ready| ready.selected == selected)
+                {
+                    return Ok(false);
+                }
+                if revision != request.expected_revision {
+                    return Err(conflict());
+                }
+                if !doc.reviewers.contains_key(&actor.github_user_id)
+                    && doc.reviewers.len() >= validation::REVIEWERS
+                {
+                    return Err(Error::limit("review has 300 ready reviewers"));
+                }
+                doc.reviewers.insert(
+                    actor.github_user_id,
+                    ReviewerReady {
+                        author: actor.into(),
+                        selected: selected.clone(),
+                    },
+                );
+                Ok(true)
+            })
+            .await?;
+        if changed {
+            self.deliver_submitted(&committed);
+        }
+        Ok(committed)
     }
 }
 fn own_comment<'a>(

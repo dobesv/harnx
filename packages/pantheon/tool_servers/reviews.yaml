@@ -1,0 +1,19 @@
+command: harnx-review
+description: >-
+  Shared code review pages — opens a review for a pushed branch, links it to the
+  session so submitted reviews arrive as messages, and replies to or resolves
+  submitted comments.
+
+# Local mode: one loopback review server per worker, storing reviews in the
+# worker's NATS. The browser acts as the owner of the GitHub token in
+# HARNX_REVIEW_GITHUB_TOKEN_FILE (set it in the worker's environment, for
+# example ~/.local/share/harnx/.env). See docs/deployment/review.md.
+args:
+  - --local-mode
+  - --addr
+  - 127.0.0.1:0
+
+# The review page and its URLs live only as long as this process. Workers count
+# only running turns as users, so the default 60 s linger would stop it between
+# turns and break open review pages.
+linger: never

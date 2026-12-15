@@ -229,3 +229,185 @@ async fn hosted_mode_ignores_nats_env_and_keeps_its_default_base() {
         assert!(!f.git.root.path().join(local_default).exists());
     }
 }
+
+/// Runs the `reviews` tool server in a child process. Unix-only: stopping it cleanly takes
+/// SIGTERM.
+#[cfg(unix)]
+pub(crate) mod served {
+    use super::{command, listening_base};
+    use crate::nats_auth::fixture::AuthFixture;
+    use futures_util::TryStreamExt;
+    use harnx_core::instance::{ServerScope, HARNX_SERVER_SCOPE};
+    use harnx_review::auth::config::OAuthProvider;
+    use harnx_toolset::{ToolErrorPayload, ToolReply, HDR_CALL_ID, HDR_IDEMPOTENCY_KEY};
+    use std::{process::Stdio, time::Duration};
+    use tokio::process::{Child, Command};
+
+    /// A `reviews` tool server running in a child process, reached over NATS.
+    pub(crate) struct ServedTools {
+        pub client: async_nats::Client,
+        pub scope: ServerScope,
+        identity: String,
+    }
+
+    impl ServedTools {
+        /// Waits for the tool server to register under `scope`.
+        pub(crate) async fn registered(client: async_nats::Client, scope: ServerScope) -> Self {
+            let js = async_nats::jetstream::new(client.clone());
+            let prefix = format!("{scope}.");
+            let identity = tokio::time::timeout(Duration::from_secs(120), async {
+                loop {
+                    if let Ok(registry) = js
+                        .get_key_value(harnx_toolset_server::TOOL_REGISTRY_BUCKET)
+                        .await
+                    {
+                        let keys: Vec<String> =
+                            registry.keys().await.unwrap().try_collect().await.unwrap();
+                        if let Some(identity) =
+                            keys.iter().find_map(|key| key.strip_prefix(&prefix))
+                        {
+                            return identity.to_owned();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("reviews tools registered");
+            Self {
+                client,
+                scope,
+                identity,
+            }
+        }
+
+        /// Calls `tool` the way a worker does, as session `storage_key` of `pantheon/atlas`.
+        pub(crate) async fn call(
+            &self,
+            storage_key: &str,
+            tool: &str,
+            args: serde_json::Value,
+        ) -> ToolReply {
+            static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let call_id = format!(
+                "review-test-{}",
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let request = serde_json::json!({
+                "operation_id": call_id,
+                "call_id": call_id,
+                "tool": tool,
+                "args": args,
+                "parent_session_id": storage_key,
+                "parent_agent": "pantheon/atlas",
+                "parent_local_session_id": "abc123",
+            });
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert(HDR_CALL_ID, call_id.as_str());
+            headers.insert(HDR_IDEMPOTENCY_KEY, call_id.as_str());
+            let message = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.client.request_with_headers(
+                    self.scope.tool_subject(&self.identity, tool),
+                    headers,
+                    serde_json::to_vec(&request).unwrap().into(),
+                ),
+            )
+            .await
+            .expect("tool reply in time")
+            .unwrap();
+            serde_json::from_slice(&message.payload).unwrap()
+        }
+
+        /// Calls `link` until the service finishes its startup identity check, and returns the
+        /// first other error.
+        pub(crate) async fn link_until_ready(&self, storage_key: &str) -> String {
+            let args = serde_json::json!({"repo": "owner/repo", "head": "feature/name"});
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let error = recoverable(self.call(storage_key, "link", args.clone()).await);
+                    if !error.starts_with("initializing") {
+                        return error;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("the service finishes initializing")
+        }
+
+        /// Sends SIGTERM, then checks the process exits cleanly, which it only does after joining
+        /// the tool server, and that nothing answers on the tool subjects any more.
+        pub(crate) async fn terminate_and_check_stopped(&self, child: &mut Child) {
+            let pid = child.id().unwrap().to_string();
+            let status = Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            let exit = tokio::time::timeout(Duration::from_secs(60), child.wait())
+                .await
+                .expect("process exits after SIGTERM")
+                .unwrap();
+            assert!(exit.success(), "{exit:?}");
+            let error = self
+                .client
+                .request(self.scope.tool_subject(&self.identity, "link"), "{}".into())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                async_nats::client::RequestErrorKind::NoResponders,
+                "{error}"
+            );
+        }
+    }
+
+    /// Errors only the reviews toolset gives for a `link` from an unleased session.
+    pub(crate) fn reviews_tool_error(error: &str) -> bool {
+        ["session_not_leased", "github_"]
+            .iter()
+            .any(|prefix| error.starts_with(prefix))
+    }
+
+    fn recoverable(reply: ToolReply) -> String {
+        match reply.result {
+            Err(ToolErrorPayload::Recoverable(message)) => message,
+            other => panic!("expected a recoverable tool error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_process_serves_the_reviews_tools_under_its_scope() {
+        let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+        let scope = ServerScope::new();
+        let mut child = command(f.git.root.path())
+            .env("HARNX_REVIEW_LOCAL_MODE", "true")
+            .env("HARNX_REVIEW_ADDR", "127.0.0.1:0")
+            .env(
+                "HARNX_REVIEW_GITHUB_TOKEN_FILE",
+                f.git.root.path().join("token"),
+            )
+            .env("HARNX_NATS_URL", f.config().nats_url)
+            .env(
+                "HARNX_REVIEW_LOCAL_CACHE_BASE",
+                f.git.root.path().join("local-cache"),
+            )
+            .env(HARNX_SERVER_SCOPE, scope.as_str())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        listening_base(&mut child).await;
+        let client = async_nats::connect(f.config().nats_url).await.unwrap();
+        let tools = ServedTools::registered(client, scope).await;
+
+        // The call reaches the ReviewTools behind the process's NATS connection. Child processes
+        // can't use the fixture's GitHub, so the answer is the token check's verdict or, once that
+        // passes, the missing lease.
+        let error = tools.link_until_ready(&"ab".repeat(32)).await;
+        assert!(reviews_tool_error(&error), "{error}");
+
+        tools.terminate_and_check_stopped(&mut child).await;
+    }
+}

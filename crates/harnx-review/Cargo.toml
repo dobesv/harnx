@@ -13,8 +13,12 @@ async-trait.workspace = true
 async-nats = { workspace = true, features = ["nkeys"] }
 base64.workspace = true
 ring.workspace = true
+harnx-core.workspace = true
 harnx-credentials.workspace = true
 harnx-nats-common.workspace = true
+harnx-runtime = { path = "../harnx-runtime" }
+harnx-toolset.workspace = true
+harnx-toolset-server = { path = "../harnx-toolset-server" }
 cap-std.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -33,6 +37,7 @@ sha1.workspace = true
 similar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "sync"] }
+tokio-util.workspace = true
 url = { workspace = true }
 
 [dev-dependencies]

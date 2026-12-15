@@ -161,6 +161,14 @@ pub struct Cli {
     /// GitHub token's owner, and reviews are stored in the NATS named by HARNX_NATS_*.
     #[arg(long, env = "HARNX_REVIEW_LOCAL_MODE")]
     pub local_mode: bool,
+    /// Serve the `reviews` harnx tools (link, reply, resolve) over the --auth-config NATS
+    /// connection. Local mode always serves them.
+    #[arg(long, env = "HARNX_REVIEW_HARNX_TOOLS")]
+    pub harnx_tools: bool,
+    /// harnx cluster whose workers hold the sessions `reviews_link` links. Without it, only
+    /// sessions on frontend-local workers can be linked.
+    #[arg(long, env = "HARNX_REVIEW_SESSION_CLUSTER")]
+    pub session_cluster: Option<String>,
     #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
     pub addr: SocketAddr,
     /// Default http://127.0.0.1:8086/. Local mode derives it from the bound address instead.

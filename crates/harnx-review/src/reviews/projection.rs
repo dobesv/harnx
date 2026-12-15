@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    model::{ReviewAuthor, SubmittedReview},
+    model::{ReviewAuthor, ReviewVersion, SubmittedReview},
     ReviewStore,
 };
 use crate::{
@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::Serialize;
 
-pub(super) const MACHINE_BYTES: usize = 64 * 1024;
+pub(crate) const MACHINE_BYTES: usize = 64 * 1024;
 impl ReviewStore {
     pub async fn submitted(
         &self,
@@ -25,46 +25,62 @@ impl ReviewStore {
     ) -> Result<SubmittedReview> {
         let (_, head_sha) = super::validation::pushed_parts(target)?;
         let version = self.read(target).await?;
-        let mut result = SubmittedReview {
-            repo: repository,
-            head_sha: head_sha.to_owned(),
-            review_exists: version.is_some(),
-            ready: false,
-            reviewers: Vec::new(),
-            comments: Vec::new(),
-            url: fallback_url,
-            generation: None,
-        };
-        if let Some(version) = version {
-            result.generation = Some(version.review.generation);
-            result.url = version.review.url;
-            for ready in version.review.reviewers.into_values() {
-                // Validate the complete selection before exposing any of an author's ready feedback.
-                let selected: Option<Vec<_>> = ready
-                    .selected
-                    .iter()
-                    .map(|item| {
-                        version
-                            .review
-                            .comments
-                            .iter()
-                            .find(|comment| {
-                                comment.id == item.id
-                                    && comment.content_version == item.content_version
-                                    && same_author(&comment.author, &ready.author)
-                            })
-                            .cloned()
-                    })
-                    .collect();
-                if let Some(comments) = selected {
-                    result.comments.extend(comments);
-                    result.reviewers.push(ready);
-                }
-            }
-            result.ready = !result.reviewers.is_empty();
-        }
-        Ok(result)
+        Ok(submitted_projection(
+            version,
+            repository,
+            head_sha,
+            fallback_url,
+        ))
     }
+}
+
+/// The ready feedback in `version`, or an empty result when there is no review. Runs on a
+/// document already in memory, so submit delivery can project the exact revision it committed.
+pub(crate) fn submitted_projection(
+    version: Option<ReviewVersion>,
+    repository: Repository,
+    head_sha: &str,
+    fallback_url: String,
+) -> SubmittedReview {
+    let mut result = SubmittedReview {
+        repo: repository,
+        head_sha: head_sha.to_owned(),
+        review_exists: version.is_some(),
+        ready: false,
+        reviewers: Vec::new(),
+        comments: Vec::new(),
+        url: fallback_url,
+        generation: None,
+    };
+    if let Some(version) = version {
+        result.generation = Some(version.review.generation);
+        result.url = version.review.url;
+        for ready in version.review.reviewers.into_values() {
+            // Validate the complete selection before exposing any of an author's ready feedback.
+            let selected: Option<Vec<_>> = ready
+                .selected
+                .iter()
+                .map(|item| {
+                    version
+                        .review
+                        .comments
+                        .iter()
+                        .find(|comment| {
+                            comment.id == item.id
+                                && comment.content_version == item.content_version
+                                && same_author(&comment.author, &ready.author)
+                        })
+                        .cloned()
+                })
+                .collect();
+            if let Some(comments) = selected {
+                result.comments.extend(comments);
+                result.reviewers.push(ready);
+            }
+        }
+        result.ready = !result.reviewers.is_empty();
+    }
+    result
 }
 fn same_author(left: &ReviewAuthor, right: &ReviewAuthor) -> bool {
     match (left, right) {

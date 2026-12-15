@@ -7,7 +7,8 @@ mod events;
 pub mod idempotency;
 pub mod model;
 mod mutation;
-mod projection;
+pub(crate) mod projection;
+pub mod registrations;
 mod storage;
 pub mod store;
 mod threads;
@@ -36,7 +37,7 @@ fn gone() -> Error {
         "review generation expired; retain editor text and reopen review",
     )
 }
-fn unavailable() -> Error {
+pub(crate) fn unavailable() -> Error {
     Error::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "review_unavailable",

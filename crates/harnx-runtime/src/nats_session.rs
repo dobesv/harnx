@@ -738,7 +738,11 @@ impl NatsSession {
         .expect("session_id is valid")
     }
 
-    pub(crate) async fn new_with_resolved_replicas(
+    /// [`Self::new`] for a deployment whose session buckets and logs use
+    /// `replicas` replicas. Public so a service outside the worker, such as
+    /// harnx-review delivering submitted feedback, can append a prompt to an
+    /// existing session the way the worker's own handoff dispatch does.
+    pub async fn new_with_resolved_replicas(
         config: NatsSessionConfig,
         replicas: usize,
         client: async_nats::Client,

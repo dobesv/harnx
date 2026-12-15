@@ -241,6 +241,34 @@ Consumer info's `num_redelivered` won't show it reliably: it counts redelivered
 messages not yet acknowledged, so it falls back when one is acked, and an
 earlier message's ack can hide a later redelivery.
 
+### `Client::drain()` only queues connection shutdown
+
+In async-nats 0.53, `async_nats::Client::drain()` queues the drain command on
+the background connection task and returns `Ok(())` before the socket closes (a
+drained client never reconnects). When a test or caller needs the connection
+closed before running its next NATS check — rather than racing a half-open
+socket — poll `client.flush().await` until it returns `Err`
+(`a_failed_lease_lookup_is_unavailable_not_a_missing_lease` in
+`crates/harnx-review/tests/it/local_mode/tools.rs`).
+
+### Opening KV buckets read-only and stream squatting
+
+`jetstream.get_key_value(bucket)` wraps every `get_stream` failure — a broker
+outage, permissions error, timeout, or `STREAM_NOT_FOUND` — in
+`KeyValueErrorKind::GetBucket`. Never treat `GetBucket` alone as "bucket does
+not exist": inspect the inner `GetStreamError` for `ErrorCode::STREAM_NOT_FOUND`
+via `harnx_runtime::nats_admin::kv_bucket_missing`, or check
+`get_stream("KV_<bucket>")` first (`open_registry_store` in
+`crates/harnx-runtime/src/nats_tool_provider.rs`).
+
+If a plain stream without KV settings (such as default
+`max_messages_per_subject: -1`) squats at `KV_<bucket>`, `get_key_value` rejects
+it with `KeyValueErrorKind::InvalidStoreName` rather than `GetBucket`. Tests can
+create such a plain stream to trigger an unreadable-bucket error
+deterministically without a mocking proxy
+(`an_unreadable_session_metadata_bucket_is_unavailable_not_a_missing_session` in
+`crates/harnx-review/tests/it/local_mode/tools.rs`).
+
 ### `kv::Store::status()` serves cached stream info
 
 `kv::Store::status()` clones the stream's cached info, so a `max_message_size`

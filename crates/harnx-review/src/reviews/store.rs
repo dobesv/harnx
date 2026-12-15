@@ -15,7 +15,7 @@ use crate::{
 use async_nats::jetstream::{self, kv};
 use chrono::Utc;
 use futures_util::StreamExt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct ReviewStore {
     pub(super) docs: ReviewBucket,
@@ -23,6 +23,8 @@ pub struct ReviewStore {
     pub(super) client: async_nats::Client,
     pub(super) policy: ReviewPolicy,
     pub events: ReviewEvents,
+    /// Set once the `reviews` toolset is open: submits then prompt the linked sessions.
+    pub(super) delivery: OnceLock<Arc<crate::delivery::Delivery>>,
 }
 impl ReviewStore {
     pub async fn open(
@@ -53,6 +55,7 @@ impl ReviewStore {
             client: js.client(),
             events: ReviewEvents::new(policy.max_streams),
             policy,
+            delivery: OnceLock::new(),
         }))
     }
     pub(super) fn expired(&self, doc: &ReviewDoc) -> bool {
@@ -153,6 +156,19 @@ impl ReviewStore {
     where
         F: Fn(&mut ReviewDoc, u64) -> Result<bool>,
     {
+        Ok(self.mutate_changed(target, generation, apply).await?.0)
+    }
+    /// [`Self::mutate`], also saying whether `apply` changed the document. The version is the
+    /// committed snapshot either way.
+    pub(super) async fn mutate_changed<F>(
+        &self,
+        target: &ReviewTarget,
+        generation: &str,
+        apply: F,
+    ) -> Result<(ReviewVersion, bool)>
+    where
+        F: Fn(&mut ReviewDoc, u64) -> Result<bool>,
+    {
         let key = target_key(target)?;
         for _ in 0..CAS_ATTEMPTS {
             let mut version = self.require(target, generation).await?;
@@ -165,7 +181,7 @@ impl ReviewStore {
                 )
                 .ok_or_else(super::unavailable)?;
             if !apply(&mut version.review, version.revision)? {
-                return Ok(version);
+                return Ok((version, false));
             }
             version.review.updated_at = Utc::now();
             super::idempotency::fit(&mut version.review, self.docs.max_bytes())?;
@@ -176,7 +192,7 @@ impl ReviewStore {
             {
                 Ok(revision) => {
                     version.revision = revision;
-                    return Ok(version);
+                    return Ok((version, true));
                 }
                 Err(error) if error.code == "review_conflict" => (),
                 Err(error) => return Err(error),

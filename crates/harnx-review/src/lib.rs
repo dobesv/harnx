@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod cache;
 pub mod config;
+mod delivery;
 pub mod diff;
 pub mod error;
 pub mod git;
@@ -11,6 +12,7 @@ pub mod http;
 pub mod local;
 pub mod model;
 pub mod reviews;
+pub mod tools;
 
 use std::sync::Arc;
 
