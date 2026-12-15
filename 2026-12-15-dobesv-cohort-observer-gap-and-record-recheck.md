@@ -28,7 +28,7 @@ Resolve [#3361](https://github.com/dobesv/harnx/issues/3361): add tests that fai
 - Part A: observer fix, fixture cleanups, and admission retry, short page, and missing-entry tests.
 - Part B: observer identity, replay, and observed open/reconnect tests; evaluate the cohort walk fast path.
 - Pre-submit verification, review, and PR #3486 delivery.
-- Follow-up: recheck the session record on short cohort observer pages and refuse entry-number gaps within an observer page.
+- Follow-up: recheck the session record on short cohort observer pages and refuse entry-number gaps within an observer page (checking gaps before entry incarnation).
 
 ## Tasks
 
@@ -49,6 +49,7 @@ This work follows cohort observer changes in #3295, #3296 (incarnation-specific 
 ### PR #3486 review follow-up
 
 - `read_cohort_window` (`nats_session_log/observer/cohort_log.rs`) now reports `StreamChanged` through `lost_entries()`, running `validate()` first like `read_cohort_entry`, and refuses an entry-number gap (either a skipped number seen by the admit closure, or a non-capped page whose last entry stops short of the cut bound).
+- Gap detection runs before `check_incarnation` so an entry after a gap belonging to a foreign incarnation still triggers `lost_entries()` and rechecks the session record first.
 - Kept `cohort/read.rs` `WantedRange` returning lost entries on gaps because `stale_window_tests::a_lost_entry_at_the_range_s_end_is_a_gap_in_the_page` requires `cohort_window_through` to surface a missing number as a lost entry.
 - The macOS CI job on PR #3486 was cancelled before running any steps because no hosted runner was acquired.
 
