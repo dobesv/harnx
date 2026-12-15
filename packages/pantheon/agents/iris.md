@@ -8,7 +8,7 @@ model_fallbacks:
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
 compact_notice_tokens: 180000
-compress_threshold: 600000
+compress_threshold: 300000
 use_tools:
 - bash_exec
 - bash_read_exec_log

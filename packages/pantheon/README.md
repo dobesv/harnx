@@ -29,7 +29,7 @@ results, and a multi-agent code review pipeline.
 
 `hermes`, `arachne`, `hephaestus` and `plato` share the core engineering tools
 and differ in model strength and cost, cheapest first (`hephaestus`, like
-`iris`, also enables self-compaction via `harnx_agent_session_compact`). The
+`iris`, `pytheas` and `atlas`, also enables self-compaction via `harnx_agent_session_compact`). The
 orchestrators pick the lowest one that fits the task and default to `hephaestus`.
 
 ### Research & Quality

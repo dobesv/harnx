@@ -1292,14 +1292,24 @@ struct SelfCompactionSetup {
 }
 
 impl SelfCompactionSetup {
-    /// Iris and Hephaestus need every piece. Other agents must not have the
-    /// notice, the compact tool or the rubric; their hard threshold and
-    /// history tool are their own business, so those are copied through.
+    /// Atlas, Hephaestus, Iris and Pytheas need every piece, each with its own
+    /// hard threshold. Other agents must not have the notice, the compact tool or
+    /// the rubric; their hard threshold and history tool are their own
+    /// business, so those are copied through.
     fn expected_for(&self, stem: &str) -> Self {
-        if matches!(stem, "iris" | "hephaestus") {
+        let hard_threshold = match stem {
+            "hephaestus" => Some(600_000),
+            // Iris tends to work on past the first notice, so its backstop
+            // sits closer to the notice threshold. Atlas gets the same
+            // backstop because its sessions are the longest.
+            "atlas" | "iris" => Some(300_000),
+            "pytheas" => Some(800_000),
+            _ => None,
+        };
+        if hard_threshold.is_some() {
             return Self {
                 notice_tokens: Some(180_000),
-                hard_threshold: Some(600_000),
+                hard_threshold,
                 compact_tool: true,
                 history_tool: true,
                 rubric_count: 1,
@@ -1314,11 +1324,11 @@ impl SelfCompactionSetup {
     }
 }
 
-/// Iris and Hephaestus opt in to agent-driven compaction: the soft notice
-/// threshold, the raised hard threshold, both tools, and the shared rubric
-/// rendered exactly once. No other Pantheon agent changes.
+/// Atlas, Hephaestus, Iris and Pytheas opt in to agent-driven compaction: the soft
+/// notice threshold, their hard threshold, both tools, and the shared rubric
+/// rendered exactly once. No other Pantheon agent has any of it.
 #[test]
-fn self_compaction_rollout_covers_only_iris_and_hephaestus() {
+fn self_compaction_rollout_covers_only_opted_in_agents() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;

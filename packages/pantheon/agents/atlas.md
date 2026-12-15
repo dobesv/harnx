@@ -7,7 +7,8 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-planner
-compress_threshold: 200000
+compact_notice_tokens: 180000
+compress_threshold: 300000
 use_tools:
 - bash_exec
 - bash_read_exec_log
@@ -132,6 +133,7 @@ use_tools:
 - zosimus_session_load
 
 - harnx_agent_session_history_read
+- harnx_agent_session_compact
 - attachments_attachment_read
 - attachments_attachment_create
 description: "Plan execution orchestrator \u2014 manages plans and todos in local,\
@@ -170,11 +172,18 @@ variables:
 - name: natural_writing
   description: Natural writing style rules for prose (comments, docs, commits, PRs)
   path: shared/natural-writing.md
+- name: self_compaction
+  description: When to compact your own context and how to write resumption notes
+  path: shared/self-compaction.md
 ---
 
 {{atlas_core}}
 
 {{async_delegation}}
+
+{{self_compaction}}
+
+When you orchestrate, a boundary is a task verified and closed before you delegate the next one. The resumption notes must carry the plan URL, each task's status, and the session ID and assignment of every sub-agent still running or worth resuming.
 
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}
