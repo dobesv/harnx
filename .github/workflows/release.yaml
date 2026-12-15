@@ -65,7 +65,7 @@ jobs:
         # 32-bit Windows (i686-pc-windows-msvc) is dropped too: it is a niche
         # platform now, and the job took 35 minutes of Windows runner time.
 
-        # Every platform builds its binaries in three parallel jobs. With fat
+        # Every platform builds its binaries in four parallel jobs. With fat
         # LTO, each binary's link does whole-program optimisation and codegen
         # on its own, and those links were most of a release build: on the
         # 4-CPU runners, x86_64 Linux spent ~315s on dependencies then 3192
@@ -76,9 +76,12 @@ jobs:
         # harnx-worker, ~2x the others). Putting all of them and
         # harnx-k8s-sandbox-tools in one shard ran their links at once and
         # made the Windows shard take 51 minutes, likely from running out of
-        # the runner's 16 GB. Each package ships the binary named after it,
-        # except harnx-sandbox-common (harnx-sandbox-exec) and
-        # harnx-credentials (harnx-credentials-keygen).
+        # the runner's 16 GB. harnx-review links harnx-runtime for its agent
+        # tools, which took its fat-LTO link from 1.9 to 5.2 GB peak RSS; next to
+        # harnx-worker and harnx-k8s-sandbox-tools that put the worker shard at
+        # about 16.5 GB, so it builds alone. Each package ships the binary
+        # named after it, except harnx-sandbox-common (harnx-sandbox-exec)
+        # and harnx-credentials (harnx-credentials-keygen).
         shard:
         - name: harnx
           packages: >-
@@ -92,8 +95,11 @@ jobs:
             harnx-openapi-tools
         - name: worker
           packages: >-
-            harnx-worker harnx-review harnx-k8s-sandbox-tools harnx-grep-tools harnx-mcp-bridge
+            harnx-worker harnx-k8s-sandbox-tools harnx-grep-tools harnx-mcp-bridge
             harnx-time-tools harnx-pkg harnx-claude-hook-tools
+        - name: review
+          packages: >-
+            harnx-review
 
     runs-on: ${{ matrix.platform.os }}
     env:

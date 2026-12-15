@@ -159,6 +159,8 @@ Packaging and asset resolution:
 | `--github-private-key-file` | `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE` | None | Path to GitHub App PEM private key. |
 | `--review-retention-seconds` | `HARNX_REVIEW_RETENTION_SECONDS` | `2592000` (30d) | Inactive review/viewed retention (max 365d). Must match across replicas. |
 | `--review-stream-limit` | `HARNX_REVIEW_STREAM_LIMIT` | `128` | Max concurrent SSE streams per replica (`1..=1024`). |
+| `--harnx-tools` | `HARNX_REVIEW_HARNX_TOOLS` | `false` | Hosted mode: also serve the `reviews` harnx toolset over NATS; see [Agent tools](#agent-tools-reviews-toolset). Requires `--auth-config`. Local mode always serves it. |
+| `--session-cluster` | `HARNX_REVIEW_SESSION_CLUSTER` | None | NATS cluster recorded for sessions leased by non-local workers, so a submitted review can be routed back to them. |
 | `--source-mode` | — | `github-only` | `github-only` or `configured-local`. |
 | `--local-repo` | — | `[]` | Repeatable `owner/repo@<repo_id>=<path>` local checkout binding. |
 | `--local-root` | — | None | Root directory required for relative `--local-repo` paths. |
@@ -384,6 +386,94 @@ harnx-review --local-mode --addr 127.0.0.1:0
   non-Unix prerequisite above).
 - **Rejected options.** `--auth-config`, `--public-base` and GitHub App flags fail at
   startup. OAuth and machine API routes aren't served.
+
+## Agent tools (`reviews` toolset)
+
+harnx-review can register a `reviews` toolset in the harnx tool registry, so agents call
+`reviews_link`, `reviews_reply` and `reviews_resolve` like any other tool server's tools.
+Local mode always serves it; hosted replicas serve it only with `--harnx-tools`. Tools are
+registered under `HARNX_SERVER_SCOPE` (default `shared`).
+
+- `reviews_link {repo, head, base?}` opens the pushed-head review and returns its `url`,
+  the `repo` (with its numeric `id`), the resolved `head_sha` and the review `generation`,
+  and records which harnx session asked. The calling session must hold a worker lease
+  (`harnx_leases`); sessions on local workers are routed back to that worker, others to
+  the `--session-cluster` cluster.
+- `reviews_reply {repo_id, head_sha, generation, comment_id, version, body}` replies to a
+  submitted comment as `harnx.<agent>.<session>` and returns the thread's new `version`.
+- `reviews_resolve {repo_id, head_sha, generation, comment_id, version, completed?}` marks
+  the comment resolved, or reopens it with `completed: false`. Both refuse heads the
+  session didn't link and stale generations.
+
+In local mode the tools act as the PAT's owner and answer `initializing`,
+`github_token_unavailable` or `github_identity_failed` like the HTTP routes. In hosted
+mode they use the service's GitHub credentials.
+
+Session links live in the `harnx_review_registrations` KV bucket (one revision per key,
+entries expire after `--review-retention-seconds`). Each link records the session's creation
+time, so a session deleted and created again under the same id doesn't inherit the old
+session's links.
+
+Beyond the review buckets, the NATS user needs:
+
+- the JetStream API to create, read and write the `harnx_review_registrations`,
+  `harnx_tool_registry` and `harnx_tool_invocations` (tool call journal) KV buckets, and
+  room in the account's JetStream storage for them;
+- read access to `harnx_leases`, and to the `harnx_sessions` session metadata bucket
+  (`reviews_link`, `reviews_reply` and `reviews_resolve` check the calling session's
+  record; the tools never create that bucket);
+- subscribe on `harnx.v1.<scope>.tools.<identity>.>` (tool requests, in queue group
+  `<identity>`; `<identity>` is the token after `<scope>.` in the server's
+  `harnx_tool_registry` key) and on
+  `harnx.v1.<scope>.tools.control` (cancels), and publish on callers' reply inboxes and
+  the control subject (progress). Don't grant `harnx.v1.<scope>.tools.>`: that would let
+  harnx-review answer requests meant for other tool servers in the scope;
+- for submit delivery, what a harnx frontend needs to prompt a session: read session
+  metadata, write the admission records under `sessions/<storage key>/` in
+  `harnx_sessions` (including `sessions/<storage key>/activity`, which delivery creates
+  before appending when it is missing), read and append to session logs, and publish session
+  activations (including the JetStream API for the notify streams).
+
+Publishing a tool request is what makes a link, reply or resolve happen, so only trusted
+harnx workers should be able to publish on the reviews tool subjects: the service takes
+the calling session named in the request on trust. Only the review service
+should be able to write `harnx_review_registrations`: a row there decides which session
+gets each submitted review.
+
+The trust boundary is the NATS credentials: anything holding them can prompt any session,
+so give harnx-review the same trust as a frontend. In hosted mode the tools act with the
+review service's own GitHub reach. The browser authorization and the auth config's repo
+access rules don't apply to calls arriving over NATS, so any session that can call the
+tools can link, reply to and resolve reviews on every repository the service can read.
+
+To start it from a harnx worker, add Pantheon's `tool_servers/reviews.yaml` (or an
+equivalent entry) to the worker's tool servers. It sets `linger: never`: a worker only
+counts running turns as users, and the default linger would stop the server between
+turns, taking open review pages with it. If the binary is missing, the worker logs the
+server as unavailable and turns carry on without the tools.
+
+### Submit delivery
+
+When a reviewer's Submit changes their ready selection on a pushed review, harnx-review
+prompts every session linked to that review. The prompt starts with
+`Review submitted for <owner>/<repo> @ <sha>` and the review URL (on the submitting
+instance's public base, as in browser responses), then lists every submitted comment at
+that revision (author, file and lines, quote, body, `comment_id` and `version`) with the
+`repo_id`, `head_sha` and `generation` the reply and resolve tools take. An empty
+selection arrives as `Review submitted with no comments (approved)`. Feedback over 64 KiB is
+replaced by a note to open the URL.
+
+The prompt goes in the way any harnx client sends one: it's appended to the session's log,
+then the session's worker is woken, on its own subject for local workers or on
+`cluster.<session-cluster>.sessions.notify` for cluster workers. Nothing special happens
+when that worker is gone, for example because the frontend that ran it has closed: the
+prompt stays in the log and runs when a worker next picks the session up. Resubmitting the
+same selection prompts nobody, and each committed revision is appended at most once per
+session. Links from an earlier generation of the review, and sessions that no longer exist,
+are skipped, as are links made by an earlier session with the same id. A session that's
+already gone when delivery looks it up isn't created again; one deleted between that lookup
+and the append can be. Delivery is best effort and doesn't affect
+the Submit response: failures are logged to stderr and not retried.
 
 ## Safe isolated local startup verification
 

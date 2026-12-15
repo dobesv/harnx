@@ -224,6 +224,15 @@ let client = Client::builder()
 
 Tests inherit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars from the test runner's environment. Sandboxing that strips these variables exposes the real header-handling behavior. The `Accept` multi-field parsing fix (`HeaderMap::get_all`) ensures repeated fields behave identically to comma-joined values.
 
+### Ephemeral ports in child-process tests
+
+Never reserve a port by binding `TcpListener::bind("127.0.0.1:0")`, dropping the
+listener, and passing that port to a child process: another parallel test can
+claim the port in the gap. Pass `--addr 127.0.0.1:0` (or equivalent) so the
+child binds its own port, and parse the bound address from its stderr listening
+line when the test needs to connect (`listening_base` and
+`hosted_listening_base` in `crates/harnx-review/tests/it/local_mode/process.rs`).
+
 ### NATS/GC tests: CI coverage and isolation
 
 CI runs integration tests against an isolated `nats-server` per test via

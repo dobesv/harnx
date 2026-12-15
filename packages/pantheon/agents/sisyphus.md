@@ -21,6 +21,9 @@ use_tools:
 - bash_review_comments
 - bash_review_reply
 - bash_review_resolve
+- reviews_link
+- reviews_reply
+- reviews_resolve
 - fs_read
 - fs_ls
 - fs_grep

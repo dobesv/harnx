@@ -146,6 +146,19 @@ the reconciler and launcher, and the supervised child is `kill_on_drop`. The
 reconciler uses `tokio::time::Instant`, so tests can pause and advance the clock
 (`crates/harnx-runtime/tests/it/tool_reconciler.rs`).
 
+`start_or_forget` removes the slot on error so the next activation retries
+fresh (there is no background retry loop). If the claiming session's future is
+dropped before `start_or_forget` returns (e.g., a reservation timeout or aborted
+activation), the `started` watch sender drops while its value is still `false`.
+`claim_or_wait` recovers via `start_abandoned` by replacing the channel and
+returning `Claim::Start` while keeping joined users; without that, a
+`linger: never` slot (or any slot with remaining users) would stay stranded
+without a process. `start_abandoned` must check channel closure
+(`has_changed().is_err()`) **before** reading the value (`!*borrow()`):
+`start_or_forget` calls `send_replace(true)` and drops the sender outside the
+`state` lock, so reading `false` first and closure second could mistake a
+finished start for an abandoned one and launch the server twice.
+
 ### Frontend processes cannot enumerate tool-server tools
 
 Tool servers register with the NATS broker, and only workers discover their
