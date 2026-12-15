@@ -239,6 +239,9 @@ pub struct ConfigData {
     pub nats_lease_acquisition_timeout_secs: u64,
     pub cleanup_remote_sessions_days: Option<u64>,
     pub compress_threshold: usize,
+    /// Compactions a session may do since its last outside input before the
+    /// turn stops with a `compaction_limit` termination. `0` means no limit.
+    pub max_compactions_without_input: usize,
 
     pub rag_embedding_model: Option<String>,
     pub rag_reranker_model: Option<String>,
@@ -344,6 +347,7 @@ impl Default for ConfigData {
             nats_lease_acquisition_timeout_secs: default_nats_lease_acquisition_timeout_secs(),
             cleanup_remote_sessions_days: None,
             compress_threshold: 150000,
+            max_compactions_without_input: 0,
 
             rag_embedding_model: None,
             rag_reranker_model: None,
@@ -464,6 +468,7 @@ mod tests {
         assert_eq!(got.stream, default.stream);
         assert_eq!(got.tool_use, default.tool_use);
         assert_eq!(got.compress_threshold, default.compress_threshold);
+        assert_eq!(got.max_compactions_without_input, 0);
         assert_eq!(got.rag_top_k, default.rag_top_k);
         assert_eq!(got.highlight, default.highlight);
     }
@@ -477,6 +482,7 @@ stream: false
 save: true
 keybindings: vi
 compress_threshold: 100000
+max_compactions_without_input: 7
 rag_top_k: 3
 highlight: false
 hooks:
@@ -489,6 +495,7 @@ hooks:
         assert!(got.save);
         assert_eq!(got.keybindings, "vi");
         assert_eq!(got.compress_threshold, 100_000);
+        assert_eq!(got.max_compactions_without_input, 7);
         assert_eq!(got.rag_top_k, 3);
         assert!(!got.highlight);
         assert!(got.hooks.is_some());

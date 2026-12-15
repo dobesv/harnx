@@ -73,6 +73,7 @@ fn append_initial_agent_messages(session: &mut Session, input: &Input) -> Result
         let seq = session.next_seq();
         cid_urls.extend(externalize_content(session, &mut msg.content));
         let id = persisted_message_id();
+        restart_compaction_count_at_logged_prompt(session, &id, &msg.role, &msg.content);
         all_appended &=
             append_session_message_with_id(session, id.clone(), msg.role, msg.content.clone());
         session.messages.push(msg.with_id(id).with_log_seq(seq));
@@ -97,10 +98,22 @@ fn append_user_turn_message(session: &mut Session, input: &Input) -> AppendStatu
     // One id for both the durable row and the in-memory push, so a compaction
     // re-log of the memory message copies the durable row's identity instead
     // of writing an ID-less duplicate.
-    let user_msg_id = persisted_message_id();
+    // A resume round's row is marked so replay keeps counting compactions
+    // across it, as the live count does.
+    let user_msg_id = if input.turn_resume {
+        harnx_core::runtime_note::new_turn_resume_message_id()
+    } else {
+        persisted_message_id()
+    };
     let user_msg = Message::new(MessageRole::User, content)
         .with_id(user_msg_id.clone())
         .with_log_seq(seq);
+    restart_compaction_count_at_logged_prompt(
+        session,
+        &user_msg_id,
+        &user_msg.role,
+        &user_msg.content,
+    );
     let mut all_appended = append_session_message_with_id(
         session,
         user_msg_id,
@@ -159,6 +172,12 @@ fn append_injected_user_text(session: &mut Session, input: &Input) -> AppendStat
     )
     .with_id(id.clone())
     .with_log_seq(seq);
+    restart_compaction_count_at_logged_prompt(
+        session,
+        &id,
+        &injected_msg.role,
+        &injected_msg.content,
+    );
     let all_appended = append_session_message_with_id(
         session,
         id,
@@ -168,6 +187,24 @@ fn append_injected_user_text(session: &mut Session, input: &Input) -> AppendStat
     session.messages.push(injected_msg);
     emit_agent_event(AgentEvent::Session(SessionEvent::LogSeqAssigned { seq }));
     all_appended
+}
+
+/// A new prompt row restarts `compactions_since_prompt` where it is logged,
+/// under the same rule replay applies to it
+/// (`ReplayState::count_compactions_since_prompt`). Resetting earlier, when
+/// the round starts, would let a preflight compaction in the same round count
+/// live while replay, which sees its `Compress` before this row, drops it.
+fn restart_compaction_count_at_logged_prompt(
+    session: &mut Session,
+    id: &str,
+    role: &MessageRole,
+    content: &MessageContent,
+) {
+    if harnx_core::runtime_note::is_executable_user_prompt(Some(id), role, content)
+        && !harnx_core::runtime_note::is_turn_resume_message_id(id)
+    {
+        session.compactions_since_prompt = 0;
+    }
 }
 
 fn restore_injected_user_messages(session: &mut Session, input: &Input, injected: &str) {

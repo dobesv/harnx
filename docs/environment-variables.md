@@ -17,6 +17,7 @@ Harnx can load environment variables from a `.env` file located in the data dire
 - **HARNX_WRAP_CODE**: Whether to wrap code blocks (boolean).
 - **HARNX_SAVE_SESSION**: Whether to save the session (boolean).
 - **HARNX_COMPRESS_THRESHOLD**: The configured threshold for compressing session history (default `150000` tokens). When the model reports an input-token limit, the effective threshold is capped at 90% of that limit.
+- **HARNX_MAX_COMPACTIONS_WITHOUT_INPUT**: Global limit on compactions in a turn with no new outside input (integer). Unset or `0` means no limit, and an agent's `max_compactions_without_input` front matter wins over it. A turn that reaches the limit stops with the termination kind `compaction_limit`. See [Configuration Guide](configuration/behavior.md#compaction-limit).
 - **HARNX_TOOL_USE**: Enable or disable tool use (boolean). Note: renamed from `AICHAT_FUNCTION_CALLING`.
 - **HARNX_USE_TOOLS**: Specify which tools to use.
 - **HARNX_RAG_EMBEDDING_MODEL**: The model used for embeddings in RAG.

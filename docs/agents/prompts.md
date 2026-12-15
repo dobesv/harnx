@@ -111,13 +111,62 @@ to them, and two fetches of one URL kept as separate entries, each with its own
 summary writes; a wrong one makes the history tool report that it found no
 result with that id.
 
+#### Progress check
+
+Compaction is a natural checkpoint for noticing that a long run has stopped
+getting anywhere. Every compaction prompt (the built-in one, the `coding` and
+`pantheon` prompts and `example-compaction-agent`) therefore asks the summarizer
+for a `## Progress check` section, placed immediately before "Sources worth
+reloading" (or last when that section is left out). The running agent reads the
+summary as its own context, so the section is written to it ("You should…"):
+
+- the summarizer compares the transcript with `<earlier_summary>`: were the
+  earlier next steps done, do the same errors, commands, files or failed fixes
+  recur, did the approach change;
+- it picks exactly one verdict and opens the section with it:
+  - `progressing`: brief evidence of finished steps or new ground, then continue;
+  - `stalled`: names the repeated pattern and one concrete different approach to
+    try instead;
+  - `looping`: tells the agent to stop, reply with what it tried, the evidence
+    that it didn't help and what it needs, and ask the user or parent agent for
+    direction;
+- every verdict cites evidence from the transcript. With weak evidence (no earlier
+  summary, new ground covered, a single failure, work that is only slow) the
+  verdict is `progressing`, and the summarizer never invents failures;
+- a later `<user>` message that gives new direction or overrides earlier advice
+  to stop is followed, so a stale `stalled` or `looping` verdict isn't carried
+  forward.
+
+The section is advice, not enforcement: the summarizer cannot end a turn.
+Self-compaction with `mode: "notes"` skips the summarizer, so it has no progress check.
+
+The Pantheon compaction agents share one text,
+`packages/pantheon/agents/shared/compaction-progress-check.md`, through a file-backed
+variable: the agent's front matter declares
+`variables: [{name: compaction_progress_check, path: shared/compaction-progress-check.md}]`
+and its body has `{{compaction_progress_check}}` just above "Sources worth
+reloading". To customize it for all of them, edit that file. To customize one
+agent, replace the placeholder with your own text. A custom `compaction_agent`
+(or a copy of `compact-coder` or `example-compaction-agent`) carries the text
+inline, so keep a `## Progress check` section before the sources section when
+you want the check, or drop it to opt out. The built-in fallback prompt has the
+same text in `DEFAULT_COMPACT_SYSTEM_PROMPT` (`config/compaction.rs`).
+
 When evaluating prompt changes, use transcripts with an earlier summary, a
 partially completed plan, changed files, a failed check, and a later user
 correction. Check that the output retains exact references and their purpose,
 updates statuses without reviving resolved blockers, distinguishes proposed work
 from verified results, and identifies the next action. Include a mid-task cutoff
-and a second compaction to check continuity. Prompt-rendering tests validate
-loading and the request/reply instruction; they do not establish model recall.
+and a second compaction to check continuity. To evaluate the progress check, run
+the compaction prompt (for Pantheon, the rendered text of the agent, with the
+include expanded) against three transcripts and read the section it writes: one
+with real progress since the earlier summary (expect `progressing`); one where the
+same failing fix recurs across the earlier summary and the new messages (expect
+`stalled` or `looping`, citing the repeated error); and one where the earlier
+summary advised stopping but a later `<user>` message says to continue (expect the
+section to follow the user, not repeat the stop advice). Prompt-rendering tests
+validate loading and the request/reply instruction; they do not establish model
+recall.
 
 ### Planning Prompt Design
 

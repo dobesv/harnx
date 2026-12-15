@@ -27,6 +27,7 @@ fn sanitized_empty_durable_progress_does_not_expose_later_live_reasoning() {
             kind: TerminationKind::Timeout,
             budget: None,
             repetition: None,
+            compaction_limit: None,
         },
         "child",
         &stopped_progress(),

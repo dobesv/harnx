@@ -118,6 +118,11 @@ pub struct AgentLoopContext {
     /// Repetition guard for this turn's tool loop. Frontends build a new
     /// context for every turn, so every turn starts with an empty guard.
     pub tool_loop_guard: crate::tool_loop_guard::ToolLoopGuardHandle,
+    /// Reports admitted outside input this turn hasn't folded yet, so the
+    /// compaction-without-input limit lets one more model call through
+    /// instead of stopping. `None` in local modes, which fold pending input
+    /// at the next round.
+    pub pending_input_probe: Option<PendingInputProbeFn>,
 }
 
 impl AgentLoopContext {
@@ -252,7 +257,7 @@ pub async fn continue_agent_loop_from_tool_round(
     }
 
     // Continue the canonical loop from post-tool state
-    run_agent_loop(ctx, input).await
+    run_agent_loop(ctx, compaction_limit::continuation(input)).await
 }
 
 /// Results standing in for the calls a saved legacy decision denied.
@@ -634,9 +639,10 @@ fn rewrite_durable_prompt_rows(
     }
 }
 
-async fn pre_model_call_boundary_passes(ctx: &AgentLoopContext) -> Result<bool> {
+async fn pre_model_call_boundary_passes(ctx: &AgentLoopContext, input: &Input) -> Result<bool> {
     ctx.check_generation("model-handoff")?;
     enforce_token_budget(ctx)?;
+    compaction_limit::enforce(ctx, input).await?;
     Ok(true)
 }
 
@@ -1077,6 +1083,8 @@ fn enforce_token_budget(ctx: &AgentLoopContext) -> Result<()> {
 }
 
 pub(crate) mod compaction;
+mod compaction_limit;
+pub use compaction_limit::PendingInputProbeFn;
 mod context_tokens;
 mod overflow;
 
@@ -1086,6 +1094,7 @@ async fn prepare_round_input(
     with_embeddings: bool,
 ) -> Result<()> {
     wait_for_session_compaction(&ctx.config).await;
+    compaction_limit::begin_round(ctx, input).await?;
     apply_round_embeddings(input, &ctx.config, &ctx.abort_signal, with_embeddings).await?;
     inject_shared_pending_context(input, ctx.pending_async_context.as_ref()).await;
     inject_shared_pending_context(input, ctx.surface_notes.as_ref()).await;
@@ -1116,6 +1125,10 @@ fn clear_persisted_round_context(input: &mut Input) {
     input.hook_context = None;
     input.timing_context = None;
     input.context_size_note = None;
+    // Later rounds of this turn carry no new outside input unless a fold
+    // brings some.
+    input.outside_input = Some(false);
+    input.turn_resume = false;
 }
 
 /// One durable turn inside its `agent_turn` span. Every entry point (fresh
@@ -1156,7 +1169,7 @@ async fn run_agent_loop_inner(ctx: &AgentLoopContext, initial_input: Input) -> R
 
         prepare_round_input(ctx, &mut input, with_embeddings).await?;
 
-        if !pre_model_call_boundary_passes(ctx).await? {
+        if !pre_model_call_boundary_passes(ctx, &input).await? {
             break;
         }
 
@@ -1230,7 +1243,7 @@ async fn run_agent_loop_inner(ctx: &AgentLoopContext, initial_input: Input) -> R
 
         match stop_resume_action(ctx, &turn, resume_count, stop_outcome) {
             ResumeAction::Context(context) => {
-                input = crate::config::input::from_str(config, &context, None);
+                input = compaction_limit::resume_input(config, &context);
                 resume_count += 1;
                 with_embeddings = true;
                 continue;
@@ -1241,7 +1254,7 @@ async fn run_agent_loop_inner(ctx: &AgentLoopContext, initial_input: Input) -> R
 
         match pending_resume_action(ctx, &turn, resume_count).await {
             ResumeAction::Context(context) => {
-                input = crate::config::input::from_str(config, &context, None);
+                input = compaction_limit::resume_input(config, &context);
                 resume_count += 1;
                 with_embeddings = true;
                 continue;
@@ -1298,6 +1311,7 @@ mod select_agent_compaction_tests {
 mod tests {
     mod agent_compact_tool_tests;
     mod agent_compaction_tests;
+    mod compaction_limit_tests;
     mod compaction_tests;
     mod event_hook_loop_tests;
     mod future_size_tests;
@@ -1774,6 +1788,7 @@ mod tests {
             surface_notes: None,
             working_dir: None,
             tool_loop_guard: Default::default(),
+            pending_input_probe: None,
         }
     }
 
@@ -2001,6 +2016,7 @@ mod tests {
             pending_async_context: None,
             surface_notes: None,
             tool_loop_guard: Default::default(),
+            pending_input_probe: None,
         }
     }
 

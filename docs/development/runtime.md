@@ -47,10 +47,11 @@ escalates:
   that call can run. That is acceptable because a person is in the loop.
 - A stop persists as the turn's `Error` entry: a sentence plus a
   `harnx:repetition {...}` marker. Match the marker only with
-  `harnx_core::loop_guard::parse_repetition_terminal`. To classify a failed
-  turn, call `harnx_runtime::parse_worker_terminal`, which tries the budget
-  marker and then that one. The sub-agent tool and the CLI one-shot turn the
-  result into `TerminationKind::Repetition`.
+  `harnx_core::loop_guard::parse_repetition_terminal`. To classify any failed
+  turn, call `harnx_runtime::parse_worker_terminal`, which tries timeout,
+  budget, compaction-limit and repetition markers in that order. The sub-agent
+  tool and the CLI one-shot turn a repetition stop into
+  `TerminationKind::Repetition`.
 - `loop_detection.tool_calls` (global or agent front matter) and
   `HARNX_LOOP_DETECTION=0` turn it off. The variable sets all three global
   values, `tool_calls`, `output` and `repeated_results`, and an agent's front
@@ -442,6 +443,30 @@ A summary is the only place a tool result survives compaction, so `render_tool_o
 To recognize a compaction loop, read the stored summaries (`harnx dump session`): a loop's summaries name files without what they say. `--check-loop-detection` undercounts one, because most re-reads are whole files under `RESULT_REPEAT_MIN_BYTES`. A clearer measure is the share of each compaction cycle's result bytes whose content an earlier cycle already returned: 55 to 80% in looping sessions, near 0% in healthy ones.
 
 Compaction trace rendering is separate from live summarizer media handling. Capture settings must not change summarizer prompts; apply named tool exclusions to the trace copy before flattening. See [tracing](tracing.md).
+
+### Compaction limit (`max_compactions_without_input`)
+
+User-facing behavior is in [Compaction limit](../configuration/behavior.md#compaction-limit). This section covers the mechanism.
+
+**Count.** `Session::compactions_since_prompt` adds one each time a compaction's `Compress` marker is appended, for every compaction kind (threshold, overflow recovery, `CompactRequest`, post-turn maintenance, agent self-compaction). It resets when new outside input reaches the model. Replay rebuilds it (`config/session/replay.rs::ReplayState::count_compactions_since_prompt`), in log order and before row ordering:
+
+- a first-seen executable user prompt with an id sets it to 0;
+- `Compress` adds one;
+- `Clear` sets it to 0 and forgets the seen ids;
+- a prompt id seen before doesn't reset it, because `CompactionLog::append` re-logs kept prompts with their original ids;
+- a prompt without an id doesn't reset it, because legacy and re-logged rows carry none.
+
+**Turn-resume ids.** A stop-hook or pending-context resume logs a user row for its new round. The live count doesn't reset there, so replay mustn't either, or a crash would grant a fresh allowance. `agent_loop/compaction_limit.rs::resume_input` sets `Input::turn_resume`, and `append_user_turn_message` (`config/session/input_append.rs`) then logs the row with the id `turn-resume-v1-<uuid>` (`harnx_core::runtime_note::{TURN_RESUME_ID_PREFIX, new_turn_resume_message_id, is_turn_resume_message_id}`). Replay skips the reset for that prefix. The prefix is deliberately not in `is_runtime_context_id` or `is_reserved_message_id`, so every other consumer still sees an executable prompt. A client that forges the prefix can only stop a replay reset, which makes the rebuilt count higher than the live one. `clear_persisted_round_context` clears `turn_resume`, so later rounds don't inherit it.
+
+**Delivery rounds.** `Input::outside_input` says whether a round delivers new outside input: `None` infers it from the input's shape (a fresh local prompt, folded steering with durable ids, or injected local text), `Some(true)` marks a worker turn derived from newly admitted messages (`nats_worker/daemon_turn_input.rs`), and `Some(false)` marks tool rounds, approval continuations and hook resumes (`compaction_limit::continuation`). Delivery rounds skip all three checks, but compactions inside them still count. Folded steering resets the live count at the start of the round (`begin_round`), because the worker logged those rows before this round's preflight could append a `Compress`. Injected local text and a fresh local prompt are logged only after preflight, so the reset happens where their row is appended (`restart_compaction_count_at_logged_prompt` in `config/session/input_append.rs`, same rule as replay). A preflight compaction in that round counts toward the earlier input, live and in replay alike. A worker delivery round doesn't reset the count in memory. Replay at activation restarts the count at the new prompt, but compactions logged after that prompt (for example, ones a previous turn ran while the prompt waited in the queue) still count, so the restored count can be above 0; the delivery round's exemption is what lets that prompt reach the model.
+
+**Check points.** `compaction_limit::enforce` runs (1) in `begin_round`, from `prepare_round_input`, before preflight compaction can call the summarizer, (2) in `pre_model_call_boundary_passes`, before each model call, and (3) in `agent_loop/overflow.rs::recover`, after the forced compaction and before the retry. It stops when the count reaches the limit (`Config::compaction_limit_for`: agent value, else global, `0` means off).
+
+**Unfolded input.** Worker turns set `AgentLoopContext::pending_input_probe` (`nats_worker/agent_loop`), which reads the durable log for admitted input the turn hasn't folded. When it reports some, `enforce` lets the call through. The next round folds the input and resets the count. The probe uses the same fold as mid-turn steering (`fold_new_user_messages_since` in `nats_worker/agent_loop/selected_input.rs`), which skips the turn's own resume row: a `turn-resume-v1-` id on a row with a fence token, which only the worker's fenced append writes. Without that, a stop-hook or pending-context resume round would look like it had input waiting and skip the stop. An unfenced client row with the same prefix still counts as input. If the probe can't read the log, it reports no pending input and the turn stops. Local modes set no probe, because they fold pending input at the start of the next round.
+
+**Stop.** `terminated_result::compaction_limit_error` returns an `anyhow` error whose text ends with `harnx:compaction_limit {"limit":N,"compactions":M}`. `parse_compaction_limit_terminal` finds the marker with `rfind`, so it survives context wrapping such as the one `overflow::call` adds. `parse_worker_terminal` (`terminated_result/worker_terminal.rs`) maps it to `TerminationKind::CompactionLimit`, serialized as `compaction_limit`. `synthesize_terminated_result` builds the result, and the CLI (`oneshot_nats.rs`) and the sync child path (`subagent_toolset/termination.rs`) map it to exit code 2 and `Done` progress. Asynchronous `session_send`/`session_wait` doesn't go through that parse, so it reports the raw error text as `failure`.
+
+**Known edges.** A crash before any response of a turn can grant at most one extra delivery round, and a test pins that bound. Tests (`agent_loop/tests/compaction_limit_tests.rs`, `tests/it/nats_worker/compaction_limit.rs`) use synthesized crashed logs.
 
 ### Context overflow recovery
 

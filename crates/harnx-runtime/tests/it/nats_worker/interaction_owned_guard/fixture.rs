@@ -158,6 +158,7 @@ impl Fixture {
             after_seq_observer: None,
             session_metadata: Some(&self.metadata),
             on_tool_round: None,
+            pending_input_probe: None,
             working_dir: None,
         })
         .await

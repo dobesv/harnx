@@ -112,6 +112,7 @@ async fn nats_sync_synthetic_overflow_preserves_termination_without_false_histor
         TerminationKind::Timeout,
         TerminationKind::BudgetExceeded,
         TerminationKind::Repetition,
+        TerminationKind::CompactionLimit,
     ] {
         let mut finished = completed(None, None);
         let sink = InvocationBufferingSink::new(Arc::new(NullSink));
@@ -122,6 +123,12 @@ async fn nats_sync_synthetic_overflow_preserves_termination_without_false_histor
                 budget: (kind == TerminationKind::BudgetExceeded).then_some(20),
                 repetition: (kind == TerminationKind::Repetition)
                     .then(|| harnx_core::loop_guard::RepetitionTerminal::tool_calls("fs_read", 4)),
+                compaction_limit: (kind == TerminationKind::CompactionLimit).then_some(
+                    crate::CompactionLimitTerminal {
+                        limit: 2,
+                        compactions: 2,
+                    },
+                ),
             },
             "child",
             &finished.progress,

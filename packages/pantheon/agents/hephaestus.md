@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-neon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
+max_compactions_without_input: 10
 compact_notice_tokens: 180000
 compress_threshold: 600000
 use_tools:

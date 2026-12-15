@@ -5,6 +5,11 @@ stream: true
 # ---- behavior ----
 keybindings: emacs
 
+# Stop a turn after this many compactions with no new user input (default: no
+# limit). Agents can set their own value in front matter; 0 turns it off.
+# Also HARNX_MAX_COMPACTIONS_WITHOUT_INPUT. See docs/configuration/behavior.md.
+# max_compactions_without_input: 8
+
 # ---- session titles ----
 # Auto-generate a short, human-readable title for each session using an LLM.
 # Titles appear in session listings and set the terminal / browser tab title.

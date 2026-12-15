@@ -522,5 +522,6 @@ fn model_context(
         surface_notes: None,
         working_dir: None,
         tool_loop_guard: Default::default(),
+        pending_input_probe: None,
     }
 }

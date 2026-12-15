@@ -7,6 +7,7 @@ model_fallbacks:
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-researcher
 compact_notice_tokens: 180000
+max_compactions_without_input: 5
 compress_threshold: 800000
 use_tools:
 - bash_exec

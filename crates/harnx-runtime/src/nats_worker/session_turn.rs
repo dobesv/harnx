@@ -1,7 +1,7 @@
 //! Turn-local state. No session dispatcher, active-map or lease-release authority.
 use super::agent_loop::{
-    build_mid_turn_injection_callback, has_orphan_tool_calls, run_agent_loop_with_nats_outcome,
-    NatsAgentLoopOutcome, RunAgentLoopArgs,
+    build_mid_turn_injection_callback, build_pending_input_probe, has_orphan_tool_calls,
+    run_agent_loop_with_nats_outcome, NatsAgentLoopOutcome, RunAgentLoopArgs,
 };
 use super::backend::NatsSessionLogBackend;
 use super::control::AppliedHitlDecision;
@@ -398,11 +398,12 @@ impl SessionTurn {
         }
     }
 
-    async fn run_agent_turn(
+    /// The durable tool-round callback (mid-turn steering fold plus
+    /// attachment sync) and the pending-input probe for one worker turn.
+    fn turn_callbacks(
         &self,
-        input: Input,
         turn_cursor: Arc<AtomicU64>,
-    ) -> Result<NatsAgentLoopOutcome> {
+    ) -> Result<(crate::OnToolRoundFn, crate::agent_loop::PendingInputProbeFn)> {
         let invocation_id = self
             .per_session
             .read()
@@ -413,6 +414,8 @@ impl SessionTurn {
             .as_str()
             .to_owned();
         let in_flight = self.in_flight_for_turn(turn_cursor.load(Ordering::SeqCst));
+        let pending_input_probe =
+            build_pending_input_probe(self.backend.clone(), Arc::clone(&turn_cursor));
         let injection = build_mid_turn_injection_callback(
             self.backend.clone(),
             turn_cursor,
@@ -424,7 +427,18 @@ impl SessionTurn {
             config: self.per_session.clone(),
             replicas: self.worker.replicas,
         };
-        let on_tool_round = build_durable_tool_round_callback(injection, attachment_sync);
+        Ok((
+            build_durable_tool_round_callback(injection, attachment_sync),
+            pending_input_probe,
+        ))
+    }
+
+    async fn run_agent_turn(
+        &self,
+        input: Input,
+        turn_cursor: Arc<AtomicU64>,
+    ) -> Result<NatsAgentLoopOutcome> {
+        let (on_tool_round, pending_input_probe) = self.turn_callbacks(turn_cursor)?;
         // Surface `note` actions push into the live loop's pending-context
         // queue only while a turn is running; between turns the next turn's
         // durable fold delivers them, so nothing is delivered twice.
@@ -448,6 +462,7 @@ impl SessionTurn {
                 after_seq_observer: None,
                 session_metadata: Some(&self.worker.session_metadata),
                 on_tool_round: Some(on_tool_round),
+                pending_input_probe: Some(pending_input_probe),
                 working_dir: None,
             }
             .with_lease(Arc::clone(&self.lease))

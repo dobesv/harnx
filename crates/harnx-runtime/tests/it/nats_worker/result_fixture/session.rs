@@ -97,6 +97,7 @@ impl ProviderSession {
                 after_seq_observer: None,
                 session_metadata: Some(&self.metadata),
                 on_tool_round,
+                pending_input_probe: None,
                 working_dir: None,
             }),
         )
