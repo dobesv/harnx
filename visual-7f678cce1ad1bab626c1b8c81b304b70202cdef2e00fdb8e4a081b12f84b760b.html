@@ -1,0 +1,31 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Waiter poll outcome flow (#3461 item 1, rev 3)</title>
+<style>body{font-family:system-ui,sans-serif;margin:24px;color:#1f2328}h1{font-size:18px}p,li{max-width:940px;font-size:14px}svg text{font-size:12px;font-family:system-ui,sans-serif}</style></head><body>
+<h1>wait-for-pr-stable.sh / wait-review-channel.sh: one loop iteration after #3461 item 1</h1>
+<p>Review poll = <code>url</code> (first) and <code>comments</code> calls through <code>harnx-review-client.py</code>. The <code>_deadline</code> supervisor (<code>run_deadline</code>) stays the only deadline owner: it kills the process group, wherever the loop is, and prints the existing <code>PR_PENDING / reason=max_wait_exceeded / state=pending</code>, exit 2.</p>
+<svg width="980" height="600" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L9,3 L0,6 z" fill="#57606a"/></marker></defs>
+<g stroke="#57606a" fill="none" stroke-width="1.5" marker-end="url(#a)">
+<line x1="490" y1="60" x2="490" y2="88"/>
+<line x1="390" y1="118" x2="150" y2="180"/>
+<line x1="490" y1="148" x2="490" y2="180"/>
+<line x1="590" y1="118" x2="830" y2="180"/>
+<line x1="490" y1="240" x2="490" y2="272"/>
+<line x1="590" y1="302" x2="760" y2="302"/>
+<line x1="490" y1="332" x2="490" y2="380"/>
+<line x1="830" y1="240" x2="580" y2="390"/>
+<line x1="150" y1="240" x2="150" y2="380"/>
+<line x1="490" y1="440" x2="490" y2="480"/>
+<line x1="150" y1="440" x2="250" y2="510"/>
+</g>
+<rect x="390" y="20" width="200" height="40" rx="6" fill="#ddf4ff" stroke="#0969da"/><text x="490" y="45" text-anchor="middle">Review poll result</text>
+<polygon points="490,88 610,118 490,148 370,118" fill="#fff8c5" stroke="#9a6700"/><text x="490" y="122" text-anchor="middle">classify</text>
+<rect x="30" y="180" width="240" height="60" rx="6" fill="#dafbe1" stroke="#1a7f37"/><text x="150" y="202" text-anchor="middle">success (healthy)</text><text x="150" y="220" text-anchor="middle">comments success resets review_errors</text><text x="150" y="234" text-anchor="middle">(url success alone does not)</text>
+<rect x="370" y="180" width="240" height="60" rx="6" fill="#ffebe9" stroke="#cf222e"/><text x="490" y="200" text-anchor="middle">ordinary failure, or 429 with</text><text x="490" y="216" text-anchor="middle">missing / malformed / &gt;u64 hint</text><text x="490" y="232" text-anchor="middle">review_errors++ , unhealthy</text>
+<rect x="700" y="180" width="260" height="60" rx="6" fill="#fbefff" stroke="#8250df"/><text x="830" y="200" text-anchor="middle">429 github_rate_limited, valid u64 hint</text><text x="830" y="216" text-anchor="middle">counter untouched, unhealthy, hint pending</text><text x="830" y="232" text-anchor="middle">"Review channel throttled, retrying in Ns"</text>
+<polygon points="490,272 590,302 490,332 390,302" fill="#fff8c5" stroke="#9a6700"/><text x="490" y="306" text-anchor="middle">errors &gt;= 3 ?</text>
+<rect x="760" y="280" width="200" height="45" rx="6" fill="#ffebe9" stroke="#cf222e"/><text x="860" y="298" text-anchor="middle">REVIEW_CHANNEL_UNAVAILABLE</text><text x="860" y="314" text-anchor="middle">exit 1 (unchanged)</text>
+<rect x="340" y="380" width="300" height="60" rx="6" fill="#fff" stroke="#57606a"/><text x="490" y="400" text-anchor="middle">gh pr view / checks run as today;</text><text x="490" y="416" text-anchor="middle">unhealthy gate: CLOSED/MERGED NOT reported</text><text x="490" y="432" text-anchor="middle">(outage cannot become terminal result)</text>
+<rect x="30" y="380" width="240" height="60" rx="6" fill="#fff" stroke="#57606a"/><text x="150" y="402" text-anchor="middle">healthy: gh state checks,</text><text x="150" y="420" text-anchor="middle">terminal CLOSED/MERGED as today</text>
+<rect x="250" y="480" width="480" height="80" rx="6" fill="#fbefff" stroke="#8250df"/><text x="490" y="500" text-anchor="middle">main-shell sleep_until_next_poll (single sleep per iteration):</text><text x="490" y="516" text-anchor="middle">hint pending: Python helper waits &gt;= max(poll_seconds, hint) in chunks, clears hint</text><text x="490" y="532" text-anchor="middle">otherwise: sleep poll_seconds. review_github_target retry never consumes the hint.</text><text x="490" y="548" text-anchor="middle">deadline during wait: _deadline kills group, no further poll</text>
+</svg>
+</body></html>
