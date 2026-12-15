@@ -47,7 +47,8 @@ async fn recover(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
     // The note measured the request that overflowed; sent again it would
     // report the pre-compaction size. The next round measures afresh.
     input.context_size_note = None;
-    enforce_token_budget(ctx)
+    enforce_token_budget(ctx)?;
+    super::compaction_limit::enforce(ctx, input).await
 }
 
 struct PreparedInput {

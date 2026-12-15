@@ -48,6 +48,20 @@ repeating the same text, the one-shot run reports it like a budget stop: the
 synthesized explanation on `stdout`, one JSON line on `stderr` with `kind` set
 to `"repetition"`, and exit code **2**.
 
+An agent that keeps compacting its context without new input is stopped the
+same way when it reaches `max_compactions_without_input` (see
+[Compaction limit](../configuration/behavior.md#compaction-limit)). The
+one-shot run prints the synthesized explanation on `stdout`, one JSON line on
+`stderr` with `kind` set to `"compaction_limit"`, and exits with code **2**.
+The session keeps its saved summary. Pass the `session_id` from the JSON line
+with the same `--agent` and a new prompt to continue. The new prompt resets the
+count. The JSON line has the common fields only, and `retry_hint` names the
+limit and the number of compactions:
+
+```json
+{"kind":"compaction_limit","session_id":"01948a3f-7b1c-7123-8901-abcdef123456","usage":{"input_uncached":120,"cache_write":0,"output":45,"budgeted":165},"thinking_excerpt":null,"retry_hint":"The agent paused after 5 compactions without new input (limit 5). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."}
+```
+
 ### Stderr JSON Interface
 
 The single stderr JSON line provides a stable, machine-readable contract for downstream scripts and tooling:
@@ -63,8 +77,8 @@ A repetition stop adds `source` after `retry_hint`, and for repeated tool calls 
 ```
 
 Field reference:
-- `kind`: `"timeout"`, `"budget_exceeded"` or `"repetition"`.
-- `session_id`: Session ID of the cancelled turn. Pass this ID together with the same explicit `--agent` on a subsequent prompt command to retry in the same session.
+- `kind`: `"timeout"`, `"budget_exceeded"`, `"repetition"` or `"compaction_limit"`.
+- `session_id`: Session ID of the cancelled turn. Pass this ID together with the same explicit `--agent` on a subsequent prompt command to retry in the same session. After a `"compaction_limit"` stop the new prompt continues from the saved summary.
 - `usage`: Object containing token metrics for the cancelled turn:
   - `input_uncached`: Uncached input tokens.
   - `cache_write`: Tokens written to prompt cache.

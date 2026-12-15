@@ -141,6 +141,7 @@ fn context(config: GlobalConfig, instance_id: ServerScope, model: AgentCallFn) -
         surface_notes: None,
         working_dir: None,
         tool_loop_guard: Default::default(),
+        pending_input_probe: None,
     }
 }
 

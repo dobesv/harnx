@@ -19,6 +19,7 @@ use_tools:                       # Which MCP tools to allow
 description: ""                  # Short description of the agent
 version: ""                      # Agent version string
 compaction_agent: example-compaction-agent  # Agent to use for context compression (uses its model/system prompt)
+max_compactions_without_input: 5  # Stop a turn after this many compactions with no new user input (unset or 0 = no limit)
 instructions: null               # Override the instructions below
 
 variables:                       # Agent variables (prompted on first use)

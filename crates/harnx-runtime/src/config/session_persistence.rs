@@ -106,9 +106,29 @@ impl SessionAppendSink for MemorySessionLogSink {
 
 #[cfg(test)]
 pub(crate) fn attach_memory_log(session: &mut Session) {
-    session.runtime = Some(Arc::new(
-        Arc::new(MemorySessionLogSink::default()) as Arc<dyn SessionAppendSink>
-    ));
+    attach_shared_memory_log(session);
+}
+
+/// Attach a memory log and return it, so a test can replay what was logged.
+#[cfg(test)]
+pub(crate) fn attach_shared_memory_log(session: &mut Session) -> Arc<MemorySessionLogSink> {
+    let sink = Arc::new(MemorySessionLogSink::default());
+    session.runtime = Some(Arc::new(sink.clone() as Arc<dyn SessionAppendSink>));
+    sink
+}
+
+#[cfg(test)]
+impl MemorySessionLogSink {
+    /// Every logged entry with its sequence number, oldest first.
+    pub(crate) fn entries(&self) -> Vec<(usize, SessionLogEntry)> {
+        let entries = self.entries.lock().expect("memory session log poisoned");
+        entries
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, e)| (i + 1, e))
+            .collect()
+    }
 }
 
 /// Expects the outer `Arc<dyn Any>` to wrap `Arc<dyn SessionAppendSink>`;

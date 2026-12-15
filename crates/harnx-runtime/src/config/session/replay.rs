@@ -192,6 +192,9 @@ struct ReplayState<'a> {
     session: Session,
     name: &'a str,
     ordering: ordering::Ordering<(usize, SessionLogEntry)>,
+    /// Prompt ids seen since the last `Clear`; a re-logged copy of a kept
+    /// prompt reuses its id and must not reset `compactions_since_prompt`.
+    seen_prompt_ids: std::collections::HashSet<String>,
 }
 
 impl<'a> ReplayState<'a> {
@@ -201,6 +204,7 @@ impl<'a> ReplayState<'a> {
             session,
             name,
             ordering,
+            seen_prompt_ids: std::collections::HashSet::new(),
         }
     }
 
@@ -210,9 +214,39 @@ impl<'a> ReplayState<'a> {
         entry: SessionLogEntry,
         allow_legacy: bool,
     ) -> Result<()> {
+        self.count_compactions_since_prompt(&entry);
         let kind = assembly::classify(&entry, self.name, allow_legacy)?;
         let actions = self.ordering.accept_row((seq, entry), kind);
         Self::apply_actions(&mut self.session, self.name, actions)
+    }
+
+    /// Counts in log order, before row ordering: a first-seen executable
+    /// prompt with an id resets the count, `Compress` adds one, `Clear` resets
+    /// the count and the seen ids. ID-less prompts never reset it, because
+    /// re-logged copies and legacy rows carry no id, and neither do the rows
+    /// a stop-hook or pending-context resume logs (turn-resume ids), because
+    /// the live count doesn't reset there either.
+    fn count_compactions_since_prompt(&mut self, entry: &SessionLogEntry) {
+        match entry {
+            SessionLogEntry::Message {
+                id: Some(id),
+                role,
+                content,
+                ..
+            } if harnx_core::runtime_note::is_executable_user_prompt(Some(id), role, content)
+                && !harnx_core::runtime_note::is_turn_resume_message_id(id) =>
+            {
+                if self.seen_prompt_ids.insert(id.clone()) {
+                    self.session.compactions_since_prompt = 0;
+                }
+            }
+            SessionLogEntry::Compress { .. } => self.session.compactions_since_prompt += 1,
+            SessionLogEntry::Clear => {
+                self.session.compactions_since_prompt = 0;
+                self.seen_prompt_ids.clear();
+            }
+            _ => {}
+        }
     }
 
     fn apply_actions(

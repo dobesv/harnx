@@ -1,5 +1,5 @@
 //! Reserved for config/mod.rs cluster extraction (code health). Currently unused.
-use super::{update_rag, Agent, Config, GlobalConfig, Session};
+use super::{update_rag, Agent, AgentConfig, Config, GlobalConfig, Session};
 use crate::client::ModelType;
 use crate::nats_session_metadata::SessionOverrideUpdate;
 use anyhow::{anyhow, bail, Context, Result};
@@ -450,6 +450,16 @@ impl Config {
             .as_ref()
             .and_then(|agent| agent.compress_threshold())
             .unwrap_or(self.compress_threshold)
+    }
+
+    /// The compaction limit for a turn run by `agent`: its own
+    /// `max_compactions_without_input`, else the global one. `None` when the
+    /// resolved value is `0` (no limit).
+    pub fn compaction_limit_for(&self, agent: &AgentConfig) -> Option<u64> {
+        let limit = agent
+            .max_compactions_without_input()
+            .unwrap_or(self.max_compactions_without_input);
+        (limit > 0).then_some(limit as u64)
     }
 
     pub fn set_compress_threshold(&mut self, value: Option<usize>) {
@@ -932,5 +942,35 @@ mod bash_tools_command_tests {
             error.to_string().contains("no active session or agent"),
             "unexpected error: {error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod compaction_limit_tests {
+    use super::*;
+
+    fn agent(front_matter: &str) -> AgentConfig {
+        AgentConfig::from_markdown("a", &format!("---\n{front_matter}---\nhi\n")).unwrap()
+    }
+
+    #[test]
+    fn agent_limit_overrides_global_and_zero_means_off() {
+        let mut config = Config::default();
+        let unset = agent("description: x\n");
+        assert_eq!(config.compaction_limit_for(&unset), None);
+
+        config.max_compactions_without_input = 8;
+        assert_eq!(config.compaction_limit_for(&unset), Some(8));
+        assert_eq!(
+            config.compaction_limit_for(&agent("max_compactions_without_input: 3\n")),
+            Some(3)
+        );
+        assert_eq!(
+            config.compaction_limit_for(&agent("max_compactions_without_input: 0\n")),
+            None
+        );
+
+        config.max_compactions_without_input = 0;
+        assert_eq!(config.compaction_limit_for(&unset), None);
     }
 }

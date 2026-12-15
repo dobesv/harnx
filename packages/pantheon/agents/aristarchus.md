@@ -7,6 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-hydrogen
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-reviewer
+max_compactions_without_input: 5
 compress_threshold: 200000
 use_tools:
   - aeacus_session_prompt

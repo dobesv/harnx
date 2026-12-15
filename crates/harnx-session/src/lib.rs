@@ -46,6 +46,7 @@ pub fn build_context(
         surface_notes: None,
         working_dir,
         tool_loop_guard: Default::default(),
+        pending_input_probe: None,
     }
 }
 

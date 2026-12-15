@@ -264,6 +264,7 @@ mod durable_tests {
             thinking_excerpt: None,
             budget: None,
             repetition: None,
+            compaction_limit: None,
         });
         assert_eq!(result.termination.thinking_excerpt, None);
         assert!(result.response.contains(&reference));

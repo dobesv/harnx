@@ -97,6 +97,19 @@ async fn agent_compact_notice_tokens_is_a_known_key() {
 }
 
 #[tokio::test]
+async fn max_compactions_without_input_is_a_known_key() {
+    let report = check_holding(&[
+        ("config.yaml", "max_compactions_without_input: 8\n"),
+        (
+            "agents/a.md",
+            "---\ndescription: helper\nmax_compactions_without_input: 5\n---\nYou help.\n",
+        ),
+    ])
+    .await;
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[tokio::test]
 async fn agent_front_matter_parse_error_line_counts_from_the_file_start() {
     assert_parse_error_at(
         &[(

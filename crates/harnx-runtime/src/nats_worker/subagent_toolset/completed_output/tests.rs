@@ -56,7 +56,12 @@ fn response_only_fitting_preserves_metadata_and_reserves_history_guidance() {
 
 #[test]
 fn synthetic_text_is_bounded_without_claiming_exact_history_recovery() {
-    for kind in ["timeout", "budget_exceeded", "repetition"] {
+    for kind in [
+        "timeout",
+        "budget_exceeded",
+        "repetition",
+        "compaction_limit",
+    ] {
         let mut original = completed(&"synthetic😀\"".repeat(30_000));
         original["termination"] = json!({"kind": kind, "retry_hint": "Do not retry unchanged"});
         let result = fit(original.clone(), true).unwrap();

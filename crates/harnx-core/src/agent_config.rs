@@ -221,6 +221,8 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_notice_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_compactions_without_input: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -331,6 +333,7 @@ impl AgentConfig {
             middleware: frontmatter.middleware,
             compress_threshold: frontmatter.compress_threshold,
             compact_notice_tokens: frontmatter.compact_notice_tokens,
+            max_compactions_without_input: frontmatter.max_compactions_without_input,
             compaction_agent: frontmatter.compaction_agent,
             compaction_keep_recent_turns: frontmatter.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: frontmatter.compaction_keep_recent_tokens,
@@ -715,6 +718,13 @@ impl AgentConfig {
         self.compact_notice_tokens.filter(|tokens| *tokens > 0)
     }
 
+    /// This agent's `max_compactions_without_input`, as written. It overrides
+    /// the global value; `Some(0)` turns the limit off for this agent.
+    // qual:allow(dry, boilerplate) reason: "accessor mirrors the surrounding AgentConfig getter style; the field stays private so serialized front-matter cannot diverge from parsing"
+    pub fn max_compactions_without_input(&self) -> Option<usize> {
+        self.max_compactions_without_input
+    }
+
     pub fn title_agent(&self) -> Option<&str> {
         self.title_agent.as_deref()
     }
@@ -949,6 +959,8 @@ pub struct AgentFrontMatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_notice_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_compactions_without_input: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_keep_recent_turns: Option<usize>,
@@ -995,6 +1007,7 @@ impl AgentFrontMatter {
             middleware: config.middleware.clone(),
             compress_threshold: config.compress_threshold,
             compact_notice_tokens: config.compact_notice_tokens,
+            max_compactions_without_input: config.max_compactions_without_input,
             compaction_agent: config.compaction_agent.clone(),
             compaction_keep_recent_turns: config.compaction_keep_recent_turns,
             compaction_keep_recent_tokens: config.compaction_keep_recent_tokens,
@@ -1038,6 +1051,7 @@ impl AgentFrontMatter {
     fn compaction_is_empty(&self) -> bool {
         self.compress_threshold.is_none()
             && self.compact_notice_tokens.is_none()
+            && self.max_compactions_without_input.is_none()
             && self.compaction_agent.is_none()
             && self.compaction_keep_recent_turns.is_none()
             && self.compaction_keep_recent_tokens.is_none()
@@ -1204,6 +1218,26 @@ You are an agent.\n";
                 .unwrap();
         let reparsed = AgentConfig::from_markdown("only", &only.export().unwrap()).unwrap();
         assert_eq!(reparsed.compact_notice_tokens(), Some(5000));
+    }
+
+    #[test]
+    fn max_compactions_without_input_parses_and_round_trips() {
+        let agent = AgentConfig::from_markdown(
+            "bounded",
+            "---\nmodel: openai:gpt-4o\nmax_compactions_without_input: 10\n---\nhi\n",
+        )
+        .unwrap();
+        assert_eq!(agent.max_compactions_without_input(), Some(10));
+        let bare =
+            AgentConfig::from_markdown("plain", "---\nmodel: openai:gpt-4o\n---\nhi\n").unwrap();
+        assert_eq!(bare.max_compactions_without_input(), None);
+
+        // A front matter holding only this key must survive export.
+        let only =
+            AgentConfig::from_markdown("only", "---\nmax_compactions_without_input: 3\n---\nhi\n")
+                .unwrap();
+        let reparsed = AgentConfig::from_markdown("only", &only.export().unwrap()).unwrap();
+        assert_eq!(reparsed.max_compactions_without_input(), Some(3));
     }
 
     #[test]

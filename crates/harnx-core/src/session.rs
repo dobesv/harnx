@@ -500,6 +500,11 @@ pub struct Session {
     /// reloaded session gets the same number the live one had.
     #[serde(skip)]
     pub compaction_count: u64,
+    /// Compactions since the last outside input (a first-seen executable
+    /// user prompt). Replay rebuilds it from the log in log order; the
+    /// `max_compactions_without_input` limit compares against it.
+    #[serde(skip)]
+    pub compactions_since_prompt: u64,
 
     /// Archived messages, which can be a non-contiguous dropped set when
     /// compaction keeps a prompt plus a tail. Replay archives the whole old

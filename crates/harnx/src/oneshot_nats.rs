@@ -343,6 +343,31 @@ struct TerminationSpec {
     kind: TerminationKind,
     budget: Option<u64>,
     repetition: Option<harnx_core::loop_guard::RepetitionTerminal>,
+    compaction_limit: Option<harnx_runtime::CompactionLimitTerminal>,
+}
+
+impl TerminationSpec {
+    /// Synthesis inputs for this stop. The one place that forwards each
+    /// parsed detail, so a new termination kind can't be dropped here.
+    fn inputs<'a>(
+        self,
+        session_id: &'a str,
+        usage: &'a CompletionTokenUsage,
+        public_progress: Option<&'a harnx_runtime::PublicProgress>,
+        thinking_excerpt: Option<&'a str>,
+    ) -> TerminationInputs<'a> {
+        TerminationInputs {
+            timeout: self.timeout,
+            public_progress,
+            kind: self.kind,
+            session_id,
+            usage,
+            thinking_excerpt,
+            budget: self.budget,
+            repetition: self.repetition,
+            compaction_limit: self.compaction_limit,
+        }
+    }
 }
 
 fn termination_spec(result: Option<&NatsTurnResult>) -> Option<TerminationSpec> {
@@ -352,6 +377,7 @@ fn termination_spec(result: Option<&NatsTurnResult>) -> Option<TerminationSpec> 
             kind: TerminationKind::Timeout,
             budget: None,
             repetition: None,
+            compaction_limit: None,
         });
     };
     result
@@ -363,6 +389,7 @@ fn termination_spec(result: Option<&NatsTurnResult>) -> Option<TerminationSpec> 
             budget: terminal.budget(),
             repetition: terminal.repetition(),
             timeout: terminal.timeout(),
+            compaction_limit: terminal.compaction_limit(),
         })
 }
 
@@ -373,16 +400,13 @@ pub(crate) fn finish_turn(
     if let Some(termination) = termination_spec(result.as_ref()) {
         let thinking_tail = output.buffering_sink.thinking_tail();
         let usage = output.tracking_sink.observed_usage();
-        let synthesized = synthesize_terminated_result(TerminationInputs {
-            timeout: termination.timeout,
-            public_progress: Some(&output.buffering_sink.public_progress()),
-            kind: termination.kind,
-            session_id: output.session_id,
-            usage: &usage,
-            thinking_excerpt: Some(&thinking_tail),
-            budget: termination.budget,
-            repetition: termination.repetition,
-        });
+        let public_progress = output.buffering_sink.public_progress();
+        let synthesized = synthesize_terminated_result(termination.inputs(
+            output.session_id,
+            &usage,
+            Some(&public_progress),
+            Some(&thinking_tail),
+        ));
         emit_termination(&synthesized)?;
         return Err(InvocationLimitReached.into());
     }
@@ -417,6 +441,25 @@ fn print_final_response(result: &NatsTurnResult) {
 mod tests {
     use super::*;
     use harnx_core::event::AgentSource;
+
+    fn failed_turn(session_id: &str, error: String) -> NatsTurnResult {
+        NatsTurnResult {
+            response: None,
+            session_id: session_id.to_string(),
+            was_cancelled: false,
+            error: Some(error),
+            user_msg_seq: 1,
+            user_msg_id: "user-message".to_string(),
+        }
+    }
+
+    /// The CLI output for a parsed worker terminal.
+    fn spec_output(termination: TerminationSpec, session_id: &str) -> TerminationOutput {
+        let usage = sample_termination_usage();
+        let synthesized =
+            synthesize_terminated_result(termination.inputs(session_id, &usage, None, None));
+        termination_output(&synthesized).unwrap()
+    }
 
     fn sample_termination_usage() -> CompletionTokenUsage {
         CompletionTokenUsage {
@@ -464,6 +507,7 @@ mod tests {
                     kind: TerminationKind::Timeout,
                     budget: None,
                     repetition: None,
+                    compaction_limit: None,
                 })
             );
         }
@@ -505,6 +549,7 @@ mod tests {
             thinking_excerpt: Some("partial thought"),
             budget: None,
             repetition: None,
+            compaction_limit: None,
         });
 
         let output = termination_output(&synthesized).unwrap();
@@ -537,6 +582,7 @@ mod tests {
                 kind: TerminationKind::BudgetExceeded,
                 budget: Some(20),
                 repetition: None,
+                compaction_limit: None,
             }
         );
         let usage = sample_termination_usage();
@@ -549,6 +595,7 @@ mod tests {
             thinking_excerpt: None,
             budget: termination.budget,
             repetition: None,
+            compaction_limit: None,
         });
 
         let output = termination_output(&synthesized).unwrap();
@@ -567,34 +614,84 @@ mod tests {
         let stop = harnx_core::loop_guard::RepetitionStop(
             harnx_core::loop_guard::RepetitionTerminal::tool_calls("fs_read", 4),
         );
-        let turn = NatsTurnResult {
-            response: None,
-            session_id: "cli-loop-session".to_string(),
-            was_cancelled: false,
-            error: Some(stop.to_string()),
-            user_msg_seq: 1,
-            user_msg_id: "user-message".to_string(),
-        };
+        let turn = failed_turn("cli-loop-session", stop.to_string());
         let termination = termination_spec(Some(&turn)).expect("repetition termination");
         assert_eq!(termination.kind, TerminationKind::Repetition);
-        let usage = sample_termination_usage();
-        let synthesized = synthesize_terminated_result(TerminationInputs {
-            timeout: termination.timeout,
-            public_progress: None,
-            kind: termination.kind,
-            session_id: "cli-loop-session",
-            usage: &usage,
-            thinking_excerpt: None,
-            budget: termination.budget,
-            repetition: termination.repetition,
-        });
-        let output = termination_output(&synthesized).unwrap();
+        let output = spec_output(termination, "cli-loop-session");
         assert!(output
             .stdout
             .contains("kept repeating the same `fs_read` call"));
         let stderr_json: serde_json::Value = serde_json::from_str(output.stderr.trim()).unwrap();
         assert_eq!(stderr_json["kind"], "repetition");
         assert_eq!(stderr_json["tool"], "fs_read");
+    }
+
+    #[test]
+    fn parsed_compaction_limit_terminal_has_synthesized_stdout_single_json_stderr_line_and_exit_code_two(
+    ) {
+        // The worker records the error rendered with its context chain, as
+        // overflow recovery wraps it.
+        let error = format!(
+            "Context overflow: compaction was tried but failed (original error: x): {}",
+            harnx_runtime::compaction_limit_terminal_message(4, 4)
+        );
+        let turn = failed_turn("cli-compaction-session", error);
+        let termination = termination_spec(Some(&turn)).expect("compaction-limit termination");
+        assert_eq!(
+            termination,
+            TerminationSpec {
+                timeout: None,
+                kind: TerminationKind::CompactionLimit,
+                budget: None,
+                repetition: None,
+                compaction_limit: Some(harnx_runtime::CompactionLimitTerminal {
+                    limit: 4,
+                    compactions: 4,
+                }),
+            }
+        );
+        let output = spec_output(termination, "cli-compaction-session");
+        assert!(output
+            .stdout
+            .contains("paused after 4 compactions without new input (limit 4)"));
+        assert!(output
+            .stdout
+            .contains("Send another message to session id `cli-compaction-session`"));
+        assert_eq!(output.stderr.lines().count(), 1);
+        let stderr_json: serde_json::Value = serde_json::from_str(output.stderr.trim()).unwrap();
+        assert_eq!(stderr_json["kind"], "compaction_limit");
+        assert_eq!(stderr_json["session_id"], "cli-compaction-session");
+        // A parsed terminal makes finish_turn return InvocationLimitReached,
+        // which main maps to this exit code.
+        assert_eq!(INVOCATION_LIMIT_EXIT_CODE, 2);
+    }
+
+    /// `finish_turn` turns a compaction-limit error into the invocation-limit
+    /// outcome that main maps to exit code 2, not a generic failure.
+    #[test]
+    fn finish_turn_reports_a_compaction_limit_stop_as_the_invocation_limit() {
+        let buffering_sink =
+            harnx_runtime::InvocationBufferingSink::new(Arc::new(harnx_core::event::NullSink));
+        let tracking_sink = AssistantTextTrackingSink::new(Arc::new(harnx_core::event::NullSink));
+        let options =
+            InvocationOptions::new(harnx_core::abort::create_abort_signal(), false, None, None);
+        let turn = failed_turn(
+            "cli-compaction-session",
+            harnx_runtime::compaction_limit_terminal_message(3, 3),
+        );
+
+        let error = finish_turn(
+            Some(turn),
+            TurnOutput {
+                session_id: "cli-compaction-session",
+                buffering_sink: &buffering_sink,
+                tracking_sink: &tracking_sink,
+                options: &options,
+            },
+        )
+        .expect_err("a compaction-limit stop ends the invocation");
+
+        assert!(error.is::<InvocationLimitReached>(), "{error:#}");
     }
 
     fn usage_event(input: u64, output: u64, cached: u64, cache_write: u64) -> AgentEvent {

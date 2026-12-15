@@ -157,6 +157,7 @@ mod result_tests {
                 thinking_excerpt: None,
                 budget: None,
                 repetition: None,
+                compaction_limit: None,
             });
             let json = result.termination_json();
             assert_eq!(json["kind"], "timeout");
@@ -226,6 +227,7 @@ mod result_tests {
             thinking_excerpt: None,
             budget: None,
             repetition: None,
+            compaction_limit: None,
         });
         assert!(
             result

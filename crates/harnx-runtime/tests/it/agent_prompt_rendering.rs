@@ -1768,6 +1768,182 @@ fn compaction_prompts_ask_for_a_bounded_sources_section() {
     }
 }
 
+/// What every rendered compaction prompt must say about the "Progress check"
+/// section. The default prompt in `config/compaction.rs` has its own test for
+/// the same points.
+const PROGRESS_CHECK_PHRASES: [&str; 12] = [
+    "`## Progress check`",
+    "placed immediately before the \"Sources worth reloading\" section",
+    "address it to that agent in the second person (\"You should…\")",
+    "Compare the transcript with `<earlier_summary>`",
+    "Choose exactly one verdict",
+    "`progressing`: ",
+    "`stalled`: ",
+    "`looping`: ",
+    "Every verdict needs evidence from the transcript",
+    "choose `progressing`",
+    "Never invent failures or repetition",
+    "overriding earlier advice to stop",
+];
+
+/// Last words of the progress-check text. The sources section must come after them.
+const PROGRESS_CHECK_END: &str = "it doesn't end the task.";
+
+/// Rendered text of every compaction agent: Pantheon and coding agents through
+/// the production variable resolver (so the shared include is expanded), the
+/// example agent from its path.
+fn rendered_compaction_prompts(workspace_root: &Path) -> Vec<(String, String)> {
+    let mut prompts = Vec::new();
+    for package in PACKAGES {
+        let agents_dir = workspace_root.join("packages").join(package).join("agents");
+        let mut failures = Vec::new();
+        for stem in agent_stems(&agents_dir, &mut failures) {
+            if !stem.starts_with("compact-") {
+                continue;
+            }
+            let qualified_name = format!("{package}/{stem}");
+            let prompt = render_agent_prompt(&qualified_name, &[])
+                .unwrap_or_else(|error| panic!("failed to render {qualified_name}: {error}"));
+            prompts.push((qualified_name, prompt));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    let example = workspace_root.join("example_config/agents/example-compaction-agent.md");
+    let mut agent = load_with_qualified_name(&example, "example-compaction-agent")
+        .expect("load example compaction agent");
+    resolve_variables(&mut agent).expect("resolve example compaction agent variables");
+    let prompt = agent
+        .system_text()
+        .expect("render example compaction agent");
+    prompts.push(("example-compaction-agent".to_string(), prompt));
+    prompts
+}
+
+/// Every compaction prompt asks for the progress check, with all three
+/// verdicts, and places it before the sources section.
+#[test]
+fn compaction_prompts_contain_progress_check() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let prompts = rendered_compaction_prompts(&workspace_root);
+    assert!(
+        prompts.len() >= 10,
+        "expected at least 10 compaction prompts, got {}",
+        prompts.len()
+    );
+    for (name, prompt) in &prompts {
+        // Windows checkouts may render the markdown with CRLF line endings;
+        // normalize once so the heading and ordering checks see LF text.
+        let prompt = &prompt.replace("\r\n", "\n");
+        let missing: Vec<_> = PROGRESS_CHECK_PHRASES
+            .iter()
+            .filter(|phrase| !contains_prompt_text(prompt, phrase))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{name} is missing progress-check phrases: {missing:?}"
+        );
+        assert!(
+            !prompt.contains("{{"),
+            "{name} rendered with an unresolved placeholder"
+        );
+        assert_eq!(
+            prompt.matches("\n## Progress check\n").count(),
+            1,
+            "{name} should include the progress check exactly once"
+        );
+        let end = prompt
+            .find(PROGRESS_CHECK_END)
+            .unwrap_or_else(|| panic!("{name} lacks the end of the progress check text"));
+        let sources = prompt
+            .find("\"Sources worth reloading\" section of at most 15 entries")
+            .unwrap_or_else(|| panic!("{name} lacks the sources section"));
+        assert!(
+            end < sources,
+            "{name} must ask for the progress check before the sources section"
+        );
+    }
+}
+
+/// Agents that run long autonomous turns get a larger compaction allowance.
+const LONG_RUNNING_COMPACTION_AGENTS: [&str; 5] = [
+    "pantheon/iris",
+    "pantheon/hephaestus",
+    "pantheon/sisyphus",
+    "pantheon/atlas",
+    "coding/coder",
+];
+
+/// `max_compactions_without_input` for agents that don't run long turns.
+const DEFAULT_COMPACTION_LIMIT: usize = 5;
+const LONG_RUNNING_COMPACTION_LIMIT: usize = 10;
+
+/// Every shipped agent that compacts also sets `max_compactions_without_input`:
+/// 10 for the long-running agents, 5 for the rest. Self-compaction counts
+/// toward the limit, so an agent that can compact itself needs one even
+/// without a `compaction_agent`.
+#[test]
+fn shipped_agents_with_compaction_agent_set_compaction_limit() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let mut checked = Vec::new();
+    let mut failures = Vec::new();
+    for package in PACKAGES {
+        let agents_dir = workspace_root.join("packages").join(package).join("agents");
+        for stem in agent_stems(&agents_dir, &mut failures) {
+            let qualified_name = format!("{package}/{stem}");
+            let agent =
+                load_with_qualified_name(&agents_dir.join(format!("{stem}.md")), &qualified_name)
+                    .unwrap_or_else(|error| panic!("{qualified_name}: failed to load: {error}"));
+            check_compaction_limit(&qualified_name, &agent, &mut checked, &mut failures);
+        }
+    }
+    let example = workspace_root.join("example_config/agents/example-agent.md");
+    let agent = load_with_qualified_name(&example, "example-agent").expect("load example agent");
+    check_compaction_limit("example-agent", &agent, &mut checked, &mut failures);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // 35 Pantheon agents, `coder` and the example agent.
+    assert_eq!(
+        checked.len(),
+        37,
+        "agents that compact changed: {checked:?}"
+    );
+}
+
+fn check_compaction_limit(
+    qualified_name: &str,
+    agent: &harnx_runtime::config::Agent,
+    checked: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) {
+    let self_compacts = agent.compact_notice_tokens().is_some()
+        || agent
+            .use_tools()
+            .unwrap_or_default()
+            .iter()
+            .any(|tool| tool == "harnx_agent_session_compact");
+    if agent.compaction_agent().is_none() && !self_compacts {
+        return;
+    }
+    checked.push(qualified_name.to_string());
+    let expected = if LONG_RUNNING_COMPACTION_AGENTS.contains(&qualified_name) {
+        LONG_RUNNING_COMPACTION_LIMIT
+    } else {
+        DEFAULT_COMPACTION_LIMIT
+    };
+    match agent.max_compactions_without_input() {
+        Some(actual) if actual == expected => {}
+        actual => failures.push(format!(
+            "{qualified_name}: expected max_compactions_without_input {expected}, got {actual:?}"
+        )),
+    }
+}
+
 /// Agents that integrate the shared async-delegation policy. Every one of
 /// them must resolve the `{{async_delegation}}` include and select the
 /// send/wait/load tools for each of its delegation targets.

@@ -76,6 +76,32 @@ pub fn is_hook_context_message_id(id: &str) -> bool {
     id.starts_with(HOOK_CONTEXT_ID_PREFIX)
 }
 
+/// Prefix of the message id on the user row a stop-hook or pending-context
+/// resume logs for its new round. That row is a prompt in every other sense
+/// (it is executable and reaches the model), so the prefix is deliberately NOT a
+/// runtime-context or reserved id. It has two readers, both about the
+/// compaction count (`max_compactions_without_input`): the row resumes a turn
+/// rather than bringing outside input, so session replay must not restart the
+/// count there, and the NATS worker's fold of new input skips the row when it
+/// carries a fence token (the worker's own fenced append) so the running turn
+/// doesn't mistake it for input waiting behind it.
+///
+/// A client that submits a prompt under this prefix only stops replay from
+/// restarting the count at that prompt, so a rebuilt count can come out
+/// higher than live, never lower. Its row is unfenced, so the worker still
+/// treats it as a prompt.
+pub const TURN_RESUME_ID_PREFIX: &str = "turn-resume-v1-";
+
+/// Fresh identity for a turn-resume user row. Unique per row.
+pub fn new_turn_resume_message_id() -> String {
+    format!("{TURN_RESUME_ID_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+/// Whether a message id marks a turn-resume user row.
+pub fn is_turn_resume_message_id(id: &str) -> bool {
+    id.starts_with(TURN_RESUME_ID_PREFIX)
+}
+
 /// Whether a durable user row's id marks hook-added context rather than an
 /// executable prompt. Structured id only — see the module docs for why the
 /// text is not a signal.
@@ -271,6 +297,22 @@ mod tests {
         assert!(!is_reserved_message_id(&uuid::Uuid::new_v4().to_string()));
         // The human-readable note prefix in an id is not reserved by itself.
         assert!(!is_reserved_message_id(RUNTIME_NOTE_PREFIX.trim_end()));
+    }
+
+    #[test]
+    fn turn_resume_rows_stay_executable_prompts() {
+        let id = new_turn_resume_message_id();
+        assert!(is_turn_resume_message_id(&id));
+        assert!(!is_reserved_message_id(&id));
+        assert!(!is_runtime_context_id(Some(&id)));
+        assert!(is_executable_user_prompt(
+            Some(&id),
+            &crate::message::MessageRole::User,
+            &crate::message::MessageContent::Text("keep going".into()),
+        ));
+        assert!(!is_turn_resume_message_id(
+            &uuid::Uuid::new_v4().to_string()
+        ));
     }
 
     #[test]

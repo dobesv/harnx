@@ -432,6 +432,7 @@ async fn resume_aborts_when_tail_fence_exceeds_held_revision() -> Result<()> {
             after_seq_observer: None,
             session_metadata: None,
             on_tool_round: None,
+            pending_input_probe: None,
             working_dir: None,
         }
         .with_lease(lease),

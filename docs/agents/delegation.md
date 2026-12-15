@@ -203,7 +203,7 @@ synchronous result has no top-level `prompt_id`. Do not use
 `sub_agent_progress.invocation_id` as one. History contains the original child
 messages, including text outside the returned response prefix.
 
-Timeout, budget and repetition stops can synthesize response text. Its display
+Timeout, budget, repetition and compaction-limit stops can synthesize response text. Its display
 is bounded too, but that exact generated string is not promised in history;
 inspect the unchanged `termination` fields and the child's actual history.
 

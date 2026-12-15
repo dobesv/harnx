@@ -93,28 +93,8 @@ impl Config {
         if let Some(v) = read_env_value::<u64>(&get_env_name("cleanup_remote_sessions_days")) {
             self.cleanup_remote_sessions_days = v;
         }
-        if let Some(Some(v)) = read_env_value::<usize>(&get_env_name("compress_threshold")) {
-            self.compress_threshold = v;
-        }
-
-        if let Some(v) = read_env_value::<String>(&get_env_name("rag_embedding_model")) {
-            self.rag_embedding_model = v;
-        }
-        if let Some(v) = read_env_value::<String>(&get_env_name("rag_reranker_model")) {
-            self.rag_reranker_model = v;
-        }
-        if let Some(Some(v)) = read_env_value::<usize>(&get_env_name("rag_top_k")) {
-            self.rag_top_k = v;
-        }
-        if let Some(v) = read_env_value::<usize>(&get_env_name("rag_chunk_size")) {
-            self.rag_chunk_size = v;
-        }
-        if let Some(v) = read_env_value::<usize>(&get_env_name("rag_chunk_overlap")) {
-            self.rag_chunk_overlap = v;
-        }
-        if let Some(v) = read_env_value::<String>(&get_env_name("rag_template")) {
-            self.rag_template = v;
-        }
+        self.load_compaction_envs();
+        self.load_rag_envs();
 
         if let Ok(v) = env::var(get_env_name("document_loaders")) {
             if let Ok(v) = serde_json::from_str(&v) {
@@ -150,6 +130,38 @@ impl Config {
             self.sync_models_url = v;
         }
         self.data.validate().map_err(anyhow::Error::msg)
+    }
+
+    fn load_compaction_envs(&mut self) {
+        if let Some(Some(v)) = read_env_value::<usize>(&get_env_name("compress_threshold")) {
+            self.compress_threshold = v;
+        }
+        if let Some(Some(v)) =
+            read_env_value::<usize>(&get_env_name("max_compactions_without_input"))
+        {
+            self.max_compactions_without_input = v;
+        }
+    }
+
+    fn load_rag_envs(&mut self) {
+        if let Some(v) = read_env_value::<String>(&get_env_name("rag_embedding_model")) {
+            self.rag_embedding_model = v;
+        }
+        if let Some(v) = read_env_value::<String>(&get_env_name("rag_reranker_model")) {
+            self.rag_reranker_model = v;
+        }
+        if let Some(Some(v)) = read_env_value::<usize>(&get_env_name("rag_top_k")) {
+            self.rag_top_k = v;
+        }
+        if let Some(v) = read_env_value::<usize>(&get_env_name("rag_chunk_size")) {
+            self.rag_chunk_size = v;
+        }
+        if let Some(v) = read_env_value::<usize>(&get_env_name("rag_chunk_overlap")) {
+            self.rag_chunk_overlap = v;
+        }
+        if let Some(v) = read_env_value::<String>(&get_env_name("rag_template")) {
+            self.rag_template = v;
+        }
     }
 
     /// harnx-serve's listen address, public URL and identity sources, plus the
@@ -249,6 +261,17 @@ mod tests {
         config.load_envs(true).unwrap();
 
         assert_eq!(config.cleanup_remote_sessions_days, Some(7));
+    }
+
+    #[test]
+    fn load_envs_reads_max_compactions_without_input() {
+        let _lock = env_lock();
+        let _limit = EnvGuard::new("HARNX_MAX_COMPACTIONS_WITHOUT_INPUT", "6");
+
+        let mut config = Config::default();
+        config.load_envs(true).unwrap();
+
+        assert_eq!(config.max_compactions_without_input, 6);
     }
 
     #[test]

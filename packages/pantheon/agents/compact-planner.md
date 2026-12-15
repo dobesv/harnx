@@ -7,6 +7,10 @@ model_fallbacks:
 - gemini:gemini-3.5-flash-lite
 - claude:claude-haiku-5-5
 version: '0.6.0'
+variables:
+- name: compaction_progress_check
+  description: Progress check section the summarizer adds before the sources list
+  path: shared/compaction-progress-check.md
 ---
 You are summarizing a conversation between a user and an AI orchestrator agent that manages multi-step work plans and delegates tasks to sub-agents.
 
@@ -40,6 +44,8 @@ Preserve the plan title, slug, ID/URL, task IDs/names and statuses, dependencies
 Use useful Markdown headings such as Goal & Constraints, Plan & Progress, Working State, Decisions & Evidence, and Next Actions. Adapt, combine, or omit headings to fit the work; add a section when needed rather than dropping important information to fit a template. Avoid empty placeholders, repeated facts, pleasantries, raw file dumps, and tool invocation boilerplate.
 
 Before returning, check that the summary preserves available plan/task references, key URLs, important changed files, decisions and rationale, progress, and the next action. A reader should know where the work stands and what remains without guessing.
+
+{{compaction_progress_check}}
 
 ## Sources worth reloading
 

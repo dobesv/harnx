@@ -314,8 +314,12 @@ impl TurnWorker {
             .last_user
             .as_ref()
             .context("refusing to resume an in-flight tool round without an initiating user")?;
-        let input =
+        let mut input =
             crate::config::input::from_str(per_session, &last_user_msg.content.to_text(), None);
+        // Re-running an interrupted round brings no new input, so it gets no
+        // fresh allowance under `max_compactions_without_input`; messages
+        // queued behind the orphan call do count as delivered here.
+        input.outside_input = Some(!state.next_turn_messages.is_empty());
         // Replay includes user messages queued behind the orphan tool call in
         // the model history. The completion boundary must therefore cover the
         // latest of those messages, not merely the initiating user.
@@ -345,6 +349,10 @@ impl TurnWorker {
             .collect::<Vec<_>>()
             .join("\n");
         let mut input = crate::config::input::from_str(per_session, &folded, None);
+        // Queued messages are new outside input: this turn's first round is
+        // exempt from the compaction limit even when replay already counted
+        // compactions logged after them.
+        input.outside_input = Some(!next_turn_messages.is_empty());
         input.durable_user_messages = next_turn_messages;
         (input, seed_cursor)
     }

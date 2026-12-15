@@ -27,6 +27,8 @@ pub use super::session_persistence::{
 use super::session_persistence::{
     append_event_seq, append_event_status, require_authoritative_appends, AppendStatus,
 };
+#[cfg(test)]
+pub(crate) use super::session_persistence::{attach_shared_memory_log, MemorySessionLogSink};
 pub use super::session_tool_results::add_tool_results;
 pub(crate) use super::session_tool_results::{prepare_tool_results, prepare_tool_results_in_place};
 use super::*;
@@ -175,6 +177,7 @@ pub fn compress(session: &mut Session, prompt: String) {
     // marker is durable (or there is no log to disagree with).
     if marker.is_complete() || super::session_persistence::detached_sink(session).is_none() {
         session.compaction_count += 1;
+        session.compactions_since_prompt += 1;
     }
     session.update_tokens();
     if !marker.is_complete() {
@@ -324,6 +327,7 @@ impl AppendedCompaction {
         session.compaction_summary = Some(self.summary);
         if self.marker_durable {
             session.compaction_count += 1;
+            session.compactions_since_prompt += 1;
         }
         session.context_tokens = None;
         for (message, seq) in session.messages.iter_mut().zip(self.entry_seqs) {
@@ -546,6 +550,7 @@ fn clear_messages_in_memory(session: &mut Session) {
     // keep it around and build_messages would inject stale context.
     session.compaction_summary = None;
     session.compaction_count = 0;
+    session.compactions_since_prompt = 0;
     session.completion_usage = CompletionTokenUsage::default();
     session.update_tokens();
 }
@@ -2433,6 +2438,57 @@ replacements:
         }
     }
 
+    /// #319 (e, f, m): replay rebuilds `compactions_since_prompt`. A
+    /// re-logged copy of a kept prompt (same id) and an ID-less user row
+    /// leave the count alone; a new prompt id and `Clear` reset it.
+    #[test]
+    fn replay_counts_compactions_since_the_last_new_prompt() {
+        let prompt = |id: &str, text: &str| {
+            format!("---\ntype: message\nrole: user\nid: {id}\ncontent: {text}\n")
+        };
+        let compress = "---\ntype: compress\nprompt: summary\n";
+        let idless = "---\ntype: message\nrole: user\ncontent: folded without id\n";
+        let count = |log: String| super::load_from_log_for_test(&log).compactions_since_prompt;
+
+        let base = format!(
+            "{}{compress}{}{compress}",
+            prompt("p1", "go"),
+            prompt("p1", "go")
+        );
+        assert_eq!(
+            count(base.clone()),
+            2,
+            "the re-logged copy is not new input"
+        );
+        assert_eq!(
+            count(format!("{base}{idless}")),
+            2,
+            "ID-less rows never reset"
+        );
+        assert_eq!(
+            count(format!(
+                "{base}{}{compress}",
+                prompt("turn-resume-v1-abc", "stop hook says continue")
+            )),
+            3,
+            "a stop-hook or pending-context resume row is not new input"
+        );
+        assert_eq!(count(format!("{base}{}", prompt("p2", "next"))), 0);
+        assert_eq!(
+            count(format!("{base}{}{compress}", prompt("p2", "next"))),
+            1
+        );
+        assert_eq!(count(format!("{base}---\ntype: clear\n")), 0);
+        // After a clear the same id counts as new again.
+        assert_eq!(
+            count(format!(
+                "{base}---\ntype: clear\n{compress}{}",
+                prompt("p1", "go")
+            )),
+            0
+        );
+    }
+
     /// Replay counts `Compress` entries to rebuild the epoch, so a compaction
     /// whose marker never reached the log mustn't advance it in memory, even
     /// when the kept rows after it were appended.
@@ -2459,11 +2515,13 @@ replacements:
         let mut planned = rejecting();
         super::compress_keeping_recent(&mut planned, "SUMMARY".into(), 2);
         assert_eq!(planned.compaction_count, 0, "kept row appended, marker not");
+        assert_eq!(planned.compactions_since_prompt, 0);
         assert!(planned.dirty);
 
         let mut direct = rejecting();
         super::compress(&mut direct, "SUMMARY".into());
         assert_eq!(direct.compaction_count, 0);
+        assert_eq!(direct.compactions_since_prompt, 0);
         assert!(direct.dirty);
 
         // A durable marker, or no log at all, advances it.
@@ -2472,6 +2530,7 @@ replacements:
         super::compress_keeping_recent(&mut logged, "SUMMARY".into(), 2);
         super::compress(&mut logged, "SUMMARY 2".into());
         assert_eq!(logged.compaction_count, 2);
+        assert_eq!(logged.compactions_since_prompt, 2);
 
         let mut unlogged = new(&Config::default(), "no-log", None).unwrap();
         unlogged.messages = messages();
@@ -2512,6 +2571,7 @@ replacements:
         // Live `/empty`: the summary describes archived rows that are gone.
         let mut session = test_session();
         session.compaction_summary = Some("stale summary".to_string());
+        session.compactions_since_prompt = 3;
         session.messages = vec![Message::new(
             MessageRole::User,
             MessageContent::Text("live question".to_string()),
@@ -2519,6 +2579,8 @@ replacements:
         clear_messages_in_memory(&mut session);
         assert!(session.messages.is_empty());
         assert!(session.compaction_summary.is_none());
+        // Nothing is left to have compacted, so the count starts again.
+        assert_eq!(session.compactions_since_prompt, 0);
 
         // Replay of a persisted clear must do the same, or a reloaded session
         // would inject the stale summary into its next model request.
