@@ -8,7 +8,7 @@ model_fallbacks:
 - claude:claude-haiku-5-5
 - bedrock:us.openai.gpt-6-luna
 compaction_agent: compact-dev
-max_compactions_without_input: 5
+max_compactions_without_input: 20
 compress_threshold: 200000
 use_tools:
 - bash_exec

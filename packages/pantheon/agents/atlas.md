@@ -8,7 +8,7 @@ model_fallbacks:
 - bedrock:us.zai.glm-5.3
 compaction_agent: compact-planner
 compact_notice_tokens: 180000
-max_compactions_without_input: 10
+max_compactions_without_input: 50
 compress_threshold: 300000
 use_tools:
 - bash_exec

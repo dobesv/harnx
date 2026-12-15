@@ -1868,23 +1868,27 @@ fn compaction_prompts_contain_progress_check() {
     }
 }
 
-/// Agents that run long autonomous turns get a larger compaction allowance.
-const LONG_RUNNING_COMPACTION_AGENTS: [&str; 5] = [
+/// Orchestrators can run for many hours without new user input.
+const ORCHESTRATOR_COMPACTION_AGENTS: [&str; 3] =
+    ["pantheon/atlas", "pantheon/sisyphus", "pantheon/daedalus"];
+
+/// Implementers get a higher allowance for long autonomous turns.
+const LONG_RUNNING_COMPACTION_AGENTS: [&str; 4] = [
     "pantheon/iris",
     "pantheon/hephaestus",
-    "pantheon/sisyphus",
-    "pantheon/atlas",
+    "pantheon/plato",
     "coding/coder",
 ];
 
-/// `max_compactions_without_input` for agents that don't run long turns.
-const DEFAULT_COMPACTION_LIMIT: usize = 5;
-const LONG_RUNNING_COMPACTION_LIMIT: usize = 10;
+/// `max_compactions_without_input` for every other agent.
+const DEFAULT_COMPACTION_LIMIT: usize = 20;
+const LONG_RUNNING_COMPACTION_LIMIT: usize = 30;
+const ORCHESTRATOR_COMPACTION_LIMIT: usize = 50;
 
 /// Every shipped agent that compacts also sets `max_compactions_without_input`:
-/// 10 for the long-running agents, 5 for the rest. Self-compaction counts
-/// toward the limit, so an agent that can compact itself needs one even
-/// without a `compaction_agent`.
+/// 50 for orchestrators, 30 for long-running implementers, and 20 for the rest.
+/// Self-compaction counts toward the limit, so an agent that can compact itself
+/// needs one even without a `compaction_agent`.
 #[test]
 fn shipped_agents_with_compaction_agent_set_compaction_limit() {
     harnx_core::require_nextest();
@@ -1931,7 +1935,9 @@ fn check_compaction_limit(
         return;
     }
     checked.push(qualified_name.to_string());
-    let expected = if LONG_RUNNING_COMPACTION_AGENTS.contains(&qualified_name) {
+    let expected = if ORCHESTRATOR_COMPACTION_AGENTS.contains(&qualified_name) {
+        ORCHESTRATOR_COMPACTION_LIMIT
+    } else if LONG_RUNNING_COMPACTION_AGENTS.contains(&qualified_name) {
         LONG_RUNNING_COMPACTION_LIMIT
     } else {
         DEFAULT_COMPACTION_LIMIT

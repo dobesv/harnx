@@ -218,8 +218,9 @@ one in both directions, so `0` in an agent turns the limit off for it. An unset
 key or `0` means no limit. `HARNX_MAX_COMPACTIONS_WITHOUT_INPUT` sets the
 global value and takes precedence over `config.yaml`. Every shipped agent that
 compacts, through a `compaction_agent` or by compacting itself, sets a limit:
-`10` for `iris`, `hephaestus`, `sisyphus`, `atlas` and `coder`, and `5` for the
-rest.
+`50` for the orchestrators `atlas`, `sisyphus` and `daedalus`; `30` for the
+long-running implementers `iris`, `hephaestus`, `plato` and `coder`; and `20`
+for the rest.
 
 How the count works:
 

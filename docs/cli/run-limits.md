@@ -59,7 +59,7 @@ count. The JSON line has the common fields only, and `retry_hint` names the
 limit and the number of compactions:
 
 ```json
-{"kind":"compaction_limit","session_id":"01948a3f-7b1c-7123-8901-abcdef123456","usage":{"input_uncached":120,"cache_write":0,"output":45,"budgeted":165},"thinking_excerpt":null,"retry_hint":"The agent paused after 5 compactions without new input (limit 5). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."}
+{"kind":"compaction_limit","session_id":"01948a3f-7b1c-7123-8901-abcdef123456","usage":{"input_uncached":120,"cache_write":0,"output":45,"budgeted":165},"thinking_excerpt":null,"retry_hint":"The agent paused after 20 compactions without new input (limit 20). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."}
 ```
 
 ### Stderr JSON Interface
