@@ -2,7 +2,7 @@
 
 **Summary:** Issue #3488: harnx-review becomes a worker-managed NATS tool server (local no-login loopback mode, random port), per-server tool linger, reviews_link registration, submit→prompt delivery via NatsSession::enqueue_text, reviews_reply/resolve, per-repo App installations.
 
-## Overview
+## Summary
 Today, getting harnx-review feedback to an agent needs machine bearer keys with per-repo grants, and it only reaches agents that poll with `wait_for_pr_stable`. The GitHub App backend also handles one installation only. And running locally needs a separate `nats-server` plus GitHub OAuth setup.
 
 This plan implements issue #3488 with a different shape agreed with the user: **harnx-review becomes a NATS tool server**. Locally, harnx's worker spawns it like any other tool server (as with `harnx-plans-tools`). It joins the worker's NATS, serves the review web UI on a random loopback port without GitHub login, and hosts the review tools in-process. In the cloud it runs as one standalone deployment on an assigned port, with GitHub login as today.
@@ -72,7 +72,7 @@ Expected behavior:
 - **Two local harnx frontends.** Each runs its own instance on the same broker. A submit through either instance delivers to every registered session, using each session's recorded worker route.
 
 ### Repository Knowledge
-Sources: Metis, Pytheas, Oracle, and Librarian at `090bafb33` on `dobesv/harnx-review-deliver-submitted-reviews-into-harn`.
+Sources: reconnaissance at `090bafb33` on `dobesv/harnx-review-deliver-submitted-reviews-into-harn`.
 
 **Conventions**
 - Run tests with `cargo nextest run` / `cargo xtask test`, never `cargo test`.
@@ -97,59 +97,72 @@ Sources: Metis, Pytheas, Oracle, and Librarian at `090bafb33` on `dobesv/harnx-r
   - harnx-review never reads `HARNX_NATS_*`. NATS settings come only from `auth.json` (`auth/bootstrap.rs`).
 - *KV.* Review state is JetStream KV only: `harnx_review_documents`, `_viewed`, `_oauth_flows` and `_browser_sessions` (`reviews/store.rs`, `kv.rs`). Every instance asserts identical bucket policy at startup.
 - *Other instance behavior.* SSE uses per-connection ephemeral consumers. The hourly sweep uses revision-checked deletes, so it's safe with many instances. Nothing runs only on a leader.
-- *Submit path.* `ReviewStore::submit` (`reviews/mutation.rs`) returns `Result<ReviewVersion>`. Its `mutate` closure returns `Ok(false)` for an identical selection, but the bool is discarded. `ReviewStore::submitted` (`reviews/projection.rs`) gives `SubmittedReview`. Machine handlers in `reviews/api/machine.rs` cap responses at 64 KiB.
-- *Packaging.* Standalone binary built in `.github/workflows/release.yaml` (`worker` shard) and included in `docker/harnx.Dockerfile`.
+- *Submit path.*
+  - `ReviewStore::submit` (`reviews/mutation.rs`) returns `Result<ReviewVersion>`. Its `mutate` closure returns `Ok(false)` for an identical selection, but the bool is discarded.
+  - The browser handler is `reviews/api/browser.rs` `submit`.
+  - `ReviewStore::submitted` (`reviews/projection.rs`) gives `SubmittedReview { repo, head_sha, review_exists, ready, reviewers, comments, url, generation }`.
+  - The machine handlers in `reviews/api/machine.rs` call `open_review`, `reply_submitted` and `complete_submitted`, and responses are capped at 64 KiB.
+- *Packaging.* It's a standalone binary. The release archive is built in the `worker` shard of `.github/workflows/release.yaml`, and it's included in `docker/harnx.Dockerfile`. It depends only on `harnx-credentials` and `harnx-nats-common`.
 
-**GitHub credentials & Tool servers & Admission**
-- `Backend::App { installation_id }` (`github/credentials.rs`) with single cached token (`github.rs`); `GET /repositories/{id}/installation` works with App JWT (undocumented; `GET /repos/{owner}/{repo}/installation` is documented). Tokens last 1 h; refresh early and evict/retry on 401.
-- `ToolServerConfig` (`crates/harnx-runtime/src/config/tool_servers_split.rs`) and `ServerReconciler` (`nats_worker/server_reconciler.rs`) previously used a single worker-wide `tool_server_linger` (default 60 s).
-- `NatsSession::enqueue_text` (`nats_session.rs`) supports `.with_external_admission()`, `.with_admission_id(id)`, and `.with_steering_admission()`. Local workers consume `LOCAL_WORK_NOTIFY_V2` (`WorkerTargeted`), never `WORK_NOTIFY___local__` (`ClusterShared`). `SessionWatcher` + `on_user_message: terminate` already cancel waits on foreign user messages.
+**GitHub credentials**
+- `Backend::App { installation_id }` (`github/credentials.rs`).
+- A single cached token in `Github.installation` (`github.rs`).
+- Repo-agnostic `credential`, `with_credential` and `invalidate_credential`. Callers: `Github::request`, `comparison_merge_base`, `verified_commit` (`github/provenance.rs`) and `Cache::fetch` (`cache/fetch.rs`).
+- Id-only paths: `authorize_id_with_token` (`github/browser.rs`) and GraphQL `published_heads`.
+- `config.rs` ties `github_app_id` to the installation id with `requires_all`.
+- `GET /repositories/{id}/installation` (App JWT) works but is undocumented; `GET /repos/{owner}/{repo}/installation` is the documented form. An App JWT can't call `/repositories/{id}` or GraphQL. Tokens last 1 h; refresh 1–5 min early, evict and retry once on 401, and don't cache negative lookups.
+
+**Tool servers (harnx-runtime / harnx-toolset-server)**
+- *Config.* `ToolServerConfig` (`crates/harnx-runtime/src/config/tool_servers_split.rs`) has `command`, `args`, `env`, `enabled`, `description`, `hooks` and `middleware`.
+- *Spawning.* `spawn_tool_server` (`nats_worker/tool_supervisor.rs`) finds the binary, passes `HARNX_SERVER_SCOPE` and `HARNX_NATS_*`, sends child output to the worker log sink, and has a 15 s registration startup timeout.
+- *Lifetime.* `ServerReconciler` (`nats_worker/server_reconciler.rs`) tracks executing turns, tool reservations, and operator commands; `sweep()` stops idle servers after `tool_server_linger` (default 60 s). Crashed children aren't respawned.
+- *Discovery & hosting.* Local workers use a per-worker `ServerScope`; `harnx_toolset_server::serve_with_shutdown` hosts a `Toolset` in-process; `ToolInvocationContext` carries attested `invoking_session_id`, `invoking_session`, and `user_id`.
+- *Workers per frontend.* Each frontend has one `LocalWorkerSupervisor` with one `worker_id = "local-<uuid>"` (`LocalWorkerRoute::new`).
+
+**Admission (harnx-runtime)**
+- `NatsSession::enqueue_text` appends `SessionLogEntry::Message { role: User, fence_token: None, id }` and publishes an activation on `activation_route` (`WorkerTargeted` via `LOCAL_WORK_NOTIFY_V2` for local workers, `ClusterShared` for cluster workers; never `ClusterShared` on `__local__`).
+- `harnx_leases` key `sessions/{storage_key}/lock` holds `LeaseRecord { execution_id, worker_id, generation, acquired_at, holder }` during turns.
+- `SessionWatcher` and `on_user_message: terminate` already cancel waits on foreign user messages.
 
 ### Decisions and Design
 Flow diagram: [harnx-review as tool server: registration, submit and delivery](visual-18c7e8e851c0e767b573e3eb6781af39f2664f9a5a5ccf3e0358c6f529c32c20.html).
 
 **User decisions**
 - **D-U1.** Smallest change. Mirror existing prompt behavior when the worker is dead or absent. Accept existing deadline and expiry behavior. Don't harden core libraries.
-- **D-U2.** harnx-review is itself the tool server, spawned by the worker through ordinary `tool_servers` config, with no frontend special case, and listens on a random port. In the cloud it gets an assigned port. URLs come from the real bound host and port.
-- **D-U3.** A localhost mode without GitHub login is an option.
-- **D-U4.** Make tool-server linger configurable so it can be extended or disabled.
+- **D-U2.** harnx-review is itself the tool server, spawned via `tool_servers` config, random loopback port locally, assigned port in cloud; URLs from actual bound address.
+- **D-U3.** Optional localhost mode without GitHub login.
+- **D-U4.** Make tool-server linger configurable so `reviews.yaml` can disable idle shutdown.
 
-**Agent choices (Daedalus)**
-- **D1. Per-server linger:** Optional `linger` field on `ToolServerConfig` (`<seconds>` or `never`; unset uses worker-wide `tool_server_linger`). `ServerReconciler::sweep` uses per-server value; `reviews.yaml` sets `never`.
-- **D2. NATS & enablement boundary:** Local mode uses `NatsEndpoint::from_env()` (`HARNX_NATS_*`). Native tool hosting/registration/delivery are opt-in (always on in local mode; explicit flag such as `--harnx-tools` for `--auth-config`).
-- **D3. Local mode:** Loopback `--addr` only; rejects `--public-base`, `--auth-config`, machine grants, and App credentials. Unmounts OAuth/machine routes. Requires PAT (`--github-token-file`), read once at startup; background `GET /user` probe (10 s timeout) sets browser actor without delaying startup/tool registration. Host/Origin/CSRF checks stay.
-- **D4. Port and URL:** In local mode, bind first, derive `public_base` from `listener.local_addr()`, and rebuild outgoing URLs from the current instance's base.
-- **D5. Cache root:** Per-instance directory under `<cache>/harnx-review/instances/<random>` coordinated and scavenged at startup via `.instances.lock` + `.owner.lock`.
-- **D6. Toolset hosting:** Host `reviews` `Toolset` (`link`, `reply`, `resolve` -> `reviews_link`, `reviews_reply`, `reviews_resolve`) via `harnx_toolset_server::serve_with_shutdown` under `HARNX_SERVER_SCOPE`. Reject calls without `invoking_session_id`/`invoking_session`.
-- **D7. Registration (`link`):** Open/create pushed-commit review, read `harnx_leases` `sessions/{storage_key}/lock` for `worker_id` (`local-…` -> `WorkerTargeted`, else `ClusterShared` via `--session-cluster`), upsert into `harnx_review_registrations` keyed by `r.<repo_id>.pushed.<head_sha_lowercase>.s.<storage_key>` with `generation`.
-- **D8. Delivery:** On pushed-commit submit where submitter's readiness selection changed, project committed snapshot (or approval if zero comments) and call `NatsSession::new_with_resolved_replicas` + `.with_external_admission().with_admission_id(id).with_steering_admission().enqueue_text(text)` independently per matching-generation registration whose `SessionMetadataStore::get` exists. Fall back to header+URL above 64 KiB.
-- **D9. Reply and resolve authorization:** Require matching registration `(repo_id, head_sha, storage_key)` with matching `generation`, then call `reply_submitted` / `complete_submitted`.
-- **D10. Per-repo installations:** `Backend::App { installation_id: Option<u64> }`, `repo_id → installation_id` cache (~30 min TTL, evict on repo 404), `installation_id → CachedToken` single-flight map (evict on 401). `RepoContext` threaded through credential callers.
-- **D11. Dependency:** `harnx-review` depends on `harnx-runtime`, `harnx-toolset`, and `harnx-toolset-server` with no feature gate.
+**Agent choices**
+- **D1. Per-server linger.** Optional `linger` on `ToolServerConfig` (whole seconds or `never`); `ServerReconciler::sweep` uses it; `reviews.yaml` sets `never`.
+- **D2. NATS & enablement boundary.** Local mode reads `HARNX_NATS_*`; native tools/delivery are always on in local mode and opt-in (`--harnx-tools`) for `--auth-config` deployments.
+- **D3. Local mode.** `--local-mode` requires loopback `--addr`, rejects `--auth-config`, `--public-base`, and App creds, unmounts OAuth/machine routes, uses an in-memory PAT with a 10 s background `GET /user` probe (returning `initializing` until ready or config error if missing/failed), and enforces Host/Origin/CSRF checks.
+- **D4. Port and URL.** Local mode binds first and derives `public_base` from `listener.local_addr()`, rebasing outgoing review URLs.
+- **D5. Cache root.** Local mode uses per-instance dirs under `<cache>/harnx-review/instances/` coordinated by `.instances.lock` and `.owner.lock`.
+- **D6. Toolset hosting.** In-process `reviews` toolset (`link`, `reply`, `resolve`) under `HARNX_SERVER_SCOPE` requiring attested `invoking_session_id` and `invoking_session`.
+- **D7. Registration (`link`).** Opens pushed-commit review, reads worker lease for route (`Local` vs `Cluster`), upserts `harnx_review_registrations` keyed by `r.<repo_id>.pushed.<sha>.s.<storage_key>` bound to `generation`.
+- **D8. Delivery.** `ReviewStore::submit` returns readiness-changed signal, committed snapshot, and revision; fan-out builds prompt from snapshot, calls `NatsSession::new_with_resolved_replicas` with deterministic admission id and steering admission, handles recipients independently, skips missing metadata, falls back past 64 KiB.
+- **D9. Reply and resolve authorization.** Validates registration matching `(repo_id, head_sha, storage_key)` and `generation` before calling existing submitted handlers.
+- **D10. Per-repo installations.** `Backend::App { installation_id: Option<u64> }` with `repo_id → installation_id` cache and per-installation single-flight token slots; 401/404 retry rules; PAT/explicit installation id unchanged.
+- **D11. Dependency.** `harnx-review` depends on `harnx-runtime`, `harnx-toolset`, and `harnx-toolset-server` with no feature gate.
 
-## Tasks and Statuses
+## Tasks
 
-- **[in_progress] T1: Optional installation id, per-repo resolution and per-installation token cache (PR 1)**
-  - Branch `dobesv/harnx-review-per-repo-installations` from `origin/main`.
-  - Implemented (uncommitted in worktree): `nextest` 171/171 pass, `clippy` clean, docs + changeset added.
-- **[closed] T2: per-server linger setting on worker-managed tool servers (PR 2)**
-  - Branch `dobesv/tool-server-linger` from `origin/main`.
-  - Summary: Approved-review documentation follow-up done; checks passed.
-- **[in_progress] T3: harnx-review tool-server-friendly local mode (PR 3)**
-  - Branch `dobesv/harnx-review-local-mode` from `origin/main`.
-- **[pending] T4: in-process reviews toolset, registration, reply/resolve, pantheon wiring (PR 4)**
-  - Branch `dobesv/harnx-review-deliver-submitted-reviews-into-harn` stacked on T2+T3.
-- **[pending] T5: submit-triggered delivery (PR 4, with T4)**
-  - Same branch as T4.
+- **[completed] T1: Optional installation id, per-repo resolution and per-installation token cache (PR 1)**
+  - Branch `dobesv/harnx-review-per-repo-installations`. Implemented optional installation id, per-repo installation resolution, per-installation token slots, docs, and changeset; PR #3503 review feedback and wording polish applied.
+- **[completed] T2: `linger` setting on worker-managed tool servers (PR 2)**
+  - Branch `dobesv/tool-server-linger`. Implemented `ToolServerLinger` (`After(Duration)` / `Never`), `ServerReconciler` per-server idle handling, paused-time tests, docs, and changeset; PR #3504 review fixes applied (keep in-flight starts, reject sub-second serialization).
+- **[completed] T3: harnx-review tool-server-friendly local mode (PR 3)**
+  - Branch `dobesv/harnx-review-local-mode`. Implemented local loopback mode, in-memory PAT with background `GET /user` probe, per-instance cache scavenging, URL rebasing, Host/Origin/CSRF guards, docs, and changeset; delivered as `60d9e8e52`.
+- **[completed] T4: In-process `reviews` toolset, registration, reply/resolve, pantheon wiring (PR 4)**
+  - Branch `dobesv/harnx-review-deliver-submitted-reviews-into-harn`. Implemented `reviews` toolset, `harnx_review_registrations` bucket, `--list-tools` config-check support, `packages/pantheon/tool_servers/reviews.yaml`, agent wiring, own `review` release shard in `.github/workflows/release.yaml`, docs, and changeset.
+- **[active] T5: Submit-triggered delivery (PR 4, with T4)**
+  - Same branch as T4. Pending implementation of `delivery.rs` and submit-triggered fan-out.
 
 ## Decisions and learnings
 
-- **Approved user/design scope:** Smallest change (D-U1), `harnx-review` itself as worker-managed tool server (D-U2), optional no-login localhost mode (D-U3), configurable per-server linger (D-U4). Superseded earlier alternatives (separate tools/protocol crates, request/reply service, `auth.json` managed-broker mode, `LocalBroker` extraction).
-- **Local build environment:** On this host, `cargo build --workspace` needs `PROTOC=/usr/bin/protoc` to avoid vendored `protoc` permission errors. Full `cargo nextest run -p harnx-runtime` requires sibling workspace binaries built first (`cargo build --workspace`).
-- **T1 implementation decisions:** Added `crates/harnx-review/src/github/installations.rs` (`RepoContext`, `InstallationCache`, single-flight token slots). Added a 30 min lowercase owner/name hint cache so per-request authorize avoids repeated JWT lookups, while still binding `repo_id` only after token-verified repo metadata reads. Re-resolves 404 only when binding came from cache; git fetch failure drops both token and binding. Unified App token early-refresh threshold to 5 min (`policy::APP_TOKEN_REFRESH_SECONDS`).
-- **T2 implementation & review learnings (PR 2):**
-  - Added `ToolServerLinger { After(Duration), Never }` and `ToolServerConfig.linger: Option<ToolServerLinger>` in `crates/harnx-runtime/src/config/tool_servers_split.rs` (`linger: <whole seconds>` or `linger: never`; `null`/`~`/unset uses worker-wide `tool_server_linger`, default 60 s; `0` stops on release; negative/fractional/other words rejected).
-  - `Slot::Running` in `ServerReconciler` (`crates/harnx-runtime/src/nats_worker/server_reconciler.rs`) resolves `linger` at slot creation (`linger_for`), and switched to `tokio::time::Instant` so reconciler tests use `start_paused` + `advance`.
-  - Reconciler has no explicit shutdown method; worker shutdown drops the reconciler/launcher and `ToolServerSupervisor` children are `kill_on_drop`.
-  - Implications for T4 (`reviews.yaml`): a crashed `linger: never` server is not respawned until the worker restarts (crash handling removes registrations while the reconciler slot never expires), so `quality-review.md` must keep the bash `review_*` fallback when `reviews_*` tools are missing. `never` starts on first use (one instance per worker) and reads `linger` at slot creation.
-  - Documentation and changeset updated after review approval: `docs/configuration/tool-servers.md`, `docs/development/tool-servers.md`, `docs/nats/workers.md`, `packages/coding/README.md`, `packages/pantheon/README.md`, `.changeset/tool-server-linger.md` (`harnx: minor`, `pantheon: patch`, `coding: patch`).
+- **Environment & build:** On this build host, `cargo` requires `PROTOC=/usr/bin/protoc`. Full `harnx-runtime` nextest requires workspace binaries built first. In the sandbox, `harnx-review`'s `.no_proxy()` client cannot reach real GitHub through the egress proxy CA, so live GitHub checks must run outside the sandbox; integration tests cover flows with fake GitHub servers.
+- **T1 (Per-repo App installations):** `InstallationBindings` only binds `(repo_id, name) → installation_id` after verified repository reads or confirmed operations, never on raw lookup alone. Token mint 403/404 on cached bindings forgets and re-resolves once; `TokenSlots` prunes idle/expiring slots at `APP_TOKEN_SLOTS` (4096); `forget` uses CAS-like matching on installation id.
+- **T2 (Per-server linger):** `ToolServerLinger` accepts whole seconds (`0` stops on release) or `never` (unset / `null` / `~` uses worker `tool_server_linger`), and rejects sub-second serialization. `ServerReconciler::sweep` skips `Slot::Running` while a start is still in flight so short linger values cannot stop an uncompleted start, and resolves `idle_linger` in `ToolServerConfig::idle_linger`. Crashed `linger: never` servers are not respawned until worker restart because crash handling removes registrations while the reconciler slot stays alive; `reviews.yaml` relies on bash `review_*` fallback when tools are missing.
+- **T3 (Local mode):** `LocalRuntime` exposes `service`, `store`, `access`, and `nats`; `ReviewAccess` abstracts browser access for `Auth` and `LocalAccess`. Local mode adds `--local-cache-base` for tests and rebases `ReviewVersion` URLs per instance. Review feedback noted adding header-free `LocalAccess::tool_grant` and `SubmittedReview::rebased` (stripping hosted prefixes) in PR 4.
+- **T4 (Toolset & release shard):** Linking `harnx-runtime` raised `harnx-review` fat-LTO release size from 40.8 MB (1.91 GB peak RSS) to 56.2 MB (5.22 GB peak RSS), which would push the `worker` release shard to ~16.5 GB on 16 GB runners. Per user approval, `.github/workflows/release.yaml` moves `harnx-review` to its own `review` release shard. Added `--list-tools --format json` support before clap parsing so `harnx config check` validates `reviews.yaml`.
