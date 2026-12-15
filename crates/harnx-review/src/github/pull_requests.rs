@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::Github;
+use super::{Github, RepoContext};
 use crate::model::{PrLinks, PullRequest, Repository};
 use serde::Deserialize;
 use url::Url;
@@ -36,7 +36,10 @@ impl Github {
             .append_pair("head", &format!("{}:{head}", repo.name.owner))
             .append_pair("base", base)
             .append_pair("per_page", "1");
-        match self.get::<Vec<Pr>>(url, None).await {
+        match self
+            .get::<Vec<Pr>>(url, RepoContext::Repository(repo), None)
+            .await
+        {
             Ok(prs) if prs.iter().all(|pr| pr.base.repo.id == repo.id) => {
                 let pull_request = prs.first().map(|pr| PullRequest {
                     number: pr.number,

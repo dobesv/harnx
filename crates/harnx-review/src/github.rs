@@ -5,10 +5,11 @@ use std::{sync::Arc, time::Duration};
 
 use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
-use tokio::sync::Mutex;
 mod credentials;
-use credentials::CachedToken;
+mod installations;
 pub use credentials::{Backend, Secret};
+pub use installations::RepoContext;
+use installations::{InstallationBindings, TokenSlots};
 use url::Url;
 
 use crate::{
@@ -55,7 +56,8 @@ pub struct Github {
     client: reqwest::Client,
     backend: Backend,
     endpoints: Endpoints,
-    installation: Mutex<Option<CachedToken>>,
+    installation_tokens: TokenSlots,
+    installations: InstallationBindings,
 }
 
 impl Github {
@@ -74,7 +76,8 @@ impl Github {
             client,
             backend,
             endpoints,
-            installation: Mutex::new(None),
+            installation_tokens: TokenSlots::default(),
+            installations: InstallationBindings::default(),
         }))
     }
 
@@ -99,25 +102,45 @@ impl Github {
         url
     }
 
-    async fn get<T: DeserializeOwned>(&self, url: Url, token: Option<&Secret>) -> Result<T> {
-        self.request(Method::GET, url, token, None).await
+    async fn get<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        repo: RepoContext<'_>,
+        token: Option<&Secret>,
+    ) -> Result<T> {
+        self.request(Method::GET, url, repo, token, None).await
+    }
+
+    /// One request with exactly this token: no backend fallback or retry.
+    async fn get_with<T: DeserializeOwned>(&self, url: Url, token: &Secret) -> Result<T> {
+        self.request_with(Method::GET, &url, token, None).await
     }
 
     async fn request<T: DeserializeOwned>(
         &self,
         method: Method,
         url: Url,
+        repo: RepoContext<'_>,
         token: Option<&Secret>,
         body: Option<&serde_json::Value>,
     ) -> Result<T> {
         let (method, url) = (&method, &url);
-        self.with_credential(token, |credential| async move {
-            let (status, bytes) = self
-                .send(method.clone(), url.clone(), credential.expose(), body)
-                .await?;
-            transport::decode_response(status, url, &bytes)
+        self.with_credential(token, repo, |credential| async move {
+            self.request_with(method.clone(), url, credential.secret(), body)
+                .await
         })
         .await
+    }
+
+    async fn request_with<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &Url,
+        token: &Secret,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T> {
+        let (status, bytes) = self.send(method, url.clone(), token.expose(), body).await?;
+        transport::decode_response(status, url, &bytes)
     }
 
     pub async fn comparison_merge_base(
@@ -142,11 +165,15 @@ impl Github {
         ]);
         url.query_pairs_mut().append_pair("per_page", "1");
         let url = &url;
-        self.with_credential(None, |credential| async move {
-            let result: Compare = self.get(url.clone(), Some(&credential)).await?;
-            self.verify_node(repo, result.merge_base_commit, &credential)
-                .await
-        })
+        self.with_credential(
+            None,
+            RepoContext::Repository(repo),
+            |credential| async move {
+                let result: Compare = self.get_with(url.clone(), credential.secret()).await?;
+                self.verify_node(repo, result.merge_base_commit, credential.secret())
+                    .await
+            },
+        )
         .await
     }
 
@@ -175,8 +202,14 @@ impl Github {
             full_name: String,
             default_branch: String,
         }
-        let metadata: Metadata = self
-            .get(self.api_url(&["repos", &name.owner, &name.name]), user)
+        let url = &self.api_url(&["repos", &name.owner, &name.name]);
+        // Name-first: the installation comes from /repos/{owner}/{repo}/installation and
+        // is bound to the immutable id only after that installation's token read it.
+        let (metadata, installation) = self
+            .with_credential(user, RepoContext::ByName(name), |credential| async move {
+                let metadata: Metadata = self.get_with(url.clone(), credential.secret()).await?;
+                Ok((metadata, credential.resolved_installation()))
+            })
             .await?;
         let (owner, repo) = metadata
             .full_name
@@ -196,6 +229,10 @@ impl Github {
             name: canonical,
             default_branch: metadata.default_branch,
         };
+        if let Some(installation) = installation {
+            // That installation's token just read this id under this canonical name.
+            self.installations.bind(repo.id, &repo.name, installation);
+        }
         let probe = requested_ref
             .filter(|r| *r != "WORKTREE")
             .unwrap_or(&repo.default_branch);

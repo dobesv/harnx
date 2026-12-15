@@ -3,6 +3,7 @@
 use super::{now, Cache, CacheHandle};
 use crate::{
     error::{Error, Result},
+    github::RepoContext,
     model::{is_oid, Repository},
 };
 use std::path::Path;
@@ -39,21 +40,30 @@ impl Cache {
         guard: bool,
     ) -> Result<()> {
         for attempt in 0..2 {
-            let token = self.github.credential().await?;
+            let credential = self
+                .github
+                .scoped_credential(RepoContext::Repository(repo))
+                .await?;
             match self
                 .git
                 .fetch(
                     path,
                     &self.github.remote_url(&repo.name)?,
-                    &token,
+                    credential.secret(),
                     refs,
                     guard,
                 )
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.github
+                        .confirm_credential(&credential, RepoContext::Repository(repo));
+                    return Ok(());
+                }
                 Err(error) if attempt == 0 && error.code == "git_failed" => {
-                    self.github.invalidate_credential().await
+                    self.github
+                        .discard_credential(&credential, RepoContext::Repository(repo))
+                        .await
                 }
                 Err(error) => return Err(error),
             }

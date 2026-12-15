@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Github, Secret};
+use super::{Github, RepoContext, Secret};
 use crate::{
     auth::BrowserActor,
     error::{Error, Result},
@@ -15,7 +15,7 @@ impl Github {
             id: u64,
             login: String,
         }
-        let user: UserIdentity = self.get(self.api_url(&["user"]), Some(token)).await?;
+        let user: UserIdentity = self.get_with(self.api_url(&["user"]), token).await?;
         if user.id == 0
             || user.login.is_empty()
             || user.login.len() > crate::policy::GITHUB_LOGIN_BYTES
@@ -45,8 +45,13 @@ impl Github {
             id: u64,
             full_name: String,
         }
-        let identity: RepoIdentity = self
-            .get(self.api_url(&["repositories", &id.to_string()]), token)
+        let url = &self.api_url(&["repositories", &id.to_string()]);
+        let (identity, installation) = self
+            .with_credential(token, RepoContext::ById(id), |credential| async move {
+                let identity: RepoIdentity =
+                    self.get_with(url.clone(), credential.secret()).await?;
+                Ok((identity, credential.resolved_installation()))
+            })
             .await?;
         if identity.id != id {
             return Err(Error::forbidden());
@@ -56,6 +61,10 @@ impl Github {
             .split_once('/')
             .ok_or_else(Error::upstream)?;
         let name = crate::model::RepoName::new(owner, name).map_err(|_| Error::upstream())?;
+        if let Some(installation) = installation {
+            // That installation's token just read this id under this name (checked above).
+            self.installations.bind(id, &name, installation);
+        }
         let repository = self.authorize_with_token(&name, reference, token).await?;
         if repository.id != id {
             return Err(Error::forbidden());

@@ -113,6 +113,20 @@ pub(super) fn missing_commit_response(url: &Url, bytes: &[u8]) -> bool {
         .is_ok_and(|failure| failure.message == format!("No commit found for SHA: {reference}"))
 }
 
+const NOT_FOUND_MESSAGE: &str = "repository or published ref unavailable";
+
+/// GitHub's plain 404: the credential can't see the repository (or the path is gone).
+pub(super) const fn repository_not_found() -> Error {
+    Error::new(StatusCode::NOT_FOUND, "ref_unavailable", NOT_FOUND_MESSAGE)
+}
+
+/// A real HTTP 404, not a 422 "No commit found" that proves the repository is visible.
+pub(super) fn is_repository_not_found(error: &Error) -> bool {
+    error.status == StatusCode::NOT_FOUND
+        && error.code == "ref_unavailable"
+        && error.message == NOT_FOUND_MESSAGE
+}
+
 pub(super) fn decode_response<T: serde::de::DeserializeOwned>(
     status: StatusCode,
     url: &Url,
@@ -131,11 +145,7 @@ pub(super) fn decode_response<T: serde::de::DeserializeOwned>(
             "ref_unavailable",
             "requested commit unavailable",
         )),
-        StatusCode::NOT_FOUND => Err(Error::new(
-            status,
-            "ref_unavailable",
-            "repository or published ref unavailable",
-        )),
+        StatusCode::NOT_FOUND => Err(repository_not_found()),
         StatusCode::CONFLICT => Err(Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "empty_repository",

@@ -262,8 +262,13 @@ pub struct GithubArgs {
         conflicts_with = "github_app_id"
     )]
     pub github_token_file: Option<PathBuf>,
-    #[arg(long, env = "HARNX_REVIEW_GITHUB_APP_ID", requires_all = ["github_installation_id", "github_private_key_file"])]
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_GITHUB_APP_ID",
+        requires = "github_private_key_file"
+    )]
     pub github_app_id: Option<String>,
+    /// Optional. Without it, each repository's installation is looked up with the App JWT.
     #[arg(
         long,
         env = "HARNX_REVIEW_GITHUB_INSTALLATION_ID",
@@ -287,7 +292,7 @@ impl GithubArgs {
             self.github_private_key_file.take(),
         ) {
             (Some(path), None, None, None) => Ok(crate::github::Backend::PatFile(path)),
-            (None, Some(app_id), Some(installation_id), Some(private_key_file)) => {
+            (None, Some(app_id), installation_id, Some(private_key_file)) => {
                 Ok(crate::github::Backend::App {
                     app_id,
                     installation_id,
@@ -318,6 +323,12 @@ mod tests {
             std::env::set_var(key, value);
             Self { key, prev }
         }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
     }
 
     impl Drop for EnvGuard {
@@ -327,6 +338,57 @@ mod tests {
                 None => std::env::remove_var(self.key),
             }
         }
+    }
+
+    #[test]
+    fn github_app_installation_id_is_optional() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Clap reads these too; an ambient value would make the invalid cases parse.
+        let _env = [
+            "HARNX_REVIEW_GITHUB_TOKEN_FILE",
+            "HARNX_REVIEW_GITHUB_APP_ID",
+            "HARNX_REVIEW_GITHUB_INSTALLATION_ID",
+            "HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE",
+        ]
+        .map(EnvGuard::remove);
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "harnx-review",
+                "--github-app-id",
+                "123",
+                "--github-private-key-file",
+                "/keys/app.pem",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+                .unwrap()
+                .github
+                .into_backend()
+                .unwrap()
+        };
+        let crate::github::Backend::App {
+            installation_id, ..
+        } = parse(&[])
+        else {
+            panic!("expected App backend");
+        };
+        assert_eq!(installation_id, None);
+        let crate::github::Backend::App {
+            installation_id, ..
+        } = parse(&["--github-installation-id", "456"])
+        else {
+            panic!("expected App backend");
+        };
+        assert_eq!(installation_id, Some(456));
+        assert!(Cli::try_parse_from(["harnx-review", "--github-app-id", "123"]).is_err());
+        assert!(Cli::try_parse_from([
+            "harnx-review",
+            "--github-installation-id",
+            "456",
+            "--github-private-key-file",
+            "/keys/app.pem"
+        ])
+        .is_err());
     }
 
     #[test]

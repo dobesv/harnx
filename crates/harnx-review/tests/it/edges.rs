@@ -59,6 +59,39 @@ async fn git_app_auth_refreshes_for_clone_and_uses_verified_default_without_git_
 }
 
 #[tokio::test]
+async fn per_repository_installation_serves_compare_and_git_fetch_from_cached_bindings() {
+    let fixture = Fixture::new().await;
+    let github = fixture.app_github_with(None).await;
+    fixture
+        .state
+        .git_reject_until_mint
+        .store(2, Ordering::SeqCst);
+    let service = Service::new(fixture.config("app-cache"), github)
+        .await
+        .unwrap();
+    service.compare(request(&fixture), 42).await.unwrap();
+    assert_eq!(
+        fixture.state.installation_lookups.load(Ordering::SeqCst),
+        2,
+        "name lookup, then a git rejection drops the binding and re-resolves by id"
+    );
+    assert_eq!(fixture.state.installation_calls.load(Ordering::SeqCst), 2);
+    service.compare(request(&fixture), 42).await.unwrap();
+    assert_eq!(
+        fixture.state.installation_lookups.load(Ordering::SeqCst),
+        3,
+        "the dropped name binding is looked up once more, then re-bound with the id"
+    );
+    service.compare(request(&fixture), 42).await.unwrap();
+    assert_eq!(
+        fixture.state.installation_lookups.load(Ordering::SeqCst),
+        3,
+        "bindings serve later name-first and id requests"
+    );
+    assert_eq!(fixture.state.installation_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn empty_repository_and_malformed_backend_secret_are_explicit() {
     let fixture = Fixture::new().await;
     fixture.state.empty.store(true, Ordering::SeqCst);

@@ -152,7 +152,7 @@ impl AuthFixture {
                 .unwrap();
             Backend::App {
                 app_id: "app-id".into(),
-                installation_id: 456,
+                installation_id: Some(456),
                 private_key_file: path,
             }
         } else {

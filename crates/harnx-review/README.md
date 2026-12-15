@@ -38,12 +38,32 @@ For a GitHub App, replace `--github-token-file` with:
 
 ```sh
 --github-app-id 123 \
---github-installation-id 456 \
 --github-private-key-file /run/secrets/harnx-review/app-key.pem
 ```
 
-App installation tokens are minted with an RS256 JWT, cached until 60 seconds before
-expiry, and refreshed once after an authorization rejection. PAT files are reread so
+`--github-installation-id` is optional. Without it, the App can be installed on several
+accounts and the service finds each repository's installation with the App JWT:
+`GET /repos/{owner}/{repo}/installation` when a request names the repository, and
+`GET /repositories/{id}/installation` otherwise (requests that carry only the numeric id,
+and work on an already-authorized repository whose binding has expired or was dropped).
+A lookup result is only a candidate. Repository authorization binds the id and canonical
+name after that installation's token has read the repository and the returned id was
+checked. Work on a repository already authorized by id and name binds only the id, from
+`/repositories/{id}/installation`, once any read with the looked-up token succeeds; that
+binding chooses a token and never grants access by itself. Bindings are kept for 30 minutes and misses are never
+cached. A repository-scoped `404` under a cached binding, or a token mint that returns `404`
+or `403` for a cached installation (uninstalled, reinstalled or suspended), drops the
+binding and looks the installation up again once. With `--github-installation-id 456`
+every repository uses that one installation and no lookups are made.
+
+Automatic mode serves every account that installs the App: whoever installs it decides
+which repositories this deployment can read with backend credentials (browser users still
+need their own access). Keep the App private to your organization, or pin
+`--github-installation-id`.
+
+Installation tokens are minted with an RS256 JWT, cached per installation, refreshed
+5 minutes before expiry (one mint at a time per installation), and evicted and retried
+once after a `401`. PAT files are reread so
 operators can rotate them without restarting. Backend authorization requires repository
 metadata and **Contents read** (probed using the requested commit, or a published default
 ref for retained/unpublished targets). The service resolves the REST commit's opaque
@@ -295,7 +315,7 @@ changing live authentication guarantees. NATS account/credentials remain trust b
 
 - `provider: "github-app"`: register GitHub App user authorization with client id/secret.
   Set callback to exact `<public-base>auth/callback`. Recommended backend uses same App's
-  App id/private key/installation id with Contents read (and Pull requests read for PR links).
+  App id/private key (installation id optional) with Contents read (and Pull requests read for PR links).
   User token proves app/user permission intersection; installation token alone is insufficient.
 - `provider: "oauth-app"`: register separate GitHub OAuth App, same fixed callback, and
   use its client id/secret. Supports PAT-backed private repositories without installing App.

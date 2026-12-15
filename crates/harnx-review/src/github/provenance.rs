@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Github, Secret};
+use super::{Github, RepoContext, Secret};
 use crate::{
     error::{Error, Result},
     model::{is_oid, validate_ref, Repository},
@@ -74,12 +74,14 @@ impl Github {
         &self,
         query: &str,
         variables: Value,
+        repo: RepoContext<'_>,
         token: Option<&Secret>,
     ) -> Result<T> {
         let result: Reply<T> = self
             .request(
                 Method::POST,
                 self.api_url(&["graphql"]),
+                repo,
                 token,
                 Some(&json!({"query": query, "variables": variables})),
             )
@@ -107,9 +109,14 @@ impl Github {
         reference: &str,
         token: Option<&Secret>,
     ) -> Result<String> {
-        self.with_credential(token, |credential| async move {
-            self.commit_proof(repo, reference, &credential).await
-        })
+        self.with_credential(
+            token,
+            RepoContext::Repository(repo),
+            |credential| async move {
+                self.commit_proof(repo, reference, credential.secret())
+                    .await
+            },
+        )
         .await
     }
 
@@ -126,7 +133,7 @@ impl Github {
             "commits",
             reference,
         ]);
-        let commit: RestCommit = self.get(url, Some(token)).await?;
+        let commit: RestCommit = self.get_with(url, token).await?;
         if is_oid(reference) && commit.sha != reference {
             return Err(Error::upstream());
         }
@@ -143,7 +150,12 @@ impl Github {
             return Err(Error::upstream());
         }
         let found: Lookup = self
-            .graphql(VERIFY_COMMIT, json!({"id": commit.node_id}), Some(token))
+            .graphql(
+                VERIFY_COMMIT,
+                json!({"id": commit.node_id}),
+                RepoContext::Repository(repo),
+                Some(token),
+            )
             .await?;
         let node = found.node.ok_or_else(Error::forbidden)?;
         node.repository.require(repo.id)?;
@@ -165,6 +177,7 @@ impl Github {
                 .graphql(
                     LIST_HEADS,
                     json!({"owner": repo.name.owner, "name": repo.name.name, "first": policy::GITHUB_HEADS_PER_PAGE, "after": after}),
+                    RepoContext::Repository(repo),
                     None,
                 )
                 .await?;
