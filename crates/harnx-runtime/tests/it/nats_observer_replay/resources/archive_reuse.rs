@@ -4,12 +4,22 @@
 use super::super::{assert_parity, fixture::*};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use harnx_runtime::{nats_session_log::stream_name_for_session, observer_replay::ReplayPlan};
+use harnx_runtime::{
+    nats_session_log::{stream_name_for_session, NatsSessionLog},
+    nats_session_metadata::session_log_location,
+    observer_replay::ReplayPlan,
+    session_log_layout::{CohortLocation, SessionLogLayout},
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Forwards every intercepted `MSG.GET` to the broker and records its `seq`.
+/// Forwards every intercepted `MSG.GET` to the broker and records which of
+/// the session's rows it read: a legacy read's `seq`, or the entry number a
+/// cohort read returned. A cohort tail probe, which every append and cut
+/// makes, and a neighbour session's reads are not recorded.
 struct ReadLog {
     seqs: Arc<Mutex<Vec<u64>>>,
+    forwarded: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -19,31 +29,59 @@ impl Drop for ReadLog {
     }
 }
 
+/// Which row of the session a forwarded read asked for or returned.
+fn row_read(
+    location: Option<&CohortLocation>,
+    request: &serde_json::Value,
+    reply: &[u8],
+) -> Option<u64> {
+    let Some(location) = location else {
+        return request["seq"].as_u64();
+    };
+    if request["last_by_subj"].as_str() == Some(location.entries_filter().as_str()) {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_slice(reply).ok()?;
+    location.entry_number(reply["message"]["subject"].as_str()?)
+}
+
 impl ReadLog {
     async fn start(fixture: &Fixture) -> Result<Self> {
+        let location = session_log_location(&fixture.metadata)?;
         let client = fixture.js.client();
         let mut requests = client.subscribe("replay.get").await?;
         client.flush().await?;
         let seqs = Arc::new(Mutex::new(Vec::new()));
-        let recorded = seqs.clone();
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let (recorded, counted) = (seqs.clone(), forwarded.clone());
         let task = tokio::spawn(async move {
             while let Some(request) = requests.next().await {
+                counted.fetch_add(1, Ordering::SeqCst);
                 let args: serde_json::Value =
                     serde_json::from_slice(&request.payload).unwrap_or_default();
-                if let Some(seq) = args["seq"].as_u64() {
-                    recorded.lock().unwrap().push(seq);
-                }
                 let answer = client
                     .request("replay.passthrough", request.payload)
                     .await
                     .expect("passthrough read");
+                if let Some(row) = row_read(location.as_ref(), &args, &answer.payload) {
+                    recorded.lock().unwrap().push(row);
+                }
                 client
                     .publish(request.reply.expect("raw read reply"), answer.payload)
                     .await
                     .expect("forward raw read");
             }
         });
-        Ok(Self { seqs, task })
+        Ok(Self {
+            seqs,
+            forwarded,
+            task,
+        })
+    }
+
+    /// How many reads were intercepted, whatever they asked for.
+    fn forwarded(&self) -> usize {
+        self.forwarded.load(Ordering::SeqCst)
     }
 
     fn take(&self) -> Vec<u64> {
@@ -72,11 +110,49 @@ async fn advance(fixture: &Fixture, plan: &mut ReplayPlan) -> Result<()> {
 #[tokio::test]
 async fn nats_observer_replay_polling_a_compacted_session_never_rereads_its_archive() -> Result<()>
 {
-    let fixture = Fixture::configured(true).await?;
-    fixture
-        .append(&[user("one"), user("two"), compress("first"), user("three")])
-        .await?;
+    polling_never_rereads_the_archive(SessionLogLayout::Legacy).await
+}
+
+/// The same on a cohort session whose neighbour appends between every one of
+/// its entries: the reads are of this session's entry numbers alone.
+#[tokio::test]
+async fn nats_observer_replay_polling_a_compacted_cohort_session_never_rereads_its_archive(
+) -> Result<()> {
+    polling_never_rereads_the_archive(SessionLogLayout::Cohort).await
+}
+
+/// Append `entries`, each after a row of the neighbour's when there is one.
+async fn append_interleaved(
+    fixture: &Fixture,
+    neighbour: Option<&NatsSessionLog>,
+    entries: &[harnx_core::session::SessionLogEntry],
+) -> Result<()> {
+    for entry in entries {
+        if let Some(neighbour) = neighbour {
+            neighbour.append_event_async(&user("neighbour")).await?;
+        }
+        fixture.append(std::slice::from_ref(entry)).await?;
+    }
+    Ok(())
+}
+
+async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Result<()> {
+    let fixture = Fixture::with_layout(true, log_layout).await?;
+    let neighbour = match log_layout {
+        SessionLogLayout::Cohort => Some(fixture.neighbour().await?),
+        _ => None,
+    };
+    let neighbour = neighbour.as_ref();
+    // A cohort append reads the tail through the gate, so forward from the
+    // start and count only the reads after the appends.
     let reads = ReadLog::start(&fixture).await?;
+    append_interleaved(
+        &fixture,
+        neighbour,
+        &[user("one"), user("two"), compress("first"), user("three")],
+    )
+    .await?;
+    reads.take();
     let mut plan = fixture.plan().await?;
     let mut discovery = reads.take();
     discovery.sort_unstable();
@@ -96,7 +172,7 @@ async fn nats_observer_replay_polling_a_compacted_session_never_rereads_its_arch
 
     // New rows after the boundary: only the suffix is read, and the reused
     // bounds still produce the layout a fresh discovery would.
-    fixture.append(&[turn_end(4)]).await?;
+    append_interleaved(&fixture, neighbour, &[turn_end(4)]).await?;
     advance(&fixture, &mut plan).await?;
     assert_eq!(reads.take(), [5]);
     let fresh = fixture.plan().await?;
@@ -105,9 +181,12 @@ async fn nats_observer_replay_polling_a_compacted_session_never_rereads_its_arch
 
     // A new compaction moves the boundary. Its bounds come from the rows
     // already scanned, so the previous archive is still not reread.
-    fixture
-        .append(&[user("four"), compress("second"), user("five")])
-        .await?;
+    append_interleaved(
+        &fixture,
+        neighbour,
+        &[user("four"), compress("second"), user("five")],
+    )
+    .await?;
     advance(&fixture, &mut plan).await?;
     assert_eq!(reads.take(), [6, 7, 8]);
     let marker = plan.metadata().compaction.clone().unwrap();
@@ -124,7 +203,7 @@ async fn nats_observer_replay_polling_a_compacted_session_never_rereads_its_arch
     assert_eq!(layout(&plan), layout(&fresh));
 
     // Editing out the newer marker makes the older one the boundary again.
-    fixture.append(&[edit(7, 7, &[])]).await?;
+    append_interleaved(&fixture, neighbour, &[edit(7, 7, &[])]).await?;
     advance(&fixture, &mut plan).await?;
     assert_eq!(reads.take(), [9]);
     assert_eq!(
@@ -138,7 +217,23 @@ async fn nats_observer_replay_polling_a_compacted_session_never_rereads_its_arch
 
 #[tokio::test]
 async fn nats_observer_replay_advanced_layout_matches_discovery_after_every_append() -> Result<()> {
-    let fixture = Fixture::new().await?;
+    advanced_layout_matches_discovery(SessionLogLayout::Legacy).await
+}
+
+/// The same on a cohort session whose neighbour appends between every one of
+/// its entries.
+#[tokio::test]
+async fn nats_observer_replay_advanced_cohort_layout_matches_discovery_after_every_append(
+) -> Result<()> {
+    advanced_layout_matches_discovery(SessionLogLayout::Cohort).await
+}
+
+async fn advanced_layout_matches_discovery(log_layout: SessionLogLayout) -> Result<()> {
+    let fixture = Fixture::with_layout(false, log_layout).await?;
+    let neighbour = match log_layout {
+        SessionLogLayout::Cohort => Some(fixture.neighbour().await?),
+        _ => None,
+    };
     let entries = [
         compress("leading marker"),
         user("one"),
@@ -154,7 +249,7 @@ async fn nats_observer_replay_advanced_layout_matches_discovery_after_every_appe
     ];
     let mut advanced: Option<ReplayPlan> = None;
     for entry in entries {
-        fixture.append(&[entry]).await?;
+        append_interleaved(&fixture, neighbour.as_ref(), &[entry]).await?;
         let fresh = assert_parity(&fixture).await?;
         let plan = match advanced.as_mut() {
             Some(plan) => {
@@ -204,6 +299,23 @@ async fn nats_observer_replay_recreated_stream_rejects_reused_layout() -> Result
     assert_eq!(
         (marker.compaction_seq, marker.from_seq, marker.to_seq),
         (2, 1, 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nats_observer_replay_cohort_interception_routes_the_shared_streams_reads() -> Result<()> {
+    let fixture = Fixture::with_layout(true, SessionLogLayout::Cohort).await?;
+    // A cohort append reads the tail, so the reads are forwarded first.
+    let reads = ReadLog::start(&fixture).await?;
+    fixture.append(&[user("one"), user("two")]).await?;
+    let appended = reads.forwarded();
+    assert!(appended > 0, "the appends' tail reads were intercepted");
+    let plan = fixture.plan().await?;
+    assert_eq!(plan.raw().len(), 2);
+    assert!(
+        reads.forwarded() > appended,
+        "discovery's reads were intercepted"
     );
     Ok(())
 }

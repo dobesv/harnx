@@ -6,9 +6,12 @@ use harnx_core::{
 };
 use harnx_runtime::{
     nats_session_log::{stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCut},
-    nats_session_metadata::{SessionInitializer, SessionMetadata, SessionMetadataStore},
+    nats_session_metadata::{
+        session_log_location, SessionInitializer, SessionMetadata, SessionMetadataStore,
+        SESSION_LOG_NAMESPACE,
+    },
     observer_replay::ReplayPlan,
-    session_log_layout::SessionLogLayout,
+    session_log_layout::{CohortLocation, SessionLogLayout},
 };
 
 pub(super) struct Fixture {
@@ -26,18 +29,16 @@ impl Fixture {
     pub async fn configured(intercept: bool) -> Result<Self> {
         Self::with_layout(intercept, SessionLogLayout::Legacy).await
     }
-    /// A session whose log uses `layout`. Interception maps only the legacy
-    /// stream's MSG.GET subject.
+    /// A session whose log uses `layout`. Interception routes the MSG.GET
+    /// requests of the stream holding the session's log to `replay.get`: the
+    /// session's own stream, or the shared stream its cohort location names.
     pub async fn with_layout(intercept: bool, layout: SessionLogLayout) -> Result<Self> {
         harnx_core::require_nextest();
         let metadata = SessionMetadata::new(
             "replay",
             SessionInitializer::named("agent", Default::default()).with_log_layout(layout)?,
         );
-        let api = format!(
-            "$JS.API.STREAM.MSG.GET.{}",
-            stream_name_for_session(&metadata.storage_key())
-        );
+        let api = format!("$JS.API.STREAM.MSG.GET.{}", log_stream(&metadata)?);
         let mappings = if intercept {
             format!("mappings: {{ \"{api}\": \"replay.get\", \"replay.passthrough\": \"{api}\" }}")
         } else {
@@ -77,12 +78,49 @@ impl Fixture {
     pub async fn plan(&self) -> Result<ReplayPlan> {
         ReplayPlan::discover(self.cut().await?).await
     }
+    /// The stream holding the session's log: its own stream, or the shared
+    /// one its cohort location names. Its sequences are stream sequences,
+    /// which a cohort session's entry numbers are not.
     pub async fn stream(&self) -> Result<async_nats::jetstream::stream::Stream> {
-        Ok(self
-            .js
-            .get_stream(stream_name_for_session(&self.metadata.storage_key()))
-            .await?)
+        Ok(self.js.get_stream(log_stream(&self.metadata)?).await?)
     }
+    /// The cohort location the session's record names.
+    pub fn location(&self) -> Result<CohortLocation> {
+        session_log_location(&self.metadata)?.context("not a cohort session")
+    }
+    /// The log of another cohort session created at the same instant, so its
+    /// entries interleave with this session's in one shared stream.
+    pub async fn neighbour(&self) -> Result<NatsSessionLog> {
+        let ours = self.location()?;
+        let mut metadata = SessionMetadata::new(
+            "neighbour",
+            SessionInitializer::named("agent", Default::default())
+                .with_log_layout(SessionLogLayout::Cohort)?,
+        );
+        // The location is minted from the creation time, so mint it again.
+        metadata.created_at = self.metadata.created_at;
+        let location =
+            CohortLocation::mint(Some("agent"), &metadata.storage_key(), metadata.created_at)?;
+        assert_eq!(location.stream, ours.stream);
+        assert_ne!(location.prefix, ours.prefix);
+        metadata.extensions.insert(
+            SESSION_LOG_NAMESPACE.into(),
+            serde_json::to_value(location)?,
+        );
+        self.store.create(&metadata).await?;
+        Ok(NatsSessionLog::new_with_replicas(
+            self.js.clone(),
+            metadata.storage_key(),
+            1,
+        ))
+    }
+}
+
+fn log_stream(metadata: &SessionMetadata) -> Result<String> {
+    Ok(match session_log_location(metadata)? {
+        Some(location) => location.stream,
+        None => stream_name_for_session(&metadata.storage_key()),
+    })
 }
 
 pub(super) fn message(id: Option<&str>, role: MessageRole, text: &str) -> SessionLogEntry {

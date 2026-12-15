@@ -38,7 +38,8 @@ use chrono::{DateTime, Utc};
 use harnx_core::session::SessionLogEntry;
 
 /// Captures successive cuts without ever rebinding a known stream generation.
-/// An initially absent stream can be adopted only by a later, revalidated cut.
+/// An initially absent stream can be adopted only by a later, revalidated cut
+/// or by [`DurableObserver::refresh_identity`].
 #[derive(Clone)]
 pub struct DurableObserver {
     log: NatsSessionLog,
@@ -117,7 +118,12 @@ impl DurableObserver {
         // capture leaves the previously pinned observer unchanged.
         let mut observer = self.clone();
         observer.identity.log = log;
-        observer.validate().await?;
+        // A cohort cut is pinned by the record alone, which the read above
+        // just rechecked; validating again would only repeat it. A legacy
+        // cut still has to recheck its stream's identity.
+        if location.is_none() {
+            observer.validate().await?;
+        }
         *self = observer.clone();
         Ok(ObserverCut { observer, bounds })
     }
@@ -174,7 +180,8 @@ impl DurableObserver {
                 let stream = self.open_stream().await?;
                 self.check_stream(stream.as_ref().map(|stream| stream.cached_info()))?;
                 // An immutable absent-stream cut stays empty, even if a first stream
-                // now exists. Only capture_cut may adopt that stream for later work.
+                // now exists. Only capture_cut and refresh_identity may adopt that
+                // stream for later work.
                 ensure!(
                     self.read_metadata().await?.is_none(),
                     ObserverIdentityLost::StreamChanged
