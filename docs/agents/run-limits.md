@@ -118,18 +118,18 @@ Field reference for `termination`:
 
 An agent that keeps compacting its context without any new input is stopped once it reaches `max_compactions_without_input`. [Compaction limit](../configuration/behavior.md#compaction-limit) describes the key, how compactions are counted and when the limit is checked.
 
-A synchronous `{agent}_session_prompt` returns the stop as an ordinary result, like a timeout. `termination.kind` is `"compaction_limit"` and `sub_agent_progress.status` is `"done"`, because the child stopped cleanly with its session intact. For example, with a limit of 5 (`response` abridged: it also carries the public progress, thinking and usage sections that every synthesized stop has):
+A synchronous `{agent}_session_prompt` returns the stop as an ordinary result, like a timeout. `termination.kind` is `"compaction_limit"` and `sub_agent_progress.status` is `"done"`, because the child stopped cleanly with its session intact. For example, with a limit of 20 (`response` abridged: it also carries the public progress, thinking and usage sections that every synthesized stop has):
 
 ```json
 {
   "session_id": "01948a3f-7b1c-7123-8901-abcdef123456",
-  "response": "The invocation was stopped because the session compacted its context 5 times since the last outside input (limit 5).\n\n…\n\nThe agent paused after 5 compactions without new input (limit 5). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context.\n\n…",
+  "response": "The invocation was stopped because the session compacted its context 20 times since the last outside input (limit 20).\n\n…\n\nThe agent paused after 20 compactions without new input (limit 20). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context.\n\n…",
   "termination": {
     "kind": "compaction_limit",
     "session_id": "01948a3f-7b1c-7123-8901-abcdef123456",
     "usage": { "input_uncached": 120, "cache_write": 0, "output": 45, "budgeted": 165 },
     "thinking_excerpt": null,
-    "retry_hint": "The agent paused after 5 compactions without new input (limit 5). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."
+    "retry_hint": "The agent paused after 20 compactions without new input (limit 20). Send another message to session id `01948a3f-7b1c-7123-8901-abcdef123456` to let it continue from its compacted context."
   }
 }
 ```
@@ -139,7 +139,7 @@ To resume, send another message to the same session. The message resets the coun
 The asynchronous `{agent}_session_send` and `{agent}_session_wait` don't synthesize this result yet. A settled `session_wait` for a stopped turn reports a failed prompt whose `failure` is the worker's raw error text, which ends with the machine-readable marker:
 
 ```text
-Stopped: the session compacted 5 times without new input (limit 5); send another message to continue. harnx:compaction_limit {"limit":5,"compactions":5}
+Stopped: the session compacted 20 times without new input (limit 20); send another message to continue. harnx:compaction_limit {"limit":20,"compactions":20}
 ```
 
 The same resume rule applies: send another message to that `session_id` with `session_send` or `session_prompt`.

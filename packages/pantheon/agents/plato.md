@@ -7,7 +7,7 @@ model_fallbacks:
 - gemini:gemini-4-carbon
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
-max_compactions_without_input: 5
+max_compactions_without_input: 30
 compress_threshold: 200000
 use_tools:
 - bash_exec

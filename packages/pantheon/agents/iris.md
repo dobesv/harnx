@@ -7,7 +7,7 @@ model_fallbacks:
 - claude:claude-sonnet-5-5
 - bedrock:us.moonshotai.kimi-k3
 compaction_agent: compact-dev
-max_compactions_without_input: 10
+max_compactions_without_input: 30
 compact_notice_tokens: 180000
 compress_threshold: 300000
 use_tools:
