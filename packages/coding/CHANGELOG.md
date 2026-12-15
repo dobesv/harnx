@@ -1,6 +1,26 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.1 (2026-12-15)
+
+### Features
+
+- keep new sessions' logs in shared cohort streams (#3441)
+- extend self-compaction to Pytheas and Atlas (#3487)
+- Stop a turn that keeps compacting without new input. A new `max_compactions_without_input` setting (global, per agent front matter, or `HARNX_MAX_COMPACTIONS_WITHOUT_INPUT`) ends the turn with the new termination kind `compaction_limit` after that many compactions since the last user prompt or steering message; one-shot runs exit with code 2, and sending another message to the session resumes it from the saved summary. Compaction summaries now also include a progress check that says whether the agent is progressing, stalled or looping. The shipped Pantheon agents, `coder` and the example agent set the limit (10 for `iris`, `hephaestus`, `sisyphus`, `atlas` and `coder`, 5 for the rest).
+
+### Fixes
+
+- update assistant-ui (#3438)
+- update dependency @assistant-ui/react-markdown to v0.14.27 (#3442)
+- bind actor requests to the authorized session incarnation (#3450)
+- update rust crate nkeys to 0.6.0 (#3473)
+- recover an invocation's reservation after a failed own-stream lookup (#3463)
+- track repeated history reads in ResultRepeatGuard (#3478)
+- align loop-guard replay with live withheld markers (#3484)
+- Raise the shipped `max_compactions_without_input` limits so they only stop turns that have clearly gone wrong. The old values (10 and 5) were close to what healthy turns reach: productive implementer turns in saved sessions hit 5–6 compactions without new input, and orchestrators run for many hours without any. Looping sessions reached 22–28. The limits are now 50 for `atlas`, `sisyphus` and `daedalus`, 30 for `iris`, `hephaestus`, `plato` and `coder`, and 20 for every other agent.
+- Keep review and GitHub credentials out of generic Bash subprocesses; authenticate review templates with tool-scoped environment inheritance in both sandbox modes and keep environment values out of sandbox launcher arguments.
+
 ## 0.6.0 (2026-12-12)
 
 ### Breaking Changes
