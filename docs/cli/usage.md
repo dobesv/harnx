@@ -107,7 +107,16 @@ to stderr after creating the session. Delegations also write a start line, a
 running status line every 10 seconds, and an immediate done or failed line.
 Each status identifies the child agent/session and reports elapsed time,
 input/output/cached tokens, and tool calls; concurrent children are tracked
-independently.
+independently. A tool call that runs past 10 seconds likewise gets a
+`⋯ <tool> still running (<elapsed>)` line every 10 seconds.
+
+When stderr is an interactive terminal, a new status line for the same child
+or tool call overwrites the previous one if nothing else was printed in
+between, so a long wait shows one updating line. A line asking for input
+(`[sub-agent] awaiting ...`) and a final `done`, `failed` or `cancelled` line
+stay on screen. Output piped
+or redirected to a file, and output on Windows, keeps one line per update; set
+`TERM=dumb` to get that on a terminal too.
 
 `--final-only` suppresses the root heading, delegation status, and all other
 startup/progress output. On success, stdout contains only the final response,
