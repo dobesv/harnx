@@ -36,6 +36,7 @@ pub const KNOWN_TOOLSET_NAMES: &[(&str, &str)] = &[
     ("harnx-openapi-tools", "openapi"),
     ("harnx-plans-tools", "plans"),
     ("harnx-proxy-auth", "proxy_auth"),
+    ("harnx-review", "reviews"),
     ("harnx-time-tools", "time"),
 ];
 

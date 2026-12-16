@@ -153,6 +153,12 @@ variables:
 - name: quality_review
   description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
   path: shared/quality-review.md
+- name: review_feedback_reviews
+  description: Review feedback through the harnx-review `reviews_*` tools
+  path: shared/review-feedback-reviews.md
+- name: review_feedback_bash
+  description: Review feedback through the bash `review_*` tools and cloud recipe
+  path: shared/review-feedback-bash.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
@@ -188,6 +194,13 @@ variables:
 {{ast_grep_rewrite}}
 
 {{quality_review}}
+
+{% set has_reviews_tools = (tools | selectattr('name', 'equalto', 'reviews_link') | list | length) > 0 %}
+{% if has_reviews_tools %}
+{{review_feedback_reviews}}
+{% else %}
+{{review_feedback_bash}}
+{% endif %}
 
 {{natural_writing}}
 
