@@ -12,6 +12,7 @@ members = [
     "crates/harnx-credentials",
     "crates/harnx-engine",
     "crates/harnx-session",
+    "crates/harnx-session-delivery",
     "crates/harnx-aws-creds",
     "crates/harnx-k8s-creds",
     "crates/harnx-k8s-sandbox-tools",

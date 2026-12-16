@@ -17,6 +17,7 @@ harnx-core.workspace = true
 harnx-credentials.workspace = true
 harnx-nats-common.workspace = true
 harnx-runtime = { path = "../harnx-runtime" }
+harnx-session-delivery = { path = "../harnx-session-delivery" }
 harnx-toolset.workspace = true
 harnx-toolset-server = { path = "../harnx-toolset-server" }
 cap-std.workspace = true
