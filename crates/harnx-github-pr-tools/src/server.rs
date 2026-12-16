@@ -6,7 +6,10 @@ use crate::{
     config::WatchSettings,
     credentials::{self, SelectedBackend},
     poller::{leader, Poller, PollerDeps},
-    tools::{GithubAccess, GithubPrTools, ToolDeps},
+    tools::{
+        download::{GithubWeb, DEFAULT_WEB_ORIGIN},
+        GithubAccess, GithubPrTools, ToolDeps,
+    },
     watch::{watch_client_options, Clock, Fetcher, RateLimitPolicy, SystemClock},
 };
 use anyhow::{Context, Result};
@@ -15,15 +18,19 @@ use harnx_github::{ApiBase, Backend, Github};
 use harnx_session_delivery::SessionDelivery;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 pub const DEFAULT_API_URL: &str = "https://api.github.com";
 pub const API_URL_ENV: &str = "HARNX_GITHUB_API_URL";
+pub const WEB_URL_ENV: &str = "HARNX_GITHUB_WEB_URL";
 
 /// Server options from the command line and environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerOptions {
     pub session_cluster: Option<String>,
     pub api_url: Option<String>,
+    /// The GitHub web origin (`--github-web-url`), for artifact attachments.
+    pub web_url: Option<String>,
 }
 
 /// What startup reads besides the command line: environment variables, the `gh` CLI
@@ -73,6 +80,33 @@ pub fn api_base(options: &ServerOptions) -> Result<ApiBase> {
     })
 }
 
+/// The GitHub web origin: `--github-web-url` / `HARNX_GITHUB_WEB_URL` when set (HTTPS,
+/// origin only), else `https://github.com` for the default API, else none (attachment
+/// reads are then refused). Errors leave the value out, like `api_base`.
+pub fn web_origin(options: &ServerOptions) -> Result<Option<Url>> {
+    let configured = match options.web_url.as_deref() {
+        Some(url) => url,
+        None if api_base(options)?.base_url().as_str()
+            == ApiBase::default().base_url().as_str() =>
+        {
+            DEFAULT_WEB_ORIGIN
+        }
+        None => return Ok(None),
+    };
+    let url = Url::parse(configured).ok().filter(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    url.map(Some).with_context(|| {
+        format!("the GitHub web URL (--github-web-url or {WEB_URL_ENV}) must be an https:// origin with no path")
+    })
+}
+
 /// The toolset for the runner's factory, configured from the process environment.
 pub fn build(client: Option<async_nats::Client>, options: ServerOptions) -> Result<GithubPrTools> {
     let Some(client) = client else {
@@ -98,6 +132,7 @@ pub fn build_with(
 ) -> Result<GithubPrTools> {
     let settings = WatchSettings::from_env(startup.env)?;
     let api = api_base(&options)?;
+    let origin = web_origin(&options)?;
     let replicas = harnx_nats_common::connect::parse_replicas_env()?.unwrap_or(1);
     let jetstream = async_nats::jetstream::new(client.clone());
     // The runner calls the factory inside its multi-threaded runtime.
@@ -133,6 +168,7 @@ pub fn build_with(
         clock,
         settings,
         session_cluster: options.session_cluster,
+        web: GithubWeb::new(origin, replicas)?,
     })))
 }
 
@@ -150,5 +186,51 @@ mod tests {
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("HARNX_GITHUB_API_URL"), "{error}");
         assert!(api_base(&ServerOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn the_web_origin_follows_the_api_or_the_setting() {
+        let origin = |api: Option<&str>, web: Option<&str>| {
+            web_origin(&ServerOptions {
+                api_url: api.map(str::to_owned),
+                web_url: web.map(str::to_owned),
+                ..ServerOptions::default()
+            })
+            .map(|url| url.map(String::from))
+        };
+        assert_eq!(
+            origin(None, None).unwrap().as_deref(),
+            Some("https://github.com/")
+        );
+        assert_eq!(
+            origin(Some("https://api.github.com/"), None)
+                .unwrap()
+                .as_deref(),
+            Some("https://github.com/")
+        );
+        assert_eq!(
+            origin(Some("https://ghe.example/api/v3"), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            origin(
+                Some("https://ghe.example/api/v3"),
+                Some("https://ghe.example")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("https://ghe.example/")
+        );
+        for bad in [
+            "http://ghe.example",
+            "https://u:secret@ghe.example",
+            "https://ghe.example/x",
+        ] {
+            let error = format!("{:#}", origin(None, Some(bad)).unwrap_err());
+            assert!(
+                error.contains(WEB_URL_ENV) && !error.contains("secret"),
+                "{error}"
+            );
+        }
     }
 }

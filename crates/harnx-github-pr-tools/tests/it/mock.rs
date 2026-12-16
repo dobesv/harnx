@@ -22,7 +22,7 @@ use std::{
 };
 
 pub const PREFIX: &str = "/api/v3/";
-pub const SHA: &str = "abc1234def5678";
+pub const SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
 
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -30,12 +30,18 @@ pub struct Hit {
     pub path: String,
     pub query: String,
     pub headers: HeaderMap,
+    pub body: Vec<u8>,
 }
 
 impl Hit {
     /// The path below the API prefix, without the query.
     pub fn route(&self) -> &str {
         self.path.strip_prefix(PREFIX).unwrap_or(&self.path)
+    }
+
+    /// The request body as JSON (`Null` when empty or not JSON).
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
 }
 
@@ -59,8 +65,10 @@ pub fn query_value(hit: &Hit, name: &str) -> Option<String> {
 pub struct Pr {
     pub pull: Value,
     /// Keyed by route tail: `check-runs`, `statuses`, `issue-comments`,
-    /// `review-comments`, `reviews`.
+    /// `review-comments`, `reviews`, `files`.
     pub lists: HashMap<&'static str, Vec<Value>>,
+    /// What `GET pulls/7` with the diff media type answers; `None` is GitHub's 406.
+    pub diff: Option<String>,
 }
 
 impl Pr {
@@ -82,10 +90,12 @@ impl Pr {
                 "issue-comments",
                 "review-comments",
                 "reviews",
+                "files",
             ]
             .into_iter()
             .map(|kind| (kind, Vec::new()))
             .collect(),
+            diff: None,
         }
     }
 
@@ -129,11 +139,17 @@ struct MockState {
 }
 
 async fn record(State(state): State<Arc<MockState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default();
     let hit = Hit {
-        method: request.method().clone(),
-        path: request.uri().path().to_owned(),
-        query: request.uri().query().unwrap_or_default().to_owned(),
-        headers: request.headers().clone(),
+        method: parts.method,
+        path: parts.uri.path().to_owned(),
+        query: parts.uri.query().unwrap_or_default().to_owned(),
+        headers: parts.headers,
+        body,
     };
     state.hits.lock().unwrap().push(hit.clone());
     if let Some(response) = (state.hook)(&hit) {
@@ -313,6 +329,12 @@ fn serve(world: &mut World, hit: &Hit) -> Response {
             Some(login) => conditional(hit, &json!({ "login": login }), &[]),
             None => reply(StatusCode::FORBIDDEN, &[], "{}"),
         },
+        ["repos", owner, repo, rest @ ..] if hit.method != Method::GET => {
+            match world.prs.get_mut(&format!("{owner}/{repo}")) {
+                Some(pr) => write(hit, pr, rest),
+                None => reply(StatusCode::NOT_FOUND, &[], "{}"),
+            }
+        }
         ["repos", owner, repo, rest @ ..] => {
             let name = format!("{owner}/{repo}");
             let installation = world.installations.get(&name).copied();
@@ -329,12 +351,35 @@ fn serve(world: &mut World, hit: &Hit) -> Response {
                     let open = world.open_by_head.get(&head).cloned().unwrap_or_default();
                     conditional(hit, &Value::Array(open), &[])
                 }
+                ["pulls", "7"] if wants_diff(hit) => match &pr.diff {
+                    Some(diff) => reply(
+                        StatusCode::OK,
+                        &[("content-type", "text/plain; charset=utf-8")],
+                        diff.clone(),
+                    ),
+                    None => reply(StatusCode::NOT_ACCEPTABLE, &[], "{}"),
+                },
                 ["pulls", "7"] => conditional(hit, &pr.pull, &[]),
+                ["pulls", "7", "files"] => page(hit, pr, "files"),
+                ["commits", _] if accepts(hit, "application/vnd.github.sha") => reply(
+                    StatusCode::OK,
+                    &[("content-type", "application/vnd.github.sha")],
+                    pr.pull["head"]["sha"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                ["commits", _, "status"] => page(hit, pr, "status"),
                 ["commits", _, "check-runs"] => page(hit, pr, "check-runs"),
                 ["commits", _, "statuses"] => page(hit, pr, "statuses"),
                 ["issues", "7", "comments"] => page(hit, pr, "issue-comments"),
                 ["pulls", "7", "comments"] => page(hit, pr, "review-comments"),
                 ["pulls", "7", "reviews"] => page(hit, pr, "reviews"),
+                // No `artifacts` list is GitHub's 404 for a repository outside the preview.
+                ["pulls", "7", "artifacts"] if pr.lists.contains_key("artifacts") => {
+                    page(hit, pr, "artifacts")
+                }
+                ["pulls", "7", "artifacts", number] => artifact(hit, pr, number),
                 _ => reply(StatusCode::NOT_FOUND, &[], "{}"),
             }
         }
@@ -342,12 +387,136 @@ fn serve(world: &mut World, hit: &Hit) -> Response {
     }
 }
 
+const WRITTEN_AT: &str = "2026-02-01T00:00:00Z";
+
+fn json_reply(status: StatusCode, value: &Value) -> Response {
+    reply(
+        status,
+        &[("content-type", "application/json")],
+        value.to_string(),
+    )
+}
+
+/// The writes GitHub accepts on pull request #7: edit, comment and artifact publish.
+fn write(hit: &Hit, pr: &mut Pr, rest: &[&str]) -> Response {
+    let input = hit.json();
+    match (&hit.method, rest) {
+        (&Method::PATCH, ["pulls", "7"]) => {
+            for field in ["title", "body"] {
+                if let Some(value) = input.get(field) {
+                    pr.pull[field] = value.clone();
+                }
+            }
+            pr.pull["updated_at"] = json!(WRITTEN_AT);
+            json_reply(StatusCode::OK, &pr.pull)
+        }
+        (&Method::POST, ["issues", "7", "comments"]) => {
+            let id = 5000 + pr.lists.get("issue-comments").map_or(0, Vec::len) as u64;
+            let mut created = comment(id, input["body"].as_str().unwrap_or_default());
+            created["created_at"] = json!(WRITTEN_AT);
+            pr.push("issue-comments", created.clone());
+            json_reply(StatusCode::CREATED, &created)
+        }
+        (&Method::PUT, ["pulls", "7", "artifacts", name]) => {
+            let name = percent_encoding::percent_decode_str(name)
+                .decode_utf8()
+                .unwrap()
+                .into_owned();
+            publish(pr, &name, &input)
+        }
+        _ => reply(StatusCode::NOT_FOUND, &[], "{}"),
+    }
+}
+
+/// Creates or versions the artifact `name`, like GitHub's `PUT .../artifacts/{name}`.
+fn publish(pr: &mut Pr, name: &str, input: &Value) -> Response {
+    // No `artifacts` list is GitHub's 404 for a repository outside the preview.
+    let Some(artifacts) = pr.lists.get_mut("artifacts") else {
+        return reply(StatusCode::NOT_FOUND, &[], "{}");
+    };
+    let kind = input["type"].clone();
+    if let Some(existing) = artifacts.iter_mut().find(|a| a["name"] == name) {
+        if existing["type"] != kind {
+            return json_reply(
+                StatusCode::CONFLICT,
+                &json!({"message": "Artifact type cannot be changed"}),
+            );
+        }
+        existing["body"] = input["body"].clone();
+        existing["commit_oid"] = input.get("commit_oid").cloned().unwrap_or(Value::Null);
+        existing["updated_at"] = json!(WRITTEN_AT);
+        return json_reply(StatusCode::OK, existing);
+    }
+    let number = artifacts
+        .iter()
+        .filter_map(|a| a["number"].as_u64())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let created = json!({
+        "id": 1000 + number, "number": number, "type": kind, "name": name,
+        "body": input["body"], "commit_oid": input.get("commit_oid").cloned().unwrap_or(Value::Null),
+        "creator": {"login": "harnx-bot", "id": 2},
+        "updated_by_actor": {"login": "harnx-bot", "id": 2},
+        "created_at": WRITTEN_AT, "updated_at": WRITTEN_AT,
+    });
+    artifacts.push(created.clone());
+    json_reply(StatusCode::CREATED, &created)
+}
+
+/// One artifact by number, in GitHub's envelope with its versions.
+fn artifact(hit: &Hit, pr: &Pr, number: &str) -> Response {
+    let found = pr.lists.get("artifacts").and_then(|artifacts| {
+        artifacts.iter().find(|artifact| {
+            artifact["number"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .as_deref()
+                == Some(number)
+        })
+    });
+    match found {
+        Some(artifact) => conditional(
+            hit,
+            &json!({"artifact": artifact, "versions": [artifact], "has_next_page": false}),
+            &[],
+        ),
+        None => reply(StatusCode::NOT_FOUND, &[], "{}"),
+    }
+}
+
+fn wants_diff(hit: &Hit) -> bool {
+    accepts(hit, "application/vnd.github.diff")
+}
+
+fn accepts(hit: &Hit, media_type: &str) -> bool {
+    hit.headers
+        .get("accept")
+        .is_some_and(|accept| accept.as_bytes() == media_type.as_bytes())
+}
+
+/// The combined state GitHub derives from the latest statuses.
+fn combined_state(statuses: &[Value]) -> &'static str {
+    let states: Vec<&str> = statuses
+        .iter()
+        .filter_map(|s| s["state"].as_str())
+        .collect();
+    if states.iter().any(|s| *s == "failure" || *s == "error") {
+        "failure"
+    } else if states.is_empty() || states.contains(&"pending") {
+        "pending"
+    } else {
+        "success"
+    }
+}
+
 fn page(hit: &Hit, pr: &Pr, kind: &'static str) -> Response {
     let per_page = param(hit, "per_page").unwrap_or(30);
     let page = param(hit, "page").unwrap_or(1).max(1);
+    let list = if kind == "status" { "statuses" } else { kind };
     let items: Vec<Value> = pr
         .lists
-        .get(kind)
+        .get(list)
         .map(|list| {
             list.iter()
                 .skip((page - 1) * per_page)
@@ -356,10 +525,16 @@ fn page(hit: &Hit, pr: &Pr, kind: &'static str) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    let value = if kind == "check-runs" {
-        json!({"total_count": items.len(), "check_runs": items})
-    } else {
-        Value::Array(items)
+    let all = pr.lists.get(list).map(Vec::as_slice).unwrap_or_default();
+    let value = match kind {
+        "check-runs" => json!({"total_count": all.len(), "check_runs": items}),
+        "status" => json!({
+            "state": combined_state(all),
+            "sha": SHA,
+            "total_count": all.len(),
+            "statuses": items,
+        }),
+        _ => Value::Array(items),
     };
     // GitHub would point at its own host; the watcher must never follow `Link`.
     conditional(

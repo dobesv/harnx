@@ -39,8 +39,8 @@ pub fn complete(outcome: FetchOutcome) -> Snapshot {
 
 const SIX: [&str; 6] = [
     "repos/o/r/pulls/7",
-    "repos/o/r/commits/abc1234def5678/check-runs",
-    "repos/o/r/commits/abc1234def5678/statuses",
+    "repos/o/r/commits/abc1234def5678abc1234def5678abc1234def56/check-runs",
+    "repos/o/r/commits/abc1234def5678abc1234def5678abc1234def56/statuses",
     "repos/o/r/issues/7/comments",
     "repos/o/r/pulls/7/comments",
     "repos/o/r/pulls/7/reviews",

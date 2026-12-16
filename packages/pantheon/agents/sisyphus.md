@@ -27,6 +27,14 @@ use_tools:
 - github_pr_watch_pull_request
 - github_pr_unwatch_pull_request
 - github_pr_list_pull_request_watches
+- github_pr_get_pull_request
+- github_pr_list_pull_request_files
+- github_pr_get_pull_request_diff
+- github_pr_get_pull_request_checks
+- github_pr_list_pull_request_comments
+- github_pr_list_pull_request_artifacts
+- github_pr_get_pull_request_artifact
+- github_pr_read_pull_request_artifact_attachment
 - fs_read
 - fs_ls
 - fs_grep
@@ -171,6 +179,12 @@ variables:
 - name: sisyphus_core
   description: Core identity and instructions for Sisyphus
   path: shared/sisyphus.md
+- name: gh_pr_lookup
+  description: Pull request lookups through the gh CLI
+  path: shared/gh-pr-lookup.md
+- name: pr_artifacts
+  description: Finding and reading reviews and reports published on a pull request
+  path: shared/pr-artifacts.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
@@ -191,6 +205,8 @@ variables:
 
 {{issue_tracker_lookup}}
 
+{{gh_pr_lookup}}
+
 {{repo_docs}}
 
 {{learnings_search}}
@@ -206,6 +222,11 @@ variables:
 {{review_feedback_reviews}}
 {% else %}
 {{review_feedback_bash}}
+{% endif %}
+
+{% set has_pr_artifacts = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_artifacts') | list | length) > 0 %}
+{% if has_pr_artifacts %}
+{{pr_artifacts}}
 {% endif %}
 
 {{pr_watch}}

@@ -48,6 +48,7 @@ comment is posted without attribution, rather than failing.
 | Tool | Where it comes from | Middleware entry |
 | --- | --- | --- |
 | `bash_gh_issue_comment`, `bash_gh_pr_comment`, `bash_gh_pr_reply` | The Pantheon package's `bash_tools/` templates. Outside the package they appear as `pantheon__bash_gh_*`. | `github-attribution`, declared in `packages/{pantheon,coding}/tool_servers/bash.yaml` |
+| `github_pr_comment_on_pull_request` | The native `harnx-github-pr-tools` server, registered as `github_pr` by the Pantheon package. Outside the package it appears as `pantheon__github_pr_comment_on_pull_request`. | `github-pr-attribution`, declared in `packages/pantheon/tool_servers/github_pr.yaml` |
 | `github_add_issue_comment`, `github_update_issue_comment`, `github_add_reply_to_pull_request_comment`, `github_add_comment_to_pending_review`, `github_pull_request_review_write` | The GitHub MCP server in [`example_config/tool_servers/github-token.yaml`](../../example_config/tool_servers/github-token.yaml), which is disabled by default. | `github-mcp-attribution`, declared in the same YAML |
 
 The `github_*` names come from the server's `--name github` argument
@@ -57,7 +58,9 @@ the same prefix.
 
 Calls with no `body` (a reaction-only `github_add_issue_comment`, or a review method with
 no body) are not changed. Other tools, including the read tool `bash_gh_pr_comments`,
-are not matched.
+are not matched. Of the native `github_pr` write tools only the comment tool is:
+`github_pr_update_pull_request` (the description) and
+`github_pr_publish_pull_request_artifact` post without a footer.
 
 The Pantheon `bash_gh_*` tools run `gh` with the credentials already in the environment
 (`GH_TOKEN`, `GITHUB_TOKEN` or `~/.config/gh`), like the other `bash_gh_*` read tools.
@@ -74,7 +77,8 @@ The footer depends on agents using these tools. These paths post without one:
 - `gh pr comment`, `gh api` (including `gh api graphql`) and other `gh` commands run
   through `bash_exec` or `bash_spawn`.
 - `curl` or any other HTTP client.
-- PR and issue descriptions (`gh pr create`, `gh issue create`) and PR review submission
+- PR and issue descriptions (`gh pr create`, `gh issue create`,
+  `github_pr_update_pull_request`), pull request artifacts and PR review submission
   (`gh pr review`). Review bodies posted through the GitHub MCP
   `github_pull_request_review_write` tool are covered.
 - GitHub MCP servers other than the example config's, or that one while it's disabled or
@@ -105,6 +109,24 @@ in any package, while either package is installed with its `bash` tool server en
 Don't add it where neither is. A disable entry in the global `config.yaml`
 resolves before the tool-server entries, so it fails the same way. See
 [Configuring middleware](configuration.md) for resolution order.
+
+Disabling `github-attribution` doesn't touch the native
+`github_pr_comment_on_pull_request` tool. Its footer comes from a separate entry,
+`github-pr-attribution`, declared in `packages/pantheon/tool_servers/github_pr.yaml`.
+To send native PR comments without a footer too, disable both:
+
+```yaml
+middleware:
+  - name: github-attribution
+    enabled: false
+  - name: github-pr-attribution
+    enabled: false
+```
+
+`github-pr-attribution` exists only while the Pantheon package is installed with its
+`github_pr` tool server enabled, and the same `cannot disable an unknown earlier entry`
+rule applies: leave it out of front matter where nothing declares it. An agent that only
+posts through the native tool can disable `github-pr-attribution` alone.
 
 For the GitHub MCP server, delete the `github-mcp-attribution` entry from your copy of
 `github-token.yaml`. Don't disable it in agent front matter: the example server ships

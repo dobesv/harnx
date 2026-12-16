@@ -4,20 +4,20 @@
 //! (or renew) the watch with the caller's delivery route.
 
 use super::{
-    fail, specs::WatchArgs, Caller, GithubAccess, ToolDeps, ToolResult, SESSION_CLUSTER_ENV,
+    fail,
+    rest::{github_error, rate_limited},
+    specs::{Targeted, WatchArgs},
+    Caller, GithubAccess, ToolDeps, ToolResult, SESSION_CLUSTER_ENV,
 };
 use crate::{
-    pr_ref::{self, PrArgs, PrRef, PrRefError, PrTarget},
+    pr_ref::{self, PrRef, PrRefError, PrTarget},
     watch::{
-        baseline,
-        clock::{later, seconds_delay},
-        ignoring_low_remaining_pauses, render, Batch, Event, FetchOutcome, Snapshot, Tick,
-        WatchingSession,
+        baseline, ignoring_low_remaining_pauses, render, Batch, Event, FetchOutcome, Snapshot,
+        Tick, WatchingSession,
     },
 };
 use chrono::{DateTime, Utc};
 use harnx_blob_store::pr_watches::{Registered, Registration, RegistrationKind, WriteError};
-use harnx_github::Error as GithubError;
 use harnx_session_delivery::{capture_route, session_metadata, DeliveryRoute, RouteError};
 use harnx_toolset::ToolInvokeError;
 use serde_json::json;
@@ -45,29 +45,10 @@ pub(super) fn pr_error(error: PrRefError) -> ToolInvokeError {
 
 /// A failed branch lookup, with the same codes (and resume time) as a failed read.
 fn resolve_error(github: &GithubAccess, error: PrRefError, now: DateTime<Utc>) -> ToolInvokeError {
-    let PrRefError::Github(error) = error else {
-        return pr_error(error);
-    };
     match error {
-        GithubError::Paused { resume_at, .. } => rate_limited(resume_at),
-        // The pause the policy set from this response, which also counts repeated hits.
-        GithubError::RateLimited(throttle) => rate_limited(
-            github
-                .policy
-                .latest_hard_pause()
-                .unwrap_or_else(|| later(now, seconds_delay(throttle.retry_after_seconds))),
-        ),
-        GithubError::Unauthorized | GithubError::Forbidden | GithubError::NotFound => fail(
-            format!("pr_not_accessible: the configured GitHub credentials can't read this repository: {error}"),
-        ),
-        other => fail(format!("github_unavailable: {other}")),
+        PrRefError::Github(error) => github_error(github, error, now),
+        other => pr_error(other),
     }
-}
-
-fn rate_limited(resume_at: DateTime<Utc>) -> ToolInvokeError {
-    fail(format!(
-        "rate_limited: GitHub requests are paused until {resume_at}; try again after that"
-    ))
 }
 
 pub(super) fn no_credentials() -> ToolInvokeError {
@@ -99,13 +80,7 @@ fn canonical(snapshot: &Snapshot, pr: &PrRef) -> (String, String) {
 impl ToolDeps {
     pub(super) async fn watch(&self, caller: Caller, args: WatchArgs) -> ToolResult {
         let github = self.github.as_ref().ok_or_else(no_credentials)?;
-        let target = PrTarget::from_args(PrArgs {
-            pr_url: args.pr_url.as_deref(),
-            repo: args.repo.as_deref(),
-            number: args.number,
-            branch: args.branch.as_deref(),
-        })
-        .map_err(pr_error)?;
+        let target = PrTarget::from_args(args.target()).map_err(pr_error)?;
         let (route, session_created_at) = self.reach(&caller).await?;
         let (pr, snapshot) =
             ignoring_low_remaining_pauses(read(github, &target, self.clock.now())).await?;

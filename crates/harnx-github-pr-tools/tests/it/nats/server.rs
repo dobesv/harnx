@@ -19,6 +19,7 @@ fn options(env: &Env) -> ServerOptions {
     ServerOptions {
         session_cluster: None,
         api_url: Some(format!("{}{PREFIX}", env.mock.origin)),
+        web_url: None,
     }
 }
 

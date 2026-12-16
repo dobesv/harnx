@@ -907,7 +907,6 @@ fn shared_orchestrator_prompts_keep_workflow_without_run_limit_prose() -> Result
                 "## Plan Registration",
                 "mark the task as active",
                 "## Task Verification (Argus)",
-                "## Responding to PR Feedback",
             ],
         ),
         (
@@ -943,5 +942,12 @@ fn shared_orchestrator_prompts_keep_workflow_without_run_limit_prose() -> Result
             );
         }
     }
+    // PR feedback handling depends on the registered GitHub tools, so its
+    // Jinja branches live in the agent spec rather than the shared prompt.
+    let atlas = std::fs::read_to_string(root.join("packages/pantheon/agents/atlas.md"))?;
+    assert!(
+        atlas.contains("## Responding to PR Feedback"),
+        "atlas: unrelated workflow lost: ## Responding to PR Feedback"
+    );
     Ok(())
 }

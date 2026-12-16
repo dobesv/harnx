@@ -50,6 +50,9 @@ variables:
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
+- name: gh_pr_lookup
+  description: Pull request lookups through the gh CLI
+  path: shared/gh-pr-lookup.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
@@ -67,6 +70,8 @@ variables:
 {{zosimus_core}}
 
 {{issue_tracker_lookup}}
+
+{{gh_pr_lookup}}
 
 {% set has_sandbox = (tools | selectattr('name', 'equalto', 'sandbox_connect') | list | length) > 0 %}
 {% if has_sandbox %}

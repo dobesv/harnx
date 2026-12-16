@@ -246,6 +246,7 @@ The package includes ready-to-use tool server configs in `tool_servers/`. Bundle
 | `context7.yaml` | `context7_*` | Node.js / npx | Library docs lookup. No API key. |
 | `grep.yaml` | `grep_*` | None (bundled binary) | GitHub code search via grep.app. No API key. |
 | `attachments.yaml` | `attachments_*` | None (bundled binary) | NATS-backed attachment storage using canonical `cid:media:` URLs. |
+| `github_pr.yaml` | `github_pr_*` | GitHub credentials (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`) | Watches, reads and writes GitHub pull requests via `harnx-github-pr-tools` with `linger: never`. Uses `github-pr-attribution` middleware (`middleware/github-attribution.py`) to append the attribution footer to `github_pr_comment_on_pull_request` (opt out with `- name: github-pr-attribution` / `enabled: false`). See [GitHub pull request tools](../../docs/github-pr-tools.md). |
 
 ### Optional credential tool servers (`example_config/credential-tools/`)
 

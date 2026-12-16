@@ -7,7 +7,6 @@ names, URLs, key patterns like `FDEV-`), then the format of any reference the us
 - Jira, through `acli`: `acli jira workitem search --jql "text ~ 'keyword'"` and
   `acli jira workitem view FDEV-1234 --fields "summary,description,comment,status,assignee"`
   (`--fields "*all"` for everything).
-- GitHub, through `gh`: `gh issue view`, `gh issue list --search "keyword" --state all`,
-  `gh pr view --json ...`, `gh pr diff --name-only` and `gh pr view --comments`.
+- GitHub, through `gh`: `gh issue view` and `gh issue list --search "keyword" --state all`.
 
 Summarize what's useful instead of pasting raw output.

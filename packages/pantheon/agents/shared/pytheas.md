@@ -37,7 +37,7 @@ diff, so read them in full. If `origin/HEAD` isn't set (e.g. a shallow clone), r
 
 For Aristarchus, record the observed refs and comparison in `metadata` (local) or `pr-metadata` (PR). Group
 changed paths by feature, including relevant interfaces, tests and scoped instructions.
-Publish the inventory using the Review plan notes contract. Return the
+Write the inventory using the Review plan notes contract. Return the
 `changed-files` root and short group IDs to Aristarchus. On resume, report paths
 with material changes since the previous assessment and any scope you cannot
 verify. Check local edits even when the head is unchanged. Record exclusions and

@@ -4,9 +4,14 @@
 //! GitHub mock and a manual clock. No worker runs: delivery is checked through the
 //! session log and the activation subject (T2 covers a worker picking prompts up).
 
+mod artifacts;
 mod leader;
 mod lifecycle;
 mod poller;
+mod pr_read;
+mod pr_read_delivery;
+mod pr_write;
+mod rest_errors;
 mod scheduling;
 mod server;
 mod tools;
@@ -23,7 +28,7 @@ use harnx_github::Github;
 use harnx_github_pr_tools::{
     config::WatchSettings,
     poller::{leader::Leader, BatchDelivery, PollOutcome, Poller, PollerDeps},
-    tools::{GithubAccess, GithubPrTools, ToolDeps},
+    tools::{download::GithubWeb, GithubAccess, GithubPrTools, ToolDeps},
     watch::{
         watch_client_options, Clock, Fetcher, ManualClock, RateLimitPolicy, DEFAULT_MIN_REMAINING,
     },
@@ -206,6 +211,16 @@ impl Env {
         github: Option<GithubAccess>,
         session_cluster: Option<&str>,
     ) -> GithubPrTools {
+        let web = GithubWeb::new(None, 1).unwrap();
+        self.tools_with_web(github, session_cluster, web)
+    }
+
+    pub fn tools_with_web(
+        &self,
+        github: Option<GithubAccess>,
+        session_cluster: Option<&str>,
+        web: GithubWeb,
+    ) -> GithubPrTools {
         GithubPrTools::new(Some(ToolDeps {
             watches: PrWatches::new(&self.js),
             jetstream: self.js.clone(),
@@ -213,6 +228,7 @@ impl Env {
             clock: self.clock.clone(),
             settings: self.settings,
             session_cluster: session_cluster.map(str::to_owned),
+            web,
         }))
     }
 

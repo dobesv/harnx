@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The `github_pr` toolset: `watch_pull_request`, `unwatch_pull_request` and
-//! `list_pull_request_watches`. Every call acts for the harnx session the worker
-//! attested; without one (MCP modes, plain `invoke`) the tools refuse.
+//! The `github_pr` toolset: watching pull requests (`watch_pull_request`,
+//! `unwatch_pull_request`, `list_pull_request_watches`) and reading them
+//! (`get_pull_request`, `list_pull_request_files`, `get_pull_request_diff`,
+//! `get_pull_request_checks`, `list_pull_request_comments`), and reading its artifacts
+//! (`list_pull_request_artifacts`, `get_pull_request_artifact`,
+//! `read_pull_request_artifact_attachment`), and changing it (`update_pull_request`,
+//! `comment_on_pull_request`, `publish_pull_request_artifact`). Every call acts for the harnx session the
+//! worker attested; without one (MCP modes, plain `invoke`) the tools refuse.
 
+mod artifacts;
+pub mod download;
 mod manage;
+pub mod output;
+mod pr_write;
+mod read;
 mod register;
+mod rest;
 pub mod specs;
 
 use crate::{
@@ -13,6 +24,7 @@ use crate::{
     watch::{Clock, Fetcher, RateLimitPolicy},
 };
 use async_trait::async_trait;
+use download::GithubWeb;
 use harnx_blob_store::pr_watches::PrWatches;
 use harnx_github::Github;
 use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolSpec, Toolset};
@@ -45,6 +57,8 @@ pub struct ToolDeps {
     pub settings: WatchSettings,
     /// The cluster prompts reach cloud sessions through (`--session-cluster`).
     pub session_cluster: Option<String>,
+    /// The GitHub web origin and attachment downloads.
+    pub web: GithubWeb,
 }
 
 pub struct GithubPrTools {
@@ -127,6 +141,7 @@ impl Toolset for GithubPrTools {
         Err(unattested())
     }
 
+    // qual:allow(complexity, max_cyclomatic=14) reason: "flat dispatch table: one arm per tool."
     async fn invoke_with_context(&self, invocation: ToolInvocation) -> ToolResult {
         let caller = attested(&invocation.context)?;
         let deps = self.deps.as_deref().ok_or_else(unattested)?;
@@ -137,6 +152,17 @@ impl Toolset for GithubPrTools {
                 parse::<specs::ListArgs>(invocation.args)?;
                 deps.list(&caller).await
             }
+            specs::GET => deps.get_pull_request(parse(invocation.args)?).await,
+            specs::FILES => deps.list_files(parse(invocation.args)?).await,
+            specs::DIFF => deps.get_diff(parse(invocation.args)?).await,
+            specs::CHECKS => deps.get_checks(parse(invocation.args)?).await,
+            specs::COMMENTS => deps.list_comments(parse(invocation.args)?).await,
+            specs::LIST_ARTIFACTS => deps.list_artifacts(parse(invocation.args)?).await,
+            specs::GET_ARTIFACT => deps.get_artifact(parse(invocation.args)?).await,
+            specs::READ_ATTACHMENT => deps.read_attachment(&caller, parse(invocation.args)?).await,
+            specs::UPDATE => deps.update_pull_request(parse(invocation.args)?).await,
+            specs::COMMENT => deps.comment_on_pull_request(parse(invocation.args)?).await,
+            specs::PUBLISH_ARTIFACT => deps.publish_artifact(parse(invocation.args)?).await,
             other => Err(fail(format!("unknown github_pr tool: {other}"))),
         }
     }
