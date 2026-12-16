@@ -1,0 +1,42 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Aristarchus review delivery flow (#3509, rev 5)</title>
+<style>body{font-family:system-ui,sans-serif;margin:24px;color:#1f2328}h1{font-size:18px}p{font-size:13px;max-width:900px}text{font-family:system-ui,sans-serif;font-size:12px}</style></head>
+<body><h1>Aristarchus review delivery (plan D14)</h1>
+<p>Every review stores the <code>review-result</code> note and ends in a reply to the caller. Posting needs an explicit request to post the review on the pull request (from any caller) and the artifact and/or comment tool. The artifact holds the shareable report (full note chains, redacted, &le;256 KiB encoded).</p>
+<svg width="960" height="760" viewBox="0 0 960 760" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#57606a"/></marker></defs>
+<g stroke="#57606a" stroke-width="1.5" fill="none" marker-end="url(#a)">
+<path d="M300,60 L300,90"/><path d="M300,140 L300,165"/>
+<path d="M390,200 L560,200"/><path d="M300,235 L300,265"/>
+<path d="M390,300 L560,300"/><path d="M300,335 L300,365"/>
+<path d="M390,390 L560,390"/><path d="M300,415 L300,440"/>
+<path d="M300,485 L300,510"/>
+<path d="M390,535 L560,535"/><path d="M210,535 L110,535 L110,600"/>
+<path d="M300,560 L300,600"/><path d="M660,560 L660,600"/>
+<path d="M300,650 L300,680"/>
+<path d="M760,200 L900,200 L900,708 L422,708"/>
+<path d="M760,300 L900,300"/><path d="M760,390 L900,390"/><path d="M760,625 L900,625"/>
+<path d="M110,650 L110,708 L178,708"/>
+</g>
+<rect x="180" y="20" width="240" height="40" rx="8" fill="#ddf4ff" stroke="#0969da"/><text x="300" y="45" text-anchor="middle">Review request arrives (any caller)</text>
+<rect x="180" y="90" width="240" height="50" rx="8" fill="#f6f8fa" stroke="#57606a"/><text x="300" y="112" text-anchor="middle">Run review, store review-result</text><text x="300" y="128" text-anchor="middle">note chains (always)</text>
+<polygon points="300,165 390,200 300,235 210,200" fill="#fff8c5" stroke="#9a6700"/><text x="300" y="197" text-anchor="middle">Explicitly asked to</text><text x="300" y="211" text-anchor="middle">post on the PR?</text>
+<text x="470" y="193" text-anchor="middle">no</text><text x="310" y="255">yes</text>
+<rect x="560" y="170" width="200" height="60" rx="8" fill="#f6f8fa" stroke="#57606a"/><text x="660" y="195" text-anchor="middle">Don't post (plain review</text><text x="660" y="211" text-anchor="middle">requests, delegations)</text>
+<polygon points="300,265 390,300 300,335 210,300" fill="#fff8c5" stroke="#9a6700"/><text x="300" y="297" text-anchor="middle">Artifact or comment</text><text x="300" y="311" text-anchor="middle">tool registered?</text>
+<text x="470" y="293" text-anchor="middle">no (local)</text><text x="310" y="355">yes</text>
+<rect x="560" y="275" width="200" height="50" rx="8" fill="#f6f8fa" stroke="#57606a"/><text x="660" y="304" text-anchor="middle">Say it can't post here</text>
+<polygon points="300,365 390,390 300,415 210,390" fill="#fff8c5" stroke="#9a6700"/><text x="300" y="394" text-anchor="middle">has_pr_artifact?</text>
+<text x="470" y="383" text-anchor="middle">no</text><text x="310" y="432">yes</text>
+<rect x="560" y="360" width="200" height="60" rx="8" fill="#dafbe1" stroke="#1a7f37"/><text x="660" y="385" text-anchor="middle">Comment only: bounded</text><text x="660" y="401" text-anchor="middle">summary comment (&lt;60k)</text>
+<rect x="180" y="440" width="240" height="45" rx="8" fill="#dafbe1" stroke="#1a7f37"/><text x="300" y="460" text-anchor="middle">Build shareable report; publish</text><text x="300" y="476" text-anchor="middle">artifact "Aristarchus review" @ head</text>
+<polygon points="300,510 390,535 300,560 210,535" fill="#fff8c5" stroke="#9a6700"/><text x="300" y="539" text-anchor="middle">Publish result?</text>
+<text x="475" y="528" text-anchor="middle">definite rejection*</text><text x="150" y="528" text-anchor="middle">unknown</text><text x="310" y="585">ok</text>
+<rect x="560" y="510" width="200" height="50" rx="8" fill="#ffebe9" stroke="#cf222e"/><text x="660" y="530" text-anchor="middle">Note artifact failure</text><text x="660" y="546" text-anchor="middle">(incl. too large)</text>
+<rect x="560" y="600" width="200" height="50" rx="8" fill="#dafbe1" stroke="#1a7f37"/><text x="660" y="620" text-anchor="middle">If has_pr_comment: bounded</text><text x="660" y="636" text-anchor="middle">summary comment</text>
+<rect x="190" y="600" width="220" height="50" rx="8" fill="#dafbe1" stroke="#1a7f37"/><text x="300" y="620" text-anchor="middle">If has_pr_comment: short comment</text><text x="300" y="636" text-anchor="middle">with verdict + artifact link</text>
+<rect x="20" y="600" width="160" height="50" rx="8" fill="#ffebe9" stroke="#cf222e"/><text x="100" y="620" text-anchor="middle">Post nothing more;</text><text x="100" y="636" text-anchor="middle">report "may exist"</text>
+<rect x="180" y="680" width="240" height="56" rx="8" fill="#ddf4ff" stroke="#0969da"/><text x="300" y="702" text-anchor="middle">Reply to caller: summary + note URL</text><text x="300" y="718" text-anchor="middle">(+ artifact/comment URLs or failures)</text>
+</svg>
+<p>* Definite rejection = artifacts_unavailable, artifact_conflict, invalid_artifact_input, artifact_too_large, rate_limited. No write is retried. Styling is an assumption (Primer-like colors); plan text D14 is authoritative.</p>
+</body></html>
