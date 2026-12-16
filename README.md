@@ -36,6 +36,7 @@ what you need:
 | `harnx-mcp-server`      | MCP server exposing harnx tools and agents-as-tools over stdio or Streamable HTTP | [README](crates/harnx-mcp-server/README.md)      |
 | `harnx-a2a-server`      | A2A server exposing harnx agents over JSON-RPC and SSE                          | [README](crates/harnx-a2a-server/README.md)      |
 | `harnx-review`          | Standalone GitHub diff-review service and browser UI (`review-web`)             | [Deploying harnx-review](docs/deployment/review.md) |
+| `harnx-github-pr-tools` | Native tool server that watches GitHub pull requests and messages the session on new feedback | [Guide](docs/github-pr-tools.md) |
 
 Install whichever you need. Most users want `harnx` plus `harnx-worker`:
 `harnx` runs agent turns by handing them to a worker over NATS, and it spawns

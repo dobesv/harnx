@@ -1,0 +1,14 @@
+command: harnx-github-pr-tools
+description: >-
+  GitHub pull request tools — watch a pull request so new comments, reviews,
+  failed checks, merge conflicts and its merge or close arrive in the session
+  as messages.
+
+# Credentials come from the worker's environment: GH_TOKEN, then GITHUB_TOKEN,
+# then `gh auth token`. With none, the server starts and the tools say so.
+# See docs/github-pr-tools.md for the watch settings (HARNX_GITHUB_PR_WATCH_*).
+
+# The poller only runs while this process does. Workers count only running
+# turns as users, so the default 60 s linger would stop it between turns and no
+# watched pull request would be polled while the session waits.
+linger: never

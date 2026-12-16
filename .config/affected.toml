@@ -237,6 +237,7 @@ on-affected = [
     "harnx-exa-tools",
     "harnx-fetch-tools",
     "harnx-fs-tools",
+    "harnx-github-pr-tools",
     "harnx-grep-tools",
     "harnx-k8s-creds",
     "harnx-mcp-bridge",

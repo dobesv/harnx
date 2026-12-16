@@ -2,7 +2,9 @@
 
 use super::*;
 
-fn classify(status: StatusCode, headers: &[(&str, &str)], body: &[u8]) -> Option<Error> {
+use crate::error::Error;
+
+fn classify(status: StatusCode, headers: &[(&str, &str)], body: &[u8]) -> Option<Throttle> {
     let headers = headers
         .iter()
         .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
@@ -31,11 +33,11 @@ fn primary_and_secondary_evidence_is_independent_of_error_body_secrets() {
             60,
         ),
     ] {
-        let error = classify(StatusCode::FORBIDDEN, &headers, body).unwrap();
-        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(error.code, "github_rate_limited");
-        assert_eq!(error.retry_after_seconds, Some(expected));
+        let throttle = classify(StatusCode::FORBIDDEN, &headers, body).unwrap();
+        assert_eq!(throttle.retry_after_seconds, expected);
+        let error = Error::RateLimited(throttle);
         assert!(!error.to_string().contains("Private"));
+        assert!(!format!("{error:?}").contains("Private"));
     }
 }
 
@@ -68,7 +70,7 @@ fn only_rate_limit_statuses_and_top_level_messages_are_evidence() {
         classify(StatusCode::TOO_MANY_REQUESTS, &[], b"secret")
             .unwrap()
             .retry_after_seconds,
-        Some(60)
+        60
     );
 }
 
@@ -85,7 +87,8 @@ fn retry_after_precedes_primary_reset_and_valid_large_hints_are_not_shortened() 
         b"",
     )
     .unwrap();
-    assert_eq!(error.retry_after_seconds, Some(123));
+    assert_eq!(error.retry_after_seconds, 123);
+    assert_eq!(error.source, WaitSource::RetryAfter);
     let error = classify(
         StatusCode::FORBIDDEN,
         &[
@@ -95,14 +98,16 @@ fn retry_after_precedes_primary_reset_and_valid_large_hints_are_not_shortened() 
         b"",
     )
     .unwrap();
-    assert!((3598..=3600).contains(&error.retry_after_seconds.unwrap()));
+    assert!((3598..=3600).contains(&error.retry_after_seconds));
+    assert_eq!(error.source, WaitSource::Reset);
+    assert!(error.source.from_header());
     let error = classify(
         StatusCode::TOO_MANY_REQUESTS,
         &[("retry-after", "18446744073709551615")],
         b"",
     )
     .unwrap();
-    assert_eq!(error.retry_after_seconds, Some(u64::MAX));
+    assert_eq!(error.retry_after_seconds, u64::MAX);
 }
 
 #[test]
@@ -116,13 +121,15 @@ fn malformed_hints_and_oversized_messages_are_bounded_not_reflected() {
         "18446744073709551616",
         "9999999999999999999999999999999999999",
     ] {
-        let error = classify(
+        let throttle = classify(
             StatusCode::FORBIDDEN,
             &[("retry-after", value)],
             b"secret-marker",
         )
         .unwrap();
-        assert_eq!(error.retry_after_seconds, Some(60), "{value}");
+        assert_eq!(throttle.retry_after_seconds, 60, "{value}");
+        assert_eq!(throttle.source, WaitSource::Default, "{value}");
+        let error = Error::RateLimited(throttle);
         assert!(!error.to_string().contains("secret-marker"));
     }
     let oversized = format!(
@@ -138,6 +145,28 @@ fn malformed_hints_and_oversized_messages_are_bounded_not_reflected() {
         )
         .unwrap()
         .retry_after_seconds,
-        Some(1)
+        1
     );
+}
+
+#[test]
+fn every_response_reports_remaining_and_reset() {
+    let headers: HeaderMap = [
+        ("x-ratelimit-remaining", "4987"),
+        ("x-ratelimit-reset", "1700000000"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+    .collect();
+    let rate = RateLimit::from_headers(&headers);
+    assert_eq!(rate.remaining, Some(4987));
+    assert_eq!(rate.reset_at, Some(1_700_000_000));
+    assert_eq!(rate.retry_after, None);
+    assert!(rate.classify(StatusCode::OK, b"").is_none());
+    assert!(rate.classify(StatusCode::FORBIDDEN, b"").is_none());
+    let bare = RateLimit::default()
+        .classify(StatusCode::TOO_MANY_REQUESTS, b"")
+        .unwrap();
+    assert_eq!(bare.source, WaitSource::Default);
+    assert!(!bare.source.from_header());
 }

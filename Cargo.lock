@@ -4959,6 +4959,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "harnx-github"
+version = "0.37.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "futures-util",
+ "jsonwebtoken",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "harnx-github-pr-tools"
+version = "0.37.1"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "harnx-blob-store",
+ "harnx-core",
+ "harnx-github",
+ "harnx-metrics",
+ "harnx-nats-common",
+ "harnx-runtime",
+ "harnx-session-delivery",
+ "harnx-test-bins",
+ "harnx-toolset",
+ "harnx-toolset-server",
+ "log",
+ "metrics",
+ "metrics-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "harnx-grep-tools"
 version = "0.37.1"
 dependencies = [
@@ -5454,13 +5506,14 @@ dependencies = [
  "futures-util",
  "harnx-core",
  "harnx-credentials",
+ "harnx-github",
  "harnx-nats-common",
  "harnx-runtime",
+ "harnx-session-delivery",
  "harnx-test-bins",
  "harnx-toolset",
  "harnx-toolset-server",
  "http-body-util",
- "jsonwebtoken",
  "libc",
  "nkeys 0.6.0",
  "percent-encoding",
@@ -5670,6 +5723,23 @@ dependencies = [
  "anyhow",
  "harnx-core",
  "harnx-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "harnx-session-delivery"
+version = "0.37.1"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "chrono",
+ "futures-util",
+ "harnx-core",
+ "harnx-runtime",
+ "harnx-test-bins",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

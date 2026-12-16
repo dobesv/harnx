@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Assemble the toolset (and, over NATS, the poller) from the environment.
+
+use crate::{
+    config::WatchSettings,
+    credentials::{self, SelectedBackend},
+    poller::{leader, Poller, PollerDeps},
+    tools::{GithubAccess, GithubPrTools, ToolDeps},
+    watch::{watch_client_options, Clock, Fetcher, RateLimitPolicy, SystemClock},
+};
+use anyhow::{Context, Result};
+use harnx_blob_store::pr_watches::PrWatches;
+use harnx_github::{ApiBase, Backend, Github};
+use harnx_session_delivery::SessionDelivery;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_API_URL: &str = "https://api.github.com";
+pub const API_URL_ENV: &str = "HARNX_GITHUB_API_URL";
+
+/// Server options from the command line and environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerOptions {
+    pub session_cluster: Option<String>,
+    pub api_url: Option<String>,
+}
+
+/// What startup reads besides the command line: environment variables, the `gh` CLI
+/// and the shutdown signal that stops the poller.
+pub struct Startup<'a> {
+    /// Variable lookup; empty values count as unset.
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// `gh auth token` output.
+    pub gh_cli: &'a dyn Fn() -> Option<String>,
+    pub shutdown: CancellationToken,
+}
+
+/// The GitHub side shared by the tools and the poller, or `None` without credentials.
+pub fn github_access(
+    selected: Option<SelectedBackend>,
+    api: ApiBase,
+    clock: Arc<dyn Clock>,
+    min_remaining: u64,
+) -> Result<Option<GithubAccess>> {
+    let Some(selected) = selected else {
+        log::warn!("github_pr: no GitHub credentials configured; the tools will report that");
+        return Ok(None);
+    };
+    log::info!("github_pr: using {:?} credentials", selected.source);
+    let app_id = match &selected.backend {
+        Backend::App { app_id, .. } => app_id.parse().ok(),
+        _ => None,
+    };
+    let policy = Arc::new(RateLimitPolicy::new(clock, min_remaining));
+    let github = Arc::new(Github::new(
+        selected.backend,
+        watch_client_options(api, policy.clone()),
+    )?);
+    Ok(Some(GithubAccess {
+        fetcher: Arc::new(Fetcher::new(github.clone(), policy.clone()).with_app(app_id)),
+        github,
+        policy,
+    }))
+}
+
+/// The API base from `--github-api-url` / `HARNX_GITHUB_API_URL`. The error leaves the
+/// value out: it can carry credentials (`https://user:token@host`).
+pub fn api_base(options: &ServerOptions) -> Result<ApiBase> {
+    let url = options.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
+    ApiBase::from_url_str(url).with_context(|| {
+        format!("the GitHub API URL (--github-api-url or {API_URL_ENV}) is not a valid http(s) URL")
+    })
+}
+
+/// The toolset for the runner's factory, configured from the process environment.
+pub fn build(client: Option<async_nats::Client>, options: ServerOptions) -> Result<GithubPrTools> {
+    let Some(client) = client else {
+        return Ok(GithubPrTools::new(None));
+    };
+    let startup = Startup {
+        env: &credentials::process_env,
+        gh_cli: &credentials::gh_auth_token,
+        shutdown: harnx_nats_common::shutdown::cancel_token_on_shutdown_signal(),
+    };
+    build_with(client, options, startup)
+}
+
+/// The toolset over NATS. Without a NATS client (MCP modes, `--list-tools`) `build`
+/// reads and connects nothing and every call is refused. With one, the watch bucket is
+/// ensured and, when credentials are configured, the lease-gated poller is spawned
+/// until `startup.shutdown`.
+// qual:allow(iosp) — startup wiring: each step feeds the next, and the poller only starts with credentials.
+pub fn build_with(
+    client: async_nats::Client,
+    options: ServerOptions,
+    startup: Startup<'_>,
+) -> Result<GithubPrTools> {
+    let settings = WatchSettings::from_env(startup.env)?;
+    let api = api_base(&options)?;
+    let replicas = harnx_nats_common::connect::parse_replicas_env()?.unwrap_or(1);
+    let jetstream = async_nats::jetstream::new(client.clone());
+    // The runner calls the factory inside its multi-threaded runtime.
+    let handle = tokio::runtime::Handle::current();
+    let tool_watches =
+        tokio::task::block_in_place(|| handle.block_on(PrWatches::ensure(&jetstream, replicas)))
+            .context("create the PR watches bucket")?;
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let selected = credentials::select_backend(startup.env, startup.gh_cli)?;
+    let github = github_access(selected, api, clock.clone(), settings.min_remaining)?;
+    if let Some(access) = &github {
+        let poller = Arc::new(Poller::new(PollerDeps {
+            watches: PrWatches::new(&jetstream),
+            delivery: Arc::new(SessionDelivery::new(client, replicas)),
+            fetcher: access.fetcher.clone(),
+            policy: access.policy.clone(),
+            clock: clock.clone(),
+            settings,
+        }));
+        let leader = leader::Leader {
+            jetstream: jetstream.clone(),
+            poller,
+            lease: leader::lease_config(replicas),
+            interval: leader::WAKE_INTERVAL,
+            standby_retry: leader::STANDBY_RETRY,
+        };
+        tokio::spawn(leader::supervise(leader, startup.shutdown));
+    }
+    Ok(GithubPrTools::new(Some(ToolDeps {
+        watches: tool_watches,
+        jetstream,
+        github,
+        clock,
+        settings,
+        session_cluster: options.session_cluster,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_api_url_is_reported_without_its_value() {
+        let options = ServerOptions {
+            api_url: Some("ftp://user:hunter2@example.com".into()),
+            ..ServerOptions::default()
+        };
+        let error = format!("{:#}", api_base(&options).expect_err("ftp is refused"));
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("HARNX_GITHUB_API_URL"), "{error}");
+        assert!(api_base(&ServerOptions::default()).is_ok());
+    }
+}

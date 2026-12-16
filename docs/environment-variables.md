@@ -156,7 +156,7 @@ OpenTelemetry distributed tracing is off unless an OTLP endpoint environment var
 
 Prometheus metrics serving is off unless `--metrics-addr` or `HARNX_METRICS_ADDR` is set. See [Prometheus Metrics](metrics.md) for full documentation.
 
-- **HARNX_METRICS_ADDR**: Environment variable fallback for `--metrics-addr` on shared-entrypoint binaries (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-plans-tools`, `harnx-mcp-remote`, `harnx-mcp-bridge`). Address format is `IP:PORT` or `:PORT` (blank host binds `0.0.0.0`).
+- **HARNX_METRICS_ADDR**: Environment variable fallback for `--metrics-addr` on shared-entrypoint binaries (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`, `harnx-plans-tools`, `harnx-mcp-remote`, `harnx-mcp-bridge`). Address format is `IP:PORT` or `:PORT` (blank host binds `0.0.0.0`).
 
 ## Tool filesystem allowlist envs
 
@@ -174,6 +174,20 @@ Prometheus metrics serving is off unless `--metrics-addr` or `HARNX_METRICS_ADDR
 No allow variables or CLI options means deny-all for filesystem and bash tool servers. See [Allowlist migration](migration-allowlist.md) for removed variables.
 
 `HARNX_BASH_ENV_PASSTHROUGH` remains a comma-separated list of host environment variable names forwarded into bash or sandbox-run child processes. Example: `HARNX_BASH_ENV_PASSTHROUGH=GITHUB_TOKEN,SSH_AUTH_SOCK`.
+
+## GitHub PR tool server envs
+
+Read by `harnx-github-pr-tools` at startup. See [GitHub pull request tools](github-pr-tools.md) for how watches are polled and delivered.
+
+- **HARNX_GITHUB_PR_WATCH_POLL_SECONDS**: Seconds between polls of an active watch. Default `900` (15 minutes), minimum `60`.
+- **HARNX_GITHUB_PR_WATCH_IDLE_AFTER_SECONDS**: A watch whose pull request hasn't changed for this long drops to the idle interval. Default `3600`.
+- **HARNX_GITHUB_PR_WATCH_IDLE_POLL_SECONDS**: Seconds between polls of an idle watch. Default `3600`; never shorter than the active interval.
+- **HARNX_GITHUB_PR_WATCH_TTL_SECONDS**: How long a watch lives after it was last registered. Default `259200` (3 days). Calling `watch_pull_request` again renews it; activity on the pull request doesn't.
+- **HARNX_GITHUB_PR_WATCH_MIN_RATE_REMAINING**: Pause polling with a credential once GitHub reports fewer requests left than this, until the limit resets. Default `500`.
+- **HARNX_GITHUB_API_URL**: GitHub REST API base, same as `--github-api-url`. Default `https://api.github.com`. Use `https://<host>/api/v3` for GitHub Enterprise Server, or a caching proxy such as `http://ghproxy` (plain `http` is allowed for in-cluster proxies). Credentials are sent there, so point it only at a proxy you run.
+- **HARNX_GITHUB_PR_SESSION_CLUSTER**: Worker cluster that watch messages are delivered through, same as `--session-cluster`. Set it to the workers' `--cluster` when sessions run on cluster workers; without it, registering from such a session returns `session_cluster_unset`. Sessions held by a local frontend don't need it.
+- **GITHUB_APP_ID**, **GITHUB_APP_PRIVATE_KEY**, **GITHUB_APP_INSTALLATION_ID**: GitHub App credentials, preferred when set. `GITHUB_APP_PRIVATE_KEY` is the path to the PEM file. Without an installation ID the server looks up the installation for each repository.
+- **GH_TOKEN**, **GITHUB_TOKEN**: Token credentials, tried in this order after the App. With neither, the server falls back to `gh auth token`; with no credential at all it still starts and its tools return `github_credentials_missing`.
 
 ## MCP Server Envs
 

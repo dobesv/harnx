@@ -31,6 +31,9 @@ use_tools:
 - reviews_link
 - reviews_reply
 - reviews_resolve
+- github_pr_watch_pull_request
+- github_pr_unwatch_pull_request
+- github_pr_list_pull_request_watches
 - fs_read
 - fs_ls
 - fs_grep
@@ -170,6 +173,9 @@ variables:
 - name: review_feedback_bash
   description: Review feedback through the bash `review_*` tools and cloud recipe
   path: shared/review-feedback-bash.md
+- name: pr_watch
+  description: Watching a pull request with the github_pr tools after delivery
+  path: shared/pr-watch.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
@@ -218,6 +224,8 @@ Work in the current working directory. Don't scan parent directories, sibling pa
 {% else %}
 {{review_feedback_bash}}
 {% endif %}
+
+{{pr_watch}}
 
 {{natural_writing}}
 

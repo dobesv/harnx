@@ -123,8 +123,10 @@ wait, without a `Plan:` link.
 
 Stay active while the pull request is opened and settles:
 
-1. Stream Clio's clickable `delivery_url` and status to the user, then call
-   `bash_wait_for_pr_stable` in the same response; don't end the response after the link.
+1. Stream Clio's clickable `delivery_url` and status to the user. If the pull request
+   exists and `github_pr_watch_pull_request` is available, register the watch (see "Watch
+   the pull request" below). Then call `bash_wait_for_pr_stable` in the same response;
+   don't end the response after the link.
    Pass `pr_url` for an existing pull request. For a compare link, pass Clio's
    `repository` as `repo`, plus `branch`, `head_owner`, and `base` when Clio reported one,
    so the tool waits for the user to open it. Always pass Clio's `head_sha` as

@@ -66,6 +66,92 @@ spec:
             periodSeconds: 5
 ```
 
+### GitHub PR tools: harnx-github-pr-tools
+
+`harnx-github-pr-tools` polls GitHub for the pull requests sessions watch and sends them
+messages; see [GitHub pull request tools](../github-pr-tools.md). Run it as a shared
+Deployment. Replicas are safe: they all answer tool calls, and a lease in `harnx_leases`
+(`sessions/github-pr-watch-poller/poller/lock`, created with `HARNX_NATS_REPLICAS`
+replicas) lets one of them poll at a time. Losing the lease or shutting down stops a poll
+in progress (the next holder re-delivers anything it staged), and a replica whose poller
+panics restarts it with a back-off of up to 5 minutes.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harnx-github-pr-tools
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: harnx-github-pr-tools
+  template:
+    metadata:
+      labels:
+        app: harnx-github-pr-tools
+    spec:
+      containers:
+        - name: github-pr-tools
+          image: ghcr.io/dobesv/harnx:latest
+          command: ["harnx-github-pr-tools"]
+          args:
+            - --session-cluster=default   # the workers' --cluster
+            - --healthz-addr=:8081
+            - --metrics-addr=:8456
+          env:
+            - name: HARNX_SERVER_SCOPE
+              value: shared
+            - name: HARNX_NATS_URL
+              value: nats://nats:4222
+            - name: HARNX_NATS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: harnx-nats, key: token }
+            - name: GITHUB_APP_ID
+              value: "123456"
+            - name: GITHUB_APP_PRIVATE_KEY
+              value: /etc/github-app/private-key.pem
+            # Optional: share a cache through ghproxy.
+            # - name: HARNX_GITHUB_API_URL
+            #   value: http://ghproxy
+          volumeMounts:
+            - name: github-app
+              mountPath: /etc/github-app
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8081 }
+      volumes:
+        - name: github-app
+          secret:
+            secretName: harnx-github-app
+```
+
+Set `--session-cluster` (or `HARNX_GITHUB_PR_SESSION_CLUSTER`) to the workers'
+`--cluster`; without it, watches from cluster sessions fail with `session_cluster_unset`.
+Instead of an App you can set `GH_TOKEN` or `GITHUB_TOKEN` from a secret.
+
+To put [ghproxy](https://github.com/kubernetes-sigs/prow/tree/main/cmd/ghproxy) in front
+of GitHub, run it with `--legacy-disable-disk-cache-partitions-by-auth-header=false` and
+set `HARNX_GITHUB_API_URL=http://ghproxy`. The proxy sees the App's installation tokens,
+so only point the server at a proxy you run.
+
+The NATS user needs:
+
+- the JetStream API to create, read and write the `harnx_pr_watches`,
+  `harnx_tool_registry` and `harnx_tool_invocations` KV buckets;
+- read and write on `harnx_leases` (session leases are read; the poller lease is written);
+- read access to the `harnx_sessions` session metadata;
+- subscribe on `harnx.v1.<scope>.tools.<identity>.>` and `harnx.v1.<scope>.tools.control`,
+  and publish on reply inboxes and the control subject, as for
+  [harnx-review](review.md);
+- for delivery, what a harnx frontend needs to prompt a session: write admission records
+  under `sessions/<storage key>/` in `harnx_sessions`, read and append to session logs, and
+  publish session activations.
+
+Anything that can call the tools can watch any pull request the server's credentials can
+read and have updates sent to its session, so only trusted harnx workers should be able to
+publish on its tool subjects. There's no webhook receiver to expose.
+
 ### Filesystem and shell tools: use sandbox gateway
 
 `harnx-fs-tools` and `harnx-bash-tools` are not suitable as standalone container deployments. A standalone container has its own isolated, empty filesystem rather than the repository or project files that agents need to inspect and modify.
