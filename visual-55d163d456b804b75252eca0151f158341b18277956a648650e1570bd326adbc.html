@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>pr_watch poll flow (rev 2)</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:24px;color:#1f2328;background:#fff}
+h1{font-size:20px;margin:0 0 4px} p{font-size:13px;color:#59636e;margin:0 0 16px;max-width:900px}
+svg text{font-size:12px;fill:#1f2328} .b{fill:#f6f8fa;stroke:#8c959f} .d{fill:#fff8c5;stroke:#9a6700}
+.g{fill:#dafbe1;stroke:#1a7f37} .r{fill:#ffebe9;stroke:#cf222e} .l{stroke:#57606a;fill:none;marker-end:url(#a)} .t{font-size:11px;fill:#59636e}
+</style></head><body>
+<h1>pr_watch: registration and poll flow (revision 2)</h1>
+<p>Supersedes the first diagram. REST only, conditional GETs, idle back-off, 3-day TTL, staged batches. Steps 1–4 of the loop read NATS only; GitHub is touched only for due, unpaused watches.</p>
+<svg width="1060" height="900" viewBox="0 0 1060 900">
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#57606a"/></marker></defs>
+<!-- registration -->
+<rect class="b" x="20" y="20" width="300" height="44" rx="6"/><text x="32" y="40">watch_pull_request (pr_url | repo+number | repo+branch)</text><text class="t" x="32" y="56">session from ToolInvocationContext only</text>
+<rect class="d" x="20" y="84" width="300" height="60" rx="6"/><text x="32" y="104">MCP mode? no creds? branch ambiguous?</text><text x="32" y="120">PR closed? hard rate-limit pause?</text><text class="t" x="32" y="136">any yes → tool error</text>
+<rect class="b" x="20" y="164" width="300" height="60" rx="6"/><text x="32" y="184">capture_route from session lease</text><text x="32" y="200">baseline fetch (marks existing seen)</text><text class="t" x="32" y="216">current failures/conflict returned in result</text>
+<rect class="g" x="20" y="244" width="300" height="60" rx="6"/><text x="32" y="264">upsert record: expires_at = now + 3d</text><text x="32" y="280">last_activity_at = now</text><text class="t" x="32" y="296">next_poll_at = now + 15m (re-register renews)</text>
+<path class="l" d="M170,64 V84"/><path class="l" d="M170,144 V164"/><path class="l" d="M170,224 V244"/>
+<!-- loop -->
+<rect class="b" x="380" y="20" width="320" height="44" rx="6"/><text x="392" y="40">Lease holder wakes every 60 s</text><text class="t" x="392" y="56">for each watch record</text>
+<rect class="d" x="380" y="84" width="320" height="60" rx="6"/><text x="392" y="104">1. pending batch?</text><text class="t" x="392" y="120">expired/session gone → delete; row_exists → commit;</text><text class="t" x="392" y="136">else redeliver same id; Failed → keep, retry next wake</text>
+<rect class="r" x="380" y="164" width="320" height="44" rx="6"/><text x="392" y="184">2–4. terminal / session metadata missing / expired</text><text class="t" x="392" y="200">→ delete silently</text>
+<rect class="d" x="380" y="228" width="320" height="44" rx="6"/><text x="392" y="248">5. now ≥ next_poll_at and bucket not paused?</text><text class="t" x="392" y="264">no → skip (no GitHub request)</text>
+<rect class="b" x="380" y="292" width="320" height="84" rx="6"/><text x="392" y="312">6. Conditional GETs (If-None-Match)</text><text class="t" x="392" y="328">pulls/{n}; commits/{sha}/check-runs; commits/{sha}/status;</text><text class="t" x="392" y="344">issues/{n}/comments, pulls/{n}/comments, pulls/{n}/reviews</text><text class="t" x="392" y="360">pages by page=N; tick memo + ETag LRU; 304 = free primary</text>
+<rect class="d" x="380" y="396" width="320" height="60" rx="6"/><text x="392" y="416">Outcome</text><text class="t" x="392" y="432">Complete | Transient | RateLimited | NotAccessible</text><text class="t" x="392" y="448">PR closed/merged → terminal batch even if lists failed</text>
+<rect class="r" x="740" y="396" width="300" height="60" rx="6"/><text x="752" y="416">Not Complete: keep cursors</text><text class="t" x="752" y="432">RateLimited → pause bucket until hint</text><text class="t" x="752" y="448">next_poll_at = max(now+active, resume)</text>
+<rect class="b" x="380" y="476" width="320" height="44" rx="6"/><text x="392" y="496">7. diff (pure) → events, snapshot changed?</text><text class="t" x="392" y="512">changed → last_activity_at = now</text>
+<rect class="d" x="380" y="540" width="320" height="44" rx="6"/><text x="392" y="560">events?</text><text class="t" x="392" y="576">no → CAS cursors + schedule</text>
+<rect class="g" x="380" y="604" width="320" height="76" rx="6"/><text x="392" y="624">stage pending {seq, text, cursors, schedule}</text><text x="392" y="640">deliver_text(id = prwatch-gen-seq)</text><text class="t" x="392" y="656">idle session wakes; busy session gets steering</text><text class="t" x="392" y="672">commit: cursors, clear pending, seq+1</text>
+<rect class="r" x="740" y="604" width="300" height="44" rx="6"/><text x="752" y="624">terminal batch committed</text><text class="t" x="752" y="640">→ delete watch</text>
+<rect class="b" x="380" y="700" width="320" height="76" rx="6"/><text x="392" y="720">schedule</text><text class="t" x="392" y="736">quiet &lt; 1 h → next_poll_at = now + 15 m</text><text class="t" x="392" y="752">quiet ≥ 1 h → next_poll_at = now + 60 m</text><text class="t" x="392" y="768">any change or re-register → active again</text>
+<path class="l" d="M540,64 V84"/><path class="l" d="M540,144 V164"/><path class="l" d="M540,208 V228"/><path class="l" d="M540,272 V292"/><path class="l" d="M540,376 V396"/>
+<path class="l" d="M700,426 H740"/><path class="l" d="M540,456 V476"/><path class="l" d="M540,520 V540"/><path class="l" d="M540,584 V604"/><path class="l" d="M700,626 H740"/><path class="l" d="M540,680 V700"/>
+<text class="t" x="20" y="830">Credential buckets: token mode = one bucket; App mode = one per installation id, plus an "app" bucket for JWT lookup/mint calls that pauses all App work.</text>
+<text class="t" x="20" y="848">Rate limits: retry-after, else x-ratelimit-reset when remaining = 0, else 60 s doubling to 1 h; hints never shortened. Low-remaining guard (&lt; 500) pauses after the current watch's fetch.</text>
+<text class="t" x="20" y="866">API base: --github-api-url / HARNX_GITHUB_API_URL (e.g. http://ghproxy); no GraphQL; no redirects followed.</text>
+</svg></body></html>
