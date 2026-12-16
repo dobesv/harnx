@@ -404,19 +404,23 @@ mod tests {
         assert_eq!(output::encoded_len(&result), minimum);
     }
 
+    /// The minimum reserves the widest offset however short the first page's is (offset 1
+    /// or 3 against the 5-digit body length), and never splits the first character.
     #[test]
-    fn the_minimum_reserves_the_widest_offset_from_the_start() {
-        // Offset 1 takes one digit, the body length five: the minimum must allow for five.
-        let body = format!("\u{1}{}", "y".repeat(10_000));
-        let budget = 4096;
-        let pad = budget - 3 - output::encoded_len(&empty_page(0, &body));
-        let error = fit_body(&mut padded(pad), &body, 0, budget).unwrap_err();
-        let minimum = reported_minimum(error);
-        let mut result = padded(pad);
-        fit_body(&mut result, &body, 0, minimum).unwrap();
-        assert_eq!(result["body"], "\u{1}");
-        assert_eq!(result["next_body_offset"], 1);
-        assert!(output::encoded_len(&result) <= minimum);
+    fn the_minimum_from_the_start_fits_the_first_character() {
+        // Room for two bytes of body: neither U+0001 (six escaped) nor "€" (three) fits.
+        for (first, len) in [("\u{1}", 1), ("€", 3)] {
+            let body = format!("{first}{}", "y".repeat(10_000));
+            let budget = 4096;
+            let pad = budget - 2 - output::encoded_len(&empty_page(0, &body));
+            let error = fit_body(&mut padded(pad), &body, 0, budget).unwrap_err();
+            let minimum = reported_minimum(error);
+            let mut result = padded(pad);
+            fit_body(&mut result, &body, 0, minimum).unwrap();
+            assert_eq!(result["body"], first);
+            assert_eq!(result["next_body_offset"], len);
+            assert!(output::encoded_len(&result) <= minimum, "{first:?}");
+        }
     }
 
     #[test]

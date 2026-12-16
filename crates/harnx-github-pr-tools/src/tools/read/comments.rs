@@ -47,6 +47,7 @@ impl ToolDeps {
             mut items,
             kept,
             cutoff,
+            stalled,
         } = merge(&sources, since);
         let mut result = json!({"pull_request": pr.label(), "complete": true});
         // A capped source may have more items, even when its newest are in the list.
@@ -68,7 +69,11 @@ impl ToolDeps {
         let values = items.into_iter().map(|(_, value)| value).collect();
         let included = output::fit_list(&mut result, field, values, target.budget)?;
         // With everything kept included, a capped source continues after its last item.
-        let next = times.get(included).or(cutoff.as_ref()).copied();
+        // A stalled source's unread items may be anywhere from `since` on, so no
+        // `next_since` is safe: any later time could skip one for good.
+        let next = (!stalled)
+            .then(|| times.get(included).or(cutoff.as_ref()).copied())
+            .flatten();
         continuation::finish(&mut result, next, &times, (included, since));
         Ok(result)
     }
@@ -81,21 +86,26 @@ impl ToolDeps {
 /// result incomplete: GitHub's reviews list takes no `since`, and the comment lists filter
 /// `since` by update time, so 1000 older comments edited since then fill every read and
 /// none of them is new enough to advance `next_since`. Cutting there would move
-/// `next_since` past comments nobody read.
+/// `next_since` past comments nobody read, and so would a cut in another source, so such
+/// a stalled source withholds `next_since` altogether.
 fn merge(sources: &[Source], since: Option<DateTime<Utc>>) -> Merged {
-    let cutoff = sources
+    // The last item time of each capped source a continuation can move through: `None`
+    // for one stalled before `since`.
+    let lasts: Vec<Option<DateTime<Utc>>> = sources
         .iter()
         .filter(|source| source.paged.capped && source.kind != Kind::Review)
-        .filter_map(|source| {
+        .map(|source| {
             source
                 .paged
                 .items
                 .iter()
                 .filter_map(|item| created(source.kind, item))
                 .max()
+                .filter(|last| since.is_none_or(|since| *last >= since))
         })
-        .filter(|last| since.is_none_or(|since| *last >= since))
-        .min();
+        .collect();
+    let stalled = lasts.iter().any(Option::is_none);
+    let cutoff = lasts.into_iter().flatten().min();
     let mut items: Vec<(DateTime<Utc>, Value)> = sources
         .iter()
         .flat_map(|source| {
@@ -118,6 +128,7 @@ fn merge(sources: &[Source], since: Option<DateTime<Utc>>) -> Merged {
         items,
         kept,
         cutoff,
+        stalled,
     }
 }
 
@@ -128,6 +139,9 @@ struct Merged {
     kept: usize,
     /// The last item time of the first capped source.
     cutoff: Option<DateTime<Utc>>,
+    /// A capped source holds only items from before `since`, so its unread items could
+    /// be anywhere from `since` on.
+    stalled: bool,
 }
 
 async fn read(api: Api, pr: &PrRef, since: Option<&str>) -> Result<Vec<Source>, ApiError> {

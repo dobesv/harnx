@@ -70,9 +70,8 @@ impl ToolDeps {
         // Each summary is cut to SUMMARY_BYTES whatever the budget, the full text behind
         // the run's details_url. That's the reason only when nothing was dropped: a page
         // cap or budget cut tells the caller more.
-        if summary_capped && result["complete"] == true {
-            result["complete"] = false.into();
-            result["incomplete_reason"] = "summary_cap".into();
+        if summary_capped {
+            output::mark_incomplete_after_fit(&mut result, "summary_cap", target.budget)?;
         }
         Ok(result)
     }
