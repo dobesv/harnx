@@ -137,6 +137,16 @@ shapes caused 23 of 31 CI failures in one sample of 100 runs. The `ci` profile's
 hang, so an in-test backstop only has to beat 240s and say something more useful
 than a SIGKILL would.
 
+Driving tool calls through the real NATS tool path (`eval_tool_calls` against a
+tool-server subprocess such as `harnx-plans-tools`) costs ~20–30 ms per call
+in debug builds on Linux (including ~5 ms if `build_tool_eval_context` runs
+per call) and several times more on macOS CI runners. Tests that issue many
+tool calls should reuse one `ToolEvalContext` per worker, keep sequential call
+counts small or run independent calls concurrently with a bounded semaphore
+(see `crates/harnx-runtime/tests/it/bash_script_mode/review_scale.rs`), and stay
+well below the CI 240s terminate limit (`60s` `slow-timeout` × 4 in
+`.config/nextest.toml`).
+
 When one of these tests fails, check a passing run's timings for the same block
 before blaming the test. If the whole block is slow, the margin is the bug.
 
@@ -335,11 +345,18 @@ a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
   broker tool discovery while the test session listens on `spawn_nats_server`.
   Set both `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` together (any non-empty token
   such as `"unused"` works on an unauthenticated test broker; `HARNX_NATS_URL`
-  alone fails `resolve_local_nats_server_config`). If the test launches another
-  workspace binary such as `harnx-review`, ensure it exists next to the test
-  executable (`nextest` builds only the crates it tests; see
-  `resolve_workspace_binary`) and point any local cache env (e.g.
-  `HARNX_REVIEW_LOCAL_CACHE_BASE`) into the test temp dir.
+  alone fails `resolve_local_nats_server_config`). When a test launches another
+  workspace binary such as `harnx-review`, ensure it is built via
+  `workspace_binary` (`crates/harnx-runtime/tests/it/common/mod.rs`) and point
+  any local cache env (e.g. `HARNX_REVIEW_LOCAL_CACHE_BASE`) into the test temp
+  dir.
+- **Rebuild spawned tool-server and sibling binaries explicitly.** `nextest`
+  builds only the crates it tests, and `workspace_binary` looks in
+  `target/debug` next to the test executable and runs `cargo build -p <pkg>`
+  only when the binary is missing. After editing a tool server (such as
+  `harnx-plans-tools`) or a shared library crate, run `cargo build -p <pkg>`
+  (or `cargo build --workspace`) before running targeted `nextest` tests, or they
+  will execute the stale binary in `target/debug`.
 - **Populate `input.resolved_tools` in `AgentCallFn` prompt-capture stubs.** In
   production, `prepare_completion_data` (`crates/harnx-runtime/src/config/input.rs`)
   populates `input.resolved_tools` from `config.read().select_tools(input.agent())`
