@@ -1,10 +1,17 @@
 //! A review can be published and read using only the plans tool server.
+//!
+//! The test makes over a thousand tool calls. Each worker builds its eval
+//! context once, and calls that don't depend on each other run concurrently;
+//! only the reader's walk down each continuation chain has to be sequential.
+//! Done one at a time, the calls took over 240s on macOS CI runners.
 use super::{
     plans_complete::{Fixture, PLAN},
     script_mode_config,
 };
 use anyhow::{ensure, Context, Result};
+use futures_util::{future::try_join_all, stream, StreamExt, TryStreamExt};
 use harnx_core::{instance::ServerScope, tool::ToolCall};
+use harnx_engine::tool::ToolEvalContext;
 use harnx_runtime::{
     bash_provider::BashEvalContextSlot,
     config::ConfigLock,
@@ -12,23 +19,41 @@ use harnx_runtime::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
-struct Worker<'a> {
-    config: Arc<ConfigLock>,
-    scope: &'a ServerScope,
-    allowed: &'a str,
+/// Most tool calls a single `Worker` has in flight at once. The `Worker`
+/// enforces it with a semaphore, so it holds however many streams (for
+/// example the three judges) are driving the worker. Each call opens its own
+/// NATS connection, which is why the total needs a cap. The streams'
+/// `buffered` widths only decide how much work is queued.
+const CONCURRENCY: usize = 16;
+
+struct Worker {
+    ctx: Arc<ToolEvalContext>,
+    // The slot holds only a weak reference to `ctx`.
+    _slot: Arc<BashEvalContextSlot>,
+    in_flight: Semaphore,
 }
 
-impl Worker<'_> {
-    async fn call(&self, name: &str, args: Value) -> Result<Value> {
+impl Worker {
+    async fn new(config: &Arc<ConfigLock>, scope: &ServerScope, allowed: &str) -> Self {
         let slot = BashEvalContextSlot::new();
-        let mut params = BuildToolEvalContextParams::new(&self.config, self.scope);
-        params.agent_use_tools = Some(self.allowed);
+        let mut params = BuildToolEvalContextParams::new(config, scope);
+        params.agent_use_tools = Some(allowed);
         params.bash_context_slot = Some(slot.clone());
         let ctx = Arc::new(build_tool_eval_context(params).await);
         slot.set(&ctx);
+        Self {
+            ctx,
+            _slot: slot,
+            in_flight: Semaphore::new(CONCURRENCY),
+        }
+    }
+
+    async fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let _permit = self.in_flight.acquire().await?;
         let result = harnx_engine::tool::eval_tool_calls(
-            &ctx,
+            &self.ctx,
             vec![ToolCall::new(
                 name.into(),
                 args,
@@ -53,7 +78,8 @@ impl Worker<'_> {
         let body = page.to_string();
         ensure!(body.len() < 8192, "review page exceeds budget");
         self.call("plans_add_note", json!({"plan":PLAN,"id":name,"body":body}))
-            .await?;
+            .await
+            .with_context(|| format!("write note {name}"))?;
         Ok(())
     }
 
@@ -63,7 +89,8 @@ impl Worker<'_> {
                 "plans_get_note",
                 json!({"plan":PLAN,"note_id":name,"max_output_bytes":131072,"on_overflow":"error"}),
             )
-            .await?;
+            .await
+            .with_context(|| format!("read note {name}"))?;
         let doc: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().context("note text")?)?;
         ensure!(
@@ -89,24 +116,41 @@ impl Worker<'_> {
             page["next"] = Value::Null;
             return self.write(root, page).await;
         }
-        let mut next = Value::Null;
-        for (index, chunk) in rows.chunks(size).enumerate().rev() {
-            let id = if index == 0 {
+        let id = |index: usize| {
+            if index == 0 {
                 root.to_owned()
             } else {
                 format!("{root}-r1-{index}")
-            };
+            }
+        };
+        let chunks: Vec<_> = rows.chunks(size).collect();
+        let mut pages = chunks.iter().enumerate().map(|(index, chunk)| {
             let mut page = if index == 0 {
                 header.clone()
             } else {
                 json!({})
             };
             page[field] = json!(chunk);
-            page["next"] = next;
-            self.write(&id, page).await?;
-            next = json!(id);
-        }
-        Ok(())
+            page["next"] = if index + 1 < chunks.len() {
+                json!(id(index + 1))
+            } else {
+                Value::Null
+            };
+            (id(index), page)
+        });
+        let (root_id, root_page) = pages.next().context("root page")?;
+        // Page IDs are fixed up front, so continuations can be written in any
+        // order. Writing them concurrently is a test-fixture shortcut: real
+        // reviewers write tail-first (see
+        // packages/pantheon/agents/shared/review-records.md). Only the
+        // root-last ordering matters to readers, so they never find a root
+        // whose chain is incomplete.
+        stream::iter(pages)
+            .map(|(id, page)| async move { self.write(&id, page).await })
+            .buffer_unordered(CONCURRENCY)
+            .try_collect::<()>()
+            .await?;
+        self.write(&root_id, root_page).await
     }
 
     async fn read_pages(&self, root: &str, field: &str) -> Result<Vec<Value>> {
@@ -139,50 +183,64 @@ fn changed_files() -> Vec<Value> {
         .collect()
 }
 
-async fn specialist_findings(
-    writer: &Worker<'_>,
-    files: &[Value],
-) -> Result<(Vec<Value>, Vec<Value>)> {
+async fn specialist_findings(writer: &Worker, files: &[Value]) -> Result<(Vec<Value>, Vec<Value>)> {
     writer
         .write_pages("changed-files", "files", files, json!({}), 50)
         .await?;
+    let batches: Vec<_> = files.chunks(4).cycle().take(300).enumerate().collect();
+    // `buffered` keeps the specialists' order, so findings and gaps come back
+    // in the order the result pages and gap pages expect.
+    let notes: Vec<(Value, Vec<Value>)> = stream::iter(batches)
+        .map(|(n, batch)| specialist(writer, n, batch))
+        .buffered(CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut gaps = Vec::new();
     let mut findings = Vec::new();
-    for (n, batch) in files.chunks(4).cycle().take(300).enumerate() {
-        let group = batch[0]["group"].as_str().context("group ID")?;
-        let reviewer = format!("muse-{group}-{}", n + 1);
-        let gap = json!({"reviewer":reviewer,"path":batch[0]["path"],"reason":"Platform-specific behavior was not inspected"});
-        let local: Vec<_> = batch
-            .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                json!({
-                    "id": format!("{reviewer}-F{i}"),
-                    "path": file["path"],
-                    "category": "Blocker",
-                    "evidence": "failure case ".repeat(80),
-                    "impact": "incorrect result",
-                    "fix": "handle the missing case"
-                })
-            })
-            .collect();
-        let name = format!("findings-{reviewer}");
-        writer
-            .write(
-                &name,
-                json!({"reviewer":reviewer,"findings":local,"gaps":[gap],"next":null}),
-            )
-            .await?;
-        let note = writer.read(&name).await?;
-        assert_eq!(note["gaps"], json!([gap]));
+    for (gap, local) in notes {
         gaps.push(gap);
-        findings.extend_from_slice(note["findings"].as_array().context("specialist findings")?);
+        findings.extend(local);
     }
     Ok((findings, gaps))
 }
 
+/// Publish one specialist's findings note and read it back.
+async fn specialist(writer: &Worker, n: usize, batch: &[Value]) -> Result<(Value, Vec<Value>)> {
+    let group = batch[0]["group"].as_str().context("group ID")?;
+    let reviewer = format!("muse-{group}-{}", n + 1);
+    let gap = json!({"reviewer":reviewer,"path":batch[0]["path"],"reason":"Platform-specific behavior was not inspected"});
+    let local: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            json!({
+                "id": format!("{reviewer}-F{i}"),
+                "path": file["path"],
+                "category": "Blocker",
+                "evidence": "failure case ".repeat(80),
+                "impact": "incorrect result",
+                "fix": "handle the missing case"
+            })
+        })
+        .collect();
+    let name = format!("findings-{reviewer}");
+    writer
+        .write(
+            &name,
+            json!({"reviewer":reviewer,"findings":local,"gaps":[gap],"next":null}),
+        )
+        .await?;
+    let note = writer.read(&name).await?;
+    assert_eq!(note["gaps"], json!([gap]));
+    let findings = note["findings"]
+        .as_array()
+        .context("specialist findings")?
+        .clone();
+    Ok((gap, findings))
+}
+
 async fn publish_judged_result(
-    writer: &Worker<'_>,
+    writer: &Worker,
     findings: &mut [Value],
     gaps: &[Value],
 ) -> Result<()> {
@@ -190,13 +248,18 @@ async fn publish_judged_result(
         .iter()
         .map(|f| json!({"id":f["id"],"vote":"confirm","reason":"verified the failure path"}))
         .collect();
-    for judge in ["minos", "rhadamanthus", "aeacus"] {
-        let name = format!("discourse-{judge}");
-        writer
-            .write_pages(&name, "verdicts", &votes, json!({"judge":judge}), 40)
-            .await?;
-        assert_eq!(writer.read_pages(&name, "verdicts").await?, votes);
-    }
+    try_join_all(["minos", "rhadamanthus", "aeacus"].map(|judge| {
+        let votes = &votes;
+        async move {
+            let name = format!("discourse-{judge}");
+            writer
+                .write_pages(&name, "verdicts", votes, json!({"judge":judge}), 40)
+                .await?;
+            assert_eq!(&writer.read_pages(&name, "verdicts").await?, votes);
+            anyhow::Ok(())
+        }
+    }))
+    .await?;
     for finding in findings.iter_mut() {
         finding["vote"] = json!("confirm");
         finding["reason"] = json!("All three Judges verified the failure path");
@@ -221,7 +284,7 @@ async fn publish_judged_result(
     Ok(())
 }
 
-async fn check_gaps(reader: &Worker<'_>, root: &Value, gaps: &[Value]) -> Result<()> {
+async fn check_gaps(reader: &Worker, root: &Value, gaps: &[Value]) -> Result<()> {
     assert_eq!(root["state"], "partial");
     assert_eq!(root["total_gaps"], 300);
     let mut reported_gaps = root["gaps"].as_array().context("root gaps")?.clone();
@@ -231,7 +294,7 @@ async fn check_gaps(reader: &Worker<'_>, root: &Value, gaps: &[Value]) -> Result
     Ok(())
 }
 
-async fn check_replacement(writer: &Worker<'_>, reader: &Worker<'_>, root: Value) -> Result<()> {
+async fn check_replacement(writer: &Worker, reader: &Worker, root: Value) -> Result<()> {
     let old_next = root["next"].as_str().context("first continuation ID")?;
     let previous_page = reader.read(old_next).await?;
     let revised = json!({"id":"muse-g1-1-F0","category":"Highlight","path":"src/file-0.rs","evidence":"rechecked the change","impact":"handled correctly","fix":"none","vote":"adjust","reason":"repair verified"});
@@ -258,29 +321,28 @@ async fn check_replacement(writer: &Worker<'_>, reader: &Worker<'_>, root: Value
 #[tokio::test(flavor = "multi_thread")]
 async fn nats_review_result_can_be_read_from_the_plan_alone() -> Result<()> {
     let f = Fixture::new().await?;
-    let writer = Worker {
-        config: f.config.clone(),
-        scope: &f.scope,
-        allowed: "plans_add_note,plans_update_note,plans_get_note",
-    };
+    let writer = Worker::new(
+        &f.config,
+        &f.scope,
+        "plans_add_note,plans_update_note,plans_get_note",
+    )
+    .await;
     let files = changed_files();
     let (mut findings, gaps) = specialist_findings(&writer, &files).await?;
     publish_judged_result(&writer, &mut findings, &gaps).await?;
     let reader_config = script_mode_config(&["plans_get_note"]);
     harnx_runtime::tool_context::refresh_nats_tool_declarations(&reader_config, &f.scope).await;
-    let reader = Worker {
-        config: reader_config,
-        allowed: "plans_get_note",
-        ..writer
-    };
+    let reader = Worker::new(&reader_config, &f.scope, "plans_get_note").await;
     let root = reader.read("review-result").await?;
-    assert_eq!(reader.read_pages("changed-files", "files").await?, files);
-    check_gaps(&reader, &root, &gaps).await?;
     assert_eq!(root["verdict"], "REQUEST_CHANGES");
     assert_eq!(root["total_findings"], 1200);
-    assert_eq!(
-        reader.read_pages("review-result", "findings").await?,
-        findings
-    );
+    // Each chain is read one page after another; the three chains run side by side.
+    let (read_files, (), read_findings) = tokio::try_join!(
+        reader.read_pages("changed-files", "files"),
+        check_gaps(&reader, &root, &gaps),
+        reader.read_pages("review-result", "findings"),
+    )?;
+    assert_eq!(read_files, files);
+    assert_eq!(read_findings, findings);
     check_replacement(&writer, &reader, root).await
 }
