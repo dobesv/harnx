@@ -17,6 +17,13 @@ async fn compare(f: &ReviewFixture, local: &Replica) -> Value {
     .await
 }
 
+/// A viewed GET without the fenced review version, comparable to a viewed PUT response.
+fn viewed_only(mut read: Value) -> Value {
+    let review = read.as_object_mut().unwrap().remove("review").unwrap();
+    assert_eq!(review["review"]["generation"], read["viewed"]["generation"]);
+    read
+}
+
 fn endpoint(f: &ReviewFixture, comparison: &Value) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for field in ["mapping", "fingerprint"] {
@@ -70,11 +77,10 @@ async fn save_files(f: &ReviewFixture, local: &Replica, comparison: &Value) -> V
         state["viewed"]["files"].as_object().unwrap().len(),
         PATHS.len()
     );
-    assert_eq!(
-        f.json(local, Method::GET, &path, f.alice_b.read(), None)
-            .await,
-        state
-    );
+    let read = f
+        .json(local, Method::GET, &path, f.alice_b.read(), None)
+        .await;
+    assert_eq!(viewed_only(read), state);
     let bob = f.json(local, Method::GET, &path, f.bob.read(), None).await;
     assert_eq!(bob["viewed"]["files"], json!({}));
     state
@@ -108,14 +114,16 @@ async fn modified_added_renamed_files_persist_viewed_and_actual_content_changes_
     let unchanged = compare(&f, &local).await;
     assert_eq!(unchanged["target"], first["target"]);
     assert_eq!(
-        f.json(
-            &local,
-            Method::GET,
-            &endpoint(&f, &unchanged),
-            f.alice_b.read(),
-            None
-        )
-        .await,
+        viewed_only(
+            f.json(
+                &local,
+                Method::GET,
+                &endpoint(&f, &unchanged),
+                f.alice_b.read(),
+                None
+            )
+            .await
+        ),
         saved
     );
 
@@ -138,14 +146,16 @@ async fn modified_added_renamed_files_persist_viewed_and_actual_content_changes_
         saved["viewed"]["generation"]
     );
     assert_eq!(
-        f.json(
-            &local,
-            Method::GET,
-            &endpoint(&f, &first),
-            f.alice_b.read(),
-            None
-        )
-        .await,
+        viewed_only(
+            f.json(
+                &local,
+                Method::GET,
+                &endpoint(&f, &first),
+                f.alice_b.read(),
+                None
+            )
+            .await
+        ),
         saved
     );
     let reopened = harnx_review::reviews::ReviewStore::open(&f.auth.js, 1, Default::default())
@@ -160,7 +170,7 @@ async fn modified_added_renamed_files_persist_viewed_and_actual_content_changes_
         )
         .await
         .unwrap();
-    assert_eq!(serde_json::to_value(persisted).unwrap(), updated);
+    assert_eq!(serde_json::to_value(persisted.viewed).unwrap(), updated);
     assert_eq!(f.machine().await["review_exists"], false);
 }
 

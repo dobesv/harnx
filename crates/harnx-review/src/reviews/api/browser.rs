@@ -2,6 +2,7 @@
 
 use super::{ReviewRoute, ReviewState};
 use crate::{
+    auth::RepoAccess,
     error::{Error, Result},
     http::bounded_json,
     reviews::idempotency::{self, Idempotency},
@@ -66,7 +67,7 @@ pub(super) async fn create(
             return api.respond(current);
         }
     }
-    let anchor = comment_anchor(&api, &request, grant.repository.id).await?;
+    let anchor = comment_anchor(&api, &request, grant.repo_access()).await?;
     let new = NewComment {
         generation: &request.generation,
         body: &request.body,
@@ -83,12 +84,14 @@ pub(super) async fn create(
 async fn comment_anchor(
     api: &ReviewState,
     request: &CreateComment,
-    repository_id: u64,
+    access: RepoAccess<'_>,
 ) -> Result<CommentAnchor> {
-    // file() verifies the complete pinned locator on this replica, even for file-only placeholders.
+    // file_with() verifies the complete pinned locator on this replica, even for file-only
+    // placeholders. The route target equals the locator's target, so the gate's proof is for
+    // this snapshot's id and head.
     let file = api
         .service
-        .file(request.locator.clone(), repository_id)
+        .file_with(request.locator.clone(), access)
         .await?;
     let quote = match &request.lines {
         Some(lines) => Some(crate::diff::quote(

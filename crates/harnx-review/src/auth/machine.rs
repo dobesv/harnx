@@ -3,7 +3,7 @@
 use super::{
     login_required,
     secrets::{constant_eq, digest},
-    Auth,
+    Auth, AuthorizedRepository,
 };
 use crate::{
     error::{Error, Result},
@@ -72,13 +72,15 @@ pub(super) fn validate_grants(grants: &[MachineGrant]) -> anyhow::Result<()> {
 
 impl Auth {
     /// URL lookup authenticates before metadata lookup, then checks the canonical immutable id.
+    /// The returned proof is the backend authorization of `name` at `reference`, checked
+    /// against the machine grant's repository ids and scope.
     pub async fn machine_repository_lookup(
         &self,
         headers: &HeaderMap,
         name: &RepoName,
         reference: Option<&str>,
         scope: MachineScope,
-    ) -> Result<(MachineActor, Repository)> {
+    ) -> Result<(MachineActor, AuthorizedRepository)> {
         name.validate()?;
         let grant = self.machine_credential(headers)?;
         if grant.expires_at <= Utc::now() || !grant.scopes.contains(&scope) {
@@ -90,7 +92,7 @@ impl Auth {
             MachineActor {
                 principal: grant.principal.clone(),
             },
-            repo,
+            AuthorizedRepository::new(repo, reference),
         ))
     }
     /// T3 machine routes use this gate, never browser_repository or a caller-supplied actor.

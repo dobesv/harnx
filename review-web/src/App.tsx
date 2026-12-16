@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   Comparison,
   FileContent,
@@ -13,9 +13,11 @@ import type {
   RuntimeConfig,
   SessionInfo,
   Snapshot,
+  ViewedState,
   ViewedVersion,
 } from './types.ts';
 import { ReviewApiClient, isApiError, newIdempotencyKey, type ApiError } from './lib/api.ts';
+import { FILE_FETCH_TIMEOUT_MS, FileFetchScheduler } from './lib/fileScheduler.ts';
 import {
   createCooldownSchedule,
   DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
@@ -98,27 +100,46 @@ interface UnsettledAttempt {
 const UNSETTLED_PER_DRAFT = 8;
 
 function combineSignals(
-  primary: AbortSignal,
-  secondary?: AbortSignal,
+  ...signals: Array<AbortSignal | undefined>
 ): { signal: AbortSignal; cleanup: () => void } {
-  if (!secondary) {
-    return { signal: primary, cleanup: () => {} };
+  const active = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (active.length === 0) {
+    return { signal: new AbortController().signal, cleanup: () => {} };
+  }
+  if (active.length === 1) {
+    return { signal: active[0], cleanup: () => {} };
   }
   const controller = new AbortController();
-  if (primary.aborted || secondary.aborted) {
+  if (active.some((s) => s.aborted)) {
     controller.abort();
     return { signal: controller.signal, cleanup: () => {} };
   }
   const onAbort = () => controller.abort();
-  primary.addEventListener('abort', onAbort, { once: true });
-  secondary.addEventListener('abort', onAbort, { once: true });
+  for (const s of active) {
+    s.addEventListener('abort', onAbort, { once: true });
+  }
   return {
     signal: controller.signal,
     cleanup: () => {
-      primary.removeEventListener('abort', onAbort);
-      secondary.removeEventListener('abort', onAbort);
+      for (const s of active) {
+        s.removeEventListener('abort', onAbort);
+      }
     },
   };
+}
+
+/**
+ * Read failures that handleApiFailure treats as terminal (cooldown, sign-in, access
+ * denied), so a reconcile pass must not spend another request looking for a successor.
+ */
+function endsReadWithoutFallback(error: unknown): boolean {
+  return (
+    isApiError(error) &&
+    (error.status === 429 ||
+      error.status === 401 ||
+      error.status === 403 ||
+      (error.status === 404 && error.code === 'ref_unavailable'))
+  );
 }
 
 export function App() {
@@ -216,8 +237,10 @@ export function App() {
   const [submitConflict, setSubmitConflict] = useState<SubmitConflictState | null>(null);
 
   const client = useMemo(() => (config ? new ReviewApiClient(config) : null), [config]);
+  const clientRef = useRef<ReviewApiClient | null>(null);
   const sessionRef = useRef<SessionInfo | null>(null);
   const logoutErrorRef = useRef<FormErrorState | null>(null);
+  const accessDeniedRef = useRef<FormErrorState | null>(null);
   const preservedActorIdRef = useRef<number | null>(null);
   const reviewRevisionRef = useRef<number | null>(null);
   const reviewGenRef = useRef<string | null>(null);
@@ -228,9 +251,15 @@ export function App() {
   const viewedRevisionRef = useRef<number | null>(null);
   const viewedGenRef = useRef<string | null>(null);
   const viewedTargetRef = useRef<ReviewTarget | null>(null);
-  const fileContentsRef = useRef<Record<string, FileContent>>({});
+  const viewedStateRef = useRef<ViewedState | null>(null);
+  const viewedSettledRef = useRef<boolean>(false);
+  // Mirrors viewedSettledRef for rendering: cards offer a manual load while it's false.
+  const [viewedSettled, setViewedSettled] = useState(false);
+  const comparisonSnapshotRef = useRef<Snapshot | null>(null);
+  const loadedFileKeysRef = useRef<Set<string>>(new Set());
+  const failedFileKeysRef = useRef<Set<string>>(new Set());
   const initializedGenRef = useRef<string | null>(null);
-  const fileAbortRef = useRef<AbortController | null>(null);
+  const fileSchedulerRef = useRef<FileFetchScheduler | null>(null);
   const contextEpochRef = useRef(0);
   const authCheckSeqRef = useRef(0);
   const epochControllerRef = useRef<AbortController>(new AbortController());
@@ -321,13 +350,8 @@ export function App() {
     preservedActorIdRef.current = preservedActorId;
   }, [preservedActorId]);
 
-  useEffect(() => {
-    fileContentsRef.current = fileContents;
-  }, [fileContents]);
-
   const bumpReadEpoch = useCallback(() => {
-    fileAbortRef.current?.abort();
-    fileAbortRef.current = null;
+    fileSchedulerRef.current?.detachSnapshot();
     epochControllerRef.current.abort();
     const nextController = new AbortController();
     epochControllerRef.current = nextController;
@@ -458,7 +482,11 @@ export function App() {
     viewedRevisionRef.current = null;
     viewedGenRef.current = null;
     viewedTargetRef.current = null;
-    fileContentsRef.current = {};
+    viewedStateRef.current = null;
+    viewedSettledRef.current = false;
+    setViewedSettled(false);
+    loadedFileKeysRef.current.clear();
+    failedFileKeysRef.current.clear();
     lastRefetchFailedRef.current = false;
     viewedOpSeqRef.current = {};
   }, []);
@@ -744,6 +772,9 @@ export function App() {
       viewedTargetRef.current = activeTarget;
       viewedGenRef.current = nextGen;
       viewedRevisionRef.current = nextViewed.revision;
+      viewedStateRef.current = nextViewed.viewed;
+      viewedSettledRef.current = true;
+      setViewedSettled(true);
       setViewedVersion(nextViewed);
       return true;
     },
@@ -781,8 +812,7 @@ export function App() {
         bumpReadEpoch();
         clearProtectedPayloads();
       } else if (mode === 'file') {
-        fileAbortRef.current?.abort();
-        fileAbortRef.current = null;
+        fileSchedulerRef.current?.abortForCooldown();
       }
       setRateLimitCooldown({
         mode: effectiveMode,
@@ -970,6 +1000,7 @@ export function App() {
       clearProtectedPayloads();
       const requestScope = { csrfToken: activeSession.csrf_token, signal: epochSignal };
       setCompareLoading(true);
+      let comparisonCommitted = false;
 
       try {
         if (params.snapshot) {
@@ -997,6 +1028,7 @@ export function App() {
           };
           setComparison(syntheticComparison);
           setRetainedTarget(verified.target);
+          comparisonCommitted = true;
           applyReviewState(openedReview, capturedActorId);
 
           const viewed = await client.getViewed(
@@ -1005,8 +1037,13 @@ export function App() {
             epochSignal,
           );
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-          if (viewed.viewed.github_user_id === capturedActorId) {
+          const viewedApplied =
+            viewed.viewed.github_user_id === capturedActorId &&
             applyViewedState(viewed, verified.target);
+          viewedSettledRef.current = true;
+          setViewedSettled(true);
+          if (!viewedApplied) {
+            fileSchedulerRef.current?.syncEligibleVisible();
           }
           settleCooldownAfterReload(capturedCooldownSeq);
           return;
@@ -1020,6 +1057,8 @@ export function App() {
 
         setComparison(result);
         setRetainedTarget(result.target);
+        comparisonCommitted = true;
+        let viewedApplied = false;
         if (result.review) {
           applyReviewState(result.review, capturedActorId);
           const viewed = await client.getViewed(
@@ -1029,14 +1068,26 @@ export function App() {
           );
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
           if (viewed.viewed.github_user_id === capturedActorId) {
-            applyViewedState(viewed, result.target);
+            viewedApplied = applyViewedState(viewed, result.target);
           }
+        }
+        viewedSettledRef.current = true;
+        setViewedSettled(true);
+        if (!viewedApplied) {
+          fileSchedulerRef.current?.syncEligibleVisible();
         }
         settleCooldownAfterReload(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         const formatted = handleApiFailure(error, 'read');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (comparisonCommitted) {
+          viewedSettledRef.current = true;
+          setViewedSettled(true);
+          if (!isRateLimitCooldownActive()) {
+            fileSchedulerRef.current?.syncEligibleVisible();
+          }
+        }
         setCompareError(formatted);
 
         // If pinned code snapshot is unavailable (410) or stale (409), attempt retained review read
@@ -1155,11 +1206,24 @@ export function App() {
       if (!client || !activeSession || isRateLimitCooldownActive()) return;
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
-      const { signal: combinedSignal, cleanup } = combineSignals(epochSignal, callerSignal);
+      // Use setTimeout + AbortController rather than AbortSignal.timeout() so Vitest fake
+      // timers drive the deadline and `timedOut` distinguishes it from caller/epoch aborts.
+      const timeoutController = new AbortController();
+      let timedOut = false;
+      const timeoutId = globalThis.setTimeout(() => {
+        timedOut = true;
+        timeoutController.abort();
+      }, FILE_FETCH_TIMEOUT_MS);
+      const { signal: combinedSignal, cleanup } = combineSignals(
+        epochSignal,
+        callerSignal,
+        timeoutController.signal,
+      );
       const key = fileKey(file);
       let isRateLimitedError = false;
 
       setFileLoading((prev) => ({ ...prev, [key]: true }));
+      failedFileKeysRef.current.delete(key);
       setFileErrors((prev) => {
         if (!prev[key]) return prev;
         const next = { ...prev };
@@ -1171,7 +1235,8 @@ export function App() {
           csrfToken: activeSession.csrf_token,
           signal: combinedSignal,
         });
-        if (!isCurrentEpoch(capturedEpoch, combinedSignal)) return;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal) || callerSignal?.aborted) return;
+        loadedFileKeysRef.current.add(key);
         setFileContents((prev) => ({ ...prev, [key]: content }));
         clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
@@ -1179,23 +1244,36 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (callerSignal?.aborted && !isRateLimitedError) {
           if (isRateLimitCooldownActive()) {
+            const rateLimitError: FormErrorState = {
+              code: 'github_rate_limited',
+              message: 'GitHub rate limit reached; wait before explicitly retrying',
+            };
+            failedFileKeysRef.current.add(key);
             setFileErrors((prev) => ({
               ...prev,
-              [key]: {
-                code: 'github_rate_limited',
-                message: 'GitHub rate limit reached; wait before explicitly retrying',
-              },
+              [key]: rateLimitError,
             }));
           }
           return;
         }
+        if (timedOut && !isRateLimitedError) {
+          const timeoutError: FormErrorState = {
+            code: 'request_timeout',
+            message: 'Timed out loading file diff. Click Retry to try again.',
+          };
+          failedFileKeysRef.current.add(key);
+          setFileErrors((prev) => ({ ...prev, [key]: timeoutError }));
+          return;
+        }
         const formatted = handleApiFailure(error, 'file');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        failedFileKeysRef.current.add(key);
         setFileErrors((prev) => ({ ...prev, [key]: formatted }));
         if (isApiError(error) && (error.status === 409 || error.status === 410)) {
           setCompareError(formatted);
         }
       } finally {
+        globalThis.clearTimeout(timeoutId);
         cleanup();
         if (
           isCurrentEpoch(capturedEpoch, epochSignal) &&
@@ -1208,45 +1286,81 @@ export function App() {
     [client, isCurrentEpoch, handleApiFailure, isRateLimitCooldownActive, clearRateLimitCooldownSince],
   );
 
-  // Bounded concurrent fetch for visible/uncollapsed files in the loaded comparison
-  useEffect(() => {
-    if (!comparison || !client || !session || isRateLimitCooldownActive()) return;
-    const controller = new AbortController();
-    fileAbortRef.current = controller;
+  const fetchSingleFileRef = useRef(fetchSingleFile);
 
-    const queue = comparison.files.filter((file) => {
-      const key = fileKey(file);
-      if (fileContents[key]) return false;
-      // A file that failed (including a 429) waits for its own explicit Retry.
-      if (fileErrors[key]) return false;
-      const match = matchViewedForFile(
-        viewedVersion?.viewed ?? null,
-        comparison.snapshot,
-        file,
-      );
-      return !match.collapsed;
+  useLayoutEffect(() => {
+    clientRef.current = client;
+    accessDeniedRef.current = accessDenied;
+    comparisonSnapshotRef.current = comparison?.snapshot ?? null;
+    fetchSingleFileRef.current = fetchSingleFile;
+  }, [client, accessDenied, comparison, fetchSingleFile]);
+
+  useLayoutEffect(() => {
+    const scheduler = new FileFetchScheduler({
+      canDispatch: () =>
+        Boolean(
+          clientRef.current &&
+            sessionRef.current &&
+            !logoutErrorRef.current &&
+            !accessDeniedRef.current &&
+            !isRateLimitCooldownActive(),
+        ),
+      isEligible: (key, file, reason) => {
+        if (loadedFileKeysRef.current.has(key)) {
+          return false;
+        }
+        if (reason === 'visibility') {
+          if (failedFileKeysRef.current.has(key) || !viewedSettledRef.current) {
+            return false;
+          }
+          const snapshot = comparisonSnapshotRef.current;
+          if (!snapshot) {
+            return false;
+          }
+          const match = matchViewedForFile(viewedStateRef.current, snapshot, file);
+          return !match.collapsed;
+        }
+        return true;
+      },
+      startFetch: (snapshot, file, signal) => fetchSingleFileRef.current(snapshot, file, signal),
     });
-
-    let index = 0;
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-      while (index < queue.length && !controller.signal.aborted && !isRateLimitCooldownActive()) {
-        const nextFile = queue[index];
-        index += 1;
-        await fetchSingleFile(comparison.snapshot, nextFile, controller.signal);
-      }
-    });
-    void Promise.all(workers);
-
+    fileSchedulerRef.current = scheduler;
     return () => {
-      controller.abort();
-      if (fileAbortRef.current === controller) {
-        fileAbortRef.current = null;
+      scheduler.resetBatch();
+      if (fileSchedulerRef.current === scheduler) {
+        fileSchedulerRef.current = null;
       }
     };
-    // Intentionally run when comparison snapshot/files change, and again when a
-    // cooldown that skipped the batch ends (already loaded files are filtered out).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comparison, client, session, cooldownReleaseNonce]);
+  }, [isRateLimitCooldownActive]);
+
+  const handleFileVisibilityChange = useCallback(
+    (changes: ReadonlyArray<{ key: string; visible: boolean }>) => {
+      fileSchedulerRef.current?.updateVisibility(changes);
+    },
+    [],
+  );
+
+  const handleFileVisibilityReset = useCallback(() => {
+    fileSchedulerRef.current?.clearVisibleKeys();
+  }, []);
+
+  // Keep the bounded file-fetch scheduler scoped to the active comparison and
+  // resume eligible visible cards when viewed state or cooldown changes.
+  useEffect(() => {
+    const scheduler = fileSchedulerRef.current;
+    if (!scheduler) return;
+    if (!comparison || !client || !session) {
+      scheduler.setComparisonContext(null);
+      return;
+    }
+    scheduler.setComparisonContext(comparison);
+  }, [comparison, client, session]);
+
+  useEffect(() => {
+    void viewedVersion;
+    void cooldownReleaseNonce;
+    fileSchedulerRef.current?.syncEligibleVisible();
+  }, [viewedVersion, cooldownReleaseNonce]);
 
   const refetchReviewAndViewed = useCallback(
     async (overrides?: {
@@ -1288,26 +1402,59 @@ export function App() {
       try {
         do {
           refetchQueuedEpochRef.current = null;
-          const [reviewResult, viewedResult] = await Promise.allSettled([
-            client.getReview(activeTarget, epochSignal),
-            client.getViewed(activeTarget, currentGen, epochSignal),
-          ]);
-          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-          if (reviewResult.status === 'rejected') {
-            throw reviewResult.reason;
+          let initialViewed: ViewedVersion | null = null;
+          let expired410 = false;
+          // A transient viewed-state failure (5xx, network) must not hide a successor
+          // generation: the review read below still runs, and the failure only surfaces
+          // when the generation turns out unchanged.
+          let viewedFailure: unknown = null;
+          try {
+            initialViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
+          } catch (error) {
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (
+              isApiError(error) &&
+              error.status === 410 &&
+              error.code === 'review_expired'
+            ) {
+              expired410 = true;
+            } else if (endsReadWithoutFallback(error)) {
+              // Rate limits, auth failures and an unavailable ref go straight to
+              // handleApiFailure without another request.
+              throw error;
+            } else {
+              viewedFailure = error;
+            }
           }
-          const nextReview = reviewResult.value;
-          if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
+          if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
 
+          let nextReview: ReviewVersion;
           let nextViewed: ViewedVersion;
-          if (nextReview.review.generation !== currentGen) {
+          if (expired410) {
+            nextReview = await client.getReview(activeTarget, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
             currentGen = nextReview.review.generation;
             nextViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-          } else if (viewedResult.status === 'rejected') {
-            throw viewedResult.reason;
+          } else if (initialViewed?.review) {
+            nextReview = initialViewed.review;
+            if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
+            currentGen = nextReview.review.generation;
+            nextViewed = initialViewed;
           } else {
-            nextViewed = viewedResult.value;
+            nextReview = await client.getReview(activeTarget, epochSignal);
+            if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            if (!isSameReviewTarget(nextReview.review.target, activeTarget)) return;
+            if (nextReview.review.generation !== currentGen) {
+              currentGen = nextReview.review.generation;
+              nextViewed = await client.getViewed(activeTarget, currentGen, epochSignal);
+              if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            } else if (initialViewed) {
+              nextViewed = initialViewed;
+            } else {
+              throw viewedFailure;
+            }
           }
           if (nextViewed.viewed.github_user_id !== activeActorId) return;
 
@@ -2710,8 +2857,8 @@ export function App() {
 
             applyViewedState(nextViewed, capturedTarget);
             clearRateLimitCooldownSince(capturedCooldownSeq);
-            if (!collapsed && !fileContentsRef.current[key]) {
-              void fetchSingleFile(capturedSnapshot, file);
+            if (!collapsed && !loadedFileKeysRef.current.has(key)) {
+              fileSchedulerRef.current?.enqueuePriority(capturedSnapshot, file);
             }
           } catch (error) {
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -2767,7 +2914,6 @@ export function App() {
       isRateLimitCooldownActive,
       clearRateLimitCooldownSince,
       applyViewedState,
-      fetchSingleFile,
       handleApiFailure,
     ],
   );
@@ -3216,7 +3362,30 @@ export function App() {
               commentCounts={commentCountsByFile}
               activeFileKey={activeFileKey}
               sidebarOpen={sidebarOpen}
-              onSelectFile={(key) => setActiveFileKey(key)}
+              onSelectFile={(key) => {
+                setActiveFileKey(key);
+                if (!visibleComparison || loadedFileKeysRef.current.has(key)) {
+                  return;
+                }
+                const targetFile = visibleComparison.files.find((f) => fileKey(f) === key);
+                if (!targetFile) {
+                  return;
+                }
+                const pending = pendingViewed[key];
+                const collapsed = pending
+                  ? pending.collapsed
+                  : matchViewedForFile(
+                      visibleViewedVersion?.viewed ?? null,
+                      visibleComparison.snapshot,
+                      targetFile,
+                    ).collapsed;
+                if (!collapsed) {
+                  fileSchedulerRef.current?.enqueuePriority(
+                    visibleComparison.snapshot,
+                    targetFile,
+                  );
+                }
+              }}
               onCloseMobile={() => setSidebarOpen(false)}
             />
           )}
@@ -3282,11 +3451,14 @@ export function App() {
                 fileContents={fileContents}
                 fileLoading={fileLoading}
                 fileErrors={fileErrors}
+                initialViewedPending={!viewedSettled}
                 onRetryFile={(file) => {
                   if (visibleComparison) {
-                    void fetchSingleFile(visibleComparison.snapshot, file);
+                    fileSchedulerRef.current?.enqueuePriority(visibleComparison.snapshot, file);
                   }
                 }}
+                onFileVisibilityChange={handleFileVisibilityChange}
+                onFileVisibilityReset={handleFileVisibilityReset}
                 review={visibleReviewVersion?.review ?? null}
                 actor={session.actor}
                 publicBase={config.public_base}

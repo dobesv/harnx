@@ -215,6 +215,7 @@ export interface ViewedState {
 export interface ViewedVersion {
   revision: number;
   viewed: ViewedState;
+  review?: ReviewVersion;
 }
 
 export interface InvalidateEvent {

@@ -27,6 +27,8 @@ pub struct Replica {
     pub url: String,
     pub store: Arc<ReviewStore>,
     pub service: Arc<Service>,
+    /// The replica's real gate, for tests that wrap it in another `AccessControl`.
+    pub auth: Arc<Auth>,
     pub js: async_nats::jetstream::Context,
     server: tokio::task::JoinHandle<()>,
 }
@@ -256,9 +258,10 @@ async fn replica(
         }];
     }
     let service = Service::new(config, f.github().await).await.unwrap();
+    let gate = Arc::clone(&auth);
     let api = ReviewApi {
         service: service.clone(),
-        auth,
+        auth: gate,
         store: store.clone(),
     };
     let app = api.protected_router();
@@ -273,6 +276,7 @@ async fn replica(
         url,
         store,
         service,
+        auth,
         js,
         server,
     }

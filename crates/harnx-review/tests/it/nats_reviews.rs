@@ -5,7 +5,7 @@ mod boundaries;
 #[cfg(unix)]
 mod client;
 mod events;
-mod fixture;
+pub(crate) mod fixture;
 mod idempotency;
 mod metrics;
 mod open;

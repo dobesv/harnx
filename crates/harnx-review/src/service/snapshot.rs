@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::memo::CommittedKey;
+use std::sync::Arc;
+
 use crate::{
+    auth::RepoAccess,
     cache::CacheHandle,
     diff,
     error::{Error, Result},
@@ -9,9 +13,21 @@ use crate::{
 };
 
 impl Service {
+    /// The service runs the backend authorization itself; prefer `file_with` when the gate's
+    /// proof is in hand.
     pub async fn file(&self, request: FileRequest, authorized_repo_id: u64) -> Result<FileContent> {
+        // Boxed for the same stack reason as `compare`.
+        Box::pin(self.file_with(request, RepoAccess::Checked(authorized_repo_id))).await
+    }
+
+    /// Like `file`, reusing the gate's backend authorization when `access` carries a proof.
+    pub async fn file_with(
+        &self,
+        request: FileRequest,
+        access: RepoAccess<'_>,
+    ) -> Result<FileContent> {
         let (handle, files) = self
-            .verified_snapshot(&request.snapshot, authorized_repo_id)
+            .verified_snapshot_with(&request.snapshot, access)
             .await?;
         let actual = files
             .iter()
@@ -34,18 +50,33 @@ impl Service {
     }
 
     /// T3 uses this before accepting a file-level anchor or server-derived line quote.
+    /// The service runs the backend authorization itself; prefer `verified_snapshot_with` when
+    /// the gate's proof is in hand.
+    // qual:api — checked wrapper for callers without a gate proof; it authorizes exactly as before proofs existed.
     pub async fn verified_snapshot(
         &self,
         snapshot: &Snapshot,
         authorized_repo_id: u64,
-    ) -> Result<(CacheHandle, Vec<FileEntry>)> {
+    ) -> Result<(CacheHandle, Arc<Vec<FileEntry>>)> {
+        // Boxed for the same stack reason as `compare`.
+        Box::pin(self.verified_snapshot_with(snapshot, RepoAccess::Checked(authorized_repo_id)))
+            .await
+    }
+
+    /// Like `verified_snapshot`, reusing the gate's backend authorization when `access` carries
+    /// a proof. Clone acquisition, worktree checks and `ensure_commits` still run every call.
+    /// The file list is shared with this replica's memo, so a hit doesn't copy it.
+    pub async fn verified_snapshot_with(
+        &self,
+        snapshot: &Snapshot,
+        access: RepoAccess<'_>,
+    ) -> Result<(CacheHandle, Arc<Vec<FileEntry>>)> {
         snapshot.validate_locator()?;
-        if snapshot.repo.id != authorized_repo_id {
+        if snapshot.repo.id != access.repo_id() {
             return Err(Error::forbidden());
         }
         let repo = self
-            .github
-            .authorize(&snapshot.repo.name, Some(&snapshot.head_sha))
+            .backend_repository(access, &snapshot.repo.name, &snapshot.head_sha)
             .await?;
         if repo.id != snapshot.repo.id {
             return Err(Error::forbidden());
@@ -80,15 +111,36 @@ impl Service {
                 ],
             )
             .await?;
+        let files = self.verified_files(&handle, repo.id, snapshot).await?;
+        Ok((handle, files))
+    }
+
+    /// The merge-base check and pinned file list. Call only after this request's authorization
+    /// and `ensure_commits` succeeded: the memo is consulted here and nowhere else (see
+    /// `service::memo`).
+    async fn verified_files(
+        &self,
+        handle: &CacheHandle,
+        repo_id: u64,
+        snapshot: &Snapshot,
+    ) -> Result<Arc<Vec<FileEntry>>> {
+        let memo = (!handle.local && snapshot.worktree.is_none())
+            .then(|| CommittedKey::new(repo_id, snapshot));
+        if let Some(files) = memo.as_ref().and_then(|key| self.committed.lookup(key)) {
+            return Ok(files);
+        }
         if !self
-            .merge_bases(&handle, &snapshot.base_sha, &snapshot.head_sha)
+            .merge_bases(handle, &snapshot.base_sha, &snapshot.head_sha)
             .await?
             .contains(&snapshot.merge_base_sha)
         {
             return Err(Error::invalid("snapshot merge base does not match commits"));
         }
-        let files = self.pinned_files(&handle, snapshot).await?;
-        Ok((handle, files))
+        let files: Arc<Vec<FileEntry>> = self.pinned_files(handle, snapshot).await?.into();
+        if let Some(key) = memo {
+            self.committed.record(key, files.clone());
+        }
+        Ok(files)
     }
 
     async fn pinned_files(

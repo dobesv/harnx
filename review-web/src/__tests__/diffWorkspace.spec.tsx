@@ -139,9 +139,66 @@ function makeComment(id: string, start: number, end: number, body: string): Revi
   };
 }
 
+function visibilityTestProps(
+  onFileVisibilityChange: (changes: ReadonlyArray<{ key: string; visible: boolean }>) => void,
+  onFileVisibilityReset: () => void,
+) {
+  return {
+    snapshot,
+    fileContents: {},
+    fileLoading: {},
+    fileErrors: {},
+    onRetryFile: () => {},
+    review: null,
+    actor: { github_user_id: 7, login: 'alice' },
+    publicBase: 'http://localhost/review/',
+    viewedState: null,
+    viewedBusyKeys: {},
+    diffStyle: 'unified' as const,
+    activeFileKey: null,
+    onToggleViewed: async () => {},
+    onToggleCollapse: async () => {},
+    selectedSubmitIds: new Set<string>(),
+    onToggleSubmitSelect: () => {},
+    drafts: {},
+    onChangeDraft: () => {},
+    openFileComposers: {},
+    onOpenFileComposer: () => {},
+    onCloseFileComposer: () => {},
+    activeLineComposer: null,
+    onOpenLineComposer: () => {},
+    onCloseLineComposer: () => {},
+    createBusyKeys: {},
+    createErrors: {},
+    onCreateComment: async () => {},
+    openEdits: {},
+    editBusyIds: {},
+    editErrors: {},
+    onOpenEdit: () => {},
+    onSaveEdit: async () => {},
+    onCancelEdit: () => {},
+    deleteBusyIds: {},
+    deleteErrors: {},
+    onDeleteComment: async () => {},
+    openReplies: {},
+    replyBusyIds: {},
+    replyErrors: {},
+    onOpenReply: () => {},
+    onSubmitReply: async () => {},
+    onCancelReply: () => {},
+    completeBusyIds: {},
+    completeErrors: {},
+    onToggleComplete: async () => {},
+    onNavigateAnchorUrl: () => {},
+    onFileVisibilityChange,
+    onFileVisibilityReset,
+  };
+}
+
 describe('DiffWorkspace cycle2 correctness guards', () => {
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
   });
 
   it('rejects cross-side line selections, renders collapsed-context line comments outside inline annotations, and expands on Comment on file', async () => {
@@ -394,5 +451,91 @@ describe('DiffWorkspace cycle2 correctness guards', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent(/exceeded the browser diff size budget/i);
     expect(screen.getByText('Comment on huge file')).toBeInTheDocument();
+  });
+
+  it('emits initial visibility once without IntersectionObserver, tracks add/remove, and resets on unmount', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const onFileVisibilityChange = vi.fn();
+    const onFileVisibilityReset = vi.fn();
+    const fileA: FileEntry = { ...sampleFile, new_path: 'src/a.ts', old_path: 'src/a.ts' };
+    const fileB: FileEntry = { ...sampleFile, new_path: 'src/b.ts', old_path: 'src/b.ts' };
+
+    const baseProps = visibilityTestProps(onFileVisibilityChange, onFileVisibilityReset);
+
+    const { rerender, unmount } = render(<DiffWorkspace {...baseProps} files={[fileA]} />);
+    const keyA = fileKey(fileA);
+    const keyB = fileKey(fileB);
+
+    expect(onFileVisibilityChange).toHaveBeenCalledTimes(1);
+    expect(onFileVisibilityChange).toHaveBeenNthCalledWith(1, [{ key: keyA, visible: true }]);
+
+    rerender(<DiffWorkspace {...baseProps} files={[fileA, fileB]} />);
+    expect(onFileVisibilityChange).toHaveBeenCalledTimes(2);
+    expect(onFileVisibilityChange).toHaveBeenNthCalledWith(2, [{ key: keyB, visible: true }]);
+
+    rerender(<DiffWorkspace {...baseProps} files={[fileA]} />);
+    expect(onFileVisibilityChange).toHaveBeenCalledTimes(3);
+    expect(onFileVisibilityChange).toHaveBeenNthCalledWith(3, [{ key: keyB, visible: false }]);
+
+    unmount();
+    expect(onFileVisibilityReset).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores IntersectionObserver entries for card nodes that were removed or replaced', () => {
+    let observerCallback: IntersectionObserverCallback | null = null;
+    const observed = new Set<Element>();
+    class CapturingObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        observerCallback = callback;
+      }
+      observe(target: Element) {
+        observed.add(target);
+      }
+      unobserve(target: Element) {
+        observed.delete(target);
+      }
+      disconnect() {
+        observed.clear();
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', CapturingObserver);
+    const onFileVisibilityChange = vi.fn();
+    const baseProps = visibilityTestProps(onFileVisibilityChange, () => {});
+    const fileA: FileEntry = { ...sampleFile, new_path: 'src/a.ts', old_path: 'src/a.ts' };
+    const fileB: FileEntry = { ...sampleFile, new_path: 'src/b.ts', old_path: 'src/b.ts' };
+    const keyB = fileKey(fileB);
+    const nodeFor = (path: string) =>
+      Array.from(observed).find((node) => node.getAttribute('data-file-path') === path);
+    const deliver = (target: Element) => {
+      observerCallback?.(
+        [{ target, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    };
+
+    const { rerender } = render(<DiffWorkspace {...baseProps} files={[fileA, fileB]} />);
+    const removedNode = nodeFor('src/b.ts');
+    expect(removedNode).toBeDefined();
+
+    rerender(<DiffWorkspace {...baseProps} files={[fileA]} />);
+    onFileVisibilityChange.mockClear();
+    // A queued entry for the unmounted card must not mark it visible again.
+    deliver(removedNode!);
+    expect(onFileVisibilityChange).not.toHaveBeenCalled();
+
+    rerender(<DiffWorkspace {...baseProps} files={[fileA, fileB]} />);
+    const currentNode = nodeFor('src/b.ts');
+    expect(currentNode).toBeDefined();
+    expect(currentNode).not.toBe(removedNode);
+    onFileVisibilityChange.mockClear();
+    deliver(removedNode!);
+    expect(onFileVisibilityChange).not.toHaveBeenCalled();
+
+    deliver(currentNode!);
+    expect(onFileVisibilityChange).toHaveBeenCalledTimes(1);
+    expect(onFileVisibilityChange).toHaveBeenCalledWith([{ key: keyB, visible: true }]);
   });
 });

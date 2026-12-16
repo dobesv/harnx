@@ -56,11 +56,11 @@ pub(super) async fn compare_post(
 }
 async fn compare(state: AppState, headers: HeaderMap, request: CompareRequest) -> Result<Response> {
     request.validate()?;
-    let id = state
+    let access = state
         .access
-        .browser_repository(&headers, &request.repo, Some(&request.head))
+        .browser_access(&headers, &request.repo, Some(&request.head))
         .await?;
-    let comparison = state.service.compare(request, id).await?;
+    let comparison = state.service.compare_with(request, access.access()).await?;
     let review = match &state.reviews {
         Some(store) => Some(
             store
@@ -88,20 +88,23 @@ pub(super) async fn snapshot_post(
     Json(snapshot): Json<Snapshot>,
 ) -> Result<Response> {
     snapshot.validate_locator()?;
-    let id = state
+    let access = state
         .access
-        .browser_repository(&headers, &snapshot.repo.name, Some(&snapshot.head_sha))
+        .browser_access(&headers, &snapshot.repo.name, Some(&snapshot.head_sha))
         .await?;
-    let (_handle, files) = state.service.verified_snapshot(&snapshot, id).await?;
+    let (_handle, files) = state
+        .service
+        .verified_snapshot_with(&snapshot, access.access())
+        .await?;
     #[derive(Serialize)]
-    struct Verified {
+    struct Verified<'a> {
         snapshot: Snapshot,
         target: ReviewTarget,
-        files: Vec<FileEntry>,
+        files: &'a [FileEntry],
     }
     bounded_json(&Verified {
         target: snapshot.review_target(),
         snapshot,
-        files,
+        files: &files,
     })
 }

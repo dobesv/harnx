@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -28,6 +29,7 @@ import {
   buildFileDiffMetadata,
   isQuoteInVisibleHunks,
 } from '../lib/diffModel.ts';
+import { FILE_PREFETCH_ROOT_MARGIN } from '../lib/fileScheduler.ts';
 import {
   classifyComment,
   fileKey,
@@ -59,6 +61,10 @@ interface DiffWorkspaceProps {
   fileLoading: Record<string, boolean>;
   fileErrors: Record<string, FormErrorState>;
   onRetryFile: (file: FileEntry) => void;
+  /** True until the initial viewed-state read settles; visibility loads wait for it. */
+  initialViewedPending?: boolean;
+  onFileVisibilityChange?: (changes: ReadonlyArray<{ key: string; visible: boolean }>) => void;
+  onFileVisibilityReset?: () => void;
   review: ReviewDoc | null;
   actor: BrowserActor | null;
   publicBase: string;
@@ -145,6 +151,9 @@ function DiffWorkspaceInner({
   fileLoading,
   fileErrors,
   onRetryFile,
+  initialViewedPending = false,
+  onFileVisibilityChange,
+  onFileVisibilityReset,
   review,
   actor,
   publicBase,
@@ -192,7 +201,90 @@ function DiffWorkspaceInner({
   rateLimitActive = false,
 }: DiffWorkspaceProps) {
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const elementToKeyRef = useRef<WeakMap<Element, string>>(new WeakMap());
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const fallbackReadyRef = useRef(false);
+  const onFileVisibilityChangeRef = useRef(onFileVisibilityChange);
+  const onFileVisibilityResetRef = useRef(onFileVisibilityReset);
+
+  useLayoutEffect(() => {
+    onFileVisibilityChangeRef.current = onFileVisibilityChange;
+    onFileVisibilityResetRef.current = onFileVisibilityReset;
+  }, [onFileVisibilityChange, onFileVisibilityReset]);
+
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    // Emit initial no-IntersectionObserver visibility here rather than in registerCardNode:
+    // child ref callbacks run before App's useLayoutEffect initializes fileSchedulerRef.
+    if (typeof IntersectionObserver === 'undefined') {
+      fallbackReadyRef.current = true;
+      const initialChanges = Array.from(cardRefs.current.keys()).map((key) => ({
+        key,
+        visible: true,
+      }));
+      if (initialChanges.length > 0) {
+        onFileVisibilityChangeRef.current?.(initialChanges);
+      }
+      return () => {
+        fallbackReadyRef.current = false;
+        onFileVisibilityResetRef.current?.();
+      };
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const changes: Array<{ key: string; visible: boolean }> = [];
+        for (const entry of entries) {
+          const key = elementToKeyRef.current.get(entry.target);
+          // An entry can arrive for a node that was already replaced or removed; only
+          // the card's current node may report visibility.
+          if (key && cardRefs.current.get(key) === entry.target) {
+            changes.push({ key, visible: entry.isIntersecting });
+          }
+        }
+        if (changes.length > 0) {
+          onFileVisibilityChangeRef.current?.(changes);
+        }
+      },
+      { rootMargin: FILE_PREFETCH_ROOT_MARGIN },
+    );
+    observerRef.current = observer;
+    for (const node of cardRefs.current.values()) {
+      observer.observe(node);
+    }
+
+    return () => {
+      observer.disconnect();
+      if (observerRef.current === observer) {
+        observerRef.current = null;
+      }
+      onFileVisibilityResetRef.current?.();
+    };
+  }, []);
+
+  const registerCardNode = useCallback((key: string, node: HTMLElement | null) => {
+    const prevNode = cardRefs.current.get(key) ?? null;
+    if (prevNode === node) {
+      return;
+    }
+    if (prevNode) {
+      observerRef.current?.unobserve(prevNode);
+      cardRefs.current.delete(key);
+      if (!node) {
+        onFileVisibilityChangeRef.current?.([{ key, visible: false }]);
+      }
+    }
+    if (node) {
+      cardRefs.current.set(key, node);
+      elementToKeyRef.current.set(node, key);
+      if (observerRef.current) {
+        observerRef.current.observe(node);
+      } else if (typeof IntersectionObserver === 'undefined' && fallbackReadyRef.current) {
+        onFileVisibilityChangeRef.current?.([{ key, visible: true }]);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (!activeFileKey) {
@@ -247,13 +339,7 @@ function DiffWorkspaceInner({
         return (
           <FileDiffCard
             key={key}
-            refCallback={(node) => {
-              if (node) {
-                cardRefs.current.set(key, node);
-              } else {
-                cardRefs.current.delete(key);
-              }
-            }}
+            registerCardNode={registerCardNode}
             file={file}
             fileKeyValue={key}
             path={path}
@@ -262,6 +348,7 @@ function DiffWorkspaceInner({
             loading={Boolean(fileLoading[key])}
             error={fileErrors[key] ?? null}
             onRetryFile={() => onRetryFile(file)}
+            initialViewedPending={initialViewedPending}
             viewed={effectiveViewed}
             collapsed={effectiveCollapsed}
             viewedBusy={Boolean(viewedBusyKeys[key])}
@@ -388,7 +475,7 @@ function DiffWorkspaceInner({
 }
 
 interface FileDiffCardProps {
-  refCallback: (node: HTMLElement | null) => void;
+  registerCardNode: (key: string, node: HTMLElement | null) => void;
   file: FileEntry;
   fileKeyValue: string;
   path: string;
@@ -397,6 +484,7 @@ interface FileDiffCardProps {
   loading: boolean;
   error: FormErrorState | null;
   onRetryFile: () => void;
+  initialViewedPending?: boolean;
   viewed: boolean;
   collapsed: boolean;
   viewedBusy: boolean;
@@ -450,7 +538,7 @@ interface FileDiffCardProps {
 }
 
 function FileDiffCard({
-  refCallback,
+  registerCardNode,
   file,
   fileKeyValue,
   path,
@@ -459,6 +547,7 @@ function FileDiffCard({
   loading,
   error,
   onRetryFile,
+  initialViewedPending = false,
   viewed,
   collapsed,
   viewedBusy,
@@ -507,6 +596,12 @@ function FileDiffCard({
   rateLimitActive = false,
 }: FileDiffCardProps) {
   const [lineSelectionError, setLineSelectionError] = useState<string | null>(null);
+  const cardRef = useCallback(
+    (node: HTMLElement | null) => {
+      registerCardNode(fileKeyValue, node);
+    },
+    [registerCardNode, fileKeyValue],
+  );
 
   const { fileDiff, diffError } = useMemo(
     () => buildFileDiffMetadata(file, content),
@@ -641,7 +736,7 @@ function FileDiffCard({
 
   return (
     <section
-      ref={refCallback}
+      ref={cardRef}
       className={collapsed ? 'rv-file-card is-collapsed' : 'rv-file-card'}
       aria-label={`Diff for ${path}`}
       data-file-path={path}
@@ -734,9 +829,26 @@ function FileDiffCard({
             </div>
           )}
 
-          {loading && !content && (
-            <div className="rv-file-loading" role="status">
-              Loading file diff...
+          {snapshot && !content && !error && (
+            <div className="rv-file-loading" role="status" aria-live="off">
+              {/* Visibility loads wait for the viewed-state read; if it stalls, the
+                  reader can still load this file explicitly. */}
+              {loading
+                ? 'Loading file diff...'
+                : rateLimitActive
+                  ? 'Paused during rate-limit cooldown.'
+                  : initialViewedPending
+                    ? 'Waiting for viewed state before loading.'
+                    : 'Loading file diff...'}
+              {initialViewedPending && !loading && !rateLimitActive && (
+                <button
+                  type="button"
+                  className="rv-btn rv-btn-secondary rv-btn-sm"
+                  onClick={onRetryFile}
+                >
+                  Load diff
+                </button>
+              )}
             </div>
           )}
 

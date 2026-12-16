@@ -181,9 +181,11 @@ async fn open(
         .access
         .browser_mutation_id(&headers, snapshot.repo.id, Some(&snapshot.head_sha))
         .await?;
+    // The gate authorized by id; a submitted locator name that differs from the canonical name
+    // is re-authorized by name inside the service and must resolve to the same id.
     let (_handle, _) = api
         .service
-        .verified_snapshot(&snapshot, grant.repository.id)
+        .verified_snapshot_with(&snapshot, grant.repo_access())
         .await?;
     let url = api.snapshot_url(&snapshot)?;
     let review = api
