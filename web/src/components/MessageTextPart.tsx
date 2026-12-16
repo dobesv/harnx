@@ -1,11 +1,11 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   useAuiState,
   useMessagePartText,
   TextMessagePartProvider,
   useSmooth,
 } from '@assistant-ui/react';
-import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown';
+import { MarkdownTextPrimitive, type CodeHeaderProps, type SyntaxHighlighterProps } from '@assistant-ui/react-markdown';
 import { makeLightAsyncSyntaxHighlighter } from '@assistant-ui/react-syntax-highlighter';
 import remarkGfm from 'remark-gfm';
 import { hasThinkTags, hasUnclosedThinkOpener, resolveThinkSegments } from '../lib/thinkBlocks';
@@ -16,8 +16,42 @@ import { markdownUrlTransform } from '../markdownUrl';
 
 const SyntaxHighlighter = makeLightAsyncSyntaxHighlighter({ useInlineStyles: false });
 
+function TranscriptCodeBlock(props: SyntaxHighlighterProps) {
+  const { language, code, components: { Pre, Code } } = props;
+  if (language && !/^(text|plaintext|txt)$/i.test(language)) {
+    return <SyntaxHighlighter {...props} />;
+  }
+
+  return (
+    <Pre className="aui-plain-text-block">
+      <Code>{code}</Code>
+    </Pre>
+  );
+}
+
+function TranscriptCodeHeader({ code }: CodeHeaderProps) {
+  const [feedback, setFeedback] = useState<{ code: string; text: string }>();
+
+  async function copyCode() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setFeedback({ code, text: 'Copied' });
+    } catch {
+      setFeedback({ code, text: 'Could not copy' });
+    }
+  }
+
+  return (
+    <div className="aui-code-header">
+      <span role="status">{feedback?.code === code ? feedback.text : ''}</span>
+      <button type="button" onClick={copyCode} disabled={!code}>Copy</button>
+    </div>
+  );
+}
+
 const markdownComponents = {
-  SyntaxHighlighter,
+  SyntaxHighlighter: TranscriptCodeBlock,
+  CodeHeader: TranscriptCodeHeader,
   a: MarkdownLink,
   table: ({ node: _node, ...props }: any) => (
     <div className="overflow-x-auto">
