@@ -31,6 +31,7 @@ url = "2"
 
 [dev-dependencies]
 harnx-attachment-tools = { path = "../harnx-attachment-tools" }
+futures-util = { workspace = true }
 jsonschema = { workspace = true }
 harnx-test-bins = { path = "../harnx-test-bins" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

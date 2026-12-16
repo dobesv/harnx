@@ -18,7 +18,16 @@ async fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
 
-    harnx_toolset_server::run_toolset_main(AttachmentToolset::new()).await
+    // NATS mode hands over the hosting client, so tool calls share it rather
+    // than opening a second connection; MCP modes connect on the first call.
+    harnx_toolset_server::run_toolset_main_with_factory(|client| match client {
+        Some(client) => {
+            let replicas = harnx_nats_common::connect::parse_replicas_env()?.unwrap_or(1);
+            Ok(AttachmentToolset::with_client(client, replicas))
+        }
+        None => Ok(AttachmentToolset::new()),
+    })
+    .await
 }
 
 /// Validate attachment-specific arguments.

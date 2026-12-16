@@ -23,9 +23,9 @@ use tokio::sync::Semaphore;
 
 /// Most tool calls a single `Worker` has in flight at once. The `Worker`
 /// enforces it with a semaphore, so it holds however many streams (for
-/// example the three judges) are driving the worker. Each call opens its own
-/// NATS connection, which is why the total needs a cap. The streams'
-/// `buffered` widths only decide how much work is queued.
+/// example the three judges) are driving the worker. The cap bounds how many
+/// requests are in flight on the plans server's shared NATS connection. The
+/// streams' `buffered` widths only decide how much work is queued.
 const CONCURRENCY: usize = 16;
 
 struct Worker {

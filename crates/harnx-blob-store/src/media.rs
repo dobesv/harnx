@@ -392,15 +392,22 @@ pub async fn ensure_attachments_bucket(
             ..Default::default()
         })
         .await;
-    if let Ok(store) = create {
-        return AttachmentsBucket::new(jetstream, store).await;
-    }
+    let create_error = match create {
+        Ok(store) => return AttachmentsBucket::new(jetstream, store).await,
+        Err(error) => error,
+    };
     if let Err(error) = raise_object_store_replicas(jetstream, replicas).await {
         log::warn!(
             "could not reconcile replicas for attachment object store '{ATTACHMENTS_BUCKET}': {error:#}"
         );
     }
-    open_attachments_bucket(jetstream).await
+    // The bucket usually exists and the create failure is expected; when the
+    // open fails too, the create failure is often the real reason.
+    open_attachments_bucket(jetstream).await.map_err(|error| {
+        error.context(format!(
+            "create NATS session attachment object store with {replicas} replicas: {create_error}"
+        ))
+    })
 }
 
 async fn open_attachments_bucket(jetstream: &jetstream::Context) -> Result<AttachmentsBucket> {
