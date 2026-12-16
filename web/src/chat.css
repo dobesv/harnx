@@ -408,6 +408,50 @@ body {
   border: 1px solid var(--border);
 }
 
+.aui-message-content .aui-plain-text-block {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.aui-code-header {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1em;
+  padding: 0.25rem 0.5rem;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  color: var(--text);
+  font-size: 0.85em;
+}
+
+.aui-code-header button {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.aui-code-header button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.aui-code-header button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.aui-message-content .aui-code-header + pre {
+  margin-top: 0;
+  border-radius: 0 0 6px 6px;
+}
+
 .aui-cancel-button {
   display: inline-flex;
   align-items: center;
