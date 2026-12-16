@@ -74,7 +74,7 @@ Phase 1:
 - D6 — Distinct status line: `Review channel throttled, retrying in Ns`.
 
 Phase 2:
-- D7 — Request-scoped authorization proof (`AuthorizedRepository { repository, reference }` and `RepoAccess<'a> { Proven(&AuthorizedRepository), Checked(u64) }`). Browser and machine gates pass the proof down; `Service::compare_with`, `Service::file_with`, and `Service::verified_snapshot_with` reuse it when repo id, ref, and canonical locator name match (and re-authorize by locator name on name mismatch while requiring matching repo id).
+- D7 — Request-scoped authorization proof (`AuthorizedRepository { repository, reference }` and `RepoAccess<'a> { Proven(&AuthorizedRepository), Checked(u64) }`). Browser and machine gates pass the proof down (`BrowserGrant.authorized: Option<AuthorizedRepository>`, `Some` from `Auth`, `None` in `LocalAccess` falling back to `RepoAccess::Checked`); `Service::compare_with`, `Service::file_with`, and `Service::verified_snapshot_with` reuse it when repo id, ref, and canonical locator name match (and re-authorize by locator name on name mismatch while requiring matching repo id).
 - D8 — Bounded in-memory memo `CommittedMemo` (64 comparisons / 16,000 file entries LRU) on `Service` holding positive `merge_bases` verification and `Arc<Vec<FileEntry>>` from `committed_files` for managed committed comparisons (`!handle.local`, non-worktree), consulted only after authorization and `ensure_commits` succeed.
 - D9 — Single comparison-scoped `FileFetchScheduler` in `review-web/src/lib/fileScheduler.ts` (`FILE_FETCH_CONCURRENCY = 4`, `FILE_PREFETCH_ROOT_MARGIN = '400px 0px'`, `FILE_FETCH_TIMEOUT_MS = 60_000`) driven by `IntersectionObserver`, expand, `FileTree` selection, and Retry.
 - D10 — Gate-level measurement (`crates/harnx-review/tests/it/request_budget.rs`) on a 206-file fixture PR through `ReviewFixture` (`Auth::protect`), with exact assertions on GitHub route counts and `GitMetrics` deltas.
@@ -107,7 +107,7 @@ Before → after counts on the 206-file fixture PR (`crates/harnx-review/tests/i
 - Warm total (205 files): GitHub `615+1230 (1845)` → `615+615 (1230)`, git `2665` → `1640`
 - `api/snapshot`: GitHub `3+6 (9)` → `3+3 (6)`, git `11` → `6`
 - `api/reviews/open`: GitHub `4+7 (11)` → `4+4 (8)`, git `11` → `6`
-- Machine `url` cold: GitHub `0+8 (8)` → `0+5 (8)` -> `0+5`, git `12` → `12`
+- Machine `url` cold: GitHub `0+8 (8)` → `0+5 (5)`, git `12` → `12`
 - Machine `url` warm: GitHub `0+7 (7)` → `0+4 (4)`, git `8` → `8`
 - Comment create: GitHub `4+7 (11)` → `4+4 (8)`, git `13` → `8`
 
@@ -116,6 +116,7 @@ Key implementation learnings:
 - `CommittedMemo` stores `Arc<Vec<FileEntry>>` and uses method names `lookup`/`record`/`stored` (instead of `get`/`insert`/`len`), and `snapshot.rs`/`memo.rs` use `.into()`/`.clone()` instead of `Arc::new`/`Arc::clone` to avoid `rustqual` `iosp` bare-name collisions.
 - `WrongRefGate` test wrapper verifies that a mismatched proof ref is rejected with `403 repository_access_denied` at the HTTP boundary with 0 git commands and 0 service probes.
 - Added `(package(harnx-review) & binary(it) & test(/^(request_budget|review_proof)::/))` to `broker-e2e` filters in `.config/nextest.toml`.
+- Rebase onto `origin/main` (`970f75f68`, including `#3502`/`#3503`/`#3505`/`#3508`) kept `.config/nextest.toml`'s `local_mode::` group alongside `request_budget|review_proof` and made `BrowserGrant.authorized` an `Option<AuthorizedRepository>` (`BrowserGrant::repo_access()` returns `Proven` when `Some` and `Checked(repository.id)` when `None`, so `LocalAccess` falls back to checked service authorization); all `request_budget` and `review_proof` counts remain unchanged.
 
 ### T5 UI Scheduler & Reconcile
 - 200-file comparison, fixed initial viewport (6 visible/near cards, 1 collapsed as viewed): `199` → `5` `POST /api/file` requests on load (max 4 in flight).
