@@ -843,8 +843,12 @@ fn atlas_posts_github_comments_through_attribution_tools() {
         );
     }
 
-    let prompt = render_agent_prompt("pantheon/atlas", &[]).expect("render Atlas prompt");
+    // Without the native PR tools Atlas keeps today's shell workflow.
+    let prompt = render_agent_prompt("pantheon/atlas", &tool_declarations(ATLAS_SHELL_PR_TOOLS))
+        .expect("render Atlas prompt");
     for phrase in [
+        "Reply to each inline review comment with `bash_gh_pr_reply`",
+        "Post one PR comment for the conversation comments with `bash_gh_pr_comment`",
         "`bash_gh_pr_reply`",
         "`bash_gh_pr_comment`",
         "`bash_gh_issue_comment`",
@@ -872,6 +876,16 @@ fn atlas_posts_github_comments_through_attribution_tools() {
         !prompt.contains("retry or report the failure"),
         "Atlas must not be told to retry a failed post blindly"
     );
+    for absent in [
+        "github_pr_comment_on_pull_request",
+        "github_pr_list_pull_request_comments",
+        "You can't reply inside a review thread here",
+    ] {
+        assert!(
+            !prompt.contains(absent),
+            "shell-only Atlas prompt must not contain {absent:?}"
+        );
+    }
 
     // From shared/natural-writing.md, checked where Atlas actually sees it.
     for phrase in [
@@ -887,6 +901,665 @@ fn atlas_posts_github_comments_through_attribution_tools() {
     let coder = render_agent_prompt("coding/coder", &[]).expect("render Coder prompt");
     assert!(coder.contains("No AI-generated footers in commit messages or PR descriptions."));
     assert!(coder.contains("don't write one yourself"));
+}
+
+/// The shell tools Atlas used for PR feedback before the native `github_pr_*` tools.
+const ATLAS_SHELL_PR_TOOLS: [&str; 4] = [
+    "bash_exec",
+    "bash_gh_issue_comment",
+    "bash_gh_pr_comment",
+    "bash_gh_pr_reply",
+];
+
+/// Agent-visible names of the `github_pr` server's read tools.
+const GITHUB_PR_READ_TOOLS: [&str; 8] = [
+    "github_pr_get_pull_request",
+    "github_pr_list_pull_request_files",
+    "github_pr_get_pull_request_diff",
+    "github_pr_get_pull_request_checks",
+    "github_pr_list_pull_request_comments",
+    "github_pr_list_pull_request_artifacts",
+    "github_pr_get_pull_request_artifact",
+    "github_pr_read_pull_request_artifact_attachment",
+];
+
+const GITHUB_PR_WATCH_TOOLS: [&str; 3] = [
+    "github_pr_watch_pull_request",
+    "github_pr_unwatch_pull_request",
+    "github_pr_list_pull_request_watches",
+];
+
+const GITHUB_PR_COMMENT: &str = "github_pr_comment_on_pull_request";
+const GITHUB_PR_UPDATE: &str = "github_pr_update_pull_request";
+const GITHUB_PR_PUBLISH: &str = "github_pr_publish_pull_request_artifact";
+
+fn assert_prompt_contains(label: &str, prompt: &str, phrases: &[&str]) {
+    for phrase in phrases {
+        assert!(
+            contains_prompt_text(prompt, phrase),
+            "{label}: missing {phrase:?}"
+        );
+    }
+}
+
+fn assert_prompt_lacks(label: &str, prompt: &str, phrases: &[&str]) {
+    for phrase in phrases {
+        assert!(
+            !contains_prompt_text(prompt, phrase),
+            "{label}: must not contain {phrase:?}"
+        );
+    }
+}
+
+/// Atlas picks native or shell tools for each part of PR feedback independently.
+#[test]
+fn atlas_pr_feedback_uses_native_tools_when_registered() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let native_reads = [
+        "Read the feedback with\n`github_pr_list_pull_request_comments`",
+        "confirm the\n  `html_url` for every post",
+        "Only an error that rejected the arguments before anything was\n  sent",
+        "`pr_not_accessible`",
+        "a tool or server unavailable error, a timeout, or no result at all",
+        "check the PR's comments before posting again",
+        "Post one PR comment for the conversation comments with `github_pr_comment_on_pull_request`",
+        "Comment on an issue with `bash_gh_issue_comment`",
+        "Never write an attribution footer",
+        "`commit_oid: \"all\"`",
+        "`github_pr_get_pull_request_artifact`",
+        "`github_pr_read_pull_request_artifact_attachment`",
+    ];
+    let shell_only = [
+        "Read-only `gh` via `bash_exec` is fine",
+        "`gh pr view --comments`",
+        "`gh pr view --json ...`",
+        "`gh pr diff --name-only`",
+        "with `bash_gh_pr_comment`: a bullet",
+        "Any error code except `github_unavailable` means nothing was",
+    ];
+
+    // Locally Atlas has the native tools and `bash_gh_pr_reply`: inline replies stay inline.
+    let both: Vec<&str> = ATLAS_SHELL_PR_TOOLS
+        .into_iter()
+        .chain(GITHUB_PR_READ_TOOLS)
+        .chain([GITHUB_PR_COMMENT, GITHUB_PR_UPDATE])
+        .collect();
+    let prompt =
+        render_agent_prompt("pantheon/atlas", &tool_declarations(both)).expect("render Atlas");
+    assert_prompt_contains("Atlas with both", &prompt, &native_reads);
+    assert_prompt_contains(
+        "Atlas with both",
+        &prompt,
+        &[
+            "Reply to each inline review comment with `bash_gh_pr_reply`",
+            "`could not resolve review comment ... to its thread`",
+            "Each `bash_gh_*` tool returns `exit_code`",
+        ],
+    );
+    assert_prompt_lacks("Atlas with both", &prompt, &shell_only);
+    assert_prompt_lacks(
+        "Atlas with both",
+        &prompt,
+        &["You can't reply inside a review thread here"],
+    );
+
+    // A spec with only the native tools (no `bash_gh_pr_reply`) answers threads at top level.
+    let native: Vec<&str> = GITHUB_PR_READ_TOOLS
+        .into_iter()
+        .chain([GITHUB_PR_COMMENT, "bash_gh_issue_comment"])
+        .collect();
+    let prompt =
+        render_agent_prompt("pantheon/atlas", &tool_declarations(native)).expect("render Atlas");
+    assert_prompt_contains("native-only Atlas", &prompt, &native_reads);
+    assert_prompt_contains(
+        "native-only Atlas",
+        &prompt,
+        &[
+            "You can't reply inside a review thread here",
+            "top-level comment through `github_pr_comment_on_pull_request`",
+            "links the review comment's\n  `html_url`, quotes the point you're answering",
+            "`bash_gh_issue_comment` returns `exit_code`",
+        ],
+    );
+    assert_prompt_lacks("native-only Atlas", &prompt, &shell_only);
+    assert_prompt_lacks(
+        "native-only Atlas",
+        &prompt,
+        &[
+            "`bash_gh_pr_reply`",
+            "could not resolve review comment",
+            "Each `bash_gh_*` tool returns `exit_code`",
+        ],
+    );
+}
+
+/// Sisyphus keeps the `gh` PR lookup either way and gains the artifact
+/// guidance only when the artifact read tools are registered.
+#[test]
+fn sisyphus_pr_guidance_follows_registered_github_pr_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let gh_lookup = [
+        "`gh pr view --json ...`",
+        "`gh pr diff --name-only`",
+        "`gh pr view --comments`",
+    ];
+    let artifact_guidance = [
+        "## Reviews and Reports Published on a Pull Request",
+        "`github_pr_list_pull_request_artifacts`",
+        "`commit_oid: \"all\"`",
+        "`github_pr_get_pull_request_artifact`",
+        "`github_pr_read_pull_request_artifact_attachment`",
+        "`attachment_urls`",
+        "passing the listed artifact's `number` as `artifact_number`",
+        "passing the same `artifact_number` and a URL",
+    ];
+
+    let native = render_agent_prompt(
+        "pantheon/sisyphus",
+        &tool_declarations(
+            GITHUB_PR_READ_TOOLS
+                .into_iter()
+                .chain(GITHUB_PR_WATCH_TOOLS),
+        ),
+    )
+    .expect("render Sisyphus");
+    assert_prompt_contains("native Sisyphus", &native, &gh_lookup);
+    assert_prompt_contains("native Sisyphus", &native, &artifact_guidance);
+    // The guidance appears once and Sisyphus never gets write guidance.
+    assert_eq!(
+        native
+            .matches("## Reviews and Reports Published on a Pull Request")
+            .count(),
+        1
+    );
+    assert_prompt_lacks(
+        "native Sisyphus",
+        &native,
+        &[GITHUB_PR_COMMENT, GITHUB_PR_UPDATE, GITHUB_PR_PUBLISH],
+    );
+
+    let shell = render_agent_prompt("pantheon/sisyphus", &[]).expect("render Sisyphus");
+    assert_prompt_contains("shell Sisyphus", &shell, &gh_lookup);
+    assert_prompt_lacks("shell Sisyphus", &shell, &artifact_guidance);
+    assert_prompt_lacks(
+        "shell Sisyphus",
+        &shell,
+        &["github_pr_list_pull_request_artifacts", "attachment_urls"],
+    );
+
+    // Only the artifact list tool turns the guidance on.
+    let watch_only = render_agent_prompt(
+        "pantheon/sisyphus",
+        &tool_declarations(GITHUB_PR_WATCH_TOOLS),
+    )
+    .expect("render Sisyphus");
+    assert_prompt_lacks("watch-only Sisyphus", &watch_only, &artifact_guidance);
+}
+
+/// The Aristarchus phrases each posting workflow is built from.
+struct AristarchusBranch {
+    label: &'static str,
+    tools: Vec<&'static str>,
+    present: Vec<&'static str>,
+    absent: Vec<&'static str>,
+}
+
+const ARISTARCHUS_ARTIFACT_STEPS: [&str; 6] = [
+    "`github_pr_publish_pull_request_artifact`",
+    "`name: \"Aristarchus review\"`",
+    "`type: \"generic\"`",
+    "`commit_oid` set to the reviewed head SHA",
+    "Keep the report under 256 KiB",
+    "tell the caller the full report remains in the `review-result` note",
+];
+
+const ARISTARCHUS_POSTING_RULES: [&str; 5] = [
+    "a tool or server unavailable error",
+    "follow its `next` and `gaps_next` continuation chains to null",
+    "Never post from the root note alone",
+    "`cid:` links and plan URLs",
+    "`[redacted: reason]`",
+];
+
+/// Errors after which a publish definitely changed nothing: the artifact-specific
+/// codes, plus GitHub's plain refusals (a 403 comes back as `github_request_failed`
+/// with "Nothing was changed").
+const DEFINITE_ARTIFACT_REJECTIONS: [&str; 7] = [
+    "`artifacts_unavailable`",
+    "`artifact_conflict`",
+    "`invalid_artifact_input`",
+    "`artifact_too_large`",
+    "`rate_limited`",
+    "`pr_not_accessible`",
+    "`github_request_failed`",
+];
+
+fn aristarchus_branches() -> Vec<AristarchusBranch> {
+    let artifact_steps = ARISTARCHUS_ARTIFACT_STEPS.to_vec();
+    let posting = ARISTARCHUS_POSTING_RULES.to_vec();
+    let mut rejections = DEFINITE_ARTIFACT_REJECTIONS.to_vec();
+    rejections.extend([
+        "the message says nothing was changed",
+        "Any error other than those is an unknown outcome",
+        "`github_unavailable`, a tool or server unavailable error, a timeout, an error you don't recognize, or no result at all",
+    ]);
+    let summary_comment = vec![
+        "under 60,000 characters",
+        "every blocking finding with its file and line",
+    ];
+    vec![
+        AristarchusBranch {
+            label: "artifact and comment",
+            tools: vec![GITHUB_PR_PUBLISH, GITHUB_PR_COMMENT],
+            present: [
+                artifact_steps.clone(),
+                posting.clone(),
+                rejections.clone(),
+                summary_comment.clone(),
+                vec![
+                    "post one short comment with `github_pr_comment_on_pull_request`",
+                    "the artifact's `html_url` (or its `number` when no `html_url` is returned)",
+                    "Post the bounded summary comment below instead",
+                    "Don't retry and don't post anything more, not even a comment",
+                    "Never drop a blocking finding",
+                ],
+            ]
+            .concat(),
+            absent: vec!["can't post here"],
+        },
+        AristarchusBranch {
+            label: "artifact only",
+            tools: vec![GITHUB_PR_PUBLISH],
+            present: [
+                artifact_steps.clone(),
+                posting.clone(),
+                rejections,
+                vec!["Never drop a blocking finding", "Don't retry"],
+            ]
+            .concat(),
+            absent: [
+                vec![
+                    GITHUB_PR_COMMENT,
+                    "can't post here",
+                    "Bounded summary comment",
+                ],
+                summary_comment.clone(),
+            ]
+            .concat(),
+        },
+        AristarchusBranch {
+            label: "comment only",
+            tools: vec![GITHUB_PR_COMMENT],
+            present: [
+                posting.clone(),
+                summary_comment.clone(),
+                vec![
+                    "Post one comment with `github_pr_comment_on_pull_request`",
+                    "Don't retry and don't post anything more",
+                ],
+            ]
+            .concat(),
+            absent: [
+                artifact_steps.clone(),
+                vec!["Aristarchus review", "artifact_conflict", "can't post here"],
+            ]
+            .concat(),
+        },
+        AristarchusBranch {
+            label: "neither",
+            tools: vec![],
+            present: vec![
+                "you can't post here",
+                "Don't post the review to GitHub by any other means",
+            ],
+            absent: [
+                artifact_steps,
+                posting,
+                summary_comment,
+                vec![GITHUB_PR_COMMENT, "Aristarchus review"],
+            ]
+            .concat(),
+        },
+    ]
+}
+
+/// Aristarchus always stores and replies, and renders exactly one posting
+/// workflow for the PR write tools it has.
+#[test]
+fn aristarchus_renders_one_posting_workflow_per_tool_set() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let every_rendering = [
+        "Store the ranked findings and verdict as `review-result`",
+        "Always reply, whether or not you post anything",
+        "explicitly asks you to post the review on the pull request",
+        "A request to review a PR is not such a request",
+        "a delegation from Atlas, Sisyphus or another agent that doesn't say to post",
+        "don't post the review to GitHub",
+        "Never retry a GitHub write",
+        "post nothing more and tell the caller it may or may not have landed",
+    ];
+    for branch in aristarchus_branches() {
+        let tools: Vec<&str> = GITHUB_PR_READ_TOOLS
+            .into_iter()
+            .chain(branch.tools.iter().copied())
+            .collect();
+        let prompt = render_agent_prompt("pantheon/aristarchus", &tool_declarations(tools))
+            .expect("render Aristarchus");
+        assert_prompt_contains(branch.label, &prompt, &every_rendering);
+        assert_prompt_contains(branch.label, &prompt, &branch.present);
+        assert_prompt_lacks(branch.label, &prompt, &branch.absent);
+        assert_prompt_lacks(branch.label, &prompt, &["update_pull_request"]);
+    }
+
+    // Note writes are stored or written; only PR posts are "posted" or "published".
+    // The Laocoön phrases are about registry packages, not notes.
+    for file in ["aristarchus.md", "review-records.md"] {
+        let text = fs::read_to_string(
+            workspace_root.join(format!("packages/pantheon/agents/shared/{file}")),
+        )
+        .expect("read shared reviewer file");
+        let rest = ["published artifacts", "published diffs", "new publisher"]
+            .into_iter()
+            .fold(text, |text, allowed| text.replace(allowed, ""));
+        assert!(
+            !rest.to_lowercase().contains("publi"),
+            "shared/{file} uses \"publish\" for note writes"
+        );
+    }
+}
+
+/// Pytheas looks up pull requests natively when the `github_pr` tools are
+/// registered and through `gh` otherwise; issue and Git lookups don't change.
+#[test]
+fn pytheas_pr_lookup_follows_registered_tools() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let unconditional = [
+        "acli jira workitem view FDEV-1234",
+        "`gh issue view` and `gh issue list --search \"keyword\" --state all`",
+        "git diff origin/HEAD... --name-only",
+        "git status --short --untracked-files=all",
+    ];
+    let gh_pr = [
+        "`gh pr view --json ...`",
+        "`gh pr diff --name-only`",
+        "`gh pr view --comments`",
+    ];
+
+    let native = render_agent_prompt("pantheon/pytheas", &tool_declarations(GITHUB_PR_READ_TOOLS))
+        .expect("render Pytheas");
+    assert_prompt_contains("native Pytheas", &native, &unconditional);
+    assert_prompt_contains(
+        "native Pytheas",
+        &native,
+        &[
+            "use the `github_pr_*` read tools rather than the `gh` CLI",
+            "`github_pr_get_pull_request`",
+            "`github_pr_list_pull_request_comments`",
+            "`commit_oid: \"all\"`",
+            "`github_pr_read_pull_request_artifact_attachment`",
+        ],
+    );
+    assert_prompt_lacks("native Pytheas", &native, &gh_pr);
+    assert_prompt_lacks("native Pytheas", &native, &["gh pr "]);
+
+    let shell = render_agent_prompt("pantheon/pytheas", &[]).expect("render Pytheas");
+    assert_prompt_contains("gh Pytheas", &shell, &unconditional);
+    assert_prompt_contains("gh Pytheas", &shell, &gh_pr);
+    assert_prompt_lacks("gh Pytheas", &shell, &["github_pr_"]);
+
+    // Other agents embedding the issue tracker guide still render every lookup
+    // direction, PR ones included, whatever tools are registered.
+    for tools in [vec![], GITHUB_PR_READ_TOOLS.to_vec()] {
+        let zosimus = render_agent_prompt("pantheon/zosimus", &tool_declarations(tools))
+            .expect("render Zosimus");
+        assert_prompt_contains("Zosimus", &zosimus, &unconditional[..2]);
+        assert_prompt_contains("Zosimus", &zosimus, &gh_pr);
+        assert_prompt_contains(
+            "Zosimus",
+            &zosimus,
+            &["Summarize what's useful instead of pasting raw output."],
+        );
+    }
+}
+
+/// Lookups for PR metadata, files, diff, checks and comments follow the tool granted for
+/// each one; the `gh` directions stay for the ones without a tool.
+#[test]
+fn pr_lookup_guidance_follows_each_granted_read_tool() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    // (tool, native text, `gh` text)
+    let capabilities: [(&str, &str, &str); 5] = [
+        (
+            "github_pr_get_pull_request",
+            "`github_pr_get_pull_request`: title",
+            "`gh pr view --json ...`",
+        ),
+        (
+            "github_pr_list_pull_request_files",
+            "`github_pr_list_pull_request_files`: changed files",
+            "`gh pr diff --name-only`",
+        ),
+        (
+            "github_pr_get_pull_request_diff",
+            "`github_pr_get_pull_request_diff`: the diff",
+            "the diff: `gh pr diff`",
+        ),
+        (
+            "github_pr_get_pull_request_checks",
+            "`github_pr_get_pull_request_checks`: commit statuses",
+            "`gh pr checks`",
+        ),
+        (
+            "github_pr_list_pull_request_comments",
+            "`github_pr_list_pull_request_comments`: conversation comments",
+            "`gh pr view --comments`",
+        ),
+    ];
+
+    for agent in ["pantheon/pytheas", "pantheon/atlas"] {
+        for (index, (tool, native, gh)) in capabilities.iter().enumerate() {
+            let label = format!("{agent} with only {tool}");
+            let prompt = render_agent_prompt(agent, &tool_declarations([*tool]))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_prompt_contains(&label, &prompt, &[native]);
+            assert_prompt_lacks(&label, &prompt, &[gh]);
+            for (other_index, (_, other_native, other_gh)) in capabilities.iter().enumerate() {
+                if other_index != index {
+                    assert_prompt_contains(&label, &prompt, &[other_gh]);
+                    assert_prompt_lacks(&label, &prompt, &[other_native]);
+                }
+            }
+            assert_prompt_contains(
+                &label,
+                &prompt,
+                &[
+                    "For what none of those tools covers, use read-only `gh`",
+                    "When it is `page_cap`",
+                    "report the gap",
+                ],
+            );
+        }
+
+        // Every read tool: native only. None: the shared `gh` fragment.
+        let label = format!("{agent} with every read tool");
+        let all = render_agent_prompt(agent, &tool_declarations(GITHUB_PR_READ_TOOLS))
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_prompt_lacks(
+            &label,
+            &all,
+            &["gh pr ", "For what none of those tools covers"],
+        );
+        for (_, native, _) in &capabilities {
+            assert_prompt_contains(&label, &all, &[native]);
+        }
+        let label = format!("{agent} without read tools");
+        let none =
+            render_agent_prompt(agent, &[]).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_prompt_contains(
+            &label,
+            &none,
+            &[
+                "`gh pr view --json ...`",
+                "`gh pr diff --name-only`",
+                "`gh pr view --comments`",
+            ],
+        );
+        assert_prompt_lacks(
+            &label,
+            &none,
+            &["`github_pr_get_pull_request`", "When it is `page_cap`"],
+        );
+    }
+}
+
+/// Incomplete-result rules: the `gh api --paginate` fallback for comments needs a shell, and
+/// `summary_cap` and `upstream_omitted` are explained whenever the read tools render.
+#[test]
+fn incomplete_result_guidance_covers_each_reason_and_the_shell_fallback() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    let always = [
+        "When it is `summary_cap`",
+        "won't recover it; read the full text at the run's `details_url` when it has one",
+        "When it is `upstream_omitted`",
+        "`files_without_patch`",
+    ];
+    let paginated = [
+        "`gh api --paginate repos/{owner}/{repo}/pulls/{n}/reviews`",
+        "`gh api --paginate repos/{owner}/{repo}/pulls/{n}/comments`",
+        "`gh api --paginate repos/{owner}/{repo}/issues/{n}/comments`",
+    ];
+    for agent in ["pantheon/pytheas", "pantheon/atlas"] {
+        let comments_only = ["github_pr_list_pull_request_comments"];
+        let with_shell = render_agent_prompt(
+            agent,
+            &tool_declarations(comments_only.into_iter().chain(["bash_exec"])),
+        )
+        .unwrap_or_else(|error| panic!("{agent} with a shell: {error}"));
+        let label = format!("{agent} with comments tool and a shell");
+        assert_prompt_contains(&label, &with_shell, &always);
+        assert_prompt_contains(&label, &with_shell, &paginated);
+        // `gh pr view --comments` leaves out inline review comments, so it isn't the fallback.
+        assert_prompt_lacks(&label, &with_shell, &["gh pr view --comments"]);
+
+        let label = format!("{agent} with comments tool and no shell");
+        let no_shell = render_agent_prompt(agent, &tool_declarations(comments_only))
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_prompt_contains(&label, &no_shell, &always);
+        assert_prompt_contains(&label, &no_shell, &["report the gap"]);
+        assert_prompt_lacks(&label, &no_shell, &["gh api --paginate"]);
+    }
+}
+
+fn granted_tools(qualified: &str) -> Vec<String> {
+    let agent = load_with_qualified_name(&Config::agent_file(qualified), qualified)
+        .unwrap_or_else(|error| panic!("load {qualified}: {error}"));
+    agent
+        .use_tools()
+        .unwrap_or_else(|| panic!("{qualified}: no use_tools"))
+}
+
+/// Local specs grant the PR read tools to the agents that look PRs up, the
+/// comment and update tools only to Atlas, and artifact publishing to nobody.
+#[test]
+fn github_pr_tool_grants_follow_agent_roles() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+
+    for (agent, writes, watches) in [
+        ("pantheon/aristarchus", &[][..], false),
+        ("pantheon/sisyphus", &[][..], true),
+        ("pantheon/pytheas", &[][..], false),
+        (
+            "pantheon/atlas",
+            &[GITHUB_PR_COMMENT, GITHUB_PR_UPDATE][..],
+            true,
+        ),
+    ] {
+        let granted = granted_tools(agent);
+        let has = |tool: &str| granted.iter().any(|name| name == tool);
+        for tool in GITHUB_PR_READ_TOOLS {
+            assert!(has(tool), "{agent} must be granted {tool}");
+        }
+        for tool in [GITHUB_PR_COMMENT, GITHUB_PR_UPDATE, GITHUB_PR_PUBLISH] {
+            assert_eq!(
+                has(tool),
+                writes.contains(&tool),
+                "{agent}: unexpected grant state for {tool}"
+            );
+        }
+        for tool in GITHUB_PR_WATCH_TOOLS {
+            assert_eq!(has(tool), watches, "{agent}: watch tool {tool}");
+        }
+    }
+
+    for agent in [
+        "calliope",
+        "euterpe",
+        "thalia",
+        "melpomene",
+        "polyhymnia",
+        "erato",
+        "terpsichore",
+        "urania",
+        "nemesis",
+        "opis",
+        "tyche",
+        "laocoon",
+        "minos",
+        "rhadamanthus",
+        "aeacus",
+        "argus",
+        "momus",
+        "hephaestus",
+        "hermes",
+        "arachne",
+        "plato",
+        "iris",
+        "apollo",
+        "peitho",
+    ] {
+        let qualified = format!("pantheon/{agent}");
+        let granted = granted_tools(&qualified);
+        assert!(
+            !granted.iter().any(|tool| tool.starts_with("github_pr_")),
+            "{qualified} must not be granted github_pr tools"
+        );
+    }
+    let coder = granted_tools("coding/coder");
+    assert!(!coder.iter().any(|tool| tool.contains("github_pr_")));
 }
 
 const PUSHED_REVIEW_TOOLS: [&str; 5] = [

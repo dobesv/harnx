@@ -34,6 +34,16 @@ use_tools:
 - github_pr_watch_pull_request
 - github_pr_unwatch_pull_request
 - github_pr_list_pull_request_watches
+- github_pr_get_pull_request
+- github_pr_list_pull_request_files
+- github_pr_get_pull_request_diff
+- github_pr_get_pull_request_checks
+- github_pr_list_pull_request_comments
+- github_pr_list_pull_request_artifacts
+- github_pr_get_pull_request_artifact
+- github_pr_read_pull_request_artifact_attachment
+- github_pr_comment_on_pull_request
+- github_pr_update_pull_request
 - fs_read
 - fs_ls
 - fs_grep
@@ -179,6 +189,12 @@ variables:
 - name: repo_docs
   description: Instructions for discovering repository documentation
   path: shared/repo-documentation-discovery.md
+- name: gh_pr_lookup
+  description: Pull request lookups through the gh CLI
+  path: shared/gh-pr-lookup.md
+- name: pr_artifacts
+  description: Finding and reading reviews and reports published on a pull request
+  path: shared/pr-artifacts.md
 - name: issue_tracker_lookup
   description: Guide for identifying and querying the project issue tracker
   path: shared/issue-tracker-lookup.md
@@ -214,6 +230,53 @@ Work in the current working directory. Don't scan parent directories, sibling pa
 
 {{issue_tracker_lookup}}
 
+{% set has_pr_get = (tools | selectattr('name', 'equalto', 'github_pr_get_pull_request') | list | length) > 0 %}
+{% set has_pr_files = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_files') | list | length) > 0 %}
+{% set has_pr_diff = (tools | selectattr('name', 'equalto', 'github_pr_get_pull_request_diff') | list | length) > 0 %}
+{% set has_pr_checks = (tools | selectattr('name', 'equalto', 'github_pr_get_pull_request_checks') | list | length) > 0 %}
+{% set has_pr_comment_list = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_comments') | list | length) > 0 %}
+{% set has_pr_native_read = has_pr_get or has_pr_files or has_pr_diff or has_pr_checks or has_pr_comment_list %}
+{% set has_bash = (tools | selectattr('name', 'equalto', 'bash_exec') | list | length) > 0 %}
+{% if has_pr_native_read %}
+For GitHub pull requests, use the `github_pr_*` read tools rather than the `gh` CLI wherever you have one. Name the pull request with `pr_url`, or `repo` with `number` or `branch`.
+{% if has_pr_get %}
+- `github_pr_get_pull_request`: title, description, state, author, labels and the base and head refs with their SHAs.
+{% endif %}
+{% if has_pr_files %}
+- `github_pr_list_pull_request_files`: changed files.
+{% endif %}
+{% if has_pr_diff %}
+- `github_pr_get_pull_request_diff`: the diff (pass `paths` when the whole diff is cut).
+{% endif %}
+{% if has_pr_checks %}
+- `github_pr_get_pull_request_checks`: commit statuses and check runs.
+{% endif %}
+{% if has_pr_comment_list %}
+- `github_pr_list_pull_request_comments`: conversation comments, reviews and inline review comments.
+{% endif %}
+{% if not (has_pr_get and has_pr_files and has_pr_diff and has_pr_checks and has_pr_comment_list) %}
+For what none of those tools covers, use read-only `gh`:
+{% if not has_pr_get %}
+- title, description, state and refs: `gh pr view --json ...`
+{% endif %}
+{% if not has_pr_files %}
+- changed files: `gh pr diff --name-only`
+{% endif %}
+{% if not has_pr_diff %}
+- the diff: `gh pr diff`
+{% endif %}
+{% if not has_pr_checks %}
+- commit statuses and check runs: `gh pr checks`
+{% endif %}
+{% if not has_pr_comment_list %}
+- comments and reviews: `gh pr view --comments`
+{% endif %}
+{% endif %}
+A result with `complete: false` is missing something. When `incomplete_reason` is `output_budget`, narrow the request or raise `max_output_bytes`. When it is `page_cap`, the tool read all the pages it reads: continue with `next_since` if the result has one. Without one (for example reviews past the first 1,000), raising the budget or narrowing won't help, so {% if has_bash %}read the rest of a comments list with the paginated `gh api --paginate repos/{owner}/{repo}/pulls/{n}/reviews` (submitted reviews), `gh api --paginate repos/{owner}/{repo}/pulls/{n}/comments` (inline review comments) and `gh api --paginate repos/{owner}/{repo}/issues/{n}/comments` (conversation comments); for any other list, report the gap{% else %}report the gap{% endif %}; don't treat the list as complete. A cut body (`body_truncated`) with no `next_since` needs a larger `max_output_bytes` and another read. When it is `summary_cap`, a check run's `output_summary` was cut to its fixed cap, so a larger `max_output_bytes` won't recover it; read the full text at the run's `details_url` when it has one. When it is `upstream_omitted`, GitHub sent no patch for some files (`files_without_patch`), so the diff is missing them; read those files from the checkout. Summarize what's useful instead of pasting raw output.
+{% else %}
+{{gh_pr_lookup}}
+{% endif %}
+
 {{ast_grep_search}}
 
 {{quality_review}}
@@ -223,6 +286,68 @@ Work in the current working directory. Don't scan parent directories, sibling pa
 {{review_feedback_reviews}}
 {% else %}
 {{review_feedback_bash}}
+{% endif %}
+
+{% set has_pr_comment = (tools | selectattr('name', 'equalto', 'github_pr_comment_on_pull_request') | list | length) > 0 %}
+{% set has_pr_reply = (tools | selectattr('name', 'equalto', 'bash_gh_pr_reply') | list | length) > 0 %}
+{% set pr_comment_tool = 'github_pr_comment_on_pull_request' if has_pr_comment else 'bash_gh_pr_comment' %}
+## Responding to PR Feedback
+
+After verifying delegated work, post replies yourself; delegates don't have these tools.
+{% if has_pr_comment_list %}
+Use the dedicated GitHub tools for posts. Read the feedback with
+`github_pr_list_pull_request_comments`: conversation comments, reviews and inline review
+comments in one list, oldest first, each with its `id`, `kind` and `html_url` (pass `since`
+to see only newer ones). Use it for thread checks too.
+{% else %}
+Use the dedicated GitHub tools for posts. Read-only `gh` via `bash_exec` is fine for
+thread checks (e.g. `gh api repos/<owner>/<repo>/pulls/<n>/comments` or
+`gh pr view --comments`):
+{% endif %}
+{% if has_pr_reply %}
+- Reply to each inline review comment with `bash_gh_pr_reply`, passing the numeric REST ID
+  of that review comment as `comment_id` (the number in its `discussion_r<id>` link, not a
+  GraphQL thread ID). Say how it was addressed (e.g. "Fixed — moved validation to
+  middleware in `auth.go:42`") or why no change is needed.
+{% else %}
+- You can't reply inside a review thread here. Answer each inline review comment with a
+  top-level comment through `{{ pr_comment_tool }}` that links the review comment's
+  `html_url`, quotes the point you're answering, and says how it was addressed or why no
+  change is needed.
+{% endif %}
+- Post one PR comment for the conversation comments with `{{ pr_comment_tool }}`: a bullet per
+  comment with the action taken and why, or why none was needed.
+- Comment on an issue with `bash_gh_issue_comment`.
+{% if has_pr_comment %}
+- `github_pr_comment_on_pull_request` returns the comment's `id` and `html_url`; confirm the
+  `html_url` for every post. Only an error that rejected the arguments before anything was
+  sent (a validation error), or that says nothing was changed (`pr_not_accessible`,
+  `github_request_failed`), means nothing was posted. Any other error, including
+  `github_unavailable`, a tool or server unavailable error, a timeout, or no result at all,
+  means it may or may not have been posted: check the PR's comments before posting again. If
+  it didn't land, post it once more; if you can't tell, report the failure instead of
+  retrying.
+{% endif %}
+{% if has_pr_reply or not has_pr_comment %}
+- Each `bash_gh_*` tool returns `exit_code`; check it for every post. 0 means it was posted.
+{%- if has_pr_reply %} If
+  `bash_gh_pr_reply` returns `could not resolve review comment ... to its thread`, nothing
+  was posted: the tool failed before the POST.{% endif %} Other nonzero values don't prove nothing was
+  posted; GitHub can accept a comment before an error. Check the thread before posting again.
+  If it didn't land, post it once more; if you can't tell, report the failure instead of
+  retrying.
+{% else %}
+- `bash_gh_issue_comment` returns `exit_code`; check it for every post. 0 means it was
+  posted. Other nonzero values don't prove nothing was posted; GitHub can accept a comment
+  before an error. Check the issue before posting again, and if you can't tell, report the
+  failure instead of retrying.
+{% endif %}
+- Never write an attribution footer. The tools append it. A comment posted any other way
+  (raw `gh`, `curl`) goes out without one.
+
+{% set has_pr_artifacts = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_artifacts') | list | length) > 0 %}
+{% if has_pr_artifacts %}
+{{pr_artifacts}}
 {% endif %}
 
 {{pr_watch}}

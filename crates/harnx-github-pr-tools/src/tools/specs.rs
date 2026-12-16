@@ -2,6 +2,22 @@
 
 //! Arguments and advertised specs for the `github_pr` tools.
 
+mod artifacts;
+mod read;
+mod write;
+
+pub(super) use artifacts::{ArtifactGetArgs, ArtifactListArgs, AttachmentArgs};
+pub use artifacts::{GET_ARTIFACT, LIST_ARTIFACTS, READ_ATTACHMENT};
+pub(crate) use read::MAX_DIFF_PATHS;
+pub(super) use read::{ChecksArgs, CommentsArgs, DiffArgs, ReadArgs};
+pub use read::{CHECKS, COMMENTS, DIFF, FILES, GET};
+pub(super) use write::{CommentArgs, PublishArgs, UpdateArgs};
+pub use write::{COMMENT, PUBLISH_ARTIFACT, UPDATE};
+pub(crate) use write::{
+    MAX_ARTIFACT_BODY_ENCODED_BYTES, MAX_ARTIFACT_NAME_CHARS, MAX_GITHUB_BODY_CHARS,
+};
+
+use crate::pr_ref::PrArgs;
 use harnx_toolset::{CancellationGuarantee, ToolProgressKind, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,6 +53,29 @@ pub(super) struct UnwatchArgs {
 #[serde(deny_unknown_fields)]
 pub(super) struct ListArgs {}
 
+/// Arguments that name one pull request (`pr_url`, `repo` and `number`, or `repo` and `branch`).
+pub(super) trait Targeted {
+    fn target(&self) -> PrArgs<'_>;
+}
+
+macro_rules! targeted {
+    ($($args:ty),+) => {$(
+        impl Targeted for $args {
+            fn target(&self) -> PrArgs<'_> {
+                PrArgs {
+                    pr_url: self.pr_url.as_deref(),
+                    repo: self.repo.as_deref(),
+                    number: self.number,
+                    branch: self.branch.as_deref(),
+                }
+            }
+        }
+    )+};
+}
+pub(super) use targeted;
+
+targeted!(WatchArgs);
+
 /// `branch_effect` finishes the branch description: what happens to its open pull request.
 fn target_properties(branch_effect: &str) -> Value {
     json!({
@@ -53,7 +92,7 @@ fn target_properties(branch_effect: &str) -> Value {
 pub fn all() -> Vec<ToolSpec> {
     let mut unwatch = target_properties("unwatched");
     unwatch["all"] = json!({"type": "boolean", "description": "Stop every watch of this session"});
-    vec![
+    let mut specs = vec![
         spec(
             WATCH,
             "Watch a GitHub pull request for this session. New comments, reviews, failed checks, \
@@ -80,7 +119,11 @@ pub fn all() -> Vec<ToolSpec> {
             (true, true),
             ToolProgressKind::Read,
         ),
-    ]
+    ];
+    specs.extend(read::specs());
+    specs.extend(artifacts::specs());
+    specs.extend(write::specs());
+    specs
 }
 
 fn spec(
@@ -108,21 +151,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_tools_with_kinds_and_timeouts() {
+    fn tools_with_kinds_and_timeouts() {
         let specs = all();
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, [WATCH, UNWATCH, LIST]);
-        let kinds: Vec<_> = specs.iter().map(ToolSpec::kind).collect();
         assert_eq!(
-            kinds,
+            names,
             [
-                Some(ToolProgressKind::Other),
-                Some(ToolProgressKind::Delete),
-                Some(ToolProgressKind::Read)
+                WATCH,
+                UNWATCH,
+                LIST,
+                GET,
+                FILES,
+                DIFF,
+                CHECKS,
+                COMMENTS,
+                LIST_ARTIFACTS,
+                GET_ARTIFACT,
+                READ_ATTACHMENT,
+                UPDATE,
+                COMMENT,
+                PUBLISH_ARTIFACT
             ]
         );
+        let kinds: Vec<_> = specs.iter().map(ToolSpec::kind).collect();
+        let mut expected = vec![
+            Some(ToolProgressKind::Other),
+            Some(ToolProgressKind::Delete),
+        ];
+        expected.extend([Some(ToolProgressKind::Read); 9]);
+        expected.extend([Some(ToolProgressKind::Edit); 3]);
+        assert_eq!(kinds, expected);
         assert!(specs.iter().all(|s| s.timeout_secs == Some(60)));
-        assert!(specs[2].read_only_hint && !specs[0].read_only_hint);
+        assert!(!specs[0].read_only_hint && !specs[1].read_only_hint);
+        assert!(specs[2..11]
+            .iter()
+            .all(|s| s.read_only_hint && s.idempotent_hint));
+        assert!(specs[11..]
+            .iter()
+            .all(|s| !s.read_only_hint && !s.idempotent_hint));
+        assert_eq!(specs[12].input_schema["required"], json!(["body"]));
+        assert_eq!(specs[13].input_schema["required"], json!(["name", "body"]));
+        assert!(specs[11..]
+            .iter()
+            .all(|s| s.input_schema["additionalProperties"] == false));
+        for read in &specs[3..10] {
+            let properties = &read.input_schema["properties"];
+            assert_eq!(
+                properties["max_output_bytes"]["minimum"], 4096,
+                "{}",
+                read.name
+            );
+            assert_eq!(
+                properties["max_output_bytes"]["maximum"], 524_288,
+                "{}",
+                read.name
+            );
+            assert!(properties["pr_url"].is_object(), "{}", read.name);
+            assert_eq!(read.input_schema["additionalProperties"], false);
+        }
+        let attachment = &specs[10].input_schema;
+        assert_eq!(attachment["required"], json!(["artifact_number", "url"]));
+        assert_eq!(attachment["additionalProperties"], false);
+        assert_eq!(
+            specs[9].input_schema["required"],
+            json!(["artifact_number"])
+        );
     }
 
     #[test]

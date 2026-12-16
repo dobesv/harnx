@@ -69,7 +69,8 @@ spec:
 ### GitHub PR tools: harnx-github-pr-tools
 
 `harnx-github-pr-tools` polls GitHub for the pull requests sessions watch and sends them
-messages; see [GitHub pull request tools](../github-pr-tools.md). Run it as a shared
+messages, and serves the read and write pull request tools; see
+[GitHub pull request tools](../github-pr-tools.md). Run it as a shared
 Deployment. Replicas are safe: they all answer tool calls, and a lease in `harnx_leases`
 (`sessions/github-pr-watch-poller/poller/lock`, created with `HARNX_NATS_REPLICAS`
 replicas) lets one of them poll at a time. Losing the lease or shutting down stops a poll
@@ -114,6 +115,10 @@ spec:
             # Optional: share a cache through ghproxy.
             # - name: HARNX_GITHUB_API_URL
             #   value: http://ghproxy
+            # With a proxy or GitHub Enterprise Server, set the web origin
+            # that artifact attachments are downloaded from:
+            # - name: HARNX_GITHUB_WEB_URL
+            #   value: https://github.com
           volumeMounts:
             - name: github-app
               mountPath: /etc/github-app
@@ -129,6 +134,32 @@ spec:
 Set `--session-cluster` (or `HARNX_GITHUB_PR_SESSION_CLUSTER`) to the workers'
 `--cluster`; without it, watches from cluster sessions fail with `session_cluster_unset`.
 Instead of an App you can set `GH_TOKEN` or `GITHUB_TOKEN` from a secret.
+
+The App installation or fine-grained token needs these repository permissions:
+
+- Pull requests: read and write (read, edit title and description, artifacts);
+- Issues: read and write (conversation comments are issue comments);
+- Checks: read;
+- Commit statuses: read;
+- Contents: read (diffs and file lists of private repositories);
+- Metadata: read (always granted).
+
+A classic token needs `repo` (or `public_repo` for public repositories only). Without
+write access the read and watch tools still work and the write tools fail with
+`github_request_failed`.
+
+The credentials are shared by every caller. Session attestation says which session is
+calling, not which repositories it may touch, so any session allowed to call the tools can
+read, comment on, edit and publish artifacts to every pull request the credentials reach,
+as the App or token owner. Limit the installation or token to the repositories agents work
+on, and grant the `github_pr` tools only to agents that should write.
+
+Middleware runs in the worker that calls the tool, not in this server. When rolling the
+server out to cloud workers, ship the Pantheon package's `tool_servers/github_pr.yaml`
+with its `github-pr-attribution` middleware entry, and the
+`middleware/github-attribution.py` script it names, to every worker that loads the
+`github_pr` tool server. A worker with the tool server but without that entry posts
+comments without the attribution footer.
 
 To put [ghproxy](https://github.com/kubernetes-sigs/prow/tree/main/cmd/ghproxy) in front
 of GitHub, run it with `--legacy-disable-disk-cache-partitions-by-auth-header=false` and
@@ -147,10 +178,17 @@ The NATS user needs:
 - for delivery, what a harnx frontend needs to prompt a session: write admission records
   under `sessions/<storage key>/` in `harnx_sessions`, read and append to session logs, and
   publish session activations.
+- for `read_pull_request_artifact_attachment`, write access to the `harnx_attachments`
+  object store (stream `OBJ_harnx_attachments`): the JetStream API to create and read that
+  stream (`$JS.API.STREAM.CREATE.OBJ_harnx_attachments`,
+  `$JS.API.STREAM.INFO.OBJ_harnx_attachments` and the matching consumer and message-get
+  APIs) and publish on `$O.harnx_attachments.>`. Downloaded files are stored there for the
+  calling session, like files from `attachment_create`.
 
 Anything that can call the tools can watch any pull request the server's credentials can
-read and have updates sent to its session, so only trusted harnx workers should be able to
-publish on its tool subjects. There's no webhook receiver to expose.
+read and have updates sent to its session, and can write to any pull request they can
+write to, so only trusted harnx workers should be able to publish on its tool subjects.
+There's no webhook receiver to expose.
 
 ### Filesystem and shell tools: use sandbox gateway
 
