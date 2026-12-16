@@ -360,6 +360,45 @@ fn assistant(text: &str) -> SessionLogEntry {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_recovery_reuses_prompt_while_turn_end_is_pending() -> anyhow::Result<()> {
+    use crate::nats_session_metadata::{AdmissionAuthority, InvocationAdmission};
+
+    let Some(server) = spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let (session, log) =
+        super::test_support::session_with_log(&server, "agent", "attach-after-reply").await;
+    let id = "original-prompt";
+    let prompt = user_with_id(id);
+    let mut intent = InvocationAdmission::new(
+        &AdmissionAuthority::External {
+            admitted_at: chrono::Utc::now(),
+        },
+        id.into(),
+        None,
+        None,
+    );
+    intent.prompt_content = Some(MessageContent::Text("text".into()));
+    let store = session.metadata_store();
+    store
+        .reserve_admission(session.storage_key(), &intent, &[])
+        .await?;
+    store
+        .bind_prompt_admission(session.storage_key(), id, id)
+        .await?;
+
+    // Use a different publish ID to emulate an expired JetStream dedup
+    // window. The reply is durable while TurnEnd is still pending.
+    log.append_event_async(&prompt).await?;
+    log.append_event_async(&assistant("answer")).await?;
+
+    let before = log.load_events_async().await?;
+    assert!(session.republish_pending_activation().await?);
+    assert_eq!(log.load_events_async().await?, before);
+    Ok(())
+}
+
 fn turn_end(through_seq: u64) -> SessionLogEntry {
     SessionLogEntry::TurnEnd {
         context_tokens: None,

@@ -23,8 +23,9 @@ impl std::fmt::Display for LateSteeringRefusal {
 impl std::error::Error for LateSteeringRefusal {}
 
 impl NatsSession {
-    /// Retry at the new tail on every conflict; a conflict carrying our own
-    /// message id is our own append whose ack was lost, not a rejection.
+    /// Reuse a committed prompt on recovery even after the broker's dedup
+    /// window expires. A conflict carrying our own id is also a successful
+    /// append, so retry at a new tail only when the row is still absent.
     ///
     /// An append requires the prompt's admission binding to exist first, and
     /// refuses once the bound invocation is terminal. That bind-before-append
@@ -44,8 +45,8 @@ impl NatsSession {
                 .await;
         }
         let mut entries = log.load_events_latest_async().await?;
-        let mut tail = entries.last().map_or(0, |(seq, _)| *seq);
         for _ in 0..16 {
+            let tail = entries.last().map_or(0, |(seq, _)| *seq);
             let admission = self
                 .metadata_store
                 .prompt_admission(&self.storage_key, message_id)
@@ -63,6 +64,9 @@ impl NatsSession {
                 ),
                 "fixed admission closed without prompt; cannot replay through ordinary admission"
             );
+            if let Some(seq) = committed_prompt_seq(&entries, entry, message_id, steered)? {
+                return Ok(seq);
+            }
             if let Some(seq) = self
                 .metadata_store
                 .invocation_prompt_seq(
@@ -83,12 +87,9 @@ impl NatsSession {
             match log.append_fenced(entry, tail, message_id).await? {
                 FencedAppend::Appended(seq) => return Ok(seq),
                 FencedAppend::Conflict { entries } => {
-                    if let Some((seq, _)) = entries.iter().find(|(_, e)| {
-                        matches!(e, SessionLogEntry::Message { id: Some(id), .. } if id == message_id)
-                    }) {
-                        return Ok(*seq);
+                    if let Some(seq) = committed_prompt_seq(&entries, entry, message_id, steered)? {
+                        return Ok(seq);
                     }
-                    tail = entries.last().map_or(tail, |(seq, _)| *seq);
                     // Refresh full history before validating the same admission on retry.
                     // Conflict entries start after the previous tail.
                 }
@@ -97,4 +98,31 @@ impl NatsSession {
         }
         anyhow::bail!("session log tail kept moving; prompt not appended")
     }
+}
+
+// During post-turn maintenance, a frontend can see a durable assistant reply
+// before TurnEnd and try to recover the still-active admission. Search the
+// same snapshot that provides the CAS tail for the original prompt.
+fn committed_prompt_seq(
+    entries: &[(u64, SessionLogEntry)],
+    entry: &SessionLogEntry,
+    message_id: &str,
+    steered: bool,
+) -> Result<Option<u64>> {
+    let Some((seq, committed)) = entries.iter().find_map(|(seq, row)| match row {
+        SessionLogEntry::Message {
+            id: Some(id),
+            role,
+            content,
+            ..
+        } if role.is_user() && id == message_id => Some((*seq, content)),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    if steered && matches!(entry, SessionLogEntry::Message { content, .. } if content != committed)
+    {
+        return Err(super::steering::SteeredContentMismatch.into());
+    }
+    Ok(Some(seq))
 }
