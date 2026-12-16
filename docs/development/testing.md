@@ -320,6 +320,39 @@ stress runs. `journal_layout.rs` checks each journal lookup lists only its own
 round this way, and `nats_tool_provider/tool_round.rs` that a provider opens
 the journal once.
 
+### Worker e2e tests with tool servers and prompt capture
+
+When a worker e2e test runs `WorkerDaemonConfig::managing("local", ...)` against
+a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
+`crates/harnx-runtime/tests/it/nats_agent_variables_e2e.rs`),
+`nats_servers/local.yaml` only routes sessions and leases:
+
+- **Pass the NATS handoff env to managed tool servers.** `build_server_reconciler`
+  (`resolve_local_nats_server_config`) and `refresh_nats_tool_declarations`
+  (`has_broker_address`) do not read `nats_servers/*.yaml`. Without
+  `HARNX_NATS_URL` and `HARNX_NATS_TOKEN`, the worker launches managed tool
+  servers against its own auto-managed broker (in `HARNX_DATA_DIR`) and skips
+  broker tool discovery while the test session listens on `spawn_nats_server`.
+  Set both `HARNX_NATS_URL` and `HARNX_NATS_TOKEN` together (any non-empty token
+  such as `"unused"` works on an unauthenticated test broker; `HARNX_NATS_URL`
+  alone fails `resolve_local_nats_server_config`). If the test launches another
+  workspace binary such as `harnx-review`, ensure it exists next to the test
+  executable (`nextest` builds only the crates it tests; see
+  `resolve_workspace_binary`) and point any local cache env (e.g.
+  `HARNX_REVIEW_LOCAL_CACHE_BASE`) into the test temp dir.
+- **Populate `input.resolved_tools` in `AgentCallFn` prompt-capture stubs.** In
+  production, `prepare_completion_data` (`crates/harnx-runtime/src/config/input.rs`)
+  populates `input.resolved_tools` from `config.read().select_tools(input.agent())`
+  before calling `build_messages`. A test `AgentCallFn` (`agent_loop.rs`)
+  replaces `call_with_retry_and_fallback` and skips `prepare_completion_data`, so
+  calling `build_messages(input, config)` directly (like
+  `prompt_capturing_call_fn`) leaves `input.resolved_tools` as `None` and
+  renders tool-conditional prompts with `tools = []`. Set
+  `input.resolved_tools = config.read().select_tools(input.agent())` before
+  calling `build_messages` when testing rendered prompts with resolved tools
+  (`prompt_and_tools_capturing_call_fn` in
+  `crates/harnx-runtime/tests/it/nats_agent_variables_e2e.rs`).
+
 ### Tests that touch a session's log
 
 A new session keeps its log in a shared stream, at the location its metadata

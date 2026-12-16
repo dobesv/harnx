@@ -93,43 +93,8 @@ pub(crate) fn time_server_binary() -> Result<PathBuf> {
     workspace_binary("harnx-time-tools")
 }
 
-/// The built binary of a workspace package, built on demand when the test
-/// binary's own target directory does not have it yet.
-///
-/// The on-demand build only runs when the binary is *missing*, so after
-/// editing a library crate, `cargo nextest` rebuilds the test binaries but
-/// leaves a previously built sibling (e.g. `harnx-time-tools`,
-/// `harnx-mcp-bridge`) at its old code — a bridged e2e can then pass
-/// against a stale binary and hide the edit's effect. Rebuild the spawned
-/// packages explicitly (`cargo build -p <pkg>`) before judging local e2e
-/// results; CI is immune because its archive carries fresh bins.
-pub(crate) fn workspace_binary(package: &str) -> Result<PathBuf> {
-    let mut path = std::env::current_exe().context("resolve test executable")?;
-    path = harnx_core::bin_dir_of_exe(&path);
-    path.push(if cfg!(windows) {
-        format!("{package}.exe")
-    } else {
-        package.to_string()
-    });
-    if path.is_file() {
-        return Ok(path);
-    }
-    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .context("resolve workspace root")?
-        .to_path_buf();
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .arg("build")
-        .arg("-p")
-        .arg(package)
-        .current_dir(workspace)
-        .status()
-        .with_context(|| format!("build {package} for script-mode e2e"))?;
-    anyhow::ensure!(status.success(), "building {package} failed");
-    anyhow::ensure!(path.is_file(), "{package} not found at {}", path.display());
-    Ok(path)
-}
+// Shared with tests outside this Unix-only module.
+pub(crate) use crate::common::workspace_binary;
 
 /// Start `servers` under `instance_id` against a token-authenticated broker
 /// and wait for the time tool's registration. Both script-mode e2es and the

@@ -281,6 +281,21 @@ impl TestEnv {
         Ok(Some(()))
     }
 
+    /// A test env with the workspace's pantheon package linked in, or `None`
+    /// (after saying why) when nats-server or the package assets are missing.
+    async fn with_pantheon() -> Result<Option<Self>> {
+        let Some(server) = spawn_nats_server().await? else {
+            eprintln!("skipping: nats-server not available");
+            return Ok(None);
+        };
+        let env = Self::new(server)?;
+        if env.link_workspace_package("pantheon")?.is_none() {
+            eprintln!("skipping: packages/pantheon not available");
+            return Ok(None);
+        }
+        Ok(Some(env))
+    }
+
     async fn jetstream(&self) -> Result<async_nats::jetstream::Context> {
         let client = async_nats::connect(self.server.url()).await?;
         Ok(async_nats::jetstream::new(client))
@@ -365,6 +380,33 @@ fn prompt_capturing_call_fn(
                 harnx_runtime::client::CompletionTokenUsage::default(),
             ))
         })
+    })
+}
+
+/// A system prompt and the names of the tools it was rendered with.
+type RenderedPrompt = (String, Vec<String>);
+
+/// Like [`prompt_capturing_call_fn`], but renders with the tools the model
+/// call would offer and records their names, so a test can tell a tool that
+/// never reached the model apart from a template that ignored it.
+fn prompt_and_tools_capturing_call_fn(
+    captured: Arc<std::sync::Mutex<Option<RenderedPrompt>>>,
+) -> harnx_runtime::agent_loop::AgentCallFn {
+    let prompt = Arc::new(std::sync::Mutex::new(None));
+    let inner = prompt_capturing_call_fn(Arc::clone(&prompt));
+    Arc::new(move |input, config, abort| {
+        // Resolve tools the way `prepare_completion_data` does before it
+        // builds the request, so the prompt renders with the same `tools`.
+        input.resolved_tools = config.read().select_tools(input.agent());
+        let tools = input
+            .resolved_tools
+            .iter()
+            .flatten()
+            .map(|tool| tool.name.clone())
+            .collect();
+        let reply = inner(input, config, abort);
+        *captured.lock().unwrap() = prompt.lock().unwrap().take().map(|p| (p, tools));
+        reply
     })
 }
 
@@ -521,16 +563,9 @@ async fn worker_assembles_package_agent_prompt_from_multiple_files() -> Result<(
 async fn worker_activates_shipped_pantheon_agent() -> Result<()> {
     require_nextest();
 
-    let Some(server) = spawn_nats_server().await? else {
-        eprintln!("skipping: nats-server not available");
+    let Some(env) = TestEnv::with_pantheon().await? else {
         return Ok(());
     };
-
-    let env = TestEnv::new(server)?;
-    if env.link_workspace_package("pantheon")?.is_none() {
-        eprintln!("skipping: packages/pantheon not available");
-        return Ok(());
-    }
 
     let captured = Arc::new(std::sync::Mutex::new(None));
     let worker = env
@@ -572,6 +607,83 @@ async fn worker_activates_shipped_pantheon_agent() -> Result<()> {
         !prompt.contains("{{"),
         "prompt must be fully interpolated; got:\n{prompt}"
     );
+
+    worker.abort();
+    let _ = worker.await;
+    Ok(())
+}
+
+/// Atlas and Sisyphus pick their review workflow from the `tools` list at
+/// render time. The `reviews_*` tools come from a worker-hosted tool server,
+/// so this drives the real worker: it must start pantheon's `reviews` server
+/// on activation and have its tools registered before the first prompt
+/// renders, or the agent would be told to use the bash review tools instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> Result<()> {
+    require_nextest();
+
+    let Some(env) = TestEnv::with_pantheon().await? else {
+        return Ok(());
+    };
+    common::workspace_binary("harnx-review")?;
+    // Worker tool servers connect through the NATS handoff. Without it the
+    // worker starts its own embedded broker for them, and they register
+    // where the session never looks. The test server has no auth, so any
+    // token is accepted.
+    let _guards = [
+        EnvVarGuard::set_os("HARNX_NATS_URL", env.server.url().into()),
+        EnvVarGuard::set_os("HARNX_NATS_TOKEN", "unused".into()),
+        // Keep the review server's clone cache inside the test's temp dir.
+        EnvVarGuard::set_path(
+            "HARNX_REVIEW_LOCAL_CACHE_BASE",
+            &env._root.path().join("review-cache"),
+        ),
+    ];
+
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let worker = env
+        .spawn_worker_with(
+            "worker-reviews",
+            prompt_and_tools_capturing_call_fn(Arc::clone(&captured)),
+            &[],
+        )
+        .await?;
+
+    for agent in ["pantheon/atlas", "pantheon/sisyphus"] {
+        *captured.lock().unwrap() = None;
+        let session_id = format!("reviews-{}", agent.replace('/', "-"));
+        let turn = env.run_turn(agent, &session_id).await?;
+        assert_eq!(turn.error, None, "{agent} must activate cleanly");
+
+        let (prompt, tools) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .context("worker must have built a system message for the turn")?;
+        for tool in ["reviews_link", "reviews_reply", "reviews_resolve"] {
+            assert!(
+                tools.iter().any(|name| name == tool),
+                "{agent}: {tool} must be among the tools the prompt renders with; got {tools:?}"
+            );
+        }
+        assert!(
+            prompt
+                .contains("Collect review feedback for a pushed head with the `reviews_*` tools."),
+            "{agent}: prompt must describe the reviews_* workflow when the reviews server is \
+             configured; got:\n{prompt}"
+        );
+        for bash_only in [
+            "bash_review_reply",
+            "Cloud built-in bash",
+            "review_channel_unavailable",
+        ] {
+            assert!(
+                !prompt.contains(bash_only),
+                "{agent}: prompt must not describe the bash review workflow alongside reviews_*; \
+                 found {bash_only:?}"
+            );
+        }
+    }
 
     worker.abort();
     let _ = worker.await;

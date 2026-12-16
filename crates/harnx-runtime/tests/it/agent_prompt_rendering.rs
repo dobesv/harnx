@@ -900,13 +900,24 @@ const PUSHED_REVIEW_TOOLS: [&str; 5] = [
 /// Model the worker's advertised tool cache, not the agent's requested tools:
 /// deriving this fixture from use_tools would hide a dropped selector.
 fn pushed_review_tool_declarations() -> Vec<ToolDeclaration> {
-    PUSHED_REVIEW_TOOLS
+    tool_declarations(PUSHED_REVIEW_TOOLS.into_iter().chain([
+        "bash_publish_plan",
+        "bash_exec",
+        "bash_review_record",
+    ]))
+}
+
+/// Tools the worker-hosted `harnx-review` server (pantheon's `reviews` tool
+/// server) registers.
+const REVIEWS_SERVER_TOOLS: [&str; 3] = ["reviews_link", "reviews_reply", "reviews_resolve"];
+
+fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDeclaration> {
+    names
         .into_iter()
-        .chain(["bash_publish_plan", "bash_exec", "bash_review_record"])
         .map(|name| ToolDeclaration {
             prompt: None,
             name: name.to_string(),
-            description: "bash template tool".to_string(),
+            description: "advertised tool".to_string(),
             parameters: Default::default(),
             mcp_tool_name: None,
             mcp_server_name: None,
@@ -997,6 +1008,109 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
             assert!(
                 prompt.contains(contract),
                 "{qualified_name}: missing rendered review policy ({meaning}): {contract}"
+            );
+        }
+        assert!(
+            !prompt.contains("`reviews_"),
+            "{qualified_name}: without the reviews server the prompt must not mention reviews_* tools"
+        );
+        for marker in ["{{", "{%"] {
+            assert!(
+                !prompt.contains(marker),
+                "{qualified_name}: unresolved prompt template marker {marker}"
+            );
+        }
+    }
+}
+
+/// With the `reviews` tool server registered, Atlas and Sisyphus describe only
+/// the `reviews_*` workflow: no bash `review_*` fallback and no cloud recipe,
+/// so a broken review server surfaces as a failure instead of a silent switch.
+#[test]
+fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let config = Config::default();
+    // The bash review templates stay installed alongside the review server.
+    let mut advertised = pushed_review_tool_declarations();
+    advertised.extend(tool_declarations(REVIEWS_SERVER_TOOLS));
+    *config.nats_tool_declarations.write() = advertised;
+
+    for qualified_name in ["pantheon/atlas", "pantheon/sisyphus"] {
+        let path = Config::agent_file(qualified_name);
+        let mut agent =
+            load_with_qualified_name(&path, qualified_name).expect("load review caller");
+        resolve_variables(&mut agent).expect("resolve review caller variables");
+        let selected = config.select_tools(&agent).expect("selected caller tools");
+        let selected_names: BTreeSet<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
+        for required in REVIEWS_SERVER_TOOLS {
+            assert!(
+                selected_names.contains(required),
+                "{qualified_name}: Config::select_tools must expose {required}"
+            );
+        }
+
+        let prompt = agent
+            .system_text_with_tools(&selected)
+            .expect("render review caller with selected tools");
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let intro = "Collect review feedback for a pushed head with the `reviews_*` tools.";
+        assert_eq!(
+            prompt.matches(intro).count(),
+            1,
+            "{qualified_name}: the reviews_* workflow must render exactly once"
+        );
+        for (meaning, contract) in [
+            (
+                "link opens the page",
+                "`reviews_link` opens the review page",
+            ),
+            (
+                "link subscribes the session",
+                "a submitted review arrives as a new message",
+            ),
+            (
+                "URL is worker-scoped",
+                "it's only valid while this worker runs",
+            ),
+            (
+                "feedback is not stability/delivery",
+                "not PR stability or proof of delivery",
+            ),
+            (
+                "reply then resolve",
+                "reply with `reviews_reply` and pass the `version` it returns to `reviews_resolve`",
+            ),
+            (
+                "wait on new commit after fixes",
+                "link the new head and wait on its SHA",
+            ),
+            // The shared waiter guidance stays in both variants.
+            (
+                "start waiter after delivery",
+                "`bash_wait_for_pr_stable` in the same response",
+            ),
+        ] {
+            assert!(
+                prompt.contains(contract),
+                "{qualified_name}: missing rendered review policy ({meaning}): {contract}"
+            );
+        }
+        for bash_only in [
+            "bash_review_reply",
+            "bash_review_resolve",
+            "bash_review_url",
+            "bash_review_comments",
+            "review_channel_unavailable",
+            "Cloud built-in bash",
+            "REVIEW-CLIENT.md",
+        ] {
+            assert!(
+                !prompt.contains(bash_only),
+                "{qualified_name}: the bash review workflow must not render alongside reviews_*: {bash_only}"
             );
         }
         for marker in ["{{", "{%"] {
