@@ -2,6 +2,7 @@ pub mod agent_event_sink;
 pub mod cli;
 pub mod cli_event_sink;
 pub mod cli_replay_sink;
+pub mod stderr_guard;
 
 mod streaming_think_segmenter;
 pub mod test_utils;

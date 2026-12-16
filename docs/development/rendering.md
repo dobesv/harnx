@@ -68,6 +68,92 @@ display.
   TTY output instead prints a dim `Thinking` label plus DarkGray DIM+ITALIC
   text, the same styles the TUI uses in `assistant_render.rs`.
 
+### Non-TUI stderr progress-line rewriting
+
+On an interactive terminal, repeated stderr progress updates for the same
+sub-agent or tool timer overwrite the previous update in place instead of
+scrolling the screen. Each rewrite moves the cursor up over the wrapped rows
+of the last progress line and clears everything below it with
+`\x1b[{rows}A\r\x1b[J`.
+
+- Code: `CliAgentEventSink` in `crates/harnx/src/cli_event_sink.rs`;
+  `ProgressLines` and `ProgressKey` in `crates/harnx/src/cli_progress_line.rs`.
+
+Three rules keep cursor movement from erasing unrelated output or miscounting
+wrapped rows:
+
+- **Write to stderr during a turn through the sink, or count the write.**
+  Every rewrite clears from the previous progress line to the bottom of the
+  screen. Output that goes through the sink breaks the chain first. Code that
+  must write to stderr directly wraps the write in
+  `stderr_guard::write_external_stderr`, which counts it under a lock the
+  sink also holds while printing a progress line; the next progress line sees
+  the count changed and starts a new line. Any other direct write to stderr
+  will be erased by the next same-key update.
+  - The lock is process-wide and not reentrant. The wrapped closure must be
+    one short write straight to stderr: no printing through the sink and no
+    nested `write_external_stderr` call, or the process deadlocks.
+  - The sink takes the lock only when a rewrite is possible (rewriting
+    enabled and terminal width known), and flushes any partial stdout line
+    before taking it, so a stalled stdout can't hold up broker notices.
+  - `stderr_guard` is compiled into both the `harnx` library and binary, so
+    each has its own counter. The binary's sink and broker notices share one;
+    the library has no broker notices.
+  - At turn exit, `clear_tool_timers()` calls `break_chain()` so post-turn
+    stderr output from `main.rs` is preserved. An RAII guard in
+    `oneshot_nats::run_turn_select_loop` ensures this runs on every exit path.
+  - `broker_notice_stderr` writes broker notices on a dedicated thread to a
+    duplicated stderr fd, wired by `LocalBrokerScope::begin`, and uses
+    `write_external_stderr`, so a broker relaunch notice mid-turn stays
+    visible. It checks that stderr is writable inside the lock.
+  - Code: `crates/harnx/src/cli_event_sink.rs`,
+    `crates/harnx/src/cli_progress_line.rs`,
+    `crates/harnx/src/stderr_guard.rs`,
+    `crates/harnx/src/oneshot_nats.rs`, `crates/harnx/src/main.rs`, and
+    `crates/harnx/src/broker_notice_stderr.rs`.
+
+- **Break the rewrite chain on every event by default.**
+  `CliAgentEventSink::emit` calls `break_chain()` for every event unless
+  `keeps_progress_chain` explicitly allows it. New `AgentEvent` variants
+  therefore break the chain automatically instead of risking erased output.
+  - Allowed events that print conditionally must call `break_chain()` whenever
+    they emit. Currently this is `ToolEvent::Update` in
+    `CliSinkState::tool_update`.
+  - Progress lines that must stay visible pass `keep = true`, which ends the
+    chain so the next update starts on a new line. This applies when
+    `pending_interaction.is_some()` or `is_subagent_terminal` is true
+    (`Done`, `Failed`, `Cancelled`).
+  - Code: `keeps_progress_chain`, `CliSinkState::tool_update`,
+    `CliSinkState::print_progress_line`, and `is_subagent_terminal` in
+    `crates/harnx/src/cli_event_sink.rs`.
+
+- **Read terminal width from stderr with `rustix`, never `crossterm::terminal::size()`.**
+  Rewriting turns on only when `std::io::stderr().is_terminal()` is true and
+  `TERM != "dumb"`. `crossterm::terminal::size()` queries `/dev/tty` or stdout,
+  or falls back to `tput` defaults when redirected. Those targets can belong
+  to a different terminal or a pipe and miscount wrapped rows.
+  - On Unix, `stderr_columns` reads columns from stderr itself with
+    `rustix::termios::tcgetwinsize`. On non-Unix targets such as Windows, it
+    returns `None` and keeps one line per update.
+  - Unknown width, zero width, or a width change since the recorded line
+    suppresses rewriting for that update.
+  - `ProgressLines::begin` samples the width before printing and
+    `ProgressLines::finish` samples it again after. If the terminal was
+    resized in between, the line isn't recorded, since its row count depends
+    on which width it wrapped at.
+  - Rows are counted per newline-separated part of the line, each wrapping
+    on its own. A line with any other control character (carriage return,
+    tab, escape) isn't recorded, since its rows can't be counted from the
+    text.
+  - Code: `ProgressLines::detect`, `ProgressLines::begin`,
+    `ProgressLines::finish`, `rows`, and `stderr_columns` in
+    `crates/harnx/src/cli_progress_line.rs`.
+
+Tests live in `crates/harnx/src/cli_progress_line.rs` for unit logic and Unix
+`fd_columns_reads_a_pty_and_rejects_a_pipe`, and in
+`crates/harnx/src/cli_progress_line_tests.rs` for Unix `capture_output`
+tests, which require `cargo nextest`.
+
 ### TUI transcript items are TUI-local
 
 `TranscriptItem` (`harnx-tui/src/types.rs`) derives only `Clone + Debug` — it is **not** serialized to

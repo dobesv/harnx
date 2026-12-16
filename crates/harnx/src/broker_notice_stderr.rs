@@ -1,6 +1,8 @@
 //! Best-effort stderr for broker startup, separate from command output.
 
-use harnx_runtime::nats_local_server::{BrokerNoticeSink, BrokerWaitNotice};
+use crate::stderr_guard::write_external_stderr;
+use harnx_runtime::nats_local_server::BrokerNoticeSink;
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::{mpsc, Arc};
@@ -86,13 +88,18 @@ fn stderr_writable(stderr: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn write_notice(stderr: &mut File, notice: BrokerWaitNotice) -> io::Result<()> {
-    // Skip a known-full pipe without changing descriptor flags inherited from
-    // the shell. Another writer can race poll; that is why I/O stays on the
-    // dedicated thread even here.
-    #[cfg(unix)]
-    stderr_writable(stderr)?;
-    stderr.write_all(format!("{notice}\n").as_bytes())
+fn write_notice(stderr: &mut File, notice: impl Display) -> io::Result<()> {
+    // Counted so a one-shot turn's next progress line starts below the
+    // notice instead of overwriting it.
+    write_external_stderr(|| -> io::Result<()> {
+        // Skip a known-full pipe without changing descriptor flags inherited
+        // from the shell. Polling under the lock keeps the CLI sink from
+        // filling the pipe between the check and the write; other writers
+        // can still race it, which is why I/O stays on the dedicated thread.
+        #[cfg(unix)]
+        stderr_writable(stderr)?;
+        stderr.write_all(format!("{notice}\n").as_bytes())
+    })
 }
 
 #[cfg(test)]
@@ -129,5 +136,30 @@ mod tests {
             wait_for_write.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notice_keeps_the_next_progress_line_from_rewriting() {
+        use crate::cli_event_sink::progress_line::{ProgressKey, ProgressLines};
+        use crate::stderr_guard::external_stderr;
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+
+        // The same process-wide count the CLI sink uses.
+        let mut lines = ProgressLines::fixed_with_external(true, || Some(80), external_stderr());
+        let key = ProgressKey::ToolTimer("call-1".into());
+        lines.record(key.clone(), "⋯ bash_exec still running (10s)", false);
+        assert!(lines.next_prefix(&key).is_some());
+
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut stderr = File::from(OwnedFd::from(writer));
+        write_notice(&mut stderr, "waiting for broker").unwrap();
+        drop(stderr);
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert_eq!(written, "waiting for broker\n");
+
+        assert_eq!(lines.next_prefix(&key), None);
     }
 }

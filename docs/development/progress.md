@@ -47,7 +47,8 @@ CLI sink rate-limits streamed tool-update notices (`TOOL_UPDATE_THROTTLE_MS = 20
 and deduplicates on title. A notice prints only when the title changes and at least 2 seconds have passed
 since the prior emission for that call. Entries initialize on `ToolEvent::Started`, clean up on terminal
 events (`Completed`, `Failed`, `Blocked`) or `clear_tool_timers()` at turn end. The throttle is per-call,
-not global, so concurrent tools emit independently.
+not global, so concurrent tools emit independently. When a notice prints, `tool_update` breaks any active
+stderr progress-line rewrite chain (see [Non-TUI stderr progress-line rewriting](rendering.md#non-tui-stderr-progress-line-rewriting)).
 
 ### Native toolset progress handle
 
