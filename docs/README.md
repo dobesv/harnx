@@ -41,6 +41,7 @@ For code changes, start with the [contributor guide](development/README.md).
 | Understand durable storage and retention | [Session storage](nats/storage.md), [compaction and cleanup](nats/retention.md) |
 | Deploy the stack on Kubernetes | [Kubernetes deployment](kubernetes-deployment.md) |
 | Deploy standalone GitHub diff review | [Deploying harnx-review](deployment/review.md) |
+| Let agents watch GitHub pull requests for feedback | [GitHub PR tools](github-pr-tools.md), [deploying it](deployment/tools.md#github-pr-tools-harnx-github-pr-tools) |
 | Route tools into Kubernetes Agent Sandboxes | [Sandbox gateway](kubernetes-sandbox-tools.md) |
 | Expose the HTTP API and Web UI | [harnx-serve](../crates/harnx-serve/README.md) |
 | Expose agents over MCP or A2A | [MCP server](../crates/harnx-mcp-server/README.md), [A2A server](../crates/harnx-a2a-server/README.md), [A2A operations](a2a-operations.md) |

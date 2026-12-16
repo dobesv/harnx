@@ -38,6 +38,7 @@ COPY linux-${TARGETARCH}/harnx-sandbox-run /usr/local/bin/harnx-sandbox-run
 COPY linux-${TARGETARCH}/harnx-sandbox-exec /usr/local/bin/harnx-sandbox-exec
 COPY linux-${TARGETARCH}/harnx-credentials-keygen /usr/local/bin/harnx-credentials-keygen
 COPY linux-${TARGETARCH}/harnx-review /usr/local/bin/harnx-review
+COPY linux-${TARGETARCH}/harnx-github-pr-tools /usr/local/bin/harnx-github-pr-tools
 COPY web-assets/ /usr/local/share/harnx/web-assets/
 COPY review-web-assets/ /usr/local/share/harnx/review-web-assets/
 ENV HARNX_WEB_ASSETS=/usr/local/share/harnx/web-assets

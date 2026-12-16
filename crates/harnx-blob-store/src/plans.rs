@@ -160,45 +160,7 @@ pub async fn ensure_plans_bucket(
     jetstream: &jetstream::Context,
     replicas: usize,
 ) -> Result<kv::Store> {
-    match jetstream.get_key_value(PLAN_BUCKET).await {
-        Ok(store) => {
-            if let Err(error) = harnx_nats_common::registry::reconcile_bucket(
-                jetstream,
-                PLAN_BUCKET,
-                replicas,
-                harnx_nats_common::markers::allow_expiring_markers,
-            )
-            .await
-            {
-                log::warn!("could not reconcile config for plans bucket: {error:#}");
-            }
-            if store.stream.cached_info().config.allow_message_ttl {
-                return Ok(store);
-            }
-            // Reopen so the store's cached config shows the TTLs the
-            // reconcile may just have allowed.
-            Ok(jetstream.get_key_value(PLAN_BUCKET).await.unwrap_or(store))
-        }
-        Err(error) if error.kind() == jetstream::context::KeyValueErrorKind::GetBucket => {
-            let created = jetstream
-                .create_key_value(kv::Config {
-                    bucket: PLAN_BUCKET.to_string(),
-                    storage: jetstream::stream::StorageType::File,
-                    num_replicas: replicas,
-                    limit_markers: Some(harnx_nats_common::markers::EXPIRY_MARKER_TTL),
-                    ..Default::default()
-                })
-                .await;
-            match created {
-                Ok(store) => Ok(store),
-                Err(_) => jetstream
-                    .get_key_value(PLAN_BUCKET)
-                    .await
-                    .context("failed to create or open plans bucket"),
-            }
-        }
-        Err(error) => Err(error).context("failed to get plans bucket"),
-    }
+    crate::kv_bucket::ensure_marker_bucket(jetstream, PLAN_BUCKET, "plans", replicas).await
 }
 
 /// Get an existing plans bucket, or None if it doesn't exist.

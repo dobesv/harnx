@@ -12,6 +12,7 @@ members = [
     "crates/harnx-credentials",
     "crates/harnx-engine",
     "crates/harnx-session",
+    "crates/harnx-session-delivery",
     "crates/harnx-aws-creds",
     "crates/harnx-k8s-creds",
     "crates/harnx-k8s-sandbox-tools",
@@ -34,6 +35,8 @@ members = [
     "crates/harnx-jaq-patch",
     "crates/harnx-plans-tools",
     "crates/harnx-git-history",
+    "crates/harnx-github",
+    "crates/harnx-github-pr-tools",
     "crates/harnx-nats-common",
     "crates/harnx-pkg",
     "crates/harnx-rag",
@@ -262,6 +265,7 @@ minijinja = { version = "3.0.0", default-features = false, features = ["builtins
 mime_guess = "2"
 open = "5"
 harnx-git-history = { path = "crates/harnx-git-history" }
+harnx-github = { path = "crates/harnx-github" }
 harnx-sandbox-common = { path = "crates/harnx-sandbox-common" }
 harnx-tool-allow = { path = "crates/harnx-tool-allow" }
 harnx-metrics = { path = "crates/harnx-metrics" }

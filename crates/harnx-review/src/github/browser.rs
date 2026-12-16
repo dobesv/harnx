@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Github, RepoContext, Secret};
+use super::{credentials, Github, RepoContext, Secret};
 use crate::{
     auth::BrowserActor,
     error::{Error, Result},
 };
+use harnx_github::Credential;
 use serde::Deserialize;
 
 impl Github {
@@ -15,7 +16,12 @@ impl Github {
             id: u64,
             login: String,
         }
-        let user: UserIdentity = self.get_with(self.api_url(&["user"]), token).await?;
+        let user: UserIdentity = self
+            .get_with(
+                self.api_url(&["user"]),
+                &Credential::supplied(token.clone()),
+            )
+            .await?;
         if user.id == 0
             || user.login.is_empty()
             || user.login.len() > crate::policy::GITHUB_LOGIN_BYTES
@@ -46,12 +52,16 @@ impl Github {
             full_name: String,
         }
         let url = &self.api_url(&["repositories", &id.to_string()]);
+        let supplied = credentials::supplied(token);
         let (identity, installation) = self
-            .with_credential(token, RepoContext::ById(id), |credential| async move {
-                let identity: RepoIdentity =
-                    self.get_with(url.clone(), credential.secret()).await?;
-                Ok((identity, credential.resolved_installation()))
-            })
+            .with_credential(
+                supplied.as_ref(),
+                RepoContext::ById(id),
+                |credential| async move {
+                    let identity: RepoIdentity = self.get_with(url.clone(), &credential).await?;
+                    Ok((identity, credential.resolved_installation()))
+                },
+            )
             .await?;
         if identity.id != id {
             return Err(Error::forbidden());
@@ -63,7 +73,7 @@ impl Github {
         let name = crate::model::RepoName::new(owner, name).map_err(|_| Error::upstream())?;
         if let Some(installation) = installation {
             // That installation's token just read this id under this name (checked above).
-            self.installations.bind(id, &name, installation);
+            self.bind_installation(id, &name, installation);
         }
         let repository = self.authorize_with_token(&name, reference, token).await?;
         if repository.id != id {

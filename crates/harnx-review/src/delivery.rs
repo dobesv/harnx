@@ -17,13 +17,7 @@ use crate::{
         registrations::{Registration, Registrations, Route},
     },
 };
-use anyhow::Context;
-use harnx_runtime::{
-    config::LOCAL_CLUSTER_KEY,
-    nats_session::DurableTextEnqueue,
-    nats_session_metadata::{self, SessionMetadata, SessionMetadataStore},
-    NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
-};
+use harnx_session_delivery::{DeliveryOutcome, DeliveryRoute, DeliveryTarget, SessionDelivery};
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc};
 
@@ -32,18 +26,11 @@ const ADMISSION_PREFIX: &str = "review-v1-";
 
 pub struct Delivery {
     registrations: Arc<Registrations>,
-    sessions: Sessions,
+    sessions: SessionDelivery,
     /// Prompt URLs use this instance's base, as browser responses do (`ReviewState::present`):
     /// the instance that stored them may be a local port that has since closed, or another
     /// deployment.
     url_base: url::Url,
-}
-
-/// Appends prompts to existing harnx sessions.
-struct Sessions {
-    client: async_nats::Client,
-    js: async_nats::jetstream::Context,
-    replicas: usize,
 }
 
 /// Delivers `committed` in a background task. Only pushed reviews are delivered; local and
@@ -65,11 +52,7 @@ impl Delivery {
     ) -> Self {
         Self {
             registrations,
-            sessions: Sessions {
-                js: async_nats::jetstream::new(client.clone()),
-                client,
-                replicas,
-            },
+            sessions: SessionDelivery::new(client, replicas),
             url_base,
         }
     }
@@ -94,11 +77,14 @@ impl Delivery {
         };
         // Rows from an earlier generation belong to a review that expired and was reopened;
         // their sessions must link again before they hear about this one.
-        for row in rows.iter().filter(|row| row.generation == generation) {
+        for row in rows.into_iter().filter(|row| row.generation == generation) {
             let id = admission_id(repo_id, &head_sha, &generation, revision, &row.storage_key);
-            match self.sessions.prompt(row, &id, &text).await {
-                Ok(Prompted::Enqueued(enqueued)) => {
-                    if let Some(error) = enqueued.activation_error() {
+            let row = target(row);
+            match self.sessions.deliver_text(&row, &id, &text).await {
+                Ok(DeliveryOutcome::Enqueued {
+                    activation_error, ..
+                }) => {
+                    if let Some(error) = activation_error {
                         eprintln!(
                             "harnx-review delivery warning: review of repo {repo_id} @ {head_sha} was \
                              appended to session {} ({}) but its worker was not woken: {error:#}",
@@ -106,12 +92,12 @@ impl Delivery {
                         );
                     }
                 }
-                Ok(Prompted::Missing) => eprintln!(
+                Ok(DeliveryOutcome::Missing) => eprintln!(
                     "harnx-review delivery warning: session {} ({}) linked to repo {repo_id} @ \
                      {head_sha} no longer exists; skipped",
                     row.session_id, row.storage_key
                 ),
-                Ok(Prompted::Recreated) => eprintln!(
+                Ok(DeliveryOutcome::Recreated) => eprintln!(
                     "harnx-review delivery warning: session {} ({}) linked to repo {repo_id} @ \
                      {head_sha} was deleted and recreated since it linked; skipped until it links \
                      again",
@@ -127,91 +113,19 @@ impl Delivery {
     }
 }
 
-/// What became of one linked session's prompt.
-enum Prompted {
-    Enqueued(DurableTextEnqueue),
-    /// The session record was gone at lookup.
-    Missing,
-    /// The session id now names a different incarnation than the one that linked.
-    Recreated,
-}
-
-/// Replicas of `cluster`'s session buckets: the local cluster is always single-replica,
-/// whatever this process's NATS uses.
-fn session_replicas(cluster: &str, replicas: usize) -> usize {
-    if cluster == LOCAL_CLUSTER_KEY {
-        1
-    } else {
-        replicas
-    }
-}
-
-/// The metadata record of the session stored under `storage_key`, if it exists. Opens the
-/// metadata bucket without creating it: an absent bucket means no session has a record yet.
-pub(crate) async fn session_metadata(
-    js: &async_nats::jetstream::Context,
-    storage_key: &str,
-) -> anyhow::Result<Option<SessionMetadata>> {
-    let store = match js
-        .get_key_value(nats_session_metadata::SESSION_METADATA_BUCKET)
-        .await
-    {
-        Ok(store) => SessionMetadataStore::from_store(store, js.client()),
-        Err(error) if harnx_runtime::nats_admin::kv_bucket_missing(&error) => return Ok(None),
-        Err(error) => return Err(error).context("open session metadata"),
-    };
-    Ok(store
-        .get(storage_key)
-        .await
-        .context("read session metadata")?
-        .map(|record| record.metadata))
-}
-
-impl Sessions {
-    /// Appends `text` to the linked session and wakes its worker, if the session that linked
-    /// still exists. A session already missing at this lookup is skipped, not created. One
-    /// deleted between the lookup and the append can be recreated by the append, the same as
-    /// when a frontend reopens a session someone just deleted; that race is accepted.
-    async fn prompt(&self, row: &Registration, id: &str, text: &str) -> anyhow::Result<Prompted> {
-        let replicas = session_replicas(&row.cluster, self.replicas);
-        let Some(metadata) = session_metadata(&self.js, &row.storage_key).await? else {
-            return Ok(Prompted::Missing);
-        };
-        if metadata.created_at != row.session_created_at {
-            return Ok(Prompted::Recreated);
-        }
-        // Rebuilt the way frontends reopen an existing session; nothing here is written, since
-        // the record already exists.
-        let mut initializer =
-            SessionInitializer::for_agent(metadata.agent.clone(), metadata.variables.clone());
-        initializer.overrides = metadata.overrides.clone();
-        initializer.tool_context = nats_session_metadata::tool_context(&metadata)?;
-        initializer.parent = metadata.parent.clone();
-        let activation_route = match &row.route {
-            Route::Local { worker_id } => SessionActivationRoute::WorkerTargeted {
-                session_scope: LOCAL_CLUSTER_KEY.to_owned(),
-                worker_id: worker_id.clone(),
+/// The delivery target a registration row names.
+fn target(row: Registration) -> DeliveryTarget {
+    DeliveryTarget {
+        storage_key: row.storage_key,
+        session_id: row.session_id,
+        agent: row.agent,
+        session_created_at: row.session_created_at,
+        route: match row.route {
+            Route::Local { worker_id } => DeliveryRoute::Local { worker_id },
+            Route::Cluster => DeliveryRoute::Cluster {
+                cluster: row.cluster,
             },
-            Route::Cluster => SessionActivationRoute::ClusterShared,
-        };
-        let session = NatsSession::new_with_resolved_replicas(
-            NatsSessionConfig {
-                cluster: row.cluster.clone(),
-                initializer,
-                session_id: Some(metadata.session_id.clone()),
-                activation_route,
-            },
-            replicas,
-            self.client.clone(),
-            self.js.clone(),
-            harnx_core::abort::create_abort_signal(),
-        )
-        .await
-        .context("open session")?
-        .with_external_admission()
-        .with_admission_id(id.to_owned())
-        .with_steering_admission();
-        Ok(Prompted::Enqueued(session.enqueue_text(text).await?))
+        },
     }
 }
 

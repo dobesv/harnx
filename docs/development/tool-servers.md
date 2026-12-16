@@ -120,6 +120,7 @@ Native toolset servers are named `harnx-<noun>-tools` (e.g. `harnx-fs-tools`, `h
 | exa | 3005 |
 | fetch | 3006 |
 | attachments | 3007 |
+| github_pr | 3012 |
 
 When launching behind `harnx-mcp-bridge` for stdio MCP compatibility, pass `--mcp-stdio` — without it, the server waits for NATS and the bridge handshake times out.
 

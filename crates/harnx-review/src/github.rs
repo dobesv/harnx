@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::policy;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
+use harnx_github::{ApiBase, ClientOptions, Credential};
 use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 mod credentials;
-mod installations;
-pub use credentials::{read_token_file, Backend, Secret};
-pub use installations::RepoContext;
-use installations::{InstallationBindings, TokenSlots};
+pub use credentials::{read_token_file, Backend, RepoContext, Secret};
 use url::Url;
 
 use crate::{
@@ -53,11 +50,8 @@ impl Endpoints {
 }
 
 pub struct Github {
-    client: reqwest::Client,
-    backend: Backend,
+    core: harnx_github::Github,
     endpoints: Endpoints,
-    installation_tokens: TokenSlots,
-    installations: InstallationBindings,
 }
 
 impl Github {
@@ -65,20 +59,15 @@ impl Github {
         Self::with_endpoints(backend, Endpoints::default())
     }
     pub fn with_endpoints(backend: Backend, endpoints: Endpoints) -> anyhow::Result<Arc<Self>> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(policy::GITHUB_CONNECT_SECONDS))
-            .timeout(Duration::from_secs(policy::GITHUB_REQUEST_SECONDS))
-            .user_agent("harnx-review")
-            .no_proxy()
-            .build()?;
-        Ok(Arc::new(Self {
-            client,
-            backend,
-            endpoints,
-            installation_tokens: TokenSlots::default(),
-            installations: InstallationBindings::default(),
-        }))
+        // Client defaults (redirects followed, 1 MiB body cap, no request policy) keep
+        // harnx-review's GitHub traffic as it was before the client moved to harnx-github.
+        let options = ClientOptions {
+            api: ApiBase::new(endpoints.api.clone())?,
+            user_agent: "harnx-review".into(),
+            ..ClientOptions::default()
+        };
+        let core = harnx_github::Github::new(backend, options)?;
+        Ok(Arc::new(Self { core, endpoints }))
     }
 
     pub(crate) fn is_fixture(&self) -> bool {
@@ -94,6 +83,7 @@ impl Github {
         Ok(url.into())
     }
 
+    /// Same URL the shared client builds: both use `endpoints.api` as the API base.
     fn api_url(&self, segments: &[&str]) -> Url {
         let mut url = self.endpoints.api.clone();
         url.path_segments_mut()
@@ -106,14 +96,14 @@ impl Github {
         &self,
         url: Url,
         repo: RepoContext<'_>,
-        token: Option<&Secret>,
+        token: Option<&Credential>,
     ) -> Result<T> {
         self.request(Method::GET, url, repo, token, None).await
     }
 
     /// One request with exactly this token: no backend fallback or retry.
-    async fn get_with<T: DeserializeOwned>(&self, url: Url, token: &Secret) -> Result<T> {
-        self.request_with(Method::GET, &url, token, None).await
+    async fn get_with<T: DeserializeOwned>(&self, url: Url, credential: &Credential) -> Result<T> {
+        self.request_with(Method::GET, &url, credential, None).await
     }
 
     async fn request<T: DeserializeOwned>(
@@ -121,12 +111,12 @@ impl Github {
         method: Method,
         url: Url,
         repo: RepoContext<'_>,
-        token: Option<&Secret>,
+        token: Option<&Credential>,
         body: Option<&serde_json::Value>,
     ) -> Result<T> {
         let (method, url) = (&method, &url);
         self.with_credential(token, repo, |credential| async move {
-            self.request_with(method.clone(), url, credential.secret(), body)
+            self.request_with(method.clone(), url, &credential, body)
                 .await
         })
         .await
@@ -136,10 +126,10 @@ impl Github {
         &self,
         method: Method,
         url: &Url,
-        token: &Secret,
+        credential: &Credential,
         body: Option<&serde_json::Value>,
     ) -> Result<T> {
-        let (status, bytes) = self.send(method, url.clone(), token.expose(), body).await?;
+        let (status, bytes) = self.send(method, url.clone(), credential, body).await?;
         transport::decode_response(status, url, &bytes)
     }
 
@@ -169,8 +159,8 @@ impl Github {
             None,
             RepoContext::Repository(repo),
             |credential| async move {
-                let result: Compare = self.get_with(url.clone(), credential.secret()).await?;
-                self.verify_node(repo, result.merge_base_commit, credential.secret())
+                let result: Compare = self.get_with(url.clone(), &credential).await?;
+                self.verify_node(repo, result.merge_base_commit, &credential)
                     .await
             },
         )
@@ -205,11 +195,16 @@ impl Github {
         let url = &self.api_url(&["repos", &name.owner, &name.name]);
         // Name-first: the installation comes from /repos/{owner}/{repo}/installation and
         // is bound to the immutable id only after that installation's token read it.
+        let supplied = credentials::supplied(user);
         let (metadata, installation) = self
-            .with_credential(user, RepoContext::ByName(name), |credential| async move {
-                let metadata: Metadata = self.get_with(url.clone(), credential.secret()).await?;
-                Ok((metadata, credential.resolved_installation()))
-            })
+            .with_credential(
+                supplied.as_ref(),
+                RepoContext::ByName(name),
+                |credential| async move {
+                    let metadata: Metadata = self.get_with(url.clone(), &credential).await?;
+                    Ok((metadata, credential.resolved_installation()))
+                },
+            )
             .await?;
         let (owner, repo) = metadata
             .full_name
@@ -231,7 +226,7 @@ impl Github {
         };
         if let Some(installation) = installation {
             // That installation's token just read this id under this canonical name.
-            self.installations.bind(repo.id, &repo.name, installation);
+            self.bind_installation(repo.id, &repo.name, installation);
         }
         let probe = requested_ref
             .filter(|r| *r != "WORKTREE")
@@ -254,3 +249,21 @@ mod pull_requests;
 mod transport;
 
 mod browser;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_client_targets_api_github_com() {
+        let github = Github::new(Backend::Pat(None)).unwrap();
+        assert_eq!(
+            github.core.api_base().base_url().as_str(),
+            "https://api.github.com/"
+        );
+        assert_eq!(
+            github.api_url(&["repos", "o", "r"]).as_str(),
+            "https://api.github.com/repos/o/r"
+        );
+    }
+}

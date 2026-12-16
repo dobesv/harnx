@@ -17,25 +17,25 @@ The response returns only HTTP status codes with no response body. The healthz l
 
 You can enable the healthz listener using either the CLI flag or an environment variable fallback:
 
-- `--healthz-addr <ADDR>`: Available as a CLI argument on all 18 in-scope binaries. Accepts `IP:PORT` or `:PORT`. Passing a blank host (e.g. `--healthz-addr :8081`) binds `0.0.0.0`, allowing scrapers or Kubernetes probes to reach the endpoint. Passing `127.0.0.1:8081` restricts the listener to loopback.
-- `HARNX_HEALTHZ_ADDR`: Environment variable fallback honored by `harnx-a2a-server` and shared-entrypoint binaries: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-plans-tools` (non-HTTP mode), `harnx-mcp-remote`, and `harnx-mcp-bridge`. If both the CLI flag and environment variable are set, the CLI flag takes precedence.
+- `--healthz-addr <ADDR>`: Available as a CLI argument on all 19 in-scope binaries. Accepts `IP:PORT` or `:PORT`. Passing a blank host (e.g. `--healthz-addr :8081`) binds `0.0.0.0`, allowing scrapers or Kubernetes probes to reach the endpoint. Passing `127.0.0.1:8081` restricts the listener to loopback.
+- `HARNX_HEALTHZ_ADDR`: Environment variable fallback honored by `harnx-a2a-server` and shared-entrypoint binaries: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`, `harnx-plans-tools` (non-HTTP mode), `harnx-mcp-remote`, and `harnx-mcp-bridge`. If both the CLI flag and environment variable are set, the CLI flag takes precedence.
 
 ## Binary Coverage
 
-Healthz support is available across 18 long-running binaries:
+Healthz support is available across 19 long-running binaries:
 
 - **Core runtime & proxies**: `harnx-serve`, `harnx-worker`, `harnx-a2a-server`, `harnx-aws-creds`, `harnx-k8s-creds`, `harnx-proxy-auth`
-- **Tool servers**: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-plans-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`
+- **Tool servers**: `harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-plans-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`
 - **MCP bridges & servers**: `harnx-mcp-bridge`, `harnx-mcp-remote`
 
-`--healthz-addr` is supported as a CLI flag across all 18 binaries.
+`--healthz-addr` is supported as a CLI flag across all 19 binaries.
 
 ## Readiness Semantics & Lifecycle
 
 Readiness is tracked per process and transitions from `503` to `200` once initialization completes:
 
 - **HTTP servers** (`harnx-serve`, `harnx-aws-creds`, `harnx-k8s-creds`, `harnx-proxy-auth`, `harnx-plans-tools` HTTP mode): Become ready as soon as their HTTP listener binds.
-- **NATS-consumer servers** (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`): Become ready after NATS subscriptions connect and initial queue requests are flushed. The Kubernetes sandbox gateway waits until all three of its toolset registrations are visible.
+- **NATS-consumer servers** (`harnx-attachment-tools`, `harnx-bash-tools`, `harnx-fs-tools`, `harnx-exa-tools`, `harnx-fetch-tools`, `harnx-grep-tools`, `harnx-k8s-sandbox-tools`, `harnx-time-tools`, `harnx-claude-hook-tools`, `harnx-github-pr-tools`): Become ready after NATS subscriptions connect and initial queue requests are flushed. The Kubernetes sandbox gateway waits until all three of its toolset registrations are visible.
 - **A2A server** (`harnx-a2a-server`): Becomes ready only after agent validation, NATS/JetStream connection, coordination provisioning, backend initialization and the A2A listener bind succeed. This tracks startup/shutdown, not ongoing broker health or worker capacity. Example ports are `3020` for A2A, `8081` for healthz and `8456` for metrics; the optional listeners have no default ports.
 - **Worker daemon** (`harnx-worker`): Becomes ready once NATS worker services and activation streams are live.
 - **`harnx-mcp-remote`**: In its default shared NATS mode, and in native mode, it is a NATS-consumer server and becomes ready after its NATS subscriptions connect. Shared mode connects to the upstream and lists its tools first, within a 10-second budget, so it is not ready before the upstream answers. With `--mcp-stdio` it becomes ready once the stdio transport starts, before the upstream is contacted.

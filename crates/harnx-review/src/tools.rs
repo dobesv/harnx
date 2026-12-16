@@ -28,19 +28,13 @@ use crate::{
     },
     Service,
 };
-use async_nats::jetstream::context::GetStreamErrorKind;
 use axum::http::StatusCode;
-use harnx_runtime::{
-    config::LOCAL_CLUSTER_KEY,
-    nats_lease::{LeaseRecord, NatsLeaseConfig},
-};
+use harnx_runtime::config::LOCAL_CLUSTER_KEY;
+use harnx_session_delivery::{capture_route, DeliveryRoute, RouteError};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
 pub const TOOLSET_NAME: &str = "reviews";
-/// Prefix of the worker ids frontend-local workers take (`LocalWorkerRoute::new` in
-/// harnx-runtime); their sessions are woken on the worker's own subject.
-const LOCAL_WORKER_PREFIX: &str = "local-";
 const COMMIT_ID_LEN: usize = 40;
 
 /// Handles the toolset shares with the HTTP service.
@@ -164,60 +158,26 @@ impl ReviewTools {
 
     /// Where submit delivery should wake the caller's session, from its worker lease.
     async fn route(&self, storage_key: &str) -> Result<(String, Route)> {
-        let config = NatsLeaseConfig::default();
-        let no_lease = Error::new(
-            StatusCode::CONFLICT,
-            "session_not_leased",
-            "the calling session holds no worker lease; call reviews_link from a running harnx session",
-        );
-        let lookup_failed = |error: &dyn std::fmt::Display| {
-            eprintln!(
-                "harnx-review could not open KV bucket {} to look up a session lease: {error}",
-                config.bucket
-            );
-            crate::reviews::unavailable()
-        };
-        // No bucket means no worker has ever leased a session on this NATS; any other failure
-        // (permissions, broker) is reported as unavailable, not as a missing lease.
-        if let Err(error) = self.js.get_stream(format!("KV_{}", config.bucket)).await {
-            return Err(match error.kind() {
-                GetStreamErrorKind::JetStream(api)
-                    if api.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND =>
-                {
-                    no_lease
-                }
-                _ => lookup_failed(&error),
-            });
+        match capture_route(&self.js, storage_key, self.session_cluster.as_deref()).await {
+            Ok(DeliveryRoute::Local { worker_id }) => {
+                Ok((LOCAL_CLUSTER_KEY.to_owned(), Route::Local { worker_id }))
+            }
+            Ok(DeliveryRoute::Cluster { cluster }) => Ok((cluster, Route::Cluster)),
+            Err(RouteError::NotLeased) => Err(Error::new(
+                StatusCode::CONFLICT,
+                "session_not_leased",
+                "the calling session holds no worker lease; call reviews_link from a running harnx session",
+            )),
+            Err(RouteError::ClusterUnset) => Err(Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_cluster_unset",
+                "harnx-review was started without --session-cluster (HARNX_REVIEW_SESSION_CLUSTER), so it can't link sessions held by cluster workers",
+            )),
+            Err(RouteError::Unavailable(error)) => {
+                eprintln!("harnx-review could not look up a session lease: {error:#}");
+                Err(crate::reviews::unavailable())
+            }
         }
-        let leases = self
-            .js
-            .get_key_value(&config.bucket)
-            .await
-            .map_err(|error| lookup_failed(&error))?;
-        let value = leases
-            .get(config.key_for_session(storage_key))
-            .await
-            .map_err(|error| {
-                eprintln!("harnx-review could not read a session lease: {error}");
-                crate::reviews::unavailable()
-            })?
-            .ok_or(no_lease)?;
-        let lease: LeaseRecord =
-            serde_json::from_slice(&value).map_err(|_| crate::reviews::unavailable())?;
-        if lease.worker_id.starts_with(LOCAL_WORKER_PREFIX) {
-            return Ok((
-                LOCAL_CLUSTER_KEY.to_owned(),
-                Route::Local {
-                    worker_id: lease.worker_id,
-                },
-            ));
-        }
-        let cluster = self.session_cluster.clone().ok_or(Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session_cluster_unset",
-            "harnx-review was started without --session-cluster (HARNX_REVIEW_SESSION_CLUSTER), so it can't link sessions held by cluster workers",
-        ))?;
-        Ok((cluster, Route::Cluster))
     }
 
     /// The review target for a linked session, after checking the row and repository access.
@@ -305,7 +265,7 @@ impl ReviewTools {
         &self,
         storage_key: &str,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-        let metadata = crate::delivery::session_metadata(&self.js, storage_key)
+        let metadata = harnx_session_delivery::session_metadata(&self.js, storage_key)
             .await
             .map_err(|error| {
                 eprintln!("harnx-review could not read session metadata: {error:#}");

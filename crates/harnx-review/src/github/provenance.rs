@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{Github, RepoContext, Secret};
+use super::{credentials, Github, RepoContext, Secret};
 use crate::{
     error::{Error, Result},
     model::{is_oid, validate_ref, Repository},
     policy,
 };
+use harnx_github::Credential;
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -75,7 +76,7 @@ impl Github {
         query: &str,
         variables: Value,
         repo: RepoContext<'_>,
-        token: Option<&Secret>,
+        token: Option<&Credential>,
     ) -> Result<T> {
         let result: Reply<T> = self
             .request(
@@ -110,12 +111,9 @@ impl Github {
         token: Option<&Secret>,
     ) -> Result<String> {
         self.with_credential(
-            token,
+            credentials::supplied(token).as_ref(),
             RepoContext::Repository(repo),
-            |credential| async move {
-                self.commit_proof(repo, reference, credential.secret())
-                    .await
-            },
+            |credential| async move { self.commit_proof(repo, reference, &credential).await },
         )
         .await
     }
@@ -124,7 +122,7 @@ impl Github {
         &self,
         repo: &Repository,
         reference: &str,
-        token: &Secret,
+        credential: &Credential,
     ) -> Result<String> {
         let url = self.api_url(&[
             "repos",
@@ -133,18 +131,18 @@ impl Github {
             "commits",
             reference,
         ]);
-        let commit: RestCommit = self.get_with(url, token).await?;
+        let commit: RestCommit = self.get_with(url, credential).await?;
         if is_oid(reference) && commit.sha != reference {
             return Err(Error::upstream());
         }
-        self.verify_node(repo, commit, token).await
+        self.verify_node(repo, commit, credential).await
     }
 
     pub(super) async fn verify_node(
         &self,
         repo: &Repository,
         commit: RestCommit,
-        token: &Secret,
+        credential: &Credential,
     ) -> Result<String> {
         if !is_oid(&commit.sha) || commit.node_id.is_empty() {
             return Err(Error::upstream());
@@ -154,7 +152,7 @@ impl Github {
                 VERIFY_COMMIT,
                 json!({"id": commit.node_id}),
                 RepoContext::Repository(repo),
-                Some(token),
+                Some(credential),
             )
             .await?;
         let node = found.node.ok_or_else(Error::forbidden)?;

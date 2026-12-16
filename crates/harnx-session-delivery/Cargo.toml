@@ -1,0 +1,27 @@
+[package]
+name = "harnx-session-delivery"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Route capture and prompt delivery into existing harnx sessions for tool servers"
+
+[dependencies]
+anyhow.workspace = true
+async-nats.workspace = true
+chrono.workspace = true
+harnx-core = { path = "../harnx-core" }
+harnx-runtime = { path = "../harnx-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+harnx-test-bins = { path = "../harnx-test-bins" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
