@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 mod base64_bounds;
 mod base64_text;
 mod paging_fixture;
+mod replicas;
 mod script_results;
 use paging_fixture::{assert_page, metadata, StoredAttachment};
 

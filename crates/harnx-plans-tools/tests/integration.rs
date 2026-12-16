@@ -1052,3 +1052,6 @@ mod read_controls;
 
 #[path = "it/list_budgets.rs"]
 mod list_budgets;
+
+#[path = "it/store_cache.rs"]
+mod store_cache;

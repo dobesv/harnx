@@ -2,9 +2,11 @@ use crate::script_schema;
 use crate::server::handlers::{self, OperationContext};
 use crate::server::params::*;
 use crate::tool_templates;
-use anyhow::{Context, Result};
+use anyhow::Result;
+use async_nats::jetstream::{self, kv};
 use async_trait::async_trait;
-use harnx_nats_common::connect::NatsEndpoint;
+use harnx_nats_common::connect::NatsConnection;
+use harnx_nats_common::lazy_connection::LazyNatsConnection;
 use harnx_toolset::{
     ToolInvocation, ToolInvocationContext, ToolInvokeError, ToolProgressKind, ToolSpec, Toolset,
 };
@@ -12,38 +14,76 @@ use rmcp::model::Tool;
 use rmcp::schemars::JsonSchema;
 use serde_json::{Map, Value};
 use std::any::TypeId;
+use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
 
+/// Clones share the NATS connection and the plans store.
 #[derive(Clone, Default)]
 pub struct PlansToolset {
-    nats_url: Option<String>,
+    connection: LazyNatsConnection,
+    store: Arc<OnceLock<Arc<PlansStore>>>,
+}
+
+struct PlansStore {
+    jetstream: jetstream::Context,
+    store: kv::Store,
 }
 
 impl PlansToolset {
+    /// Connect from `HARNX_NATS_*` on the first call.
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn with_nats_url(url: impl Into<String>) -> Self {
+        Self::with_connection(LazyNatsConnection::with_url(url))
+    }
+
+    /// Reuse an open connection, such as the tool server's hosting client,
+    /// instead of opening one on the first call.
+    pub fn with_client(client: async_nats::Client, replicas: usize) -> Self {
+        Self::with_connection(LazyNatsConnection::connected(NatsConnection {
+            client,
+            replicas,
+        }))
+    }
+
+    fn with_connection(connection: LazyNatsConnection) -> Self {
         Self {
-            nats_url: Some(url.into()),
+            connection,
+            store: Arc::default(),
         }
     }
-}
 
-async fn connect_nats(custom_url: Option<&str>) -> Result<(async_nats::Client, usize)> {
-    match custom_url {
-        Some(url) => Ok((
-            async_nats::connect(url)
-                .await
-                .context("connect to NATS server")?,
-            1,
-        )),
-        None => {
-            let endpoint = NatsEndpoint::from_env()?;
-            let replicas = endpoint.resolved_replicas();
-            Ok((endpoint.connect().await?, replicas))
+    /// The plans bucket, opened (and created or reconciled) once and reused
+    /// after that. Doing it per call cost two `STREAM.INFO` round trips every
+    /// time.
+    ///
+    /// `ensure_plans_bucket` logs and swallows a failed reconcile, so the
+    /// store is kept only once its config shows what the reconcile aims for:
+    /// message TTLs allowed and at least the configured replica count. Until
+    /// then every call ensures the bucket again, as before. An error isn't
+    /// kept either. Callers that arrive together before the first success
+    /// each ensure the bucket (the connect itself is shared); that's
+    /// idempotent. A bucket deleted by hand after this is cached isn't
+    /// recreated until the process restarts.
+    // qual:allow(iosp) — a cache hit returns before any await, and a miss
+    // decides from the freshly opened store whether to keep it.
+    async fn store(&self) -> Result<Arc<PlansStore>> {
+        if let Some(store) = self.store.get() {
+            return Ok(store.clone());
         }
+        let connection = self.connection.get().await?;
+        let jetstream = jetstream::new(connection.client.clone());
+        let store =
+            harnx_blob_store::plans::ensure_plans_bucket(&jetstream, connection.replicas).await?;
+        let config = &store.stream.cached_info().config;
+        let reconciled = config.allow_message_ttl && config.num_replicas >= connection.replicas;
+        let store = Arc::new(PlansStore { jetstream, store });
+        if reconciled {
+            return Ok(self.store.get_or_init(|| store).clone());
+        }
+        Ok(store)
     }
 }
 
@@ -185,17 +225,14 @@ impl Toolset for PlansToolset {
                 ToolInvokeError::Fatal(format!("serialize plans result: {error}"))
             });
         }
-        let (client, replicas) = connect_nats(self.nats_url.as_deref())
-            .await
-            .map_err(|error| ToolInvokeError::Recoverable(error.to_string()))?;
-        let jetstream = async_nats::jetstream::new(client);
-        let store = harnx_blob_store::plans::ensure_plans_bucket(&jetstream, replicas)
+        let plans = self
+            .store()
             .await
             .map_err(|error| ToolInvokeError::Recoverable(error.to_string()))?;
         handlers::invoke(
             OperationContext {
-                store: &store,
-                jetstream: &jetstream,
+                store: &plans.store,
+                jetstream: &plans.jetstream,
                 caller: invocation.context.invoking_session.as_ref(),
                 structured_result: invocation.context.wants_structured_result(),
             },

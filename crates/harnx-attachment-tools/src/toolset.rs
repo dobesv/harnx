@@ -1,10 +1,9 @@
 //! Attachment toolset implementation.
 
-use anyhow::{Context, Result};
-use async_nats::Client;
 use async_trait::async_trait;
 use harnx_blob_store::{create_or_open_attachments_bucket, touch_activity};
-use harnx_nats_common::connect::NatsEndpoint;
+use harnx_nats_common::connect::NatsConnection;
+use harnx_nats_common::lazy_connection::LazyNatsConnection;
 use harnx_toolset::{ToolInvocation, ToolInvokeError, ToolProgressKind, ToolSpec, Toolset};
 
 use crate::handlers::{
@@ -71,21 +70,33 @@ MCP stdio/HTTP bridges that do not provide session context.
 ";
 
 /// Attachment toolset for reading and creating NATS-backed blobs.
+/// Clones share one NATS connection: the tool server's hosting client in NATS
+/// mode, otherwise one opened by the first call.
 #[derive(Clone)]
 pub struct AttachmentToolset {
-    nats_url: Option<String>,
+    connection: LazyNatsConnection,
 }
 
 impl AttachmentToolset {
     /// Create a new attachment toolset.
     pub fn new() -> Self {
-        Self { nats_url: None }
+        Self {
+            connection: LazyNatsConnection::from_env(),
+        }
     }
 
     /// Create with a custom NATS URL (for testing).
     pub fn with_nats_url(url: impl Into<String>) -> Self {
         Self {
-            nats_url: Some(url.into()),
+            connection: LazyNatsConnection::with_url(url),
+        }
+    }
+
+    /// Reuse an open connection, such as the tool server's hosting client,
+    /// instead of opening one on the first call.
+    pub fn with_client(client: async_nats::Client, replicas: usize) -> Self {
+        Self {
+            connection: LazyNatsConnection::connected(NatsConnection { client, replicas }),
         }
     }
 }
@@ -93,15 +104,6 @@ impl AttachmentToolset {
 impl Default for AttachmentToolset {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-async fn connect_nats(custom_url: Option<&str>) -> Result<Client> {
-    match custom_url {
-        Some(url) => async_nats::connect(url)
-            .await
-            .context("connect to NATS server"),
-        None => NatsEndpoint::from_env()?.connect().await,
     }
 }
 
@@ -161,15 +163,14 @@ impl Toolset for AttachmentToolset {
         &self,
         invocation: ToolInvocation,
     ) -> Result<serde_json::Value, ToolInvokeError> {
-        // Get NATS client
-        let client = connect_nats(self.nats_url.as_deref())
+        let connection = self
+            .connection
+            .get()
             .await
             .map_err(|e| ToolInvokeError::Recoverable(e.to_string()))?;
+        let jetstream = async_nats::jetstream::new(connection.client.clone());
 
-        // Get JetStream context
-        let jetstream = async_nats::jetstream::new(client);
-
-        invoke_with_context_tool(invocation, &jetstream).await
+        invoke_with_context_tool(invocation, &jetstream, connection.replicas).await
     }
 }
 
@@ -199,6 +200,7 @@ fn requested_style(context: &harnx_toolset::ToolInvocationContext) -> ResultStyl
 async fn invoke_with_context_tool(
     invocation: ToolInvocation,
     jetstream: &async_nats::jetstream::Context,
+    replicas: usize,
 ) -> Result<serde_json::Value, ToolInvokeError> {
     let style = requested_style(&invocation.context);
     match invocation.tool.as_str() {
@@ -213,9 +215,11 @@ async fn invoke_with_context_tool(
         "attachment_create" => {
             let params: AttachmentCreateParams = serde_json::from_value(invocation.args)
                 .map_err(|e| ToolInvokeError::Recoverable(format!("invalid parameters: {}", e)))?;
-            let store = create_or_open_attachments_bucket(jetstream, 1)
+            // Opened per create on purpose, unlike the plans store: it
+            // recreates a bucket that was deleted while the server ran.
+            let store = create_or_open_attachments_bucket(jetstream, replicas)
                 .await
-                .map_err(|e| ToolInvokeError::Recoverable(e.to_string()))?;
+                .map_err(|e| ToolInvokeError::Recoverable(format!("{e:#}")))?;
             let caller_session = invocation.context.invoking_session.as_ref();
             let result = attachment_create(&store, caller_session, params, style)
                 .await
