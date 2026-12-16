@@ -127,6 +127,26 @@ fn checked(result: &Value, budget: usize) -> Result<(), ToolInvokeError> {
     }
 }
 
+/// Mark a fitted `result` incomplete for `reason` when nothing else did. Fitting reserved
+/// room for `output_budget`, which no such reason is longer than, so this can't push the
+/// result over `budget`; the check is kept anyway, as an error rather than an oversized
+/// reply.
+pub(crate) fn mark_incomplete_after_fit(
+    result: &mut Value,
+    reason: &'static str,
+    budget: usize,
+) -> Result<(), ToolInvokeError> {
+    debug_assert!(
+        reason.len() <= BUDGET_REASON.len(),
+        "{reason} is wider than reserved"
+    );
+    if result.get("complete") == Some(&Value::Bool(true)) {
+        result["complete"] = Value::Bool(false);
+        result["incomplete_reason"] = reason.into();
+    }
+    checked(result, budget)
+}
+
 /// Mark `result` incomplete for the budget, keeping a reason it already has.
 fn mark_cut(result: &mut Value) {
     result["complete"] = Value::Bool(false);

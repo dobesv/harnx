@@ -463,6 +463,35 @@ async fn unclear_write_outcomes_are_unavailable_and_sent_once() {
     }
 }
 
+/// A redirected write names where GitHub pointed and that the repository may have moved.
+#[tokio::test]
+async fn a_redirected_write_names_its_target() {
+    const MOVED: &str = "https://api.github.example/repositories/42/issues/7/comments";
+    let env = Env::with_hook(world_with(previewed()), |hit: &Hit| {
+        (hit.method != Method::GET).then(|| {
+            reply(
+                StatusCode::MOVED_PERMANENTLY,
+                &[("content-type", "application/json"), ("location", MOVED)],
+                r#"{"message": "Moved Permanently"}"#,
+            )
+        })
+    })
+    .await;
+    let session = env.session().await;
+    for tool in [UPDATE, COMMENT, PUBLISH] {
+        env.mock.clear();
+        let error = message(call(&env.tools, &session, tool, write_args(tool)).await);
+        assert!(error.starts_with("github_unavailable:"), "{tool}: {error}");
+        assert!(
+            error.contains(&format!("redirecting to {MOVED}")),
+            "{tool}: {error}"
+        );
+        assert!(error.contains("renamed or transferred"), "{tool}: {error}");
+        assert!(error.contains("may or may not"), "{tool}: {error}");
+        assert_eq!(writes(&env).len(), 1, "{tool}: sent once");
+    }
+}
+
 /// Definite refusals of an update or comment name what happened and say nothing changed.
 #[tokio::test]
 async fn refused_updates_and_comments_map_to_named_errors() {

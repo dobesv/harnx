@@ -425,6 +425,65 @@ async fn a_ref_is_resolved_to_one_commit_for_both_lists() {
     }
 }
 
+/// GitHub's answer to a ref lookup is used lowercased, as a SHA passed in is.
+#[tokio::test]
+async fn an_uppercase_sha_from_a_ref_lookup_is_lowercased() {
+    let mut pr = rich_pr("");
+    pr.pull["head"]["sha"] = SHA.to_uppercase().into();
+    let env = env_with(pr).await;
+    let session = env.session().await;
+    let result = read(&env, &session, CHECKS, json!({"ref": "main"})).await;
+    assert_eq!(result["sha"], SHA);
+    let routes: Vec<String> = env
+        .mock
+        .hits()
+        .iter()
+        .map(|hit| hit.route().to_owned())
+        .collect();
+    assert_eq!(
+        routes,
+        [
+            "repos/o/r/commits/main".to_owned(),
+            format!("repos/o/r/commits/{SHA}/status"),
+            format!("repos/o/r/commits/{SHA}/check-runs"),
+        ]
+    );
+}
+
+/// Marking capped summaries after fitting keeps the result in budget, including at the
+/// smallest budget where nothing is dropped and `summary_cap` is the reason.
+#[tokio::test]
+async fn a_summary_capped_result_fits_its_budget_to_the_byte() {
+    let mut pr = rich_pr("");
+    pr.push("statuses", json!({"context": "ci", "state": "success"}));
+    (0..2).for_each(|i| pr.push("check-runs", check_run(i, Some("failure"))));
+    let env = env_with(pr).await;
+    let session = env.session().await;
+    let roomy = read(&env, &session, CHECKS, json!({"max_output_bytes": 524_288})).await;
+    assert_eq!(roomy["incomplete_reason"], "summary_cap");
+    let size = encoded_len(&roomy);
+    let mut first_capped = None;
+    for budget in size - 40..=size + 60 {
+        let result = read(&env, &session, CHECKS, json!({"max_output_bytes": budget})).await;
+        assert!(
+            encoded_len(&result) <= budget,
+            "{budget}: {}",
+            encoded_len(&result)
+        );
+        let reason = result["incomplete_reason"].as_str().unwrap();
+        match (reason, first_capped) {
+            ("summary_cap", None) => first_capped = Some(budget),
+            ("summary_cap", Some(_)) | ("output_budget", None) => {}
+            _ => panic!("{budget}: {reason} after summary_cap at {first_capped:?}"),
+        }
+    }
+    assert!(
+        first_capped.is_some(),
+        "never summary_cap up to {}",
+        size + 60
+    );
+}
+
 #[tokio::test]
 async fn a_ref_lookup_that_fails_or_isnt_a_sha_reads_nothing() {
     const LOOKUP: &str = "repos/o/r/commits/main";
@@ -781,5 +840,43 @@ async fn edited_old_comments_filling_the_page_cap_dont_move_the_cursor() {
     assert_eq!(result["complete"], false);
     assert_eq!(result["incomplete_reason"], "page_cap");
     // No next_since: one past 00:00:01 would skip the unread comment for good.
+    assert!(result.get("next_since").is_none(), "{result}");
+}
+
+/// A stalled source with another source cut to fit: the first inline comment left out
+/// would make a `next_since` past the stalled source's unread comment.
+#[tokio::test]
+async fn a_stalled_source_keeps_a_budget_cut_from_moving_the_cursor() {
+    let mut pr = rich_pr("");
+    for id in 0..1000 {
+        pr.push(
+            "issue-comments",
+            authored(id, "2025-06-01T00:00:00Z", "old, edited later"),
+        );
+    }
+    pr.push(
+        "issue-comments",
+        authored(1000, "2026-01-01T00:00:01Z", "new, unread"),
+    );
+    for index in 0..40 {
+        let at = format!("2026-01-01T00:{:02}:02Z", index + 1);
+        let mut inline = authored(2000 + index, &at, &"i".repeat(500));
+        inline["path"] = json!("src/lib.rs");
+        pr.push("review-comments", inline);
+    }
+    let env = env_with(pr).await;
+    let session = env.session().await;
+    let result = read(
+        &env,
+        &session,
+        COMMENTS,
+        json!({"since": "2026-01-01T00:00:00Z", "max_output_bytes": 4096}),
+    )
+    .await;
+    assert!(result["omitted_items"].as_u64().unwrap() > 0, "{result}");
+    assert!(encoded_len(&result) <= 4096);
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["incomplete_reason"], "page_cap");
+    // Any next_since would be at 00:01:02 or later, past the comment at 00:00:01.
     assert!(result.get("next_since").is_none(), "{result}");
 }

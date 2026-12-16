@@ -4,11 +4,11 @@
 //! `comment_on_pull_request` and `publish_pull_request_artifact`.
 //!
 //! Arguments are checked before any GitHub request. Each write is sent once and never
-//! retried after an unclear failure (a transport error or a 5xx): GitHub may have applied
-//! it, so the error says the outcome is unknown and how to check. Results are a fixed
-//! small summary, never an echo of the body, so a successful write can't fail on reply
-//! size. Comment attribution footers come from the `github-pr-attribution` middleware,
-//! not from here.
+//! retried after an unclear failure (a transport error, a 5xx or a redirect): GitHub may
+//! have applied it, so the error says the outcome is unknown and how to check. Results
+//! are a fixed small summary, never an echo of the body, so a successful write can't fail
+//! on reply size. Comment attribution footers come from the `github-pr-attribution`
+//! middleware, not from here.
 
 use super::{
     artifacts::artifacts_unavailable,
@@ -19,9 +19,12 @@ use super::{
     ToolDeps, ToolResult,
 };
 use crate::pr_ref::PrRef;
-use harnx_github::Error as GithubError;
+use harnx_github::{Error as GithubError, GithubResponse};
 use harnx_toolset::ToolInvokeError;
-use reqwest::{Method, StatusCode};
+use reqwest::{
+    header::{HeaderMap, LOCATION},
+    Method, StatusCode,
+};
 use serde_json::{json, Map, Value};
 
 mod checks;
@@ -30,6 +33,8 @@ use checks::{check_artifact_body, check_artifact_name, check_commit_oid, check_g
 
 /// The most of GitHub's error text an error message quotes.
 const MAX_GITHUB_MESSAGE_CHARS: usize = 1000;
+/// The most of a redirect's `Location` an error message quotes.
+const MAX_LOCATION_CHARS: usize = 300;
 
 /// Which write, for wording errors.
 #[derive(Clone, Copy, Debug)]
@@ -102,8 +107,8 @@ fn unknown(write: Write, detail: impl std::fmt::Display) -> ApiError {
 }
 
 /// The error for a status GitHub answered a write with.
-fn rejected(write: Write, pr: &PrRef, status: StatusCode, body: &[u8]) -> ApiError {
-    let message = github_message(body);
+fn rejected(write: Write, pr: &PrRef, response: &GithubResponse) -> ApiError {
+    let (status, message) = (response.status, github_message(&response.body));
     let refused = |text: String| ApiError::Refused(text);
     match (write, status) {
         (Write::Artifact, StatusCode::NOT_FOUND) => match artifacts_unavailable(pr) {
@@ -132,8 +137,31 @@ fn rejected(write: Write, pr: &PrRef, status: StatusCode, body: &[u8]) -> ApiErr
         )),
         // A redirect isn't a refusal: a proxy or a moved repository may have passed the
         // write on before answering, so the outcome is unknown like a 5xx.
+        (_, status) if status.is_redirection() => unknown(
+            write,
+            format!(
+                "GitHub answered {status}{}: {message}; the repository may have been renamed \
+                 or transferred, so use the pull request's current URL",
+                redirect_target(&response.headers)
+            ),
+        ),
         (_, status) => unknown(write, format!("GitHub answered {status}: {message}")),
     }
+}
+
+/// ` redirecting to <Location>` when the reply names a target, bounded; else empty.
+fn redirect_target(headers: &HeaderMap) -> String {
+    let location = headers
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|location| !location.is_empty());
+    location.map_or_else(String::new, |location| {
+        let mut shown: String = location.chars().take(MAX_LOCATION_CHARS).collect();
+        if shown.len() < location.len() {
+            shown.push('…');
+        }
+        format!(" redirecting to {shown}")
+    })
 }
 
 /// Send one write and decode GitHub's JSON reply, with errors worded for the caller.
@@ -161,7 +189,7 @@ async fn send(
     };
     let status = response.status;
     if !status.is_success() {
-        return Err(rejected(write, pr, status, &response.body));
+        return Err(rejected(write, pr, &response));
     }
     serde_json::from_slice(&response.body)
         .map(|value| (status, value))
@@ -323,6 +351,25 @@ mod tests {
         assert_eq!(github_message(b""), "no message");
         let long = format!("{{\"message\":\"{}\"}}", "x".repeat(5000));
         assert!(github_message(long.as_bytes()).chars().count() <= MAX_GITHUB_MESSAGE_CHARS + 1);
+    }
+
+    #[test]
+    fn a_redirect_target_is_quoted_bounded() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(redirect_target(&headers), "");
+        headers.insert(LOCATION, "https://example.test/x".parse().unwrap());
+        assert_eq!(
+            redirect_target(&headers),
+            " redirecting to https://example.test/x"
+        );
+        let long = format!("https://example.test/{}", "y".repeat(1000));
+        headers.insert(LOCATION, long.parse().unwrap());
+        let shown = redirect_target(&headers);
+        assert!(shown.ends_with('…'), "{shown}");
+        assert_eq!(
+            shown.chars().count(),
+            " redirecting to ".len() + MAX_LOCATION_CHARS + 1
+        );
     }
 
     #[test]
