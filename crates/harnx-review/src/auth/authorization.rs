@@ -3,7 +3,7 @@
 use super::{
     login_required,
     session::{SessionRead, SessionStatus},
-    Auth, BrowserGrant,
+    Auth, AuthorizedRepository, BrowserGrant,
 };
 use crate::{
     error::{Error, Result},
@@ -102,6 +102,7 @@ impl Auth {
             actor: session.version.value.actor,
             repository: user,
             expires_at,
+            authorized: Some(AuthorizedRepository::new(service, reference)),
         })
     }
     async fn invalidate_rejected(

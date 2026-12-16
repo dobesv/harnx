@@ -337,6 +337,14 @@ pub struct ViewedVersion {
     pub revision: u64,
     pub viewed: ViewedState,
 }
+/// `GET .../viewed` response: the viewed version plus the review version from the same
+/// generation-fenced read, so a client can refresh both with one request.
+#[derive(Clone, Debug, Serialize)]
+pub struct ViewedWithReview {
+    #[serde(flatten)]
+    pub viewed: ViewedVersion,
+    pub review: ReviewVersion,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PutViewed {

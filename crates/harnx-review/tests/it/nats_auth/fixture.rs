@@ -35,6 +35,7 @@ use tower::ServiceExt;
 use url::Url;
 
 pub mod failure;
+pub mod recording;
 
 pub const MACHINE_KEY: &str = "test-machine-key-with-at-least-32-random-bytes";
 pub const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
@@ -48,6 +49,8 @@ pub struct OAuthState {
     pub failure: failure::Failures,
     pub codes: Mutex<HashMap<String, (String, u64)>>,
     pub requests: Mutex<Vec<(String, String)>>,
+    /// Every request the mock received, in arrival order.
+    pub log: Mutex<Vec<recording::GithubRequest>>,
     pub exchange_calls: AtomicU64,
     pub exchange_error: AtomicBool,
     pub exchange_redirect: AtomicBool,
@@ -353,6 +356,10 @@ async fn serve_mock(state: Arc<OAuthState>) -> (Url, tokio::task::JoinHandle<()>
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             failure::inject,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            recording::record,
         ))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

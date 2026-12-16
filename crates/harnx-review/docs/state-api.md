@@ -145,7 +145,8 @@ visible even for outdated or unavailable code.
 
 ## Viewed/collapse state
 
-`GET .../viewed?generation=<generation>` returns:
+`GET .../viewed?generation=<generation>` returns `ViewedVersion & {review: ReviewVersion}`;
+`PUT .../viewed` returns a plain `ViewedVersion`:
 
 ```typescript
 type ViewedVersion = {
@@ -162,6 +163,11 @@ type ViewedFile = {
   collapsed: boolean;
 };
 ```
+
+`review` is the review document this read fenced the viewed state against: the GET reads the
+review, then the viewed key, then checks the review's generation again, and returns that review
+version. A client can apply it like any other `ReviewVersion` (keep whichever revision is
+newer) instead of making a separate review GET.
 
 `old_id` and `new_id` accept null, full lowercase 40-hex Git blob ids, or
 `worktree:<40 lowercase hex digits>` content ids returned by local comparisons.

@@ -2,7 +2,7 @@
 
 use super::{ReviewApi, ReviewRoute};
 use crate::{
-    auth::machine::MachineScope,
+    auth::{machine::MachineScope, RepoAccess},
     error::{Error, Result},
     model::{CompareRequest, Repository},
     reviews::{
@@ -25,7 +25,7 @@ pub(super) async fn url(
             "machine URL supports pushed GitHub comparisons only",
         ));
     }
-    let (_, repository) = api
+    let (_, proof) = api
         .auth
         .machine_repository_lookup(
             &headers,
@@ -34,7 +34,11 @@ pub(super) async fn url(
             MachineScope::Read,
         )
         .await?;
-    let comparison = api.service.compare(request, repository.id).await?;
+    let comparison = api
+        .service
+        .compare_with(request, RepoAccess::Proven(&proof))
+        .await?;
+    let repository = proof.repository().clone();
     let review = api
         .store
         .open_review(&comparison.target, &repository, &comparison.url)

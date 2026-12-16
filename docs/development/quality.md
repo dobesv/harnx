@@ -91,6 +91,10 @@ on a cache made every `.len()` call in the workspace count as a call into it,
 and the gate reported magic numbers in `RagData::build_hnsw` and an `expect`
 in three `serialized_len` functions, none of which the change touched.
 Renaming the method to a name no std or dependency type has cleared all six.
+Associated-function calls resolve the same way: `Arc::new(...)` (whose bare
+`new` matches workspace constructors) and `Arc::clone(...)` can flag an `iosp`
+finding and propagate it up the call chain, whereas `.into()` and `.clone()`
+avoid those matches (`crates/harnx-review/src/service/snapshot.rs`, `memo.rs`).
 
 The `Code quality` CI job runs the gate on pull requests and annotates the diff
 with what it finds. It is advisory: `.mergify.yml` doesn't require it.

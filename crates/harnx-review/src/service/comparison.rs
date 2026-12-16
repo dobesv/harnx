@@ -2,7 +2,9 @@
 
 use crate::model::Source;
 
+use super::memo::CommittedKey;
 use crate::{
+    auth::RepoAccess,
     cache::CacheHandle,
     diff,
     error::{Error, Result},
@@ -12,17 +14,34 @@ use crate::{
 
 impl Service {
     /// `authorized_repo_id` is supplied by T2's independent user authorization, not request JSON.
+    /// The service runs the backend authorization itself; prefer `compare_with` when the gate's
+    /// proof is in hand.
     pub async fn compare(
         &self,
         request: CompareRequest,
         authorized_repo_id: u64,
     ) -> Result<Comparison> {
+        // Boxed so this wrapper doesn't add a second copy of the large comparison future to the
+        // stack; debug builds on Windows overflowed the 2 MiB test-thread stack without it.
+        Box::pin(self.compare_with(request, RepoAccess::Checked(authorized_repo_id))).await
+    }
+
+    /// Like `compare`, reusing the gate's backend authorization when `access` carries a proof.
+    pub async fn compare_with(
+        &self,
+        request: CompareRequest,
+        access: RepoAccess<'_>,
+    ) -> Result<Comparison> {
         request.validate()?;
+        // A pinned id other than the authorized one is refused before any backend probe, so the
+        // caller sees 403 rather than whatever GitHub answers for the name.
+        if request.repo_id.is_some_and(|id| id != access.repo_id()) {
+            return Err(Error::forbidden());
+        }
         let repo = self
-            .github
-            .authorize(&request.repo, Some(&request.head))
+            .backend_repository(access, &request.repo, &request.head)
             .await?;
-        if repo.id != authorized_repo_id || request.repo_id.is_some_and(|id| id != repo.id) {
+        if repo.id != access.repo_id() {
             return Err(Error::forbidden());
         }
         let mut handle = self.cache.acquire(&repo, request.source).await?;
@@ -33,6 +52,14 @@ impl Service {
         let files = self
             .comparison_files(&handle, &mut snapshot, request.head == "WORKTREE")
             .await?;
+        if !handle.local && snapshot.worktree.is_none() {
+            // pin_comparison verified merge_base_sha against `merge-base --all` on this managed
+            // clone, so the listing is the one a later file request would compute.
+            self.committed.record(
+                CommittedKey::new(snapshot.repo.id, &snapshot),
+                files.clone().into(),
+            );
+        }
         let branches = self
             .branch_context(request, base_label, &snapshot, &handle)
             .await?;

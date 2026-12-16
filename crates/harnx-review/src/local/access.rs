@@ -110,6 +110,7 @@ impl LocalAccess {
             actor,
             repository,
             expires_at: Utc::now() + chrono::Duration::seconds(GRANT_SECONDS),
+            authorized: None,
         })
     }
 }

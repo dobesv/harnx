@@ -2,7 +2,7 @@
 
 use super::{
     conflict, digest,
-    model::{PutViewed, ViewedState, ViewedVersion},
+    model::{PutViewed, ViewedState, ViewedVersion, ViewedWithReview},
     storage::ReviewBucket,
     validation, ReviewStore,
 };
@@ -22,15 +22,17 @@ impl ReviewStore {
             digest(&user)?
         ))
     }
+    /// Viewed state with the review version from the final generation fence of the same read.
     pub async fn read_viewed(
         &self,
         target: &ReviewTarget,
         generation: &str,
         user: u64,
-    ) -> Result<ViewedVersion> {
-        self.read_viewed_with_review(target, generation, user)
-            .await
-            .map(|(_, viewed)| viewed)
+    ) -> Result<ViewedWithReview> {
+        let (review, viewed) = self
+            .read_viewed_with_review(target, generation, user)
+            .await?;
+        Ok(ViewedWithReview { viewed, review })
     }
     pub(super) async fn read_viewed_with_review(
         &self,

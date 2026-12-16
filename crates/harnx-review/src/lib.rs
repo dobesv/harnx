@@ -27,6 +27,8 @@ pub struct Service {
     pub github: Arc<Github>,
     pub git: Arc<Git>,
     pub cache: Arc<Cache>,
+    /// Bounded memo of verified managed committed comparisons; see `service::memo`.
+    committed: service::memo::CommittedMemo,
 }
 
 impl Service {
@@ -37,12 +39,19 @@ impl Service {
             github.is_fixture(),
         );
         let cache = Cache::new(config, github.clone(), git.clone()).await?;
-        Ok(Arc::new(Self { github, git, cache }))
+        Ok(Arc::new(Self {
+            github,
+            git,
+            cache,
+            committed: Default::default(),
+        }))
     }
 }
 
 mod service {
+    mod access;
     mod comparison;
+    pub(crate) mod memo;
     mod refs;
     mod snapshot;
 }

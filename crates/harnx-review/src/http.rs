@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::{
+    auth::{AuthorizedRepository, RepoAccess},
     error::{Error, Result},
     model::{FileRequest, RepoName},
     Service,
@@ -39,6 +40,35 @@ pub trait AccessControl: Send + Sync {
         repo: &RepoName,
         requested_ref: Option<&str>,
     ) -> Result<u64>;
+
+    /// Same authorization as `browser_repository`, but also hands the service the gate's
+    /// backend-side proof when the implementation has one. The default carries only the id,
+    /// so the service authorizes the backend side itself as before; no path skips it.
+    async fn browser_access(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        requested_ref: Option<&str>,
+    ) -> Result<BrowserAccess> {
+        Ok(BrowserAccess::Checked(
+            self.browser_repository(headers, repo, requested_ref)
+                .await?,
+        ))
+    }
+}
+
+/// Result of a browser gate: the request-scoped backend proof, or only an authorized id.
+pub enum BrowserAccess {
+    Proven(AuthorizedRepository),
+    Checked(u64),
+}
+impl BrowserAccess {
+    pub fn access(&self) -> RepoAccess<'_> {
+        match self {
+            Self::Proven(proof) => RepoAccess::Proven(proof),
+            Self::Checked(id) => RepoAccess::Checked(*id),
+        }
+    }
 }
 
 pub struct DenyAccess;
@@ -180,15 +210,15 @@ async fn file_post(
 }
 async fn file(state: AppState, headers: HeaderMap, request: FileRequest) -> Result<Response> {
     request.snapshot.validate_locator()?;
-    let id = state
+    let access = state
         .access
-        .browser_repository(
+        .browser_access(
             &headers,
             &request.snapshot.repo.name,
             Some(&request.snapshot.head_sha),
         )
         .await?;
-    bounded_json(&state.service.file(request, id).await?)
+    bounded_json(&state.service.file_with(request, access.access()).await?)
 }
 
 pub fn bounded_json(value: &impl Serialize) -> Result<Response> {

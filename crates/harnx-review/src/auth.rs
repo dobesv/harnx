@@ -5,7 +5,7 @@
 use crate::{
     error::{Error, Result},
     github::Github,
-    http::AccessControl,
+    http::{AccessControl, BrowserAccess},
     model::{RepoName, Repository},
 };
 use async_nats::jetstream;
@@ -61,6 +61,80 @@ pub struct BrowserGrant {
     pub actor: BrowserActor,
     pub repository: Repository,
     pub expires_at: DateTime<Utc>,
+    /// The backend-side authorization this request's gate already ran, if it ran one. Pass
+    /// [`BrowserGrant::repo_access`] to the service so it doesn't repeat the same backend
+    /// Contents probe. Local mode has no separate backend check and leaves this empty.
+    pub authorized: Option<AuthorizedRepository>,
+}
+impl BrowserGrant {
+    /// The proof when the gate produced one, otherwise only the authorized id.
+    pub fn repo_access(&self) -> RepoAccess<'_> {
+        match &self.authorized {
+            Some(proof) => RepoAccess::Proven(proof),
+            None => RepoAccess::Checked(self.repository.id),
+        }
+    }
+}
+
+/// Request-scoped proof that this request's auth gate ran the backend-side authorization
+/// (canonical metadata plus Contents probe) for `repository` at `reference`, after the user or
+/// machine side was checked. Only the auth module can construct one, it isn't serializable,
+/// and nothing stores it past the request, so positive grant TTL stays zero.
+#[derive(Debug)]
+pub struct AuthorizedRepository {
+    repository: Repository,
+    reference: Option<String>,
+}
+impl AuthorizedRepository {
+    fn new(repository: Repository, reference: Option<&str>) -> Self {
+        Self {
+            repository,
+            reference: reference.map(str::to_owned),
+        }
+    }
+    /// Canonical repository returned by the backend-side authorization.
+    pub fn repository(&self) -> &Repository {
+        &self.repository
+    }
+    /// The ref the backend-side Contents probe ran at, exactly as the gate received it.
+    pub fn reference(&self) -> Option<&str> {
+        self.reference.as_deref()
+    }
+    /// What this proof says about a service call for `locator` at `reference`.
+    ///
+    /// `Ok(Some(_))`: the proof covers the call, reuse its canonical repository. `Ok(None)`:
+    /// the locator names the repository differently (GitHub compares names
+    /// case-insensitively), so the caller must re-authorize that name and require the proof's
+    /// id. A ref other than the one the gate probed is rejected like an id mismatch; a
+    /// backend-only probe of the other ref wouldn't show the user side authorized it.
+    pub(crate) fn covers(&self, locator: &RepoName, reference: &str) -> Result<Option<Repository>> {
+        if self.reference() != Some(reference) {
+            return Err(Error::forbidden());
+        }
+        let canonical = &self.repository.name;
+        let same = locator.owner.eq_ignore_ascii_case(&canonical.owner)
+            && locator.name.eq_ignore_ascii_case(&canonical.name);
+        Ok(same.then(|| self.repository.clone()))
+    }
+}
+
+/// How a service call learns that its repository was authorized in this request.
+#[derive(Clone, Copy, Debug)]
+pub enum RepoAccess<'a> {
+    /// The gate's backend-side authorization; the service checks it matches and reuses it.
+    Proven(&'a AuthorizedRepository),
+    /// Only an independently authorized id; the service runs the backend-side authorization
+    /// itself, exactly as it did before proofs existed.
+    Checked(u64),
+}
+impl RepoAccess<'_> {
+    /// The independently authorized immutable repository id.
+    pub fn repo_id(&self) -> u64 {
+        match self {
+            Self::Proven(proof) => proof.repository.id,
+            Self::Checked(id) => *id,
+        }
+    }
 }
 
 impl Auth {
@@ -157,6 +231,20 @@ impl AccessControl for Auth {
             .repository
             .id)
     }
+    async fn browser_access(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        requested_ref: Option<&str>,
+    ) -> Result<BrowserAccess> {
+        let grant = self
+            .browser_repository_actor(headers, repo, requested_ref)
+            .await?;
+        Ok(match grant.authorized {
+            Some(proof) => BrowserAccess::Proven(proof),
+            None => BrowserAccess::Checked(grant.repository.id),
+        })
+    }
 }
 pub(super) fn login_required() -> Error {
     Error::new(
@@ -171,4 +259,43 @@ pub(super) fn unavailable() -> Error {
         "auth_unavailable",
         "authentication storage unavailable; retry request",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proof(reference: Option<&str>) -> AuthorizedRepository {
+        AuthorizedRepository::new(
+            Repository {
+                id: 42,
+                name: RepoName::new("New-Owner", "Renamed").unwrap(),
+                default_branch: "main".into(),
+            },
+            reference,
+        )
+    }
+
+    #[test]
+    fn proof_covers_only_the_probed_ref_and_canonical_name() {
+        let sha = "a".repeat(40);
+        let canonical = RepoName::new("new-owner", "renamed").unwrap();
+        let reused = proof(Some(&sha)).covers(&canonical, &sha).unwrap().unwrap();
+        assert_eq!(reused.id, 42);
+        assert_eq!(reused.name.owner, "New-Owner");
+        // A different locator name needs the by-name authorization.
+        let old = RepoName::new("owner", "repo").unwrap();
+        assert!(proof(Some(&sha)).covers(&old, &sha).unwrap().is_none());
+        // So does a name differing in only one segment.
+        for other in [("new-owner", "repo"), ("owner", "renamed")] {
+            let other = RepoName::new(other.0, other.1).unwrap();
+            assert!(proof(Some(&sha)).covers(&other, &sha).unwrap().is_none());
+        }
+        // Ref mismatch and a proof without a ref are both rejected like an id mismatch.
+        for proof in [proof(Some(&"b".repeat(40))), proof(None)] {
+            let error = proof.covers(&canonical, &sha).unwrap_err();
+            assert_eq!(error.status, StatusCode::FORBIDDEN);
+            assert_eq!(error.code, "repository_access_denied");
+        }
+    }
 }

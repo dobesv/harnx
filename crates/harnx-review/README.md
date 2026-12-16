@@ -178,7 +178,11 @@ All routes below are relative to configured public base. `auth::Auth` implements
 It proves browser user's Contents-read capability independently from backend access.
 Machine credentials never grant access to raw-content routes. `http::DenyAccess` remains
 fail-closed default without auth configuration. Route inputs are validated before entering
-this gate; `Service` independently checks backend access and canonical repo id.
+this gate. The routes call `AccessControl::browser_access`, which `Auth` answers with
+`BrowserAccess::Proven`: the gate's backend-side authorization, handed to the `Service::*_with`
+methods as `RepoAccess::Proven` so the service doesn't repeat it. The default implementation
+returns only the id (`RepoAccess::Checked`), and then `Service` runs the backend authorization
+itself. Either way `Service` checks the canonical repo id.
 Compose complete routes with `auth.protect(http::router(AppState::new(service, auth.clone())))`.
 Mount T3 routes before calling `protect`, so its Origin/CSRF checks also cover mutations.
 
@@ -233,6 +237,16 @@ requires Contents proof for **that SHA** before an exact fetch. Removed history 
 cache eviction can make code unavailable (`410 snapshot_unavailable`); the service never
 substitutes default-branch bytes. Saved quotes remain readable without code. Changed
 local HEAD/files return `409 stale_snapshot`.
+
+Each replica keeps a small in-memory memo of verified managed comparisons, keyed by
+repository id, base, head and merge base, holding the checked merge base and the
+pinned file list. Per-file and snapshot requests consult it only after that request's
+authorization and `ensure_commits` succeeded, so an evicted or rewritten clone is
+re-fetched or rejected exactly as without the memo, and only the merge-base and
+listing commands are skipped. Configured-local sources and worktree snapshots never
+use it, failures are never stored, and it holds at most 64 comparisons and 16,000 file
+entries in total (least recently used first out; a comparison larger than that isn't
+memoized). It never holds authorization results.
 
 Errors have fixed credential-safe `{error,message}` bodies. GitHub throttling adds numeric
 `retry_after_seconds` and a matching decimal `Retry-After` header (see below). Other notable statuses:
@@ -436,7 +450,11 @@ retryable error while GitHub remains limited. Genuine denial remains 403 with no
 
 Canonical repository id plus Contents-read probe run under BOTH service and user credential
 on every repository request; positive grant cache TTL is **zero**, stricter than 60-second
-maximum. PAT files are reread and App installation credentials refreshed independently.
+maximum. Within one request the service reuses the gate's backend authorization (an
+`AuthorizedRepository` proof) instead of running it again; the proof must name the
+expected repository id and the exact ref the service would probe, and a request whose
+locator names the repository differently from the canonical name is re-authorized by
+that name and must resolve to the same id. PAT files are reread and App installation credentials refreshed independently.
 Revoked GitHub user token causes 401 and version-fenced session invalidation; denied Contents
 permission causes 403 even with warm clone. GitHub/NATS outages fail closed. A request already
 authorized may finish while revocation races; long-lived SSE must reauthorize every 30 seconds
@@ -465,8 +483,12 @@ GitHub token rotation and NATS write form one transaction.
 identity. Use immutable-id variants for retained annotations, machine polls and SSE:
 
 - `browser_repository_id(headers, repo_id, reference) -> BrowserGrant` and
-  `browser_mutation_id(...) -> BrowserGrant`. Grant contains `actor`, canonical `repository`
-  and `expires_at`. Metadata lookup by id survives rename/transfer/old-name reuse; Contents
+  `browser_mutation_id(...) -> BrowserGrant`. Grant contains `actor`, canonical `repository`,
+  `expires_at` and optional `authorized`, the request-scoped proof of backend-side authorization
+  (absent in local mode). Pass `grant.repo_access()` to the `Service::*_with` methods; it returns
+  `RepoAccess::Proven` when a proof exists, otherwise `RepoAccess::Checked(repository.id)`.
+  id-only `Service::compare`, `file` and `verified_snapshot` still run the backend
+  authorization themselves. Metadata lookup by id survives rename/transfer/old-name reuse; Contents
   probe still required. No snapshot reconstruction is required to read saved comments.
 - `browser_repository_actor(headers, RepoName, reference)` / `browser_mutation_actor(...)`
   support name-based compare entry. Caller retaining an existing target must compare its
@@ -474,6 +496,8 @@ identity. Use immutable-id variants for retained annotations, machine polls and 
 - `machine_repository_id(headers, repo_id, reference, MachineScope)` returns distinct
   `(MachineActor, Repository)`. `machine_repository(headers, name, expected_id, reference, scope)`
   additionally supports URL lookup by name. Both verify backend Contents permission.
+  `machine_repository_lookup(headers, name, reference, scope)` returns `(MachineActor,
+  AuthorizedRepository)` for the machine url route.
 - Machine routes belong only under `api/machine/`. They authenticate exact Bearer header,
   reject browser cookies, and never call browser gates. `Read`, `Reply`, `Resolve` are only
   supported scopes. T3 uses machine principal only as bot author; never converts it to

@@ -60,11 +60,13 @@ async fn watched_same_user_viewed_key_independent_users_and_cross_replica_final_
     );
     assert!(!invalidation.contains("csrf") && !invalidation.contains("a.txt"));
     let path = format!("{}/viewed?generation={generation}", f.path());
-    assert_eq!(
-        f.json(&f.b, Method::GET, &path, f.alice_b.read(), None)
-            .await,
-        viewed
-    );
+    let mut read = f
+        .json(&f.b, Method::GET, &path, f.alice_b.read(), None)
+        .await;
+    // The GET also returns the review version it fenced against; PUT responses don't.
+    assert_eq!(read["review"]["review"]["generation"], generation);
+    read.as_object_mut().unwrap().remove("review");
+    assert_eq!(read, viewed);
     assert_eq!(
         f.json(&f.a, Method::GET, &path, f.bob.read(), None).await["viewed"]["files"],
         json!({})

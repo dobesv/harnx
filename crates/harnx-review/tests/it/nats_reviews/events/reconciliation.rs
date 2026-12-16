@@ -108,6 +108,10 @@ async fn reconcile_repeats_latest_review_and_same_user_viewed_revisions_until_cl
             None,
         )
         .await;
+    // The GET also returns the review version it fenced against; PUT responses don't.
+    assert_eq!(current["review"], saved);
+    let mut current = current;
+    current.as_object_mut().unwrap().remove("review");
     assert_eq!(current, viewed);
     let mut other_user = f.stream(&f.b, &f.bob, &comparison).await;
     assert_eq!(hint(&mut other_user, "initial").await["viewed_revision"], 0);

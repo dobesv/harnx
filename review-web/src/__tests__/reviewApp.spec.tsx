@@ -9,8 +9,15 @@ import type {
   FileContent,
   ReviewDoc,
   ReviewVersion,
+  ViewedState,
   ViewedVersion,
 } from '../types.ts';
+
+/** Viewed state for the generation a GET /viewed asks for, empty unless seeded. */
+function viewedForRequest(url: string, byGeneration: Record<string, ViewedState>): ViewedState {
+  const requested = new URL(url).searchParams.get('generation') ?? '';
+  return byGeneration[requested] ?? { generation: requested, github_user_id: 7, files: {} };
+}
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -1157,11 +1164,12 @@ describe('Review App UX & contract invariants', () => {
       },
     };
     await act(async () => {
-      resolveDelayedReviewA(jsonResponse(staleReviewA));
-      resolveDelayedViewedA(
+      resolveDelayedReviewA?.(jsonResponse(staleReviewA));
+      resolveDelayedViewedA?.(
         jsonResponse({
           revision: 2,
           viewed: { generation: genA, github_user_id: 7, files: {} },
+          review: staleReviewA,
         }),
       );
       resolveDelayedCreateA(jsonResponse(staleReviewA));
@@ -2405,7 +2413,10 @@ describe('Review App UX & contract invariants', () => {
           const reqGen = parsedUrl.searchParams.get('generation');
           if (reqGen === generation && reviewFetchPhase === 'newGen') {
             return jsonResponse(
-              { error: 'generation_mismatch', message: 'Generation rotated' },
+              {
+                error: 'review_expired',
+                message: 'review generation expired; retain editor text and reopen review',
+              },
               410,
             );
           }
@@ -2413,6 +2424,7 @@ describe('Review App UX & contract invariants', () => {
             return jsonResponse({
               revision: 0,
               viewed: { generation, github_user_id: 7, files: {} },
+              review: staleOlderReview,
             });
           }
           return jsonResponse({
@@ -2432,6 +2444,7 @@ describe('Review App UX & contract invariants', () => {
                 },
               },
             },
+            review: nextGenReview,
           });
         }
         return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
@@ -2466,7 +2479,7 @@ describe('Review App UX & contract invariants', () => {
       expect(screen.getByText('Fresh generation feedback')).toBeInTheDocument();
     });
     expect(screen.getByLabelText('1 of 1 viewed')).toBeInTheDocument();
-    expect(screen.queryByText(/generation_mismatch/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/review_expired/i)).not.toBeInTheDocument();
   });
 
   it('serializes concurrent PUT /viewed mutations so rapid Viewed + Collapse toggles use sequential revisions', async () => {
@@ -2723,15 +2736,15 @@ describe('Review App UX & contract invariants', () => {
     expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
   });
 
-  it('skips redundant GET pairs only on matching complete reconcile/initial tuples, retries after 503, and always rereads on forced hints or reconnect/visibility', async () => {
+  it('skips redundant GET pairs only on matching complete reconcile/initial tuples, uses single viewed GET when review is present, retries after 503, and always rereads on forced hints or reconnect/visibility', async () => {
     let currentReview = makeReview(1, []);
-    let currentViewed: ViewedVersion = {
+    const currentViewed: ViewedVersion = {
       revision: 0,
       viewed: { generation, github_user_id: 7, files: {} },
     };
     let reviewGetCount = 0;
     let viewedGetCount = 0;
-    let failNextReviewGet = false;
+    let failNextViewedGet = false;
 
     vi.stubGlobal(
       'fetch',
@@ -2766,15 +2779,15 @@ describe('Review App UX & contract invariants', () => {
         }
         if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
           reviewGetCount += 1;
-          if (failNextReviewGet) {
-            failNextReviewGet = false;
-            return jsonResponse({ error: 'unavailable', message: 'NATS 503' }, 503);
-          }
           return jsonResponse(currentReview);
         }
         if (url.includes('/viewed') && method === 'GET') {
           viewedGetCount += 1;
-          return jsonResponse(currentViewed);
+          if (failNextViewedGet) {
+            failNextViewedGet = false;
+            return jsonResponse({ error: 'unavailable', message: 'NATS 503' }, 503);
+          }
+          return jsonResponse({ ...currentViewed, review: currentReview });
         }
         return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
       }),
@@ -2812,7 +2825,7 @@ describe('Review App UX & contract invariants', () => {
     expect(reviewGetCount).toBe(baselineReviewGets);
     expect(viewedGetCount).toBe(baselineViewedGets);
 
-    // 2. Incomplete / malformed reconcile tuple (missing viewed_revision) forces reread
+    // 2. Incomplete / malformed reconcile tuple (missing viewed_revision) forces single viewed GET (no getReview)
     await act(async () => {
       sse.emit('invalidate', {
         reason: 'reconcile',
@@ -2820,10 +2833,10 @@ describe('Review App UX & contract invariants', () => {
         review_revision: 1,
       });
     });
-    await waitFor(() => expect(reviewGetCount).toBe(baselineReviewGets + 1));
-    expect(viewedGetCount).toBe(baselineViewedGets + 1);
+    await waitFor(() => expect(viewedGetCount).toBe(baselineViewedGets + 1));
+    expect(reviewGetCount).toBe(baselineReviewGets);
 
-    // 3. Missed revision advertised by reconcile forces reread & applies new state, then next matching reconcile skips
+    // 3. Missed revision advertised by reconcile forces single viewed GET & applies new review+viewed state, then next matching reconcile skips
     currentReview = makeReview(2, [
       {
         id: '8'.repeat(32),
@@ -2854,8 +2867,8 @@ describe('Review App UX & contract invariants', () => {
     await waitFor(() => {
       expect(screen.getByText('Missed revision caught by reconcile')).toBeInTheDocument();
     });
-    const afterCatchupReviewGets = reviewGetCount;
     const afterCatchupViewedGets = viewedGetCount;
+    expect(reviewGetCount).toBe(baselineReviewGets);
 
     await act(async () => {
       sse.emit('invalidate', {
@@ -2865,15 +2878,19 @@ describe('Review App UX & contract invariants', () => {
         viewed_revision: 0,
       });
     });
-    expect(reviewGetCount).toBe(afterCatchupReviewGets);
+    expect(reviewGetCount).toBe(baselineReviewGets);
     expect(viewedGetCount).toBe(afterCatchupViewedGets);
 
     // 4. Forced hints ('review', 'resync') ALWAYS reread; transient 503 forces retry on next matching reconcile
-    failNextReviewGet = true;
+    failNextViewedGet = true;
     await act(async () => {
       sse.emit('invalidate', { reason: 'review' });
     });
-    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 1));
+    await waitFor(() => expect(viewedGetCount).toBe(afterCatchupViewedGets + 1));
+    // The failed viewed read still checks the review for a successor generation. The
+    // generation is unchanged, so the 503 surfaces and the refetch counts as failed.
+    await waitFor(() => expect(reviewGetCount).toBe(baselineReviewGets + 1));
+    const afterFailureReviewGets = reviewGetCount;
 
     // Next reconcile has the same tuple (2, 0) but MUST NOT skip because prior refetch failed with 503
     currentReview = makeReview(2, [
@@ -2887,13 +2904,15 @@ describe('Review App UX & contract invariants', () => {
         viewed_revision: 0,
       });
     });
-    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 2));
+    await waitFor(() => expect(viewedGetCount).toBe(afterCatchupViewedGets + 2));
+    expect(reviewGetCount).toBe(afterFailureReviewGets);
 
-    // Forced resync + tab visibility resume also always reread
+    // Forced resync + tab visibility resume also always reread via single viewed GET
     await act(async () => {
       sse.emit('invalidate', { reason: 'resync' });
     });
-    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 3));
+    await waitFor(() => expect(viewedGetCount).toBe(afterCatchupViewedGets + 3));
+    expect(reviewGetCount).toBe(afterFailureReviewGets);
 
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
@@ -2902,7 +2921,8 @@ describe('Review App UX & contract invariants', () => {
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 4));
+    await waitFor(() => expect(viewedGetCount).toBe(afterCatchupViewedGets + 4));
+    expect(reviewGetCount).toBe(afterFailureReviewGets);
 
     // SSE onerror triggers reconnect & unconditional refetch once backoff fires
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -2913,7 +2933,8 @@ describe('Review App UX & contract invariants', () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1100);
       });
-      await waitFor(() => expect(reviewGetCount).toBe(afterCatchupReviewGets + 5));
+      await waitFor(() => expect(viewedGetCount).toBe(afterCatchupViewedGets + 5));
+      expect(reviewGetCount).toBe(afterFailureReviewGets);
       expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2);
     } finally {
       vi.useRealTimers();
@@ -3442,4 +3463,469 @@ describe('Review App UX & contract invariants', () => {
     await waitFor(() => expect(patchVersions).toEqual([1, 2]));
     expect(await screen.findByText('Offline v1 draft')).toBeInTheDocument();
   });
+
+  it('falls back to getReview during reconcile refetch when viewed response omits review', async () => {
+    let currentReview = makeReview(1, []);
+    let reviewGetCount = 0;
+    let viewedGetCount = 0;
+    const viewedByGeneration: Record<string, ViewedState> = {};
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-fallback',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(currentReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          return jsonResponse(currentReview);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          // Legacy server shape without `review` field
+          return jsonResponse({
+            revision: 0,
+            viewed: viewedForRequest(url, viewedByGeneration),
+          } satisfies ViewedVersion);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText('@alice');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    await waitFor(() => expect(viewedGetCount).toBe(1));
+    expect(reviewGetCount).toBe(0);
+
+    currentReview = makeReview(2, [
+      {
+        id: 'a'.repeat(32),
+        author: { kind: 'github', github_user_id: 8, login: 'bob' },
+        content_version: 1,
+        version: 1,
+        body: 'Fallback getReview comment',
+        anchor: {
+          snapshot: makeComparison(currentReview).snapshot,
+          file: makeComparison(currentReview).files[0],
+          quote: null,
+          url: 'http://localhost/review/owner/repo/compare/a...b',
+        },
+        replies: [],
+        completed: false,
+        created_at: '2026-12-11T00:02:00Z',
+        updated_at: '2026-12-11T00:02:00Z',
+      },
+    ]);
+
+    const sse = MockEventSource.instances[0];
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Fallback getReview comment')).toBeInTheDocument();
+    });
+    expect(viewedGetCount).toBe(2);
+    expect(reviewGetCount).toBe(1);
+
+    // Also cover the generation-change sub-branch when legacy getViewed omits `review`.
+    const nextGen = 'h'.repeat(32);
+    const rotatedComment = {
+      id: 'b'.repeat(32),
+      author: { kind: 'github' as const, github_user_id: 8, login: 'bob' },
+      content_version: 1,
+      version: 1,
+      body: 'Generation-rotated fallback comment',
+      anchor: {
+        snapshot: makeComparison(currentReview).snapshot,
+        file: makeComparison(currentReview).files[0],
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:03:00Z',
+      updated_at: '2026-12-11T00:03:00Z',
+    };
+    currentReview = {
+      ...makeReview(1, [rotatedComment]),
+      review: {
+        ...makeReview(1, []).review,
+        generation: nextGen,
+        comments: [rotatedComment],
+      },
+    };
+
+    // The successor generation has its own viewed state; the client must read and apply it.
+    const rotatedFile = makeComparison(currentReview).files[0];
+    const rotatedSnapshot = makeComparison(currentReview).snapshot;
+    viewedByGeneration[nextGen] = {
+      generation: nextGen,
+      github_user_id: 7,
+      files: {
+        k1: {
+          base_sha: rotatedSnapshot.base_sha,
+          merge_base_sha: rotatedSnapshot.merge_base_sha,
+          path: rotatedFile.new_path ?? rotatedFile.old_path ?? '',
+          old_id: rotatedFile.old_id,
+          new_id: rotatedFile.new_id,
+          viewed: true,
+          collapsed: false,
+        },
+      },
+    };
+    expect(screen.getByRole('checkbox', { name: 'Viewed' })).not.toBeChecked();
+
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation: nextGen,
+        review_revision: 1,
+        viewed_revision: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Generation-rotated fallback comment')).toBeInTheDocument();
+    });
+    expect(viewedGetCount).toBe(4);
+    expect(reviewGetCount).toBe(2);
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: 'Viewed' })).toBeChecked(),
+    );
+  });
+
+  it('enters cooldown on viewed 429 during reconcile refetch without issuing a fallback getReview', async () => {
+    const initialReview = makeReview(1, []);
+    let reviewGetCount = 0;
+    let viewedGetCount = 0;
+    let throttleNextViewedGet = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-429-refetch',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(initialReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(initialReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          return jsonResponse(initialReview);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          if (throttleNextViewedGet) {
+            return new Response(
+              JSON.stringify({
+                error: 'github_rate_limited',
+                message: 'Rate limited during viewed reconcile',
+                retry_after_seconds: 12,
+              }),
+              {
+                status: 429,
+                headers: {
+                  'content-type': 'application/json',
+                  'Retry-After': '12',
+                },
+              },
+            );
+          }
+          return jsonResponse({
+            revision: 0,
+            viewed: { generation, github_user_id: 7, files: {} },
+            review: initialReview,
+          } satisfies ViewedVersion);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText('@alice');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    await waitFor(() => expect(viewedGetCount).toBe(1));
+    expect(reviewGetCount).toBe(0);
+
+    throttleNextViewedGet = true;
+    const sse = MockEventSource.instances[0];
+    await act(async () => {
+      sse.emit('invalidate', {
+        reason: 'reconcile',
+        generation,
+        review_revision: 2,
+        viewed_revision: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Rate limited during viewed reconcile/i)).toBeInTheDocument();
+    });
+    expect(viewedGetCount).toBe(2);
+    expect(reviewGetCount).toBe(0);
+  });
+
+  it('still discovers a successor generation when the old generation viewed read fails transiently', async () => {
+    const nextGen = 'h'.repeat(32);
+    let currentReview = makeReview(1, []);
+    let reviewGetCount = 0;
+    let viewedGetCount = 0;
+    const viewedByGeneration: Record<string, ViewedState> = {};
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: true,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-viewed-503',
+            expires_at: '2026-12-18T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(currentReview));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: makeComparison(currentReview).files[0],
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          reviewGetCount += 1;
+          return jsonResponse(currentReview);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          const viewed = viewedForRequest(url, viewedByGeneration);
+          // After load, the old generation's viewed read keeps failing with a 503.
+          if (viewedGetCount > 1 && viewed.generation === generation) {
+            return jsonResponse({ error: 'unavailable', message: 'Viewed store unavailable' }, 503);
+          }
+          return jsonResponse({ revision: 0, viewed } satisfies ViewedVersion);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    render(<App />);
+    await screen.findByText('@alice');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+    await waitFor(() => expect(viewedGetCount).toBe(1));
+
+    const rotatedComment = {
+      id: 'c'.repeat(32),
+      author: { kind: 'github' as const, github_user_id: 8, login: 'bob' },
+      content_version: 1,
+      version: 1,
+      body: 'Successor generation comment',
+      anchor: {
+        snapshot: makeComparison(currentReview).snapshot,
+        file: makeComparison(currentReview).files[0],
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:03:00Z',
+      updated_at: '2026-12-11T00:03:00Z',
+    };
+    currentReview = {
+      ...makeReview(1, [rotatedComment]),
+      review: {
+        ...makeReview(1, []).review,
+        generation: nextGen,
+        comments: [rotatedComment],
+      },
+    };
+    const file = makeComparison(currentReview).files[0];
+    const snapshot = makeComparison(currentReview).snapshot;
+    viewedByGeneration[nextGen] = {
+      generation: nextGen,
+      github_user_id: 7,
+      files: {
+        k1: {
+          base_sha: snapshot.base_sha,
+          merge_base_sha: snapshot.merge_base_sha,
+          path: file.new_path ?? file.old_path ?? '',
+          old_id: file.old_id,
+          new_id: file.new_id,
+          viewed: true,
+          collapsed: false,
+        },
+      },
+    };
+
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'reconcile',
+        generation: nextGen,
+        review_revision: 1,
+        viewed_revision: 0,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Successor generation comment')).toBeInTheDocument();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('checkbox', { name: 'Viewed' })).toBeChecked(),
+    );
+    // Old-generation viewed (503), review, then the successor's viewed state.
+    expect(viewedGetCount).toBe(3);
+    expect(reviewGetCount).toBe(1);
+    expect(screen.queryByText(/Viewed store unavailable/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { status: 401, code: 'unauthenticated' },
+    { status: 403, code: 'repository_forbidden' },
+    { status: 404, code: 'ref_unavailable' },
+  ])(
+    'stops reconcile on viewed $status $code without a fallback getReview',
+    async ({ status, code }) => {
+      const initialReview = makeReview(1, []);
+      let reviewGetCount = 0;
+      let viewedGetCount = 0;
+      let failNextViewedGet = false;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.endsWith('/review/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/review/',
+              api_base: 'http://localhost/review/api/',
+              auth_required: true,
+            });
+          }
+          if (url.endsWith('/review/api/auth/session')) {
+            return jsonResponse({
+              actor: { github_user_id: 7, login: 'alice' },
+              csrf_token: 'csrf-terminal-viewed',
+              expires_at: '2026-12-18T00:00:00Z',
+            });
+          }
+          if (url.includes('/review/api/compare')) {
+            return jsonResponse(makeComparison(initialReview));
+          }
+          if (url.endsWith('/review/api/file')) {
+            return jsonResponse({
+              file: makeComparison(initialReview).files[0],
+              old_content: 'a\n',
+              new_content: 'b\n',
+              patch: null,
+              placeholder: null,
+            } satisfies FileContent);
+          }
+          if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+            reviewGetCount += 1;
+            return jsonResponse(initialReview);
+          }
+          if (url.includes('/viewed') && method === 'GET') {
+            viewedGetCount += 1;
+            if (failNextViewedGet) {
+              failNextViewedGet = false;
+              return jsonResponse({ error: code, message: `Viewed read ${status}` }, status);
+            }
+            return jsonResponse({
+              revision: 0,
+              viewed: { generation, github_user_id: 7, files: {} },
+              review: initialReview,
+            } satisfies ViewedVersion);
+          }
+          return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+        }),
+      );
+
+      render(<App />);
+      await screen.findByText('@alice');
+      await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+      await waitFor(() => expect(viewedGetCount).toBe(1));
+
+      failNextViewedGet = true;
+      await act(async () => {
+        MockEventSource.instances[0].emit('invalidate', {
+          reason: 'reconcile',
+          generation,
+          review_revision: 2,
+          viewed_revision: 0,
+        });
+      });
+      await waitFor(() => expect(viewedGetCount).toBe(2));
+      // Give a fallback review read the chance to be issued before asserting it wasn't.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(reviewGetCount).toBe(0);
+    },
+  );
 });
