@@ -2,17 +2,30 @@
 
 use process_wrap::tokio::ChildWrapper;
 
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+use job::Wrapped;
+#[cfg(not(windows))]
+type Wrapped = Box<dyn ChildWrapper>;
+
 /// A running git command. Plain commands die with their process group when dropped.
 /// Supervised commands get SIGTERM instead, so the supervisor ends git's whole group and
 /// exits only once it's gone; killing the supervisor itself would orphan git unbounded.
 // Windows never constructs the Unix supervisor variant; keep its launch/ownership path unchanged.
 #[cfg_attr(windows, allow(clippy::large_enum_variant))]
 pub(super) enum Running {
-    Wrapped(Box<dyn ChildWrapper>),
+    Wrapped(Wrapped),
     Supervised(tokio::process::Child),
 }
 
 impl Running {
+    pub(super) fn wrapped(child: Box<dyn ChildWrapper>) -> Self {
+        #[cfg(windows)]
+        let child = child.into();
+        Self::Wrapped(child)
+    }
+
     // qual:allow(srp, nms) reason: "takes the pipe out of the child, which needs the mutable borrow"
     pub(super) fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
         match self {
@@ -42,8 +55,7 @@ impl Running {
                 {
                     // Reap the leader before killing stragglers, preserving its exit status.
                     let status = child.inner_mut().wait().await?;
-                    let _ = child.start_kill();
-                    child.wait().await?;
+                    child.stop().await?;
                     Ok(status)
                 }
                 #[cfg(not(windows))]
@@ -54,7 +66,7 @@ impl Running {
     }
     // qual:allow(srp, nms) reason: "stopping reaps the supervisor, which needs the mutable borrow"
     /// End git's group/job and wait for its helpers before releasing cache write locks.
-    pub(super) async fn stop(&mut self) {
+    pub(super) async fn stop(&mut self) -> std::io::Result<()> {
         match self {
             Self::Supervised(child) => {
                 if let Some(pid) = child.id() {
@@ -66,13 +78,13 @@ impl Running {
                 #[cfg(windows)]
                 {
                     // The leader may already be reaped while helpers still hold the job open.
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    child.stop().await?;
                 }
                 #[cfg(not(windows))]
                 let _ = child;
             }
         }
+        Ok(())
     }
 }
 

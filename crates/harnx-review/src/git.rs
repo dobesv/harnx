@@ -147,7 +147,7 @@ impl Git {
         self.metrics.commands.fetch_add(1, Ordering::Relaxed);
         let mut child = match supervised {
             Some(held) => Running::Supervised(supervised::spawn(command, held.locks)?),
-            None => Running::Wrapped(command::spawn_git(command)?),
+            None => Running::wrapped(command::spawn_git(command)?),
         };
         let deadline = held.map_or(self.limits.git_timeout, |held| {
             if supervised.is_some() {
@@ -177,7 +177,8 @@ impl Git {
             .await
             .unwrap_or_else(|_| Err(git_timeout()));
         if !result.as_ref().is_ok_and(|output| output.success) {
-            child.stop().await;
+            let stopped = child.stop().await.map_err(|_| Error::internal());
+            result = stopped.and(result);
         }
         if supervised.is_some()
             && result

@@ -42,7 +42,11 @@ tokio = { workspace = true, features = ["fs", "net", "sync"] }
 tokio-util.workspace = true
 url = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 nkeys.workspace = true
 harnx-test-bins = { path = "../harnx-test-bins" }
 http-body-util.workspace = true
