@@ -1,8 +1,8 @@
 # Deploying harnx-review
 
-[Documentation](../README.md) · [Deploy Harnx on Kubernetes](../kubernetes-deployment.md) · [harnx-review README](../../crates/harnx-review/README.md) · [Review client](../../packages/pantheon/REVIEW-CLIENT.md)
+[Documentation](../README.md) · [Deploy Harnx on Kubernetes](../kubernetes-deployment.md) · [harnx-review README](../../crates/harnx-review/README.md)
 
-Deploy the standalone GitHub diff-review service (`harnx-review`), its browser UI (`review-web-assets`), independent NATS JetStream storage, private prefix-preserving ingress, and scoped agent client configuration.
+Deploy the standalone GitHub diff-review service (`harnx-review`), its browser UI (`review-web-assets`), independent NATS JetStream storage, private prefix-preserving ingress, and the `reviews` agent toolset.
 
 ## Architecture and trust boundaries
 
@@ -313,37 +313,6 @@ To roll back safely (in hosted deployments or local mode):
 1. Stop all new-version `harnx-review` processes and **drain all writers**—wait for every `git` child and, on Unix, every supervisor child to finish or exit cleanly before downgrading. Windows uses kill-on-drop and a Windows Job Object, not a Unix supervisor with inherited locks.
 2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, or a new `--local-cache-base` in local mode, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
 3. Expect cold clones on the fresh root. Old pinned commits whose objects are no longer reachable from GitHub refs (after force-pushes or Git garbage collection) may be unrecoverable (`410 snapshot_unavailable`) on the cold root, though saved NATS annotations remain readable.
-
-## Agent client and cloud workflow
-
-Agents do not use browser cookies, edge OAuth redirects, or `harnx-proxy-auth`. Configure the machine client with client mTLS plus a scoped machine bearer mounted read-only inside the agent environment (see [Pushed-commit review client](../../packages/pantheon/REVIEW-CLIENT.md) for the complete protocol and flags):
-
-```text
-/opt/harnx-review-client/wait-for-pr-stable.sh
-/opt/harnx-review-client/wait-review-channel.sh
-/opt/harnx-review-client/harnx-review-client.py
-/run/secrets/harnx-review/{token,client.pem,client.key,ca.pem}
-```
-
-- **Permissions and isolation:** Keep private key and bearer `token` files at mode `0400` or `0600`, readable only by the client UID. Mount only the machine bearer and mTLS client materials—never mount the service's GitHub PAT/App key, OAuth client secret, or NATS keyring into agent containers. These `/opt/harnx-review-client/` and `/run/secrets/harnx-review/` paths are deployment prerequisites that operators must install or mount; existing base sandbox images do not include them automatically.
-- **Environment variables:** Export `HARNX_REVIEW_BASE_URL` (e.g. `https://reviews.internal/review/`), `HARNX_REVIEW_TOKEN_FILE=/run/secrets/harnx-review/token` (or tool-scoped injected `HARNX_REVIEW_TOKEN`), `HARNX_REVIEW_CLIENT_CERT`, `HARNX_REVIEW_CLIENT_KEY`, `HARNX_REVIEW_CA_CERT`, and optional `HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS` (default `15`, range `>0..=180`, connect budget `<=10 s`). Shipped YAML templates inherit these names through top-level `env_passthrough` only for those tools, in both sandbox modes; `sandbox.env` alone is sandbox-only. Keep explicit sandbox read grants for scripts/secrets. Do not add reusable tokens to a generic server's global `--env` flags or `.env.bash`: those affect every ordinary shell call. The cloud built-in executable route instead needs per-call file-path/configuration bindings or a dedicated client-only environment; see the client guide for its separate GitHub authentication prerequisite and same-UID/filesystem isolation limits.
-- **Built-in cloud `bash_exec` waiter recipe:**
-
-  ```sh
-  /opt/harnx-review-client/wait-for-pr-stable.sh \
-    --max-wait-seconds 300 \
-    --repo owner/repo \
-    --branch feature/name \
-    --expected-sha "$pushed_sha" \
-    --review-base-url "$HARNX_REVIEW_BASE_URL"
-  ```
-
-  Set outer `timeout_secs` above `300` with `on_overflow: head_tail` and enough output budget to capture the full JSON result.
-- **Deadlines, retries, output caps, and cancellation limits:**
-  - Channel transport failures use **three consecutive attempts** (spaced by the normal 60-second poll interval) before returning exit `1` with `review_channel_unavailable` and the last known GitHub state.
-  - Exceeding `--max-wait-seconds` terminates any held HTTP or `gh` process groups and emits `PR_PENDING reason=max_wait_exceeded state=pending` with exit `2`.
-  - Helper wire and rendered JSON outputs are independently capped at 64 KiB (`review_output_too_large` + permalink, exit `1`).
-  - Built-in cloud `bash_exec` ignores incoming user messages and renders plain text without JSONL progress; cancel via invocation cancellation or `bash_spawn` + `bash_terminate`. (Pantheon's YAML `wait_for_pr_stable` tool retains `on_user_message: terminate` and JSONL progress.)
 
 ## Local mode (single-user tool server)
 
@@ -677,4 +646,3 @@ What this isolated recipe verifies and what it leaves out:
 
 - **Verified by the recipe:** Two `harnx-review` replicas connecting to shared NATS JetStream buckets with consistent `--public-base`, `--review-retention-seconds`, and `keyring_file`; fail-closed `401` responses on anonymous session and machine routes; OAuth redirect generation with `Path=/review/`; and prefixed static shell rendering with `<base href="http://127.0.0.1:18086/review/">`.
 - **Not verified by the recipe:** Live GitHub OAuth token exchange, live GitHub API/Git transport, private reverse-proxy TLS/mTLS termination, browser interactions, or live production rollout. For mocked end-to-end OAuth, Git smart-HTTP, and two-replica Playwright coverage, see `crates/harnx-review/tests/it/nats_auth/process.rs::configured_standalone_process_starts_with_nats_and_never_serves_anonymous_repo_data` and `crates/harnx-review/tests/packaged_smoke_fixture.rs`.
-- **Sandboxed client mount checks:** In capability-restricted test sandboxes, Pantheon namespace/secret-permission, scoped waiter authentication, and exact cloud-mount cases (`packages/pantheon/scripts/test_review_tool_routes.py`, class `Routes`: `test_actual_yaml_sandbox_env_and_secret_read_permissions`, `test_sandbox_waiter_scoped_github_and_machine_auth`, and `test_builtin_exec_exact_cloud_mount_paths`) skip and remain pending capable-host verification. Launcher environment/argv inspection without namespace enforcement is separate evidence, not proof of confinement.

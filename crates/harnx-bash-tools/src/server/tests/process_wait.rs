@@ -831,7 +831,7 @@ fn process_is_gone(pid: i32) -> bool {
     result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-async fn wait_until_gone(pid: i32) -> bool {
+pub(super) async fn wait_until_gone(pid: i32) -> bool {
     for _ in 0..100 {
         if process_is_gone(pid) {
             return true;

@@ -7,6 +7,9 @@ mod capture_privacy;
 mod credential_env;
 #[cfg(test)]
 #[cfg(unix)]
+mod held_waiter;
+#[cfg(test)]
+#[cfg(unix)]
 mod helper_boundary;
 #[cfg(test)]
 #[cfg(unix)]
@@ -18,9 +21,6 @@ mod long_lines;
 mod new_message;
 mod process_eviction;
 mod process_wait;
-#[cfg(test)]
-#[cfg(unix)]
-mod review_waiter;
 #[cfg(unix)]
 mod template_new_message;
 #[cfg(unix)]

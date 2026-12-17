@@ -1,113 +1,62 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+//! The PR waiter must not outlive a new message (as a template) or its overall deadline
+//! (as a plain executable), even while a `gh` request is still in flight.
+
+use super::process_wait::wait_until_gone;
 use super::*;
 use crate::server::protocol_reader::test_support::Recorder;
 use crate::test_support::EnvVar;
 use harnx_toolset::{ToolInvocation, ToolInvocationContext, ToolProgressHandle, Toolset};
 use std::os::unix::fs::PermissionsExt;
-use tokio::io::AsyncReadExt;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-struct HeldReview {
-    url: String,
-    received: Arc<Notify>,
-    closed: Arc<Notify>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl HeldReview {
-    async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("review listener");
-        let url = format!("http://{}/review/", listener.local_addr().unwrap());
-        let received = Arc::new(Notify::new());
-        let closed = Arc::new(Notify::new());
-        let incoming = received.clone();
-        let eof = closed.clone();
-        let task = tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.expect("review connection");
-            let mut data = Vec::new();
-            let mut chunk = [0; 8192];
-            loop {
-                let count = connection.read(&mut chunk).await.expect("request bytes");
-                if count == 0 {
-                    break;
-                }
-                data.extend_from_slice(&chunk[..count]);
-                if data.windows(4).any(|window| window == b"\r\n\r\n") {
-                    incoming.notify_one();
-                }
-                // Hold the actual connection open without sending HTTP headers.
-            }
-            eof.notify_one();
-        });
-        Self {
-            url,
-            received,
-            closed,
-            task,
-        }
-    }
-}
-
-impl Drop for HeldReview {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
+/// A waiter install whose `gh` records its pid and then hangs, like a held GitHub request.
 struct WaiterInstall {
     root: tempfile::TempDir,
     package: PathBuf,
-    client: PathBuf,
+    scripts: PathBuf,
+    gh_pid: PathBuf,
     overrides: Vec<(String, String)>,
 }
 
 impl WaiterInstall {
-    fn new(url: &str) -> Self {
+    fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let package = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/pantheon")
             .canonicalize()
             .unwrap();
-        let client = root.path().join("opt/harnx-review-client");
-        let secrets = root.path().join("run/secrets/harnx-review");
-        std::fs::create_dir_all(&client).unwrap();
-        std::fs::create_dir_all(&secrets).unwrap();
-        for name in [
-            "wait-for-pr-stable.sh",
-            "wait-review-channel.sh",
-            "harnx-review-client.py",
-        ] {
-            let destination = client.join(name);
+        let scripts = root.path().join("opt/waiter");
+        std::fs::create_dir_all(&scripts).unwrap();
+        for name in ["wait-for-pr-stable.sh", "wait-deadline.py"] {
+            let destination = scripts.join(name);
             std::fs::copy(package.join("scripts").join(name), &destination).unwrap();
             std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let gh = client.join("gh");
-        std::fs::write(&gh, "#!/bin/sh\nexit 91\n").unwrap();
+        let gh_pid = root.path().join("gh.pid");
+        let gh = scripts.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 600\n",
+                shell_words::quote(&gh_pid.display().to_string())
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let token = secrets.join("token");
-        std::fs::write(&token, "fixture-native-machine-token").unwrap();
         let overrides = vec![
             ("HARNX_PACKAGE_DIR".into(), package.display().to_string()),
-            ("HARNX_REVIEW_BASE_URL".into(), url.into()),
-            (
-                "HARNX_REVIEW_TOKEN_FILE".into(),
-                token.display().to_string(),
-            ),
             (
                 "PATH".into(),
-                format!("{}:{}", client.display(), std::env::var("PATH").unwrap()),
+                format!("{}:{}", scripts.display(), std::env::var("PATH").unwrap()),
             ),
         ];
         Self {
             root,
             package,
-            client,
+            scripts,
+            gh_pid,
             overrides,
         }
     }
@@ -125,6 +74,29 @@ impl WaiterInstall {
         };
         crate::BashToolset::new(config, templates).await.unwrap()
     }
+
+    /// Waits for the fake `gh` to start and returns its pid.
+    async fn held_request(&self) -> i32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(&self.gh_pid).await {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("waiter never called gh")
+    }
+}
+
+async fn gone(pid: i32) {
+    assert!(
+        wait_until_gone(pid).await,
+        "held gh request outlived the waiter"
+    );
 }
 
 fn call(tool: &str, args: Value, context: ToolInvocationContext) -> ToolInvocation {
@@ -136,19 +108,12 @@ fn call(tool: &str, args: Value, context: ToolInvocationContext) -> ToolInvocati
     }
 }
 
-async fn observed(signal: &Notify) {
-    tokio::time::timeout(Duration::from_secs(10), signal.notified())
-        .await
-        .expect("held connection barrier");
-}
-
 #[tokio::test]
-async fn shipped_waiter_new_message_terminates_held_review_request_and_progress() {
+async fn shipped_waiter_new_message_terminates_held_request_and_progress() {
     harnx_core::require_nextest();
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/pantheon");
     let _package_env = EnvVar::set("HARNX_PACKAGE_DIR", package.to_str().unwrap());
-    let http = HeldReview::start().await;
-    let fixture = WaiterInstall::new(&http.url);
+    let fixture = WaiterInstall::new();
     let toolset = fixture.toolset(true).await;
     let recorder = Arc::new(Recorder::default());
     let message = CancellationToken::new();
@@ -161,7 +126,7 @@ async fn shipped_waiter_new_message_terminates_held_review_request_and_progress(
         let result = toolset
             .invoke_with_context(call(
                 "wait_for_pr_stable",
-                json!({"repo":"owner/repo", "branch":"feature/name", "expected_sha":SHA,
+                json!({"repo":"owner/repo", "branch":"feature/name",
                     "max_wait_seconds":300, "timeout_secs":30}),
                 context,
             ))
@@ -170,18 +135,17 @@ async fn shipped_waiter_new_message_terminates_held_review_request_and_progress(
         toolset.cleanup_log_dir().await.unwrap();
         result
     });
-    observed(&http.received).await;
+    let pid = fixture.held_request().await;
     message.cancel();
     let result = tokio::time::timeout(Duration::from_secs(5), task)
         .await
-        .expect("template interruption must not wait for cloud deadline")
+        .expect("template interruption must not wait for the overall deadline")
         .unwrap();
-    observed(&http.closed).await;
+    gone(pid).await;
     let text = result["content"][0]["text"].as_str().unwrap();
     assert_eq!(extract_field(text, "status"), "interrupted", "{text}");
     assert_eq!(extract_field(text, "stopped_by"), "new_message", "{text}");
     assert!(!text.contains("PR_STABLE"), "{text}");
-    assert!(!text.contains("fixture-native-machine-token"), "{text}");
     assert!(recorder.patches().iter().any(|patch| patch
         .markdown
         .as_deref()
@@ -189,18 +153,17 @@ async fn shipped_waiter_new_message_terminates_held_review_request_and_progress(
 }
 
 #[tokio::test]
-async fn native_builtin_installed_waiter_bounds_held_request_and_ignores_new_message() {
-    let http = HeldReview::start().await;
-    let fixture = WaiterInstall::new(&http.url);
+async fn builtin_exec_waiter_bounds_held_request_and_ignores_new_message() {
+    let fixture = WaiterInstall::new();
     let toolset = fixture.toolset(false).await;
     let message = CancellationToken::new();
     message.cancel();
     let recorder = Arc::new(Recorder::default());
     let command = format!(
-        "{} --max-wait-seconds 1 --repo owner/repo --branch feature/name --expected-sha {SHA}",
+        "{} --max-wait-seconds 1 --repo owner/repo --branch feature/name",
         shell_words::quote(
             &fixture
-                .client
+                .scripts
                 .join("wait-for-pr-stable.sh")
                 .display()
                 .to_string()
@@ -221,10 +184,10 @@ async fn native_builtin_installed_waiter_bounds_held_request_and_ignores_new_mes
         )),
     )
     .await
-    .expect("overall deadline includes in-flight request")
+    .expect("overall deadline includes the in-flight request")
     .unwrap();
-    observed(&http.received).await;
-    observed(&http.closed).await;
+    let pid = fixture.held_request().await;
+    gone(pid).await;
     let text = result["content"][0]["text"].as_str().unwrap();
     assert_eq!(extract_field(text, "exit_code"), "2", "{text}");
     assert!(text.contains("PR_PENDING"), "{text}");
