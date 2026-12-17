@@ -64,16 +64,11 @@ async fn saved_recovery_outputs(
         .into_iter()
         .filter_map(|state| match state {
             CallRecovery::Completed(result) => {
-                let switch_agent = crate::handoff_result::effective_switch(&result);
-                Some(harnx_core::session::ToolOutput {
-                    id: result.call.id,
-                    name: result.call.name,
-                    output: result.output,
-                    markdown: result.markdown,
-                    content: result.content,
-                    user_surfaces: result.user_surfaces,
-                    switch_agent,
-                })
+                // The public projection the checkpoint logged, so the
+                // recovered row keeps the call's coalesce key too.
+                let mut output = crate::interaction_checkpoint::public_output(&result);
+                output.switch_agent = crate::handoff_result::effective_switch(&result);
+                Some(output)
             }
             _ => None,
         })

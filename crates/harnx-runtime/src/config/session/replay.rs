@@ -52,6 +52,7 @@ pub(crate) fn interrupted_tool_outputs(
             content: Vec::new(),
             user_surfaces: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         })
         .collect()
 }
@@ -365,6 +366,7 @@ fn assemble_synthetic_tool_message(pending: PendingToolCalls, error: &str) -> Me
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
     // Fabricate one lost-response per call, matched by id/position.
     let results: Vec<_> = calls
@@ -442,6 +444,7 @@ fn assemble_tool_message(
                     switch_agent: out.switch_agent,
                     execution_context: None,
                     agent_compact: None,
+                    coalesce_key: out.coalesce_key,
                 },
                 None => ToolResult::new(
                     call,

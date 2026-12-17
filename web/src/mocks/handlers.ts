@@ -19,6 +19,7 @@ import {
   getSpecialSnapshot,
   getSpecialSnapshotReasoning,
 } from './thinkingFixtures';
+import { getToolCoalesceSnapshot, getToolCoalesceKeys } from './toolCoalesceFixtures';
 
 const SUB_AGENT_SESSION_ID = 'child-session-0001';
 const activeSessions = new Set<string>();
@@ -99,7 +100,7 @@ const HANDOFF_TARGET_SNAPSHOT = [
 ];
 
 function buildSnapshot(session: string) {
-  const special = getSpecialSnapshot(session);
+  const special = getSpecialSnapshot(session) ?? getToolCoalesceSnapshot(session);
   if (special) return special;
   if (session === 'handoff-target') return HANDOFF_TARGET_SNAPSHOT;
   if (session === SUB_AGENT_SESSION_ID) {
@@ -172,6 +173,7 @@ function emitSnapshot(
   threadId: string,
   runId: string,
   includeHistoryReasoning: boolean,
+  includeToolCoalesce: boolean,
 ) {
   controller.enqueue(encodeSseEvent({
     type: 'CUSTOM',
@@ -191,6 +193,16 @@ function emitSnapshot(
       runId,
       name: 'history_reasoning',
       value: buildSnapshotReasoning(session),
+    }));
+  }
+  if (includeToolCoalesce) {
+    // Like the server, the companion follows every snapshot, even when empty.
+    controller.enqueue(encodeSseEvent({
+      type: 'CUSTOM',
+      threadId,
+      runId,
+      name: 'history_tool_coalesce',
+      value: getToolCoalesceKeys(session),
     }));
   }
   const states = controlStates.get(session) || [];
@@ -432,10 +444,12 @@ function createAgUiStream({
   session,
   body,
   includeHistoryReasoning,
+  includeToolCoalesce = false,
 }: {
   session: string;
   body: any;
   includeHistoryReasoning: boolean;
+  includeToolCoalesce?: boolean;
 }) {
   const threadId = body?.threadId ?? `thread-${session}`;
   const runId = body?.runId ?? 'r-1';
@@ -515,7 +529,7 @@ function createAgUiStream({
         // RUN_STARTED -> MESSAGES_SNAPSHOT -> RUN_FINISHED). A prompted run below
         // is a pure delta and must NOT emit MESSAGES_SNAPSHOT — applying an empty/
         // stale snapshot mid-run would wipe the optimistic user message + reply.
-        emitSnapshot(controller, session, threadId, runId, includeHistoryReasoning);
+        emitSnapshot(controller, session, threadId, runId, includeHistoryReasoning, includeToolCoalesce);
         return;
       }
 
@@ -786,6 +800,7 @@ export const happyPathHandlers = [
       session: String(params.session),
       body,
       includeHistoryReasoning,
+      includeToolCoalesce: hasSnapshotFeature(request, 'tool-coalesce'),
     });
 
     return new HttpResponse(stream, {
@@ -838,6 +853,7 @@ export const sendFailHandlers = [
       session: String(params.session),
       body,
       includeHistoryReasoning: hasSnapshotFeature(request, 'history-reasoning'),
+      includeToolCoalesce: hasSnapshotFeature(request, 'tool-coalesce'),
     }), {
       headers: {
         'Content-Type': 'text/event-stream'

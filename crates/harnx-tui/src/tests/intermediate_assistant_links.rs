@@ -26,6 +26,7 @@ fn call(id: &str) -> AgentEvent {
         markdown: None,
         input: Value::Null,
         locations: vec![],
+        coalesce_key: None,
     })
 }
 

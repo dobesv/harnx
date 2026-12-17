@@ -244,6 +244,7 @@ mod tests {
             markdown: None,
             input: serde_json::json!({}),
             locations: vec![],
+            coalesce_key: None,
         }));
         let _ = rx.try_recv().expect("tool start");
     }

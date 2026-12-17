@@ -361,6 +361,7 @@ fn handoff_tool_declarations_for_agents(
                 });
 
             ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name,
                 description: handoff_description(&agent_name, catalog_description),

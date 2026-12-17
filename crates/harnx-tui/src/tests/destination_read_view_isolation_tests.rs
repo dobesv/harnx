@@ -332,6 +332,7 @@ async fn pick_b_reopen_a_child_after_monitor_root_moves_clears_child_stack_on_b_
             status: SubAgentStatus::Completed,
             invocation_id: Some("a-child-inv".to_string()),
             progress: None,
+            tool_call_id: None,
         },
     ];
     let a_storage_key = tui.session_activity_destination().unwrap().0;

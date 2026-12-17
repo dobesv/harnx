@@ -115,6 +115,7 @@ pub(super) fn interaction_entries() -> Vec<SessionLogEntry> {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             },
             private_snapshot: "private-result-ref".into(),
             fence_token: 4,

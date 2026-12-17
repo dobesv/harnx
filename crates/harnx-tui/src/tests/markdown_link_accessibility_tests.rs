@@ -19,6 +19,7 @@ fn started(id: &str, markdown: &str) -> AgentEvent {
         markdown: Some(markdown.into()),
         input: Value::Null,
         locations: vec![],
+        coalesce_key: None,
     })
 }
 
@@ -178,6 +179,7 @@ fn history(
     result_template: Option<String>,
 ) -> Vec<TranscriptItem> {
     let declaration = ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: "lookup".into(),
         description: String::new(),

@@ -100,6 +100,7 @@ fn round(name: &str, id: &str, args: Value, output: Value) -> [SessionLogEntry; 
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

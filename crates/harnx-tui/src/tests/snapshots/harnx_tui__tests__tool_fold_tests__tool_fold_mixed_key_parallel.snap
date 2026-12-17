@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: screen
+---
+@ pantheon/metis [ayLYlw00] wait a
+result of a
+@ pantheon/metis [ayLYlw00] wait c ×2
+result of c
+
+
+
+
+
+
+
+
+
+• Input

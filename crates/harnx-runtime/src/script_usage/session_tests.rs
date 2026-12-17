@@ -39,6 +39,7 @@ fn output(id: Option<&str>, name: &str, output: Value) -> ToolOutput {
         content: vec![],
         user_surfaces: vec![],
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

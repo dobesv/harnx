@@ -130,3 +130,72 @@ The client-side reducer (`web/src/toolUpdates.ts`) applies patch semantics match
 - Terminal status (`Completed`, `Failed`) from live updates is ignored — UI status comes from the tool result, not from patches
 
 The `ToolCallCard` component uses live fields when present: `title` overrides `toolName`, `markdown` takes precedence over `toolSummary`, `kind` maps to icons, and `locations` display as `file:line` pairs. Presentation logic (`web/src/toolCallPresentation.ts`) enforces precedence: error/action-required icons and border colors never get masked by live `kind` or `status`.
+
+### Tool call coalescing side channel
+
+Coalescing keys reach the Web client on two paths, both additive (existing
+`history_snapshot` rows and `MESSAGES_SNAPSHOT` messages keep their `role` and
+`content`):
+
+- **Live:** `CUSTOM tool_summary` `{ tool_call_id, markdown?, coalesce_key? }`
+  follows `TOOL_CALL_START` (`emit_optional_tool_summary` in
+  `harnx-serve/src/ag_ui.rs`). It is sent for key-only calls too, so the reducer
+  must not assume `markdown` is present.
+- **Snapshots:** request the `tool-coalesce` token in
+  `x-harnx-snapshot-features` (alongside `history-reasoning`). Every
+  `MESSAGES_SNAPSHOT` is then followed by `CUSTOM history_tool_coalesce`, whose
+  `value` maps tool call IDs in that snapshot to keys and replaces the previous
+  map wholesale, including `{}`. With both tokens the order is snapshot,
+  `history_reasoning`, `history_tool_coalesce`. JSON `session/get` and
+  `session/history` always include the same map as `history_tool_coalesce`.
+
+Server side: `SnapshotFeatures` and `expand_live_event` in
+`harnx-serve/src/transcript_snapshot.rs`, snapshot streaming in
+`harnx-serve/src/snapshot_source/write.rs`, remote follow batching in
+`harnx-serve/src/ag_ui_remote_follow/frames.rs`. Key semantics, snapshot/live
+precedence and the grouping rule are in
+[Tool call coalescing](../../crates/harnx-serve/docs/clients.md#tool-call-coalescing).
+
+#### Web rendering of coalesced runs
+
+The Web client folds runs at render time; transcript rows are never merged or
+rewritten, so reloads and history paging fold the same way.
+
+- `web/src/ChatProvider.tsx` sends `x-harnx-snapshot-features:
+  history-reasoning, tool-coalesce` and keeps a `ToolCoalesceKeys` state
+  (`live`, `history`, `historyResultIds`) exposed through `UsageContext`. The
+  agent records the tool result IDs of each `MESSAGES_SNAPSHOT`; when
+  `history_tool_coalesce` arrives, those IDs become the precedence fence: a
+  call whose result is in the latest snapshot uses only the history map, so an
+  absent key there means unkeyed even if a live `tool_summary` sent one. Other
+  calls use the live key, falling back to history. The companion is consumed
+  like `history_reasoning`: it isn't forwarded and doesn't flush buffered
+  messages. Keys reset on agent or session switch.
+- `web/src/toolCoalescing.ts` holds the pure logic: `lookupCoalesceKey`,
+  `foldRuns` (mirror of the Rust grouping rule; a repeated call ID is a
+  boundary; as there, only an empty key means unkeyed and keys compare
+  exactly, untrimmed) and `foldThreadToolCalls`, which walks the assistant-ui thread.
+  Non-assistant messages and visible text break a run; reasoning and
+  whitespace-only text are neutral.
+- `ThreadMessages` (`App.tsx`) computes the fold once per thread with
+  `useThreadToolFold` (`web/src/ToolFoldContext.ts`; it skips the walk when no
+  call is keyed) and holds each run's expanded state, keyed by the run's first
+  call ID so it survives the card moving to a new latest call.
+  `web/src/FoldableToolCallCard.tsx` is the tool fallback: hidden members
+  render nothing and the latest member renders `ToolCallCard` with a `×N` pill
+  (`.aui-tool-call-count`, with visually hidden "N consecutive calls" text).
+  Expanding it lists every member as its own collapsible card
+  (`.aui-tool-call-group`), each with its call and result. `ChatMessage` drops
+  a message whose parts are all hidden members or blank text; think-only text
+  keeps the message, since on servers without history reasoning it is the
+  only thinking display.
+- Sub-agent rows: a hidden member's row moves into the expanded run. Live
+  progress for one invocation reported under several waits moves its row to
+  the latest wait and that wait's message (`applyProgress` in
+  `web/src/subAgentNotes.ts`, ordered by `toolCallOrder`), even after the
+  child is done, so a run's row stays on the visible card.
+- Mock coverage: session `session-tool-coalesce` in
+  `web/src/mocks/toolCoalesceFixtures.ts` (not in the session list, so other
+  screenshots are unchanged), unit tests in `web/src/__tests__/toolCoalescing.test.ts`,
+  `ToolCoalescingRender.test.tsx` and `ChatMessageFold.test.tsx` (the real
+  `ThreadMessages` path on an external-store runtime), and `web/tests/e2e/tool-coalesce.spec.ts`.

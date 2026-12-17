@@ -40,6 +40,7 @@ pub mod terminal;
 pub mod terminal_status;
 pub mod test_utils;
 mod tool_confirmation;
+mod tool_fold;
 pub(crate) mod tool_render;
 mod tool_transcript;
 pub mod types;

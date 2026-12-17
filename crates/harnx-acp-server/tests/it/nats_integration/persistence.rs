@@ -496,6 +496,7 @@ fn load_fixture_entries() -> Vec<SessionLogEntry> {
                 content: vec![],
                 user_surfaces: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

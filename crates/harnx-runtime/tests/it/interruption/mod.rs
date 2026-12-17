@@ -93,6 +93,7 @@ fn tool_results(id: &str, output: serde_json::Value) -> Entry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     }

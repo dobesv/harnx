@@ -13,6 +13,7 @@ pub(super) struct Group {
     pub to: u64,
     pub messages: Vec<AgUiMessage>,
     pub reasoning: Option<(String, Vec<String>)>,
+    pub tool_coalesce: Vec<(String, String)>,
     pub marker: bool,
 }
 
@@ -45,6 +46,7 @@ pub(super) fn message_groups(view: &TranscriptView, base: &Session) -> Result<Ve
                 to: seq.max(end),
                 messages: projected.rows,
                 reasoning: projected.reasoning,
+                tool_coalesce: projected.tool_coalesce,
                 marker: false,
             }
         })

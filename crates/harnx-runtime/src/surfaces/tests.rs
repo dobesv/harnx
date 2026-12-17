@@ -29,6 +29,7 @@ fn results_entry(seq: u64, surfaces: Vec<Value>) -> (u64, SessionLogEntry) {
                 content: Vec::new(),
                 user_surfaces: surfaces,
                 switch_agent: None,
+                coalesce_key: None,
             }],
             handoff_selection: None,
             timestamp: None,

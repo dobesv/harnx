@@ -1,6 +1,6 @@
 //! AG-UI projection of the shared default transcript view.
 
-use crate::history_projection::{project_message, HistoryReasoning};
+use crate::history_projection::{project_message, HistoryReasoning, HistoryToolCoalesce};
 use ag_ui_core::{
     event::{BaseEvent, CustomEvent, Event},
     types::message::Message as AgUiMessage,
@@ -71,6 +71,7 @@ impl SessionCompaction {
 pub(crate) struct HistorySnapshot {
     pub messages: Vec<AgUiMessage>,
     pub reasoning: HistoryReasoning,
+    pub tool_coalesce: HistoryToolCoalesce,
     pub compaction: Option<SessionCompaction>,
 }
 
@@ -90,6 +91,7 @@ impl HistorySnapshot {
             let projected = project_message(message, ordinal);
             snapshot.messages.extend(projected.rows);
             snapshot.reasoning.extend(projected.reasoning);
+            snapshot.tool_coalesce.extend(projected.tool_coalesce);
         }
         snapshot
     }
@@ -112,13 +114,17 @@ impl HistorySnapshot {
         self
     }
 
-    /// Keep rows and reasoning in one queued event. A broadcast lag or remote
-    /// sequence fence can drop an event; it must not separate these two frames.
-    /// `SnapshotFeatures::expand_live_event` consumes the internal `raw_event`
-    /// before framing the snapshot for a subscriber.
+    /// Keep rows and their side channels in one queued event. A broadcast lag
+    /// or remote sequence fence can drop an event; it must not separate the
+    /// snapshot from its companion frames. `SnapshotFeatures::expand_live_event`
+    /// consumes the internal `raw_event` before framing the snapshot for a
+    /// subscriber.
     pub(crate) fn live_events(self) -> [Event; 2] {
         let mut snapshot = crate::ag_ui_attach::messages_snapshot(self.messages);
-        snapshot.base.raw_event = Some(json!(self.reasoning));
+        snapshot.base.raw_event = Some(json!({
+            RAW_REASONING: self.reasoning,
+            RAW_TOOL_COALESCE: self.tool_coalesce,
+        }));
         [
             compaction_event(self.compaction.as_ref()),
             Event::MessagesSnapshot(snapshot),
@@ -131,7 +137,10 @@ impl HistorySnapshot {
             crate::ag_ui_attach::snapshot_event(self.messages),
         ];
         if features.history_reasoning {
-            events.push(history_reasoning_event(json!(self.reasoning)));
+            events.push(companion_event(HISTORY_REASONING, json!(self.reasoning)));
+        }
+        if features.tool_coalesce {
+            events.push(tool_coalesce_event(&self.tool_coalesce));
         }
         events
     }
@@ -159,42 +168,69 @@ pub(crate) fn history_messages_for_snapshot(history: &[Message]) -> Vec<AgUiMess
     HistorySnapshot::from_messages(history).messages
 }
 
-const HISTORY_REASONING: &str = "history_reasoning";
+pub(crate) const HISTORY_REASONING: &str = "history_reasoning";
+pub(crate) const HISTORY_TOOL_COALESCE: &str = "history_tool_coalesce";
+const RAW_REASONING: &str = "reasoning";
+const RAW_TOOL_COALESCE: &str = "tool_coalesce";
 
-/// `x-harnx-snapshot-features: history-reasoning` opts an SSE request into a
-/// companion CUSTOM event immediately after each MESSAGES_SNAPSHOT.
+/// `x-harnx-snapshot-features` opts an SSE request into companion CUSTOM
+/// events immediately after each MESSAGES_SNAPSHOT, in this order:
+/// `history-reasoning` adds `history_reasoning`, `tool-coalesce` adds
+/// `history_tool_coalesce`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SnapshotFeatures {
     pub(crate) history_reasoning: bool,
+    pub(crate) tool_coalesce: bool,
 }
 
 impl SnapshotFeatures {
     #[cfg(test)]
     pub(crate) const WITH_HISTORY_REASONING: Self = Self {
         history_reasoning: true,
+        tool_coalesce: false,
+    };
+    #[cfg(test)]
+    pub(crate) const WITH_TOOL_COALESCE: Self = Self {
+        history_reasoning: false,
+        tool_coalesce: true,
+    };
+    #[cfg(test)]
+    pub(crate) const ALL: Self = Self {
+        history_reasoning: true,
+        tool_coalesce: true,
     };
 
     pub(crate) fn from_headers(headers: &http::HeaderMap) -> Self {
+        let tokens: Vec<&str> = headers
+            .get_all("x-harnx-snapshot-features")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .collect();
         Self {
-            history_reasoning: headers
-                .get_all("x-harnx-snapshot-features")
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','))
-                .any(|token| token.trim() == "history-reasoning"),
+            history_reasoning: tokens.contains(&"history-reasoning"),
+            tool_coalesce: tokens.contains(&"tool-coalesce"),
         }
     }
 
+    /// Whether any companion frame follows a snapshot.
+    pub(crate) fn has_companions(self) -> bool {
+        self.history_reasoning || self.tool_coalesce
+    }
+
     pub(crate) fn expand_live_event(self, mut event: Event) -> impl Iterator<Item = Event> {
-        let reasoning = match &mut event {
+        let mut raw = match &mut event {
             Event::MessagesSnapshot(snapshot) => snapshot.base.raw_event.take(),
             _ => None,
         };
-        std::iter::once(event).chain(
-            reasoning
-                .filter(|_| self.history_reasoning)
-                .map(history_reasoning_event),
-        )
+        let mut companion = |enabled: bool, field: &str, name: &str| {
+            let value = raw.as_mut()?.get_mut(field).map(Value::take);
+            enabled.then(|| companion_event(name, value.unwrap_or_else(|| json!({}))))
+        };
+        let reasoning = companion(self.history_reasoning, RAW_REASONING, HISTORY_REASONING);
+        let tool_coalesce = companion(self.tool_coalesce, RAW_TOOL_COALESCE, HISTORY_TOOL_COALESCE);
+        std::iter::once(event).chain(reasoning).chain(tool_coalesce)
     }
 }
 
@@ -209,14 +245,18 @@ pub(crate) fn compaction_event(compaction: Option<&SessionCompaction>) -> Event 
     })
 }
 
-fn history_reasoning_event(reasoning: Value) -> Event {
+pub(crate) fn tool_coalesce_event(tool_coalesce: &HistoryToolCoalesce) -> Event {
+    companion_event(HISTORY_TOOL_COALESCE, json!(tool_coalesce))
+}
+
+fn companion_event(name: &str, value: Value) -> Event {
     Event::Custom(CustomEvent {
         base: BaseEvent {
             timestamp: None,
             raw_event: None,
         },
-        name: HISTORY_REASONING.to_owned(),
-        value: reasoning,
+        name: name.to_owned(),
+        value,
     })
 }
 

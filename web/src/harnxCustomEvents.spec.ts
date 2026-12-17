@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleHarnxCustomEvent, NAVIGATION_CONTROL_EVENTS, parseHistoryReasoning, parsePendingInteraction, parseA2uiSurface, type HarnxCustomEventCallbacks } from './harnxCustomEvents';
+import { handleHarnxCustomEvent, NAVIGATION_CONTROL_EVENTS, parseHistoryReasoning, parseHistoryToolCoalesce, parsePendingInteraction, parseA2uiSurface, type HarnxCustomEventCallbacks } from './harnxCustomEvents';
 
 const callbacks = (isForeground: boolean): HarnxCustomEventCallbacks => ({
   onStatus: () => {},
@@ -640,5 +640,67 @@ describe('pending_interaction events and parsing', () => {
       handleHarnxCustomEvent('history_reasoning', ['bad'], { ...callbacks(true), onHistoryReasoning });
       expect(onHistoryReasoning).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('tool coalescing events', () => {
+  it('passes a tool_summary coalesce key alongside the markdown summary', () => {
+    const onToolSummary = vi.fn();
+    const onToolCoalesceKey = vi.fn();
+    handleHarnxCustomEvent(
+      'tool_summary',
+      { tool_call_id: 'c1', markdown: '@ agent wait', coalesce_key: 'wait:x' },
+      { ...callbacks(true), onToolSummary, onToolCoalesceKey },
+    );
+    expect(onToolSummary).toHaveBeenCalledWith('c1', '@ agent wait');
+    expect(onToolCoalesceKey).toHaveBeenCalledWith('c1', 'wait:x');
+  });
+
+  it('sets the key from a key-only tool_summary without touching the summary', () => {
+    const onToolSummary = vi.fn();
+    const onToolCoalesceKey = vi.fn();
+    handleHarnxCustomEvent(
+      'tool_summary',
+      { tool_call_id: 'c1', coalesce_key: 'wait:x' },
+      { ...callbacks(true), onToolSummary, onToolCoalesceKey },
+    );
+    expect(onToolSummary).not.toHaveBeenCalled();
+    expect(onToolCoalesceKey).toHaveBeenCalledWith('c1', 'wait:x');
+  });
+
+  it('ignores empty coalesce keys but keeps other keys verbatim, as the Rust fold does', () => {
+    const onToolCoalesceKey = vi.fn();
+    handleHarnxCustomEvent(
+      'tool_summary',
+      { tool_call_id: 'c1', markdown: 'x', coalesce_key: '' },
+      { ...callbacks(true), onToolCoalesceKey },
+    );
+    expect(onToolCoalesceKey).not.toHaveBeenCalled();
+    handleHarnxCustomEvent(
+      'tool_summary',
+      { tool_call_id: 'c2', markdown: 'x', coalesce_key: ' ' },
+      { ...callbacks(true), onToolCoalesceKey },
+    );
+    expect(onToolCoalesceKey).toHaveBeenCalledWith('c2', ' ');
+  });
+
+  it('parses history_tool_coalesce maps and drops bad entries', () => {
+    expect(parseHistoryToolCoalesce({ c1: 'k', c2: '', ' ': 'k', c3: 4, c4: ' ' })).toEqual(
+      new Map([['c1', 'k'], ['c4', ' ']]),
+    );
+    expect(parseHistoryToolCoalesce({})).toEqual(new Map());
+    expect(parseHistoryToolCoalesce(null)).toBeUndefined();
+    expect(parseHistoryToolCoalesce(['c1'])).toBeUndefined();
+  });
+
+  it('delivers history_tool_coalesce and keeps it out of assistant-ui', () => {
+    const onHistoryToolCoalesce = vi.fn();
+    handleHarnxCustomEvent(
+      'history_tool_coalesce',
+      { c1: 'k' },
+      { ...callbacks(true), onHistoryToolCoalesce },
+    );
+    expect(onHistoryToolCoalesce).toHaveBeenCalledWith(new Map([['c1', 'k']]));
+    expect(NAVIGATION_CONTROL_EVENTS).toContain('history_tool_coalesce');
   });
 });

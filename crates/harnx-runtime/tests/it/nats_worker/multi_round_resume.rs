@@ -146,6 +146,7 @@ fn successful_tool_result(name: &str, call_id: &str) -> SessionLogEntry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     }

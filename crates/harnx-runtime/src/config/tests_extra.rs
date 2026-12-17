@@ -238,6 +238,7 @@ fn expand_use_tools_dedupes_preserving_order() {
 
 fn make_tool_decl(name: &str) -> crate::tool::ToolDeclaration {
     crate::tool::ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: name.to_string(),
         description: "desc".to_string(),

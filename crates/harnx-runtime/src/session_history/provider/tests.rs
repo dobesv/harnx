@@ -127,6 +127,14 @@ fn with_events(page: &Value, events: Value) -> Value {
 }
 
 #[test]
+fn declaration_folds_every_history_read_together() {
+    assert_eq!(
+        tool_declaration().coalesce,
+        Some(harnx_core::tool::CoalesceRule::new(Vec::<String>::new()))
+    );
+}
+
+#[test]
 fn declaration_lists_the_readers_parameters_flat() {
     let declaration = tool_declaration();
     assert_eq!(declaration.name, TOOL_NAME);
@@ -335,6 +343,7 @@ async fn nats_history_provider_bounds_a_large_log_and_reads_one_result_by_call_i
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
     let round = |results: Vec<ToolOutput>| SessionLogEntry::ToolResults {
         handoff_selection: None,
@@ -408,6 +417,7 @@ async fn nats_history_provider_clamps_reads_to_the_sessions_headroom() -> anyhow
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },
@@ -533,6 +543,7 @@ fn round_split_by_a_system_message() -> Vec<SessionLogEntry> {
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },
@@ -691,6 +702,7 @@ async fn nats_following_a_pointer_across_compactions_withholds_the_same_rows() -
                 content: Vec::new(),
                 user_surfaces: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         })

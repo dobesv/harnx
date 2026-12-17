@@ -725,6 +725,7 @@ async fn publish_child_tool_start(client: &async_nats::Client, subject: &str) ->
             markdown: None,
             input: serde_json::json!({}),
             locations: vec![],
+            coalesce_key: None,
         }),
     );
     let bytes = envelope.to_bytes().expect("serialize child advisory");

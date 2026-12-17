@@ -132,6 +132,7 @@ fn transcript_footprint(items: &[TranscriptItem]) -> (usize, usize) {
             | TranscriptItem::MutationNotice(s) => s.len(),
             TranscriptItem::UserText { text, .. }
             | TranscriptItem::AssistantText { text, .. }
+            | TranscriptItem::ToolFailure { text, .. }
             | TranscriptItem::ToolResultMarkdown { text, .. } => text.len(),
             TranscriptItem::RuntimeNote { text, compact, .. } => text.len() + compact.len(),
             TranscriptItem::CompactionMarker {
@@ -1125,7 +1126,7 @@ pub(crate) fn messages_to_transcript_items(
     messages_to_transcript_items_for_cluster(messages, decl_map, None)
 }
 
-// qual:allow(complexity, max_function_lines=135) reason: "one arm per transcript message kind; surfaces add one row push beside the tool result"
+// qual:allow(complexity, max_function_lines=140) reason: "one arm per transcript message kind; rows carry the persisted coalesce key and owning call ID; surfaces add one row push beside the tool result"
 pub(crate) fn messages_to_transcript_items_for_cluster(
     messages: &[Message],
     decl_map: &HashMap<String, ToolDeclaration>,
@@ -1203,6 +1204,7 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                             kind: None,
                             locations: vec![],
                             usage: None,
+                            coalesce_key: r.coalesce_key.clone(),
                         });
                         // Extract links from Markdown tool call body
                         if let Some(crate::types::ToolCallBody::Markdown(md)) = body {
@@ -1224,7 +1226,9 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                                     )
                                 },
                             );
-                            if let Some(item) = subagent_reply_item_from_output(&r.output, &key) {
+                            if let Some(item) =
+                                subagent_reply_item_from_output(&r.output, &key, r.call.id.clone())
+                            {
                                 if let TranscriptItem::ToolResultMarkdown { ref text, .. } = item {
                                     let item_text = text.clone();
                                     items.push(item);
@@ -1238,6 +1242,7 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                                 status,
                                 invocation_id,
                                 progress,
+                                tool_call_id: r.call.id.clone(),
                             });
                             continue;
                         }
@@ -1251,9 +1256,10 @@ pub(crate) fn messages_to_transcript_items_for_cluster(
                             &raw_result_fallback,
                             decl_map,
                         );
-                        items.extend(crate::tool_transcript::tool_completed_to_transcript_items(
+                        items.extend(crate::tool_transcript::owned_tool_result_items(
                             &r.output,
                             rendered_result.as_deref(),
+                            r.call.id.as_deref(),
                         ));
                         // Published surfaces ride the reconstructed tool
                         // result; place their rows next to it.
@@ -1273,6 +1279,7 @@ pub(crate) fn subagent_response_from_output(output: &serde_json::Value) -> Optio
 pub(crate) fn subagent_reply_item_from_output(
     output: &serde_json::Value,
     key: &crate::types::MonitoredSessionKey,
+    tool_call_id: Option<String>,
 ) -> Option<TranscriptItem> {
     let response = subagent_response_from_output(output)?;
     let trimmed = response.trim_end_matches('\n');
@@ -1287,6 +1294,7 @@ pub(crate) fn subagent_reply_item_from_output(
         )),
         text: crate::strip_ansi(trimmed).to_string(),
         rendered_cache: None,
+        tool_call_id,
     })
 }
 
@@ -1331,6 +1339,7 @@ fn flatten_transcript_item_to_compaction_lines(item: &TranscriptItem, lines: &mu
         | TranscriptItem::AssistantText { text, .. }
         | TranscriptItem::SystemText(text)
         | TranscriptItem::ErrorText(text)
+        | TranscriptItem::ToolFailure { text, .. }
         | TranscriptItem::ThoughtText(text)
         | TranscriptItem::StatusLine(text)
         | TranscriptItem::AttachmentHeader(text)
@@ -1784,6 +1793,7 @@ mod tests {
     fn messages_to_transcript_uses_markdown_when_template_exists() {
         let mut decl_map: HashMap<String, ToolDeclaration> = HashMap::new();
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "bash_exec".to_string(),
             description: String::new(),
@@ -1843,6 +1853,7 @@ mod tests {
     #[test]
     fn messages_to_transcript_falls_back_to_yaml_when_no_template() {
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "no_template_tool".to_string(),
             description: String::new(),

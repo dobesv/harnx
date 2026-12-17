@@ -43,15 +43,7 @@ pub(super) async fn repair_single_orphan(
         )
         .await?
         {
-            Some(result) => results[index].push(harnx_core::session::ToolOutput {
-                id: result.call.id,
-                name: result.call.name,
-                output: result.output,
-                markdown: result.markdown,
-                content: result.content,
-                user_surfaces: result.user_surfaces,
-                switch_agent: result.switch_agent,
-            }),
+            Some(result) => results[index].push(result.into()),
             None => {
                 anyhow::ensure!(
                     !args.abort_signal.aborted(),
@@ -121,18 +113,7 @@ pub(super) fn index_rerun_results(
                 })
                 .expect("engine result must correspond to a submitted tool call");
             let (index, _) = slot.take().expect("matched call position");
-            (
-                index,
-                harnx_core::session::ToolOutput {
-                    id: result.call.id,
-                    name: result.call.name,
-                    output: result.output,
-                    markdown: result.markdown,
-                    content: result.content,
-                    user_surfaces: result.user_surfaces,
-                    switch_agent: result.switch_agent,
-                },
-            )
+            (index, harnx_core::session::ToolOutput::from(result))
         })
         .collect()
 }

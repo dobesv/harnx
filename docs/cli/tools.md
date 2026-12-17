@@ -9,7 +9,7 @@ List or call tools and scripts, including standalone MCP bridge commands.
 Lists available tools, optionally filtered by a selector pattern.
 
 - **`<pattern>`**: Optional tool or toolset selector (for example, `fs_*`, `packaged_read`, or `*`). If omitted, lists all available tools.
-- **`--json`**: Outputs a JSON array of complete tool declarations (`ToolDeclaration` objects including `name`, `description`, `parameters`, `mcp_tool_name`, `mcp_server_name`, `call_template`, `result_template`, `idempotent_hint`, `read_only_hint`, and `kind`).
+- **`--json`**: Outputs a JSON array of complete tool declarations (`ToolDeclaration` objects including `name`, `description`, `parameters`, `mcp_tool_name`, `mcp_server_name`, `call_template`, `result_template`, `idempotent_hint`, `read_only_hint`, `kind`, and `coalesce`, the tool's `harnx:coalesce` display-folding rule or `null`).
 - **Default output**: Human-readable format listing each tool with its name, description, runtime metadata, and formatted JSON input schema. If no tools match, prints `No tools found.`.
 - **Targeting an agent**: Accepts `-a <agent>` / `--agent <agent>` (including `<agent>@<cluster>`) to list tools available under that agent's configuration and allowlist.
 

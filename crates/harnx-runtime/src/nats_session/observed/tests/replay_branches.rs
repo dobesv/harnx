@@ -31,6 +31,7 @@ fn results(ids: &[&str]) -> SessionLogEntry {
                 markdown: None,
                 content: Vec::new(),
                 switch_agent: None,
+                coalesce_key: None,
             })
             .collect(),
     }

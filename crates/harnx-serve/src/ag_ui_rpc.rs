@@ -584,6 +584,7 @@ pub(crate) fn session_get_result(info: &SessionInfo, persistence: &str) -> Value
         "canCancel": info.capabilities.can_cancel,
         "history_snapshot": info.history_snapshot,
         "history_reasoning": info.history_reasoning,
+        "history_tool_coalesce": info.history_tool_coalesce,
         "history_warnings": info.history_warnings,
         "capabilities": { "multiClient": true, "persistence": persistence },
     });

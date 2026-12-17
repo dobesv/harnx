@@ -1,5 +1,6 @@
 import { createContext } from 'react';
 import type { ToolUpdatesState } from './toolUpdates';
+import type { ToolCoalesceKeys } from './toolCoalescing';
 
 export interface UsageData {
   input: number;
@@ -15,6 +16,8 @@ export const UsageContext = createContext<{
   usage: UsageData | null;
   toolSummaries: Map<string, string>;
   toolUpdates: ToolUpdatesState;
+  /** Coalesce keys for folding repeated tool calls; absent means no folding. */
+  coalesceKeys?: ToolCoalesceKeys;
 }>({
   usage: null,
   toolSummaries: new Map(),

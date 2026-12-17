@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: screen
+---
+→ pantheon_session_prompt
+@ pantheon/metis [childsess] wait p
+still running, waiting
+
+→ @ pantheon/metis [childsess] wait w2 ×2
+reply from w2
+✓ @ metis [childses]  done  1s  ↘ 10  ↗ 5  ◌ 0  ◔ 2
+
+
+
+
+
+
+• Input

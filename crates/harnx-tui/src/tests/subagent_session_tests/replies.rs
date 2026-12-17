@@ -15,6 +15,7 @@ async fn live_subagent_reply_appears_before_status_row() {
         markdown: None,
         input: serde_json::json!({"message": "do thing"}),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();
@@ -78,6 +79,7 @@ async fn nested_subagent_reply_appears_in_parent_child_transcript() {
     let nested = monitored_key("reviewer", "nested-session");
 
     // Parent sub-agent session started.
+    // qual:allow(dry, fragment) reason: "nested-session tests set up parent and child sessions inline so each scenario reads top to bottom"
     emit_subagent_invocation_started(harness.tui(), &parent, "parent-inv").await;
 
     // Send a sub-agent started (Progress) event for the nested session through the parent's TuiEvent wrapper.
@@ -148,6 +150,7 @@ async fn nested_subagent_reply_appears_in_parent_child_transcript() {
 async fn live_subagent_empty_response_omits_reply_row() {
     let mut harness = TuiTestHarness::with_size(60, 12).await;
     let tui = harness.tui();
+    // qual:allow(dry, fragment) reason: "each live-reply test scripts its own delegate start so the scenario reads top to bottom"
     tui.clear_transcript();
     let key = monitored_key("agentA", "sessionX");
 
@@ -159,6 +162,7 @@ async fn live_subagent_empty_response_omits_reply_row() {
         markdown: None,
         input: serde_json::json!({"message": "do thing"}),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();

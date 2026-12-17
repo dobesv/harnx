@@ -246,6 +246,68 @@ Native toolsets declare their tool categorization (`Read`, `Edit`, `Search`, `Ex
 
 **Non-goal:** Kind is presentation-only. Access control, rate limiting, or policy gating must not rely on `ToolKind` — a malicious MCP server can return any kind it wants.
 
+### Coalescing repeated calls (`harnx:coalesce`)
+
+A tool that agents call several times in a row on the same target (a polling
+`wait`, a status check) can ask clients to fold consecutive calls into one row
+that shows the latest call plus a `×N` count. The tool declares which arguments
+identify "the same" call in `ToolSpec.meta["harnx:coalesce"]`:
+
+```json
+{"key_args": ["session_id", "prompt_id"], "group": "optional-name"}
+```
+
+- `key_args` (required): top-level argument names, in order. Two calls fold
+  only if every listed argument has an equal JSON value (object key order
+  doesn't matter). A call where a listed argument is absent or `null` never
+  folds. An empty list folds every consecutive call of the tool. Names starting
+  with `__harnx_` are reserved for runtime-injected arguments and rejected.
+- `group` (optional): replaces the tool name in the key, so different tools
+  that use the same group can share runs. By default the key includes the full
+  registered tool name, so `metis_session_wait` and `oracle_session_wait` never
+  fold together.
+
+Rust toolsets set it with the builder, next to `with_kind`:
+
+```rust
+spec.with_coalesce(CoalesceRule::new(["execution_id"]))
+```
+
+A third-party MCP server sets the same object under `_meta["harnx:coalesce"]`
+in its `tools/list` response; `harnx-mcp-bridge` copies `_meta` into
+`ToolSpec.meta` unchanged.
+
+`nats_tool_provider.rs:registered_tool()` decodes the value into
+`ToolDeclaration.coalesce`. A malformed rule (not an object, `key_args` missing
+or not an array of strings, blank or reserved names, a blank or non-string
+`group`, unknown fields) logs a warning that names neither the value nor an
+unknown field, and the tool simply doesn't coalesce;
+registration still succeeds. The rule is runtime metadata and is never sent to
+the model.
+
+The runtime turns the rule and a call's parsed arguments into an opaque key with
+`harnx_core::coalesce::coalesce_key` (a fixed-length digest; clients only
+compare keys for equality). `harnx_core::coalesce::fold_runs` implements the
+shared grouping rule that decides which consecutive rows form a run: result and
+sub-agent rows bind to their call by ID and never split a run, reasoning rows
+don't split it, and any other visible row (assistant text, user message,
+runtime note, or a call with a different, missing or empty `""` key; keys
+compare exact and untrimmed) does.
+
+The key is computed once, when the call's `ToolEvent::Started` is emitted, and
+saved on its `ToolResult`/`ToolOutput`; replay and history only read the saved
+key. A result written without a live Started in the same process stays
+unkeyed, so the run splits there after a reload: journal replies saved by
+wind-up (`nats_worker/wind_up.rs:tool_output_from_reply`), deadline recovery
+from the invocation journal, and orphan repair that replays a journaled reply
+(`agent_loop/tool_recovery.rs`). The journal's `RecordedInvocation` holds no
+key, and computing one there from the current declarations could disagree
+with what the call's Started carried. Orphan reruns do start the call again,
+so they keep the key their new Started carried. Any new `ToolResult` →
+`ToolOutput` conversion must use `ToolOutput::from` (`harnx_core::session`) so
+`coalesce_key` isn't dropped, with a key-preservation test for every copy or
+recovery path.
+
 ### SSRF / private-IP protection for URL-fetching tool servers
 
 When a tool fetches attacker-influenced URLs, block connections to private, loopback, link-local, and other special-purpose IP addresses. The pattern in `harnx-fetch-tools/src/net.rs` covers the pitfalls:

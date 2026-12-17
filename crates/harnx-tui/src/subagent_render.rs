@@ -247,6 +247,7 @@ mod tests {
             status: SubAgentStatus::Completed,
             invocation_id: Some("invocation".into()),
             progress: Some(progress(title)),
+            tool_call_id: None,
         }
     }
 

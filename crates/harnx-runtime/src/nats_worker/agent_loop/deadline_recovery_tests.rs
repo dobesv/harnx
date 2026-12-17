@@ -68,3 +68,31 @@ async fn an_activation_with_no_orphan_calls_leaves_the_journal_closed() {
         "the journal was opened with nothing to look up"
     );
 }
+
+/// A round the checkpoint owns recovers its completed result from the
+/// snapshot. The coalesce key the call started with must survive, or the
+/// recovered row splits a fold run that the live row would have joined.
+#[tokio::test]
+async fn saved_recovery_outputs_keep_a_completed_calls_coalesce_key() -> anyhow::Result<()> {
+    use crate::interaction_checkpoint::recovery::tests::Fixture;
+    let f = Fixture::new().await?;
+    let mut result =
+        harnx_core::tool::ToolResult::new(f.call.clone(), serde_json::json!({"output": "hello"}));
+    result.coalesce_key = Some("wait-key".into());
+    f.complete(&result, "completions.1").await?;
+
+    let journal = InvocationJournal::ensure(&f.js, 1).await?;
+    let orphan = PendingToolCalls {
+        seq: f.round,
+        text: String::new(),
+        thought: None,
+        calls: vec![f.call.clone()],
+        timestamp: None,
+    };
+    let (results, complete) =
+        saved_recovery_outputs(&journal, &f.backend, &orphan, &f.config).await?;
+    assert!(complete);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].coalesce_key.as_deref(), Some("wait-key"));
+    Ok(())
+}

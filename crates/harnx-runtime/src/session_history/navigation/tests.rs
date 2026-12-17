@@ -39,6 +39,7 @@ fn results() -> SessionLogEntry {
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
     SessionLogEntry::ToolResults {
         handoff_selection: None,

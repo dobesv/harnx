@@ -96,5 +96,12 @@ Associated-function calls resolve the same way: `Arc::new(...)` (whose bare
 finding and propagate it up the call chain, whereas `.into()` and `.clone()`
 avoid those matches (`crates/harnx-review/src/service/snapshot.rs`, `memo.rs`).
 
+`BP-008` ("Clone-heavy conversion", `cargo xtask rustqual --explain BP-008`)
+flags struct constructions that `.clone()` many fields from another value.
+Implement `From`/`Into` on the target type rather than copying fields by hand or
+suppressing `dry, boilerplate`, so new fields added later aren't silently
+dropped (`From<ToolResult>` / `From<&ToolResult>` for `ToolOutput` in
+`crates/harnx-core/src/session.rs`).
+
 The `Code quality` CI job runs the gate on pull requests and annotates the diff
 with what it finds. It is advisory: `.mergify.yml` doesn't require it.

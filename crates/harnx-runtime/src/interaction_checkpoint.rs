@@ -10,6 +10,7 @@ pub(crate) mod guard;
 
 pub(crate) mod attempt;
 mod completion;
+pub(crate) use completion::public_output;
 mod evaluation;
 mod listing;
 pub mod live;

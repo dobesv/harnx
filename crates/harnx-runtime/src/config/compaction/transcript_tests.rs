@@ -175,6 +175,7 @@ fn all_three_tool_tiers_strip_before_truncating_so_tails_do_not_leak() {
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         };
         let rendered = render_tool_output(&out, 100);
         assert_fragments(

@@ -19,6 +19,7 @@ async fn child_tui() -> (Tui, MonitoredSessionKey, Targets) {
         status: SubAgentStatus::Running,
         invocation_id: Some("active".into()),
         progress: Some(progress),
+        tool_call_id: None,
     }];
     tui.app.transcript_focus = Some(0);
     let mut monitor = MonitoredSessionState::new(SubAgentStatus::Running);

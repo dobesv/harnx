@@ -72,9 +72,11 @@ Same canonical session URL, negotiated into programmatic control.
   ```json
   { "jsonrpc": "2.0", "id": 1, "method": "session/get" }
   ```
-  **Result:** `{ "state": { … }, "history_snapshot": [...], "history_reasoning": { … }, "compaction": { … }, "last_turn": { … }, "history_warnings": [], "capabilities": { "multiClient": true, "persistence": "nats" } }`
+  **Result:** `{ "state": { … }, "history_snapshot": [...], "history_reasoning": { … }, "history_tool_coalesce": { … }, "compaction": { … }, "last_turn": { … }, "history_warnings": [], "capabilities": { "multiClient": true, "persistence": "nats" } }`
   `history_reasoning` maps assistant row IDs to the reasoning removed from their
   `content`, or is `{}`. See [Snapshot reasoning](history.md#snapshot-reasoning).
+  `history_tool_coalesce` maps tool call IDs in `history_snapshot` to their
+  coalescing keys, or is `{}`. See [Tool call coalescing](clients.md#tool-call-coalescing).
   `compaction` is optional and omitted until the session has been compacted. See
   [Compacted history snapshots](history.md#compacted-history-snapshots) for its shape.
 

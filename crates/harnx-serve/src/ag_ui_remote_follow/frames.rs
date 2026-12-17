@@ -99,9 +99,15 @@ fn frame_live_batch(
     let mut frames = features
         .expand_live_event(event)
         .filter_map(|event| frame_guarded_live_event(event, guard));
-    // One sequence-fence decision for both snapshot frames.
-    frames.next().map(|first| match frames.next() {
-        Some(second) => Bytes::from([first.as_ref(), second.as_ref()].concat()),
-        None => first,
-    })
+    // One sequence-fence decision for a snapshot and all its companion frames.
+    let first = frames.next()?;
+    let rest: Vec<Bytes> = frames.collect();
+    if rest.is_empty() {
+        return Some(first);
+    }
+    let mut batch = first.to_vec();
+    for frame in rest {
+        batch.extend_from_slice(&frame);
+    }
+    Some(Bytes::from(batch))
 }

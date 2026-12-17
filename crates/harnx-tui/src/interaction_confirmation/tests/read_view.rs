@@ -403,6 +403,7 @@ fn child_row() -> TranscriptItem {
                 tool_call_id: None,
             },
         )),
+        tool_call_id: None,
     }
 }
 

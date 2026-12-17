@@ -75,6 +75,7 @@ fn row(spec: &RowSpec) -> TranscriptItem {
             kind: None,
             locations: vec![],
             usage: None,
+            coalesce_key: None,
         },
         RowSpec::SubAgent => TranscriptItem::SubAgentSession {
             key: crate::types::MonitoredSessionKey {
@@ -85,6 +86,7 @@ fn row(spec: &RowSpec) -> TranscriptItem {
             status: crate::types::SubAgentStatus::Completed,
             invocation_id: None,
             progress: None,
+            tool_call_id: None,
         },
     }
 }

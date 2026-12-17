@@ -73,6 +73,7 @@ async fn append_compressed_tool_fixture(log: &NatsSessionLog) {
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     })

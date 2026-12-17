@@ -37,6 +37,7 @@ Example result for `before_compaction: 15, limit: 2` using the shared fixture:
   "id": 8,
   "result": {
     "history_reasoning": {},
+    "history_tool_coalesce": {},
     "history_snapshot": [
       {
         "role": "assistant",
@@ -147,6 +148,17 @@ In both cases, assistant snapshot `content` contains the answer without leading
 reasoning wrappers written by the server or model adapters. An assistant row
 with only reasoning keeps `content: ""`. Reasoning does not add snapshot rows
 or affect cursors. Live `THINKING_*` events remain separate.
+
+### Snapshot tool coalescing keys
+
+The same responses return `history_tool_coalesce`, mapping the `toolCalls[].id`
+of calls in that response to their persisted coalescing keys. Only calls with a
+result appear; the map is `{}` when nothing is keyed. On AG-UI SSE, send
+`x-harnx-snapshot-features: tool-coalesce` to receive a
+`CUSTOM history_tool_coalesce` companion after every `MESSAGES_SNAPSHOT`, after
+`history_reasoning` when both are negotiated. See
+[Tool call coalescing](clients.md#tool-call-coalescing) for key semantics and
+how clients combine these with live keys.
 
 ### Compacted history snapshots
 

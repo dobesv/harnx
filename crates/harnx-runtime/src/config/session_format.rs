@@ -436,6 +436,7 @@ mod tests {
                     markdown: Some("```\nline 1\nline 2\n```".into()),
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },

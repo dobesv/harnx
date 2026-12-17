@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: screen
+---
+@ pantheon/metis [ayLYlw00] wait w1
+result of w1
+runtime note: context size
+@ pantheon/metis [ayLYlw00] wait w2
+result of w2
+
+
+
+
+
+
+
+
+• Input

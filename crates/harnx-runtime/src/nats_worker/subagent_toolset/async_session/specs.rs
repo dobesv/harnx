@@ -2,7 +2,8 @@
 
 use super::{WAIT_DEFAULT_SECS, WAIT_MAX_SECS};
 use harnx_toolset::{
-    ToolProgressKind, ToolSpec, SUBAGENT_SESSION_SEND_TOOL, SUBAGENT_SESSION_WAIT_TOOL,
+    CoalesceRule, ToolProgressKind, ToolSpec, SUBAGENT_SESSION_SEND_TOOL,
+    SUBAGENT_SESSION_WAIT_TOOL,
 };
 use serde_json::{json, Value};
 
@@ -223,6 +224,7 @@ deadline. To check status without waiting, use session_load with prompt_id."
     .with_result_template(&format!("{RESULT_ERROR_ARM}{WAIT_SUMMARY_ARM}"))
     .with_kind(ToolProgressKind::Read)
     .with_stop_on_new_message()
+    .with_coalesce(CoalesceRule::new(["session_id", "prompt_id"]))
 }
 
 #[cfg(test)]

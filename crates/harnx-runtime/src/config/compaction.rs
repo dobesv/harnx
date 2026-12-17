@@ -615,6 +615,7 @@ compaction_tool_output_max_chars: 50\n\
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         };
         assert_eq!(render_tool_output(&out, 2000), "exit 0; built ok");
     }
@@ -628,6 +629,7 @@ compaction_tool_output_max_chars: 50\n\
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         }
     }
 
@@ -685,6 +687,7 @@ compaction_tool_output_max_chars: 50\n\
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         };
         let rendered = render_tool_output(&out, 100);
         assert!(rendered.contains("[truncated]"));
@@ -726,6 +729,7 @@ compaction_tool_output_max_chars: 50\n\
                     content: vec![],
                     switch_agent: None,
                     execution_context: None,
+                    coalesce_key: None,
                 }],
             }),
         )
@@ -1100,6 +1104,7 @@ compaction_tool_output_max_chars: 50\n\
                         content: vec![],
                         switch_agent: None,
                         execution_context: None,
+                        coalesce_key: None,
                     }],
                 }),
             ),

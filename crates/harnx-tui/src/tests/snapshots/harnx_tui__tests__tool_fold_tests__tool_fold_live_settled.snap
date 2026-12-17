@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: settled
+---
+@ pantheon/metis [ayLYlw00] wait w2 ×2
+result of w2
+
+
+
+
+
+
+
+
+
+
+
+• Input

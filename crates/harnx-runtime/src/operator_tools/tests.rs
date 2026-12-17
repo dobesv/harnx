@@ -70,6 +70,7 @@ fn context(provider: Arc<dyn ToolProvider>) -> ToolEvalContext {
         tool_round: None,
         render: Some(ToolEvalRenderContext {
             decl_map: Arc::new(decls),
+            started_coalesce_keys: Default::default(),
         }),
         providers: vec![provider],
         allowed_tool_names: HashSet::from(["visible".into()]),

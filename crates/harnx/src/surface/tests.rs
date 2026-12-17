@@ -52,6 +52,7 @@ fn publish_entry(seq: u64, payload: &Value) -> (u64, SessionLogEntry) {
                 content: Vec::new(),
                 user_surfaces: vec![payload.clone()],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             handoff_selection: None,
             timestamp: None,

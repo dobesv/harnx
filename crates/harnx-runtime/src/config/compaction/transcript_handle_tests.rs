@@ -23,6 +23,7 @@ fn body_bytes(output: &Value) -> usize {
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     })
     .len()
 }

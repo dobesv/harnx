@@ -416,6 +416,7 @@ fn mixed_entries() -> Vec<SessionLogEntry> {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

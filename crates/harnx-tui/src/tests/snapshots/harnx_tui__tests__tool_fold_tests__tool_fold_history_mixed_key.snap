@@ -1,0 +1,18 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: screen
+---
+✓ pantheon_session_wait
+{}
+status: waited a
+✓ pantheon_session_wait ×2
+{}
+status: waited c
+
+
+
+
+
+
+
+• Input

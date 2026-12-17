@@ -352,15 +352,7 @@ fn relog_entries(msg: &Message) -> Vec<SessionLogEntry> {
             let results: Vec<harnx_core::session::ToolOutput> = tc
                 .tool_results
                 .iter()
-                .map(|r| harnx_core::session::ToolOutput {
-                    id: r.call.id.clone(),
-                    name: r.call.name.clone(),
-                    output: r.output.clone(),
-                    markdown: r.markdown.clone(),
-                    content: r.content.clone(),
-                    user_surfaces: r.user_surfaces.clone(),
-                    switch_agent: r.switch_agent.clone(),
-                })
+                .map(harnx_core::session::ToolOutput::from)
                 .collect();
             return vec![
                 SessionLogEntry::ToolCalls {
@@ -1529,6 +1521,7 @@ content: work complete
                     markdown: None,
                     content: Vec::new(),
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },
@@ -2537,6 +2530,72 @@ replacements:
         super::compress_keeping_recent(&mut unlogged, "SUMMARY".into(), 2);
         super::compress(&mut unlogged, "SUMMARY 2".into());
         assert_eq!(unlogged.compaction_count, 2);
+    }
+
+    /// A compaction re-logs kept tool rounds; the key each call started with
+    /// must survive into the re-logged result and back out on reload, or a
+    /// fold run splits at the compaction.
+    #[test]
+    fn compaction_relog_keeps_coalesce_keys_through_reload() {
+        use harnx_core::message::MessageContentToolCalls;
+        let mut result = crate::tool::ToolResult::new(
+            crate::tool::ToolCall::new(
+                "metis_session_wait".into(),
+                serde_json::json!({"session_id": "s", "prompt_id": "p"}),
+                Some("call-1".into()),
+                None,
+            ),
+            serde_json::json!({"status": "pending"}),
+        );
+        result.coalesce_key = Some("wait-key".into());
+        let mut session = test_session();
+        session.messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("wait".into())),
+            Message::new(
+                MessageRole::Tool,
+                MessageContent::ToolCalls(MessageContentToolCalls {
+                    tool_results: vec![result],
+                    text: "checking".into(),
+                    thought: None,
+                    sequence: false,
+                    rounds: Vec::new(),
+                }),
+            ),
+        ];
+
+        let plan = CompactionLog::plan(
+            &session,
+            "SUMMARY".into(),
+            super::super::compaction::KeepPlan {
+                prompt_idx: None,
+                tail_from: 1,
+            },
+        );
+        let relogged: Vec<_> = plan.entries.into_iter().flatten().collect();
+        let keys: Vec<_> = relogged
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionLogEntry::ToolResults { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .map(|output| output.coalesce_key.clone())
+            .collect();
+        assert_eq!(keys, [Some("wait-key".to_string())]);
+
+        let mut content = "---\ntype: compress\nprompt: SUMMARY\n".to_string();
+        for entry in &relogged {
+            content.push_str("---\n");
+            content.push_str(&serde_yaml::to_string(entry).unwrap());
+        }
+        let reloaded = super::load_from_log_for_test(&content);
+        let MessageContent::ToolCalls(calls) = &reloaded.messages[0].content else {
+            panic!("expected the kept tool round: {:?}", reloaded.messages);
+        };
+        assert_eq!(
+            calls.tool_results[0].coalesce_key.as_deref(),
+            Some("wait-key")
+        );
     }
 
     #[test]

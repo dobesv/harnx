@@ -20,6 +20,7 @@ fn output(id: &str, bytes: usize) -> ToolOutput {
         markdown: None,
         content: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

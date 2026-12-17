@@ -1558,10 +1558,17 @@ async fn rerun_or_synthesize_tool_results(
     )
     .await
     {
-        Ok(tool_results) => Ok(tool_recovery::index_rerun_results(
-            rerun_calls,
-            tool_results,
-        )),
+        Ok(mut tool_results) => {
+            // A rerun emits a keyed Started like any live call; its stored
+            // result carries the same key so the run survives a reload.
+            for result in &mut tool_results {
+                crate::tool::attach_started_coalesce_key(result, eval_ctx);
+            }
+            Ok(tool_recovery::index_rerun_results(
+                rerun_calls,
+                tool_results,
+            ))
+        }
         Err(err) => Ok(rerun_calls
             .into_iter()
             .map(|(index, call)| (index, rerun_failure_output(&call, &err)))
@@ -1606,6 +1613,7 @@ fn interrupt_error_output(call: &harnx_core::tool::ToolCall) -> harnx_core::sess
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 
@@ -1623,6 +1631,7 @@ fn rerun_failure_output(
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 
