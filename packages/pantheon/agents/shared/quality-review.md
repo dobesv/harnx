@@ -130,10 +130,8 @@ Stay active while the pull request is opened and settles:
    link.
    Pass `pr_url` for an existing pull request. For a compare link, pass Clio's
    `repository` as `repo`, plus `branch`, `head_owner`, and `base` when Clio reported one,
-   so the tool waits for the user to open it. Always pass Clio's `head_sha` as
-   `expected_sha`: configured review feedback stays pinned to that pushed commit.
-2. Let the tool poll GitHub and, when configured, submitted review feedback before a PR
-   exists. Don't wake yourself to check on the pull request.
+   so the tool waits for the user to open it.
+2. Let the tool poll GitHub. Don't wake yourself to check on the pull request.
 3. The tool returns once all checks are terminal (passing, failing, skipped or cancelled)
    and activity has been quiet for five minutes, or once the head and checks have been
    unchanged for 15 minutes followed by five quiet minutes. Then inspect the checks,

@@ -202,10 +202,11 @@ plain substring matches, so a line break inside a pinned phrase fails the test.
 
 ## Pushed-commit reviews
 
-Optional standalone review service integration adds URL/comments/reply/resolve tools and
-polls submitted feedback before the PR waiter's no-PR gate. See [review client setup and
-cloud executable recipe](REVIEW-CLIENT.md) for separate machine/mTLS credentials,
-immutable SHA targeting, bounded pending waits and external deployment prerequisites.
+`tool_servers/reviews.yaml` runs `harnx-review --local-mode` as the `reviews` tool server.
+Atlas and Sisyphus open a review page for a pushed commit with `reviews_link`; a submitted
+review arrives in the session as a new message, and they answer it with `reviews_reply` and
+`reviews_resolve`. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's
+environment. See [Deploying harnx-review](../../docs/deployment/review.md#local-mode-single-user-tool-server).
 
 ## Plan publishing
 

@@ -986,10 +986,6 @@ script: echo ok
                 !arg.contains("TOKEN"),
                 "global credential passthrough: {arg}"
             );
-            assert!(
-                !arg.starts_with("HARNX_REVIEW_"),
-                "global client config: {arg}"
-            );
         }
         assert_eq!(pantheon["middleware"][0]["match"], "^bash_(exec|spawn)$");
         assert_eq!(pantheon["middleware"][0]["on_error"], "deny");
@@ -997,26 +993,13 @@ script: echo ok
         let package = root.join("packages/pantheon");
         let _package_env = crate::test_support::EnvVar::set("HARNX_PACKAGE_DIR", &package);
         let templates = discover_templates(Some(&package), &[], &[]).unwrap();
-        for name in [
-            "wait_for_pr_stable",
-            "review_url",
-            "review_comments",
-            "review_reply",
-            "review_resolve",
-        ] {
-            let template = templates
-                .iter()
-                .find(|template| template.name == name)
-                .unwrap();
-            assert!(template
-                .env_passthrough
-                .contains(&"HARNX_REVIEW_TOKEN".into()));
-            assert!(template
-                .env_passthrough
-                .contains(&"HARNX_REVIEW_TOKEN_FILE".into()));
+        // The waiter is the one shipped template that gets GitHub credentials.
+        for template in &templates {
             assert_eq!(
                 template.env_passthrough.contains(&"GH_TOKEN".into()),
-                name == "wait_for_pr_stable"
+                template.name == "wait_for_pr_stable",
+                "{}",
+                template.name
             );
         }
     }

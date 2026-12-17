@@ -213,8 +213,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
             "/__fixture/force-push-and-gc",
             post(fixture_force_push_and_gc),
         )
-        .route("/__fixture/run-client", post(fixture_run_client))
-        .route("/__fixture/run-waiter", post(fixture_run_waiter))
+        .route("/__fixture/machine", post(fixture_machine))
         .fallback(any(proxy_forward))
         .with_state(proxy_state);
 
@@ -817,104 +816,38 @@ fn replica_base_url(state: &ProxyState, replica: Option<&str>) -> String {
 }
 
 #[derive(Deserialize)]
-struct RunClientRequest {
-    args: Vec<String>,
-    stdin: Option<String>,
+struct MachineRequest {
+    method: String,
+    /// Path below the replica's `/review/` base, e.g. `api/machine/reviews/42/<sha>`.
+    path: String,
+    body: Option<Value>,
     replica: Option<String>,
 }
 
-async fn fixture_run_client(
+/// Calls the machine API with the fixture's machine bearer, as an agent client would.
+async fn fixture_machine(
     State(state): State<ProxyState>,
-    Json(req): Json<RunClientRequest>,
+    Json(req): Json<MachineRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let base_url = replica_base_url(&state, req.replica.as_deref());
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/pantheon/scripts/harnx-review-client.py");
-    let mut cmd = Command::new("python3");
-    cmd.arg(script)
-        .args(&req.args)
-        .env("HARNX_REVIEW_BASE_URL", base_url)
-        .env("HARNX_REVIEW_TOKEN", MACHINE_KEY)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(input) = req.stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, input.as_bytes()).await;
-        }
-    }
-    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "client timeout".into()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({
-        "status": out.status.code(),
-        "stdout": String::from_utf8_lossy(&out.stdout),
-        "stderr": String::from_utf8_lossy(&out.stderr),
-    })))
-}
-
-#[derive(Deserialize)]
-struct RunWaiterRequest {
-    expected_sha: String,
-    replica: Option<String>,
-}
-
-async fn fixture_run_waiter(
-    State(state): State<ProxyState>,
-    Json(req): Json<RunWaiterRequest>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let base_url = replica_base_url(&state, req.replica.as_deref());
-    let tmp =
-        tempfile::tempdir().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let gh = tmp.path().join("gh");
-    tokio::fs::write(&gh, "#!/bin/sh\n[ \"$1 $2\" = 'pr list' ] || exit 91\n")
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    }
-    let path = format!(
-        "{}:{}",
-        tmp.path().display(),
-        std::env::var("PATH").unwrap_or_default()
+    let url = format!(
+        "{}{}",
+        replica_base_url(&state, req.replica.as_deref()),
+        req.path
     );
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/pantheon/scripts/wait-for-pr-stable.sh");
-    let out = tokio::time::timeout(
-        Duration::from_secs(30),
-        Command::new("bash")
-            .arg(script)
-            .args([
-                "--repo",
-                "owner/repo",
-                "--branch",
-                "feature/name",
-                "--expected-sha",
-                &req.expected_sha,
-                "--max-wait-seconds",
-                "10",
-            ])
-            .env("HARNX_REVIEW_BASE_URL", base_url)
-            .env("HARNX_REVIEW_TOKEN", MACHINE_KEY)
-            .env("HARNX_WAIT_PR_POLL_SECONDS", "0.05")
-            .env("PATH", path)
-            .output(),
-    )
-    .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "waiter timeout".into()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(json!({
-        "status": out.status.code(),
-        "stdout": String::from_utf8_lossy(&out.stdout),
-        "stderr": String::from_utf8_lossy(&out.stderr),
-    })))
+    let method = reqwest::Method::from_bytes(req.method.as_bytes())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut request = state.client.request(method, url).bearer_auth(MACHINE_KEY);
+    if let Some(body) = req.body {
+        request = request.json(&body);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let status = response.status().as_u16();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "status": status, "body": body })))
 }

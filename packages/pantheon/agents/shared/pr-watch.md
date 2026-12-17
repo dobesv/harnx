@@ -12,18 +12,18 @@ configuration error, carry on without it.
    `repository` as `repo`, its `branch`, and `head_owner` and `base` when Clio reported
    them. Do this whether or not the pull request exists: when none is open yet the result
    says `waiting_for_pr`, and the watch sends a message once one is opened from the branch.
-   The stability wait follows the pushed SHA, so don't run a second one for this
+   The stability wait already follows this branch, so don't run a second one for this
    registration. Register again with the same arguments after each Clio push; that renews
    the watch for three days. If registration fails with `several_open_prs`, register with
    the `pr_url` of the pull request you're working on, or add the `base` it merges into.
    Register from the session that should handle the follow-ups: a watch message to a
    sub-agent that has already returned wakes that sub-agent, and nobody reads its reply. A
    worker delegated to push reports Clio's output and lets the orchestrator register.
-2. **Then run the stability wait as above**, with `bash_wait_for_pr_stable` or, in cloud
-   built-in bash, the bounded recipe. Don't act on the failures and conflicts the registration
-   result lists in `current_summary`, or on watch messages that arrive while the wait runs: they
-   describe the same pull request the wait is following. When a watch message stops the
-   wait (`stopped_by: new_message`), rerun the wait on the same SHA, and handle everything
+2. **Then run the stability wait as above** with `bash_wait_for_pr_stable`. Don't act on
+   the failures and conflicts the registration result lists in `current_summary`, or on
+   watch messages that arrive while the wait runs: they describe the same pull request the
+   wait is following. When a watch message stops the
+   wait (`stopped_by: new_message`), rerun the wait, and handle everything
    in the one inspection after it returns.
 3. **After the wait returns and you've reported, end the turn.** A later watch message
    starts the next cycle: inspect the pull request. If it was merged or closed, the watch
@@ -35,7 +35,7 @@ configuration error, carry on without it.
    wait again. If you push the branch again for a new pull request after one was closed,
    register again so the new one is watched. If several watch messages are queued, handle
    them in one cycle.
-4. **When no stability wait is usable** (neither the tool nor the recipe), act on the
+4. **When `bash_wait_for_pr_stable` isn't available**, act on the
    registration result's `current_summary` now, report the pull request and end the turn;
    each watch message starts a cycle as in step 3.
 
