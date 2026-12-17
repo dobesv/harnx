@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Branch PR watch lifecycle (harnx #3529)</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:24px;color:#1f2328;background:#fff}
+h1{font-size:20px;margin:0 0 4px} p{margin:4px 0 16px;color:#59636e;font-size:14px}
+.box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.5}
+.state{fill:#ddf4ff;stroke:#0969da;stroke-width:2}
+.end{fill:#ffebe9;stroke:#cf222e;stroke-width:2}
+.msg{fill:#dafbe1;stroke:#1a7f37;stroke-width:1.5}
+text{font-size:12px;fill:#1f2328} .t{font-weight:600;font-size:13px}
+.lbl{font-size:11px;fill:#57606a}
+line,path{stroke:#57606a;stroke-width:1.5;fill:none;marker-end:url(#a)}
+</style></head><body>
+<h1>Branch-targeted PR watch lifecycle</h1>
+<p>Blue = stored watch state, green = message delivered to the session, red = watch record deleted. Registration by <code>pr_url</code>/<code>number</code> is unchanged and enters directly at "Watching PR".</p>
+<svg width="980" height="640" viewBox="0 0 980 640" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#57606a" stroke="none"/></marker></defs>
+
+<rect class="box" x="330" y="10" width="320" height="56" rx="6"/>
+<text class="t" x="490" y="32" text-anchor="middle">watch_pull_request(repo, branch,</text>
+<text class="t" x="490" y="50" text-anchor="middle">head_owner?, base?)</text>
+
+<rect class="box" x="360" y="100" width="260" height="44" rx="6"/>
+<text x="490" y="126" text-anchor="middle">List open PRs for head filter (+base)</text>
+<line x1="490" y1="66" x2="490" y2="98"/>
+
+<!-- registration outcomes -->
+<path d="M400,144 L170,200"/><text class="lbl" x="230" y="168">0 open</text>
+<line x1="490" y1="144" x2="490" y2="198"/><text class="lbl" x="497" y="176">exactly 1</text>
+<path d="M590,144 L820,200"/><text class="lbl" x="720" y="168">&gt;1 open</text>
+
+<rect class="state" x="60" y="200" width="230" height="56" rx="6"/>
+<text class="t" x="175" y="222" text-anchor="middle">Waiting for PR</text>
+<text x="175" y="242" text-anchor="middle">reply status: waiting_for_pr</text>
+
+<rect class="state" x="380" y="200" width="220" height="56" rx="6"/>
+<text class="t" x="490" y="222" text-anchor="middle">Watching PR #N</text>
+<text x="490" y="242" text-anchor="middle">reply: watching + current_summary</text>
+
+<rect class="end" x="720" y="200" width="220" height="56" rx="6"/>
+<text class="t" x="830" y="222" text-anchor="middle">Error: several_open_prs</text>
+<text x="830" y="242" text-anchor="middle">nothing stored</text>
+
+<!-- waiting poll -->
+<rect class="box" x="60" y="300" width="230" height="44" rx="6"/>
+<text x="175" y="318" text-anchor="middle">Poll (active interval, never idle):</text>
+<text x="175" y="334" text-anchor="middle">list open PRs for head filter</text>
+<line x1="175" y1="256" x2="175" y2="298"/>
+<path d="M75,300 C20,290 20,240 60,232"/><text class="lbl" x="4" y="284">0 open</text>
+
+<path d="M175,344 L175,400"/><text class="lbl" x="182" y="376">&gt;1 open</text>
+<rect class="msg" x="40" y="400" width="270" height="56" rx="6"/>
+<text x="175" y="422" text-anchor="middle">Message: several open PRs listed,</text>
+<text x="175" y="440" text-anchor="middle">watch stopped; re-register with pr_url/base</text>
+<line x1="175" y1="456" x2="175" y2="520"/>
+
+<path d="M290,322 L380,322 L380,400"/><text class="lbl" x="300" y="314">exactly 1 (bind)</text>
+<rect class="msg" x="330" y="400" width="260" height="56" rx="6"/>
+<text x="460" y="422" text-anchor="middle">Message: "opened" + all activity so far</text>
+<text x="460" y="440" text-anchor="middle">(diff vs empty cursors)</text>
+<path d="M500,400 L500,258"/><text class="lbl" x="506" y="330">store number/pr_url, cursors</text>
+
+<!-- watching poll -->
+<path d="M600,228 C680,280 680,320 640,330"/>
+<rect class="box" x="640" y="300" width="300" height="56" rx="6"/>
+<text x="790" y="322" text-anchor="middle">Existing PR poll (poller.rs::apply)</text>
+<text x="790" y="340" text-anchor="middle">comments, reviews, checks, conflicts</text>
+<path d="M650,300 C600,280 600,270 600,250"/><text class="lbl" x="560" y="290">new events → batch</text>
+
+<line x1="790" y1="356" x2="790" y2="400"/><text class="lbl" x="797" y="382">PR closed or merged</text>
+<rect class="msg" x="640" y="400" width="300" height="56" rx="6"/>
+<text x="790" y="422" text-anchor="middle">Final batch: merged/closed notice,</text>
+<text x="790" y="440" text-anchor="middle">"watch stopped; register again for a new PR"</text>
+<path d="M790,456 L790,520"/>
+
+<rect class="end" x="60" y="520" width="880" height="44" rx="6"/>
+<text class="t" x="500" y="547" text-anchor="middle">Watch record deleted (also on unwatch, 3-day expiry, or session gone; expiry/unwatch send no message)</text>
+<text class="lbl" x="60" y="600">Bound watches stay under the branch key; one session never gets two message streams for the same PR (registration reuses an existing watch bound to that PR).</text>
+</svg>
+</body></html>
