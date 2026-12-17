@@ -336,8 +336,8 @@ async fn preparing_failed_pin_does_not_poison_the_comparison() {
 #[tokio::test(flavor = "multi_thread")]
 async fn preparing_second_pin_waits_for_its_own_fetch() {
     let f = Fixture::new().await;
-    let service = service(&f, "pins", |_| ()).await;
-    service.compare(request(&f), 42).await.unwrap();
+    let service = service(&f, "pins", short).await;
+    compare_until_ready(&service, request(&f), 42).await;
     let first = advance_feature(&f).await;
     let first_pin = pinned(&f, &first).await;
     git(&f.checkout, &["commit", "--allow-empty", "-m", "second"]).await;
@@ -358,13 +358,31 @@ async fn preparing_second_pin_waits_for_its_own_fetch() {
         let service = service.clone();
         tokio::spawn(async move { service.compare(pin, 42).await })
     };
-    let one = spawn(first_pin);
+    let one = spawn(first_pin.clone());
     entered.await;
-    let two = spawn(second_pin);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A preparing response while the first transfer is held proves the second pin
+    // reached writer admission. A sleep could let both jobs run serially unnoticed.
+    let contended = tokio::time::timeout(PROMPT, service.compare(second_pin.clone(), 42))
+        .await
+        .expect("second pin did not respect prepare_wait");
+    assert_preparing(contended);
+    assert_eq!(fetches(&service), 2, "second pin bypassed the held writer");
     release(&f);
-    assert_eq!(one.await.unwrap().unwrap().snapshot.head_sha, first);
-    assert_eq!(two.await.unwrap().unwrap().snapshot.head_sha, second);
+    match one.await.unwrap() {
+        Ok(comparison) => assert_eq!(comparison.snapshot.head_sha, first),
+        Err(error) => assert_preparing(Err::<(), _>(error)),
+    }
+    compare_until_ready(&service, first_pin, 42).await;
+    compare_until_ready(&service, second_pin.clone(), 42).await;
+    assert_eq!(
+        service
+            .compare(second_pin, 42)
+            .await
+            .unwrap()
+            .snapshot
+            .head_sha,
+        second
+    );
     assert_eq!(fetches(&service), 3);
 }
 
@@ -531,4 +549,41 @@ async fn preparing_fetch_uses_transfer_deadline_not_local_git_deadline() {
     })
     .await
     .unwrap();
+}
+
+/// A preparation deadline is not followed by another wait for a cleanup's exclusive read
+/// lock. Keep that lock held until the request has answered, not for a guessed duration.
+#[tokio::test(flavor = "multi_thread")]
+async fn preparing_pin_deadline_does_not_wait_for_cleanup_read_lock() {
+    let f = Fixture::new().await;
+    let service = service(&f, "cleanup-wait", short).await;
+    compare_until_ready(&service, request(&f), 42).await;
+    settle_refreshes(&service).await;
+    let advanced = advance_feature(&f).await;
+    let pin = pinned(&f, &advanced).await;
+    let entered = hold(&f);
+    let pending = spawn_compare(&service, pin.clone());
+    tokio::time::timeout(BOUND, entered).await.unwrap();
+    let cleanup = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            service
+                .cache
+                .config()
+                .cache_root
+                .join(".locks/42.read.lock"),
+        )
+        .unwrap();
+    cleanup
+        .try_lock()
+        .expect("pin did not hand off its read lease");
+    let result = tokio::time::timeout(PROMPT, pending)
+        .await
+        .expect("prepare_wait expired but request still waited for cleanup")
+        .unwrap();
+    assert_preparing(result);
+    drop(cleanup);
+    release(&f);
+    compare_until_ready(&service, pin, 42).await;
 }

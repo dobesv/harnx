@@ -66,21 +66,63 @@ pub(super) async fn is_directory(path: &Path) -> Result<bool> {
 
 /// Deletes a tree without following links. Missing is fine.
 pub(super) async fn remove_tree(path: PathBuf, held: impl Send + 'static) -> Result<()> {
-    blocking_with_lease(held, move || {
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&path),
-            Ok(_) => std::fs::remove_file(&path),
-            Err(error) => Err(error),
+    blocking_with_lease(held, move || remove_entry(&path)).await
+}
+
+/// Git pack files are read-only. Windows requires clearing that attribute before deletion;
+/// keep the retry inside the same blocking operation and its cancellation-safe leases.
+// qual:allow(iosp) — The failed deletion selects the Windows attribute-repair retry under the same lease.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let remove = || {
+        if metadata.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
         }
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        })
-    })
-    .await
+    };
+    let result = remove();
+    #[cfg(windows)]
+    if result.is_err() {
+        make_writable(path)?;
+        return remove();
+    }
+    result
+}
+
+/// Never follow symlinks or junctions when repairing a dead writer's read-only files.
+#[cfg(any(windows, test))]
+// qual:allow(iosp) — Recursive repair must check each entry for links before descending or changing its attributes.
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(());
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        // Production calls this only on Windows; Unix use is confined to temp-tree tests.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            make_writable(&entry?.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// `spawn_blocking` outlives cancellation of its waiter. Keep exclusion in the closure,
@@ -170,19 +212,10 @@ mod residue {
         for entry in entries {
             let entry = entry?;
             if entry.file_name().to_str().is_some_and(matches) {
-                remove_entry(&entry.path())?;
+                super::remove_entry(&entry.path())?;
             }
         }
         Ok(())
-    }
-
-    fn remove_entry(path: &Path) -> io::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        }
     }
 
     // qual:allow(iosp) — an iterative walk that deletes stale ref locks as it finds them.
@@ -308,5 +341,68 @@ mod tests {
             assert_eq!(stage_id(old), None, "{old}");
             assert_eq!(tombstone_id(old), None, "{old}");
         }
+    }
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cleanup_removes_readonly_git_packs_and_residue() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("42");
+        let pack = repository.join("objects/pack/pack-1.pack");
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        std::fs::write(&pack, b"pack").unwrap();
+        let mut permissions = std::fs::metadata(&pack).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&pack, permissions).unwrap();
+        let write = super::super::locks::Locks::new(dir.path())
+            .unwrap()
+            .try_write(42)
+            .unwrap()
+            .unwrap();
+        remove_tree(repository.clone(), write).await.unwrap();
+        assert!(!repository.exists());
+
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        let residue = pack.parent().unwrap().join("tmp_pack_dead");
+        std::fs::write(&residue, b"incomplete").unwrap();
+        let mut permissions = std::fs::metadata(&residue).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&residue, permissions).unwrap();
+        super::residue::remove(&repository).unwrap();
+        assert!(!residue.exists());
+    }
+
+    #[test]
+    fn writable_repair_clears_attributes_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("objects/pack/pack-1.pack");
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        std::fs::write(&pack, b"pack").unwrap();
+        let mut permissions = std::fs::metadata(&pack).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&pack, permissions).unwrap();
+        make_writable(dir.path()).unwrap();
+        assert!(!std::fs::metadata(&pack).unwrap().permissions().readonly());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_repair_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let keep = outside.path().join("keep");
+        std::fs::write(&keep, b"keep").unwrap();
+        let mut permissions = std::fs::metadata(&keep).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&keep, permissions).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        make_writable(dir.path()).unwrap();
+        assert!(std::fs::metadata(&keep).unwrap().permissions().readonly());
+        remove_entry(dir.path()).unwrap();
+        assert!(keep.exists());
     }
 }

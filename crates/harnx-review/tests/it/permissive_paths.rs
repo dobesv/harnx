@@ -45,11 +45,21 @@ fn mode_of(path: &Path) -> u32 {
 /// A `0775` directory in `/tmp`, outside nextest's private `0700` TMPDIR. Under a `0700`
 /// user-owned ancestor the old ancestor walk skipped its checks for everything below, so these
 /// tests would not have noticed the regression they guard against.
-fn group_writable_parent() -> tempfile::TempDir {
-    let parent = tempfile::Builder::new()
+fn group_writable_parent() -> Option<tempfile::TempDir> {
+    let parent = match tempfile::Builder::new()
         .prefix("review-permissive-")
         .tempdir_in("/tmp")
-        .unwrap();
+    {
+        Ok(parent) => parent,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(libc::EROFS) =>
+        {
+            eprintln!("SKIP: writable /tmp with non-private ancestors unavailable: {error}");
+            return None;
+        }
+        Err(error) => panic!("probe writable /tmp: {error}"),
+    };
     mode(parent.path(), 0o775);
     for ancestor in fs::canonicalize(parent.path()).unwrap().ancestors() {
         assert_ne!(
@@ -59,7 +69,7 @@ fn group_writable_parent() -> tempfile::TempDir {
             ancestor.display()
         );
     }
-    parent
+    Some(parent)
 }
 
 /// A `0775` directory, like `~/.cache` under the user-private-group umask.
@@ -113,7 +123,9 @@ async fn clone_fetch_and_compare(f: &Fixture, root: &Path) {
 async fn precreated_group_writable_root_under_group_writable_ancestor() {
     let f = Fixture::new().await;
     let _umask = GroupWritableUmask::set();
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let root = group_writable_dir(&ancestor.join("cache"));
     clone_fetch_and_compare(&f, &root).await;
@@ -126,7 +138,9 @@ async fn precreated_group_writable_root_under_group_writable_ancestor() {
 async fn root_that_is_a_symlink_to_a_directory() {
     let f = Fixture::new().await;
     let _umask = GroupWritableUmask::set();
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let real = group_writable_dir(&ancestor.join("real"));
     let link = ancestor.join("link");
@@ -140,7 +154,9 @@ async fn root_that_is_a_symlink_to_a_directory() {
 async fn root_under_a_symlinked_ancestor() {
     let f = Fixture::new().await;
     let _umask = GroupWritableUmask::set();
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let real_parent = group_writable_dir(&parent.path().join("real-parent"));
     let alias = parent.path().join("alias");
     symlink(&real_parent, &alias).unwrap();
@@ -153,7 +169,9 @@ async fn root_under_a_symlinked_ancestor() {
 async fn second_owner_of_a_group_writable_root_is_still_rejected() {
     let f = Fixture::new().await;
     let _umask = GroupWritableUmask::set();
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let root = group_writable_dir(&ancestor.join("cache"));
     let mut config = f.config("owned");
@@ -206,7 +224,9 @@ fn local_command(f: &AuthFixture) -> tokio::process::Command {
 #[tokio::test]
 async fn nats_local_process_starts_under_umask_0002_with_group_writable_cache_base() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let base = group_writable_dir(&ancestor.join("base"));
     let app = group_writable_dir(&base.join("harnx-review"));
@@ -226,7 +246,9 @@ async fn nats_local_process_starts_under_umask_0002_with_group_writable_cache_ba
 #[tokio::test]
 async fn nats_local_process_starts_under_umask_0002_with_explicit_group_writable_cache_root() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let root = group_writable_dir(&ancestor.join("cache"));
     let mut child = local_command(&f)
@@ -245,7 +267,9 @@ async fn nats_local_process_starts_under_umask_0002_with_explicit_group_writable
 #[tokio::test]
 async fn nats_hosted_process_starts_under_umask_0002_with_group_writable_cache_root() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let parent = group_writable_parent();
+    let Some(parent) = group_writable_parent() else {
+        return;
+    };
     let ancestor = group_writable_dir(&parent.path().join("ancestor"));
     let root = group_writable_dir(&ancestor.join("cache"));
     let mut child = group_writable_command(f.git.root.path())

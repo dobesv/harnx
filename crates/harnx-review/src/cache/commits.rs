@@ -47,9 +47,8 @@ impl Cache {
                 self.fetch_pin(&handle.path, repo, id, None).await?;
             } else {
                 Self::hand_off(handle);
-                let fetched = self.prepare(repo, Work::Commit(id.to_owned())).await;
-                let reopened = self.reopen(handle).await;
-                fetched.and(reopened)?;
+                self.prepare(repo, Work::Commit(id.to_owned())).await?;
+                self.reopen(handle).await?;
             }
         }
         match self.missing_pin(handle, ids).await? {
@@ -100,21 +99,28 @@ impl Cache {
         if self.commit_ready(&path, false, id).await? {
             return Ok(());
         }
-        if self.git.resolve(&path, id).await?.as_deref() != Some(id) {
-            self.grow(lease, repo, &path, &[id])
-                .await
-                .map_err(unavailable_for_git_failure)?;
-            if self.git.resolve(&path, id).await?.as_deref() != Some(id) {
-                return Err(Error::unavailable());
-            }
+        let missing = self.git.resolve(&path, id).await?.as_deref() != Some(id);
+        let ids = [id];
+        let refs = if missing { ids.as_slice() } else { &[] };
+        // Even an already-present object needs admission for its publication metadata.
+        let maintenance = self
+            .grow(lease, repo, &path, refs)
+            .await
+            .map_err(unavailable_for_git_failure)?;
+        if missing && self.git.resolve(&path, id).await?.as_deref() != Some(id) {
+            return Err(Error::unavailable());
         }
-        let files = [lease.file()];
+        let files = [lease.file(), maintenance.file()];
         let supervision = Supervision {
             locks: &files,
             timeout: self.config.limits.git_timeout,
         };
-        self.publish_roots(&path, String::new(), &[id], Some(&supervision))
+        let published = self
+            .publish_roots(&path, String::new(), &[id], Some(&supervision))
+            .await;
+        self.check_growth(lease, &path, maintenance, published)
             .await
+            .map(drop)
     }
 
     async fn fetch_pin(

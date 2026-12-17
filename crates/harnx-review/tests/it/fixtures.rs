@@ -73,6 +73,7 @@ pub struct FixtureState {
     /// object arrives, then the transfer fails.
     pub truncate_fetch: AtomicBool,
     pub entered_git: tokio::sync::Notify,
+    pub emitted_git_progress: tokio::sync::Notify,
     pub release_git: tokio::sync::Notify,
 }
 impl Drop for Fixture {
@@ -183,6 +184,7 @@ impl Fixture {
             trickle_fetch: AtomicBool::new(false),
             truncate_fetch: AtomicBool::new(false),
             entered_git: tokio::sync::Notify::new(),
+            emitted_git_progress: tokio::sync::Notify::new(),
             release_git: tokio::sync::Notify::new(),
         });
         let (url, server) = mock_github_server(state.clone()).await;
@@ -527,7 +529,7 @@ async fn git_http(State(state): State<Arc<FixtureState>>, request: Request) -> R
         .unwrap();
     let fetch = body.windows(13).any(|w| w == b"command=fetch");
     if state.trickle_fetch.load(Ordering::SeqCst) && fetch {
-        return trickle();
+        return trickle(state);
     }
     command.env("CONTENT_LENGTH", body.len().to_string());
     let mut child = command.spawn().unwrap();
@@ -575,13 +577,13 @@ fn truncate(state: &FixtureState, fetch: bool, payload: &mut Vec<u8>) {
     payload.truncate(payload.len() - 14);
 }
 
-fn trickle() -> Response {
+fn trickle(state: Arc<FixtureState>) -> Response {
     fn pkt(payload: &[u8]) -> axum::body::Bytes {
         let mut line = format!("{:04x}", payload.len() + 4).into_bytes();
         line.extend_from_slice(payload);
         line.into()
     }
-    let progress = futures_util::stream::unfold(0u64, |n| async move {
+    let progress = futures_util::stream::unfold((0u64, state), |(n, state)| async move {
         if n > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -590,7 +592,10 @@ fn trickle() -> Response {
         } else {
             pkt(format!("\x02Receiving objects: {n}{}\r", " ".repeat(64)).as_bytes())
         };
-        Some((Ok::<_, std::io::Error>(line), n + 1))
+        if n == 1 {
+            state.emitted_git_progress.notify_one();
+        }
+        Some((Ok::<_, std::io::Error>(line), (n + 1, state)))
     });
     Response::builder()
         .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")

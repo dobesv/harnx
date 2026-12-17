@@ -5,6 +5,8 @@ use process_wrap::tokio::ChildWrapper;
 /// A running git command. Plain commands die with their process group when dropped.
 /// Supervised commands get SIGTERM instead, so the supervisor ends git's whole group and
 /// exits only once it's gone; killing the supervisor itself would orphan git unbounded.
+// Windows never constructs the Unix supervisor variant; keep its launch/ownership path unchanged.
+#[cfg_attr(windows, allow(clippy::large_enum_variant))]
 pub(super) enum Running {
     Wrapped(Box<dyn ChildWrapper>),
     Supervised(tokio::process::Child),
@@ -35,17 +37,40 @@ impl Running {
     // qual:allow(srp, nms) reason: "waiting reaps the child, which needs the mutable borrow"
     pub(super) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         match self {
-            Self::Wrapped(child) => child.inner_mut().wait().await,
+            Self::Wrapped(child) => {
+                #[cfg(windows)]
+                {
+                    // Reap the leader before killing stragglers, preserving its exit status.
+                    let status = child.inner_mut().wait().await?;
+                    let _ = child.start_kill();
+                    child.wait().await?;
+                    Ok(status)
+                }
+                #[cfg(not(windows))]
+                child.inner_mut().wait().await
+            }
             Self::Supervised(child) => child.wait().await,
         }
     }
     // qual:allow(srp, nms) reason: "stopping reaps the supervisor, which needs the mutable borrow"
-    /// Ask the supervisor to end git's group, then reap it: on return no git it started runs.
+    /// End git's group/job and wait for its helpers before releasing cache write locks.
     pub(super) async fn stop(&mut self) {
-        if let Self::Supervised(child) = self {
-            if let Some(pid) = child.id() {
-                super::supervised::terminate(pid);
-                let _ = child.wait().await;
+        match self {
+            Self::Supervised(child) => {
+                if let Some(pid) = child.id() {
+                    super::supervised::terminate(pid);
+                    let _ = child.wait().await;
+                }
+            }
+            Self::Wrapped(child) => {
+                #[cfg(windows)]
+                {
+                    // The leader may already be reaped while helpers still hold the job open.
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                #[cfg(not(windows))]
+                let _ = child;
             }
         }
     }
@@ -55,7 +80,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         match self {
             Self::Wrapped(child) => {
-                if child.id().is_some() {
+                if cfg!(windows) || child.id().is_some() {
                     let _ = child.start_kill();
                 }
             }
@@ -67,3 +92,7 @@ impl Drop for Running {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(windows)]
+mod windows_tests;

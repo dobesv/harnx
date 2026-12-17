@@ -73,7 +73,9 @@ impl Cache {
     // qual:allow(iosp) — the clone is revalidated under the lease it just took, in this order.
     pub(super) async fn reopen(&self, handle: &mut CacheHandle) -> Result<()> {
         let id = handle.repo_id;
-        let read = self.locks.read(id).await?;
+        // The preparation budget may already be spent. A competing cleanup must not
+        // turn this handoff into an unbounded wait after the job's outcome was received.
+        let read = self.locks.try_read(id)?.ok_or_else(Error::preparing)?;
         if self.locks.is_condemned(id)? {
             return Err(Error::limit("repository disk limit exceeded"));
         }
@@ -139,7 +141,7 @@ impl Cache {
         repo: &Repository,
         path: &Path,
         ids: &[&str],
-    ) -> Result<()> {
+    ) -> Result<super::locks::Held> {
         let maintenance = self
             .locks
             .maintenance_within(self.config.limits.fetch_timeout)
@@ -150,15 +152,31 @@ impl Cache {
             locks: &files,
             timeout: self.config.limits.fetch_timeout,
         };
-        let fetched = self.fetch(path, repo, ids, Some(&supervision)).await;
+        let fetched = if ids.is_empty() {
+            Ok(())
+        } else {
+            self.fetch(path, repo, ids, Some(&supervision)).await
+        };
+        self.check_growth(lease, path, maintenance, fetched).await
+    }
+
+    /// Check transfer and publication bytes while the same reservation still excludes
+    /// other growth. Reject and reclaim oversize even when the mutation itself failed.
+    pub(super) async fn check_growth(
+        &self,
+        lease: &WriteLease,
+        path: &Path,
+        maintenance: super::locks::Held,
+        result: Result<()>,
+    ) -> Result<super::locks::Held> {
         if self.over_repo_cap(path).await? {
             self.locks.condemn(lease.repo_id)?;
             drop(maintenance);
             self.delete_condemned(lease).await?;
             return Err(Error::limit("repository disk limit exceeded"));
         }
-        drop(maintenance);
-        fetched
+        result?;
+        Ok(maintenance)
     }
 
     /// Cold clone into `.clone-<id>-<nonce>`, published by renaming it into the absent
@@ -170,6 +188,20 @@ impl Cache {
         if layout::is_directory(&path).await? {
             return Ok(());
         }
+        let cloned = self.clone_absent(lease, repo, path).await;
+        if let Err(error) = &cloned {
+            self.record_clone_failure(id, error);
+        }
+        cloned
+    }
+
+    async fn clone_absent(
+        &self,
+        lease: &WriteLease,
+        repo: &Repository,
+        path: std::path::PathBuf,
+    ) -> Result<()> {
+        let id = lease.repo_id;
         let heads = self.head_inventory(repo).await?;
         let maintenance = self
             .locks
@@ -255,7 +287,11 @@ impl Cache {
             publishing: false,
         };
         layout::write_binding(stage, &binding).await?;
-        layout::touch_used(stage).await
+        layout::touch_used(stage).await?;
+        if self.over_repo_cap(stage).await? {
+            return Err(Error::limit("repository disk limit exceeded"));
+        }
+        Ok(())
     }
 }
 

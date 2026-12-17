@@ -342,15 +342,30 @@ async fn killed_writer_recovers(f: &Fixture, expect_held: bool) {
     let entered = f.state.entered_git.notified();
     let mut writer = spawn_worker(f, &root, timeout);
     let observer = shared(f, &root).await;
-    if f.state.hold_git.load(Ordering::SeqCst) {
-        entered.await;
-    } else {
-        // The trickle starts after ls-refs; wait until the clone's stage exists.
-        while stages(&root).is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let ready = async {
+        if f.state.hold_git.load(Ordering::SeqCst) {
+            entered.await;
+        } else {
+            f.state.emitted_git_progress.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
+    };
+    tokio::pin!(ready);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tokio::select! {
+                () = &mut ready => break,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    assert!(writer.try_wait().unwrap().is_none(), "writer exited before fetch readiness");
+                }
+            }
+        }
+    })
+    .await
+    .expect("writer never reached the held fetch or emitted progress");
+    assert!(
+        writer.try_wait().unwrap().is_none(),
+        "writer exited before kill"
+    );
     writer.kill().unwrap();
     writer.wait().unwrap();
     if expect_held {

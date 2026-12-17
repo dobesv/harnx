@@ -218,6 +218,10 @@ impl Locks {
         wait(&self.repo_lock(id, "read")?, Mode::Shared, None).await
     }
 
+    pub(super) fn try_read(&self, id: u64) -> Result<Option<Held>> {
+        attempt(&self.repo_lock(id, "read")?, Mode::Shared)
+    }
+
     pub(super) async fn read_exclusive(&self, id: u64) -> Result<Held> {
         wait(&self.repo_lock(id, "read")?, Mode::Exclusive, None).await
     }

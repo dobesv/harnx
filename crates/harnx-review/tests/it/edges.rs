@@ -201,13 +201,15 @@ async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     config.limits.max_repositories = 1;
     let service = Service::new(config, fixture.github()).await.unwrap();
     fixture.state.id.store(100, Ordering::SeqCst);
+    // Shared capacity cannot admit this repository, but its clone has not failed.
+    // Removing the unknown directory must allow a retry without repository backoff.
     assert_eq!(
         service
             .compare(request(&fixture), 100)
             .await
             .unwrap_err()
             .code,
-        "resource_limit"
+        "preparing"
     );
 }
 

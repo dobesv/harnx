@@ -41,25 +41,46 @@ async fn shared_cache_reader_joins_a_live_publication_for_a_new_branch() {
     gate.reached().await;
     assert_eq!(binding(&root)["publishing"], true);
     let reader = shared(&f, &root).await;
-    let task = {
+    let mut handle = reader
+        .cache
+        .acquire(&repository(), Source::Github)
+        .await
+        .unwrap();
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".locks/42.read.lock"))
+        .unwrap();
+    assert!(matches!(
+        probe.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let mut task = {
         let reader = reader.clone();
         tokio::spawn(async move {
-            let mut handle = reader
-                .cache
-                .acquire(&repository(), Source::Github)
-                .await
-                .unwrap();
             reader
                 .cache
                 .branch_tip(&mut handle, &repository(), "feature/new")
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !task.is_finished(),
-        "the reader did not wait for the writer"
-    );
+    // Only branch_tip's publishing path can give up this live handle's read lease.
+    // Observe that handoff while the writer is still gated, not merely a pending task.
+    tokio::select! {
+        result = &mut task => panic!("reader finished before publication: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match probe.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => (),
+                    Err(error) => panic!("reader handoff probe failed: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => result.expect("reader never observed the publishing binding"),
+    }
+    drop(probe);
+    assert_eq!(binding(&root)["publishing"], true);
     gate.release();
     assert_eq!(task.await.unwrap().unwrap(), advanced);
     assert_eq!(reader.git.metrics.fetches.load(Ordering::SeqCst), 0);
@@ -350,7 +371,12 @@ async fn shared_cache_cold_clones_never_exceed_the_repository_cap() {
         published_at.elapsed()
     );
     let maintenance = std::fs::File::open(root.join(".maintenance.lock")).unwrap();
-    let maintenance_held = maintenance.try_lock().is_err();
+    let maintenance_held = match maintenance.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(error) => panic!("maintenance probe failed: {error}"),
+    };
+    drop(maintenance);
     let second_waited = !second.is_finished();
     readers.unlock().unwrap();
     let first = first.await.unwrap();

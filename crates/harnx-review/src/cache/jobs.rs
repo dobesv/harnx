@@ -13,7 +13,7 @@
 //!   which the waiting request polls until it can elect or its wait ends.
 //! - Admission: at most `Limits::writer_jobs` jobs per process. Beyond that a request that
 //!   needs a mutation gets `preparing` without electing.
-//! - Failure backoff: a job that leaves the repository absent with a repository-wide error
+//! - Failure backoff: a cold-clone operation that fails with a repository-wide error
 //!   records it under the write lock in `.failures/<id>.json`, shared by every process on the
 //!   root; a worker that would start a cold clone returns that error instead until the record
 //!   is older than `Limits::failure_backoff`. Any other failure (a pin, a warm refresh, an
@@ -107,10 +107,9 @@ struct FailureRecord {
 /// them. Credential, rate-limit and lock I/O errors are left out: they belong to one process.
 /// So are lock contention and a generic git failure: both are usually transient, and a
 /// host-wide record would fail every process for the whole backoff.
-fn repository_failures() -> [Error; 6] {
+fn repository_failures() -> [Error; 5] {
     [
         Error::limit("repository disk limit exceeded"),
-        Error::limit("cache full; active repositories cannot be evicted"),
         Error::limit("repository branch inventory exceeds limit"),
         crate::git::git_timeout(),
         Error::upstream(),
@@ -122,6 +121,8 @@ fn repository_failures() -> [Error; 6] {
 /// caller should retry like any other `preparing` answer, and nothing is backed off.
 fn contended(error: &Error) -> bool {
     error.code == super::locks::busy().code
+        || (error.code == "resource_limit"
+            && error.message == "cache full; active repositories cannot be evicted")
 }
 
 fn repository_failure(code: &str, message: &str) -> Option<Error> {
@@ -240,25 +241,28 @@ impl Cache {
         if self.config.limits.failure_backoff.is_zero() || contended(error) {
             return;
         }
-        let absent = !layout::is_directory(&self.repo_path(id))
-            .await
-            .unwrap_or(true);
-        if absent && repository_failure(error.code, error.message).is_some() {
-            let record = FailureRecord {
-                code: error.code.to_owned(),
-                message: error.message.to_owned(),
-                at: super::now(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&record) {
-                if self.locks.write_failure(id, &bytes).is_ok() {
-                    return;
-                }
-            }
-        }
         if let Ok(mut failures) = self.jobs.failures.lock() {
             let backoff = self.config.limits.failure_backoff;
             failures.retain(|_, (_, at)| at.elapsed() < backoff);
             failures.insert(key.clone(), (error.clone(), Instant::now()));
+        }
+    }
+
+    /// Only a failed cold-clone operation establishes that rebuilding current heads should
+    /// back off. A warm pin or refresh can delete an oversized clone without proving that.
+    pub(super) fn record_clone_failure(&self, id: u64, error: &Error) {
+        if self.config.limits.failure_backoff.is_zero()
+            || repository_failure(error.code, error.message).is_none()
+        {
+            return;
+        }
+        let record = FailureRecord {
+            code: error.code.to_owned(),
+            message: error.message.to_owned(),
+            at: super::now(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            let _ = self.locks.write_failure(id, &bytes);
         }
     }
 

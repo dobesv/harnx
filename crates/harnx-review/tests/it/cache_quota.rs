@@ -225,7 +225,7 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
             .await
             .unwrap_err()
             .code,
-        "resource_limit",
+        "preparing",
         "admission still counts the condemned bytes on disk"
     );
     drop(reader);
@@ -409,4 +409,189 @@ async fn warm_preflight_identity_failure_keeps_last_verified_pins() {
         .await,
         f.feature
     );
+}
+
+/// Current branch heads can still fit after an oversized historical pin deleted the clone.
+/// Only the pin is backed off; absence alone must not create a host-wide clone failure.
+#[tokio::test]
+async fn oversized_pin_backoff_does_not_block_rebuilding_current_heads() {
+    let f = Fixture::new().await;
+    let mut config = bounded_config(&f);
+    config.limits.failure_backoff = Duration::from_secs(600);
+    let root = config.cache_root.clone();
+    let service = Service::new_shared(config.clone(), f.github())
+        .await
+        .unwrap();
+    let old = service.compare(request(&f), 42).await.unwrap();
+    let oid = push_growth(&f).await;
+    git(&f.remote, &["update-ref", "refs/tags/historical", &oid]).await;
+    git(
+        &f.remote,
+        &["update-ref", "refs/heads/feature/name", &f.feature],
+    )
+    .await;
+    let mut pin = request(&f);
+    pin.base = Some(f.base.clone());
+    pin.head = oid.clone();
+    pin.repo_id = Some(42);
+    pin.merge_base_sha = Some(git(&f.checkout, &["merge-base", &f.base, &oid]).await);
+    let error = service.compare(pin.clone(), 42).await.unwrap_err();
+    assert_eq!(error.message, "repository disk limit exceeded");
+    assert!(!root.join("42").exists());
+    assert!(!root.join(".failures/42.json").exists());
+    let peer = Service::new_shared(config, f.github()).await.unwrap();
+    assert_eq!(
+        peer.compare(request(&f), 42)
+            .await
+            .unwrap()
+            .snapshot
+            .head_sha,
+        old.snapshot.head_sha
+    );
+    let fetches = service.git.metrics.fetches.load(SeqCst);
+    let repeated = service.compare(pin, 42).await.unwrap_err();
+    assert_eq!(
+        (repeated.code, repeated.message),
+        (error.code, error.message)
+    );
+    assert_eq!(
+        service.git.metrics.fetches.load(SeqCst),
+        fetches,
+        "bad pin lost its own backoff"
+    );
+    assert_eq!(
+        service
+            .compare(request(&f), 42)
+            .await
+            .unwrap()
+            .snapshot
+            .head_sha,
+        f.feature
+    );
+}
+
+/// Admission blocked by a reader is contention, not a 180-second repository failure.
+#[tokio::test]
+async fn full_cache_reader_contention_retries_without_failure_backoff() {
+    let f = Fixture::new().await;
+    let mut config = bounded_config(&f);
+    config.limits.max_repositories = 1;
+    config.limits.failure_backoff = Duration::from_secs(600);
+    let root = config.cache_root.clone();
+    let owner = Service::new_shared(config.clone(), f.github())
+        .await
+        .unwrap();
+    let old = owner.compare(request(&f), 42).await.unwrap();
+    let reader = owner
+        .cache
+        .acquire(&old.snapshot.repo, Source::Github)
+        .await
+        .unwrap();
+    f.state.id.store(43, SeqCst);
+    let contender = Service::new_shared(config.clone(), f.github())
+        .await
+        .unwrap();
+    let peer = Service::new_shared(config, f.github()).await.unwrap();
+    for service in [&contender, &peer] {
+        let error = service.compare(request(&f), 43).await.unwrap_err();
+        assert_eq!(error.code, "preparing", "{error:?}");
+        assert!(!root.join(".failures/43.json").exists());
+    }
+    drop(reader);
+    let ready = contender.compare(request(&f), 43).await.unwrap();
+    assert_eq!(ready.snapshot.repo.id, 43);
+    assert!(root.join("43").is_dir());
+    assert!(!root.join("42").exists());
+}
+
+/// Fetch bytes alone fit: only the completed stage, including binding and refs, is too big.
+#[tokio::test]
+async fn cold_clone_metadata_must_fit_before_publication() {
+    let f = Fixture::new().await;
+    let reference = Service::new_shared(f.config("metadata-reference"), f.github())
+        .await
+        .unwrap();
+    reference.compare(request(&f), 42).await.unwrap();
+    let complete = root_bytes(&reference.cache.config().cache_root.join("42")).await;
+    let mut config = f.config("metadata-rejected");
+    config.limits.max_repo_bytes = complete - 1;
+    let root = config.cache_root.clone();
+    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let error = service.compare(request(&f), 42).await.unwrap_err();
+    assert_eq!(error.message, "repository disk limit exceeded");
+    assert!(
+        !root.join("42").exists(),
+        "oversized completed stage was published"
+    );
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 1);
+}
+
+/// An inventory-generation digit added after the transfer also counts against quota.
+#[tokio::test]
+async fn warm_refresh_metadata_must_fit_before_success() {
+    let f = Fixture::new().await;
+    let config = f.config("refresh-metadata");
+    let reference = Service::new_shared(config.clone(), f.github())
+        .await
+        .unwrap();
+    let old = reference.compare(request(&f), 42).await.unwrap();
+    let live = config.cache_root.join("42");
+    let binding = live.join("harnx-review-binding.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&binding).unwrap()).unwrap();
+    value["inventory_generation"] = 9.into();
+    std::fs::write(&binding, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut config = config;
+    config.limits.max_repo_bytes = root_bytes(&live).await;
+    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let writer = service.cache.elect(42).await.unwrap();
+    let error = service
+        .cache
+        .refresh_repository(&writer, &old.snapshot.repo, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "repository disk limit exceeded");
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 1);
+    assert!(!live.exists());
+}
+
+/// Publishing an already-present, uncertified pin grows refs even when no fetch is needed.
+#[tokio::test]
+async fn warm_pin_metadata_must_fit_before_success() {
+    let f = Fixture::new().await;
+    let config = f.config("pin-metadata");
+    let reference = Service::new_shared(config.clone(), f.github())
+        .await
+        .unwrap();
+    let old = reference.compare(request(&f), 42).await.unwrap();
+    let oid = super::fixtures::advance_feature(&f).await;
+    let live = config.cache_root.join("42");
+    git(
+        &live,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            f.remote.to_str().unwrap(),
+            &oid,
+        ],
+    )
+    .await;
+    assert!(!reference
+        .cache
+        .commit_ready(&live, false, &oid)
+        .await
+        .unwrap());
+    let mut config = config;
+    config.limits.max_repo_bytes = root_bytes(&live).await;
+    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let writer = service.cache.elect(42).await.unwrap();
+    let error = service
+        .cache
+        .fetch_commit(&writer, &old.snapshot.repo, &oid)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "repository disk limit exceeded");
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
+    assert!(!live.exists());
 }

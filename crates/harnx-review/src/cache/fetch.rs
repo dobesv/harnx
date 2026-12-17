@@ -50,9 +50,8 @@ impl Cache {
         };
         if force {
             Self::hand_off(handle);
-            let refreshed = self.prepare(repo, work).await;
-            let reopened = self.reopen(handle).await;
-            return refreshed.and(reopened);
+            self.prepare(repo, work).await?;
+            return self.reopen(handle).await;
         }
         // Only the request that starts a freshness refresh waits for it, and not for long.
         // Joiners, a busy writer or a refresh failure still backing off serve what's there.
@@ -109,7 +108,28 @@ impl Cache {
         // Identity/permission failures do not disturb the current clone.
         let heads = self.head_inventory(repo).await?;
         let tips = super::heads::tips(&heads);
-        self.grow(lease, repo, path, &tips).await?;
+        let maintenance = self.grow(lease, repo, path, &tips).await?;
+        let files = [lease.file(), maintenance.file()];
+        let supervision = Supervision {
+            locks: &files,
+            timeout: self.config.limits.git_timeout,
+        };
+        let published = self
+            .publish_inventory(path, &heads, &tips, binding, &supervision)
+            .await;
+        self.check_growth(lease, path, maintenance, published)
+            .await
+            .map(drop)
+    }
+
+    async fn publish_inventory(
+        &self,
+        path: &Path,
+        heads: &std::collections::BTreeMap<String, String>,
+        tips: &[&str],
+        binding: Binding,
+        supervision: &Supervision<'_>,
+    ) -> Result<()> {
         let generation = binding.inventory_generation + 1;
         let publishing = Binding {
             inventory_generation: generation,
@@ -118,12 +138,7 @@ impl Cache {
             ..binding
         };
         super::layout::write_binding(path, &publishing).await?;
-        let files = [lease.file()];
-        let supervision = Supervision {
-            locks: &files,
-            timeout: self.config.limits.git_timeout,
-        };
-        self.publish_heads(path, &heads, &tips, Some(&supervision))
+        self.publish_heads(path, heads, tips, Some(supervision))
             .await?;
         let published = Binding {
             publishing: false,
@@ -203,9 +218,8 @@ impl Cache {
                 force: true,
                 seen: Some(completed(&before)),
             };
-            let refreshed = self.prepare(repo, work).await;
-            let reopened = self.reopen(handle).await;
-            refreshed.and(reopened)?;
+            self.prepare(repo, work).await?;
+            self.reopen(handle).await?;
         }
         // Publications kept moving under us: transient, so the client retries rather than
         // treating the snapshot as gone.

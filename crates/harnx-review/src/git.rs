@@ -176,16 +176,15 @@ impl Git {
         let mut result = tokio::time::timeout(deadline, operation)
             .await
             .unwrap_or_else(|_| Err(git_timeout()));
-        if supervised.is_some() {
-            if !result.as_ref().is_ok_and(|output| output.success) {
-                child.stop().await;
-            }
-            if result
+        if !result.as_ref().is_ok_and(|output| output.success) {
+            child.stop().await;
+        }
+        if supervised.is_some()
+            && result
                 .as_ref()
                 .is_ok_and(|output| output.code == Some(supervised::TIMED_OUT))
-            {
-                result = Err(git_timeout());
-            }
+        {
+            result = Err(git_timeout());
         }
         if !result.as_ref().is_ok_and(|output| output.success) {
             self.metrics.failures.fetch_add(1, Ordering::Relaxed);
