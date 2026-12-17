@@ -13,7 +13,12 @@ interface FixtureReady {
   feature_sha: string;
 }
 
-test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre worker, SSE, and waiter', async ({
+type MachineReview = {
+  generation: string;
+  comments: { id: string; version: number; body: string }[];
+};
+
+test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre worker, SSE, and machine API', async ({
   browser,
 }) => {
   const fixture = await startCargoFixture<FixtureReady>('packaged_smoke_fixture');
@@ -204,80 +209,47 @@ test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre work
     await expect(editBox).toHaveValue('Unsaved local edit draft');
     await srcCard.getByRole('button', { name: 'Cancel' }).click();
 
-    // Run actual T4 waiter against Replica A
-    const waiterOut = await controlPost<{ status: number; stdout: string }>(
+    // An agent's machine reads on Replica B see only the submitted feedback.
+    const machinePath = `api/machine/reviews/42/${initialFeatureSha}`;
+    const commentsJson = await controlPost<{ status: number; body: MachineReview }>(
       proxyUrl,
-      'run-waiter',
-      { expected_sha: initialFeatureSha, replica: 'a' },
+      'machine',
+      { method: 'GET', path: machinePath, replica: 'b' },
     );
-    expect(waiterOut.status).toBe(0);
-    expect(waiterOut.stdout).toContain('reason=review_submitted');
-    expect(waiterOut.stdout).toContain('Alice file feedback on added.rs');
-
-    // Run T4 client reply & resolve on Replica B -> Device 1 sees reply & completion LIVE via SSE!
-    const commentsJson = await controlPost<{ status: number; stdout: string }>(
-      proxyUrl,
-      'run-client',
-      {
-        args: ['comments', '--repo-id', '42', '--head-sha', initialFeatureSha],
-        replica: 'b',
-      },
-    );
-    expect(commentsJson.status).toBe(0);
-    const parsedMachine = JSON.parse(commentsJson.stdout) as {
-      generation: string;
-      comments: { id: string; version: number; body: string }[];
-    };
+    expect(commentsJson.status).toBe(200);
+    const parsedMachine = commentsJson.body;
+    expect(parsedMachine.comments.map((c) => c.body)).toContain('Alice file feedback on added.rs');
     const targetComment =
       parsedMachine.comments.find((c) => c.body === 'Alice line 2 feedback') ??
       parsedMachine.comments[0];
+    const threadPath = `${machinePath}/comments/${encodeURIComponent(targetComment.id)}`;
 
-    const replyRes = await controlPost<{ status: number; stdout: string }>(
-      proxyUrl,
-      'run-client',
-      {
-        args: [
-          'reply',
-          '--repo-id',
-          '42',
-          '--head-sha',
-          initialFeatureSha,
-          '--comment-id',
-          targetComment.id,
-          '--generation',
-          parsedMachine.generation,
-          '--version',
-          String(targetComment.version),
-        ],
-        stdin: 'Bot handled feedback via T4 client',
-        replica: 'b',
+    // Machine reply on Replica B and completion on Replica A reach Device 1 live via SSE.
+    const replyRes = await controlPost<{ status: number }>(proxyUrl, 'machine', {
+      method: 'POST',
+      path: `${threadPath}/replies`,
+      body: {
+        generation: parsedMachine.generation,
+        version: targetComment.version,
+        body: 'Bot handled feedback via the machine API',
       },
-    );
-    expect(replyRes.status).toBe(0);
+      replica: 'b',
+    });
+    expect(replyRes.status).toBe(200);
 
-    await expect(page1.getByText('Bot handled feedback via T4 client')).toBeVisible();
+    await expect(page1.getByText('Bot handled feedback via the machine API')).toBeVisible();
 
-    const resolveRes = await controlPost<{ status: number; stdout: string }>(
-      proxyUrl,
-      'run-client',
-      {
-        args: [
-          'resolve',
-          '--repo-id',
-          '42',
-          '--head-sha',
-          initialFeatureSha,
-          '--comment-id',
-          targetComment.id,
-          '--generation',
-          parsedMachine.generation,
-          '--version',
-          String(targetComment.version + 1),
-        ],
-        replica: 'a',
+    const resolveRes = await controlPost<{ status: number }>(proxyUrl, 'machine', {
+      method: 'PUT',
+      path: `${threadPath}/completed`,
+      body: {
+        generation: parsedMachine.generation,
+        version: targetComment.version + 1,
+        completed: true,
       },
-    );
-    expect(resolveRes.status).toBe(0);
+      replica: 'a',
+    });
+    expect(resolveRes.status).toBe(200);
     await expect(page2.getByText('Completed').first()).toBeVisible();
 
     // 6. PR view link shows when PR exists

@@ -1,7 +1,7 @@
 name: wait_for_pr_stable
 on_user_message: terminate
 protocol: jsonl
-description: Wait for submitted review on a pinned pushed SHA or GitHub PR stability; configured review outages fail explicitly
+description: Wait for a GitHub pull request to open and settle (terminal checks and quiet activity)
 parameters:
   pr_url:
     type: string
@@ -27,10 +27,6 @@ parameters:
     pattern: "^[A-Za-z0-9._/-]+$"
     min: 1
     max: 255
-  expected_sha:
-    type: string
-    description: Exact pushed SHA from delivery; otherwise resolve through GitHub once and pin
-    pattern: "^[0-9a-fA-F]{40}$"
   max_wait_seconds:
     type: number
     description: Overall deadline including in-flight requests; expiry returns pending (exit 2), never stable
@@ -40,14 +36,12 @@ output:
   tail_lines: 100
   max_output_bytes: 131072
 env: { GH_PAGER: "" }
-env_passthrough: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR", "HARNX_REVIEW_BASE_URL", "HARNX_REVIEW_TOKEN", "HARNX_REVIEW_TOKEN_FILE", "HARNX_REVIEW_CLIENT_CERT", "HARNX_REVIEW_CLIENT_KEY", "HARNX_REVIEW_CA_CERT", "HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS"]
+env_passthrough: ["GH_TOKEN", "GITHUB_TOKEN", "HARNX_PACKAGE_DIR"]
 sandbox:
   read:
     - "~/.config/gh"
     - "$HARNX_PACKAGE_DIR/scripts/wait-for-pr-stable.sh"
-    - "$HARNX_PACKAGE_DIR/scripts/wait-review-channel.sh"
-    - "$HARNX_PACKAGE_DIR/scripts/harnx-review-client.py"
-    - "/run/secrets/harnx-review"
+    - "$HARNX_PACKAGE_DIR/scripts/wait-deadline.py"
 template: false
 script: |
   set -euo pipefail

@@ -47,8 +47,6 @@ jobs:
             review_web:
               - 'review-web/**'
               - 'crates/harnx-review/**'
-              - 'packages/pantheon/scripts/harnx-review-client.py'
-              - 'packages/pantheon/scripts/wait-for-pr-stable.sh'
               - '.github/workflows/web-e2e.yml'
 
   e2e:

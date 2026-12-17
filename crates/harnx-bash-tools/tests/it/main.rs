@@ -8,8 +8,6 @@ mod mcp_http_client;
 mod nats_delivery_budget;
 mod plan_publishing;
 mod pr_waiter;
-#[cfg(unix)]
-mod review_client;
 mod rollback;
 mod script_results;
 mod tool_templates;

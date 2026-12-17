@@ -672,17 +672,6 @@ async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> R
             "{agent}: prompt must describe the reviews_* workflow when the reviews server is \
              configured; got:\n{prompt}"
         );
-        for bash_only in [
-            "bash_review_reply",
-            "Cloud built-in bash",
-            "review_channel_unavailable",
-        ] {
-            assert!(
-                !prompt.contains(bash_only),
-                "{agent}: prompt must not describe the bash review workflow alongside reviews_*; \
-                 found {bash_only:?}"
-            );
-        }
     }
 
     // Daedalus gets the plan review link from the same server and is told to

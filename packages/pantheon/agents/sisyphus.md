@@ -17,10 +17,6 @@ use_tools:
 - bash_status
 - bash_terminate
 - bash_wait_for_pr_stable
-- bash_review_url
-- bash_review_comments
-- bash_review_reply
-- bash_review_resolve
 - reviews_link
 - reviews_reply
 - reviews_resolve
@@ -167,9 +163,6 @@ variables:
 - name: review_feedback_reviews
   description: Review feedback through the harnx-review `reviews_*` tools
   path: shared/review-feedback-reviews.md
-- name: review_feedback_bash
-  description: Review feedback through the bash `review_*` tools and cloud recipe
-  path: shared/review-feedback-bash.md
 - name: pr_watch
   description: Watching a pull request with the github_pr tools after delivery
   path: shared/pr-watch.md
@@ -220,8 +213,6 @@ variables:
 {% set has_reviews_tools = (tools | selectattr('name', 'equalto', 'reviews_link') | list | length) > 0 %}
 {% if has_reviews_tools %}
 {{review_feedback_reviews}}
-{% else %}
-{{review_feedback_bash}}
 {% endif %}
 
 {% set has_pr_artifacts = (tools | selectattr('name', 'equalto', 'github_pr_list_pull_request_artifacts') | list | length) > 0 %}

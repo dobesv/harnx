@@ -2,11 +2,10 @@
 
 mod anchors;
 mod boundaries;
-#[cfg(unix)]
-mod client;
 mod events;
 pub(crate) mod fixture;
 mod idempotency;
+mod machine_replies;
 mod metrics;
 mod open;
 mod preparing;

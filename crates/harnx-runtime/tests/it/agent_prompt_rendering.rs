@@ -1442,18 +1442,12 @@ fn github_pr_tool_grants_follow_agent_roles() {
     assert!(!coder.iter().any(|tool| tool.contains("github_pr_")));
 }
 
-const PUSHED_REVIEW_TOOLS: [&str; 5] = [
-    "bash_wait_for_pr_stable",
-    "bash_review_url",
-    "bash_review_comments",
-    "bash_review_reply",
-    "bash_review_resolve",
-];
+const WAITER_TOOLS: [&str; 1] = ["bash_wait_for_pr_stable"];
 
 /// Model the worker's advertised tool cache, not the agent's requested tools:
 /// deriving this fixture from use_tools would hide a dropped selector.
-fn pushed_review_tool_declarations() -> Vec<ToolDeclaration> {
-    tool_declarations(PUSHED_REVIEW_TOOLS.into_iter().chain([
+fn waiter_tool_declarations() -> Vec<ToolDeclaration> {
+    tool_declarations(WAITER_TOOLS.into_iter().chain([
         "bash_publish_plan",
         "bash_exec",
         "bash_review_record",
@@ -1494,7 +1488,7 @@ fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDe
 }
 
 #[test]
-fn clio_prompt_hands_off_pushed_sha_as_waiter_expected_sha() {
+fn clio_prompt_hands_off_pushed_sha() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;
@@ -1503,11 +1497,7 @@ fn clio_prompt_hands_off_pushed_sha_as_waiter_expected_sha() {
     let prompt = render_agent_prompt("pantheon/clio", &[]).expect("render Clio prompt");
     let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    for contract in [
-        "head_sha: <delivered head commit SHA>",
-        "`head_sha` as the waiter's `expected_sha` for commit-pinned review feedback",
-        "`head_sha` always",
-    ] {
+    for contract in ["head_sha: <delivered head commit SHA>", "`head_sha` always"] {
         assert!(
             prompt.contains(contract),
             "Clio must preserve the pushed-SHA delivery/waiter contract: {contract}"
@@ -1516,7 +1506,7 @@ fn clio_prompt_hands_off_pushed_sha_as_waiter_expected_sha() {
 }
 
 #[test]
-fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
+fn waiter_and_watch_guidance_renders_without_review_server() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;
@@ -1525,7 +1515,7 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
     let config = Config::default();
     // Same production selection boundary as the async-delegation tests below.
     // Discovery and template execution are covered by the bash-tool tests.
-    *config.nats_tool_declarations.write() = pushed_review_tool_declarations();
+    *config.nats_tool_declarations.write() = waiter_tool_declarations();
 
     for qualified_name in ["pantheon/atlas", "pantheon/sisyphus"] {
         let path = Config::agent_file(qualified_name);
@@ -1534,7 +1524,7 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
         resolve_variables(&mut agent).expect("resolve review caller variables");
         let selected = config.select_tools(&agent).expect("selected caller tools");
         let selected_names: BTreeSet<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
-        for required in PUSHED_REVIEW_TOOLS {
+        for required in WAITER_TOOLS {
             assert!(
                 selected_names.contains(required),
                 "{qualified_name}: Config::select_tools must expose {required}"
@@ -1552,21 +1542,7 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
         let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         for (meaning, contract) in [
             ("start waiter after delivery", "`bash_wait_for_pr_stable` in the same response"),
-            ("pin pushed commit", "Clio's `head_sha` as `expected_sha`"),
-            ("poll before PR creation", "submitted review feedback before a PR exists"),
-            ("feedback is not stability/delivery", "`review_submitted` is current feedback or approval, not PR stability or proof of delivery"),
-            ("reply and complete", "reply/complete with `bash_review_reply` / `bash_review_resolve`"),
-            ("wait on new commit after fixes", "push a new commit and wait on its SHA"),
-            ("URL uses pushed comparison", "`bash_review_url` resolves a pushed comparison"),
-            ("reread immutable submitted state", "`bash_review_comments` rereads submitted state by immutable repo id + SHA"),
-            ("reads do not consume", "Reads never consume feedback"),
-            ("same SHA may repeat", "repeating a wait on the same SHA may return the same review"),
-            ("channel failures block success", "`review_channel_unavailable` is a blocker, not no-feedback or healthy GitHub success"),
-            ("cloud lacks template lifecycle", "Cloud built-in bash doesn't expose YAML templates or automatic new-message interruption / progress rendering"),
-            ("installed cloud recipe", "installed bounded executable recipe in `REVIEW-CLIENT.md`"),
-            ("bounded cloud wait", "`--max-wait-seconds 300`"),
-            ("pending is not stable", "`PR_PENDING` / exit 2 means rerun against the same SHA, not stable"),
-            ("manual cloud cancellation", "Cancel built-in commands manually"),
+            ("tool polls GitHub", "Let the tool poll GitHub. Don't wake yourself to check on the pull request."),
             ("watch tool purpose", "`github_pr_watch_pull_request` sends this session a new message"),
             ("register by branch before the wait", "If `github_pr_watch_pull_request` is available, register the watch by Clio's branch, whether or not the pull request exists yet"),
             ("register after each push", "Register right after each Clio push, before the stability wait."),
@@ -1580,7 +1556,7 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
             ("ignore current items during wait", "Don't act on the failures and conflicts the registration result lists in `current_summary`"),
             ("no-wait path acts on current summary", "act on the registration result's `current_summary` now"),
             ("own comments need marker and server identity", "carry this session's attribution marker and were posted with the watch server's GitHub identity"),
-            ("rerun interrupted wait", "When a watch message stops the wait (`stopped_by: new_message`), rerun the wait on the same SHA"),
+            ("rerun interrupted wait", "When a watch message stops the wait (`stopped_by: new_message`), rerun the wait"),
             ("end turn after wait", "After the wait returns and you've reported, end the turn."),
             ("merged or closed exit", "If it was merged or closed, the watch has stopped on its own: report and stop."),
             ("several open PRs message", "If the message says the branch has several open pull requests, that watch has stopped too"),
@@ -1615,7 +1591,7 @@ fn pushed_review_guidance_renders_with_configured_waiter_and_review_tools() {
 /// registering by pull request URL are gone, and the waiter keeps its own rules.
 fn assert_branch_watch_guidance(agent: &str, prompt: &str) {
     // The waiter keeps its own target rules: a PR URL when one exists, the branch
-    // otherwise, and always the pushed SHA.
+    // otherwise.
     for (meaning, contract) in [
         (
             "waiter takes existing PR URL",
@@ -1624,10 +1600,6 @@ fn assert_branch_watch_guidance(agent: &str, prompt: &str) {
         (
             "waiter follows compare link by branch",
             "so the tool waits for the user to open it",
-        ),
-        (
-            "waiter pins pushed SHA",
-            "Always pass Clio's `head_sha` as `expected_sha`",
         ),
     ] {
         assert!(
@@ -1672,19 +1644,17 @@ fn assert_branch_watch_guidance(agent: &str, prompt: &str) {
     }
 }
 
-/// With the `reviews` tool server registered, Atlas and Sisyphus describe only
-/// the `reviews_*` workflow: no bash `review_*` fallback and no cloud recipe,
-/// so a broken review server surfaces as a failure instead of a silent switch.
+/// With the `reviews` tool server registered, Atlas and Sisyphus describe the
+/// `reviews_*` workflow once, alongside the waiter and watch guidance.
 #[test]
-fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
+fn review_guidance_renders_when_review_server_is_registered() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;
     };
     let (_temp, _config_guard) = install_packages(&workspace_root);
     let config = Config::default();
-    // The bash review templates stay installed alongside the review server.
-    let mut advertised = pushed_review_tool_declarations();
+    let mut advertised = waiter_tool_declarations();
     advertised.extend(tool_declarations(REVIEWS_SERVER_TOOLS));
     *config.nats_tool_declarations.write() = advertised;
 
@@ -1735,7 +1705,7 @@ fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
             ),
             (
                 "wait on new commit after fixes",
-                "link the new head and wait on its SHA",
+                "link the new head and wait again",
             ),
             // The shared waiter guidance stays in both variants.
             (
@@ -1770,20 +1740,6 @@ fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
             );
         }
         assert_branch_watch_guidance(qualified_name, &prompt);
-        for bash_only in [
-            "bash_review_reply",
-            "bash_review_resolve",
-            "bash_review_url",
-            "bash_review_comments",
-            "review_channel_unavailable",
-            "Cloud built-in bash",
-            "REVIEW-CLIENT.md",
-        ] {
-            assert!(
-                !prompt.contains(bash_only),
-                "{qualified_name}: the bash review workflow must not render alongside reviews_*: {bash_only}"
-            );
-        }
         for marker in ["{{", "{%"] {
             assert!(
                 !prompt.contains(marker),
