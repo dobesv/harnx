@@ -220,36 +220,37 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
     window.history.replaceState(null, '', '/review/');
   });
 
-  it('honours retryAfterSeconds and caps backoff in retryWhenReady & parseErrorResponse', async () => {
+  it('honours retryAfterSeconds and header-only Retry-After via ReviewApiClient.compareWhenReady', async () => {
+    const expected = makeComparison(makeReview());
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(preparingResponse(5))
       .mockResolvedValueOnce(preparingResponse(3, true))
-      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+      .mockResolvedValueOnce(jsonResponse(expected));
     vi.stubGlobal('fetch', fetchMock);
 
+    const client = new ReviewApiClient(configBody);
     const delays: number[] = [];
-    let resolved: unknown = null;
-    const promise = retryWhenReady(
-      async () => {
-        const res = await fetch('http://localhost/review/api/compare');
-        if (!res.ok) {
-          const data = (await res.json()) as { error: string; message: string; retry_after_seconds?: number };
-          const header = res.headers.get('retry-after');
-          const retryAfter =
-            data.retry_after_seconds ?? (header ? Number(header) : null);
-          throw new ApiError(res.status, data.error, data.message, retryAfter);
-        }
-        return res.json();
-      },
-      {
-        onPreparing: (_err, _attempt, delayMs) => {
-          delays.push(delayMs);
+    let resolved: ComparisonWithReview | null = null;
+    const promise = client
+      .compareWhenReady(
+        {
+          owner: 'owner',
+          repo: 'repo',
+          base: baseSha,
+          head: headSha,
+          repo_id: 42,
+          merge_base_sha: mergeBaseSha,
         },
-      },
-    ).then((value) => {
-      resolved = value;
-    });
+        {
+          onPreparing: (_err, _attempt, delayMs) => {
+            delays.push(delayMs);
+          },
+        },
+      )
+      .then((value) => {
+        resolved = value;
+      });
 
     await settleFakeTimersUntil(() => delays.length === 1);
     expect(delays).toEqual([5000]);
@@ -258,7 +259,7 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
     await vi.advanceTimersByTimeAsync(4999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // 1ms later -> second attempt fires and gets Retry-After: 3 header (backoff 2s < 3s -> 3s)
+    // 1ms later -> second attempt fires and gets Retry-After: 3 header-only (backoff 2s < 3s -> 3s)
     await vi.advanceTimersByTimeAsync(1);
     await settleFakeTimersUntil(() => delays.length === 2);
     expect(delays).toEqual([5000, 3000]);
@@ -269,7 +270,7 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
     await vi.advanceTimersByTimeAsync(1);
     await promise;
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(resolved).toEqual({ ok: true });
+    expect(resolved).toEqual(expected);
   });
 
   it('parseErrorResponse extracts retryAfterSeconds on 503 preparing and stops when maxWaitMs is reached', async () => {
@@ -374,7 +375,21 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
 
   it('snapshot reopen: retries preparing on both POST /api/snapshot and POST /api/reviews/open with cloning message', async () => {
     const file = makeFile('src/snap.ts');
-    const review = makeReview(headSha);
+    const worktreeTarget = {
+      kind: 'worktree' as const,
+      repo_id: 42,
+      mapping: 'main',
+      head_sha: headSha,
+      fingerprint: 'fp-1',
+    };
+    const baseReview = makeReview(headSha);
+    const review: ReviewVersion = {
+      ...baseReview,
+      review: {
+        ...baseReview.review,
+        target: worktreeTarget,
+      },
+    };
     const snapshot: Snapshot = {
       repo: repository,
       source: 'local',
@@ -392,6 +407,7 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
 
     let snapshotCalls = 0;
     let openCalls = 0;
+    const viewedUrls: string[] = [];
 
     vi.stubGlobal(
       'fetch',
@@ -407,7 +423,7 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
           }
           return jsonResponse({
             snapshot,
-            target: review.review.target,
+            target: worktreeTarget,
             files: [file],
           });
         }
@@ -419,6 +435,7 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
           return jsonResponse(review);
         }
         if (url.includes('/viewed')) {
+          viewedUrls.push(url);
           return jsonResponse({
             revision: 1,
             viewed: { generation, github_user_id: 7, files: {} },
@@ -460,6 +477,11 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
     });
     await settleFakeTimersUntil(() => screen.queryAllByText('src/snap.ts').length > 0);
     expect(openCalls).toBe(3);
+    expect(viewedUrls).toHaveLength(1);
+    const viewedUrl = new URL(viewedUrls[0], 'http://localhost');
+    expect(viewedUrl.pathname).toBe(`/review/api/reviews/42/${headSha}/viewed`);
+    expect(viewedUrl.searchParams.get('mapping')).toBe('main');
+    expect(viewedUrl.searchParams.get('fingerprint')).toBe('fp-1');
     expect(screen.queryByText(/Cloning repository\./)).not.toBeInTheDocument();
   });
 
@@ -1737,6 +1759,522 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
     await settleFakeTimersUntil(() => fileACalls === 3);
+    await settleFakeTimersUntil(
+      () => within(cardA).queryByTestId('mock-pierre-diff') !== null,
+    );
+  });
+
+  it('retryWhenReady: rejects a late success that settles at or after deadlineMs before the timer fires, while preserving epoch cancellation', async () => {
+    const startMs = Date.now();
+
+    // 1. Success resolving at/after deadlineMs before deadline timer runs is rejected with timeout/lastError
+    {
+      let resolveRun: ((value: string) => void) | null = null;
+      const promise = retryWhenReady(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveRun = resolve;
+          }),
+        { deadlineMs: startMs + 5_000 },
+      ).then(
+        (value) => ({ status: 'resolved' as const, value }),
+        (error: unknown) => ({ status: 'rejected' as const, error }),
+      );
+
+      await settleFakeTimersUntil(() => resolveRun !== null);
+      // Advance wall clock past deadline WITHOUT firing the deadline timer (simulates delayed timer)
+      vi.setSystemTime(startMs + 5_000);
+      resolveRun!('late-ok');
+      const outcome = await promise;
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.error).toBeInstanceOf(ApiError);
+        expect((outcome.error as ApiError).code).toBe('request_timeout');
+      }
+    }
+
+    // 2. Late success after an earlier preparing error preserves lastPreparingError
+    {
+      vi.setSystemTime(startMs);
+      let attempt = 0;
+      let resolveSecond: ((value: string) => void) | null = null;
+      const promise = retryWhenReady(
+        () => {
+          attempt += 1;
+          if (attempt === 1) {
+            return Promise.reject(
+              new ApiError(503, 'preparing', 'still cloning', 2),
+            );
+          }
+          return new Promise<string>((resolve) => {
+            resolveSecond = resolve;
+          });
+        },
+        { deadlineMs: startMs + 5_000 },
+      ).then(
+        (value) => ({ status: 'resolved' as const, value }),
+        (error: unknown) => ({ status: 'rejected' as const, error }),
+      );
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await settleFakeTimersUntil(() => resolveSecond !== null);
+      vi.setSystemTime(startMs + 5_000);
+      resolveSecond!('late-ok-2');
+      const outcome = await promise;
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.error).toBeInstanceOf(ApiError);
+        expect((outcome.error as ApiError).code).toBe('preparing');
+      }
+    }
+
+    // 3. Epoch cancellation still wins with caller signal reason even if Date.now() >= deadlineMs
+    {
+      vi.setSystemTime(startMs);
+      const epochController = new AbortController();
+      const abortReason = new DOMException('epoch changed', 'AbortError');
+      let resolveRun: ((value: string) => void) | null = null;
+      const promise = retryWhenReady(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveRun = resolve;
+          }),
+        { deadlineMs: startMs + 5_000, signal: epochController.signal },
+      ).then(
+        (value) => ({ status: 'resolved' as const, value }),
+        (error: unknown) => ({ status: 'rejected' as const, error }),
+      );
+
+      await settleFakeTimersUntil(() => resolveRun !== null);
+      vi.setSystemTime(startMs + 5_000);
+      epochController.abort(abortReason);
+      resolveRun!('late-after-epoch-abort');
+      const outcome = await promise;
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.error).toBe(abortReason);
+      }
+    }
+
+    // 4. Success strictly before deadlineMs is preserved
+    {
+      vi.setSystemTime(startMs);
+      let resolveRun: ((value: string) => void) | null = null;
+      const promise = retryWhenReady(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveRun = resolve;
+          }),
+        { deadlineMs: startMs + 5_000 },
+      );
+
+      await settleFakeTimersUntil(() => resolveRun !== null);
+      vi.setSystemTime(startMs + 4_999);
+      resolveRun!('timely-ok');
+      await expect(promise).resolves.toBe('timely-ok');
+    }
+  });
+
+  it('file scheduler: retains priority Retry-After across shorter and longer sibling 429 cooldowns even when offscreen', async () => {
+    const snapshot: Snapshot = {
+      repo: repository,
+      source: 'github',
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: mergeBaseSha,
+      worktree: null,
+    };
+
+    const runCooldownCase = async (retryAfterSec: number, cooldownMs: number) => {
+      const fileA = makeFile('a.ts');
+      const fileB = makeFile('b.ts');
+      let cooldownActive = false;
+      const calls: Array<{ path: string; at: number }> = [];
+      const cancelled: Array<{ path: string; reason: string }> = [];
+      let aMode: 'preparing' | 'done' = 'preparing';
+      const t0 = Date.now();
+
+      const scheduler = new FileFetchScheduler(
+        {
+          canDispatch: () => !cooldownActive,
+          isEligible: () => true,
+          startFetch: async (_snap, file) => {
+            calls.push({ path: file.new_path!, at: Date.now() - t0 });
+            if (file.new_path === 'a.ts' && aMode === 'preparing') {
+              aMode = 'done';
+              return {
+                status: 'preparing',
+                error: new ApiError(503, 'preparing', 'cloning', retryAfterSec),
+              };
+            }
+            return { status: 'done' };
+          },
+          onPreparingCancelled: (_snap, file, reason) => {
+            cancelled.push({ path: file.new_path!, reason });
+          },
+        },
+        2,
+        30_000,
+      );
+      scheduler.setComparisonContext({ snapshot, files: [fileA, fileB] });
+
+      // Explicit priority click on a.ts -> 503 preparing(retryAfterSec)
+      scheduler.enqueuePriority(snapshot, fileA);
+      await settleFakeTimersUntil(() => calls.length === 1);
+      expect(calls[0]).toEqual({ path: 'a.ts', at: 0 });
+
+      // Sibling file hits 429 cooldown immediately and user scrolls a.ts offscreen
+      cooldownActive = true;
+      scheduler.abortForCooldown();
+      scheduler.updateVisibility([{ key: fileKey(fileA), visible: false }]);
+      expect(cancelled).toEqual([{ path: 'a.ts', reason: 'cooldown' }]);
+
+      const expectedResumeMs = Math.max(retryAfterSec * 1000, cooldownMs);
+
+      if (cooldownMs < retryAfterSec * 1000) {
+        // Cooldown ends BEFORE Retry-After: must NOT dispatch a.ts yet!
+        await vi.advanceTimersByTimeAsync(cooldownMs);
+        cooldownActive = false;
+        scheduler.syncEligibleVisible();
+        await settleFakeTimersUntil(() => true);
+        expect(calls).toHaveLength(1);
+
+        // Just before Retry-After expires: still not dispatched
+        await vi.advanceTimersByTimeAsync(expectedResumeMs - cooldownMs - 1);
+        expect(calls).toHaveLength(1);
+
+        // Exact Retry-After boundary -> dispatches offscreen retained priority a.ts
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        // Retry-After expires BEFORE cooldown: must NOT dispatch during cooldown!
+        await vi.advanceTimersByTimeAsync(retryAfterSec * 1000);
+        await settleFakeTimersUntil(() => true);
+        expect(calls).toHaveLength(1);
+
+        // Still inside cooldown: no dispatch
+        await vi.advanceTimersByTimeAsync(cooldownMs - retryAfterSec * 1000 - 1);
+        expect(calls).toHaveLength(1);
+
+        // Cooldown ends -> dispatches offscreen retained priority a.ts immediately
+        await vi.advanceTimersByTimeAsync(1);
+        cooldownActive = false;
+        scheduler.syncEligibleVisible();
+      }
+
+      await settleFakeTimersUntil(() => calls.length === 2);
+      expect(calls[1]).toEqual({ path: 'a.ts', at: expectedResumeMs });
+    };
+
+    // Sibling 1s cooldown shorter than 5s Retry-After
+    await runCooldownCase(5, 1_000);
+    // Sibling 5s cooldown longer than 2s Retry-After
+    await runCooldownCase(2, 5_000);
+  });
+
+  it('file scheduler: queued preparing retry waiting on a busy slot past deadline exhausts at drain instead of dispatching', async () => {
+    const snapshot: Snapshot = {
+      repo: repository,
+      source: 'github',
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: mergeBaseSha,
+      worktree: null,
+    };
+
+    // 1. Slot opens AT/AFTER preparingMaxWaitMs -> exhausts with lastError without calling startFetch
+    {
+      const fileA = makeFile('a.ts');
+      const fileB = makeFile('b.ts');
+      const calls: string[] = [];
+      const exhausted: Array<{ path: string; code: string; retryAfter: number | null }> = [];
+      let releaseB: (() => void) | null = null;
+
+      const scheduler = new FileFetchScheduler(
+        {
+          canDispatch: () => true,
+          isEligible: () => true,
+          startFetch: async (_snap, file) => {
+            calls.push(file.new_path!);
+            if (file.new_path === 'a.ts') {
+              return {
+                status: 'preparing',
+                error: new ApiError(503, 'preparing', 'cloning a', 4),
+              };
+            }
+            await new Promise<void>((resolve) => {
+              releaseB = resolve;
+            });
+            return { status: 'done' };
+          },
+          onPreparingExhausted: (_snap, file, error) => {
+            exhausted.push({
+              path: file.new_path!,
+              code: error.code,
+              retryAfter: error.retryAfterSeconds,
+            });
+          },
+        },
+        1,
+        5_000,
+      );
+      scheduler.setComparisonContext({ snapshot, files: [fileA, fileB] });
+      scheduler.enqueuePriority(snapshot, fileA);
+      await settleFakeTimersUntil(() => calls.length === 1); // a.ts -> preparingWait(4s)
+
+      scheduler.updateVisibility([{ key: fileKey(fileB), visible: true }]);
+      await settleFakeTimersUntil(() => calls.length === 2 && releaseB !== null); // b.ts holds slot
+
+      // At t=4s (1s before 5s deadline): a.ts timer fires -> moves to priorityQueue while b.ts holds slot
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(calls).toEqual(['a.ts', 'b.ts']);
+      expect(exhausted).toEqual([]);
+
+      // Advance past 5s deadline while b.ts still holds slot, then release b.ts
+      await vi.advanceTimersByTimeAsync(1_500);
+      releaseB!();
+      await settleFakeTimersUntil(() => exhausted.length === 1);
+
+      expect(calls).toEqual(['a.ts', 'b.ts']);
+      expect(exhausted).toEqual([{ path: 'a.ts', code: 'preparing', retryAfter: 4 }]);
+    }
+
+    // 2. Slot opens BEFORE preparingMaxWaitMs -> queued retry dispatches normally
+    {
+      const fileA = makeFile('a.ts');
+      const fileB = makeFile('b.ts');
+      const calls: string[] = [];
+      const exhausted: string[] = [];
+      let aMode: 'preparing' | 'done' = 'preparing';
+      let releaseB: (() => void) | null = null;
+
+      const scheduler = new FileFetchScheduler(
+        {
+          canDispatch: () => true,
+          isEligible: () => true,
+          startFetch: async (_snap, file) => {
+            calls.push(file.new_path!);
+            if (file.new_path === 'a.ts' && aMode === 'preparing') {
+              aMode = 'done';
+              return {
+                status: 'preparing',
+                error: new ApiError(503, 'preparing', 'cloning a', 4),
+              };
+            }
+            if (file.new_path === 'b.ts') {
+              await new Promise<void>((resolve) => {
+                releaseB = resolve;
+              });
+            }
+            return { status: 'done' };
+          },
+          onPreparingExhausted: (_snap, file) => {
+            exhausted.push(file.new_path!);
+          },
+        },
+        1,
+        5_000,
+      );
+      scheduler.setComparisonContext({ snapshot, files: [fileA, fileB] });
+      scheduler.enqueuePriority(snapshot, fileA);
+      await settleFakeTimersUntil(() => calls.length === 1);
+
+      scheduler.updateVisibility([{ key: fileKey(fileB), visible: true }]);
+      await settleFakeTimersUntil(() => calls.length === 2 && releaseB !== null);
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      // Release slot at t=4.5s (< 5s deadline)
+      await vi.advanceTimersByTimeAsync(500);
+      releaseB!();
+      await settleFakeTimersUntil(() => calls.length === 3);
+
+      expect(calls).toEqual(['a.ts', 'b.ts', 'a.ts']);
+      expect(exhausted).toEqual([]);
+    }
+  });
+
+  it('file scheduler: enqueuePriority during in-flight visibility fetch promotes to priority without duplicate fetch and finishes offscreen after preparing', async () => {
+    const snapshot: Snapshot = {
+      repo: repository,
+      source: 'github',
+      base_sha: baseSha,
+      head_sha: headSha,
+      merge_base_sha: mergeBaseSha,
+      worktree: null,
+    };
+    const fileA = makeFile('a.ts');
+    const calls: string[] = [];
+    const cancelled: string[] = [];
+    let resolveInFlight: ((outcome: { status: 'preparing'; error: ApiError } | { status: 'done' }) => void) | null =
+      null;
+
+    const scheduler = new FileFetchScheduler(
+      {
+        canDispatch: () => true,
+        isEligible: () => true,
+        startFetch: async () => {
+          calls.push('a.ts');
+          if (calls.length === 1) {
+            return await new Promise((resolve) => {
+              resolveInFlight = resolve;
+            });
+          }
+          return { status: 'done' };
+        },
+        onPreparingCancelled: (_snap, file) => {
+          cancelled.push(file.new_path!);
+        },
+      },
+      1,
+      20_000,
+    );
+
+    scheduler.setComparisonContext({ snapshot, files: [fileA] });
+    scheduler.updateVisibility([{ key: fileKey(fileA), visible: true }]);
+    await settleFakeTimersUntil(() => resolveInFlight !== null);
+    expect(calls).toEqual(['a.ts']);
+
+    // User clicks file in FileTree while visibility request is still in-flight -> promotes without duplicate fetch
+    scheduler.enqueuePriority(snapshot, fileA);
+    expect(calls).toEqual(['a.ts']);
+
+    // User scrolls away even before 503 preparing arrives, then in-flight request resolves with 503 preparing
+    scheduler.updateVisibility([{ key: fileKey(fileA), visible: false }]);
+    resolveInFlight!({
+      status: 'preparing',
+      error: new ApiError(503, 'preparing', 'cloning', 2),
+    });
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settleFakeTimersUntil(() => calls.length === 2);
+    expect(calls).toEqual(['a.ts', 'a.ts']);
+    expect(cancelled).toEqual([]);
+  });
+
+  it('App integration: selecting a file in FileTree during an in-flight visibility fetch preserves priority retry when scrolled offscreen', async () => {
+    class LocalControlledObserver implements IntersectionObserver {
+      static latest: LocalControlledObserver | null = null;
+      private readonly cb: IntersectionObserverCallback;
+      private readonly targets = new Map<string, Element>();
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+        LocalControlledObserver.latest = this;
+      }
+      observe(el: Element): void {
+        const path = el.getAttribute('data-file-path');
+        if (path) this.targets.set(path, el);
+      }
+      unobserve(el: Element): void {
+        const path = el.getAttribute('data-file-path');
+        if (path) this.targets.delete(path);
+      }
+      disconnect(): void {
+        this.targets.clear();
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+      emit(entries: Array<{ path: string; isIntersecting: boolean }>): void {
+        const records = entries
+          .map(({ path, isIntersecting }) => {
+            const target = this.targets.get(path);
+            return target
+              ? ({ target, isIntersecting } as IntersectionObserverEntry)
+              : null;
+          })
+          .filter((item): item is IntersectionObserverEntry => item !== null);
+        if (records.length > 0) {
+          this.cb(records, this);
+        }
+      }
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly scrollMargin = '';
+      readonly thresholds = [];
+    }
+
+    vi.stubGlobal('IntersectionObserver', LocalControlledObserver);
+
+    const fileA = makeFile('src/file-a.ts');
+    const review = makeReview(headSha);
+    const comparison = makeComparison(review, [fileA]);
+    window.history.replaceState(
+      null,
+      '',
+      `/review/owner/repo/compare/${baseSha}...${headSha}?repo_id=42&merge_base_sha=${mergeBaseSha}`,
+    );
+
+    let fileACalls = 0;
+    let resolveFirstFetch: ((res: Response) => void) | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/review/api/config')) return jsonResponse(configBody);
+        if (url.endsWith('/review/api/auth/session')) return jsonResponse(sessionBody);
+        if (url.includes('/review/api/compare')) return jsonResponse(comparison);
+        if (url.includes('/viewed')) {
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation, github_user_id: 7, files: {} },
+          });
+        }
+        if (url.endsWith('/review/api/file')) {
+          fileACalls += 1;
+          if (fileACalls === 1) {
+            return await new Promise<Response>((resolve) => {
+              resolveFirstFetch = resolve;
+            });
+          }
+          return jsonResponse(makeFileContent(fileA));
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    render(<App />);
+    await settleFakeTimersUntil(
+      () =>
+        LocalControlledObserver.latest !== null &&
+        screen.queryByLabelText('Diff for src/file-a.ts') !== null,
+    );
+
+    // Visibility triggers automatic fetch
+    await act(async () => {
+      LocalControlledObserver.latest!.emit([{ path: 'src/file-a.ts', isIntersecting: true }]);
+      await Promise.resolve();
+    });
+    await settleFakeTimersUntil(() => resolveFirstFetch !== null);
+    expect(fileACalls).toBe(1);
+
+    // Click file in FileTree while automatic visibility request is still in-flight (no duplicate fetch)
+    await act(async () => {
+      fireEvent.click(
+        within(screen.getByLabelText('Changed files')).getByRole('button', {
+          name: /src\/file-a\.ts/i,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(fileACalls).toBe(1);
+
+    // First request resolves with 503 preparing(2), then user scrolls card offscreen
+    await act(async () => {
+      resolveFirstFetch!(preparingResponse(2));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      LocalControlledObserver.latest!.emit([{ path: 'src/file-a.ts', isIntersecting: false }]);
+      await Promise.resolve();
+    });
+
+    // Advance 2s -> priority retry still executes offscreen and renders diff
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    await settleFakeTimersUntil(() => fileACalls === 2);
+    const cardA = screen.getByLabelText('Diff for src/file-a.ts');
     await settleFakeTimersUntil(
       () => within(cardA).queryByTestId('mock-pierre-diff') !== null,
     );

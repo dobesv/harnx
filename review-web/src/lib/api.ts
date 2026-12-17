@@ -244,7 +244,14 @@ export async function retryWhenReady<T>(
         throw deadlineTimeoutError();
       }
       try {
-        return await raceWithAbort(run(attemptSignal), attemptSignal);
+        const result = await raceWithAbort(run(attemptSignal), attemptSignal);
+        if (options.signal?.aborted) {
+          throw options.signal.reason;
+        }
+        if (deadlineExpired || Date.now() >= deadlineMs) {
+          throw deadlineTimeoutError();
+        }
+        return result;
       } catch (error) {
         if (options.signal?.aborted) {
           throw options.signal.reason;
