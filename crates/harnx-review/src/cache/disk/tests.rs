@@ -144,3 +144,81 @@ async fn condemned_cleanup_excludes_writers_and_readers_through_marker_clear() {
         assert!(cache.locks.try_read_exclusive(42).unwrap().is_some());
     }
 }
+
+#[tokio::test]
+async fn permanent_unbound_bytes_are_terminal_even_when_trusted_clones_are_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_repo_bytes: 1024,
+        max_cache_bytes: 2048,
+        ..Limits::default()
+    };
+    let cache = cache_with(&dir.path().join("cache"), limits).await;
+    let unbound = cache.repo_path(999);
+    std::fs::create_dir(&unbound).unwrap();
+    std::fs::write(unbound.join("keep"), vec![1; 1025]).unwrap();
+    let trusted = cache.repo_path(43);
+    std::fs::create_dir(&trusted).unwrap();
+    write_binding(
+        &trusted,
+        &Binding {
+            provenance: ObjectProvenance::VerifiedGithubHeads,
+            repo_id: 43,
+            last_used: super::super::now(),
+            last_fetch: super::super::now(),
+            inventory_generation: 1,
+            publishing: false,
+        },
+    )
+    .await
+    .unwrap();
+    touch_used(&trusted).await.unwrap();
+    let reader = cache.locks.try_read(43).unwrap().unwrap();
+    let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
+    let error = cache.reserve(42, &maintenance).await.unwrap_err();
+    assert_eq!(error.code, "resource_limit");
+    assert_eq!(error.message, super::permanent_capacity().message);
+    assert_eq!(std::fs::read(unbound.join("keep")).unwrap(), vec![1; 1025]);
+    drop(reader);
+    assert_eq!(
+        cache.reserve(42, &maintenance).await.unwrap_err().message,
+        error.message
+    );
+    assert!(
+        trusted.exists(),
+        "releasing readers cannot repair permanent occupancy"
+    );
+    std::fs::remove_dir_all(unbound).unwrap();
+    cache.reserve(42, &maintenance).await.unwrap();
+}
+
+/// A finalizer can unlink the binding before its packfiles. The marker, not the
+/// partially removed binding, distinguishes this from operator-owned occupancy.
+#[tokio::test]
+async fn condemned_partial_deletion_is_transient_capacity_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_repo_bytes: 1024,
+        max_cache_bytes: 2048,
+        max_repositories: 1,
+        ..Limits::default()
+    };
+    let cache = cache_with(&dir.path().join("cache"), limits).await;
+    let condemned = cache.repo_path(43);
+    std::fs::create_dir(&condemned).unwrap();
+    std::fs::write(condemned.join("remaining-pack"), vec![1; 1025]).unwrap();
+    cache.locks.condemn(43).unwrap();
+    let writer = cache.locks.try_write(43).unwrap().unwrap();
+    let reader = cache.locks.try_read_exclusive(43).unwrap().unwrap();
+    let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
+    let error = cache.reserve(42, &maintenance).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "cache full; active repositories cannot be evicted"
+    );
+    assert!(condemned.is_dir());
+    drop(reader);
+    drop(writer);
+    cache.reserve(42, &maintenance).await.unwrap();
+    assert!(!condemned.exists());
+}

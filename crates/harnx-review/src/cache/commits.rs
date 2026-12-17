@@ -79,6 +79,7 @@ impl Cache {
 
     /// Writer job: fetch and publish one commit GitHub has proven belongs to `repo`.
     /// Callers must verify the commit with GitHub first.
+    // qual:allow(iosp) — recovery, bounded admission, proof verification and publication must run under the same write lease in this order.
     pub async fn fetch_commit(
         &self,
         lease: &WriteLease,
@@ -100,13 +101,24 @@ impl Cache {
             return Ok(());
         }
         let missing = self.git.resolve(&path, id).await?.as_deref() != Some(id);
-        let ids = [id];
-        let refs = if missing { ids.as_slice() } else { &[] };
-        // Even an already-present object needs admission for its publication metadata.
+        let maintenance = if missing {
+            self.grow(lease, repo, &path, &[id])
+                .await
+                .map_err(unavailable_for_git_failure)?
+        } else {
+            self.locks
+                .maintenance_within(self.config.limits.fetch_timeout)
+                .await?
+        };
+        let references = [format!("{}{id}", super::publication::PUBLISHED)];
+        let projected = self.publication_size(&path, &references, None).await?;
         let maintenance = self
-            .grow(lease, repo, &path, refs)
-            .await
-            .map_err(unavailable_for_git_failure)?;
+            .accept_publication(lease, maintenance, projected)
+            .await?;
+        if !missing {
+            self.reserve_target(id_repo, projected, &maintenance)
+                .await?;
+        }
         if missing && self.git.resolve(&path, id).await?.as_deref() != Some(id) {
             return Err(Error::unavailable());
         }

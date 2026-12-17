@@ -42,12 +42,38 @@ impl Cache {
 
     /// Holds the maintenance lock. Reserves worst-case growth for `active` before a fetch:
     /// a repository slot too when `active` has no clone yet.
-    // qual:allow(iosp) — Storage reservation must recheck capacity after each conditional eviction; preplanning deletes races other processes.
     pub(super) async fn reserve(&self, active: u64, maintenance: &Held) -> Result<()> {
+        self.reserve_target(active, self.config.limits.max_repo_bytes, maintenance)
+            .await
+    }
+
+    /// Metadata-only publication reserves its bounded final size, not another full transfer.
+    // qual:allow(iosp) — Storage reservation must recheck capacity after each conditional eviction; preplanning deletes races other processes.
+    pub(super) async fn reserve_target(
+        &self,
+        active: u64,
+        target_bytes: u64,
+        maintenance: &Held,
+    ) -> Result<()> {
         self.sweep_locked(Some(active), maintenance).await?;
         let (mut repos, extra) = self.disk_entries().await?;
         repos.sort_by_key(|entry| entry.last_used());
         let mut budget = StorageBudget::new(&repos, extra, active, &self.config.limits)?;
+        budget.repo_cap = target_bytes;
+        // Even releasing every reader/writer cannot reclaim untrusted directories. Fail
+        // before evicting healthy clones when only operator removal could admit this work.
+        let mut reclaimable = StorageBudget::new(&repos, 0, active, &self.config.limits)?;
+        reclaimable.repo_cap = target_bytes;
+        for entry in &repos {
+            // A condemned clone may have lost its binding halfway through deletion.
+            // Its remaining occupancy is still transient while the finalizer holds locks.
+            if entry.evictable(active) || self.locks.is_condemned(entry.id)? {
+                reclaimable.release(entry.bytes);
+            }
+        }
+        if !reclaimable.has_room() {
+            return Err(permanent_capacity());
+        }
         for entry in repos {
             if budget.has_room() {
                 break;
@@ -199,6 +225,10 @@ impl Cache {
         remove_tree(self.repo_path(id), (_write.clone(), _read.clone())).await?;
         self.locks.clear_condemned(id)
     }
+}
+
+pub(super) fn permanent_capacity() -> Error {
+    Error::limit("cache full; unbound repositories require operator removal")
 }
 
 fn enforce_repo_size(bytes: u64, cap: u64) -> Result<()> {

@@ -99,14 +99,14 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
 // qual:allow(iosp) — Recursive repair must check each entry for links before descending or changing its attributes.
 fn make_writable(path: &Path) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
+    #[cfg(not(windows))]
     if metadata.is_symlink() {
         return Ok(());
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if !repairable_windows_entry(metadata.is_symlink(), metadata.file_attributes()) {
             return Ok(());
         }
     }
@@ -123,6 +123,14 @@ fn make_writable(path: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Some reparse tags aren't classified as symlinks by Rust. Reject the attribute itself,
+/// before touching permissions or descending, even for a non-symlink reparse entry.
+#[cfg(any(windows, test))]
+fn repairable_windows_entry(is_symlink: bool, attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    !is_symlink && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
 /// `spawn_blocking` outlives cancellation of its waiter. Keep exclusion in the closure,
@@ -404,5 +412,61 @@ mod readonly_tests {
         assert!(std::fs::metadata(&keep).unwrap().permissions().readonly());
         remove_entry(dir.path()).unwrap();
         assert!(keep.exists());
+    }
+}
+
+#[cfg(test)]
+mod reparse_policy_tests {
+    use super::repairable_windows_entry;
+
+    /// Junction fixtures alone can short-circuit on is_symlink. Exercise the independent
+    /// attribute policy used by make_writable with that classification explicitly false.
+    #[test]
+    fn windows_reparse_attribute_blocks_repair_without_symlink_classification() {
+        const READONLY: u32 = 0x1;
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE_POINT: u32 = 0x400;
+        for ordinary in [0, READONLY, DIRECTORY, READONLY | DIRECTORY] {
+            assert!(repairable_windows_entry(false, ordinary));
+            assert!(!repairable_windows_entry(false, ordinary | REPARSE_POINT));
+            assert!(!repairable_windows_entry(true, ordinary));
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod reparse_windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn windows_junction_repair_and_cleanup_leave_external_readonly_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let keep = outside.path().join("keep");
+        std::fs::write(&keep, b"external target").unwrap();
+        let mut permissions = std::fs::metadata(&keep).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&keep, permissions).unwrap();
+        let link = dir.path().join("junction");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J failed: {output:?}");
+        use std::os::windows::fs::MetadataExt;
+        assert_ne!(
+            std::fs::symlink_metadata(&link).unwrap().file_attributes() & 0x400,
+            0
+        );
+        make_writable(dir.path()).unwrap();
+        assert!(std::fs::metadata(&keep).unwrap().permissions().readonly());
+        remove_tree(dir.path().to_owned(), ()).await.unwrap();
+        assert_eq!(std::fs::read(&keep).unwrap(), b"external target");
+        assert!(std::fs::metadata(&keep).unwrap().permissions().readonly());
+        // The fixture owns the external file; make its cleanup possible after assertions.
+        make_writable(outside.path()).unwrap();
     }
 }

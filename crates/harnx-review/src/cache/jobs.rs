@@ -238,7 +238,13 @@ impl Cache {
             "harnx-review writer job for repository {id} failed: {}: {}",
             error.code, error.message
         );
-        if self.config.limits.failure_backoff.is_zero() || contended(error) {
+        // Root capacity is not a failed clone/pin. Surface permanent occupancy as a
+        // terminal error, but allow immediate recovery after the operator removes it.
+        if self.config.limits.failure_backoff.is_zero()
+            || contended(error)
+            || (error.code == super::disk::permanent_capacity().code
+                && error.message == super::disk::permanent_capacity().message)
+        {
             return;
         }
         if let Ok(mut failures) = self.jobs.failures.lock() {

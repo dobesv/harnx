@@ -308,11 +308,13 @@ other processes keep serving the commits they had. Idle eviction renames a clone
 `.evict-` tombstone before deleting it, and never while another process reads it; the
 last-use time is the mtime of the clone's `harnx-review-used` file. Reserve worst-case repo
 growth before fetching, monitor disk usage every 200 ms, and measure the clone after every
-fetch, even a failed one. A clone over the per-repo limit is marked condemned in
-`.failures/` before any ref is published, so new requests get an error, and is deleted once
-current readers finish. Short transient disk overshoot between checks is possible; provision
-filesystem/container disk quotas for a hard physical limit. No partial clone/promisor fetch
-or per-blob GitHub API read, and no cache volume shared between hosts.
+fetch, even a failed one. Before warm publication, also admit a conservative bound on new
+loose refs, existing reflog appends and binding growth under the same reservation; an
+already-present pin reserves only its metadata growth. A clone over the per-repo limit is
+marked condemned in `.failures/` before any ref is published, so new requests get an error,
+and is deleted once current readers finish. Short transient disk overshoot between checks
+is possible; provision filesystem/container disk quotas for a hard physical limit. No partial
+clone/promisor fetch or per-blob GitHub API read, and no cache volume shared between hosts.
 
 Clones and fetches run as detached writer jobs, so a request never holds one open. A
 request that needs a clone or a missing commit starts the job (or joins one already
@@ -322,7 +324,9 @@ hasn't finished, the request answers `503 preparing` with `Retry-After: 2` (see
 doesn't cancel it. A refresh that only checks whether a branch moved never delays a
 request: it serves the tip already cached. Each process runs at most 4 writer jobs at a
 time; past that, a request needing a new one also gets `preparing`. While another process
-holds a repository's write lock, requests in this process get `preparing` too. `reviews_link`
+holds a repository's write lock, requests in this process get `preparing` too. A busy
+cleanup read lock at writer handoff or cache capacity held by active readers/writers also
+returns `preparing` without clone-failure backoff. `reviews_link`
 starts the cold clone in the background, so the linked page usually finds it running or
 done. A clone that fails with a repository error (for example oversize) records the error
 in `.failures/<id>.json`; every process sharing the root returns that error without
@@ -343,9 +347,13 @@ Job Object to terminate Git children instead of a Unix supervisor with inherited
 The next writer removes leftover temp packs and stale ref `.lock` files.
 
 Numeric cache directories include checked immutable-id sidecars. Corrupt/unbound directories
-are never reused or automatically evicted; they count toward quotas but do not prevent
-unrelated repositories starting. To recover, stop this replica and remove its corrupt cache
-directory. Hidden incomplete clones/eviction tombstones are removed at startup/cleanup.
+are never reused or automatically evicted; they count toward quotas. Unrelated repositories
+can start when capacity permits. If those directories alone leave too little capacity even
+after every trusted eviction, requests return terminal `413 resource_limit` naming operator
+removal, not `preparing`. This root-capacity error is not recorded as a clone failure; an
+immediate retry can succeed after recovery. To recover, stop processes sharing the root
+and remove the corrupt cache directory. Hidden incomplete clones/eviction tombstones are
+removed at startup/cleanup.
 
 **Upgrading a pre-provenance cache:** An old id-only sidecar does not prove which
 repository supplied its objects. Stop the old replica and start the new one with an empty

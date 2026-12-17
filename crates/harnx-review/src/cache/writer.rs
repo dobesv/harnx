@@ -134,7 +134,9 @@ impl Cache {
 
     /// Fetches `ids` into the live clone under quota admission. Whatever the fetch returns,
     /// git has been reaped when it does, and the clone is measured: over the cap, it is
-    /// condemned before any ref is published and deleted once readers finish.
+    /// condemned before any ref is published and deleted once readers finish. Returns the
+    /// maintenance reservation, which the caller retains through metadata preflight and
+    /// publication. Metadata-only pins use bounded admission instead of this transfer path.
     pub(super) async fn grow(
         &self,
         lease: &WriteLease,
@@ -152,12 +154,25 @@ impl Cache {
             locks: &files,
             timeout: self.config.limits.fetch_timeout,
         };
-        let fetched = if ids.is_empty() {
-            Ok(())
-        } else {
-            self.fetch(path, repo, ids, Some(&supervision)).await
-        };
+        let fetched = self.fetch(path, repo, ids, Some(&supervision)).await;
         self.check_growth(lease, path, maintenance, fetched).await
+    }
+
+    /// Reject bounded publication growth before making any new ref observable. The
+    /// reservation stays held through publication; readers still need no maintenance lock.
+    pub(super) async fn accept_publication(
+        &self,
+        lease: &WriteLease,
+        maintenance: super::locks::Held,
+        projected_bytes: u64,
+    ) -> Result<super::locks::Held> {
+        if projected_bytes > self.config.limits.max_repo_bytes {
+            self.locks.condemn(lease.repo_id)?;
+            drop(maintenance);
+            self.delete_condemned(lease).await?;
+            return Err(Error::limit("repository disk limit exceeded"));
+        }
+        Ok(maintenance)
     }
 
     /// Check transfer and publication bytes while the same reservation still excludes
@@ -305,5 +320,57 @@ impl WriteLease {
 
     pub(super) fn file(&self) -> &std::fs::File {
         self.write.file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercise reopen itself, not a prepare error that returns before the handoff.
+    #[tokio::test]
+    async fn busy_reopen_returns_preparing_without_waiting_for_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = super::super::disk::tests::cache_with(
+            &dir.path().join("cache"),
+            crate::config::Limits::default(),
+        )
+        .await;
+        let path = cache.repo_path(42);
+        std::fs::create_dir(&path).unwrap();
+        layout::write_binding(
+            &path,
+            &Binding {
+                provenance: ObjectProvenance::VerifiedGithubHeads,
+                repo_id: 42,
+                last_used: now(),
+                last_fetch: now(),
+                inventory_generation: 1,
+                publishing: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut handle = CacheHandle {
+            entry: cache.entry(42).unwrap(),
+            lease: None,
+            _local_guard: None,
+            path,
+            local: false,
+            mapping: None,
+            repo_id: 42,
+        };
+        let cleanup = cache.locks.try_read_exclusive(42).unwrap().unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), cache.reopen(&mut handle))
+            .await
+            .expect("reopen waited for cleanup instead of returning preparing")
+            .unwrap_err();
+        assert_eq!(error.code, "preparing");
+        assert!(handle.lease.is_none());
+        // Cleanup still excludes readers at return. Releasing it makes the same reopen ready.
+        assert!(cache.locks.try_read(42).unwrap().is_none());
+        drop(cleanup);
+        cache.reopen(&mut handle).await.unwrap();
+        assert!(handle.lease.is_some());
     }
 }

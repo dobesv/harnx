@@ -109,13 +109,38 @@ impl Cache {
         let heads = self.head_inventory(repo).await?;
         let tips = super::heads::tips(&heads);
         let maintenance = self.grow(lease, repo, path, &tips).await?;
+        // Freeze these values before admission so the eventual binding cannot grow later.
+        let published = Binding {
+            inventory_generation: binding
+                .inventory_generation
+                .checked_add(1)
+                .ok_or_else(Error::internal)?,
+            publishing: false,
+            last_used: now(),
+            last_fetch: now(),
+            ..binding
+        };
+        let references: Vec<_> = heads
+            .keys()
+            .map(|branch| format!("{}{branch}", super::publication::TRACKING))
+            .chain(
+                tips.iter()
+                    .map(|oid| format!("{}{oid}", super::publication::PUBLISHED)),
+            )
+            .collect();
+        let projected = self
+            .publication_size(path, &references, Some(&published))
+            .await?;
+        let maintenance = self
+            .accept_publication(lease, maintenance, projected)
+            .await?;
         let files = [lease.file(), maintenance.file()];
         let supervision = Supervision {
             locks: &files,
             timeout: self.config.limits.git_timeout,
         };
         let published = self
-            .publish_inventory(path, &heads, &tips, binding, &supervision)
+            .publish_inventory(path, &heads, &tips, &published, &supervision)
             .await;
         self.check_growth(lease, path, maintenance, published)
             .await
@@ -127,26 +152,17 @@ impl Cache {
         path: &Path,
         heads: &std::collections::BTreeMap<String, String>,
         tips: &[&str],
-        binding: Binding,
+        published: &Binding,
         supervision: &Supervision<'_>,
     ) -> Result<()> {
-        let generation = binding.inventory_generation + 1;
         let publishing = Binding {
-            inventory_generation: generation,
             publishing: true,
-            last_used: now(),
-            ..binding
+            ..published.clone()
         };
         super::layout::write_binding(path, &publishing).await?;
         self.publish_heads(path, heads, tips, Some(supervision))
             .await?;
-        let published = Binding {
-            publishing: false,
-            last_fetch: now(),
-            last_used: now(),
-            ..publishing
-        };
-        super::layout::write_binding(path, &published).await
+        super::layout::write_binding(path, published).await
     }
 
     async fn refresh_local(

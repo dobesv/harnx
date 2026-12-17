@@ -199,18 +199,33 @@ async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     drop(service);
     let mut config = fixture.config("cache");
     config.limits.max_repositories = 1;
-    let service = Service::new(config, fixture.github()).await.unwrap();
+    let root = config.cache_root.clone();
+    let service = Service::new_shared(config.clone(), fixture.github())
+        .await
+        .unwrap();
+    let peer = Service::new_shared(config, fixture.github()).await.unwrap();
     fixture.state.id.store(100, Ordering::SeqCst);
-    // Shared capacity cannot admit this repository, but its clone has not failed.
-    // Removing the unknown directory must allow a retry without repository backoff.
-    assert_eq!(
-        service
-            .compare(request(&fixture), 100)
-            .await
-            .unwrap_err()
-            .code,
-        "preparing"
-    );
+    // No reader release can free the unknown directory's slot. Surface operator action,
+    // without poisoning the next clone after that action (in this process or its peer).
+    for service in [&service, &peer] {
+        let error = service.compare(request(&fixture), 100).await.unwrap_err();
+        assert_eq!(error.code, "resource_limit");
+        assert_eq!(
+            error.message,
+            "cache full; unbound repositories require operator removal"
+        );
+        assert!(!root.join(".failures/100.json").exists());
+        assert!(root.join("999/invalid").exists());
+        assert!(
+            root.join("42").exists(),
+            "do not evict healthy clones for an impossible admission"
+        );
+    }
+    std::fs::remove_dir_all(root.join("999")).unwrap();
+    for service in [&service, &peer] {
+        let ready = service.compare(request(&fixture), 100).await.unwrap();
+        assert_eq!(ready.snapshot.repo.id, 100);
+    }
 }
 
 #[tokio::test]

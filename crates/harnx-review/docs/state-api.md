@@ -416,8 +416,12 @@ diff reads, comment creation (which needs the quoted code) and `POST /api/machin
 after authorization. The server waits up to 3 seconds before answering; the clone or
 fetch keeps running in the background, and retrying the same request after
 `retry_after_seconds` succeeds once it lands. Nothing was written, so retrying is always
-safe. The server doesn't retry comment creation itself. A failed clone or fetch returns
-its real error instead (for example 413 `resource_limit` for an oversize repository, or
+safe. The server doesn't retry comment creation itself. Writer admission saturation,
+capacity held by active readers/writers, and a busy cleanup read lock at writer handoff
+also return `preparing`, without clone-failure backoff. Capacity permanently occupied by
+unbound/corrupt cache directories returns terminal `413 resource_limit` requiring operator
+removal, without recording a clone failure. A failed clone or fetch returns its real error
+instead (for example 413 `resource_limit` for an oversize repository, or
 `github_unavailable`), not `preparing`. Configured-local sources never answer `preparing`.
 
 Inactive retention defaults to 30 days (`--review-retention-seconds` /

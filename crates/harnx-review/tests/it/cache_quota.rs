@@ -528,13 +528,10 @@ async fn cold_clone_metadata_must_fit_before_publication() {
 
 /// An inventory-generation digit added after the transfer also counts against quota.
 #[tokio::test]
-async fn warm_refresh_metadata_must_fit_before_success() {
+async fn warm_refresh_metadata_must_fit_before_publication() {
     let f = Fixture::new().await;
     let config = f.config("refresh-metadata");
-    let reference = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
-    let old = reference.compare(request(&f), 42).await.unwrap();
+    let (_, old) = populate_shared(&f, &config).await;
     let live = config.cache_root.join("42");
     let binding = live.join("harnx-review-binding.json");
     let mut value: serde_json::Value =
@@ -544,12 +541,40 @@ async fn warm_refresh_metadata_must_fit_before_success() {
     let mut config = config;
     config.limits.max_repo_bytes = root_bytes(&live).await;
     let service = Service::new_shared(config, f.github()).await.unwrap();
-    let writer = service.cache.elect(42).await.unwrap();
-    let error = service
+    git(
+        &f.remote,
+        &["update-ref", "refs/heads/metadata-only", &f.feature],
+    )
+    .await;
+    let reader = service
         .cache
-        .refresh_repository(&writer, &old.snapshot.repo, true, None)
+        .acquire(&old.snapshot.repo, Source::Github)
         .await
-        .unwrap_err();
+        .unwrap();
+    let before = git(
+        &live,
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+    )
+    .await;
+    let rejected = tokio::spawn(forced_refresh(service.clone(), old.snapshot.repo));
+    wait_for_condemnation(&live).await;
+    assert_eq!(
+        git(
+            &live,
+            &["for-each-ref", "--format=%(objectname) %(refname)"]
+        )
+        .await,
+        before,
+        "metadata-rejected tracking refs must never become visible"
+    );
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&binding).unwrap()).unwrap();
+    assert_eq!(
+        after, value,
+        "rejected inventory must not advance the binding"
+    );
+    drop(reader);
+    let error = rejected.await.unwrap().unwrap_err();
     assert_eq!(error.message, "repository disk limit exceeded");
     assert_eq!(service.git.metrics.fetches.load(SeqCst), 1);
     assert!(!live.exists());
@@ -557,17 +582,117 @@ async fn warm_refresh_metadata_must_fit_before_success() {
 
 /// Publishing an already-present, uncertified pin grows refs even when no fetch is needed.
 #[tokio::test]
-async fn warm_pin_metadata_must_fit_before_success() {
+async fn warm_pin_metadata_must_fit_before_publication() {
     let f = Fixture::new().await;
     let config = f.config("pin-metadata");
+    let (reference, old) = populate_shared(&f, &config).await;
+    let live = config.cache_root.join("42");
+    let oid = import_unpublished_pin(&f, &live).await;
+    assert!(!reference
+        .cache
+        .commit_ready(&live, false, &oid)
+        .await
+        .unwrap());
+    let mut config = config;
+    config.limits.max_repo_bytes = root_bytes(&live).await;
+    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let reader = service
+        .cache
+        .acquire(&old.snapshot.repo, Source::Github)
+        .await
+        .unwrap();
+    let rejected = {
+        let service = service.clone();
+        let oid = oid.clone();
+        tokio::spawn(async move {
+            let writer = service.cache.elect(42).await.unwrap();
+            service
+                .cache
+                .fetch_commit(&writer, &old.snapshot.repo, &oid)
+                .await
+        })
+    };
+    wait_for_condemnation(&live).await;
+    assert!(
+        !service
+            .cache
+            .commit_ready(&live, false, &oid)
+            .await
+            .unwrap(),
+        "metadata-rejected proof must never become readable"
+    );
+    assert!(!live
+        .join(format!("refs/harnx-review/published/{oid}"))
+        .exists());
+    drop(reader);
+    let error = rejected.await.unwrap().unwrap_err();
+    assert_eq!(error.message, "repository disk limit exceeded");
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
+    assert!(!live.exists());
+}
+
+async fn wait_for_condemnation(live: &Path) {
+    let marker = live.parent().unwrap().join(".failures/42.condemned");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("metadata growth must be condemned while existing reader keeps refs inspectable");
+    assert!(live.is_dir(), "deletion must wait for reader");
+}
+
+/// A no-transfer proof needs only its ref bytes, not a full max-repo reservation.
+#[tokio::test]
+async fn metadata_only_pin_fits_without_evicting_busy_peer() {
+    let f = Fixture::new().await;
+    let config = f.config("pin-delta");
     let reference = Service::new_shared(config.clone(), f.github())
         .await
         .unwrap();
     let old = reference.compare(request(&f), 42).await.unwrap();
-    let oid = super::fixtures::advance_feature(&f).await;
+    f.state.id.store(43, SeqCst);
+    let peer_repo = reference
+        .compare(request(&f), 43)
+        .await
+        .unwrap()
+        .snapshot
+        .repo;
+    f.state.id.store(42, SeqCst);
     let live = config.cache_root.join("42");
+    let oid = import_unpublished_pin(&f, &live).await;
+    let current = root_bytes(&live).await;
+    let peer_bytes = root_bytes(&config.cache_root.join("43")).await;
+    let mut config = config;
+    config.limits.max_cache_bytes = current + peer_bytes + 41;
+    config.limits.max_repo_bytes = config.limits.max_cache_bytes;
+    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let reader = service
+        .cache
+        .acquire(&peer_repo, Source::Github)
+        .await
+        .unwrap();
+    let writer = service.cache.elect(42).await.unwrap();
+    service
+        .cache
+        .fetch_commit(&writer, &old.snapshot.repo, &oid)
+        .await
+        .unwrap();
+    assert!(service
+        .cache
+        .commit_ready(&live, false, &oid)
+        .await
+        .unwrap());
+    assert_eq!(root_bytes(&live).await, current + 41);
+    assert_eq!(root_bytes(&reader.path).await, peer_bytes);
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
+}
+
+async fn import_unpublished_pin(f: &Fixture, live: &Path) -> String {
+    let oid = super::fixtures::advance_feature(f).await;
     git(
-        &live,
+        live,
         &[
             "fetch",
             "--no-tags",
@@ -577,21 +702,71 @@ async fn warm_pin_metadata_must_fit_before_success() {
         ],
     )
     .await;
-    assert!(!reference
-        .cache
-        .commit_ready(&live, false, &oid)
+    oid
+}
+
+async fn populate_shared(
+    f: &Fixture,
+    config: &ServiceConfig,
+) -> (std::sync::Arc<Service>, harnx_review::model::Comparison) {
+    let service = Service::new_shared(config.clone(), f.github())
         .await
-        .unwrap());
-    let mut config = config;
-    config.limits.max_repo_bytes = root_bytes(&live).await;
+        .unwrap();
+    let comparison = service.compare(request(f), 42).await.unwrap();
+    (service, comparison)
+}
+
+/// Packed refs need loose replacements, and an existing reflog appends even when
+/// automatic reflog creation is disabled. Both must fit before changing tracking refs.
+#[tokio::test]
+async fn warm_reflog_growth_must_fit_before_publication() {
+    let f = Fixture::new().await;
+    let mut config = f.config("reflog-metadata");
+    let (_, old) = populate_shared(&f, &config).await;
+    let live = config.cache_root.join("42");
+    git(&live, &["pack-refs", "--all"]).await;
+    git(&live, &["config", "core.logAllRefUpdates", "always"]).await;
+    let log = live.join("logs/refs/remotes/origin/main");
+    tokio::fs::create_dir_all(log.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&log, b"").await.unwrap();
+    let before = root_bytes(&live).await;
+    let previous = git(&live, &["rev-parse", "refs/remotes/origin/main"]).await;
+    assert_ne!(previous, f.feature);
+    // Four existing refs can each acquire a 41-byte loose replacement. The log's
+    // append is the only remaining growth that can push publication over this cap.
+    config.limits.max_repo_bytes = before + 4 * 41;
     let service = Service::new_shared(config, f.github()).await.unwrap();
-    let writer = service.cache.elect(42).await.unwrap();
-    let error = service
+    let reader = service
         .cache
-        .fetch_commit(&writer, &old.snapshot.repo, &oid)
+        .acquire(&old.snapshot.repo, Source::Github)
         .await
-        .unwrap_err();
-    assert_eq!(error.message, "repository disk limit exceeded");
-    assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
+        .unwrap();
+    git(&f.remote, &["update-ref", "refs/heads/main", &f.feature]).await;
+    let rejected = tokio::spawn(forced_refresh(service.clone(), old.snapshot.repo));
+    wait_for_condemnation(&live).await;
+    assert_eq!(
+        git(&live, &["rev-parse", "refs/remotes/origin/main"]).await,
+        previous,
+        "reflog-rejected tracking ref must never become visible"
+    );
+    assert!(tokio::fs::read(&log).await.unwrap().is_empty());
+    drop(reader);
+    assert_eq!(
+        rejected.await.unwrap().unwrap_err().message,
+        "repository disk limit exceeded"
+    );
     assert!(!live.exists());
+}
+
+async fn forced_refresh(
+    service: std::sync::Arc<Service>,
+    repo: harnx_review::model::Repository,
+) -> harnx_review::error::Result<()> {
+    let writer = service.cache.elect(repo.id).await.unwrap();
+    service
+        .cache
+        .refresh_repository(&writer, &repo, true, None)
+        .await
 }

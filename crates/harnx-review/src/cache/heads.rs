@@ -8,8 +8,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, path::Path};
 
-const TRACKING: &str = "refs/remotes/origin/";
-const PUBLISHED: &str = "refs/harnx-review/published/";
+use super::publication::{PUBLISHED, TRACKING};
 
 impl Cache {
     pub(super) async fn head_inventory(
@@ -99,7 +98,19 @@ impl Cache {
         transaction: &str,
         supervision: Option<&Supervision<'_>>,
     ) -> Result<()> {
-        let args = ["update-ref", "--no-deref", "--stdin", "-z"];
+        // Keep publication growth bounded by publication_size, independent of repo config.
+        let args = [
+            "-c",
+            "core.logAllRefUpdates=false",
+            "-c",
+            "user.name=harnx-review",
+            "-c",
+            "user.email=cache@localhost",
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+            "-z",
+        ];
         let input = Some(transaction.as_bytes());
         match supervision {
             Some(supervision) => {
