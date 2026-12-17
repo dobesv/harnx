@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>#3483 tool-call coalescing — mockup and fold rule (rev 2)</title>
+<style>
+/* Tokens copied from web/src/index.css and web/src/chat.css (light mode) */
+:root{--surface:#fff;--bg:#fff;--border:#e5e4e7;--code-bg:#f4f3ec;--text:#6b6375;--text-h:#08060d;--accent:#9020e0;
+--status-running:#3b82f6;--status-complete:#22c55e;--status-action:#f59e0b;--status-error:#ef4444;
+--sans:system-ui,'Segoe UI',Roboto,sans-serif;--mono:ui-monospace,Consolas,monospace;--radius-md:8px}
+body{font:16px/145% var(--sans);color:var(--text);background:#fafafa;margin:0;padding:24px;max-width:1100px}
+h1,h2,h3{color:var(--text-h)} h2{margin-top:2.2rem;border-bottom:1px solid var(--border);padding-bottom:4px}
+.note{font-size:.9rem;background:#fffbe6;border:1px solid #f0e0a0;padding:8px 12px;border-radius:6px}
+.cols{display:flex;gap:24px;flex-wrap:wrap}.col{flex:1;min-width:460px}
+.label{font-size:.8rem;text-transform:uppercase;letter-spacing:.05em;color:#999;margin:.6rem 0 .3rem}
+/* TUI terminal approximation: ratatui colors from crates/harnx-tui/src/tool_render.rs */
+.term{background:#111;color:#ddd;font:13px/1.5 var(--mono);padding:10px 12px;border-radius:6px;white-space:pre;overflow-x:auto}
+.y{color:#e5c07b}.g{color:#98c379}.r{color:#e06c75}.c{color:#56b6c2}.d{color:#6b6b6b}.w{color:#eee}.cnt{color:#c678dd}.i{color:#777;font-style:italic}
+/* Web ToolCallCard approximation */
+.msg{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin:.5rem 0}
+.msg p{margin:.2rem 0;color:var(--text-h)}
+.aui-tool-call{display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius-md);margin-top:.5rem;overflow:hidden;background:var(--surface)}
+.aui-tool-call-header{display:flex;justify-content:space-between;padding:.35rem .6rem;gap:.5rem;align-items:center;border-bottom:1px solid var(--border)}
+.t{display:flex;align-items:center;gap:.5rem}.ic{font-size:.85rem;line-height:1}
+.lb{font-family:var(--mono);font-size:.8rem;color:var(--text-h)}
+.chev{font-size:.85rem}
+.pill{display:inline-flex;padding:.1rem .45rem;font-size:.72rem;font-weight:600;border-radius:9999px;background:var(--accent);color:#fff;font-family:var(--sans)}
+.sum{font-size:.82rem;line-height:1.45;padding:.3rem .6rem;color:var(--text)}
+.body{background:var(--code-bg);font-family:var(--mono);font-size:.78rem;padding:.5rem;display:flex;flex-direction:column;gap:.4rem}
+.sub{border:1px solid var(--border);border-radius:6px;background:var(--surface);padding:.25rem .5rem}
+.reason{font-style:italic;font-size:.8rem;color:#999;margin:.3rem 0}
+</style></head><body>
+<h1>Coalescing consecutive tool calls (#3483)</h1>
+<p>Static mockup for plan <code>coalesce-session-wait-calls</code>. Styles are copied from <code>web/src/index.css</code> and <code>web/src/chat.css</code> (<code>.aui-tool-call*</code>, status colors, and the pill style of <code>.session-unread-badge</code>). TUI glyphs and colors come from <code>crates/harnx-tui/src/tool_render.rs</code> and <code>tool_render/compact.rs</code>. The <b>×N count marker</b> and the <b>count pill</b> are new; their styling is an assumption.</p>
+
+<h2>1. TUI</h2>
+<div class="cols">
+<div class="col"><div class="label">Today</div>
+<div class="term"><span class="w">I'll wait for Metis.</span>
+<span class="g">✓</span> <span class="c">⎘ </span><span class="d">@ pantheon/metis [ayLYlw00] wait a3661ff4</span>
+<span class="d">  pending (wait expired) · 1 tool call</span>
+<span class="g">✓</span> <span class="c">⎘ </span><span class="d">@ pantheon/metis [ayLYlw00] wait a3661ff4</span>
+<span class="d">  pending (wait expired) · 4 tool calls</span>
+<span class="y">⠋</span> <span class="c">⎘ </span><span class="d">[in_progress] @ pantheon/metis [ayLYlw00] wait a3661ff4</span>
+</div></div>
+<div class="col"><div class="label">After: one row per run (latest call + count)</div>
+<div class="term"><span class="w">I'll wait for Metis.</span>
+<span class="y">⠋</span> <span class="c">⎘ </span><span class="d">[in_progress] @ pantheon/metis [ayLYlw00] wait a3661ff4</span> <span class="cnt">×3</span>
+</div>
+<div class="label">After the last wait settles (its own result row stays visible)</div>
+<div class="term"><span class="w">I'll wait for Metis.</span>
+<span class="g">✓</span> <span class="c">⎘ </span><span class="d">@ pantheon/metis [ayLYlw00] wait a3661ff4</span> <span class="cnt">×3</span>
+<span class="g">✓</span> @ pantheon/metis [ayLYlw00]  done  310s  ↘ 187k  ↗ 8k
+</div></div>
+</div>
+<div class="label">Visible text (assistant text, user message or runtime note) splits the run</div>
+<div class="term"><span class="g">✓</span> <span class="c">⎘ </span><span class="d">@ pantheon/metis [ayLYlw00] wait a3661ff4</span> <span class="cnt">×2</span>
+<span class="d">  pending (wait expired) · 4 tool calls</span>
+<span class="w">Still waiting on Metis; it's running Pytheas research.</span>
+<span class="y">⠋</span> <span class="c">⎘ </span><span class="d">[in_progress] @ pantheon/metis [ayLYlw00] wait a3661ff4</span>
+</div>
+<p class="note">Enter / detail view on the folded row lists every call in the run with its own result. Folded rows remain in <code>app.transcript</code>, so seq numbers, delete and rewind still work on the real items.</p>
+
+<h2>2. Web</h2>
+<div class="cols">
+<div class="col"><div class="label">Today: one card per call, each in its own assistant message</div>
+<div class="msg"><p>I'll wait for Metis.</p>
+<div class="aui-tool-call" style="border-left:4px solid var(--status-complete)"><div class="aui-tool-call-header"><div class="t"><span class="ic">✅</span><span class="lb">@ pantheon/metis [ayLYlw00] wait a3661ff4</span></div><span class="chev">▸</span></div><div class="sum">pending (wait expired) · 1 tool call</div></div></div>
+<div class="msg"><div class="aui-tool-call" style="border-left:4px solid var(--status-complete)"><div class="aui-tool-call-header"><div class="t"><span class="ic">✅</span><span class="lb">@ pantheon/metis [ayLYlw00] wait a3661ff4</span></div><span class="chev">▸</span></div><div class="sum">pending (wait expired) · 4 tool calls</div></div></div>
+<div class="msg"><div class="aui-tool-call" style="border-left:4px solid var(--status-running)"><div class="aui-tool-call-header"><div class="t"><span class="ic">⏳</span><span class="lb">@ pantheon/metis [ayLYlw00] wait a3661ff4</span></div><span class="chev">▸</span></div></div></div>
+</div>
+<div class="col"><div class="label">After: collapsed group (latest status, ×N pill)</div>
+<div class="msg"><p>I'll wait for Metis.</p>
+<div class="aui-tool-call" style="border-left:4px solid var(--status-running)"><div class="aui-tool-call-header"><div class="t"><span class="ic">⏳</span><span class="lb">@ pantheon/metis [ayLYlw00] wait a3661ff4</span><span class="pill">×3</span></div><span class="chev">▸</span></div></div></div>
+<div class="label">After: group expanded, one ordinary card per call</div>
+<div class="msg"><div class="aui-tool-call" style="border-left:4px solid var(--status-running)"><div class="aui-tool-call-header"><div class="t"><span class="ic">⏳</span><span class="lb">@ pantheon/metis [ayLYlw00] wait a3661ff4</span><span class="pill">×3</span></div><span class="chev">▾</span></div>
+<div class="body">
+<div class="sub">✅ wait a3661ff4 — pending (wait expired) · 1 tool call ▸</div>
+<div class="sub">✅ wait a3661ff4 — pending (wait expired) · 4 tool calls ▸</div>
+<div class="sub">⏳ wait a3661ff4 — running ▸</div>
+</div></div></div>
+<div class="reason">Reasoning between calls doesn't split a group.</div>
+</div>
+</div>
+
+<h2>3. Fold rule (shared by every renderer)</h2>
+<p>Step 1: bind every result, failure, link, sub-agent and child row to its tool call by tool-call ID (never by adjacency). Owned rows never open or close runs. Step 2: walk the remaining rows in transcript order.</p>
+<svg width="1040" height="420" viewBox="0 0 1040 420" xmlns="http://www.w3.org/2000/svg" font-family="system-ui,sans-serif" font-size="13">
+<defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#555"/></marker></defs>
+<g stroke="#555" fill="none" marker-end="url(#a)">
+<path d="M170,55 L240,55"/><path d="M420,55 L490,55"/><path d="M590,80 L590,130"/><path d="M690,55 L770,55"/>
+<path d="M690,160 L770,160"/><path d="M490,160 L420,160"/><path d="M590,190 L590,300"/>
+</g>
+<rect x="20" y="30" width="150" height="50" rx="8" fill="#fff" stroke="#9020e0"/>
+<text x="95" y="52" text-anchor="middle">Next unowned row</text><text x="95" y="68" text-anchor="middle" fill="#888">(live or replayed)</text>
+<rect x="240" y="30" width="180" height="50" rx="8" fill="#fff" stroke="#555"/>
+<text x="330" y="52" text-anchor="middle">Classify</text><text x="330" y="68" text-anchor="middle" fill="#888">tool call / reasoning / other</text>
+<polygon points="590,30 690,55 590,80 490,55" fill="#fff" stroke="#555"/><text x="590" y="59" text-anchor="middle">Tool call?</text>
+<text x="700" y="48" fill="#555">no</text>
+<rect x="770" y="20" width="250" height="70" rx="8" fill="#fff" stroke="#555"/>
+<text x="895" y="40" text-anchor="middle">Reasoning / thinking: ignore (no break)</text>
+<text x="895" y="58" text-anchor="middle">Anything else visible (assistant text, user</text>
+<text x="895" y="75" text-anchor="middle">message, runtime note): <tspan font-weight="bold">close run</tspan></text>
+<text x="600" y="112" fill="#555">yes</text>
+<polygon points="590,130 690,160 590,190 490,160" fill="#fff" stroke="#555"/><text x="590" y="157" text-anchor="middle">coalesce_key ==</text><text x="590" y="172" text-anchor="middle">open run's key?</text>
+<text x="700" y="152" fill="#555">yes</text>
+<rect x="770" y="130" width="250" height="60" rx="8" fill="#eef9f1" stroke="#22c55e"/>
+<text x="895" y="152" text-anchor="middle" font-weight="bold">Join run</text><text x="895" y="170" text-anchor="middle">header = latest call summary + status, ×N</text>
+<text x="430" y="152" fill="#555">no / no key</text>
+<rect x="240" y="135" width="180" height="50" rx="8" fill="#fff" stroke="#555"/>
+<text x="330" y="157" text-anchor="middle">Close run; start new</text><text x="330" y="173" text-anchor="middle" fill="#888">run (if key present)</text>
+<rect x="420" y="300" width="340" height="80" rx="8" fill="#f5f0ff" stroke="#9020e0"/>
+<text x="590" y="322" text-anchor="middle" font-weight="bold">Render</text>
+<text x="590" y="340" text-anchor="middle">Run of 1: unchanged. Run of N: one row at first member,</text>
+<text x="590" y="356" text-anchor="middle">showing latest member + its owned rows. Stored items never merge;</text>
+<text x="590" y="372" text-anchor="middle">expand / detail view shows every call.</text>
+</svg>
+<p>The key is computed once in Rust, when the call starts, as a digest of <code>tool name (or rule group) + values of rule.key_args</code>. It's persisted with the result. Clients treat it as an opaque string and only compare equality.</p>
+</body></html>
