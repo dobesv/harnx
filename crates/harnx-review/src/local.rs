@@ -48,9 +48,8 @@ pub enum CacheLocation {
     Root(PathBuf),
     /// The user's cache directory, or `--local-cache-base`. Each process claims a fresh
     /// `i-<random>` child of `<dir>/harnx-review/instances` and removes dead siblings. The
-    /// directory itself may be group-writable only if the user owns it and its group is the
-    /// user's private group (`cache::privacy::prepare_root_in_owned`); `harnx-review` below it
-    /// is created private (0700).
+    /// `instances` directory and each instance root are created owner-only (0700) when missing;
+    /// existing directories are used whatever their mode.
     Instances(PathBuf),
 }
 
@@ -182,15 +181,14 @@ async fn open_service(
             Service::new(config, github).await
         }
         CacheLocation::Instances(base) => {
-            config.owned_cache_base = Some(base.clone());
             let claim = tokio::task::spawn_blocking(move || {
                 let parent = CacheLocation::instances_parent(&base);
-                InstanceClaim::claim(&parent, Some(&base), INSTANCE_LOCK_WAIT)
+                InstanceClaim::claim(&parent, INSTANCE_LOCK_WAIT)
             })
             .await??;
             config.cache_root = claim.root().to_owned();
             // The claim keeps the parent locked until the cache owns its root.
-            let service = Service::new(config, github).await?;
+            let service = Service::new_claimed(config, github, &claim).await?;
             tokio::task::spawn_blocking(move || claim.finish()).await??;
             Ok(service)
         }

@@ -10,23 +10,12 @@ use std::{
     time::Duration,
 };
 
-struct OrdinaryUmask(libc::mode_t);
-impl OrdinaryUmask {
-    fn set() -> Self {
-        // nextest isolates this test in its own process. Restore for completeness.
-        Self(unsafe { libc::umask(0o022) })
-    }
-}
-impl Drop for OrdinaryUmask {
-    fn drop(&mut self) {
-        unsafe {
-            libc::umask(self.0);
-        }
-    }
-}
-
 fn mode(path: &Path, permissions: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(permissions)).unwrap();
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o777
 }
 
 fn private_root(root: &Path) {
@@ -35,21 +24,20 @@ fn private_root(root: &Path) {
     assert_eq!(
         metadata.mode() & 0o777,
         0o700,
-        "root must block unrelated UIDs before any Git fetch"
+        "a root harnx-review creates stays owner-only through fetches"
     );
-    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
 }
 
 #[tokio::test]
-async fn ordinary_umask_searchable_parent_keeps_cold_and_warm_objects_private() {
+async fn new_root_under_a_shared_parent_is_created_private_and_stays_private() {
     let f = Fixture::new().await;
-    let _umask = OrdinaryUmask::set();
-    let parent = searchable_parent();
+    let parent = shared_parent();
     let mut config = f.config("private");
     config.cache_root = parent.path().join("cache");
     let root = config.cache_root.clone();
     let service = Service::new(config.clone(), f.github()).await.unwrap();
     private_root(&root);
+    assert_eq!(mode_of(parent.path()), 0o775);
     f.state.hold_git.store(true, SeqCst);
     let cold = {
         let service = service.clone();
@@ -139,35 +127,31 @@ fn assert_objects(repository: &Path) {
 }
 
 #[tokio::test]
-async fn existing_insecure_root_is_rejected_without_sweep_lock_or_fetch() {
+async fn existing_shared_root_is_used_as_is() {
     let f = Fixture::new().await;
-    let _umask = OrdinaryUmask::set();
-    let parent = searchable_parent();
-    let mut config = f.config("insecure");
+    let parent = shared_parent();
+    let mut config = f.config("existing");
     config.cache_root = parent.path().join("existing");
-    let root = &config.cache_root;
-    fs::create_dir(root).unwrap();
-    mode(root, 0o755);
-    let residue = root.join(".clone-update-private-data");
-    fs::create_dir(&residue).unwrap();
-    fs::write(residue.join("private-object"), b"prior cached contents").unwrap();
-    assert!(Service::new(config.clone(), f.github()).await.is_err());
+    let root = config.cache_root.clone();
+    fs::create_dir(&root).unwrap();
+    mode(&root, 0o775);
+    let service = Service::new(config.clone(), f.github()).await.unwrap();
     assert_eq!(
-        fs::read(residue.join("private-object")).unwrap(),
-        b"prior cached contents"
+        service.cache.config().cache_root,
+        fs::canonicalize(&root).unwrap()
     );
-    assert_eq!(fs::metadata(root).unwrap().mode() & 0o777, 0o755);
-    assert!(!root.join(".owner.lock").exists());
-    // Operator recovery uses a new private root; startup never chmods legacy data.
-    let recovered = Service::new(f.config("replacement"), f.github())
-        .await
-        .unwrap();
-    assert_eq!(recovered.git.metrics.fetches.load(SeqCst), 0);
-    private_root(&recovered.cache.config().cache_root);
+    assert!(root.join(".owner.lock").is_file());
+    assert_eq!(mode_of(&root), 0o775);
+    assert_eq!(mode_of(parent.path()), 0o775);
+    // A second owner of the same root is refused while the first holds it.
+    let error = Service::new(config, f.github()).await.err().unwrap();
+    assert!(format!("{error:#}").contains("already owned"), "{error:#}");
+    drop(service);
+    assert_eq!(mode_of(&root), 0o775);
 }
 
 #[tokio::test]
-async fn symlink_roots_locks_and_unsafe_parents_are_rejected_but_parent_aliases_resolve() {
+async fn symlink_roots_locks_and_file_roots_are_rejected_but_parent_aliases_resolve() {
     let f = Fixture::new().await;
     let target = f.root.path().join("target");
     fs::create_dir(&target).unwrap();
@@ -189,15 +173,11 @@ async fn symlink_roots_locks_and_unsafe_parents_are_rejected_but_parent_aliases_
     symlink(&sentinel, target.join(".owner.lock")).unwrap();
     assert!(Service::new(f.config("target"), f.github()).await.is_err());
     assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
+    // A regular file is not a cache root.
     assert!(Service::new(f.config("sentinel"), f.github())
         .await
         .is_err());
-    let parent = searchable_parent();
-    mode(parent.path(), 0o777);
-    let mut unsafe_config = f.config("unsafe");
-    unsafe_config.cache_root = parent.path().join("cache");
-    assert!(Service::new(unsafe_config, f.github()).await.is_err());
-    assert!(!parent.path().join("cache").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
 }
 
 #[tokio::test]
@@ -229,19 +209,19 @@ async fn configured_local_checkout_permissions_and_inode_are_never_changed() {
     assert!(!service.cache.config().cache_root.join("42").exists());
 }
 
-fn searchable_parent() -> tempfile::TempDir {
-    // Deliberately outside nextest's private TMPDIR: otherwise its 0700 ancestor
-    // would hide a world-readable cache and mask this regression's precondition.
+/// A non-sticky, group-writable parent outside nextest's private TMPDIR, so no owner-private
+/// ancestor sits above it: the layout the removed ancestor rule refused.
+fn shared_parent() -> tempfile::TempDir {
     let parent = tempfile::Builder::new()
-        .prefix("review-privacy-")
+        .prefix("review-cache-root-")
         .tempdir_in("/tmp")
         .unwrap();
-    mode(parent.path(), 0o755);
-    for ancestor in fs::canonicalize(parent.path()).unwrap().ancestors() {
-        assert_ne!(
-            fs::metadata(ancestor).unwrap().mode() & 0o001,
-            0,
-            "{} must be searchable by unrelated UIDs",
+    mode(parent.path(), 0o775);
+    for ancestor in fs::canonicalize(parent.path()).unwrap().ancestors().skip(1) {
+        let mode = fs::metadata(ancestor).unwrap().mode();
+        assert!(
+            mode & 0o077 != 0,
+            "{} must not be owner-private",
             ancestor.display()
         );
     }

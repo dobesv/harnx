@@ -203,7 +203,6 @@ impl Fixture {
                 ..Limits::default()
             },
             askpass: PathBuf::from(env!("CARGO_BIN_EXE_harnx-review")),
-            owned_cache_base: None,
         }
     }
     pub fn github(&self) -> Arc<Github> {

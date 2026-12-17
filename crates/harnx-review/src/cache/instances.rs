@@ -33,17 +33,13 @@ pub struct InstanceClaim {
 
 impl InstanceClaim {
     /// Locks `parent` (waiting up to `wait`) and creates a new private instance directory.
-    /// `owned_base`, when given, is an ancestor of `parent` (the local-mode cache base) that may
-    /// be group-writable for the user's private group; see `privacy::prepare_root_in_owned`.
-    pub fn claim(parent: &Path, owned_base: Option<&Path>, wait: Duration) -> anyhow::Result<Self> {
-        let prepare = |path: &Path| match owned_base {
-            Some(base) => super::privacy::prepare_root_in_owned(path, base),
-            None => super::privacy::prepare_root(path),
-        };
-        let parent = prepare(parent)?;
+    /// A symlinked `parent` is refused, so [`ensure_not_managed`] recognizes every root this
+    /// returns by its physical path.
+    pub fn claim(parent: &Path, wait: Duration) -> anyhow::Result<Self> {
+        let parent = super::privacy::prepare_root(parent)?;
         let lock = lock_parent(&parent, wait)?;
         let name = format!("{INSTANCE_PREFIX}{}", random_suffix()?);
-        let root = prepare(&parent.join(name))?;
+        let root = super::privacy::prepare_root(&parent.join(name))?;
         Ok(Self {
             parent,
             root,
@@ -262,21 +258,21 @@ mod tests {
     #[test]
     fn dead_instances_are_removed_and_live_ones_kept() {
         let (_dir, parent) = private_parent();
-        let live = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let live = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let live_root = live.root().to_owned();
         let _owner = own(&live_root);
         assert_eq!(live.finish().unwrap(), 0);
 
-        let dead = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let dead = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let dead_root = dead.root().to_owned();
         drop(own(&dead_root)); // lock released: the process exited
         dead.finish().unwrap();
-        let unlocked = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let unlocked = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let unlocked_root = unlocked.root().to_owned(); // never took its owner lock
         drop(unlocked);
         fs::create_dir(parent.join("unrelated")).unwrap();
 
-        let next = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let next = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let next_root = next.root().to_owned();
         let _next_owner = own(&next_root);
         assert_eq!(next.finish().unwrap(), 2);
@@ -291,15 +287,14 @@ mod tests {
     fn sibling_between_create_and_owner_lock_is_never_scavenged() {
         let (_dir, parent) = private_parent();
         // A created its directory but has not taken its owner lock yet.
-        let first = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let first = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let first_root = first.root().to_owned();
         assert!(!first_root.join(OWNER_LOCK).exists());
 
         let (tx, rx) = std::sync::mpsc::channel();
         let second_parent = parent.clone();
         let second = std::thread::spawn(move || {
-            let claim =
-                InstanceClaim::claim(&second_parent, None, Duration::from_secs(10)).unwrap();
+            let claim = InstanceClaim::claim(&second_parent, Duration::from_secs(10)).unwrap();
             tx.send(()).unwrap();
             let _owner = own(claim.root());
             claim.finish().unwrap()
@@ -318,85 +313,48 @@ mod tests {
     #[test]
     fn claim_times_out_while_parent_is_held() {
         let (_dir, parent) = private_parent();
-        let _held = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
-        let error = InstanceClaim::claim(&parent, None, Duration::from_millis(100))
+        let _held = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
+        let error = InstanceClaim::claim(&parent, Duration::from_millis(100))
             .err()
             .unwrap();
         assert!(error.to_string().contains("instance lock"), "{error}");
     }
 
-    /// A user cache dir that is group-writable (user-private-group umask 002) under a sticky,
-    /// shared /tmp, so no private ancestor exists above it.
-    fn group_writable_base() -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
-        dir
-    }
-
-    /// The base's group is whatever this host gives new directories in `/tmp` (setgid `/tmp`
-    /// inherits its group), so expectations follow that rather than the process's primary group.
-    fn base_in_private_group(base: &tempfile::TempDir) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let gid = fs::metadata(base.path()).unwrap().gid();
-        super::super::privacy::is_user_private_group(gid)
+    #[test]
+    fn symlinked_instances_parent_is_refused() {
+        let (dir, parent) = private_parent();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &parent).unwrap();
+        let error = InstanceClaim::claim(&parent, Duration::from_secs(1))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("not a symlink"), "{error}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[test]
-    fn owned_group_writable_cache_base_gets_a_private_child() {
-        use std::os::unix::fs::MetadataExt;
-        let base = group_writable_base();
+    fn shared_instances_parent_is_kept_and_new_roots_are_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        // A group-writable, non-sticky base and parent with no owner-private ancestor.
+        let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
         let parent = base.path().join("harnx-review").join("instances");
-        // The normal rule (explicit --cache-root, hosted mode) still rejects this layout.
-        let error = InstanceClaim::claim(&parent, None, Duration::from_secs(1))
-            .err()
-            .unwrap();
-        assert!(
-            error.to_string().contains("group/other-writable"),
-            "{error}"
-        );
-
-        let owned = InstanceClaim::claim(&parent, Some(base.path()), Duration::from_secs(1));
-        if !base_in_private_group(&base) {
-            // Group-write is only safe when the group is the user's own; otherwise say how out.
-            let error = owned.err().unwrap();
-            assert!(error.to_string().contains("--cache-root"), "{error}");
-            return;
+        fs::create_dir_all(&parent).unwrap();
+        for dir in [base.path(), &base.path().join("harnx-review"), &parent] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
         }
-        let claim = owned.unwrap();
-        let app = fs::metadata(base.path().join("harnx-review")).unwrap();
-        assert_eq!(app.mode() & 0o777, 0o700);
+        let claim = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
+        assert_eq!(mode(&parent), 0o775);
+        assert_eq!(mode(claim.root()), 0o700);
         let _owner = own(claim.root());
         assert_eq!(claim.finish().unwrap(), 0);
     }
 
     #[test]
-    fn group_writable_child_of_owned_base_is_still_rejected() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = group_writable_base();
-        let app = base.path().join("harnx-review");
-        fs::create_dir(&app).unwrap();
-        fs::set_permissions(&app, fs::Permissions::from_mode(0o775)).unwrap();
-        let error = InstanceClaim::claim(
-            &app.join("instances"),
-            Some(base.path()),
-            Duration::from_secs(1),
-        )
-        .err()
-        .unwrap();
-        // Without a user-private group the base itself is refused first.
-        let expected = if base_in_private_group(&base) {
-            "group/other-writable"
-        } else {
-            "--cache-root"
-        };
-        assert!(error.to_string().contains(expected), "{error}");
-    }
-
-    #[test]
     fn only_generated_instance_names_are_scavenged() {
         let (_dir, parent) = private_parent();
-        let claim = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let claim = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let generated = claim
             .root()
             .file_name()
@@ -453,8 +411,8 @@ mod tests {
     #[test]
     fn parent_lock_times_out_only_on_contention() {
         let (_dir, parent) = private_parent();
-        let held = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
-        let Err(error) = InstanceClaim::claim(&parent, None, Duration::from_millis(100)) else {
+        let held = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
+        let Err(error) = InstanceClaim::claim(&parent, Duration::from_millis(100)) else {
             panic!("second claim must wait for the held parent lock");
         };
         assert!(error.to_string().contains("timed out"), "{error:#}");
@@ -464,13 +422,13 @@ mod tests {
     #[test]
     fn unreadable_owner_lock_keeps_the_instance() {
         let (_dir, parent) = private_parent();
-        let stale = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let stale = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let stale_root = stale.root().to_owned();
         drop(stale);
         // A directory where the lock file should be makes opening it fail with something
         // other than NotFound, so the owner can't be judged.
         fs::create_dir(stale_root.join(OWNER_LOCK)).unwrap();
-        let next = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let next = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         let _owner = own(next.root());
         assert_eq!(next.finish().unwrap(), 0);
         assert!(stale_root.is_dir());
@@ -498,7 +456,7 @@ mod tests {
         let target = dir.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep"), "x").unwrap();
-        let claim = InstanceClaim::claim(&parent, None, Duration::from_secs(1)).unwrap();
+        let claim = InstanceClaim::claim(&parent, Duration::from_secs(1)).unwrap();
         std::os::unix::fs::symlink(&target, parent.join("i-0123456789abcdef")).unwrap();
         let _owner = own(claim.root());
         assert_eq!(claim.finish().unwrap(), 0);

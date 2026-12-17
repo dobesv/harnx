@@ -117,20 +117,18 @@ harnx-review --local-mode --addr 127.0.0.1:0
   session and review routes answer `503 initializing`; the web app retries with backoff. A
   rejected or stalled probe turns into `503 github_identity_failed` until restart; the
   cause is printed to stderr.
-- Without `--cache-root`, each process claims a private `i-<random>` cache directory
+- Without `--cache-root`, each process claims an `i-<random>` cache directory
   under `<user cache dir>/harnx-review/instances/` (with
-  `<temp dir>/harnx-review-<uid>` as the user cache dir when the OS reports none) and removes directories left by instances that are no
-  longer running. `--local-cache-base`
-  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. The base is accepted if
-  it isn't group- or other-writable (whoever owns it), if it's sticky like `/tmp`, if
-  it's below a 0700 directory you own, or if you own it, it isn't other-writable and its
-  group is your user-private group (umask 002 setups). Otherwise startup fails and asks
-  for `--cache-root`. `harnx-review/` below it is created 0700. `--cache-root` pins one
-  root, which only one process may use at a time, and keeps the strict rule that no
-  ancestor is group/other-writable. It can't be a generated `i-<random>` directory under
-  `harnx-review/instances/`, because another instance's cleanup could remove it. On Windows these checks don't run and ACLs aren't
-  inspected: the default `%LOCALAPPDATA%` is private to the user, and a custom base must
-  be too.
+  `<temp dir>/harnx-review-<uid>` as the user cache dir when the OS reports none) and
+  removes directories left by instances that are no longer running. `--local-cache-base`
+  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. On Unix, creating
+  `instances/` or an `i-<random>` child requests mode `0700` (subject to `umask`), without
+  verifying or changing permissions on existing directories. Symlinks at the final
+  `instances` or `--cache-root` component are rejected. `--cache-root` pins one root,
+  which only one process may use at a time, and can't be a generated `i-<random>` directory
+  under `harnx-review/instances/` because another instance's cleanup could remove it. See
+  [cache filesystem privacy](../../docs/deployment/review.md#cache-filesystem-privacy) for
+  optional shared-host hardening.
 - `--auth-config`, `--public-base`, non-loopback `--addr` and GitHub App credentials are
   rejected. OAuth (`/auth/*`) and machine (`api/machine/*`) routes aren't mounted.
 - Every request must carry `Host: <bound addr>`. Writes also need
@@ -272,13 +270,13 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 - 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
   64 KiB URL, 8 MiB JSON response/static asset cap. Text diff computation has a 100 ms budget.
 
-Each replica owns its cache root with an OS file lock. On Unix, new roots are created
-with mode `0700` before any Git fetch; existing roots must already have that mode and
-belong to the service's effective UID. Insecure roots fail startup without changing
-permissions or sweeping data. Staged and published objects stay beneath this private
-root. See [cache filesystem privacy](../../docs/deployment/review.md#cache-filesystem-privacy)
-for upgrade recovery, trusted-parent requirements and non-Unix ACL prerequisites.
-Configured-local checkouts are never chmodded or moved by cache management.
+Each replica owns its cache root with an OS file lock (`.owner.lock`), rejects a
+symlink or non-directory root, and refuses generated local-mode instance directories. On
+Unix, creating a missing cache root requests mode `0700` (subject to `umask`), while
+existing directories keep their permissions and ownership without verification or `chmod`.
+See [cache filesystem privacy](../../docs/deployment/review.md#cache-filesystem-privacy)
+for optional shared-host hardening. Configured-local checkouts are never chmodded or
+moved by cache management.
 
 Active handles exclude eviction;
 idle eviction atomically renames a clone before deletion. Clone publication is atomic.

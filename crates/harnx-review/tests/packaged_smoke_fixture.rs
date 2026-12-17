@@ -138,23 +138,9 @@ fn build_fixture_auth_config(
     }
 }
 
-fn private_fixture_root() -> std::io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        const OWNER_ONLY: u32 = 0o700;
-        // Cache ancestors must be private even when the caller's umask allows group writes.
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(OWNER_ONLY))
-            .tempdir()
-    }
-    #[cfg(not(unix))]
-    tempfile::tempdir()
-}
-
 async fn run() -> anyhow::Result<()> {
     let web_assets = parse_web_assets_arg()?;
-    let root = private_fixture_root()?;
+    let root = tempfile::tempdir()?;
     let broker = harnx_test_bins::spawn_nats_server()
         .await?
         .ok_or_else(|| anyhow::anyhow!("pinned nats-server required on PATH"))?;
@@ -332,7 +318,6 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
             ..Limits::default()
         },
         askpass: std::env::current_exe()?,
-        owned_cache_base: None,
     };
     let service = Service::new(service_config, github).await?;
     let api = ReviewApi {

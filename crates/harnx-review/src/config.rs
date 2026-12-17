@@ -117,11 +117,6 @@ pub struct ServiceConfig {
     pub web_assets: Option<PathBuf>,
     pub limits: Limits,
     pub askpass: PathBuf,
-    /// The local-mode cache base (the user's cache directory or `--local-cache-base`) when
-    /// `cache_root` lies beneath it. It may be group-writable when the user owns it and its
-    /// group is the user's private group; see `cache::privacy::prepare_root_in_owned`. `None`
-    /// keeps the strict ancestor rule.
-    pub owned_cache_base: Option<PathBuf>,
 }
 
 impl ServiceConfig {
@@ -236,7 +231,6 @@ impl Cli {
             local_root: self.local_root,
             web_assets,
             askpass: std::env::current_exe()?,
-            owned_cache_base: None,
             limits: Limits {
                 git_processes: self.git_processes,
                 git_timeout: Duration::from_secs(self.git_timeout_seconds),

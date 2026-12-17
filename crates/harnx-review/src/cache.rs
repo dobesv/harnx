@@ -54,24 +54,32 @@ pub struct CacheHandle {
 
 impl Cache {
     pub async fn new(
-        mut config: ServiceConfig,
+        config: ServiceConfig,
         github: Arc<Github>,
         git: Arc<Git>,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::open(config, github, git, None).await
+    }
+
+    /// Opens the cache at `config.cache_root`. Pass the live local-mode instance claim for that
+    /// root, if any: borrowing it keeps the parent lock held until this cache owns the root, and
+    /// only then may the root be a managed instance directory, which [`Self::new`] refuses.
+    pub(crate) async fn open(
+        mut config: ServiceConfig,
+        github: Arc<Github>,
+        git: Arc<Git>,
+        claim: Option<&instances::InstanceClaim>,
+    ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
         let root = config.cache_root.clone();
-        let owned = config.owned_cache_base.clone();
+        let claimed = claim.map(|claim| claim.root().to_owned());
         let (root, ownership) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let root = match owned {
-                Some(owned) => privacy::prepare_root_in_owned(&root, &owned)?,
-                None => {
-                    let root = privacy::prepare_root(&root)?;
-                    // Only an instance claim (which sets `owned_cache_base`) may use a
-                    // generated instance root: it holds the parent lock that scavenging honors.
-                    instances::ensure_not_managed(&root)?;
-                    root
-                }
-            };
+            let root = privacy::prepare_root(&root)?;
+            // Only the live claim for exactly this root may use a generated instance root: it
+            // holds the parent lock that scavenging honors.
+            if claimed.as_deref() != Some(root.as_path()) {
+                instances::ensure_not_managed(&root)?;
+            }
             let ownership = privacy::lock_root(&root)?;
             Ok((root, ownership))
         })

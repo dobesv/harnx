@@ -33,12 +33,31 @@ pub struct Service {
 
 impl Service {
     pub async fn new(config: ServiceConfig, github: Arc<Github>) -> anyhow::Result<Arc<Self>> {
+        Self::open(config, github, None).await
+    }
+
+    /// Like [`Self::new`] for the root of a live local-mode instance claim, which may be a managed
+    /// instance directory. `config.cache_root` must be `claim.root()`; any other root gets the
+    /// same checks as [`Self::new`]. The claim must stay alive until this returns.
+    pub async fn new_claimed(
+        config: ServiceConfig,
+        github: Arc<Github>,
+        claim: &cache::instances::InstanceClaim,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open(config, github, Some(claim)).await
+    }
+
+    async fn open(
+        config: ServiceConfig,
+        github: Arc<Github>,
+        claim: Option<&cache::instances::InstanceClaim>,
+    ) -> anyhow::Result<Arc<Self>> {
         let git = Git::new(
             config.limits.clone(),
             config.askpass.clone(),
             github.is_fixture(),
         );
-        let cache = Cache::new(config, github.clone(), git.clone()).await?;
+        let cache = Cache::open(config, github.clone(), git.clone(), claim).await?;
         Ok(Arc::new(Self {
             github,
             git,

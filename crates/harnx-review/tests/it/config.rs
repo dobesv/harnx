@@ -16,7 +16,6 @@ fn config(bindings: &[&str]) -> ServiceConfig {
         web_assets: None,
         limits: Limits::default(),
         askpass: PathBuf::from("harnx-review"),
-        owned_cache_base: None,
     }
 }
 

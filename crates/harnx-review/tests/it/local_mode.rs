@@ -525,83 +525,32 @@ async fn hosted_replica_rebases_urls_saved_by_a_local_instance() {
 #[tokio::test]
 async fn default_cache_works_in_a_group_writable_user_cache_dir() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().mode() & 0o777;
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    // Like ~/.cache under umask 002, with no private ancestor above it.
+    // Like ~/.cache under umask 002, with no private ancestor above it, and an instances
+    // directory a previous run created group-writable.
     let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let started = Local::try_start(&f, CacheLocation::Instances(base.path().to_owned())).await;
-    let expected = group_is_user_private(base.path());
-    let local = match started {
-        Ok(local) => {
-            assert_ne!(
-                expected,
-                Some(false),
-                "base whose group is shared was accepted"
-            );
-            local
-        }
-        Err(error) => {
-            // Group-write is only trusted when the group is the user's own.
-            assert_ne!(
-                expected,
-                Some(true),
-                "private-group base refused: {error:#}"
-            );
-            assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
-            return;
-        }
-    };
+    let parent = CacheLocation::instances_parent(base.path());
+    std::fs::create_dir_all(&parent).unwrap();
+    for dir in [base.path(), parent.parent().unwrap(), &parent] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    let local = Local::try_start(&f, CacheLocation::Instances(base.path().to_owned()))
+        .await
+        .unwrap();
     local.ready().await;
     let root = local.runtime.service.cache.config().cache_root.clone();
-    let parent = CacheLocation::instances_parent(&std::fs::canonicalize(base.path()).unwrap());
-    assert!(root.starts_with(&parent), "{}", root.display());
-    let app = std::fs::metadata(base.path().join("harnx-review")).unwrap();
-    assert_eq!(app.mode() & 0o777, 0o700);
-}
-
-/// Mirrors `privacy::user_private_group` for the group of `dir`, which may be inherited from a
-/// setgid `/tmp` rather than the user's primary group. The group must be the user's primary
-/// group, named after the user, with no other members. `None` when the members can't be listed
-/// (no `getent`, as on macOS), in which case either outcome is accepted.
-#[cfg(unix)]
-fn group_is_user_private(dir: &std::path::Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let id = |flag: &str| {
-        let output = std::process::Command::new("id").arg(flag).output().ok()?;
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
-    };
-    let (user, group, gid) = (id("-un")?, id("-gn")?, id("-g")?);
-    let dir_gid = std::fs::metadata(dir).ok()?.gid().to_string();
-    if user != group || gid != dir_gid {
-        return Some(false);
-    }
-    let entry = std::process::Command::new("getent")
-        .args(["group", &gid])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let entry = String::from_utf8(entry.stdout).ok()?;
-    let members = entry.trim().rsplit(':').next().unwrap_or("");
-    Some(
-        members
-            .split(',')
-            .all(|member| member.is_empty() || member == user),
-    )
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn other_writable_user_cache_dir_is_refused_with_a_cache_root_hint() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let error = Local::try_start(&f, CacheLocation::Instances(base.path().to_owned()))
-        .await
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
-    assert!(!base.path().join("harnx-review").exists());
+    let canonical = CacheLocation::instances_parent(&std::fs::canonicalize(base.path()).unwrap());
+    assert_eq!(root.parent(), Some(canonical.as_path()));
+    assert!(root.join(".owner.lock").is_file());
+    assert_eq!(
+        mode(&parent),
+        0o775,
+        "existing directories are not chmodded"
+    );
+    assert_eq!(mode(&root), 0o700, "new instance roots are owner-only");
+    let (status, _) = local.get(COMPARE).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -637,7 +586,7 @@ async fn cache_root_option_refuses_a_generated_instance_directory() {
     // explicitly would lock it without the parent lock, so a scavenger could delete it live.
     let parent = CacheLocation::instances_parent(dir.path());
     let claim =
-        harnx_review::cache::instances::InstanceClaim::claim(&parent, None, Duration::from_secs(5))
+        harnx_review::cache::instances::InstanceClaim::claim(&parent, Duration::from_secs(5))
             .unwrap();
     let exited = claim.root().to_owned();
     drop(claim);
@@ -647,22 +596,4 @@ async fn cache_root_option_refuses_a_generated_instance_directory() {
         .unwrap();
     assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
     assert!(!exited.join(".owner.lock").exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn cache_root_option_keeps_the_strict_ancestor_rule() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    // Owned by the user and group-writable, which only the default cache location tolerates.
-    let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let error = Local::try_start(&f, CacheLocation::Root(base.path().join("cache")))
-        .await
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("group/other-writable"),
-        "{error:#}"
-    );
 }
