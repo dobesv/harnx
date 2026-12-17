@@ -24,17 +24,7 @@ impl Poller {
     async fn try_defer_after_panic(&self, polled: &PrWatch, message: &str) -> Result<()> {
         // The poll may have written the record before it panicked (staging a batch,
         // say), so defer the record as it is now, keeping whatever it staged.
-        let Some(current) = self
-            .deps
-            .watches
-            .get(
-                &polled.storage_key,
-                &polled.owner,
-                &polled.repo,
-                polled.number,
-            )
-            .await?
-        else {
+        let Some(current) = self.deps.watches.get(&polled.key()).await? else {
             return Ok(());
         };
         let mut watch = current.watch;

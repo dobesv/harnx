@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Read one pull request's snapshot: `pulls/{n}`, then its check runs, statuses,
-//! comments, review comments and reviews.
+//! comments, review comments and reviews. Also find the open pull requests from a
+//! branch, for watches still waiting for one.
 
 use super::{
     cache::Tick,
@@ -10,23 +11,38 @@ use super::{
     read::{ReadError, Reader},
 };
 use crate::{
-    pr_ref::PrRef,
+    pr_ref::{valid_name, PrRef},
     watch::{
         diff::{has_marker, SelfAuthor},
         ratelimit::RateLimitPolicy,
     },
 };
 use chrono::{DateTime, Utc};
-use harnx_github::{Bucket, Credential, Github};
+use harnx_blob_store::pr_watches::BranchTarget;
+use harnx_github::{Bucket, Credential, Github, RepoContext};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::sync::{Arc, OnceLock};
+use url::Url;
+
+/// Pull requests one branch lookup reads. A lookup only needs to tell none, one and
+/// several apart, so the first page is enough.
+const OPEN_PULLS_PER_PAGE: &str = "100";
 
 /// How a snapshot fetch ended.
+pub type FetchOutcome = Fetched<Box<Snapshot>>;
+
+/// How a branch lookup ended: the open pull requests from the branch, or why there's
+/// no answer.
+pub type LookupOutcome = Fetched<Vec<OpenPull>>;
+
+/// How a read of `T` ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FetchOutcome {
-    /// Every read succeeded, or the pull request is closed and some lists can't ever be
-    /// read (404, another 4xx, over the size cap, undecodable, too many pages): those
-    /// are `None` (see `Snapshot::is_complete`) and the batch gets the incomplete notice.
-    Complete(Box<Snapshot>),
+pub enum Fetched<T> {
+    /// Every read succeeded. For a snapshot of a closed pull request, some lists may
+    /// be missing because they can't ever be read (404, another 4xx, over the size cap,
+    /// undecodable, too many pages): those are `None` (see `Snapshot::is_complete`) and
+    /// the batch gets the incomplete notice.
+    Complete(T),
     /// Network trouble, a 5xx or 3xx, a malformed body or a failed later page (for a
     /// closed pull request, only failures that might pass on a retry).
     Transient(String),
@@ -35,13 +51,29 @@ pub enum FetchOutcome {
         bucket: Bucket,
         resume_at: DateTime<Utc>,
     },
-    /// The credential can't see the pull request (401 after retry, 403, 404).
+    /// The credential can't see the pull request or repository (401 after retry, 403,
+    /// 404).
     NotAccessible(String),
     /// The policy had paused `bucket`; nothing more was sent.
     Paused {
         bucket: Bucket,
         resume_at: DateTime<Utc>,
     },
+}
+
+impl<T> Fetched<T> {
+    /// `f` of a complete read; any other outcome as is. Not named `and_then`:
+    /// rustqual resolves method calls by name, and an `and_then` here would pull
+    /// every `Option::and_then` caller in the workspace into its call graph.
+    fn then_complete<U>(self, f: impl FnOnce(T) -> Fetched<U>) -> Fetched<U> {
+        match self {
+            Self::Complete(value) => f(value),
+            Self::Transient(error) => Fetched::Transient(error),
+            Self::RateLimited { bucket, resume_at } => Fetched::RateLimited { bucket, resume_at },
+            Self::NotAccessible(error) => Fetched::NotAccessible(error),
+            Self::Paused { bucket, resume_at } => Fetched::Paused { bucket, resume_at },
+        }
+    }
 }
 
 /// Fetches snapshots through a client built with `watch_client_options`, keeping the
@@ -179,19 +211,128 @@ impl Fetcher {
         }
     }
 
-    fn failed(&self, error: ReadError) -> FetchOutcome {
+    /// The open pull requests from `target`'s head into `owner/repo` (into
+    /// `target.base` only, when set), newest first as GitHub lists them. One
+    /// conditional request, shared with other lookups of this `tick`.
+    pub async fn open_pulls(
+        &self,
+        tick: &Tick,
+        owner: &str,
+        repo: &str,
+        target: &BranchTarget,
+    ) -> LookupOutcome {
+        let mut url = self.reader.github.api_url(&["repos", owner, repo, "pulls"]);
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("state", "open")
+                .append_pair("head", &head_filter(target));
+            if let Some(base) = &target.base {
+                query.append_pair("base", base);
+            }
+            query.append_pair("per_page", OPEN_PULLS_PER_PAGE);
+        }
+        self.read_json(tick, owner, repo, url, "pull request list")
+            .await
+    }
+
+    /// `owner/repo` under the owner and name GitHub reports for it, which also
+    /// tells a misspelled or unreadable repository apart up front.
+    pub async fn repository(&self, tick: &Tick, owner: &str, repo: &str) -> Fetched<RepoName> {
+        let url = self.reader.github.api_url(&["repos", owner, repo]);
+        self.read_json::<RepositoryBody>(tick, owner, repo, url, "repository")
+            .await
+            .then_complete(|body| match RepoName::parse(&body.full_name) {
+                Some(name) => Fetched::Complete(name),
+                None => Fetched::Transient(format!(
+                    "malformed repository: full_name {:?} isn't owner/name",
+                    body.full_name
+                )),
+            })
+    }
+
+    /// One conditional read of `url` in `owner/repo`, decoded as `T`.
+    ///
+    /// Leaves GitHub App installation bindings unconfirmed: waiting branch polls
+    /// usually return an empty list with no repository id, and fetching
+    /// `GET /repos/{owner}/{repo}` just to bind would cost an extra request to save
+    /// one installation lookup. Once a watch binds, [`Self::fetch`] confirms it.
+    async fn read_json<T: DeserializeOwned>(
+        &self,
+        tick: &Tick,
+        owner: &str,
+        repo: &str,
+        url: Url,
+        what: &str,
+    ) -> Fetched<T> {
+        let run = self.policy.begin_fetch();
+        let context = RepoContext::ByName { owner, name: repo };
+        let result = self
+            .reader
+            .github
+            .with_credential(None, context, |credential| {
+                let url = url.clone();
+                async move {
+                    let body = self.reader.read(tick, &credential, url).await?;
+                    serde_json::from_slice(&body)
+                        .map_err(|e| ReadError::Transient(format!("malformed {what}: {e}")))
+                }
+            })
+            .await;
+        run.finish(result.is_ok());
+        result.map_or_else(|error| self.failed(error), Fetched::Complete)
+    }
+
+    fn failed<T>(&self, error: ReadError) -> Fetched<T> {
         match error {
-            ReadError::Paused { bucket, resume_at } => FetchOutcome::Paused { bucket, resume_at },
-            ReadError::RateLimited(bucket) => FetchOutcome::RateLimited {
+            ReadError::Paused { bucket, resume_at } => Fetched::Paused { bucket, resume_at },
+            ReadError::RateLimited(bucket) => Fetched::RateLimited {
                 bucket,
                 resume_at: self.policy.resume_at(bucket),
             },
             error @ (ReadError::Unauthorized | ReadError::Forbidden | ReadError::NotFound) => {
-                FetchOutcome::NotAccessible(error.to_string())
+                Fetched::NotAccessible(error.to_string())
             }
-            error => FetchOutcome::Transient(error.to_string()),
+            error => Fetched::Transient(error.to_string()),
         }
     }
+}
+
+/// One open pull request a branch lookup found.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct OpenPull {
+    pub number: u64,
+    pub html_url: String,
+}
+
+/// A repository's owner and name as GitHub reports them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoName {
+    pub owner: String,
+    pub name: String,
+}
+
+impl RepoName {
+    /// The owner and name in a repository's `full_name`, when both are names
+    /// GitHub could have.
+    pub(crate) fn parse(full_name: &str) -> Option<Self> {
+        let (owner, name) = full_name.split_once('/')?;
+        (valid_name(owner) && valid_name(name)).then(|| Self {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// The part of GitHub's repository response the lookup reads.
+#[derive(Deserialize)]
+struct RepositoryBody {
+    full_name: String,
+}
+
+/// GitHub's `head` filter for `target`: `head_owner:branch`.
+pub fn head_filter(target: &BranchTarget) -> String {
+    format!("{}:{}", target.head_owner, target.branch)
 }
 
 fn carries_marker(snapshot: &Snapshot) -> bool {
@@ -224,3 +365,6 @@ fn settle<T>(result: Result<T, ReadError>, closed: bool) -> Result<Option<T>, Re
         Err(error) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod tests;

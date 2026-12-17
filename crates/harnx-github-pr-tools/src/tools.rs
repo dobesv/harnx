@@ -18,6 +18,7 @@ mod read;
 mod register;
 mod rest;
 pub mod specs;
+mod watch_target;
 
 use crate::{
     config::WatchSettings,

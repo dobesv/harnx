@@ -6,15 +6,16 @@
 
 use super::{
     fail,
-    register::{no_credentials, pr_error, resolve},
+    register::{no_credentials, open_pull},
     specs::UnwatchArgs,
+    watch_target::{BranchRef, WatchTarget},
     Caller, ToolDeps, ToolResult,
 };
 use crate::{
-    pr_ref::{PrArgs, PrRef, PrTarget},
+    pr_ref::{PrArgs, PrRef},
     watch::ignoring_low_remaining_pauses,
 };
-use harnx_blob_store::pr_watches::{StoredPrWatch, WriteError};
+use harnx_blob_store::pr_watches::{PrWatch, StoredPrWatch, WriteError};
 use harnx_session_delivery::session_metadata;
 use harnx_toolset::ToolInvokeError;
 use serde_json::{json, Value};
@@ -25,41 +26,60 @@ const DELETE_ATTEMPTS: usize = 3;
 enum Selection {
     All,
     One(PrRef),
+    /// Watches of a branch, waiting or bound, matched without asking GitHub.
+    Branch(BranchRef),
 }
 
 impl Selection {
-    /// `None` for all=true, else the one target the arguments name, the same ways
+    /// `All` for all=true, else the one target the arguments name, the same ways
     /// `watch_pull_request` accepts.
-    fn target(args: &UnwatchArgs) -> Result<Option<PrTarget>, ToolInvokeError> {
+    fn from_args(args: &UnwatchArgs) -> Result<Self, ToolInvokeError> {
         let named = args.pr_url.is_some()
             || args.repo.is_some()
             || args.number.is_some()
-            || args.branch.is_some();
+            || args.branch.is_some()
+            || args.head_owner.is_some()
+            || args.base.is_some();
         match (args.all, named) {
-            (true, false) => Ok(None),
+            (true, false) => Ok(Self::All),
             (true, true) => Err(fail(
                 "invalid_request: pass either all=true or one pull request, not both",
             )),
-            (false, _) => PrTarget::from_args(PrArgs {
-                pr_url: args.pr_url.as_deref(),
-                repo: args.repo.as_deref(),
-                number: args.number,
-                branch: args.branch.as_deref(),
-            })
-            .map(Some)
-            .map_err(pr_error),
+            (false, _) => {
+                let pr = PrArgs {
+                    pr_url: args.pr_url.as_deref(),
+                    repo: args.repo.as_deref(),
+                    number: args.number,
+                    branch: args.branch.as_deref(),
+                };
+                let target =
+                    WatchTarget::from_args(pr, args.head_owner.as_deref(), args.base.as_deref())?;
+                Ok(match target {
+                    WatchTarget::Pr(pr) => Self::One(pr),
+                    WatchTarget::Branch(branch) => Self::Branch(branch),
+                })
+            }
         }
     }
 
     fn matches(&self, stored: &StoredPrWatch) -> bool {
+        let watch = &stored.watch;
         match self {
             Self::All => true,
             Self::One(pr) => {
-                let watch = &stored.watch;
-                watch.number == pr.number
+                watch.number == Some(pr.number)
                     && watch.owner.eq_ignore_ascii_case(&pr.owner)
                     && watch.repo.eq_ignore_ascii_case(&pr.repo)
             }
+            Self::Branch(branch) => branch.matches(watch),
+        }
+    }
+
+    fn label(&self) -> Option<String> {
+        match self {
+            Self::All => None,
+            Self::One(pr) => Some(pr.label()),
+            Self::Branch(branch) => Some(branch.label()),
         }
     }
 }
@@ -69,22 +89,58 @@ fn unavailable(what: &str, error: &anyhow::Error) -> ToolInvokeError {
 }
 
 fn label(stored: &StoredPrWatch) -> String {
-    let watch = &stored.watch;
-    format!("{}/{}#{}", watch.owner, watch.repo, watch.number)
+    watch_label(&stored.watch)
+}
+
+/// `owner/repo#number` for a bound watch, `owner/repo@head_owner:branch` for a branch
+/// watch still waiting for its pull request.
+pub(super) fn watch_label(watch: &PrWatch) -> String {
+    match (watch.number, &watch.branch) {
+        (Some(number), _) => format!("{}/{}#{number}", watch.owner, watch.repo),
+        (None, Some(target)) => format!(
+            "{}/{}@{}:{}",
+            watch.owner, watch.repo, target.head_owner, target.branch
+        ),
+        (None, None) => format!("{}/{}", watch.owner, watch.repo),
+    }
+}
+
+/// `watching` once a watch has its pull request, `waiting_for_pr` before.
+pub(super) fn state(watch: &PrWatch) -> &'static str {
+    if watch.is_waiting() {
+        "waiting_for_pr"
+    } else {
+        "watching"
+    }
+}
+
+/// Adds a branch watch's `branch`, `head_owner` and `base` to `entry`.
+pub(super) fn add_branch(entry: &mut Value, watch: &PrWatch) {
+    if let Some(target) = &watch.branch {
+        entry["branch"] = json!(target.branch);
+        entry["head_owner"] = json!(target.head_owner);
+        entry["base"] = json!(target.base);
+    }
 }
 
 fn describe(stored: &StoredPrWatch) -> Value {
     let watch = &stored.watch;
-    json!({
-        "pull_request": label(stored),
+    let mut entry = json!({
+        "status": state(watch),
+        "pull_request": watch.number.map(|_| label(stored)),
         "pr_url": watch.pr_url,
+        "branch": null,
+        "head_owner": null,
+        "base": null,
         "watching_since": watch.created_at,
         "expires_at": watch.expires_at,
         "last_activity_at": watch.last_activity_at,
         "next_poll_at": watch.next_poll_at,
         "delivery_pending": watch.pending.is_some(),
         "last_error": watch.last_error,
-    })
+    });
+    add_branch(&mut entry, watch);
+    entry
 }
 
 impl ToolDeps {
@@ -110,16 +166,7 @@ impl ToolDeps {
         let watch = &stored.watch;
         let mut revision = stored.revision;
         for _ in 0..DELETE_ATTEMPTS {
-            let deleted = self
-                .watches
-                .delete_checked(
-                    &watch.storage_key,
-                    &watch.owner,
-                    &watch.repo,
-                    watch.number,
-                    revision,
-                )
-                .await;
+            let deleted = self.watches.delete_checked(watch, revision).await;
             match deleted {
                 Ok(()) => return Ok(()),
                 Err(WriteError::Conflict) => {}
@@ -129,7 +176,7 @@ impl ToolDeps {
             }
             let current = self
                 .watches
-                .get(&watch.storage_key, &watch.owner, &watch.repo, watch.number)
+                .get(&watch.key())
                 .await
                 .map_err(|e| unavailable("rereading the watch", &e))?;
             match current {
@@ -157,30 +204,28 @@ impl ToolDeps {
     }
 
     pub(super) async fn unwatch(&self, caller: &Caller, args: UnwatchArgs) -> ToolResult {
-        let selection = match Selection::target(&args)? {
-            None => Selection::All,
-            Some(PrTarget::Pr(pr)) => Selection::One(pr),
-            Some(branch) => {
+        let mut selection = Selection::from_args(&args)?;
+        let own = self.own_watches(caller).await?;
+        if let Selection::Branch(branch) = &selection {
+            // Nothing stored for the branch: it may be watched by its pull request.
+            if !own.iter().any(|stored| branch.matches(&stored.watch)) {
                 let github = self.github.as_ref().ok_or_else(no_credentials)?;
-                let lookup = resolve(github, &branch, self.clock.now());
-                Selection::One(ignoring_low_remaining_pauses(lookup).await?)
+                let pr = ignoring_low_remaining_pauses(open_pull(github, branch)).await?;
+                selection = Selection::One(pr);
             }
-        };
+        }
         let mut removed = Vec::new();
-        for stored in self.own_watches(caller).await? {
+        for stored in own {
             if !selection.matches(&stored) {
                 continue;
             }
             self.remove(&stored).await?;
             removed.push(label(&stored));
         }
-        if removed.is_empty() {
-            if let Selection::One(pr) = selection {
-                return Err(fail(format!(
-                    "not_watching: this session isn't watching {}",
-                    pr.label()
-                )));
-            }
+        if let (true, Some(target)) = (removed.is_empty(), selection.label()) {
+            return Err(fail(format!(
+                "not_watching: this session isn't watching {target}"
+            )));
         }
         Ok(json!({ "removed": removed }))
     }

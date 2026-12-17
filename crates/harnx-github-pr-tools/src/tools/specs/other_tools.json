@@ -1,0 +1,556 @@
+[
+  {
+    "name": "get_pull_request",
+    "description": "Read a GitHub pull request: title, body, state, draft, author, base and head branches with their SHAs, mergeability, size and URL. Name it with pr_url, repo and number, or repo and branch. A long body is cut to fit max_output_bytes (body_truncated, complete: false).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "list_pull_request_files",
+    "description": "List the files a pull request changes, with status, additions, deletions and any previous name, without patches. Large lists are cut to fit max_output_bytes (omitted_items, complete: false); GitHub lists at most 3000 files.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "get_pull_request_diff",
+    "description": "Read a pull request's unified diff. With paths, only those files (matched by current or previous name). A diff too large for GitHub's diff endpoint is assembled from per-file patches (source: files_api), and files GitHub sends no patch for are listed in files_without_patch. Cut to fit max_output_bytes (truncated, complete: false).",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 100,
+          "description": "Only these files, by repository path"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "get_pull_request_checks",
+    "description": "Read the CI state of a pull request's head commit (or ref): the combined commit status with each status context, and every check run with its conclusion, details URL and output summary, plus counts by conclusion.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Commit SHA, branch or tag to read instead of the head commit"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "list_pull_request_comments",
+    "description": "List a pull request's conversation comments, reviews and inline review comments in one list, oldest first, each with kind, author, time, URL and body (inline comments add path and line). With since, only items created at or after it. A cut list has complete: false and next_since to continue from; when one second holds more items than fit, next_since moves past it and same_second_skipped counts the items left unread.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO 8601 time, for example 2024-05-01T12:00:00Z"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "list_pull_request_artifacts",
+    "description": "List the artifacts (reports, test results, HTML pages) attached to a pull request, without their bodies: number, name, type, commit, creator, times, body size and attachment URLs. By default each artifact's newest version for the head commit; commit_oid picks another commit or all. GitHub's artifacts API is a public preview.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        },
+        "commit_oid": {
+          "type": "string",
+          "pattern": "^(current|all|[0-9a-f]{40}|[0-9a-f]{64})$",
+          "description": "current (the head commit, default), all, or a full commit SHA"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "get_pull_request_artifact",
+    "description": "Read one pull request artifact by number: its body (Markdown, or HTML source for embedded_html) and attachment URLs. A body over max_output_bytes comes in pages: call again with body_offset set to next_body_offset and expected_body_sha256 set to body_sha256; artifact_changed means the body changed, so start again from 0.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 524288,
+          "description": "Largest result to return, in bytes of JSON (default 131072). A result cut to fit has complete: false"
+        },
+        "artifact_number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The artifact's number on the pull request"
+        },
+        "body_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTF-8 byte offset to read the body from (default 0)"
+        },
+        "expected_body_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "body_sha256 from the first page; required with body_offset over 0"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "artifact_number"
+      ]
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "read_pull_request_artifact_attachment",
+    "description": "Download a file attached to a pull request artifact (one of its attachment_urls) into this session's attachments, at most 5 MiB. PNG, JPEG, GIF and WebP images are shown to you; MP4, QuickTime, WebM and SVG files return a cid_url to pass on without being shown.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is read"
+        },
+        "artifact_number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The artifact's number on the pull request"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "One of the artifact's attachment_urls"
+        }
+      },
+      "required": [
+        "artifact_number",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": true,
+    "read_only_hint": true,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "read"
+    }
+  },
+  {
+    "name": "update_pull_request",
+    "description": "Change a pull request's title and/or description. Pass at least one; only the fields given change. Returns the number, title, URL and update time.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is updated"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "New title"
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "New description (Markdown); replaces the whole description, empty clears it"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": false,
+    "read_only_hint": false,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "edit"
+    }
+  },
+  {
+    "name": "comment_on_pull_request",
+    "description": "Post a top-level comment on a pull request. Not retried: on an unclear failure check list_pull_request_comments before posting again. Returns the comment's id and html_url.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is commented on"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536,
+          "description": "Comment text (Markdown)"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "body"
+      ]
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": false,
+    "read_only_hint": false,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "edit"
+    }
+  },
+  {
+    "name": "publish_pull_request_artifact",
+    "description": "Create or update a named artifact document (Markdown or HTML) on a pull request. Publishing again under the same name adds a new version of your artifact and keeps the old ones. GitHub's artifacts API is a public preview. Returns the artifact number, whether it was created, and its html_url when known.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "pr_url": {
+          "type": "string",
+          "description": "Pull request URL, https://github.com/OWNER/REPO/pull/NUMBER"
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+          "description": "OWNER/REPO, with number or branch"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Pull request number in repo"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Head branch in repo; its single open pull request is given the artifact"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 231,
+          "description": "Artifact name: letters, digits, combining marks, spaces, '.', '-' and '_'; starts with a letter or digit, ends with a letter, digit or combining mark, not all digits. Publishing again under the same name adds a version."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The document: Markdown for generic, HTML source for embedded_html. At most 262144 bytes once JSON-encoded (quotes, backslashes and control characters count double or more)."
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "generic",
+            "embedded_html"
+          ],
+          "description": "generic (Markdown, default) or embedded_html; an existing artifact keeps its type"
+        },
+        "commit_oid": {
+          "type": "string",
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+          "description": "Full commit SHA this version describes, usually the head commit reviewed"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "body"
+      ]
+    },
+    "cancellation_guarantee": "hard_on_drop",
+    "idempotent_hint": false,
+    "read_only_hint": false,
+    "timeout_secs": 60,
+    "meta": {
+      "harnx:kind": "edit"
+    }
+  }
+]

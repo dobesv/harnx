@@ -22,7 +22,9 @@ use crate::{
 };
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
-use harnx_blob_store::pr_watches::{PendingBatch, PrWatch, PrWatches, StoredPrWatch};
+use harnx_blob_store::pr_watches::{
+    BranchTarget, PendingBatch, PrWatch, PrWatches, Registration, StoredPrWatch,
+};
 use harnx_core::session::SessionLogEntry;
 use harnx_github::Github;
 use harnx_github_pr_tools::{
@@ -30,7 +32,8 @@ use harnx_github_pr_tools::{
     poller::{leader::Leader, BatchDelivery, PollOutcome, Poller, PollerDeps},
     tools::{download::GithubWeb, GithubAccess, GithubPrTools, ToolDeps},
     watch::{
-        watch_client_options, Clock, Fetcher, ManualClock, RateLimitPolicy, DEFAULT_MIN_REMAINING,
+        watch_client_options, Clock, Cursors, Fetcher, ManualClock, RateLimitPolicy,
+        DEFAULT_MIN_REMAINING,
     },
 };
 use harnx_runtime::{
@@ -52,6 +55,9 @@ use tokio_util::sync::CancellationToken;
 pub const WORKER: &str = "local-ghpr-test";
 pub const AGENT: &str = "pantheon/atlas";
 pub const PR_URL: &str = "https://github.com/o/r/pull/7";
+/// The branch waiting watches follow, and its `head` filter.
+pub const BRANCH: &str = "feature-x";
+pub const HEAD: &str = "o:feature-x";
 
 /// A session the tests act for.
 #[derive(Clone, Debug)]
@@ -401,6 +407,73 @@ impl Env {
             .get_mut("o/r")
             .unwrap()
             .push("issue-comments", crate::mock::comment(id, body));
+    }
+}
+
+/// Branch watches waiting for their pull request.
+impl Env {
+    /// Stores a watch on `o:feature-x` into `o/r` (into `base` only, when set) that
+    /// waits for its pull request and is due now, as branch registration leaves it.
+    pub async fn wait_for_branch(&self, session: &Session, base: Option<&str>) -> StoredPrWatch {
+        let metadata = session_metadata(&self.js, &session.storage_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let now = self.now();
+        let route = DeliveryRoute::Local {
+            worker_id: WORKER.into(),
+        };
+        let registration = Registration {
+            storage_key: session.storage_key.clone(),
+            session_id: session.session_id.clone(),
+            agent: Some(AGENT.into()),
+            session_created_at: metadata.created_at,
+            owner: "o".into(),
+            repo: "r".into(),
+            branch: Some(BranchTarget {
+                head_owner: "o".into(),
+                branch: BRANCH.into(),
+                base: base.map(str::to_owned),
+            }),
+            number: None,
+            pr_url: None,
+            route: serde_json::to_value(route).unwrap(),
+            now,
+            expires_at: now + self.settings.ttl,
+            cursors: serde_json::to_value(Cursors::default()).unwrap(),
+            next_poll_at: now,
+        };
+        self.watches
+            .upsert_registration(&registration)
+            .await
+            .unwrap()
+            .stored
+    }
+
+    /// Lists pull request `number` as open from `o:feature-x` into `base`. Only #7 has
+    /// a snapshot behind it.
+    pub fn open_pull(&self, number: u64, base: &str) {
+        self.mock
+            .world()
+            .open_by_head
+            .entry(HEAD.into())
+            .or_default()
+            .push(serde_json::json!({
+                "number": number,
+                "html_url": format!("https://github.com/o/r/pull/{number}"),
+                "state": "open",
+                "head": {"sha": crate::mock::SHA},
+                "base": {"ref": base},
+            }));
+    }
+
+    /// The branch lookups the mock answered.
+    pub fn lookups(&self) -> Vec<Hit> {
+        self.mock
+            .hits()
+            .into_iter()
+            .filter(|hit| hit.route() == "repos/o/r/pulls")
+            .collect()
     }
 }
 

@@ -14,6 +14,9 @@ mod batch;
 mod delivery;
 pub mod leader;
 mod panics;
+#[cfg(test)]
+mod tests;
+mod waiting;
 
 pub use delivery::BatchDelivery;
 
@@ -21,8 +24,8 @@ use crate::{
     config::WatchSettings,
     pr_ref::PrRef,
     watch::{
-        baseline, diff, render, Batch, Clock, Cursors, FetchOutcome, Fetcher, RateLimitPolicy,
-        Snapshot, Tick, WatchingSession,
+        baseline, diff, render, Batch, Clock, Cursors, Fetched, Fetcher, RateLimitPolicy, Snapshot,
+        Tick, WatchingSession,
     },
 };
 use anyhow::Result;
@@ -53,10 +56,13 @@ pub enum PollOutcome {
     DeliveryPending,
     /// Another writer changed the record; skipped this wake.
     Conflict,
+    /// A waiting branch watch found its pull request already watched by another of
+    /// the session's watches; the waiting watch was deleted without a message.
+    Superseded,
 }
 
 /// Metric labels, in declaration order of [`PollOutcome`].
-const OUTCOME_LABELS: [&str; 9] = [
+const OUTCOME_LABELS: [&str; 10] = [
     "session_gone",
     "expired",
     "ended",
@@ -66,6 +72,7 @@ const OUTCOME_LABELS: [&str; 9] = [
     "fetch_failed",
     "delivery_pending",
     "conflict",
+    "superseded",
 ];
 
 impl PollOutcome {
@@ -80,24 +87,23 @@ struct Failure {
     next_poll_at: DateTime<Utc>,
 }
 
-/// The snapshot of a complete fetch, or what to record for one that wasn't.
-fn classify(
-    outcome: FetchOutcome,
+/// What a complete read of `what` returned, or what to record for one that wasn't.
+fn classify<T>(
+    what: &str,
+    outcome: Fetched<T>,
     now: DateTime<Utc>,
     active: chrono::Duration,
-) -> std::result::Result<Box<Snapshot>, Failure> {
+) -> std::result::Result<T, Failure> {
     let retry = now + active;
     let (error, next_poll_at) = match outcome {
-        FetchOutcome::Complete(snapshot) => return Ok(snapshot),
-        FetchOutcome::Transient(error) => (format!("GitHub request failed: {error}"), retry),
-        FetchOutcome::NotAccessible(error) => {
-            (format!("pull request not accessible: {error}"), retry)
-        }
-        FetchOutcome::RateLimited { bucket, resume_at } => (
+        Fetched::Complete(value) => return Ok(value),
+        Fetched::Transient(error) => (format!("GitHub request failed: {error}"), retry),
+        Fetched::NotAccessible(error) => (format!("{what} not accessible: {error}"), retry),
+        Fetched::RateLimited { bucket, resume_at } => (
             format!("rate limited on {bucket:?} until {resume_at}"),
             retry.max(resume_at),
         ),
-        FetchOutcome::Paused { bucket, resume_at } => (
+        Fetched::Paused { bucket, resume_at } => (
             format!("polling paused on {bucket:?} until {resume_at}"),
             resume_at.max(now),
         ),
@@ -115,6 +121,19 @@ fn last_activity(watch: &PrWatch, now: DateTime<Utc>, changed: bool) -> DateTime
     } else {
         watch.last_activity_at
     }
+}
+
+/// How many of `watches` poll at the idle interval: bound watches without activity for
+/// `idle_after`. A watch still waiting for its pull request never goes idle.
+fn idle_count(
+    watches: &[StoredPrWatch],
+    now: DateTime<Utc>,
+    idle_after: chrono::Duration,
+) -> usize {
+    watches
+        .iter()
+        .filter(|s| !s.watch.is_waiting() && now - s.watch.last_activity_at >= idle_after)
+        .count()
 }
 
 /// What the poller needs. `fetcher` and `policy` are shared with registration.
@@ -197,9 +216,19 @@ impl Poller {
             return Ok(resolved.unwrap_or(PollOutcome::NotDue));
         }
         let watch = &stored.watch;
-        let pr = PrRef::new(&watch.owner, &watch.repo, watch.number)?;
+        let Some(number) = watch.number else {
+            // A waiting watch only ever stages a terminal batch (several open pull
+            // requests), and resolving that ended the watch above.
+            return self.poll_waiting(tick, stored).await;
+        };
+        let pr = PrRef::new(&watch.owner, &watch.repo, number)?;
         let outcome = self.deps.fetcher.fetch(tick, &pr).await;
-        match classify(outcome, self.deps.clock.now(), self.deps.settings.active) {
+        match classify(
+            "pull request",
+            outcome,
+            self.deps.clock.now(),
+            self.deps.settings.active,
+        ) {
             Ok(snapshot) => self.apply(stored, &pr, &snapshot).await,
             Err(failure) => self.record_failure(stored, failure).await,
         }
@@ -249,9 +278,10 @@ impl Poller {
         }
         let text = render(Batch {
             label: &pr.label(),
-            pr_url: &watch.pr_url,
+            pr_url: watch.pr_url.as_deref().unwrap_or_default(),
             events: &found.events,
             incomplete: found.incomplete,
+            opened: None,
         });
         let last_activity = last_activity(watch, now, found.changed);
         let pending = harnx_blob_store::pr_watches::PendingBatch {
@@ -304,12 +334,11 @@ impl Poller {
     }
 
     fn record_gauges(&self, watches: &[StoredPrWatch]) {
-        let now = self.deps.clock.now();
-        let idle_after = self.deps.settings.idle_after;
-        let idle = watches
-            .iter()
-            .filter(|s| now - s.watch.last_activity_at >= idle_after)
-            .count();
+        let idle = idle_count(
+            watches,
+            self.deps.clock.now(),
+            self.deps.settings.idle_after,
+        );
         let paused = self.deps.policy.paused_bucket_count();
         crate::metrics::record_wake(watches.len() - idle, idle, paused);
     }
@@ -329,13 +358,7 @@ impl Poller {
         let deleted = self
             .deps
             .watches
-            .delete_checked(
-                &watch.storage_key,
-                &watch.owner,
-                &watch.repo,
-                watch.number,
-                stored.revision,
-            )
+            .delete_checked(watch, stored.revision)
             .await;
         match deleted {
             Ok(()) => {

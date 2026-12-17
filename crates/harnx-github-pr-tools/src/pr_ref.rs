@@ -237,7 +237,8 @@ fn split_repo(repo: &str) -> Result<(&str, &str), PrRefError> {
     Ok((owner, name))
 }
 
-fn valid_name(name: &str) -> bool {
+/// An owner or repository name GitHub could have.
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name != "."

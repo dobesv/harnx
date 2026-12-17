@@ -47,8 +47,17 @@ impl Poller {
         let Some(revision) = self.update(&watch, stored.revision).await? else {
             return Ok(PollOutcome::Conflict);
         };
-        let staged = StoredPrWatch { watch, revision };
-        Ok(match self.deliver(staged, &pending).await? {
+        self.deliver_staged(StoredPrWatch { watch, revision }, &pending)
+            .await
+    }
+
+    /// Deliver `pending`, which `staged` already holds, and commit it.
+    pub(super) async fn deliver_staged(
+        &self,
+        staged: StoredPrWatch,
+        pending: &PendingBatch,
+    ) -> Result<PollOutcome> {
+        Ok(match self.deliver(staged, pending).await? {
             Step::Continue(_) => PollOutcome::Delivered,
             Step::Done(outcome) => outcome,
         })
