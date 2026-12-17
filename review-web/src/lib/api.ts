@@ -3,9 +3,12 @@
 import type {
   ApiErrorBody,
   ComparisonWithReview,
+  CreatedReviewVersion,
   FileContent,
   FileEntry,
   LineSelection,
+  PlanLines,
+  PlanReviewView,
   ReviewTarget,
   ReviewVersion,
   RuntimeConfig,
@@ -377,6 +380,58 @@ export class ReviewApiClient {
     return this.reviewUrl(target, '/events', { generation });
   }
 
+  planAttachmentUrl(planUrl: string, mediaUrl: string): string {
+    const url = new URL(`${this.planApiBase(planUrl)}/attachment`);
+    url.searchParams.set('url', mediaUrl);
+    return url.toString();
+  }
+
+  async getPlanReview(planUrl: string, signal?: AbortSignal): Promise<PlanReviewView> {
+    return this.requestJson('GET', this.planApiBase(planUrl), undefined, { signal });
+  }
+
+  async createPlanComment(
+    planUrl: string,
+    payload: {
+      generation: string;
+      body: string;
+      item_url: string;
+      revision?: number;
+      lines?: PlanLines;
+    },
+    scope: RequestScope,
+    idempotencyKey?: string,
+  ): Promise<CreatedReviewVersion> {
+    const bodyPayload: {
+      generation: string;
+      body: string;
+      item_url: string;
+      revision?: number;
+      lines?: PlanLines;
+    } = {
+      generation: payload.generation,
+      body: payload.body,
+      item_url: payload.item_url,
+    };
+    if (payload.revision !== undefined) {
+      bodyPayload.revision = payload.revision;
+    }
+    if (payload.lines !== undefined) {
+      bodyPayload.lines = payload.lines;
+    }
+    return this.requestJson(
+      'POST',
+      `${this.planApiBase(planUrl)}/comments`,
+      bodyPayload,
+      scope,
+      idempotencyKey,
+    );
+  }
+
+  private planApiBase(planUrl: string): string {
+    return this.apiUrl(`plans/${encodeURIComponent(planUrl)}`);
+  }
+
   private apiUrl(path: string): string {
     return new URL(path.replace(/^\/+/, ''), this.apiBase).toString();
   }
@@ -390,6 +445,9 @@ export class ReviewApiClient {
     suffix = '',
     extraParams?: Record<string, string>,
   ): string {
+    if (target.kind === 'plan') {
+      return `${this.planApiBase(target.plan_url)}${suffix}`;
+    }
     const url = new URL(
       this.apiUrl(`reviews/${target.repo_id}/${encodeURIComponent(target.head_sha)}${suffix}`),
     );

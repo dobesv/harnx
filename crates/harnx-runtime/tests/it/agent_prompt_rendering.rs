@@ -1583,7 +1583,16 @@ fn pushed_review_tool_declarations() -> Vec<ToolDeclaration> {
 
 /// Tools the worker-hosted `harnx-review` server (pantheon's `reviews` tool
 /// server) registers.
-const REVIEWS_SERVER_TOOLS: [&str; 3] = ["reviews_link", "reviews_reply", "reviews_resolve"];
+const REVIEWS_SERVER_TOOLS: [&str; 4] = [
+    "reviews_link",
+    "reviews_link_plan",
+    "reviews_reply",
+    "reviews_resolve",
+];
+
+/// The server tools Atlas and Sisyphus use for pushed-head reviews. Only the
+/// planner (Daedalus) also gets `reviews_link_plan`.
+const PUSHED_HEAD_REVIEWS_TOOLS: [&str; 3] = ["reviews_link", "reviews_reply", "reviews_resolve"];
 
 fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDeclaration> {
     names
@@ -1741,7 +1750,7 @@ fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
         resolve_variables(&mut agent).expect("resolve review caller variables");
         let selected = config.select_tools(&agent).expect("selected caller tools");
         let selected_names: BTreeSet<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
-        for required in REVIEWS_SERVER_TOOLS {
+        for required in PUSHED_HEAD_REVIEWS_TOOLS {
             assert!(
                 selected_names.contains(required),
                 "{qualified_name}: Config::select_tools must expose {required}"
@@ -1835,6 +1844,113 @@ fn review_guidance_uses_only_reviews_tools_when_review_server_is_registered() {
                 "{qualified_name}: unresolved prompt template marker {marker}"
             );
         }
+    }
+}
+
+/// Daedalus offers a plan review only when the worker's `reviews` server
+/// advertises `reviews_link_plan`; without it the prompt renders cleanly and
+/// never mentions the tool.
+#[test]
+fn daedalus_plan_review_guidance_follows_the_reviews_server() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let qualified_name = "pantheon/daedalus";
+
+    let render = |advertised: Vec<ToolDeclaration>| {
+        let config = Config::default();
+        *config.nats_tool_declarations.write() = advertised;
+        let path = Config::agent_file(qualified_name);
+        let mut agent = load_with_qualified_name(&path, qualified_name).expect("load Daedalus");
+        resolve_variables(&mut agent).expect("resolve Daedalus variables");
+        let selected = config
+            .select_tools(&agent)
+            .expect("selected Daedalus tools");
+        let names: BTreeSet<String> = selected.iter().map(|tool| tool.name.clone()).collect();
+        let prompt = agent
+            .system_text_with_tools(&selected)
+            .expect("render Daedalus with selected tools");
+        (
+            names,
+            prompt.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+    };
+
+    for other in ["pantheon/atlas", "pantheon/sisyphus"] {
+        let agent = load_with_qualified_name(&Config::agent_file(other), other).expect("load");
+        let tools = agent.use_tools().expect("tools");
+        assert!(
+            !tools.iter().any(|tool| tool == "reviews_link_plan"),
+            "{other} reviews pushed heads and must not get reviews_link_plan"
+        );
+    }
+
+    let (names, prompt) = render(tool_declarations(REVIEWS_SERVER_TOOLS));
+    for required in ["reviews_link_plan", "reviews_reply", "reviews_resolve"] {
+        assert!(
+            names.contains(required),
+            "Config::select_tools must expose {required} to Daedalus"
+        );
+    }
+    assert!(
+        !names.contains("reviews_link"),
+        "Daedalus reviews plans, not pushed heads"
+    );
+    let intro = "## Plan Review Feedback";
+    assert_eq!(
+        prompt.matches(intro).count(),
+        1,
+        "the plan review section must render exactly once"
+    );
+    for (meaning, contract) in [
+        ("offer the returned URL", "give the user the `url` it returns"),
+        ("URL is worker-scoped", "only valid while this worker runs"),
+        (
+            "link routes submissions here",
+            "routes the submitted comments to this session as a new message",
+        ),
+        ("review never blocks handoff", "never blocks handoff"),
+        (
+            "reply with plan_url, not repo and head",
+            "passing the `plan_url`, `generation`, `comment_id` and `version` from the message (not `repo_id` or `head_sha`)",
+        ),
+        (
+            "resolve with the returned version",
+            "pass the `version` it returns to `reviews_resolve`",
+        ),
+    ] {
+        assert!(
+            prompt.contains(contract),
+            "missing rendered plan review policy ({meaning}): {contract}"
+        );
+    }
+
+    // Same worker without the reviews server: no section, no dangling tool names.
+    let (names, prompt) = render(tool_declarations(["bash_exec"]));
+    for tool in REVIEWS_SERVER_TOOLS {
+        assert!(
+            !names.contains(tool),
+            "{tool} must not be selected without the server"
+        );
+    }
+    for absent in [
+        intro,
+        "reviews_link_plan",
+        "`reviews_reply`",
+        "`reviews_resolve`",
+    ] {
+        assert!(
+            !prompt.contains(absent),
+            "without the reviews server the Daedalus prompt must not contain {absent:?}"
+        );
+    }
+    for marker in ["{{", "{%"] {
+        assert!(
+            !prompt.contains(marker),
+            "unresolved prompt template marker {marker}"
+        );
     }
 }
 

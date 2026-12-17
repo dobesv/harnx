@@ -61,6 +61,7 @@ async fn authenticated(
                 retention,
                 local: None,
                 session_cluster: options.session_cluster,
+                plans: None,
             })
             .await?;
             let connection = NatsConnection {

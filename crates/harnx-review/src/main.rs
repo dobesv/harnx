@@ -97,6 +97,7 @@ async fn run_local(mut cli: Cli) -> anyhow::Result<()> {
         retention,
         local: Some(runtime.access.clone()),
         session_cluster,
+        plans: Some(runtime.plans.clone()),
     })
     .await?;
     let connection = NatsConnection {

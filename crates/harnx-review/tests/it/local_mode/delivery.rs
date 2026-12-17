@@ -2,6 +2,8 @@
 
 //! Submit delivery into real harnx sessions on the fixture's NATS.
 
+mod plan;
+
 use super::{
     review_path,
     tools::{linked_head, Harness, RETENTION},

@@ -17,3 +17,7 @@ non-GET write captured from the accepted session at action time, fence async upd
 `contextEpochRef` / `authCheckSeqRef` / `preservedActorId`, scrub drafts on true denial
 (`403` except `csrf_rejected`, `404 ref_unavailable`), account switch, and logout, and never
 auto-replay mutations or overflow 32-bit `setTimeout` slices on `429` cooldowns.
+For plan reviews: keep `parseCompareRoute` from stealing `/plans/<repo>/compare/...`, never
+mount `<img>` in `PlanMarkdown` (SPA navigation from commit pages skips `PLAN_PAGE_CSP`), keep
+`planLoadSeqRef` owning `planLoading` with its isolated `[]`-deps unmount bump, clear read-epoch
+busy flags via `readBusyTokenRef`, and keep `stale_comments` detached rather than re-anchoring inline.

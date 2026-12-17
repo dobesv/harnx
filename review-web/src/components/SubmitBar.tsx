@@ -60,20 +60,29 @@ export function SubmitBar({
   const allReviewers = Object.values(review.reviewers);
 
   const buttonLabel =
-    selected.length > 0
-      ? `Submit feedback (${selected.length})`
-      : 'Submit approval (0 comments)';
+    target?.kind === 'plan'
+      ? selected.length > 0
+        ? `Submit ${selected.length} to agent`
+        : 'Submit to agent'
+      : selected.length > 0
+        ? `Submit feedback (${selected.length})`
+        : 'Submit approval (0 comments)';
 
   const isLocalOnlyTarget = target?.kind === 'worktree' || target?.kind === 'local_commit';
-  const sectionTitle = isLocalOnlyTarget
-    ? 'Browser Review Readiness'
-    : 'Agent Polling Readiness';
+  const sectionTitle =
+    target?.kind === 'plan'
+      ? 'Plan Review Readiness'
+      : isLocalOnlyTarget
+        ? 'Browser Review Readiness'
+        : 'Agent Polling Readiness';
   const helpText =
-    target?.kind === 'worktree'
-      ? 'Browser-only local WORKTREE review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
-      : target?.kind === 'local_commit'
-        ? 'Browser-only local commit review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
-        : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.';
+    target?.kind === 'plan'
+      ? 'Submit saves your ready selection (or empty approval) and attempts background delivery to the linked agent session; Ready shows saved readiness, not confirmed receipt.'
+      : target?.kind === 'worktree'
+        ? 'Browser-only local WORKTREE review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+        : target?.kind === 'local_commit'
+          ? 'Browser-only local commit review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+          : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.';
 
   return (
     <section className="rv-submit-bar" aria-label="Review submission and readiness">

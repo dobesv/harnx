@@ -172,6 +172,17 @@ pub fn quote(content: &FileContent, side: Side, start: u32, end: u32) -> Result<
     let (Some(text), Some(id)) = (text, id) else {
         return Err(Error::invalid("selected side has no content"));
     };
+    Ok(Quote {
+        side,
+        start,
+        end,
+        text: quoted_lines(text, start, end)?,
+        blob_id: id.clone(),
+    })
+}
+
+/// Lines `start..=end` (1-based, inclusive) of `text`, within the quote span and size limits.
+pub(crate) fn quoted_lines(text: &str, start: u32, end: u32) -> Result<String> {
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     if start == 0
         || end < start
@@ -184,13 +195,7 @@ pub fn quote(content: &FileContent, side: Side, start: u32, end: u32) -> Result<
     if text.len() > policy::QUOTE_BYTES {
         return Err(Error::limit("quoted context exceeds 16 KiB"));
     }
-    Ok(Quote {
-        side,
-        start,
-        end,
-        text,
-        blob_id: id.clone(),
-    })
+    Ok(text)
 }
 
 fn binary_placeholder(mut content: FileContent) -> FileContent {

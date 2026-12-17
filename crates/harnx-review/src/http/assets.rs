@@ -43,6 +43,25 @@ pub(super) async fn compare_page(
     }
     index(State(state)).await
 }
+/// Images a plan page may load: its own origin (attachment previews) and inline data. Plan
+/// Markdown is agent-written, so a remote image would let it make the reviewer's browser
+/// fetch arbitrary URLs.
+const PLAN_PAGE_CSP: &str = "img-src 'self' data: blob:";
+
+/// SPA shell for `/plans/<encodeURIComponent(plan url)>`. The path is decoded once, so the
+/// `%2F` inside the plan URL's agent segment survives.
+pub(super) async fn plan_page(
+    State(state): State<AppState>,
+    Path(plan): Path<String>,
+) -> Result<Response> {
+    crate::plan_source::PlanUrl::parse(&plan)?;
+    let mut response = index(State(state)).await?;
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(PLAN_PAGE_CSP),
+    );
+    Ok(response)
+}
 pub(super) async fn index(State(state): State<AppState>) -> Result<Response> {
     let base = state.service.cache.config().public_base.as_str();
     let base = base

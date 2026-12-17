@@ -218,10 +218,10 @@ function makeReview(revision: number, gen = generation, sha = headSha): ReviewVe
 function makeComparison(files: FileEntry[], review: ReviewVersion): ComparisonWithReview {
   return {
     snapshot: {
-      repo: review.review.repository,
+      repo: review.review.repository!,
       source: 'github',
       base_sha: baseSha,
-      head_sha: review.review.target.head_sha,
+      head_sha: review.review.target.kind === 'plan' ? headSha : review.review.target.head_sha,
       merge_base_sha: mergeBaseSha,
       worktree: null,
     },

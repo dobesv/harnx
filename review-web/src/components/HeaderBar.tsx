@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useState } from 'react';
+import { useState, type Ref } from 'react';
 import type {
   BrowserActor,
   Comparison,
@@ -26,6 +26,13 @@ interface HeaderBarProps {
   loginHref: string | null;
   openLoginInNewTab?: boolean;
   onCopyPermalink: (() => void) | null;
+  planUrl?: string | null;
+  planTitle?: string | null;
+  planHasSidebar?: boolean;
+  planItemsButtonRef?: Ref<HTMLButtonElement>;
+  onRefreshPlan?: (() => void) | null;
+  planRefreshBusy?: boolean;
+  planRefreshDisabled?: boolean;
 }
 
 export function HeaderBar({
@@ -43,6 +50,13 @@ export function HeaderBar({
   loginHref,
   openLoginInNewTab = false,
   onCopyPermalink,
+  planUrl = null,
+  planTitle = null,
+  planHasSidebar = false,
+  planItemsButtonRef,
+  onRefreshPlan = null,
+  planRefreshBusy = false,
+  planRefreshDisabled = false,
 }: HeaderBarProps) {
   const [copied, setCopied] = useState(false);
 
@@ -68,6 +82,19 @@ export function HeaderBar({
             onClick={onToggleSidebar}
           >
             Files
+          </button>
+        )}
+        {!comparison && planUrl && planHasSidebar && (
+          <button
+            ref={planItemsButtonRef}
+            type="button"
+            className="rv-btn rv-btn-ghost rv-mobile-only"
+            aria-expanded={sidebarOpen}
+            aria-controls="rv-plan-sidebar"
+            aria-label={sidebarOpen ? 'Hide plan items sidebar' : 'Show plan items sidebar'}
+            onClick={onToggleSidebar}
+          >
+            Items
           </button>
         )}
         <button
@@ -116,9 +143,29 @@ export function HeaderBar({
             )}
           </div>
         )}
+
+        {!comparison && planUrl && (
+          <div className="rv-compare-summary" aria-label="Plan review context">
+            <span className="rv-repo-name">{planTitle || 'Plan review'}</span>
+            <span className="rv-sha-meta rv-plan-url-meta" title={planUrl}>
+              {planUrl}
+            </span>
+            <span className="rv-badge rv-badge-muted">local</span>
+          </div>
+        )}
       </div>
 
       <div className="rv-header-right">
+        {!comparison && planUrl && onRefreshPlan && (
+          <button
+            type="button"
+            className="rv-btn rv-btn-secondary"
+            disabled={planRefreshBusy || planRefreshDisabled}
+            onClick={onRefreshPlan}
+          >
+            {planRefreshBusy ? 'Refreshing…' : 'Refresh'}
+          </button>
+        )}
         {comparison && (
           <>
             <PrActionLink comparison={comparison} />

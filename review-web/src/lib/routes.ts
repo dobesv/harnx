@@ -18,6 +18,7 @@ export interface CompareRouteParams {
 export type AppRoute =
   | { kind: 'home' }
   | { kind: 'compare'; params: CompareRouteParams }
+  | { kind: 'plan'; planUrl: string }
   | { kind: 'invalid'; message: string };
 
 export function basePathname(publicBase: string): string {
@@ -64,6 +65,32 @@ export function parseCompareRoute(
   }
 
   const parts = relative.split('/');
+  // Don't steal `/{owner}/{repo}/compare/...` when the GitHub owner is named `plans`.
+  if (parts[0] === 'plans' && !(parts.length >= 4 && parts[2] === 'compare')) {
+    if (parts.length !== 2 || !parts[1]) {
+      return {
+        kind: 'invalid',
+        message: 'Plan URL route must be /plans/<encoded-plan-url>.',
+      };
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(parts[1]);
+    } catch {
+      return {
+        kind: 'invalid',
+        message: 'Invalid percent-encoding in plan URL.',
+      };
+    }
+    if (!isValidPlanIndexUrl(decoded)) {
+      return {
+        kind: 'invalid',
+        message: `Invalid plan URL: ${decoded}`,
+      };
+    }
+    return { kind: 'plan', planUrl: decoded };
+  }
+
   if (parts.length < 4 || parts[2] !== 'compare') {
     return {
       kind: 'invalid',
@@ -177,6 +204,22 @@ export function extractRelativeHref(targetUrl: string, publicBase: string): stri
     // Fall through to returning targetUrl directly
   }
   return targetUrl;
+}
+
+export function buildPlanUrl(publicBase: string, planUrl: string): string {
+  const url = new URL(basePathname(publicBase), window.location.origin);
+  const cleanBase = url.pathname.endsWith('/') ? url.pathname : `${url.pathname}/`;
+  url.pathname = `${cleanBase}plans/${encodeURIComponent(planUrl)}`;
+  return url.pathname;
+}
+
+export function isValidPlanIndexUrl(value: string): boolean {
+  if (!value.startsWith('cid:plan:')) {
+    return false;
+  }
+  const rest = value.slice('cid:plan:'.length);
+  const segments = rest.split('/');
+  return segments.length === 3 && segments.every((segment) => segment.length > 0);
 }
 
 function safeDecode(value: string): string {

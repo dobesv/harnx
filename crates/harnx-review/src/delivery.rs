@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Submit delivery: when a reviewer's submit changes their ready selection on a pushed review,
-//! every session linked to that review gets the submitted feedback as a user prompt.
+//! Submit delivery: when a reviewer's submit changes their ready selection on a pushed or plan
+//! review, every session linked to that review gets the submitted feedback as a user prompt.
 //!
 //! Each session is prompted the way any external harnx client prompts one: the text is appended
 //! to the session's log under an admission id, then the session's worker is woken on its
@@ -11,8 +11,9 @@
 
 use crate::{
     model::ReviewTarget,
+    plan_source::PlanSource,
     reviews::{
-        model::{ReviewAuthor, ReviewComment, ReviewVersion, SubmittedReview},
+        model::{AnchorLocation, ReviewAuthor, ReviewComment, ReviewVersion, SubmittedReview},
         projection::{submitted_projection, MACHINE_BYTES},
         registrations::{Registration, Registrations, Route},
     },
@@ -21,22 +22,35 @@ use harnx_session_delivery::{DeliveryOutcome, DeliveryRoute, DeliveryTarget, Ses
 use sha2::{Digest, Sha256};
 use std::{fmt::Write as _, sync::Arc};
 
+mod fence;
+#[cfg(test)]
+mod ordering_tests;
+mod outbox;
+mod plan;
+mod plan_quote;
+
 /// Prefix of every delivery's admission id, so a session log shows where the prompt came from.
 const ADMISSION_PREFIX: &str = "review-v1-";
 
 pub struct Delivery {
-    registrations: Arc<Registrations>,
-    sessions: SessionDelivery,
+    outbox: Box<dyn outbox::Outbox>,
     /// Prompt URLs use this instance's base, as browser responses do (`ReviewState::present`):
     /// the instance that stored them may be a local port that has since closed, or another
     /// deployment.
     url_base: url::Url,
+    /// Local mode's plan store, read to tell a plan comment's reader that its item changed
+    /// since the comment was made. `None` in hosted mode, which has no plan reviews.
+    plans: Option<Arc<dyn PlanSource>>,
+    fence: fence::Fence,
 }
 
-/// Delivers `committed` in a background task. Only pushed reviews are delivered; local and
-/// worktree reviews have no linked sessions.
+/// Delivers `committed` in a background task. Only pushed and plan reviews are delivered;
+/// local and worktree reviews have no linked sessions.
 pub fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion) {
-    if !matches!(committed.review.target, ReviewTarget::Commit { .. }) {
+    if !matches!(
+        committed.review.target,
+        ReviewTarget::Commit { .. } | ReviewTarget::Plan { .. }
+    ) {
         return;
     }
     let delivery = Arc::clone(delivery);
@@ -49,67 +63,143 @@ impl Delivery {
         client: async_nats::Client,
         replicas: usize,
         url_base: url::Url,
+        plans: Option<Arc<dyn PlanSource>>,
     ) -> Self {
-        Self {
+        let outbox = outbox::Sessions {
             registrations,
             sessions: SessionDelivery::new(client, replicas),
+        };
+        Self::with_outbox(Box::new(outbox), url_base, plans)
+    }
+
+    fn with_outbox(
+        outbox: Box<dyn outbox::Outbox>,
+        url_base: url::Url,
+        plans: Option<Arc<dyn PlanSource>>,
+    ) -> Self {
+        Self {
+            outbox,
             url_base,
+            plans,
+            fence: fence::Fence::default(),
         }
     }
 
     async fn deliver(&self, committed: ReviewVersion) {
-        let ReviewTarget::Commit { repo_id, head_sha } = committed.review.target.clone() else {
-            return;
-        };
+        match committed.review.target.clone() {
+            ReviewTarget::Commit { repo_id, head_sha } => {
+                self.deliver_commit(committed, repo_id, &head_sha).await
+            }
+            ReviewTarget::Plan { plan_url } => self.deliver_plan(committed, &plan_url).await,
+            _ => {}
+        }
+    }
+
+    async fn deliver_commit(&self, committed: ReviewVersion, repo_id: u64, head_sha: &str) {
         let committed = committed.rebased(&self.url_base);
         let generation = committed.review.generation.clone();
         let revision = committed.revision;
-        let text = prompt(&committed, repo_id, &head_sha);
-        let rows = match self.registrations.list(repo_id, &head_sha).await {
+        let label = format!("repo {repo_id} @ {head_sha}");
+        let Some(text) = prompt(&committed, repo_id, head_sha) else {
+            eprintln!("harnx-review delivery failed: review of {label} has no repository");
+            return;
+        };
+        self.fenced_send(&label, &committed, &text, |storage_key| {
+            admission_id(repo_id, head_sha, &generation, revision, storage_key)
+        })
+        .await;
+    }
+
+    async fn deliver_plan(&self, committed: ReviewVersion, plan_url: &str) {
+        let committed = committed.rebased(&self.url_base);
+        let generation = committed.review.generation.clone();
+        let revision = committed.revision;
+        let label = format!("plan {plan_url}");
+        let current = plan::current_revisions(self.plans.as_deref(), &committed).await;
+        let text = plan::plan_prompt(&committed, plan_url, &current);
+        self.fenced_send(&label, &committed, &text, |storage_key| {
+            plan::plan_admission_id(plan_url, &generation, revision, storage_key)
+        })
+        .await;
+    }
+
+    /// Sends `text` for `committed` unless a newer revision of the same review already went
+    /// out, holding the review's turn so its deliveries go out one at a time. The revision is
+    /// recorded only when the prompt reached a session, so a failed send doesn't hide an older
+    /// one still on its way.
+    async fn fenced_send(
+        &self,
+        label: &str,
+        committed: &ReviewVersion,
+        text: &str,
+        admission: impl Fn(&str) -> String,
+    ) {
+        let Some(turn) = self.fence.admit(label, committed.revision).await else {
+            return;
+        };
+        let rows = self.outbox.linked(&committed.review.target).await;
+        let generation = &committed.review.generation;
+        if self.send(label, rows, generation, text, admission).await {
+            turn.delivered();
+        }
+    }
+
+    /// Prompts every row of the review's current `generation` with `text`. True when the
+    /// prompt reached at least one session's log.
+    async fn send(
+        &self,
+        label: &str,
+        rows: crate::error::Result<Vec<Registration>>,
+        generation: &str,
+        text: &str,
+        admission: impl Fn(&str) -> String,
+    ) -> bool {
+        let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
                 eprintln!(
-                    "harnx-review delivery failed: list sessions linked to repo {repo_id} @ {head_sha}: {}",
+                    "harnx-review delivery failed: list sessions linked to {label}: {}",
                     error.message
                 );
-                return;
+                return false;
             }
         };
+        let mut sent = false;
         // Rows from an earlier generation belong to a review that expired and was reopened;
         // their sessions must link again before they hear about this one.
         for row in rows.into_iter().filter(|row| row.generation == generation) {
-            let id = admission_id(repo_id, &head_sha, &generation, revision, &row.storage_key);
+            let id = admission(&row.storage_key);
             let row = target(row);
-            match self.sessions.deliver_text(&row, &id, &text).await {
+            match self.outbox.deliver_text(&row, &id, text).await {
                 Ok(DeliveryOutcome::Enqueued {
                     activation_error, ..
                 }) => {
+                    sent = true;
                     if let Some(error) = activation_error {
                         eprintln!(
-                            "harnx-review delivery warning: review of repo {repo_id} @ {head_sha} was \
-                             appended to session {} ({}) but its worker was not woken: {error:#}",
+                            "harnx-review delivery warning: review of {label} was appended to \
+                             session {} ({}) but its worker was not woken: {error:#}",
                             row.session_id, row.storage_key
                         );
                     }
                 }
                 Ok(DeliveryOutcome::Missing) => eprintln!(
-                    "harnx-review delivery warning: session {} ({}) linked to repo {repo_id} @ \
-                     {head_sha} no longer exists; skipped",
+                    "harnx-review delivery warning: session {} ({}) linked to {label} no longer \
+                     exists; skipped",
                     row.session_id, row.storage_key
                 ),
                 Ok(DeliveryOutcome::Recreated) => eprintln!(
-                    "harnx-review delivery warning: session {} ({}) linked to repo {repo_id} @ \
-                     {head_sha} was deleted and recreated since it linked; skipped until it links \
-                     again",
+                    "harnx-review delivery warning: session {} ({}) linked to {label} was deleted \
+                     and recreated since it linked; skipped until it links again",
                     row.session_id, row.storage_key
                 ),
                 Err(error) => eprintln!(
-                    "harnx-review delivery failed: review of repo {repo_id} @ {head_sha} to \
-                     session {} ({}): {error:#}",
+                    "harnx-review delivery failed: review of {label} to session {} ({}): {error:#}",
                     row.session_id, row.storage_key
                 ),
             }
         }
+        sent
     }
 }
 
@@ -138,14 +228,18 @@ pub(crate) fn admission_id(
     revision: u64,
     storage_key: &str,
 ) -> String {
-    let mut digest = Sha256::new();
-    for part in [
-        repo_id.to_string().as_str(),
+    digest_id(&[
+        &repo_id.to_string(),
         &head_sha.to_ascii_lowercase(),
         generation,
         &revision.to_string(),
         storage_key,
-    ] {
+    ])
+}
+
+fn digest_id(parts: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
         // Length-prefixed so no two different tuples hash the same bytes.
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part.as_bytes());
@@ -159,23 +253,23 @@ pub(crate) fn admission_id(
 }
 
 /// The prompt for `committed`: every submitted comment at that revision, or the header, URL and
-/// a note when that would exceed 64 KiB.
-pub(crate) fn prompt(committed: &ReviewVersion, repo_id: u64, head_sha: &str) -> String {
+/// a note when that would exceed 64 KiB. `None` for a document without a repository.
+pub(crate) fn prompt(committed: &ReviewVersion, repo_id: u64, head_sha: &str) -> Option<String> {
     let review = submitted_projection(
         Some(committed.clone()),
-        committed.review.repository.clone(),
+        committed.review.repository.clone()?,
         head_sha,
         committed.review.url.clone(),
     );
     let full = full_prompt(&review, repo_id);
     if full.len() <= MACHINE_BYTES {
-        return full;
+        return Some(full);
     }
-    format!(
+    Some(format!(
         "{}\n\nThe submitted feedback is larger than 64 KiB, too large to include here. Open the \
          review URL to read it.\n",
         header(&review)
-    )
+    ))
 }
 
 fn header(review: &SubmittedReview) -> String {
@@ -230,12 +324,17 @@ fn full_prompt(review: &SubmittedReview, repo_id: u64) -> String {
 
 fn push_comment(text: &mut String, comment: &ReviewComment) {
     let anchor = &comment.anchor;
-    let path = anchor
-        .file
-        .new_path
-        .as_deref()
-        .or(anchor.file.old_path.as_deref())
-        .unwrap_or("(unknown file)");
+    let git = anchor.git();
+    let path = match &anchor.location {
+        AnchorLocation::Git(git) => git
+            .file
+            .new_path
+            .as_deref()
+            .or(git.file.old_path.as_deref())
+            .unwrap_or("(unknown file)"),
+        AnchorLocation::Plan { plan } => &plan.item_url,
+    };
+    let quote = git.and_then(|git| git.quote.as_ref());
     let _ = write!(
         text,
         "\n---\ncomment_id: {}\nversion: {}\nauthor: {}\nfile: {path}",
@@ -243,7 +342,7 @@ fn push_comment(text: &mut String, comment: &ReviewComment) {
         comment.version,
         author(&comment.author)
     );
-    if let Some(quote) = &anchor.quote {
+    if let Some(quote) = quote {
         let side = match quote.side {
             crate::model::Side::Old => "old",
             crate::model::Side::New => "new",
@@ -251,7 +350,7 @@ fn push_comment(text: &mut String, comment: &ReviewComment) {
         let _ = write!(text, " ({side} lines {}-{})", quote.start, quote.end);
     }
     let _ = writeln!(text, "\nanchor: {}", anchor.url);
-    if let Some(quote) = &anchor.quote {
+    if let Some(quote) = quote {
         text.push_str("quote:\n");
         for line in quote.text.lines() {
             let _ = writeln!(text, "> {line}");
@@ -342,7 +441,7 @@ mod tests {
 
     #[test]
     fn prompt_lists_each_submitted_comment() {
-        let text = prompt(&version(2, "please fix", true), 42, &"a".repeat(40));
+        let text = prompt(&version(2, "please fix", true), 42, &"a".repeat(40)).unwrap();
         assert!(text.starts_with(&format!(
             "Review submitted for o/r @ {}\nhttp://localhost/review\n",
             "a".repeat(40)
@@ -367,7 +466,7 @@ mod tests {
 
     #[test]
     fn empty_selection_is_an_approval() {
-        let text = prompt(&version(1, "draft", false), 42, &"a".repeat(40));
+        let text = prompt(&version(1, "draft", false), 42, &"a".repeat(40)).unwrap();
         assert!(
             text.contains("Review submitted with no comments (approved) by @alice."),
             "{text}"
@@ -381,7 +480,7 @@ mod tests {
     #[test]
     fn oversized_feedback_falls_back_to_the_url() {
         let body = "x".repeat(16 * 1024);
-        let text = prompt(&version(5, &body, true), 42, &"a".repeat(40));
+        let text = prompt(&version(5, &body, true), 42, &"a".repeat(40)).unwrap();
         assert!(text.len() < 1024, "{}", text.len());
         assert!(text.contains("http://localhost/review"));
         assert!(text.contains("larger than 64 KiB"));

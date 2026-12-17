@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
-import readline from 'node:readline';
 import { expect, test } from '@playwright/test';
+import { controlPost, startCargoFixture } from './fixture.ts';
 
 interface FixtureReady {
   proxy_url: string;
@@ -16,141 +13,10 @@ interface FixtureReady {
   feature_sha: string;
 }
 
-interface StartedFixture {
-  info: FixtureReady;
-  stop: () => Promise<void>;
-}
-
-function resolveFixtureBinary(workspaceRoot: string, env: NodeJS.ProcessEnv): string {
-  const output = execFileSync(
-    'cargo',
-    [
-      'build',
-      '--locked',
-      '-p',
-      'harnx-review',
-      '--test',
-      'packaged_smoke_fixture',
-      '--message-format=json',
-    ],
-    {
-      cwd: workspaceRoot,
-      env,
-      encoding: 'utf8',
-    },
-  );
-  for (const line of output.split('\n')) {
-    if (!line.trim()) continue;
-    const msg = JSON.parse(line) as {
-      reason?: string;
-      target?: { name?: string; kind?: string[] };
-      executable?: string | null;
-    };
-    if (
-      msg.reason === 'compiler-artifact' &&
-      msg.target?.name === 'packaged_smoke_fixture' &&
-      msg.executable
-    ) {
-      return msg.executable;
-    }
-  }
-  throw new Error(
-    'Unable to resolve packaged_smoke_fixture executable; build with `cargo build --locked -p harnx-review --test packaged_smoke_fixture`.',
-  );
-}
-
-async function startPackagedFixture(): Promise<StartedFixture> {
-  const reviewWebDir = path.resolve(import.meta.dirname, '../..');
-  const workspaceRoot = path.resolve(reviewWebDir, '..');
-  const distDir = path.join(reviewWebDir, 'dist');
-  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
-    throw new Error(`Missing production build at ${distDir}; run \`pnpm build\` first.`);
-  }
-
-  const cargoEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    PROTOC: process.env.PROTOC || '/usr/bin/protoc',
-  };
-
-  const fixtureBin = resolveFixtureBinary(workspaceRoot, cargoEnv);
-
-  const child: ChildProcessWithoutNullStreams = spawn(
-    fixtureBin,
-    ['--web-assets', distDir],
-    {
-      cwd: workspaceRoot,
-      env: cargoEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
-
-  let stderrBuf = '';
-  child.stderr.on('data', (chunk: Buffer) => {
-    stderrBuf += chunk.toString('utf8');
-  });
-
-  const info = await new Promise<FixtureReady>((resolve, reject) => {
-    const rl = readline.createInterface({ input: child.stdout });
-    const timer = setTimeout(() => {
-      rl.close();
-      reject(new Error(`Timed out waiting for packaged_smoke_fixture READY.\nStderr:\n${stderrBuf}`));
-    }, 60_000);
-
-    rl.on('line', (line) => {
-      if (line.startsWith('READY ')) {
-        clearTimeout(timer);
-        rl.close();
-        try {
-          resolve(JSON.parse(line.slice('READY '.length)) as FixtureReady);
-        } catch (error) {
-          reject(error);
-        }
-      }
-    });
-
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      rl.close();
-      reject(new Error(`Fixture exited prematurely with code ${code}.\nStderr:\n${stderrBuf}`));
-    });
-  });
-
-  const stop = async () => {
-    if (child.exitCode !== null) {
-      return;
-    }
-    child.kill('SIGTERM');
-    await new Promise<void>((resolve) => {
-      const killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve();
-      }, 5000);
-      child.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
-    });
-  };
-
-  return { info, stop };
-}
-
-async function controlPost<T>(proxyUrl: string, pathSuffix: string, body: unknown): Promise<T> {
-  const response = await fetch(`${proxyUrl}/__fixture/${pathSuffix}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    throw new Error(`Fixture control ${pathSuffix} failed: ${response.status} ${await response.text()}`);
-  }
-  return (await response.json()) as T;
-}
-
 test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre worker, SSE, and waiter', async ({
   browser,
 }) => {
-  const fixture = await startPackagedFixture();
+  const fixture = await startCargoFixture<FixtureReady>('packaged_smoke_fixture');
   const { proxy_url: proxyUrl, compare_url: compareUrl, base_sha: baseSha, feature_sha: initialFeatureSha } =
     fixture.info;
 

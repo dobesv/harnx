@@ -685,6 +685,33 @@ async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> R
         }
     }
 
+    // Daedalus gets the plan review link from the same server and is told to
+    // offer it; the pushed-head link stays with Atlas and Sisyphus.
+    *captured.lock().unwrap() = None;
+    let turn = env
+        .run_turn("pantheon/daedalus", "reviews-pantheon-daedalus")
+        .await?;
+    assert_eq!(turn.error, None, "pantheon/daedalus must activate cleanly");
+    let (prompt, tools) = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .context("worker must have built a system message for the Daedalus turn")?;
+    for tool in ["reviews_link_plan", "reviews_reply", "reviews_resolve"] {
+        assert!(
+            tools.iter().any(|name| name == tool),
+            "pantheon/daedalus: {tool} must be among the tools the prompt renders with; got {tools:?}"
+        );
+    }
+    assert!(
+        !tools.iter().any(|name| name == "reviews_link"),
+        "pantheon/daedalus must not get the pushed-head link; got {tools:?}"
+    );
+    assert!(
+        prompt.contains("## Plan Review Feedback"),
+        "pantheon/daedalus: prompt must offer plan review when reviews_link_plan is registered; got:\n{prompt}"
+    );
+
     worker.abort();
     let _ = worker.await;
     Ok(())

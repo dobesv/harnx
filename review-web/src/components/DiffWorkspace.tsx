@@ -616,7 +616,7 @@ function FileDiffCard({
       if (
         classified.sameContext &&
         !classified.outdated &&
-        comment.anchor.quote !== null &&
+        comment.anchor.quote != null &&
         fileDiff !== null &&
         isQuoteInVisibleHunks(fileDiff, comment.anchor.quote)
       ) {

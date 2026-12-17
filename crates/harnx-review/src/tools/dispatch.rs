@@ -47,6 +47,7 @@ impl Toolset for ReviewTools {
         let caller = caller(&invocation.context)?;
         let result = match invocation.tool.as_str() {
             "link" => self.link(caller, parse(invocation.args)?).await,
+            "link_plan" => self.link_plan(caller, parse(invocation.args)?).await,
             "reply" => self.reply(&caller, parse(invocation.args)?).await,
             "resolve" => self.resolve(&caller, parse(invocation.args)?).await,
             other => {

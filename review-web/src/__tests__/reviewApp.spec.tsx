@@ -83,7 +83,7 @@ function makeReview(revision: number, comments: ReviewDoc['comments'] = []): Rev
 function makeComparison(review: ReviewVersion): ComparisonWithReview {
   return {
     snapshot: {
-      repo: review.review.repository,
+      repo: review.review.repository!,
       source: 'github',
       base_sha: baseSha,
       head_sha: headSha,
@@ -229,7 +229,7 @@ describe('Review App UX & contract invariants', () => {
       viewed: { generation, github_user_id: 7, files: {} },
     };
     const fileContent: FileContent = {
-      file: aliceComment.anchor.file,
+      file: aliceComment.anchor.file!,
       old_content: null,
       new_content: null,
       patch: null,
@@ -999,7 +999,7 @@ describe('Review App UX & contract invariants', () => {
             body: 'Authoritative Target B comment',
             anchor: {
               snapshot: {
-                repo: reviewA.review.repository,
+                repo: reviewA.review.repository!,
                 source: 'github',
                 base_sha: baseSha,
                 head_sha: headShaB,
@@ -2985,7 +2985,7 @@ describe('Review App UX & contract invariants', () => {
       viewed: { generation, github_user_id: 7, files: {} },
     };
     const fileContent: FileContent = {
-      file: aliceComment.anchor.file,
+      file: aliceComment.anchor.file!,
       old_content: 'a\n',
       new_content: 'b\n',
       patch: null,

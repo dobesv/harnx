@@ -4,8 +4,8 @@ use super::{
     conflict,
     idempotency::Idempotency,
     model::{
-        CommentAnchor, DeleteComment, EditComment, ReviewComment, ReviewDoc, ReviewVersion,
-        ReviewerReady, SubmitReview,
+        AnchorLocation, CommentAnchor, DeleteComment, EditComment, ReviewComment, ReviewDoc,
+        ReviewVersion, ReviewerReady, SubmitReview,
     },
     random_id, validation, ReviewStore,
 };
@@ -26,12 +26,15 @@ pub(crate) struct NewComment<'a> {
 }
 
 impl ReviewStore {
+    /// Adds the comment, or finds the one an earlier call with the same idempotency key added.
+    /// Returns the review and the comment's id; the id is `None` only for a replay of a create
+    /// recorded before records kept it.
     pub(crate) async fn create_comment(
         &self,
         target: &ReviewTarget,
         actor: &BrowserActor,
         new: NewComment<'_>,
-    ) -> Result<ReviewVersion> {
+    ) -> Result<(ReviewVersion, Option<String>)> {
         let NewComment {
             generation,
             body,
@@ -39,8 +42,12 @@ impl ReviewStore {
             idempotency,
         } = new;
         validation::body_text(body)?;
-        if anchor.snapshot.review_target() != *target {
-            return Err(Error::invalid("anchor belongs to another review target"));
+        match (&anchor.location, target) {
+            (AnchorLocation::Git(git), _) if git.snapshot.review_target() == *target => (),
+            (AnchorLocation::Plan { plan }, ReviewTarget::Plan { plan_url }) => {
+                validation::plan_anchor(&validation::plan_target_url(plan_url)?, plan)?;
+            }
+            _ => return Err(Error::invalid("anchor belongs to another review target")),
         }
         let now = Utc::now();
         let comment = ReviewComment {
@@ -55,26 +62,32 @@ impl ReviewStore {
             created_at: now,
             updated_at: now,
         };
-        self.mutate(target, generation, |doc, _| {
-            if let Some(idempotency) = idempotency {
-                if idempotency.seen(doc)? {
-                    // Already created: answer with the current document, which holds it.
-                    return Ok(false);
+        let committed = self
+            .mutate(target, generation, |doc, _| {
+                if let Some(idempotency) = idempotency {
+                    if idempotency.seen(doc)? {
+                        // Already created: answer with the current document, which holds it.
+                        return Ok(false);
+                    }
                 }
-            }
-            if doc.comments.len() >= validation::COMMENTS {
-                return Err(Error::limit(
-                    "review has 300 comments; remove feedback before adding more",
-                ));
-            }
-            if let Some(idempotency) = idempotency {
-                idempotency.record(doc);
-            }
-            doc.comments.push(comment.clone());
-            doc.reviewers.remove(&actor.github_user_id);
-            Ok(true)
-        })
-        .await
+                if doc.comments.len() >= validation::COMMENTS {
+                    return Err(Error::limit(
+                        "review has 300 comments; remove feedback before adding more",
+                    ));
+                }
+                if let Some(idempotency) = idempotency {
+                    idempotency.record(doc, &comment.id);
+                }
+                doc.comments.push(comment.clone());
+                doc.reviewers.remove(&actor.github_user_id);
+                Ok(true)
+            })
+            .await?;
+        let id = match idempotency {
+            Some(idempotency) => idempotency.created(&committed.review),
+            None => Some(comment.id),
+        };
+        Ok((committed, id))
     }
     pub async fn edit_comment(
         &self,

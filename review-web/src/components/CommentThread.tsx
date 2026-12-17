@@ -5,6 +5,7 @@ import type {
   BrowserActor,
   ReviewComment,
   ReviewDoc,
+  StaleComment,
 } from '../types.ts';
 import {
   formatAuthor,
@@ -13,6 +14,7 @@ import {
   shortSha,
   type CommentClassification,
 } from '../lib/reviewState.ts';
+import { shortCidLabel } from '../lib/planUtils.ts';
 import { extractRelativeHref } from '../lib/routes.ts';
 
 export interface FormErrorState {
@@ -61,6 +63,8 @@ interface CommentThreadProps {
   completeError: FormErrorState | null;
   onNavigateAnchorUrl?: (href: string) => void;
   showQuote?: boolean;
+  staleComment?: StaleComment | null;
+  planItemTitle?: string | null;
   rateLimitActive?: boolean;
 }
 
@@ -98,6 +102,8 @@ export function CommentThread({
   completeError,
   onNavigateAnchorUrl,
   showQuote = true,
+  staleComment = null,
+  planItemTitle = null,
   rateLimitActive = false,
 }: CommentThreadProps) {
   const [confirmDeleteVersion, setConfirmDeleteVersion] = useState<number | null>(null);
@@ -108,7 +114,11 @@ export function CommentThread({
     editBaseline !== null && comment.content_version !== editBaseline.contentVersion;
   const own = isOwnComment(comment, actor);
   const submitted = isCommentSubmitted(comment, review);
-  const quote = comment.anchor.quote;
+  const planAnchor = comment.anchor.plan ?? null;
+  const isPlanComment = planAnchor !== null;
+  const isStalePlan = staleComment !== null;
+  const quote = comment.anchor.quote ?? null;
+  const planQuote = planAnchor?.quote ?? null;
   const anchorHref = extractRelativeHref(comment.anchor.url, publicBase);
 
   const handleEditSubmit = async (event: FormEvent) => {
@@ -155,14 +165,27 @@ export function CommentThread({
 
           {comment.completed && <span className="rv-badge rv-badge-done">Completed</span>}
 
-          {!classification.sameContext && (
+          {!isPlanComment && !classification.sameContext && comment.anchor.snapshot && (
             <span className="rv-badge rv-badge-context">
               Other context (base {shortSha(comment.anchor.snapshot.base_sha)})
             </span>
           )}
 
-          {classification.outdated && (
+          {!isPlanComment && classification.outdated && (
             <span className="rv-badge rv-badge-warn">Outdated</span>
+          )}
+
+          {staleComment && (
+            <span
+              className="rv-badge rv-badge-warn"
+              title={
+                staleComment.current_revision === null
+                  ? 'Referenced item or attachment is no longer in the plan'
+                  : `Item updated to rev ${staleComment.current_revision}`
+              }
+            >
+              Item changed since comment
+            </span>
           )}
         </div>
 
@@ -178,7 +201,7 @@ export function CommentThread({
             </label>
           )}
 
-          {!classification.sameContext && (
+          {!isPlanComment && !classification.sameContext && (
             <a
               className="rv-link-btn"
               href={anchorHref}
@@ -196,20 +219,63 @@ export function CommentThread({
       </header>
 
       <div className="rv-comment-anchor-meta">
-        <span>{comment.anchor.file.new_path ?? comment.anchor.file.old_path ?? '(file)'}</span>
-        {quote ? (
-          <span>
-            {quote.side === 'old' ? 'Old' : 'New'} L{quote.start}
-            {quote.end !== quote.start ? `–L${quote.end}` : ''}
-          </span>
+        {planAnchor ? (
+          <>
+            <span title={planAnchor.item_url}>
+              {planItemTitle && planItemTitle !== shortCidLabel(planAnchor.item_url)
+                ? `${planItemTitle} (${shortCidLabel(planAnchor.item_url)})`
+                : shortCidLabel(planAnchor.item_url)}
+            </span>
+            {planAnchor.lines ? (
+              <span>
+                L{planAnchor.lines.start}
+                {planAnchor.lines.end !== planAnchor.lines.start
+                  ? `–L${planAnchor.lines.end}`
+                  : ''}
+              </span>
+            ) : planAnchor.item_url.startsWith('cid:media:') ? (
+              <span>Whole attachment</span>
+            ) : (
+              <span>Whole item</span>
+            )}
+            {planAnchor.revision !== undefined && (
+              <span>made on rev {planAnchor.revision}</span>
+            )}
+            {staleComment && (
+              <span>
+                {staleComment.current_revision === null
+                  ? 'removed from plan'
+                  : `current rev ${staleComment.current_revision}`}
+              </span>
+            )}
+          </>
         ) : (
-          <span>File comment</span>
+          <>
+            <span>{comment.anchor.file?.new_path ?? comment.anchor.file?.old_path ?? '(file)'}</span>
+            {quote ? (
+              <span>
+                {quote.side === 'old' ? 'Old' : 'New'} L{quote.start}
+                {quote.end !== quote.start ? `–L${quote.end}` : ''}
+              </span>
+            ) : (
+              <span>File comment</span>
+            )}
+          </>
         )}
       </div>
 
-      {showQuote && quote && (
+      {!isPlanComment && showQuote && quote && (
         <pre className="rv-quote-block" aria-label="Quoted lines">
           <code>{quote.text}</code>
+        </pre>
+      )}
+
+      {isPlanComment && (showQuote || isStalePlan) && planQuote && (
+        <pre
+          className="rv-quote-block"
+          aria-label={isStalePlan ? 'Stored quoted lines' : 'Quoted lines'}
+        >
+          <code>{planQuote.text}</code>
         </pre>
       )}
 

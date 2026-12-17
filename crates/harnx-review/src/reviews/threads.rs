@@ -45,7 +45,7 @@ impl ReviewStore {
         request: &AddReply,
         idempotency: Option<&Idempotency>,
     ) -> Result<ReviewVersion> {
-        validation::pushed_parts(target)?;
+        validation::machine_target(target)?;
         let write = ReplyWrite {
             id,
             request,
@@ -90,7 +90,7 @@ impl ReviewStore {
             comment.version += 1;
             comment.updated_at = Utc::now();
             if let Some(idempotency) = idempotency {
-                idempotency.record(doc);
+                idempotency.record(doc, &reply.id);
             }
             Ok(true)
         })
@@ -110,7 +110,7 @@ impl ReviewStore {
         id: &str,
         request: &SetCompleted,
     ) -> Result<ReviewVersion> {
-        validation::pushed_parts(target)?;
+        validation::machine_target(target)?;
         self.complete_inner(target, id, request, true).await
     }
     async fn complete_inner(

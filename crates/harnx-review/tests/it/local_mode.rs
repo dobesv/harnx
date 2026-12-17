@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod delivery;
+mod plan_api;
+mod plan_source;
 pub(crate) mod process;
 mod tools;
 

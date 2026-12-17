@@ -279,6 +279,116 @@ submitted state returns 413 `{error: 'review_output_too_large', message, url}`. 
 truncated, consumed, or converted into `ready: false`. Helpers must reject redirects,
 non-JSON/error responses and oversized output rather than reporting no feedback.
 
+## Plan reviews (local mode only)
+
+`harnx-review --local-mode` also reviews harnx plans (`cid:plan:<agent>/<session>/<slug>`).
+Only `LocalRuntime::router` mounts these routes. Hosted routers don't: a GET to any path
+below returns 404 from the asset fallback, and other methods are rejected with 405 or an
+auth/CSRF error before routing. A plan is served only after its review document exists (linked through
+`reviews_link_plan`), and an attachment only when a `cid:media:` link in the plan's index, tasks
+or notes names it. Plan reviews have no viewed state and no `events` stream: reload after each
+mutation and offer an explicit Refresh.
+
+`{plan}` is the canonical plan index URL encoded once with `encodeURIComponent`. The agent
+segment's `%2F` becomes `%252F`:
+
+```text
+cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling
+→ cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling
+```
+
+The server decodes the path segment exactly once. `GET /plans/{plan}` serves the SPA shell
+(same as `/{owner}/{repo}/compare/...`) after checking the decoded value is a plan index URL;
+anything else is 400.
+
+| Method | Path | Body | Notes |
+| --- | --- | --- | --- |
+| GET | `/api/plans/{plan}` | | Plan review view, below |
+| GET | `/api/plans/{plan}/attachment?url=<cid:media URL>` | | Attachment preview bytes |
+| POST | `/api/plans/{plan}/comments` | `CreatePlanComment` | Optional `Idempotency-Key` |
+| PATCH | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version, body}` | Same as commit reviews |
+| DELETE | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version}` | |
+| POST | `/api/plans/{plan}/comments/{comment_id}/replies` | `{generation, version, body}` | Optional `Idempotency-Key` |
+| PUT | `/api/plans/{plan}/comments/{comment_id}/completed` | `{generation, version, completed}` | |
+| POST | `/api/plans/{plan}/submit` | `{generation, expected_revision, selected: [{id, content_version}]}` | |
+
+Writes need the same `Host`, `Origin` and `X-CSRF-Token` checks as other local writes. Every
+mutation answers with the review version (`{revision, review}`), the same shape as
+`/api/reviews/...`; the stored `generation`, `revision` and `content_version`/`version` rules
+are unchanged. POST `/comments` also returns `comment_id`, the id of the comment it created,
+so the client can select it without diffing the comment list. A replay with the same
+`Idempotency-Key` returns the same id; it is `null` only when replaying a create recorded
+before the field existed. A comment on the index, a task or a note of a plan whose index can
+no longer be read is refused with 404 `plan_not_found`.
+
+Read view:
+
+```json
+{
+  "plan_url": "cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling",
+  "page_url": "http://127.0.0.1:4317/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling",
+  "max_attachment_bytes": 8388608,
+  "review": {"revision": 4, "review": {"target": {"kind": "plan", "plan_url": "..."}, "generation": "...", "comments": []}},
+  "items": [
+    {"url": "cid:plan:.../tasks/t1", "kind": "task", "title": "Build the thing", "content": "---\nid: t1\n...\n---\nBody\n", "revision": 12}
+  ],
+  "attachments": [
+    {"url": "cid:media:.../<sha256>", "mime_type": "text/html", "size": 4211, "referenced_by": ["cid:plan:.../tasks/t1"], "preview": "html", "eligible": true}
+  ],
+  "stale_comments": {"<comment id>": {"current_revision": 13}}
+}
+```
+
+- `items` lists the index first, then tasks, then notes. `content` is the stored record (front
+  matter plus Markdown body); comment line numbers are 1-based over it. Render the body with
+  the front matter stripped.
+- `attachments[].preview` is `html` (sandboxed iframe), `image` (`<img>`, JPEG/PNG/GIF/WebP
+  only, no SVG) or `none` (metadata only). `eligible` says whether the preview route serves the
+  bytes; otherwise `reason` is `missing` (object gone), `unavailable` (the attachments store
+  couldn't be read; retry later), `too_large` (over `max_attachment_bytes`, 8 MiB) or
+  `no_preview`. `mime_type` and `size` are `null` when the object is missing or unavailable.
+- `stale_comments` names comments whose item revision differs from the current one
+  (`current_revision` is the new revision) or whose item or attachment is no longer in the plan
+  (`current_revision: null`). Their stored quote stays as written; show it with an "item
+  changed since comment" flag and never re-anchor.
+
+Comment anchors are stored as `anchor.plan`:
+
+```json
+{"url": "<page_url>", "plan": {"item_url": "cid:plan:.../tasks/t1", "revision": 12, "lines": {"start": 14, "end": 15}, "quote": {"start": 14, "end": 15, "text": "line 14\nline 15\n"}}}
+```
+
+`CreatePlanComment` is `{generation, body, item_url, revision?, lines?: {start, end}}` (unknown
+fields rejected):
+
+- Plan items (`cid:plan:` index/task/note of this plan) need `revision`. If the item's current
+  revision differs, or the item is gone, the server answers 409 `plan_item_changed`: keep the
+  draft, reload and try again. With `lines`, the server derives the quote from the current
+  content; out-of-range or inverted lines, or a span over 201 lines, are 400.
+- Attachments (`cid:media:`) take no `revision` or `lines` (400 otherwise) and must be linked
+  from the plan (400 otherwise). Omitting `lines` on an item makes a whole-item comment.
+- Items of another plan, or malformed URLs, are 400.
+
+Attachment preview: 404 `attachment_not_referenced` when the plan doesn't link the URL, 404
+`attachment_missing` when the object is gone, 503 `attachment_unavailable` when its metadata
+can't be read right now, 413 over 8 MiB and 415 `attachment_no_preview`
+for other types. A served preview is `Content-Disposition: inline` with the `harnx-serve`
+`cid.rs` preview CSP plus `frame-ancestors 'self'`:
+
+- HTML: `default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox; frame-ancestors 'self'`
+- Images: `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'`
+
+It is the only local response sent with `X-Frame-Options: SAMEORIGIN`; every other response
+keeps `DENY`. Frame it with `<iframe sandbox>` and neither `allow-scripts` nor
+`allow-same-origin`.
+
+Errors use the usual body (`{"error": "<code>", "message": "..."}`). Besides the codes above:
+404 `plan_review_missing` (plan not linked), 404 `plan_not_found` (linked but gone from the
+store), 503 `plan_store_unavailable` (plans KV missing; diff review keeps working) and 503
+`plan_store_error`. A missing attachments object store or a failed or timed-out attachment
+lookup doesn't fail the plan: those attachments are listed with `reason: "unavailable"` and
+their preview answers 503 `attachment_unavailable`.
+
 ## Limits and retention
 
 Defaults: 512 KiB serialized review, 300 comments, 100 replies per comment, 300 ready

@@ -2,18 +2,20 @@
 
 //! The `reviews` toolset, hosted in-process over the harnx tool protocol.
 //!
-//! `link` opens the review for a pushed head and records the calling session in
-//! [`Registrations`], so a later submit can prompt it. `reply` and `resolve` act on submitted
-//! comments for linked sessions only. Every call needs the session identity the worker attests in
-//! [`ToolInvocationContext`]; model-supplied arguments never name the session.
+//! `link` opens the review for a pushed head and `link_plan` (local mode only) the review for a
+//! harnx plan; both record the calling session in [`Registrations`], so a later submit can
+//! prompt it. `reply` and `resolve` act on submitted comments for linked sessions only. Every
+//! call needs the session identity the worker attests in [`ToolInvocationContext`];
+//! model-supplied arguments never name the session.
 
 mod caller;
 mod dispatch;
 mod listing;
 mod server;
 mod specs;
+mod threads;
 
-use caller::{principal, Caller};
+use caller::Caller;
 pub use listing::{render_listing, requested_listing};
 pub use server::{scope_from_env, serve, serve_with_http};
 
@@ -21,8 +23,8 @@ use crate::{
     error::{Error, Result},
     local::LocalAccess,
     model::{CompareRequest, RepoName, ReviewTarget, Source},
+    plan_source::{PlanSource, PlanUrl},
     reviews::{
-        model::{AddReply, ReviewAuthor, SetCompleted},
         registrations::{Registrations, Route},
         ReviewStore,
     },
@@ -48,6 +50,9 @@ pub struct ToolDeps {
     pub local: Option<Arc<LocalAccess>>,
     /// Cluster recorded for sessions held by cluster workers (`--session-cluster`).
     pub session_cluster: Option<String>,
+    /// Local mode's plan store. Plan reviews (`link_plan`, and reply and resolve with a
+    /// `plan_url`) need it; hosted mode passes `None` and refuses them.
+    pub plans: Option<Arc<dyn PlanSource>>,
 }
 
 pub struct ReviewTools {
@@ -57,6 +62,7 @@ pub struct ReviewTools {
     js: async_nats::jetstream::Context,
     local: Option<Arc<LocalAccess>>,
     session_cluster: Option<String>,
+    plans: Option<Arc<dyn PlanSource>>,
 }
 
 impl ReviewTools {
@@ -80,6 +86,7 @@ impl ReviewTools {
                 js.client(),
                 deps.replicas,
                 deps.service.cache.config().public_base.clone(),
+                deps.plans.clone(),
             )));
         Ok(Arc::new(Self {
             service: deps.service,
@@ -91,6 +98,7 @@ impl ReviewTools {
             session_cluster: deps
                 .session_cluster
                 .filter(|cluster| !cluster.trim().is_empty()),
+            plans: deps.plans,
         }))
     }
 
@@ -115,13 +123,7 @@ impl ReviewTools {
         let session_created_at = self
             .incarnation(&caller.storage_key)
             .await?
-            .ok_or_else(|| {
-                Error::new(
-                    StatusCode::CONFLICT,
-                    "session_not_found",
-                    "the calling session has no session record; call reviews_link from a running harnx session",
-                )
-            })?;
+            .ok_or_else(session_not_found)?;
         let repository = self
             .service
             .github
@@ -145,13 +147,40 @@ impl ReviewTools {
         let head_sha = comparison.snapshot.head_sha;
         let row =
             caller.into_registration(cluster, route, review.review.generation, session_created_at);
-        self.registrations
-            .put(repository.id, &head_sha, &row)
-            .await?;
+        self.registrations.put_for(&comparison.target, &row).await?;
         Ok(json!({
             "repo": repository,
             "head_sha": head_sha,
             "url": comparison.url,
+            "generation": row.generation,
+        }))
+    }
+
+    async fn link_plan(&self, caller: Caller, args: specs::LinkPlanArgs) -> Result<Value> {
+        self.ready()?;
+        let plans = self.plans.as_ref().ok_or(LOCAL_ONLY)?;
+        let plan = PlanUrl::parse(&args.plan_url)?;
+        // Only an existing plan gets a review document and a link.
+        plans.item(plan.as_cid()).await?;
+        let (cluster, route) = self.route(&caller.storage_key).await?;
+        let session_created_at = self
+            .incarnation(&caller.storage_key)
+            .await?
+            .ok_or_else(session_not_found)?;
+        let target = ReviewTarget::Plan {
+            plan_url: plan.to_string(),
+        };
+        let url = crate::reviews::api::plan::plan_page_url(
+            &self.service.cache.config().public_base,
+            &plan,
+        );
+        let review = self.store.open_plan_review(&target, &url).await?;
+        let row =
+            caller.into_registration(cluster, route, review.review.generation, session_created_at);
+        self.registrations.put_for(&target, &row).await?;
+        Ok(json!({
+            "plan_url": plan.to_string(),
+            "url": url,
             "generation": row.generation,
         }))
     }
@@ -166,7 +195,7 @@ impl ReviewTools {
             Err(RouteError::NotLeased) => Err(Error::new(
                 StatusCode::CONFLICT,
                 "session_not_leased",
-                "the calling session holds no worker lease; call reviews_link from a running harnx session",
+                "the calling session holds no worker lease; link from a running harnx session",
             )),
             Err(RouteError::ClusterUnset) => Err(Error::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -178,84 +207,6 @@ impl ReviewTools {
                 Err(crate::reviews::unavailable())
             }
         }
-    }
-
-    /// The review target for a linked session, after checking the row and repository access.
-    async fn linked(&self, caller: &Caller, thread: &specs::ThreadArgs) -> Result<ReviewTarget> {
-        self.ready()?;
-        if thread.head_sha.len() != COMMIT_ID_LEN
-            || !thread.head_sha.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(Error::invalid("head_sha must be a 40-character commit id"));
-        }
-        let head_sha = thread.head_sha.to_ascii_lowercase();
-        let row = self
-            .registrations
-            .get(thread.repo_id, &head_sha, &caller.storage_key)
-            .await?
-            .filter(|row| row.generation == thread.generation)
-            .ok_or_else(not_linked)?;
-        let target = ReviewTarget::Commit {
-            repo_id: thread.repo_id,
-            head_sha: head_sha.clone(),
-        };
-        let current = self.store.read(&target).await?;
-        if current.is_none_or(|review| review.review.generation != row.generation) {
-            return Err(not_linked());
-        }
-        // A session deleted and recreated under the same id is a different session.
-        let incarnation = self.incarnation(&row.storage_key).await?;
-        if incarnation != Some(row.session_created_at) {
-            return Err(not_linked());
-        }
-        self.service
-            .github
-            .authorize_id_with_token(thread.repo_id, Some(&head_sha), None)
-            .await?;
-        Ok(target)
-    }
-
-    async fn reply(&self, caller: &Caller, args: specs::ReplyArgs) -> Result<Value> {
-        let target = self.linked(caller, &args.thread).await?;
-        let author = ReviewAuthor::Machine {
-            principal: principal(caller),
-        };
-        let request = AddReply {
-            generation: args.thread.generation,
-            version: args.thread.version,
-            body: args.body,
-        };
-        let review = self
-            .store
-            .reply_submitted(&target, &author, &args.thread.comment_id, &request, None)
-            .await?;
-        let version = review
-            .review
-            .comments
-            .iter()
-            .find(|comment| comment.id == args.thread.comment_id)
-            .map(|comment| comment.version);
-        Ok(json!({"ok": true, "version": version}))
-    }
-
-    async fn resolve(&self, caller: &Caller, args: specs::ResolveArgs) -> Result<Value> {
-        let target = self.linked(caller, &args.thread).await?;
-        let request = SetCompleted {
-            generation: args.thread.generation,
-            version: args.thread.version,
-            completed: args.completed,
-        };
-        let review = self
-            .store
-            .complete_submitted(&target, &args.thread.comment_id, &request)
-            .await?;
-        let version = review
-            .review
-            .comments
-            .iter()
-            .find(|comment| comment.id == args.thread.comment_id)
-            .map(|comment| comment.version);
-        Ok(json!({"ok": true, "version": version}))
     }
 }
 
@@ -275,10 +226,22 @@ impl ReviewTools {
     }
 }
 
-fn not_linked() -> Error {
+fn session_not_found() -> Error {
     Error::new(
-        StatusCode::FORBIDDEN,
-        "session_not_linked",
-        "this session is not linked to the current review generation; call reviews_link first",
+        StatusCode::CONFLICT,
+        "session_not_found",
+        "the calling session has no session record; link from a running harnx session",
     )
 }
+
+const LOCAL_ONLY: Error = Error::new(
+    StatusCode::BAD_REQUEST,
+    "plan_reviews_unavailable",
+    "plan reviews need harnx-review in local mode (--local-mode); this server is hosted",
+);
+
+const NOT_LINKED: Error = Error::new(
+    StatusCode::FORBIDDEN,
+    "session_not_linked",
+    "this session is not linked to the current review generation; call reviews_link (or reviews_link_plan) first",
+);

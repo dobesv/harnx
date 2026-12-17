@@ -5510,6 +5510,7 @@ dependencies = [
  "clap",
  "dirs 7.0.0",
  "futures-util",
+ "harnx-blob-store",
  "harnx-core",
  "harnx-credentials",
  "harnx-github",

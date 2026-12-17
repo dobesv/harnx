@@ -2,6 +2,7 @@
 
 mod browser;
 mod machine;
+pub mod plan;
 pub(crate) mod target;
 
 use super::{model::ReviewVersion, ReviewStore};

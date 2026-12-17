@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Which harnx sessions linked a pushed review. `reviews_link` writes a row per session; reply and
+//! Which harnx sessions linked a pushed or plan review. `reviews_link` writes a row per session; reply and
 //! resolve require one, and submit delivery reads them to find the sessions to prompt.
 //!
 //! A row is only valid while its `generation` matches the review's current generation, so an
@@ -8,8 +8,8 @@
 //! valid for the session incarnation it was written for (`session_created_at`): a session deleted
 //! and recreated under the same id must link again. Rows expire with review retention.
 
-use super::{storage::ReviewBucket, unavailable};
-use crate::error::Result;
+use super::{storage::ReviewBucket, unavailable, validation};
+use crate::{error::Result, model::ReviewTarget};
 use async_nats::jetstream::{
     self,
     kv::{self, Operation},
@@ -78,12 +78,35 @@ impl Registrations {
         )
     }
 
+    /// The key prefix of every row for `target`: `r.<repo_id>.pushed.<head_sha>.s.` for a pushed
+    /// commit, `p.<sha256(target)>.s.` for a plan. Other targets have no linked sessions.
+    pub fn target_prefix(target: &ReviewTarget) -> Result<String> {
+        match target {
+            ReviewTarget::Plan { .. } => Ok(format!("{}.s.", validation::target_key(target)?)),
+            _ => {
+                let (repo_id, head_sha) = validation::pushed_parts(target)?;
+                Ok(Self::key(repo_id, head_sha, ""))
+            }
+        }
+    }
+
     /// Creates or replaces the session's row (relinking refreshes route and generation).
     pub async fn put(&self, repo_id: u64, head_sha: &str, row: &Registration) -> Result<()> {
+        self.put_key(Self::key(repo_id, head_sha, &row.storage_key), row)
+            .await
+    }
+
+    /// [`Self::put`] for any linkable target, including plans.
+    pub async fn put_for(&self, target: &ReviewTarget, row: &Registration) -> Result<()> {
+        let key = format!("{}{}", Self::target_prefix(target)?, row.storage_key);
+        self.put_key(key, row).await
+    }
+
+    async fn put_key(&self, key: String, row: &Registration) -> Result<()> {
         let value = serde_json::to_vec(row).map_err(|_| crate::error::Error::internal())?;
         self.bucket
             .kv
-            .put(Self::key(repo_id, head_sha, &row.storage_key), value.into())
+            .put(key, value.into())
             .await
             .map_err(|_| unavailable())?;
         Ok(())
@@ -95,10 +118,22 @@ impl Registrations {
         head_sha: &str,
         storage_key: &str,
     ) -> Result<Option<Registration>> {
-        let entry = self
-            .bucket
-            .entry(&Self::key(repo_id, head_sha, storage_key))
-            .await?;
+        self.get_key(&Self::key(repo_id, head_sha, storage_key))
+            .await
+    }
+
+    /// [`Self::get`] for any linkable target, including plans.
+    pub async fn get_for(
+        &self,
+        target: &ReviewTarget,
+        storage_key: &str,
+    ) -> Result<Option<Registration>> {
+        self.get_key(&format!("{}{storage_key}", Self::target_prefix(target)?))
+            .await
+    }
+
+    async fn get_key(&self, key: &str) -> Result<Option<Registration>> {
+        let entry = self.bucket.entry(key).await?;
         // Deletes and MaxAge expiry leave markers behind; those rows are gone.
         entry
             .filter(|entry| entry.operation == Operation::Put)
@@ -111,7 +146,16 @@ impl Registrations {
     /// after a submit. Fails only when the keys can't be listed: a row that can't be read is
     /// logged and skipped, so it doesn't stop delivery to the others.
     pub async fn list(&self, repo_id: u64, head_sha: &str) -> Result<Vec<Registration>> {
-        let filter = format!("{SUBJECT_PREFIX}{}*", Self::key(repo_id, head_sha, ""));
+        self.list_prefix(&Self::key(repo_id, head_sha, "")).await
+    }
+
+    /// [`Self::list`] for any linkable target, including plans.
+    pub async fn list_for(&self, target: &ReviewTarget) -> Result<Vec<Registration>> {
+        self.list_prefix(&Self::target_prefix(target)?).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<Registration>> {
+        let filter = format!("{SUBJECT_PREFIX}{prefix}*");
         let subjects = leader_reads::subjects(&self.js, &format!("KV_{BUCKET}"), &filter)
             .await
             .map_err(|_| unavailable())?;

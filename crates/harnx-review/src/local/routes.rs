@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::access::LocalAccess;
-use crate::error::Error;
+use crate::{error::Error, reviews::api::plan::SameOriginFraming};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderValue},
@@ -63,11 +63,17 @@ async fn security(
             .into_response(),
         },
     };
+    // Only the plan attachment preview may be framed, and only by this origin's review page.
+    let framing = if response.extensions().get::<SameOriginFraming>().is_some() {
+        "SAMEORIGIN"
+    } else {
+        "DENY"
+    };
     for (key, value) in [
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_FRAME_OPTIONS, framing),
     ] {
         response
             .headers_mut()
