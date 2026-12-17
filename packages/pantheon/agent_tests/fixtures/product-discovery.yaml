@@ -1,0 +1,39 @@
+- name: pendo_session_send
+  description: Delegate customer feedback analysis.
+  parameters: {type: object}
+- name: scout_session_send
+  description: Delegate competitive research.
+  parameters: {type: object}
+- name: pytheas_session_send
+  description: Delegate repository research.
+  parameters: {type: object}
+- name: librarian_session_send
+  description: Delegate external research.
+  parameters: {type: object}
+- name: elenchus_session_send
+  description: Request a decision brief review.
+  parameters: {type: object}
+- name: chorus-admin_session_send
+  description: Ask the administrator persona for feedback.
+  parameters: {type: object}
+- name: chorus-curriculum_session_send
+  description: Ask the curriculum persona for feedback.
+  parameters: {type: object}
+- name: chorus-it_session_send
+  description: Ask the IT persona for feedback.
+  parameters: {type: object}
+- name: chorus-student_session_send
+  description: Ask the student persona for feedback.
+  parameters: {type: object}
+- name: chorus-teacher_session_send
+  description: Ask the teacher persona for feedback.
+  parameters: {type: object}
+- name: iris_session_send
+  description: Delegate visual design.
+  parameters: {type: object}
+- name: aporia_session_send
+  description: Request a design review.
+  parameters: {type: object}
+- name: bash_exec
+  description: Execute a shell command.
+  parameters: {type: object}
