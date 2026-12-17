@@ -34,10 +34,10 @@ pnpm exec tsc -b                                    # Typecheck project referenc
 pnpm exec oxlint                                    # Lint
 pnpm exec vitest run                                # Unit/component tests (setup.ts fails on console.error/window.error/unhandledrejection)
 pnpm build                                          # Production bundle into dist/ (required before packaged E2E)
-umask 0002 && pnpm test:e2e                         # Packaged Playwright E2E against harnx-review
+pnpm test:e2e                                       # Packaged Playwright E2E against harnx-review
 ```
 
-Packaged E2E (`review-web/tests/e2e/packaged.spec.ts`) builds and spawns `crates/harnx-review/tests/packaged_smoke_fixture.rs` against `review-web/dist`. Prerequisites: `pnpm build` already run, Playwright Chromium installed, `git` with `git-http-backend`, `PROTOC=/usr/bin/protoc` when Cargo's registry sits on a `noexec` mount (the spec defaults `PROTOC` to `/usr/bin/protoc` if unset), and pinned `nats-server` 2.15.3 on `PATH` (`.tool-versions`; e.g., `export PATH="$(asdf where nats-server)/bin:$PATH"`). Running under `umask 0002` exercises `private_fixture_root()`'s `0o700` directory creation against `harnx-review`'s group/other-writable cache-ancestor check.
+Packaged E2E (`review-web/tests/e2e/packaged.spec.ts`) builds and spawns `crates/harnx-review/tests/packaged_smoke_fixture.rs` against `review-web/dist`. Prerequisites: `pnpm build` already run, Playwright Chromium installed, `git` with `git-http-backend`, `PROTOC=/usr/bin/protoc` when Cargo's registry sits on a `noexec` mount (the spec defaults `PROTOC` to `/usr/bin/protoc` if unset), and pinned `nats-server` 2.15.3 on `PATH` (`.tool-versions`; e.g., `export PATH="$(asdf where nats-server)/bin:$PATH"`).
 
 Preserve these client invariants in `review-web/`:
 
