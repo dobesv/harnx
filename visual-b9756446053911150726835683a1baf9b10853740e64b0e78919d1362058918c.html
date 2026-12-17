@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Plan review mockup (harnx-review local mode)</title>
+<style>
+/* Tokens copied from review-web/src/styles/review.css (light theme) */
+:root{--rv-bg:#f6f8fa;--rv-surface:#fff;--rv-surface-muted:#f3f4f6;--rv-border:#d0d7de;--rv-text:#1f2328;--rv-text-muted:#59636e;--rv-accent:#0969da;--rv-accent-contrast:#fff;--rv-accent-bg:rgba(9,105,218,.1);--rv-success:#1a7f37;--rv-success-bg:rgba(26,127,55,.12);--rv-warn:#9a6700;--rv-warn-bg:rgba(154,103,0,.12);--rv-warn-border:rgba(154,103,0,.35);--rv-font-sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--rv-font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--rv-bg);color:var(--rv-text);font:14px/1.5 var(--rv-font-sans)}
+.note{background:#fff8c5;border-bottom:1px solid var(--rv-warn-border);padding:6px 16px;font-size:12px}
+.rv-header{position:sticky;top:0;background:var(--rv-surface);border-bottom:1px solid var(--rv-border);padding:10px 16px;display:flex;gap:12px;align-items:center}
+.rv-header h1{font-size:14px;margin:0}.mono{font-family:var(--rv-font-mono);font-size:12px;color:var(--rv-text-muted)}
+.pill{font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--rv-border);background:var(--rv-surface-muted)}
+.layout{display:grid;grid-template-columns:280px minmax(0,1fr)}
+.side{border-right:1px solid var(--rv-border);background:var(--rv-surface);min-height:calc(100vh - 80px);padding:12px}
+.side h3{font-size:11px;text-transform:uppercase;color:var(--rv-text-muted);margin:14px 0 4px;letter-spacing:.04em}
+.side a{display:flex;justify-content:space-between;padding:4px 8px;border-radius:6px;color:var(--rv-text);text-decoration:none;font-size:13px}
+.side a.on{background:var(--rv-accent-bg);color:var(--rv-accent)}
+.badge{font-size:11px;padding:0 6px;border-radius:999px;background:var(--rv-surface-muted);color:var(--rv-text-muted)}
+.content{padding:16px;display:flex;flex-direction:column;gap:16px}
+.submit{background:var(--rv-surface);border:1px solid var(--rv-border);border-radius:6px;padding:10px 12px;display:flex;align-items:center;gap:12px;font-size:12px}
+.btn{font-size:12px;padding:4px 12px;border-radius:6px;border:1px solid var(--rv-border);background:var(--rv-surface-muted);color:var(--rv-text)}
+.btn.primary{background:var(--rv-accent);border-color:var(--rv-accent);color:var(--rv-accent-contrast)}
+.card{background:var(--rv-surface);border:1px solid var(--rv-border);border-radius:6px;overflow:hidden}
+.card-h{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--rv-border);background:var(--rv-surface-muted)}
+.card-h .path{font-family:var(--rv-font-mono);font-size:13px;flex:1}
+.seg{display:inline-flex;border:1px solid var(--rv-border);border-radius:6px;overflow:hidden}.seg span{font-size:12px;padding:2px 10px}.seg .on{background:var(--rv-surface);font-weight:600}
+.src{font-family:var(--rv-font-mono);font-size:12px}
+.ln{display:grid;grid-template-columns:48px 1fr}.ln span:first-child{text-align:right;padding-right:10px;color:var(--rv-text-muted);user-select:none}
+.ln.sel{background:var(--rv-accent-bg)}.ln.sel span:first-child{color:var(--rv-accent);font-weight:600}
+.thread{margin:6px 12px 10px 58px;border:1px solid var(--rv-border);border-radius:6px;background:var(--rv-surface);font-family:var(--rv-font-sans);font-size:13px}
+.thread .meta{padding:6px 10px;border-bottom:1px solid var(--rv-border);font-size:12px;color:var(--rv-text-muted);display:flex;gap:8px;align-items:center}
+.thread .body{padding:8px 10px}
+.warn{background:var(--rv-warn-bg);color:var(--rv-warn);border:1px solid var(--rv-warn-border);border-radius:999px;padding:0 6px;font-size:11px}
+.ok{background:var(--rv-success-bg);color:var(--rv-success);border-radius:999px;padding:0 6px;font-size:11px}
+textarea{width:100%;min-height:56px;border:1px solid var(--rv-border);border-radius:6px;font:13px var(--rv-font-sans);padding:6px}
+.frame{margin:12px;border:1px dashed var(--rv-border);border-radius:6px;height:220px;display:flex;align-items:center;justify-content:center;color:var(--rv-text-muted);background:repeating-linear-gradient(45deg,#fafbfc,#fafbfc 10px,#f3f4f6 10px,#f3f4f6 20px);text-align:center;padding:12px}
+.fcomment{padding:8px 12px;border-top:1px solid var(--rv-border);display:flex;gap:8px;align-items:center}
+</style></head><body>
+<div class="note">Mockup for dobesv/harnx#3517. Static; styling uses review-web/src/styles/review.css tokens. Shows the Markdown item view (source mode with a line-range comment) and an HTML attachment card with a whole-attachment thread.</div>
+<header class="rv-header"><h1>Plan review</h1><span class="mono">cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling</span><span class="pill">local</span><span style="flex:1"></span><span class="mono">reviewer: dobesv</span></header>
+<div class="layout">
+<nav class="side">
+<input placeholder="Filter items" style="width:100%;padding:4px 8px;border:1px solid var(--rv-border);border-radius:6px;font-size:12px">
+<h3>Plan</h3><a class="on" href="#">plan.md <span class="badge">2</span></a>
+<h3>Tasks</h3><a href="#">t1-backend-model <span class="badge">0</span></a><a href="#">t2-http-api <span class="badge">1</span></a><a href="#">t3-tools-delivery <span class="badge">0</span></a>
+<h3>Notes</h3><a href="#">decisions <span class="badge">0</span></a><a href="#">repository-knowledge <span class="badge">0</span></a>
+<h3>Attachments</h3><a href="#">mockup.html <span class="badge">1</span></a>
+</nav>
+<main class="content">
+<div class="submit"><strong>3 draft comments</strong><span>2 selected</span><span style="color:var(--rv-text-muted)">Submitting sends selected comments to the linked session (pantheon/daedalus · ayLHiQ).</span><span style="flex:1"></span><button class="btn">Select all mine</button><button class="btn primary">Submit 2 to agent</button></div>
+
+<section class="card">
+<div class="card-h"><span class="path">plan.md</span><span class="mono">rev 14</span><div class="seg"><span class="on">Source</span><span>Rendered</span></div><button class="btn">Comment on item</button></div>
+<div class="src">
+<div class="ln"><span>12</span><span>## Context</span></div>
+<div class="ln"><span>13</span><span>### Goals and Non-Goals</span></div>
+<div class="ln sel"><span>14</span><span>- G1: Review plans in local mode only; hosted rejects plan routes.</span></div>
+<div class="ln sel"><span>15</span><span>- G2: Whole-attachment comments for HTML mockups.</span></div>
+<div class="thread"><div class="meta"><b style="color:var(--rv-text)">dobesv</b> lines 14–15 <span class="ok">selected for submit</span></div><div class="body">Mention that non-HTML attachments (images) also get whole-attachment threads.</div></div>
+<div class="ln"><span>16</span><span>- NG1: Orphan-commit / git blob review (#3518).</span></div>
+<div class="ln"><span>17</span><span>&nbsp;</span></div>
+<div class="ln sel"><span>18</span><span>### Decisions and Design</span></div>
+<div class="thread"><div class="meta"><b style="color:var(--rv-text)">dobesv</b> line 18 · made on rev 11 <span class="warn">item changed since comment</span></div><div class="body">Explain why viewed-state tracking is skipped.<div style="margin-top:6px;padding:6px;background:var(--rv-surface-muted);border-radius:6px;font-size:12px"><b>pantheon/daedalus</b>: Added a sentence under Decisions. Resolving.</div></div></div>
+<div class="ln"><span>19</span><span>Chosen approach: dedicated ReviewTarget::Plan ...</span></div>
+<div class="thread"><div class="meta">New comment · lines 19–19</div><div class="body"><textarea>Draft…</textarea><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px"><button class="btn">Cancel</button><button class="btn primary">Add comment</button></div></div></div>
+</div>
+</section>
+
+<section class="card">
+<div class="card-h"><span class="path">mockup.html</span><span class="mono">cid:media:…/3f9a…c21 · text/html</span><span class="pill">sandboxed preview</span><button class="btn">Comment on attachment</button></div>
+<div class="frame">&lt;iframe sandbox&gt; rendering of the attachment<br>(no scripts, no same-origin; CSP matches harnx-serve cid preview)</div>
+<div class="thread" style="margin:0 12px 12px"><div class="meta"><b style="color:var(--rv-text)">dobesv</b> whole attachment <span class="ok">selected for submit</span></div><div class="body">Primary button label should say "Submit to agent", not "Send".</div></div>
+</section>
+</main></div></body></html>
