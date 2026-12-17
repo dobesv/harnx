@@ -1559,13 +1559,54 @@ impl NatsSession {
         .await
     }
 
+    /// Queue a composed input, such as text with attachments, into the active
+    /// session the same way [`Self::enqueue_text_with_tool_confirmation`]
+    /// queues plain text. Attachments are externalized to the session's
+    /// object store before the append, so the durable row carries `cid:`
+    /// references rather than inline bytes. As with text, the returned
+    /// sequence is authoritative once the append succeeds: on an activation
+    /// error, retry activation only.
+    pub async fn enqueue_input_with_tool_confirmation(
+        &self,
+        input: &crate::config::Input,
+        route: &crate::nats_tool_confirmation::ToolConfirmationRoute,
+    ) -> Result<DurableTextEnqueue> {
+        let mut content = input.message_content();
+        crate::nats_attachments::externalize_message_attachments(
+            crate::nats_attachments::AttachmentLocation::new(
+                &self.jetstream,
+                self.attachment_replicas,
+                &self.session_ref(),
+            ),
+            &mut content,
+            None,
+        )
+        .await?;
+        self.enqueue_content_with_confirmation_subject(content, Some(route.subject()), None)
+            .await
+    }
+
     async fn enqueue_text_with_confirmation_subject(
         &self,
         user_message: &str,
         confirmation_subject: Option<&str>,
         submission_id: Option<&str>,
     ) -> Result<DurableTextEnqueue> {
-        let content = MessageContent::Text(user_message.to_string());
+        self.enqueue_content_with_confirmation_subject(
+            MessageContent::Text(user_message.to_string()),
+            confirmation_subject,
+            submission_id,
+        )
+        .await
+    }
+
+    // qual:allow(iosp) — Moved unchanged from the text-only enqueue: pick the append path for the caller's id, then publish activation separately so an activation failure never re-appends.
+    async fn enqueue_content_with_confirmation_subject(
+        &self,
+        content: MessageContent,
+        confirmation_subject: Option<&str>,
+        submission_id: Option<&str>,
+    ) -> Result<DurableTextEnqueue> {
         let appended = if let Some(submission_id) = submission_id {
             self.append_user_content_with_id(content, submission_id.to_string())
                 .await?
