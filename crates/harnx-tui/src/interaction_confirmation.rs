@@ -350,6 +350,6 @@ impl Tui {
 mod tests;
 
 #[cfg(test)]
-mod live_harness;
+pub(crate) mod live_harness;
 #[cfg(test)]
 mod live_tests;

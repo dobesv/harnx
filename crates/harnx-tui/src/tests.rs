@@ -103,6 +103,7 @@ mod history_repair_tests;
 mod history_work_tests;
 mod markdown_link_accessibility_tests;
 mod nats_background_mark_read_tests;
+mod nats_busy_attachment_enqueue_tests;
 mod nats_title_responsiveness_tests;
 mod nats_transcript_ownership_tests;
 mod navigation_failure_policy_tests;
