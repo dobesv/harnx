@@ -993,11 +993,13 @@ script: echo ok
         let package = root.join("packages/pantheon");
         let _package_env = crate::test_support::EnvVar::set("HARNX_PACKAGE_DIR", &package);
         let templates = discover_templates(Some(&package), &[], &[]).unwrap();
-        // The waiter is the one shipped template that gets GitHub credentials.
+        // No shipped template passes GitHub credentials through to its command.
         for template in &templates {
-            assert_eq!(
-                template.env_passthrough.contains(&"GH_TOKEN".into()),
-                template.name == "wait_for_pr_stable",
+            assert!(
+                !template
+                    .env_passthrough
+                    .iter()
+                    .any(|name| name == "GH_TOKEN" || name == "GITHUB_TOKEN"),
                 "{}",
                 template.name
             );

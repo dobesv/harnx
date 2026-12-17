@@ -1563,12 +1563,17 @@ fn github_pr_tool_grants_follow_agent_roles() {
     assert!(!coder.iter().any(|tool| tool.contains("github_pr_")));
 }
 
-const WAITER_TOOLS: [&str; 1] = ["bash_wait_for_pr_stable"];
+/// The `github_pr` tools Atlas and Sisyphus use to follow a delivered branch.
+const WATCH_TOOLS: [&str; 3] = [
+    "github_pr_watch_pull_request",
+    "github_pr_unwatch_pull_request",
+    "github_pr_list_pull_request_watches",
+];
 
 /// Model the worker's advertised tool cache, not the agent's requested tools:
 /// deriving this fixture from use_tools would hide a dropped selector.
-fn waiter_tool_declarations() -> Vec<ToolDeclaration> {
-    tool_declarations(WAITER_TOOLS.into_iter().chain([
+fn delivery_tool_declarations() -> Vec<ToolDeclaration> {
+    tool_declarations(WATCH_TOOLS.into_iter().chain([
         "bash_publish_plan",
         "bash_exec",
         "bash_review_record",
@@ -1621,13 +1626,13 @@ fn clio_prompt_hands_off_pushed_sha() {
     for contract in ["head_sha: <delivered head commit SHA>", "`head_sha` always"] {
         assert!(
             prompt.contains(contract),
-            "Clio must preserve the pushed-SHA delivery/waiter contract: {contract}"
+            "Clio must preserve the pushed-SHA delivery contract: {contract}"
         );
     }
 }
 
 #[test]
-fn waiter_and_watch_guidance_renders_without_review_server() {
+fn watch_guidance_renders_without_review_server() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;
@@ -1635,8 +1640,7 @@ fn waiter_and_watch_guidance_renders_without_review_server() {
     let (_temp, _config_guard) = install_packages(&workspace_root);
     let config = Config::default();
     // Same production selection boundary as the async-delegation tests below.
-    // Discovery and template execution are covered by the bash-tool tests.
-    *config.nats_tool_declarations.write() = waiter_tool_declarations();
+    *config.nats_tool_declarations.write() = delivery_tool_declarations();
 
     for qualified_name in ["pantheon/atlas", "pantheon/sisyphus"] {
         let path = Config::agent_file(qualified_name);
@@ -1645,7 +1649,7 @@ fn waiter_and_watch_guidance_renders_without_review_server() {
         resolve_variables(&mut agent).expect("resolve review caller variables");
         let selected = config.select_tools(&agent).expect("selected caller tools");
         let selected_names: BTreeSet<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
-        for required in WAITER_TOOLS {
+        for required in WATCH_TOOLS {
             assert!(
                 selected_names.contains(required),
                 "{qualified_name}: Config::select_tools must expose {required}"
@@ -1662,27 +1666,25 @@ fn waiter_and_watch_guidance_renders_without_review_server() {
         // Ignore wrapping, but pin policy clauses rather than the whole include.
         let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         for (meaning, contract) in [
-            ("start waiter after delivery", "`bash_wait_for_pr_stable` in the same response"),
-            ("tool polls GitHub", "Let the tool poll GitHub. Don't wake yourself to check on the pull request."),
-            ("watch tool purpose", "`github_pr_watch_pull_request` sends this session a new message"),
-            ("register by branch before the wait", "If `github_pr_watch_pull_request` is available, register the watch by Clio's branch, whether or not the pull request exists yet"),
-            ("register after each push", "Register right after each Clio push, before the stability wait."),
-            ("register from Clio's branch metadata", "Pass Clio's `repository` as `repo`, its `branch`, and `head_owner` and `base` when Clio reported them."),
+            ("stream the delivery link", "Stream Clio's clickable `delivery_url` and status to the user."),
+            ("end the turn after the handoff", "Report what you delivered with its links, then end the turn."),
+            ("no polling", "Don't poll GitHub or wake yourself to check on the pull request"),
+            ("watch tool purpose", "`github_pr_watch_pull_request` sends this session a new message when a pull request is opened from the delivered branch"),
+            ("passing checks are silent", "It doesn't report checks that pass."),
+            ("no watch tool fallback", "report the delivery and end the turn without it"),
+            ("register after each push", "Register right after each Clio push."),
             ("register without an open PR", "when none is open yet the result says `waiting_for_pr`"),
-            ("no second wait after registration", "don't run a second one for this registration"),
             ("renew after each push", "Register again with the same arguments after each Clio push"),
             ("several open PRs on registration", "If registration fails with `several_open_prs`, register with the `pr_url`"),
             ("registering session handles follow-ups", "Register from the session that should handle the follow-ups"),
-            ("wait stays authoritative", "Then run the stability wait as above"),
-            ("ignore current items during wait", "Don't act on the failures and conflicts the registration result lists in `current_summary`"),
-            ("no-wait path acts on current summary", "act on the registration result's `current_summary` now"),
+            ("current summary may show the previous head", "Right after a push those can still belong to the previous head"),
             ("own comments need marker and server identity", "carry this session's attribution marker and were posted with the watch server's GitHub identity"),
-            ("rerun interrupted wait", "When a watch message stops the wait (`stopped_by: new_message`), rerun the wait"),
-            ("end turn after wait", "After the wait returns and you've reported, end the turn."),
+            ("each message starts a cycle", "Each watch message starts a cycle: inspect the pull request."),
             ("merged or closed exit", "If it was merged or closed, the watch has stopped on its own: report and stop."),
             ("several open PRs message", "If the message says the branch has several open pull requests, that watch has stopped too"),
-            ("new PR needs a new registration", "If you push the branch again for a new pull request after one was closed, register again"),
             ("nothing actionable exit", "report and end the turn with the watch kept"),
+            ("fixes go back through Clio", "deliver through Clio, register again and end the turn"),
+            ("new PR needs a new registration", "If you push the branch again for a new pull request after one was closed, register again"),
             ("unwatch when done", "Unwatch with `github_pr_unwatch_pull_request` when the work is finished or handed off"),
             ("unwatch with the registration's arguments", "passing the same arguments you registered with (`pr_url`, or `repo` with `branch`,"),
             ("untrusted activity block", "inside `<untrusted-github-activity>`"),
@@ -1707,28 +1709,14 @@ fn waiter_and_watch_guidance_renders_without_review_server() {
     }
 }
 
-/// Both the stability-wait steps and the watch steps register the branch watch
-/// from Clio's output before the stability wait starts, the restrictions of
-/// registering by pull request URL are gone, and the waiter keeps its own rules.
+/// The delivery handoff registers the branch watch from Clio's output and ends the
+/// turn; neither the stability waiter nor the old pull-request-only restrictions
+/// come back.
 fn assert_branch_watch_guidance(agent: &str, prompt: &str) {
-    // The waiter keeps its own target rules: a PR URL when one exists, the branch
-    // otherwise.
-    for (meaning, contract) in [
-        (
-            "waiter takes existing PR URL",
-            "Pass `pr_url` for an existing pull request.",
-        ),
-        (
-            "waiter follows compare link by branch",
-            "so the tool waits for the user to open it",
-        ),
-    ] {
-        assert!(
-            prompt.contains(contract),
-            "{agent}: missing waiter rule ({meaning}): {contract}"
-        );
-    }
     for removed in [
+        "bash_wait_for_pr_stable",
+        "stability wait",
+        "means the waiter stopped for a new message",
         "If the pull request exists and `github_pr_watch_pull_request` is available",
         "Register once the pull request exists",
         "don't pass `branch`",
@@ -1739,34 +1727,34 @@ fn assert_branch_watch_guidance(agent: &str, prompt: &str) {
     ] {
         assert!(
             !prompt.contains(removed),
-            "{agent}: watch guidance still carries a removed restriction: {removed}"
+            "{agent}: delivery guidance still carries removed text: {removed}"
         );
     }
-    for (register, wait) in [
+    for (first, then) in [
         (
-            "register the watch by Clio's branch",
-            "call `bash_wait_for_pr_stable` in the same response",
+            "Register the watch by Clio's branch, whether or not the pull request exists yet",
+            "Report what you delivered with its links, then end the turn.",
         ),
         (
-            "Pass Clio's `repository` as `repo`, its `branch`",
-            "Then run the stability wait as above",
+            "Pass Clio's `repository` as `repo`, its `branch`, and `head_owner` and `base` when Clio reported them.",
+            "Check the registration result, then end the turn.",
         ),
     ] {
-        let register_at = prompt
-            .find(register)
-            .unwrap_or_else(|| panic!("{agent}: missing registration step: {register}"));
-        let wait_at = prompt
-            .find(wait)
-            .unwrap_or_else(|| panic!("{agent}: missing stability wait step: {wait}"));
+        let first_at = prompt
+            .find(first)
+            .unwrap_or_else(|| panic!("{agent}: missing registration step: {first}"));
+        let then_at = prompt
+            .find(then)
+            .unwrap_or_else(|| panic!("{agent}: missing end-of-turn step: {then}"));
         assert!(
-            register_at < wait_at,
-            "{agent}: the watch must be registered before the stability wait ({register} / {wait})"
+            first_at < then_at,
+            "{agent}: the watch must be registered before the turn ends ({first} / {then})"
         );
     }
 }
 
 /// With the `reviews` tool server registered, Atlas and Sisyphus describe the
-/// `reviews_*` workflow once, alongside the waiter and watch guidance.
+/// `reviews_*` workflow once, alongside the watch guidance.
 #[test]
 fn review_guidance_renders_when_review_server_is_registered() {
     harnx_core::require_nextest();
@@ -1775,7 +1763,7 @@ fn review_guidance_renders_when_review_server_is_registered() {
     };
     let (_temp, _config_guard) = install_packages(&workspace_root);
     let config = Config::default();
-    let mut advertised = waiter_tool_declarations();
+    let mut advertised = delivery_tool_declarations();
     advertised.extend(tool_declarations(REVIEWS_SERVER_TOOLS));
     *config.nats_tool_declarations.write() = advertised;
 
@@ -1813,38 +1801,37 @@ fn review_guidance_renders_when_review_server_is_registered() {
                 "a submitted review arrives as a new message",
             ),
             (
+                "link each pushed head with the delivery",
+                "Link each head right after Clio pushes it, and give the user the URL `reviews_link` returned along with the delivery link",
+            ),
+            (
                 "URL is worker-scoped",
                 "it's only valid while this worker runs",
             ),
             (
-                "feedback is not stability/delivery",
-                "not PR stability or proof of delivery",
+                "feedback is not PR status or delivery",
+                "not pull request status or proof of delivery",
             ),
             (
                 "reply then resolve",
                 "reply with `reviews_reply` and pass the `version` it returns to `reviews_resolve`",
             ),
             (
-                "wait on new commit after fixes",
-                "link the new head and wait again",
+                "end the turn after linking a new head",
+                "link the new head and end the turn",
             ),
-            // The shared waiter guidance stays in both variants.
+            // The github_pr watch guidance stays in both variants.
             (
-                "start waiter after delivery",
-                "`bash_wait_for_pr_stable` in the same response",
-            ),
-            // So does the github_pr watch guidance.
-            (
-                "register by branch before the wait",
-                "If `github_pr_watch_pull_request` is available, register the watch by Clio's branch, whether or not the pull request exists yet",
+                "register by branch after delivery",
+                "Register the watch by Clio's branch, whether or not the pull request exists yet",
             ),
             (
                 "register from Clio's branch metadata",
                 "Pass Clio's `repository` as `repo`, its `branch`, and `head_owner` and `base` when Clio reported them.",
             ),
             (
-                "end turn after wait",
-                "After the wait returns and you've reported, end the turn.",
+                "end the turn after the handoff",
+                "Report what you delivered with its links, then end the turn.",
             ),
             (
                 "unwatch when done",

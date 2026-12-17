@@ -16,7 +16,6 @@ use_tools:
 - bash_wait
 - bash_status
 - bash_terminate
-- bash_wait_for_pr_stable
 - reviews_link
 - reviews_reply
 - reviews_resolve
@@ -158,13 +157,13 @@ variables:
   description: Guide for structural code search with ast-grep
   path: shared/ast-grep-search.md
 - name: quality_review
-  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR watch)
   path: shared/quality-review.md
 - name: review_feedback_reviews
   description: Review feedback through the harnx-review `reviews_*` tools
   path: shared/review-feedback-reviews.md
 - name: pr_watch
-  description: Watching a pull request with the github_pr tools after delivery
+  description: Watching the delivered branch and its pull request with the github_pr tools
   path: shared/pr-watch.md
 - name: repo_docs
   description: Instructions for discovering repository documentation
