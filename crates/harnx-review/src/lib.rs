@@ -33,25 +33,47 @@ pub struct Service {
 }
 
 impl Service {
+    /// Hosted mode: this process owns the cache root alone.
     pub async fn new(config: ServiceConfig, github: Arc<Github>) -> anyhow::Result<Arc<Self>> {
+        Self::open(config, github, cache::Ownership::Exclusive).await
+    }
+
+    /// Local mode: the cache root is shared with this user's other local-mode processes.
+    pub async fn new_shared(
+        config: ServiceConfig,
+        github: Arc<Github>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open(config, github, cache::Ownership::Shared).await
+    }
+
+    pub async fn open(
+        config: ServiceConfig,
+        github: Arc<Github>,
+        ownership: cache::Ownership,
+    ) -> anyhow::Result<Arc<Self>> {
         let git = Git::new(
             config.limits.clone(),
             config.askpass.clone(),
             github.is_fixture(),
         );
-        let cache = Cache::new(config, github.clone(), git.clone()).await?;
-        Ok(Arc::new(Self {
+        let cache = Cache::open(config, github.clone(), git.clone(), ownership).await?;
+        Ok(Self::assemble(github, git, cache))
+    }
+
+    fn assemble(github: Arc<Github>, git: Arc<Git>, cache: Arc<Cache>) -> Arc<Self> {
+        Arc::new(Self {
             github,
             git,
             cache,
             committed: Default::default(),
-        }))
+        })
     }
 }
 
 mod service {
     mod access;
     mod comparison;
+    mod link;
     pub(crate) mod memo;
     mod refs;
     mod snapshot;

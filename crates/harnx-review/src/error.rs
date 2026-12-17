@@ -10,7 +10,7 @@ use serde::Serialize;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public errors are fixed messages: git/GitHub responses may contain credentials or private URLs.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{code}: {message}")]
 pub struct Error {
     pub status: StatusCode,
@@ -35,6 +35,18 @@ impl Error {
                 StatusCode::TOO_MANY_REQUESTS,
                 "github_rate_limited",
                 "GitHub rate limit reached; wait before explicitly retrying",
+            )
+        }
+    }
+    /// The repository is still being cloned or fetched by a detached writer job; the
+    /// client retries the same request after `retry_after_seconds`.
+    pub const fn preparing() -> Self {
+        Self {
+            retry_after_seconds: Some(crate::policy::PREPARING_RETRY_SECONDS),
+            ..Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "preparing",
+                "cloning repository; retry shortly",
             )
         }
     }

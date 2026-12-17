@@ -10,11 +10,19 @@ mod git_provenance;
 #[path = "../support/github_objects.rs"]
 mod github_objects;
 mod installations;
+mod link;
 mod local_config;
 mod local_mode;
+#[cfg(unix)]
+mod permissive_paths;
+mod preparing;
 mod request_budget;
 mod review_proof;
 mod service;
+#[cfg(unix)]
+mod shared_cache;
+#[cfg(unix)]
+mod shared_cache_races;
 
 mod nats_auth;
 mod nats_reviews;

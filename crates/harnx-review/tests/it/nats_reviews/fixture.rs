@@ -69,9 +69,10 @@ impl ReviewFixture {
             policy.clone(),
             auth_policy.clone(),
             false,
+            |_| (),
         )
         .await;
-        let b = replica(&auth, "reviews-b", policy, auth_policy, false).await;
+        let b = replica(&auth, "reviews-b", policy, auth_policy, false, |_| ()).await;
         let alice = device(&auth, &a.app, 7).await;
         let alice_b = device(&auth, &b.app, 7).await;
         let bob = device(&auth, &b.app, 8).await;
@@ -220,12 +221,14 @@ async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
         csrf: body(response).await["csrf_token"].as_str().unwrap().into(),
     }
 }
+// qual:allow(srp, max_parameters=6) reason: "the one constructor every replica variant goes through; its callers pass each setting explicitly"
 async fn replica(
     f: &AuthFixture,
     name: &str,
     policy: ReviewPolicy,
     auth_policy: harnx_review::auth::config::AuthPolicy,
     local: bool,
+    limits: impl FnOnce(&mut harnx_review::config::Limits),
 ) -> Replica {
     let mut auth_config = f.config();
     let js = async_nats::jetstream::new(async_nats::connect(&auth_config.nats_url).await.unwrap());
@@ -249,6 +252,7 @@ async fn replica(
     let mut config = f.git.config(name);
     config.public_base = f.base.clone();
     config.limits.cache_idle_ttl = Duration::from_millis(1);
+    limits(&mut config.limits);
     if local {
         config.source_mode = harnx_review::config::SourceMode::ConfiguredLocal;
         config.local_repos = vec![harnx_review::config::LocalRepo {
@@ -394,8 +398,30 @@ impl ReviewFixture {
             Default::default(),
             Default::default(),
             true,
+            |_| (),
         )
         .await
+    }
+
+    /// Another GitHub-backed replica with its own cache root and adjusted limits, and a
+    /// signed-in device for `user` on it.
+    pub async fn replica_with(
+        &self,
+        name: &str,
+        user: u64,
+        limits: impl FnOnce(&mut harnx_review::config::Limits),
+    ) -> (Replica, Device) {
+        let replica = replica(
+            &self.auth,
+            name,
+            Default::default(),
+            Default::default(),
+            false,
+            limits,
+        )
+        .await;
+        let device = device(&self.auth, &replica.app, user).await;
+        (replica, device)
     }
 }
 

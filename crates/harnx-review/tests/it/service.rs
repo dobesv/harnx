@@ -21,7 +21,7 @@ use harnx_review::{
 use serde_json::Value;
 use tower::ServiceExt;
 
-use super::fixtures::{file, git, request, Fixture, TOKEN};
+use super::fixtures::{file, git, request, set_last_used, Fixture, TOKEN};
 
 #[tokio::test]
 async fn diverged_slash_default_sha_and_file_kinds() {
@@ -234,7 +234,7 @@ async fn pinned_objects_cold_replica_force_push_delete_and_eviction() {
 }
 
 #[tokio::test]
-async fn missing_refs_bypass_throttle_and_identity_binding() {
+async fn missing_refs_respect_throttle_and_identity_binding() {
     let fixture = Fixture::new().await;
     let (service, old) = fixture.comparison("cache-a").await;
     git(
@@ -245,6 +245,21 @@ async fn missing_refs_bypass_throttle_and_identity_binding() {
     let fetches = service.git.metrics.fetches.load(Ordering::SeqCst);
     let mut missing = request(&fixture);
     missing.head = "new/branch".into();
+    // The inventory fetched moments ago is authoritative: no fetch per unknown branch name.
+    assert_eq!(
+        service.compare(missing.clone(), 42).await.unwrap_err().code,
+        "ref_unavailable"
+    );
+    assert_eq!(service.git.metrics.fetches.load(Ordering::SeqCst), fetches);
+    // Once the inventory is older than the throttle window, a missing branch refetches.
+    let binding = fixture
+        .root
+        .path()
+        .join("cache-a/42/harnx-review-binding.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&tokio::fs::read(&binding).await.unwrap()).unwrap();
+    value["last_fetch"] = 0.into();
+    tokio::fs::write(&binding, value.to_string()).await.unwrap();
     service.compare(missing, 42).await.unwrap();
     assert_eq!(
         service.git.metrics.fetches.load(Ordering::SeqCst),
@@ -671,6 +686,10 @@ async fn bounded_files_git_output_cache_ownership_and_active_eviction() {
     )
     .await
     .unwrap();
+    set_last_used(
+        &fixture.root.path().join("cache-idle/42"),
+        std::time::SystemTime::UNIX_EPOCH,
+    );
     idle.cache.sweep().await.unwrap();
     assert!(active.path.exists());
     drop(active);
@@ -870,6 +889,8 @@ async fn held_git_deadline_releases_permits_and_never_publishes_partial_cache() 
     let mut config = fixture.config("cache-held");
     // Recovery clone uses this same deadline; leave room for real Git/HTTP work under parallel stress.
     config.limits.git_timeout = Duration::from_secs(5);
+    // Fetches have their own, longer deadline; the held one is what must expire here.
+    config.limits.fetch_timeout = Duration::from_secs(5);
     config.limits.git_processes = 1;
     let service = Service::new(config, fixture.github()).await.unwrap();
     fixture.state.hold_git.store(true, Ordering::SeqCst);

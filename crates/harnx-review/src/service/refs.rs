@@ -52,6 +52,7 @@ impl Service {
         Ok((snapshot, base_label))
     }
 
+    // qual:allow(iosp) — only dispatches between a pinned commit id and a branch name.
     async fn resolve(
         &self,
         handle: &mut CacheHandle,
@@ -65,35 +66,7 @@ impl Service {
                 .await?;
             return Ok(reference.into());
         }
-        let lookup = async {
-            if handle.local {
-                if let Some(sha) = self
-                    .git
-                    .resolve(&handle.path, &format!("refs/heads/{reference}"))
-                    .await?
-                {
-                    return Ok(Some(sha));
-                }
-            }
-            self.git
-                .resolve(&handle.path, &format!("refs/remotes/origin/{reference}"))
-                .await
-        }
-        .await?;
-        if let Some(sha) = lookup {
-            return Ok(sha);
-        }
-        self.cache.refresh(handle, repo, true).await?;
-        self.git
-            .resolve(&handle.path, &format!("refs/remotes/origin/{reference}"))
-            .await?
-            .ok_or_else(|| {
-                Error::new(
-                    axum::http::StatusCode::NOT_FOUND,
-                    "ref_unavailable",
-                    "branch not found after authoritative fetch",
-                )
-            })
+        self.cache.branch_tip(handle, repo, reference).await
     }
 
     pub(super) async fn merge_bases(

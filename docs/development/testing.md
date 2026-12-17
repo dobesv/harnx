@@ -447,3 +447,35 @@ non-obvious pitfalls:
   Use distinct, equal-width `call_id`s (such as `"size"`, `"fits"`, `"over"`)
   for sizing, exact-fit, and cap-minus-one requests so neither boundary triggers
   a replay or shifts envelope byte length.
+
+### Shared-cache and `preparing` tests in `harnx-review`
+
+Tests in `crates/harnx-review/tests/it/` exercise cross-process OS locks and
+detached preparation jobs:
+
+- **Retry `preparing` when `prepare_wait` is short, and assert order instead of latency**:
+  `fixture_config` (`crates/harnx-review/tests/it/fixtures.rs`) sets
+  `prepare_wait` to 120 s (and `failure_backoff` to 0) so unrelated tests finish
+  cold clones in one call. Tests that shorten `prepare_wait` (such as 300 ms in
+  `crates/harnx-review/tests/it/preparing.rs`) must use a retry helper like
+  `compare_until_ready` for setup or completion rather than unwrapping a cold
+  request directly: on a contended host, even a local fixture clone can exceed
+  a short `prepare_wait` and return `503 preparing`. To prove non-blocking
+  concurrency, hold git behind an explicit barrier with a long `prepare_wait`
+  and check completion order (as `preparing_slow_refresh_does_not_hold_up_later_requests`
+  does) instead of asserting a wall-clock latency cap.
+- **Spawn separate worker processes for cross-process lock and supervisor tests**:
+  `open_lock_file` opens a fresh descriptor per lock acquisition, so two Tokio
+  tasks in one process already exclude each other on `flock`, **but** testing
+  inherited lock descriptors across the git supervisor, `SIGKILL` recovery, and
+  multi-process shared-cache races requires separate processes (`Worker` in
+  `crates/harnx-review/tests/it/shared_cache.rs` re-executing the test binary
+  with `--exact` on `shared_cache::worker_entry`). Keep `#[cfg(unix)]` module
+  gates in `crates/harnx-review/tests/it/main.rs` on Unix-only race modules
+  (`shared_cache`, `shared_cache_races`) so Windows builds stay green.
+- **Switch `FixtureState.id` before each repository in multi-repo tests**:
+  The mock GitHub server in `crates/harnx-review/tests/it/fixtures.rs` serves
+  one repository ID at a time from `FixtureState.id`. Set `f.state.id` before
+  each repository's authorization or `ListHeads` inventory call rather than
+  running interleaved multi-repository clones against one fixture without
+  updating it.

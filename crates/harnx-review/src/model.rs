@@ -195,6 +195,14 @@ impl Snapshot {
     }
 }
 
+/// A comparison pinned from the GitHub API alone, enough to open a review and link to it.
+#[derive(Clone, Debug)]
+pub struct LinkedComparison {
+    pub snapshot: Snapshot,
+    pub target: ReviewTarget,
+    pub url: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comparison {
     pub snapshot: Snapshot,

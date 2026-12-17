@@ -25,8 +25,8 @@ pub fn settings_from_cli(mut cli: Cli) -> anyhow::Result<LocalSettings> {
     }
     let cache = match (cli.cache_root.take(), cli.local_cache_base.take()) {
         (Some(root), _) => CacheLocation::Root(root),
-        (None, Some(base)) => CacheLocation::Instances(base),
-        (None, None) => CacheLocation::default_instances(),
+        (None, Some(base)) => CacheLocation::Shared(base),
+        (None, None) => CacheLocation::default_shared(),
     };
     let nats =
         NatsEndpoint::from_env().context("--local-mode stores reviews in the harnx NATS server")?;

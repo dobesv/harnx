@@ -15,7 +15,30 @@ pub(crate) const WORKTREE_BYTES: u64 = 128 * MIB as u64;
 pub(crate) const REPOSITORY_BYTES: u64 = 2 * GIB;
 pub(crate) const CACHE_BYTES: u64 = 10 * GIB;
 pub(crate) const CACHE_REPOSITORIES: usize = 128;
-pub(crate) const CACHE_IDLE_SECONDS: u64 = 7 * 86_400;
+pub(crate) const CACHE_IDLE_SECONDS: u64 = 14 * 86_400;
+/// Deadline for a cold clone or warm fetch, enforced by the git supervisor even when the
+/// service dies. Other git commands keep `GIT_TIMEOUT_SECONDS`.
+pub(crate) const FETCH_TIMEOUT_SECONDS: u64 = 30 * 60;
+/// Between SIGTERM and SIGKILL when the supervisor's deadline fires.
+pub(crate) const GIT_KILL_GRACE_MILLIS: u64 = 2_000;
+/// Abort a transfer slower than this many bytes per second for `HTTP_LOW_SPEED_SECONDS`.
+pub(crate) const HTTP_LOW_SPEED_BYTES: u64 = 1024;
+pub(crate) const HTTP_LOW_SPEED_SECONDS: u64 = 60;
+/// Backoff bounds while polling a file lock without blocking a Tokio worker.
+pub(crate) const LOCK_POLL_MIN_MILLIS: u64 = 5;
+pub(crate) const LOCK_POLL_MAX_MILLIS: u64 = 100;
+/// A request re-elects after losing a race with eviction at most this many times.
+pub(crate) const CACHE_ACQUIRE_ATTEMPTS: usize = 3;
+/// How long a cold publish keeps trying the read lock of the still-absent repo.
+pub(crate) const COLD_PUBLISH_WAIT_MILLIS: u64 = 10_000;
+/// How long a request waits on a writer job before answering 503 `preparing`.
+pub(crate) const PREPARE_WAIT_MILLIS: u64 = 3_000;
+/// Retry hint sent with 503 `preparing`.
+pub(crate) const PREPARING_RETRY_SECONDS: u64 = 2;
+/// Detached writer jobs one process runs at once; further mutations answer `preparing`.
+pub(crate) const WRITER_JOBS: usize = 4;
+/// A failed clone or fetch is not retried for the same work until this long has passed.
+pub(crate) const PREPARE_FAILURE_BACKOFF_SECONDS: u64 = 180;
 pub(crate) const FETCH_INTERVAL_SECONDS: u64 = 30;
 pub(crate) const SIDECAR_BYTES: usize = 4 * KIB;
 pub(crate) const CACHE_DIRECTORY_COUNT: usize = 4096;
@@ -33,6 +56,8 @@ pub(crate) const HTTP_BODY_BYTES: usize = 128 * KIB;
 pub(crate) const HTTP_URL_BYTES: usize = 64 * KIB;
 pub(crate) const HTTP_RESPONSE_BYTES: usize = 8 * MIB;
 pub(crate) const HTTP_DEADLINE_SECONDS: u64 = 180;
+/// All GitHub calls behind one `reviews_link`; leaves headroom inside the 60 s tool timeout.
+pub(crate) const LINK_GITHUB_SECONDS: u64 = 40;
 pub(crate) const REPO_COMPONENT_BYTES: usize = 100;
 pub(crate) const REF_BYTES: usize = 255;
 pub(crate) const GIT_OID_HEX_BYTES: usize = 40;

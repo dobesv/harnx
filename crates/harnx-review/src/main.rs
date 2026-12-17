@@ -19,6 +19,11 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 mod startup;
 
 fn main() -> ExitCode {
+    // Before askpass: the supervised git's environment also carries the askpass variable.
+    #[cfg(unix)]
+    if let Some(code) = harnx_review::git::supervise() {
+        return code;
+    }
     if let Some(code) = harnx_review::git::askpass() {
         return code;
     }

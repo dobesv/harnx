@@ -15,7 +15,7 @@ fn bounded_config(f: &Fixture) -> ServiceConfig {
     config
 }
 
-async fn push_growth(f: &Fixture) -> String {
+pub(super) async fn push_growth(f: &Fixture) -> String {
     // Distinct digests keep the real Git pack larger than the cap after compression.
     let payload: Vec<_> = (0..4096u32)
         .flat_map(|n| Sha256::digest(n.to_le_bytes()))
@@ -36,7 +36,11 @@ async fn root_bytes(path: &Path) -> u64 {
 // The same quota governs a forced branch refresh and acquisition of a missing exact pin.
 async fn rejected_warm_growth(exact_pin: bool) {
     let f = Fixture::new().await;
-    let config = bounded_config(&f);
+    let mut config = bounded_config(&f);
+    if !exact_pin {
+        // No throttle window, so the unknown branch name refetches the inventory.
+        config.limits.fetch_interval = Duration::ZERO;
+    }
     let root = config.cache_root.clone();
     let service = Service::new(config, f.github()).await.unwrap();
     let old = service.compare(request(&f), 42).await.unwrap();
@@ -53,8 +57,48 @@ async fn rejected_warm_growth(exact_pin: bool) {
         git(&f.remote, &["update-ref", "refs/heads/new-branch", &oid]).await;
     }
     let fetches = service.git.metrics.fetches.load(SeqCst);
-    let result = service.compare(compare, 42).await.unwrap_err();
+    // A reader of the published clone keeps it on disk; the writer condemns it before
+    // publishing any ref and deletes it only after that reader finishes.
+    let reader = service
+        .cache
+        .acquire(&old.snapshot.repo, Source::Github)
+        .await
+        .unwrap();
+    let published_before = git(
+        &live,
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+    )
+    .await;
+    let rejected = {
+        let service = service.clone();
+        tokio::spawn(async move { service.compare(compare, 42).await })
+    };
+    let condemned = root.join(".failures/42.condemned");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !condemned.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the oversized clone is condemned");
+    assert!(live.is_dir(), "deletion waits for readers");
+    assert_eq!(
+        git(
+            &live,
+            &["for-each-ref", "--format=%(objectname) %(refname)"]
+        )
+        .await,
+        published_before,
+        "no ref is published after the clone outgrew the cap"
+    );
+    drop(reader);
+    let result = tokio::time::timeout(Duration::from_secs(30), rejected)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
     assert_eq!(result.message, "repository disk limit exceeded");
+    assert!(!condemned.exists());
     assert_eq!(service.git.metrics.fetches.load(SeqCst), fetches + 1);
     assert!(!live.exists(), "rejected mutation must not be reusable");
     assert!(
@@ -124,6 +168,8 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
         .snapshot
         .repo;
     let mut active = service.cache.acquire(&repo, Source::Github).await.unwrap();
+    // A second reader keeps the condemned clone on disk until it finishes.
+    let reader = service.cache.acquire(&repo, Source::Github).await.unwrap();
     let filler = active.path.join("oversized-fixture");
     tokio::fs::File::create(&filler)
         .await
@@ -132,15 +178,19 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
         .await
         .unwrap();
     let fetches = service.git.metrics.fetches.load(SeqCst);
-    assert_eq!(
-        service
-            .cache
-            .refresh(&mut active, &repo, true)
-            .await
-            .unwrap_err()
-            .code,
-        "resource_limit"
-    );
+    let rejected = {
+        let service = service.clone();
+        let repo = repo.clone();
+        tokio::spawn(async move { service.cache.refresh(&mut active, &repo, true).await })
+    };
+    let condemned = f.root.path().join("quota/.failures/42.condemned");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condemned.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the oversized clone is condemned");
     assert_eq!(
         service.git.metrics.fetches.load(SeqCst),
         fetches,
@@ -148,7 +198,19 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
     );
     assert!(
         f.root.path().join("quota/43").is_dir(),
-        "evicting peers cannot fix an oversized active repository"
+        "evicting peers cannot fix an oversized repository"
+    );
+    assert!(filler.is_file(), "deletion waits for readers");
+    assert_eq!(
+        service
+            .cache
+            .acquire(&repo, Source::Github)
+            .await
+            .err()
+            .unwrap()
+            .message,
+        "repository disk limit exceeded",
+        "no new reader is admitted to a condemned clone"
     );
     let mut peer = service
         .cache
@@ -163,19 +225,26 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
             .await
             .unwrap_err()
             .code,
+        "resource_limit",
+        "admission still counts the condemned bytes on disk"
+    );
+    drop(reader);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), rejected)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .code,
         "resource_limit"
     );
-    assert!(
-        filler.is_file(),
-        "reservation and sweep do not remove an active handle"
-    );
-    drop(active);
+    assert!(!filler.exists());
+    assert!(!condemned.exists());
     service
         .cache
         .refresh(&mut peer, &peer_repo, true)
         .await
         .unwrap();
-    assert!(!filler.exists());
     assert_eq!(
         git(
             &peer.path,
@@ -186,8 +255,18 @@ async fn already_oversized_active_reservation_is_refused_without_evicting_or_und
     );
 }
 
+async fn push_small(f: &Fixture) -> String {
+    tokio::fs::write(f.checkout.join("small"), "small change\n")
+        .await
+        .unwrap();
+    git(&f.checkout, &["add", "small"]).await;
+    git(&f.checkout, &["commit", "-m", "small change"]).await;
+    f.push().await;
+    git(&f.checkout, &["rev-parse", "HEAD"]).await
+}
+
 #[tokio::test]
-async fn cancelled_warm_update_never_exposes_staging_to_next_handle() {
+async fn cancelled_warm_update_never_exposes_unpublished_objects_to_next_handle() {
     let f = Fixture::new().await;
     let service = Service::new(bounded_config(&f), f.github()).await.unwrap();
     let repo = service
@@ -198,7 +277,7 @@ async fn cancelled_warm_update_never_exposes_staging_to_next_handle() {
         .repo;
     let active = service.cache.acquire(&repo, Source::Github).await.unwrap();
     let live = active.path.clone();
-    push_growth(&f).await;
+    let next = push_small(&f).await;
     f.state.hold_git.store(true, SeqCst);
     let update = {
         let service = service.clone();
@@ -212,39 +291,54 @@ async fn cancelled_warm_update_never_exposes_staging_to_next_handle() {
         .await
         .unwrap();
     assert!(
-        !live.exists(),
-        "in-flight Git writes outside published path"
+        live.is_dir(),
+        "the clone is updated in place, never moved away"
     );
-    let waiting = service.cache.acquire(&repo, Source::Github);
-    tokio::pin!(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
-            .await
-            .is_err(),
-        "same-id readers wait for exclusivity"
-    );
-    git(
-        &f.remote,
-        &["update-ref", "refs/heads/feature/name", &f.feature],
+    // Readers don't wait for the writer and see only what was published.
+    let reader = tokio::time::timeout(
+        Duration::from_secs(5),
+        service.cache.acquire(&repo, Source::Github),
     )
-    .await;
+    .await
+    .expect("readers are not blocked by a writer")
+    .unwrap();
+    assert_eq!(
+        git(
+            &reader.path,
+            &["rev-parse", "refs/remotes/origin/feature/name"]
+        )
+        .await,
+        f.feature
+    );
+    drop(reader);
     update.abort();
     assert!(update.await.unwrap_err().is_cancelled());
-    assert!(root_bytes(live.parent().unwrap()).await < REPO_CAP);
     f.state.hold_git.store(false, SeqCst);
     f.state.release_git.notify_waiters();
-    let handle = tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .unwrap()
-        .unwrap();
+    // The next writer waits for the cancelled one's git to be reaped, then publishes.
+    let mut handle = tokio::time::timeout(
+        Duration::from_secs(10),
+        service.cache.acquire(&repo, Source::Github),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.cache.refresh(&mut handle, &repo, true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         git(
             &handle.path,
             &["rev-parse", "refs/remotes/origin/feature/name"]
         )
         .await,
-        f.feature
+        next
     );
+    assert!(root_bytes(live.parent().unwrap()).await < 3 * REPO_CAP);
 }
 
 #[tokio::test]
@@ -255,9 +349,11 @@ async fn startup_reclaims_abandoned_stage_and_oversized_bound_clone_but_not_unbo
     let service = Service::new(config.clone(), f.github()).await.unwrap();
     service.compare(request(&f), 42).await.unwrap();
     drop(service);
-    let residue = root.join(".clone-update-interrupted");
+    // A dead writer's stage; an old-layout residue and unknown names are left alone.
+    let residue = root.join(".clone-42-AbCdEfGhIjKlMnOp");
+    let legacy = root.join(".clone-update-interrupted");
     let unknown = root.join("999");
-    for path in [&residue, &unknown] {
+    for path in [&residue, &legacy, &unknown] {
         tokio::fs::create_dir(path).await.unwrap();
     }
     for path in [root.join("42"), residue.clone(), unknown.clone()] {
@@ -271,6 +367,7 @@ async fn startup_reclaims_abandoned_stage_and_oversized_bound_clone_but_not_unbo
     let restarted = Service::new(config, f.github()).await.unwrap();
     assert!(!residue.exists() && !root.join("42").exists());
     assert!(unknown.join("fixture-data").exists());
+    assert!(legacy.is_dir());
     assert_eq!(
         restarted
             .compare(request(&f), 42)

@@ -38,7 +38,7 @@ Runtime prerequisites:
 - `git` on `PATH` (integration fixtures also require `git-http-backend`).
 - Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
 - NATS Server 2.11+ with JetStream enabled (`nats_replicas` of `1`, `3`, or `5` matching your broker cluster).
-- One private, writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas). Follow [cache filesystem privacy](#cache-filesystem-privacy), including existing-root recovery and non-Unix ACL prerequisites.
+- One writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas). Keep the cache root and its ancestors away from other users yourself; harnx-review doesn't check the mode, owner, or symlinks of existing paths, including defaults and fallbacks. See [cache filesystem permissions](#cache-filesystem-permissions).
 - A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
 
 Packaging and asset resolution:
@@ -151,7 +151,7 @@ Packaging and asset resolution:
 | `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for HTTP listener. |
 | `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | `http://127.0.0.1:8086/` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. |
 | `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `.harnx-review-cache` | Per-replica OS-locked Git bare cache root. |
-| `--local-cache-base` | `HARNX_REVIEW_LOCAL_CACHE_BASE` | user cache dir | Local mode only: base for per-instance cache directories (conflicts with `--cache-root`). |
+| `--local-cache-base` | `HARNX_REVIEW_LOCAL_CACHE_BASE` | user cache dir | Local mode only: base of the shared `harnx-review/` cache root (conflicts with `--cache-root`). |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
 | `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
 | `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires key file). |
@@ -171,7 +171,7 @@ Packaging and asset resolution:
 | `--max-repositories` | — | `128` | Max cached repositories per replica. |
 | `--max-repo-bytes` | — | `2147483648` (2 GiB) | Max per-repository cache size. |
 | `--max-cache-bytes` | — | `10737418240` (10 GiB) | Total Git cache budget per replica. |
-| `--cache-idle-seconds` | — | `604800` (7d) | Idle repository cache eviction TTL. |
+| `--cache-idle-seconds` | — | `1209600` (14d) | Idle repository cache eviction TTL. |
 
 ## Two-replica deployment behind private ingress
 
@@ -247,45 +247,45 @@ If an edge OAuth proxy is used in front of browsers, do not send agents through 
 - **Non-consuming pinned-SHA machine reads:** Machine polls (`GET api/machine/reviews/{repo_id}/{head_sha}`) return only currently ready selections (plus replies and completion) and never return drafts. Reads are repeatable and non-consuming; there is no delivery journal, batch cursor, or consumption flag.
 - **Pinned objects and `410 snapshot_unavailable`:** Code routes reconstruct exact pinned commit, merge-base, and blob objects and never substitute moving branch or default-branch bytes. If force-pushes, Git garbage collection, and cache eviction make pinned objects unavailable, code/file reads and new comment creation return `410 snapshot_unavailable`, while saved annotations and line quotes remain readable by immutable `repo_id` via `GET api/reviews/...` and `GET api/machine/reviews/...`. The browser UI retains unsaved editor text across `401`, `409`, `410`, and SSE disconnects.
 
-## Cache filesystem privacy
+## Cache filesystem permissions
 
-On Unix, startup creates missing cache directories with mode `0700`, independent of
-ordinary `umask 022`, before opening the replica lock, sweeping residues or fetching
-private Git data. An existing cache root must be a real directory owned by the
-service's effective UID with mode `0700`; startup rejects other owners, permissions
-and symlink roots. The lock cannot be a symlink. Both in-flight `.clone-*` stages
-and published numeric repositories remain beneath this traversal barrier, even if
-Git creates readable pack/ref files inside it. This is unrelated-local-UID isolation,
-not protection against root, the service UID, or already-open descriptors.
+The cache root holds clones of the repositories under review, which may be private.
+harnx-review doesn't validate or change the permissions, ownership, or symlinks of any
+existing directory or symlink along the cache path—including explicit paths, default paths
+(hosted `.harnx-review-cache` in the working directory; local `<user cache dir>/harnx-review/`),
+and the local shared temporary-directory fallback (`<temp dir>/harnx-review-<uid>/harnx-review/`
+on Unix, or `<temp dir>/harnx-review/` elsewhere, when the OS reports no user cache dir).
+It starts as-is under `umask 0002`, with group-writable ancestors, a pre-created
+group-writable root or base, a symlinked root, or a symlinked ancestor such as `~/.cache`
+or `/tmp`. Missing directories created by the service start out mode `0700` on Unix;
+keeping the chosen, default, or fallback cache root and all of its ancestors private (and
+fixing any pre-existing path or later change) is the operator's responsibility. `umask 077`
+only affects entries created after it is set.
 
-Parent directory owners and filesystem administrators must be trusted. Startup
-resolves parent aliases (for example macOS `/var`) once and uses the physical path.
-It rejects group/other-writable ancestors unless sticky (such as `/tmp`) or below
-an owner-private ancestor. Don't let another principal rename service-owned cache
-paths, change their permissions/ACLs, or mount a different filesystem there while
-service runs. Use a dedicated service UID and per-replica volume; preserve directory
-permissions across backup/restore. Configured-local checkouts are operator-trusted
-sources and are never chmodded or moved by this cache policy.
-
-**Existing insecure caches:** stop the replica and point `--cache-root` at a new,
-empty private location, then restart to refetch certified objects. Startup does not
-automatically chmod or migrate an insecure root: chmod cannot revoke descriptors
-another user already opened. Treat old cached contents as potentially disclosed;
-securely retire that cache under your host's incident/data-retention policy. Saved
-review feedback lives in NATS and does not depend on retaining these Git caches.
-For a preprovisioned empty Unix root, use `install -d -m 0700 <cache-root>` as the
-service user rather than `mkdir -p` with ordinary defaults.
-
-**Non-Unix prerequisite:** operators must provision and verify equivalent owner-only,
-inheritable filesystem ACLs on the cache root and any parent where the service can
-create it. Only the service identity and trusted system administrators may list,
-traverse, read, write, delete or replace cache data; remove broad inherited grants.
-Those ACLs must cover newly created staging directories and Git descendants as well
-as existing caches. Unix permission checks do not validate Windows ACLs. Filesystems
-whose extended ACLs can grant access beyond Unix mode bits also require operators to
-remove those grants. Startup does not install or attest native ACLs; non-Unix startup
-relies on this deployment prerequisite. Do not run on filesystems that cannot provide
-this isolation.
+- **Multi-user hosts:** don't rely on the default relative `.harnx-review-cache` or on a
+  shared temporary-directory fallback under `/tmp` or `$TMPDIR`. If `<temp dir>/harnx-review-<uid>`
+  or its `harnx-review/` subdirectory already exists or was symlinked by another user before
+  first start (or sits in a temp directory without the sticky bit), harnx-review uses it
+  without checking ownership or mode. Put `--cache-root` (or `--local-cache-base` in local
+  mode) under a directory only the service user can access, for example `install -d -m 0700
+  <dir>` as the service user, and keep the root inside it. Don't rely on the umask or on
+  the root's own mode: a `0700` directory doesn't protect itself from someone who can
+  rename it away by writing its parent.
+- **Paths and symlinks:** the cache path, and whatever its symlinks resolve to, must not be
+  replaceable by untrusted users while the service runs. Don't let another principal
+  rename cache paths, change their permissions or ACLs, or mount a different filesystem
+  there. Use a dedicated service UID and a per-replica volume.
+- **Containers:** single-user hosts and containers rely on the container's or host's own
+  isolation; the cache isn't more sensitive than the credentials stored beside it.
+- **Windows and other non-Unix systems:** the service creates no ACLs. Provision an
+  owner-only, inheritable ACL on the cache root and its parent yourself, and don't run on
+  filesystems that can't provide it.
+- **Still enforced:** the cache lock (`.owner.lock`) must be a regular file and isn't
+  followed through a symlink, the root must be a directory, the `.locks/` and `.failures/`
+  directories inside it must be real directories rather than symlinks, and each hosted
+  replica takes the lock exclusively (local-mode processes share it). These guard against path confusion, not against other users.
+  Configured-local checkouts are operator-trusted sources and are never chmodded or moved
+  by cache management.
 
 ## Quotas, TTLs, caches, and SSE limits
 
@@ -296,10 +296,23 @@ this isolation.
 | `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment, 300 ready reviewers, 16 KiB body/quote. |
 | `harnx_review_viewed` | Matches `--review-retention-seconds`, 128 KiB/record, 128 MiB bucket | History 1, limit markers; 2,000 file entries per user per generation. |
 | Machine JSON response | 64 KiB max | Exceeding returns `413 review_output_too_large` with URL; never truncated or turned into `ready: false`. |
-| Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 7 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
+| Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 14 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
 | SSE streams (`.../events`) | `--review-stream-limit` (default 128/replica) | Exact-key header-only NATS watches (`docs` + user `viewed`), 1-slot queue, 15 s reconcile, `<=30 s` / expiry auth recheck, no `Last-Event-ID` replay. |
 
 All replicas must share the same `nats_replicas` and `--review-retention-seconds`; incompatible JetStream bucket settings fail startup fast. Reads and SSE heartbeats do not extend review retention. Corrupt or unbound numeric cache directories count toward Git cache quotas and require stopping that replica and removing the directory manually.
+
+### Rolling back to an older binary
+
+Do not point an older `harnx-review` binary at a cache root that a newer version wrote or touched:
+
+- **Incompatible binding format:** Newer `harnx-review-binding.json` files include `inventory_generation` and `publishing` fields. Older binaries parse bindings with `deny_unknown_fields` and reject those directories.
+- **Unchecked startup sweep vs. supervised writers:** Older binaries' startup sweep removes `.clone-*` directories unconditionally without honoring `.locks/` write or maintenance leases retained by orphaned Unix `harnx-review` writer supervisors.
+
+To roll back safely (in hosted deployments or local mode):
+
+1. Stop all new-version `harnx-review` processes and **drain all writers**—wait for every `git` child and, on Unix, every supervisor child to finish or exit cleanly before downgrading. Windows uses kill-on-drop and a Windows Job Object, not a Unix supervisor with inherited locks.
+2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, or a new `--local-cache-base` in local mode, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
+3. Expect cold clones on the fresh root. Old pinned commits whose objects are no longer reachable from GitHub refs (after force-pushes or Git garbage collection) may be unrecoverable (`410 snapshot_unavailable`) on the cold root, though saved NATS annotations remain readable.
 
 ## Agent client and cloud workflow
 
@@ -367,23 +380,42 @@ harnx-review --local-mode --addr 127.0.0.1:0
   exact `Host`; writes also need the matching `Origin` and the session's CSRF token, and
   API reads that a browser marks as cross-site (`Sec-Fetch-Site`) are refused, so other
   web pages can't open reviews through the port.
-- **Cache.** By default each process gets its own directory under
-  `<user cache dir>/harnx-review/instances/` (with `<temp dir>/harnx-review-<uid>` as the user
-  cache dir when the OS reports none) and removes directories of instances that exited. `--local-cache-base` (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache
-  dir. The base is accepted when it isn't group- or other-writable (its owner, whoever
-  that is, is trusted), when it's sticky like `/tmp`, or when you own it, it isn't
-  other-writable, and its group is your user-private group: your effective group, named
-  after you, listing no other members. That covers the usual Ubuntu layout with umask
-  002. The check doesn't scan the passwd database, so it can't tell if another account
-  uses the same gid as its primary group; only an administrator can set that up.
-  A base below a 0700 directory you own is always accepted. Anything else fails at
-  startup and asks for `--cache-root`. `harnx-review/` inside the base is created with
-  mode 0700 and must stay private. Set `--cache-root` only when one process owns that directory; it keeps the
-  hosted rule that no ancestor may be group/other-writable unless sticky or below a
-  private one. A generated `i-<random>` directory under `harnx-review/instances/` is
-  refused as `--cache-root`, since another instance's cleanup could remove it. On Windows none of this is checked and ACLs aren't inspected: the default
-  `%LOCALAPPDATA%` is private to the user, and a custom base must be too (see the
-  non-Unix prerequisite above).
+- **Cache.** By default every local process shares one root, `<user cache dir>/harnx-review/`
+  (falling back to `<temp dir>/harnx-review-<uid>/harnx-review/` on Unix, or
+  `<temp dir>/harnx-review/` elsewhere, when the OS reports no user cache dir). A repository
+  is cloned once; later processes and restarts reuse it, and warm fetches update it in place
+  while other processes read. `--local-cache-base`
+  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir, and local processes given the
+  same `--cache-root` share that root the same way. A hosted replica and local processes
+  can't use the same root. Nothing checks the mode, owner, or symlinks of any existing root,
+  base, fallback (`<temp dir>/harnx-review-<uid>`), or ancestor, so a group-writable
+  `~/.cache` (umask 002) or a symlinked path works; missing directories along the path are
+  created `0700` on Unix. Keeping the default, fallback, or chosen path and all of its
+  ancestors private is the operator's responsibility—on a multi-user host, put
+  `--local-cache-base` or `--cache-root` under a directory only you can access rather than
+  relying on defaults or a shared temp directory; see
+  [cache filesystem permissions](#cache-filesystem-permissions). The processes coordinate with
+  `flock` locks, which assumes one user and a local filesystem: with a home directory on
+  NFS, point `--local-cache-base` at a host-local directory.
+- **Upgrading from per-process caches.** Earlier versions gave each process its own
+  directory under `harnx-review/instances/`. The new version ignores that tree and never
+  deletes it. Stop the old processes, then run `rm -rf ~/.cache/harnx-review/instances`
+  (adjust the path for `--local-cache-base`). Don't point `--cache-root` into it. For
+  downgrading, see [Rolling back to an older binary](#rolling-back-to-an-older-binary).
+- **Writer locks and crashes.** Cold clones and growing warm fetches (both branch refreshes
+  and missing-commit fetches) hold both the repository's write lock and the root-wide
+  maintenance lock across quota admission and the `git` fetch. A cold clone or growing warm
+  fetch on one repository therefore delays other cold clones and growing fetches on the same
+  cache root, while ready reads that need no writer (including serving already-cached commits
+  during a warm fetch or when a freshness refresh is busy) continue without blocking. On Unix,
+  Git commands that write the cache run under a supervisor (the `harnx-review` binary
+  re-executed; no external tool needed) that inherits those lock descriptors and holds them
+  until `git`'s process group is killed and reaped. A process killed mid-clone or mid-fetch
+  can keep that repository's write lock and the root-wide maintenance lock held for up to the
+  fetch timeout (30 minutes) plus a 2-second grace on Linux (on other Unix systems the bound
+  is best effort), delaying other cold clones and growing fetches on that root while ready
+  reads keep running. Windows uses kill-on-drop and a Windows Job Object to terminate Git
+  children instead of a Unix supervisor with inherited locks.
 - **Rejected options.** `--auth-config`, `--public-base` and GitHub App flags fail at
   startup. OAuth and machine API routes aren't served.
 
@@ -398,7 +430,11 @@ registered under `HARNX_SERVER_SCOPE` (default `shared`).
   the `repo` (with its numeric `id`), the resolved `head_sha` and the review `generation`,
   and records which harnx session asked. The calling session must hold a worker lease
   (`harnx_leases`); sessions on local workers are routed back to that worker, others to
-  the `--session-cluster` cluster.
+  the `--session-cluster` cluster. `head` and `base` are branch names or full commit ids;
+  tags aren't resolved. The link is pinned from the GitHub API alone (commit lookups and
+  one compare for the merge base), without cloning or diffing, so it answers quickly on
+  large repositories. If GitHub doesn't answer within 40 seconds the call fails with
+  `github_timeout` and nothing is recorded.
 - `reviews_link_plan {plan_url}` opens a plan review (local mode only, see
   [Plan review](#plan-review-local-mode-only)) and returns `{plan_url, url, generation}`.
 - `reviews_reply {repo_id, head_sha, generation, comment_id, version, body}` replies to a
@@ -570,7 +606,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$tmp/nats"
-# Let each service create its private cache root; don't precreate it with mode 0755.
+# Each service creates its own cache root (0700). harnx-review doesn't check an existing one.
 nats-server -js -sd "$tmp/nats" -a 127.0.0.1 -p 14222 >"$tmp/nats.log" 2>&1 &
 nats_pid=$!
 

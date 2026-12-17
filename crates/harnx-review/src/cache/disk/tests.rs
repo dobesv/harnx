@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::super::layout::{touch_used, write_binding, USED};
+use super::super::{Binding, Cache, ObjectProvenance, Ownership};
+use crate::config::{Limits, ServiceConfig, SourceMode};
+use crate::git::Git;
+use crate::github::{Backend, Github};
+use std::time::{Duration, SystemTime};
+
+async fn cache(root: &std::path::Path) -> std::sync::Arc<Cache> {
+    cache_with(root, Limits::default()).await
+}
+
+pub(in crate::cache) async fn cache_with(
+    root: &std::path::Path,
+    limits: Limits,
+) -> std::sync::Arc<Cache> {
+    let config = ServiceConfig {
+        public_base: url::Url::parse("http://127.0.0.1:8086/review/").unwrap(),
+        cache_root: root.to_path_buf(),
+        source_mode: SourceMode::GithubOnly,
+        local_repos: Vec::new(),
+        local_root: None,
+        web_assets: None,
+        limits,
+        askpass: "/bin/true".into(),
+    };
+    let git = Git::new(config.limits.clone(), config.askpass.clone(), false);
+    let github = Github::new(Backend::Pat(None)).unwrap();
+    Cache::open(config, github, git, Ownership::Shared)
+        .await
+        .unwrap()
+}
+
+fn backdate(repository: &std::path::Path) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(repository.join(USED))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+}
+
+/// A reader that touches the LRU marker after the scan picked its repository as a victim
+/// keeps the clone: eviction rechecks the marker under the victim's locks.
+#[tokio::test]
+async fn shared_cache_eviction_rechecks_the_used_marker_under_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(&dir.path().join("cache")).await;
+    let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
+    let repository = cache.repo_path(42);
+    std::fs::create_dir(&repository).unwrap();
+    let binding = Binding {
+        provenance: ObjectProvenance::VerifiedGithubHeads,
+        repo_id: 42,
+        last_used: 0,
+        last_fetch: 0,
+        inventory_generation: 1,
+        publishing: false,
+    };
+    write_binding(&repository, &binding).await.unwrap();
+    touch_used(&repository).await.unwrap();
+    backdate(&repository);
+    let (entries, _) = cache.disk_entries().await.unwrap();
+    let victim = entries.iter().find(|entry| entry.id == 42).unwrap();
+    // A read lands between the scan and the eviction.
+    touch_used(&repository).await.unwrap();
+    assert!(
+        !cache.evict(victim, &maintenance).await.unwrap(),
+        "evicted a just-used clone"
+    );
+    assert!(repository.is_dir());
+    // With no read since the scan, the same victim goes.
+    backdate(&repository);
+    let (entries, _) = cache.disk_entries().await.unwrap();
+    let victim = entries.iter().find(|entry| entry.id == 42).unwrap();
+    assert!(cache.evict(victim, &maintenance).await.unwrap());
+    assert!(!repository.exists());
+}
+
+/// A live writer's stage is about to become a repository, so its bytes count against the
+/// cache cap until the rename. Publication keeps the maintenance lock, so no scan can see
+/// the stage halfway between its two names and count it as nothing.
+#[tokio::test]
+async fn shared_cache_admission_counts_live_stage_bytes() {
+    const MIB: u64 = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_repo_bytes: MIB,
+        max_cache_bytes: 3 * MIB / 2,
+        ..Limits::default()
+    };
+    let cache = cache_with(&dir.path().join("cache"), limits).await;
+    let stage = cache.config.cache_root.join(".clone-77-abcdefghijklmnop");
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("pack"), vec![1u8; MIB as usize]).unwrap();
+    // The stage's writer is alive, so the sweep leaves it alone.
+    let writer = cache.locks.try_write(77).unwrap().unwrap();
+    let maintenance = cache.locks.try_maintenance().unwrap().unwrap();
+    let error = cache.reserve(42, &maintenance).await.unwrap_err();
+    assert_eq!(
+        error.message,
+        "cache full; active repositories cannot be evicted"
+    );
+    assert!(stage.is_dir());
+    // Once its writer is gone the stage is residue: swept, and the room is back.
+    drop(writer);
+    cache.reserve(42, &maintenance).await.unwrap();
+    assert!(!stage.exists());
+}
+
+/// Blocking deletion releases its copies before the caller clears the marker. Both
+/// finalizers must keep their originals across that gap, including normal completion.
+#[tokio::test]
+async fn condemned_cleanup_excludes_writers_and_readers_through_marker_clear() {
+    for sweep in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(&dir.path().join("cache")).await;
+        let repository = cache.repo_path(42);
+        std::fs::create_dir(&repository).unwrap();
+        cache.locks.condemn(42).unwrap();
+        *cache.locks.before_clear_condemned.lock().unwrap() = Some(|locks, id| {
+            // This runs after remove_tree's blocking closure has returned and dropped
+            // its guard copies, but before the still-visible marker can affect a rival.
+            let marker = locks.condemned_path(id).unwrap();
+            let root = marker.parent().unwrap().parent().unwrap();
+            assert!(!root.join(id.to_string()).exists());
+            assert!(locks.is_condemned(id).unwrap());
+            assert!(locks.try_write(id).unwrap().is_none());
+            assert!(locks.try_read_exclusive(id).unwrap().is_none());
+        });
+        if sweep {
+            cache.finish_condemned(42).await.unwrap();
+        } else {
+            let writer = cache.try_elect(42).unwrap().unwrap();
+            cache.delete_condemned(&writer).await.unwrap();
+        }
+        assert!(cache.locks.before_clear_condemned.lock().unwrap().is_none());
+        assert!(!repository.exists());
+        assert!(!cache.locks.is_condemned(42).unwrap());
+        // The next election must see an absent clone, not a stale resource-limit marker.
+        let writer = cache.try_elect(42).unwrap().unwrap();
+        cache.recover(&writer).await.unwrap();
+        assert!(cache.locks.try_read_exclusive(42).unwrap().is_some());
+    }
+}

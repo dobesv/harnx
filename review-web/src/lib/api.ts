@@ -18,7 +18,7 @@ import type {
   ViewedVersion,
 } from '../types.ts';
 import type { CompareRouteParams } from './routes.ts';
-import { parseRetryAfterSeconds } from './rateLimit.ts';
+import { parseOptionalRetryAfterSeconds, parseRetryAfterSeconds } from './rateLimit.ts';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -41,6 +41,10 @@ export class ApiError extends Error {
 
 export function isApiError(value: unknown): value is ApiError {
   return value instanceof ApiError;
+}
+
+export function isPreparingError(value: unknown): value is ApiError {
+  return isApiError(value) && value.code === 'preparing';
 }
 
 /**
@@ -73,6 +77,215 @@ export function newIdempotencyKey(): string {
 export const SESSION_INITIALIZING_DELAYS_MS: readonly number[] = [
   250, 500, 1000, 2000, 4000, 4000, 4000,
 ];
+
+/**
+ * Overall wait limit while the server clones or fetches a repository (`503 preparing`).
+ * Server clone/fetch timeout is 30 minutes plus 2s kill grace, so allow 35 minutes.
+ */
+export const PREPARING_MAX_WAIT_MS = 35 * 60 * 1000;
+export const PREPARING_INITIAL_DELAY_MS = 1000;
+export const PREPARING_MAX_BACKOFF_MS = 10_000;
+
+export interface PreparingRetryOptions {
+  signal?: AbortSignal;
+  deadlineMs?: number;
+  maxWaitMs?: number;
+  initialDelayMs?: number;
+  maxBackoffMs?: number;
+  onPreparing?: (error: ApiError, attempt: number, delayMs: number) => void;
+}
+
+const MAX_PREPARING_TIMER_SLICE_MS = 2_147_483_647;
+
+function combineAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): { signal: AbortSignal; cleanup: () => void } {
+  const active = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (active.length === 0) {
+    return { signal: new AbortController().signal, cleanup: () => {} };
+  }
+  if (active.length === 1) {
+    return { signal: active[0], cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const aborted = active.find((s) => s.aborted);
+  if (aborted) {
+    controller.abort(aborted.reason);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onAbort = (event: Event) => {
+    const target = event.target as AbortSignal | null;
+    controller.abort(target?.reason);
+  };
+  for (const s of active) {
+    s.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      for (const s of active) {
+        s.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function scheduleDeadlineAbort(deadlineMs: number, onExpire: () => void): () => void {
+  let cancelled = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNext = () => {
+    if (cancelled) {
+      return;
+    }
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      onExpire();
+      return;
+    }
+    const slice = Math.min(remainingMs, MAX_PREPARING_TIMER_SLICE_MS);
+    timerId = setTimeout(() => {
+      timerId = null;
+      scheduleNext();
+    }, slice);
+  };
+
+  scheduleNext();
+
+  return () => {
+    cancelled = true;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+}
+
+export function computePreparingDelayMs(
+  error: ApiError,
+  attempt: number,
+  remainingMs: number,
+  initialDelayMs: number = PREPARING_INITIAL_DELAY_MS,
+  maxBackoffMs: number = PREPARING_MAX_BACKOFF_MS,
+): number | null {
+  if (remainingMs <= 0) {
+    return null;
+  }
+  const retryAfterMs =
+    error.retryAfterSeconds !== null &&
+    Number.isFinite(error.retryAfterSeconds) &&
+    error.retryAfterSeconds > 0
+      ? error.retryAfterSeconds * 1000
+      : 0;
+  if (retryAfterMs >= remainingMs) {
+    return null;
+  }
+  const backoffMs = Math.min(initialDelayMs * 2 ** Math.min(attempt, 20), maxBackoffMs);
+  return Math.min(Math.max(backoffMs, retryAfterMs), remainingMs);
+}
+
+export async function retryWhenReady<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  options: PreparingRetryOptions = {},
+): Promise<T> {
+  const maxWaitMs = options.maxWaitMs ?? PREPARING_MAX_WAIT_MS;
+  const deadlineMs = options.deadlineMs ?? Date.now() + maxWaitMs;
+  const initialDelayMs = options.initialDelayMs ?? PREPARING_INITIAL_DELAY_MS;
+  const maxBackoffMs = options.maxBackoffMs ?? PREPARING_MAX_BACKOFF_MS;
+
+  if (options.signal?.aborted) {
+    throw options.signal.reason;
+  }
+
+  const deadlineController = new AbortController();
+  let deadlineExpired = false;
+  let lastPreparingError: ApiError | null = null;
+  const cancelDeadline = scheduleDeadlineAbort(deadlineMs, () => {
+    deadlineExpired = true;
+    deadlineController.abort();
+  });
+  const { signal: attemptSignal, cleanup: cleanupCombinedSignal } = combineAbortSignals(
+    options.signal,
+    deadlineController.signal,
+  );
+
+  const deadlineTimeoutError = () =>
+    lastPreparingError ??
+    new ApiError(504, 'request_timeout', 'Timed out waiting for repository preparation.');
+
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason;
+      }
+      if (deadlineExpired || Date.now() >= deadlineMs) {
+        throw deadlineTimeoutError();
+      }
+      try {
+        return await raceWithAbort(run(attemptSignal), attemptSignal);
+      } catch (error) {
+        if (options.signal?.aborted) {
+          throw options.signal.reason;
+        }
+        if (deadlineExpired) {
+          throw isPreparingError(error) ? error : deadlineTimeoutError();
+        }
+        if (!isPreparingError(error)) {
+          throw error;
+        }
+        lastPreparingError = error;
+        const remainingMs = deadlineMs - Date.now();
+        const delayMs = computePreparingDelayMs(
+          error,
+          attempt,
+          remainingMs,
+          initialDelayMs,
+          maxBackoffMs,
+        );
+        if (delayMs === null) {
+          throw error;
+        }
+        options.onPreparing?.(error, attempt, delayMs);
+        try {
+          await sleep(delayMs, attemptSignal);
+        } catch (sleepError) {
+          if (options.signal?.aborted) {
+            throw options.signal.reason;
+          }
+          if (deadlineExpired || Date.now() >= deadlineMs) {
+            throw deadlineTimeoutError();
+          }
+          throw sleepError;
+        }
+      }
+    }
+  } finally {
+    cancelDeadline();
+    cleanupCombinedSignal();
+  }
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -214,6 +427,13 @@ export class ReviewApiClient {
     return this.requestJson<ComparisonWithReview>('GET', url.toString(), undefined, { signal });
   }
 
+  async compareWhenReady(
+    params: CompareRouteParams,
+    options: PreparingRetryOptions = {},
+  ): Promise<ComparisonWithReview> {
+    return retryWhenReady((signal) => this.compare(params, signal), options);
+  }
+
   async reopenSnapshot(
     snapshot: Snapshot,
     scope: RequestScope,
@@ -221,8 +441,36 @@ export class ReviewApiClient {
     return this.requestJson('POST', this.apiUrl('snapshot'), snapshot, scope);
   }
 
+  async reopenSnapshotWhenReady(
+    snapshot: Snapshot,
+    scope: RequestScope,
+    options: Omit<PreparingRetryOptions, 'signal'> = {},
+  ): Promise<{ snapshot: Snapshot; target: ReviewTarget; files: FileEntry[] }> {
+    return retryWhenReady(
+      (signal) => this.reopenSnapshot(snapshot, { ...scope, signal }),
+      {
+        ...options,
+        signal: scope.signal,
+      },
+    );
+  }
+
   async openReview(snapshot: Snapshot, scope: RequestScope): Promise<ReviewVersion> {
     return this.requestJson('POST', this.apiUrl('reviews/open'), snapshot, scope);
+  }
+
+  async openReviewWhenReady(
+    snapshot: Snapshot,
+    scope: RequestScope,
+    options: Omit<PreparingRetryOptions, 'signal'> = {},
+  ): Promise<ReviewVersion> {
+    return retryWhenReady(
+      (signal) => this.openReview(snapshot, { ...scope, signal }),
+      {
+        ...options,
+        signal: scope.signal,
+      },
+    );
   }
 
   async getFile(
@@ -533,7 +781,9 @@ async function parseErrorResponse(response: Response): Promise<never> {
         const retryAfterSeconds =
           response.status === 429
             ? parseRetryAfterSeconds(retryAfterHeader, data.retry_after_seconds)
-            : null;
+            : response.status === 503 && data.error === 'preparing'
+              ? parseOptionalRetryAfterSeconds(retryAfterHeader, data.retry_after_seconds)
+              : null;
         throw new ApiError(response.status, data.error, data.message, retryAfterSeconds);
       }
     } catch (error) {

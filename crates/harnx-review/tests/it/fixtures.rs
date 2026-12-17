@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use axum::{
@@ -65,6 +66,12 @@ pub struct FixtureState {
     pub requests: Mutex<Vec<(String, String)>>,
     pub pr: AtomicBool,
     pub hold_git: AtomicBool,
+    /// Answers `fetch` with a packfile section that only ever sends progress: a transfer that
+    /// keeps moving bytes but never finishes.
+    pub trickle_fetch: AtomicBool,
+    /// Cuts the end off a `fetch` response, inside the pack's trailing checksum: every
+    /// object arrives, then the transfer fails.
+    pub truncate_fetch: AtomicBool,
     pub entered_git: tokio::sync::Notify,
     pub release_git: tokio::sync::Notify,
 }
@@ -173,6 +180,8 @@ impl Fixture {
             requests: Mutex::new(Vec::new()),
             pr: AtomicBool::new(false),
             hold_git: AtomicBool::new(false),
+            trickle_fetch: AtomicBool::new(false),
+            truncate_fetch: AtomicBool::new(false),
             entered_git: tokio::sync::Notify::new(),
             release_git: tokio::sync::Notify::new(),
         });
@@ -191,27 +200,10 @@ impl Fixture {
     }
 
     pub fn config(&self, replica: &str) -> ServiceConfig {
-        ServiceConfig {
-            public_base: Url::parse("http://127.0.0.1:8086/review/").unwrap(),
-            cache_root: self.root.path().join(replica),
-            source_mode: SourceMode::GithubOnly,
-            local_repos: Vec::new(),
-            local_root: None,
-            web_assets: None,
-            limits: Limits {
-                max_file_bytes: 1024,
-                ..Limits::default()
-            },
-            askpass: PathBuf::from(env!("CARGO_BIN_EXE_harnx-review")),
-            owned_cache_base: None,
-        }
+        fixture_config(self.root.path().join(replica))
     }
     pub fn github(&self) -> Arc<Github> {
-        Github::with_endpoints(
-            Backend::PatFile(self.root.path().join("token")),
-            Endpoints::loopback_fixture(self.url.clone(), self.url.clone()).unwrap(),
-        )
-        .unwrap()
+        fixture_github(self.root.path().join("token"), self.url.clone())
     }
     pub async fn service(&self, replica: &str) -> Arc<Service> {
         Service::new(self.config(replica), self.github())
@@ -279,6 +271,47 @@ impl Fixture {
         )
         .await;
     }
+}
+
+/// The service configuration every fixture uses, rooted at `cache_root`. Separate worker
+/// processes build theirs here too, so they match the parent's.
+pub fn fixture_config(cache_root: PathBuf) -> ServiceConfig {
+    ServiceConfig {
+        public_base: Url::parse("http://127.0.0.1:8086/review/").unwrap(),
+        cache_root,
+        source_mode: SourceMode::GithubOnly,
+        local_repos: Vec::new(),
+        local_root: None,
+        web_assets: None,
+        limits: Limits {
+            max_file_bytes: 1024,
+            // Most tests drive one cold request to completion; `preparing` tests shorten this.
+            prepare_wait: Duration::from_secs(120),
+            failure_backoff: Duration::ZERO,
+            ..Limits::default()
+        },
+        askpass: PathBuf::from(env!("CARGO_BIN_EXE_harnx-review")),
+    }
+}
+
+pub fn fixture_github(token: PathBuf, url: Url) -> Arc<Github> {
+    Github::with_endpoints(
+        Backend::PatFile(token),
+        Endpoints::loopback_fixture(url.clone(), url).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Backdates a repository's shared LRU marker, which eviction and the idle TTL read.
+pub fn set_last_used(repository: &Path, when: std::time::SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(repository.join("harnx-review-used"))
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
 }
 
 pub async fn git(path: &Path, args: &[&str]) -> String {
@@ -492,6 +525,10 @@ async fn git_http(State(state): State<Arc<FixtureState>>, request: Request) -> R
     let body = to_bytes(request.into_body(), 8 * 1024 * 1024)
         .await
         .unwrap();
+    let fetch = body.windows(13).any(|w| w == b"command=fetch");
+    if state.trickle_fetch.load(Ordering::SeqCst) && fetch {
+        return trickle();
+    }
     command.env("CONTENT_LENGTH", body.len().to_string());
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(&body).await.unwrap();
@@ -524,22 +561,116 @@ async fn git_http(State(state): State<Arc<FixtureState>>, request: Request) -> R
             response = response.header(name, value.trim());
         }
     }
-    response
-        .body(Body::from(output.stdout[boundary + 4..].to_vec()))
+    let mut payload = output.stdout[boundary + 4..].to_vec();
+    truncate(&state, fetch, &mut payload);
+    response.body(Body::from(payload)).unwrap()
+}
+
+/// Cuts a fetch response inside the pack's trailing checksum when `truncate_fetch` asks.
+fn truncate(state: &FixtureState, fetch: bool, payload: &mut Vec<u8>) {
+    if !fetch || !state.truncate_fetch.load(Ordering::SeqCst) {
+        return;
+    }
+    assert!(payload.ends_with(b"0000"), "not a complete fetch response");
+    payload.truncate(payload.len() - 14);
+}
+
+fn trickle() -> Response {
+    fn pkt(payload: &[u8]) -> axum::body::Bytes {
+        let mut line = format!("{:04x}", payload.len() + 4).into_bytes();
+        line.extend_from_slice(payload);
+        line.into()
+    }
+    let progress = futures_util::stream::unfold(0u64, |n| async move {
+        if n > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let line = if n == 0 {
+            pkt(b"packfile\n")
+        } else {
+            pkt(format!("\x02Receiving objects: {n}{}\r", " ".repeat(64)).as_bytes())
+        };
+        Some((Ok::<_, std::io::Error>(line), n + 1))
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-git-upload-pack-result")
+        .body(Body::from_stream(progress))
         .unwrap()
 }
 
 async fn compare_base(State(state): State<Arc<FixtureState>>, request: Request) -> Response {
     record(&state, &request);
     let range = request.uri().path().split("/compare/").nth(1).unwrap();
-    let (base, head) = range.split_once("...").unwrap();
-    let output = git(
+    github_compare(
         &state.root.join("owner/repo.git"),
-        &["merge-base", "--all", base, head],
+        state.id.load(Ordering::SeqCst),
+        range,
     )
-    .await;
-    let selected = output.lines().last().unwrap();
-    Json(json!({"merge_base_commit":crate::github_objects::commit(state.id.load(Ordering::SeqCst), selected)})).into_response()
+    .await
+}
+
+/// GitHub's compare answer for `base...head` in `remote`: the last `merge-base --all` result,
+/// or GitHub's 404 for unrelated histories.
+pub async fn github_compare(remote: &Path, id: u64, range: &str) -> Response {
+    let (base, head) = range.split_once("...").unwrap();
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(remote)
+        .args(["merge-base", "--all", base, head])
+        .output()
+        .await
+        .unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    let Some(selected) = output.lines().last() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": format!("No common ancestor between {base} and {head}.")})),
+        )
+            .into_response();
+    };
+    Json(json!({"merge_base_commit":crate::github_objects::commit(id, selected)})).into_response()
+}
+
+impl Fixture {
+    /// Rewrites `main` and `feature/name` as a criss-cross merge: two best common ancestors.
+    /// Returns the new main and feature tips and the ancestor GitHub's compare picks.
+    pub async fn push_criss_cross(&self) -> (String, String, String) {
+        let tree = git(
+            &self.checkout,
+            &["rev-parse", &format!("{}^{{tree}}", self.base)],
+        )
+        .await;
+        let commit = |parents: Vec<String>, message: &'static str| {
+            let mut args = vec!["commit-tree".to_owned(), tree.clone()];
+            for parent in parents {
+                args.extend(["-p".to_owned(), parent]);
+            }
+            args.extend(["-m".to_owned(), message.to_owned()]);
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                git(&self.checkout, &args).await
+            }
+        };
+        let a = commit(vec![self.base.clone()], "side a").await;
+        let b = commit(vec![self.base.clone()], "side b").await;
+        let left = commit(vec![a.clone(), b.clone()], "left merge").await;
+        let right = commit(vec![b, a], "right merge").await;
+        git(
+            &self.checkout,
+            &[
+                "push",
+                "--force",
+                self.remote.to_str().unwrap(),
+                &format!("{left}:refs/heads/main"),
+                &format!("{right}:refs/heads/feature/name"),
+            ],
+        )
+        .await;
+        let candidates = git(&self.remote, &["merge-base", "--all", &left, &right]).await;
+        assert_eq!(candidates.lines().count(), 2);
+        let expected = candidates.lines().last().unwrap().to_owned();
+        (left, right, expected)
+    }
 }
 
 pub(super) fn request(fixture: &Fixture) -> CompareRequest {
@@ -587,4 +718,13 @@ async fn mock_github_server(state: Arc<FixtureState>) -> (Url, tokio::task::Join
         axum::serve(listener, app).await.unwrap();
     });
     (url, server)
+}
+
+pub(super) async fn advance_feature(f: &Fixture) -> String {
+    tokio::fs::write(f.checkout.join("edit.txt"), "one\nadvanced\nthree\n")
+        .await
+        .unwrap();
+    git(&f.checkout, &["commit", "-am", "advance"]).await;
+    f.push().await;
+    git(&f.checkout, &["rev-parse", "HEAD"]).await
 }

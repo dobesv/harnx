@@ -5,13 +5,15 @@ use crate::{
     error::{Error, Result},
     model::{RepoName, Repository},
 };
+use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 
 impl Cache {
     pub(super) async fn local_handle(
         &self,
         repo: &Repository,
-        guard: OwnedMutexGuard<Entry>,
+        entry: Arc<Entry>,
+        guard: OwnedMutexGuard<()>,
     ) -> Result<CacheHandle> {
         let local = self
             .config
@@ -62,7 +64,9 @@ impl Cache {
             return Err(Error::forbidden());
         }
         Ok(CacheHandle {
-            _guard: guard,
+            entry,
+            lease: None,
+            _local_guard: Some(guard),
             path,
             local: true,
             mapping: Some(format!("{}@{}", local.repo.full_name(), local.expected_id)),

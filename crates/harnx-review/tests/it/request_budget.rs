@@ -231,15 +231,23 @@ fn report_warm(warm: &[(String, Counts)]) -> BTreeMap<Counts, Vec<String>> {
 // GET /repos/{o}/{r}, GET .../commits/{ref} and GraphQL VerifyCommit; "auth"
 // counts those triples. fetches and smart-http are 0 after the cold compare.
 //
+// The cold compare is measured as one blocking response: the fixture's
+// `Limits::prepare_wait` (120 s) outlasts the clone, so the request joins the detached
+// clone job instead of answering `503 preparing` and being retried. With the production
+// 3 s wait a large cold clone would show as `preparing` retries, each repeating the auth.
+//
 //                              BASELINE (090bafb33)               NOW (request proof + memo)
 //   phase                      GitHub user | backend   git cmds   GitHub user | backend   git cmds
-//   cold compare               3 (1 auth)  | 8 (2 auth   12       3 (1 auth)  | 5 (1 auth   12
+//   cold compare               3 (1 auth)  | 8 (2 auth   12       3 (1 auth)  | 5 (1 auth   14
 //                                     + ListHeads + pulls)              + ListHeads + pulls)
 //   cold first file (added)    3 (1 auth)  | 6 (2 auth)  13       3 (1 auth)  | 3 (1 auth)   8
 //   warm added/deleted  x201   3 (1 auth)  | 6 (2 auth)  13       3 (1 auth)  | 3 (1 auth)   8
 //   warm edit/rename    x2     3 (1 auth)  | 6 (2 auth)  15       3 (1 auth)  | 3 (1 auth)  10
 //   warm binary/large   x2     3 (1 auth)  | 6 (2 auth)  11       3 (1 auth)  | 3 (1 auth)   6
 //   warm total (205 files)     615         | 1230      2665       615         | 615       1640
+//
+// The cold compare's two extra git commands since the shared cache are the
+// published-reachability checks (for-each-ref --contains) on the base and head branch tips.
 //
 // Baseline warm git per file = ensure_commits 6 (rev-parse + for-each-ref
 // --contains per SHA) + merge-base --all 1 + committed_files 4 + file content
@@ -268,7 +276,7 @@ async fn browser_compare_then_every_file() {
                     "backend GET /repos/{owner}/{repo}/pulls",
                 ],
             ],
-            12,
+            14,
             1,
             3,
         ),
@@ -313,17 +321,21 @@ async fn browser_compare_then_every_file() {
     assert_eq!(generated.len(), 1, "generated files differ in cost");
 }
 
+// The machine url rows' two extra git commands since the shared cache are the
+// published-reachability checks (for-each-ref --contains) on the base and head branch tips,
+// which every named-branch read now makes. The cold compare above pays the same two.
+//
 // Warm routes run right after one browser compare on the same replica; the
 // cold machine url is a fresh replica (1 fetch, 3 smart-http; others 0).
 //
 //                              BASELINE (090bafb33)                       NOW
 //   route                      GitHub user | backend           git cmds   GitHub user | backend          git cmds
-//   machine url, cold replica  0           | 8 (2 auth           12       0           | 5 (1 auth          12
+//   machine url, cold replica  0           | 8 (2 auth           12       0           | 5 (1 auth          14
 //                                            + ListHeads + pulls)                       + ListHeads + pulls)
 //   api/snapshot               3 (1 auth)  | 6 (2 auth)          11       3 (1 auth)  | 3 (1 auth)          6
 //   api/reviews/open           4 (1 auth   | 7 (2 auth           11       4 (1 auth   | 4 (1 auth           6
 //                              + /repositories/{id}, both sides)          + /repositories/{id}, both sides)
-//   machine url, warm replica  0           | 7 (2 auth + pulls)   8       0           | 4 (1 auth + pulls)  8
+//   machine url, warm replica  0           | 7 (2 auth + pulls)   8       0           | 4 (1 auth + pulls) 10
 #[tokio::test]
 async fn snapshot_open_and_machine_url_routes() {
     let (f, head) = large_pull_request().await;
@@ -354,7 +366,7 @@ async fn snapshot_open_and_machine_url_routes() {
                     "backend GET /repos/{owner}/{repo}/pulls",
                 ],
             ],
-            12,
+            14,
             1,
             3,
         ),
@@ -429,7 +441,7 @@ async fn snapshot_open_and_machine_url_routes() {
         &warm_url,
         &expected(
             &[&BACKEND_AUTH, &["backend GET /repos/{owner}/{repo}/pulls"]],
-            8,
+            10,
             0,
             0,
         ),

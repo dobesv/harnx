@@ -49,19 +49,28 @@ impl Harness {
         local: Local,
         session_cluster: Option<&str>,
     ) -> Self {
+        Self::with_link_deadline(f, local, session_cluster, Duration::from_secs(40)).await
+    }
+    pub(super) async fn with_link_deadline(
+        f: &AuthFixture,
+        local: Local,
+        session_cluster: Option<&str>,
+        link_deadline: Duration,
+    ) -> Self {
         let client = async_nats::connect(f.config().nats_url).await.unwrap();
-        let tools = ReviewTools::open(ToolDeps {
-            service: local.runtime.service.clone(),
-            store: local.runtime.store.clone(),
+        let deps = ToolDeps {
+            service: Arc::clone(&local.runtime.service),
+            store: Arc::clone(&local.runtime.store),
             nats: client.clone(),
             replicas: 1,
             retention: RETENTION,
-            local: Some(local.runtime.access.clone()),
+            local: Some(Arc::clone(&local.runtime.access)),
             session_cluster: session_cluster.map(str::to_owned),
             plans: Some(local.runtime.plans.clone()),
-        })
-        .await
-        .unwrap();
+        };
+        let tools = ReviewTools::open_with_link_deadline(deps, link_deadline)
+            .await
+            .unwrap();
         let js = jetstream::new(client.clone());
         Self {
             local,
@@ -242,7 +251,7 @@ fn thread(linked: &Value, comment: &str, version: u64) -> Value {
     })
 }
 
-fn message(result: Result<Value, ToolInvokeError>) -> String {
+pub(super) fn message(result: Result<Value, ToolInvokeError>) -> String {
     match result {
         Err(ToolInvokeError::Recoverable(message)) => message,
         other => panic!("expected a recoverable tool error, got {other:?}"),

@@ -9,8 +9,13 @@ use tokio::{
     process::{Child, Command},
 };
 
-fn command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+pub(crate) fn command(root: &Path) -> Command {
+    configure(Command::new(env!("CARGO_BIN_EXE_harnx-review")), root)
+}
+
+/// Applies the harness environment to `command`: clears inherited `HARNX_REVIEW_*` and
+/// `HARNX_NATS_*` variables, points `HOME` at `root`, and kills the child on drop.
+pub(crate) fn configure(mut command: Command, root: &Path) -> Command {
     for (key, _) in std::env::vars_os() {
         if key
             .to_str()
@@ -27,7 +32,7 @@ fn command(root: &Path) -> Command {
     command
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -55,12 +60,12 @@ async fn listening_line(child: &mut Child, prefix: &'static str) -> String {
 }
 
 /// Reads stderr until the local-mode listening line and returns the base URL it names.
-async fn listening_base(child: &mut Child) -> String {
+pub(crate) async fn listening_base(child: &mut Child) -> String {
     listening_line(child, "harnx-review local mode listening on ").await
 }
 
 /// Reads stderr until the hosted listening line and returns the base URL of its bound address.
-async fn hosted_listening_base(child: &mut Child) -> String {
+pub(crate) async fn hosted_listening_base(child: &mut Child) -> String {
     let rest = listening_line(child, "harnx-review listening on ").await;
     let addr = rest.split(';').next().unwrap();
     format!("http://{addr}/")
@@ -161,8 +166,9 @@ async fn local_process_starts_without_a_token_and_names_the_variable() {
             .unwrap()
             .contains("HARNX_REVIEW_GITHUB_TOKEN_FILE"));
     }
-    let instances = f.git.root.path().join("local-cache/harnx-review/instances");
-    assert_eq!(std::fs::read_dir(instances).unwrap().count(), 2); // lock file + own dir
+    let shared = f.git.root.path().join("local-cache/harnx-review");
+    assert!(shared.join(".owner.lock").is_file());
+    assert!(!shared.join("instances").exists());
 }
 
 #[tokio::test]

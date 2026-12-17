@@ -9,10 +9,10 @@ export interface CooldownSchedule {
   untilMs: number;
 }
 
-export function parseRetryAfterSeconds(
+export function parseOptionalRetryAfterSeconds(
   headerValue: string | null | undefined,
   bodyRetryAfterSeconds?: unknown,
-): number {
+): number | null {
   if (
     typeof bodyRetryAfterSeconds === 'number' &&
     Number.isFinite(bodyRetryAfterSeconds) &&
@@ -29,7 +29,17 @@ export function parseRetryAfterSeconds(
     }
   }
 
-  return DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS;
+  return null;
+}
+
+export function parseRetryAfterSeconds(
+  headerValue: string | null | undefined,
+  bodyRetryAfterSeconds?: unknown,
+): number {
+  return (
+    parseOptionalRetryAfterSeconds(headerValue, bodyRetryAfterSeconds) ??
+    DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS
+  );
 }
 
 export function createCooldownSchedule(

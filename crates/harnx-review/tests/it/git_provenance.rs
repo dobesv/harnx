@@ -142,6 +142,47 @@ async fn loose_unpublished_objects_and_old_cache_bindings_are_not_proofs() {
 }
 
 #[tokio::test]
+async fn fetched_pack_objects_never_published_are_not_served() {
+    let f = Fixture::new().await;
+    let (service, comparison) = f.comparison("fetched").await;
+    let cache = f.root.path().join("fetched/42");
+    // A writer killed between installing a pack and publishing leaves objects that no
+    // published root reaches. Install one through a real fetch, without any ref.
+    let other = new_object(&f.checkout, &f.feature, "fetched, never published").await;
+    git(
+        &cache,
+        &[
+            "-c",
+            "fetch.unpackLimit=1",
+            "fetch",
+            "--no-write-fetch-head",
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            f.checkout.to_str().unwrap(),
+            &other,
+        ],
+    )
+    .await;
+    assert_eq!(git(&cache, &["cat-file", "-t", &other]).await, "commit");
+    let mut pinned = request(&f);
+    pinned.head = other.clone();
+    assert_eq!(
+        service.compare(pinned, 42).await.unwrap_err().code,
+        "snapshot_unavailable"
+    );
+    let mut snapshot = comparison.snapshot;
+    snapshot.head_sha = other;
+    assert_eq!(
+        service
+            .verified_snapshot(&snapshot, 42)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "snapshot_unavailable"
+    );
+}
+
+#[tokio::test]
 async fn every_heads_page_must_match_the_full_repository_id_before_any_git_fetch() {
     let f = Fixture::new().await;
     // More than one GraphQL page, and an id not exactly representable as an f64.
@@ -211,7 +252,11 @@ async fn missing_mismatched_or_partial_commit_node_never_falls_back_to_other_pro
 async fn certified_refresh_prunes_old_branch_before_installing_its_slash_replacement() {
     let f = Fixture::new().await;
     git(&f.remote, &["update-ref", "refs/heads/topic", &f.base]).await;
-    let (service, _) = f.comparison("verified").await;
+    // No throttle window, so the unknown branch name refetches the inventory.
+    let mut config = f.config("verified");
+    config.limits.fetch_interval = Duration::ZERO;
+    let service = Service::new(config, f.github()).await.unwrap();
+    service.compare(request(&f), 42).await.unwrap();
     git(&f.remote, &["update-ref", "-d", "refs/heads/topic"]).await;
     git(
         &f.remote,

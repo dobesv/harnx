@@ -41,7 +41,10 @@ class Server(ThreadingHTTPServer):
         self.status = 200
         self.statuses = []
         self.raw = None
+        self.raws = []
         self.hold = False
+        # Hold every request after this many calls.
+        self.hold_from = None
         self.received = threading.Event()
         self.release = threading.Event()
         self.disconnected = threading.Event()
@@ -75,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.calls.append((self.command, self.path, dict(self.headers), body))
         self.server.received.set()
-        if self.server.hold:
+        if self.server.hold or (self.server.hold_from is not None and len(self.server.calls) > self.server.hold_from):
             # Wait for peer EOF, rather than sleeping and calling it a timeout test.
             self.connection.settimeout(8)
             try:
@@ -88,7 +91,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/review/api/machine/url" and status == 200 and self.server.raw is None:
             response = dict(response)
             response["url"] = self.server.url + "owner/renamed/compare/" + SHA
-        raw = self.server.raw if self.server.raw is not None else json.dumps(response).encode()
+        raw = self.server.raws.pop(0) if self.server.raws else self.server.raw
+        raw = raw if raw is not None else json.dumps(response).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -133,6 +137,28 @@ def load_client_module():
     return module
 
 
+PREPARING = json.dumps({"error": "preparing", "message": "cloning repository; retry shortly",
+                        "retry_after_seconds": 1}).encode()
+
+
+def preparing(fixture, count):
+    fixture.statuses = [503] * count
+    fixture.raws = [PREPARING] * count
+
+
+def url_in_process(fixture, wait_seconds):
+    """Runs the `url` operation in this process with a short preparing deadline."""
+    from unittest.mock import patch
+    module = load_client_module()
+    module.PREPARING_WAIT_SECONDS = wait_seconds
+    args = module.parser().parse_args(["--base-url", fixture.url, "url", "--repo", "owner/repo", "--head", "feature/name"])
+    with patch.dict(os.environ, HARNX_REVIEW_TOKEN=TOKEN):
+        try:
+            return module.operation(args)
+        except module.ClientError as error:
+            return error.result
+
+
 def comments(fixture, *args, **kwargs):
     return invoke(fixture, *args, "comments", "--repo-id", "42", "--head-sha", SHA, **kwargs)
 
@@ -169,6 +195,50 @@ class ClientContracts(unittest.TestCase):
             self.assertEqual(json.loads(raw)["base"], "stack/parent")
             self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
             self.assertNotIn("Cookie", headers)
+
+    def test_url_retries_preparing_then_succeeds(self):
+        with server() as fixture:
+            preparing(fixture, 2)
+            start = time.monotonic()
+            result = self.result(invoke(fixture, "url", "--repo", "owner/repo", "--head", "feature/name"))
+            self.assertEqual(result["head_sha"], SHA)
+            self.assertEqual(len(fixture.calls), 3)
+            # Slept retry_after_seconds (1s) from the body before each retry.
+            self.assertGreaterEqual(time.monotonic() - start, 2)
+
+    def test_url_preparing_past_the_deadline_returns_review_preparing(self):
+        with server() as fixture:
+            preparing(fixture, 100)
+            start = time.monotonic()
+            result = url_in_process(fixture, 2.5)
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertEqual(result["error"], "review_preparing")
+            self.assertEqual(result["retry_after_seconds"], 1)
+            # Attempts at about 0s, 1s and 2s; no sleep may run past the deadline.
+            self.assertEqual(len(fixture.calls), 3)
+
+    def test_url_preparing_then_stalled_attempt_returns_review_preparing_within_deadline(self):
+        with server() as fixture:
+            preparing(fixture, 1)
+            fixture.hold_from = 1
+            start = time.monotonic()
+            result = url_in_process(fixture, 3)
+            self.assertLess(time.monotonic() - start, 4.5)
+            self.assertEqual(result["error"], "review_preparing", result)
+            self.assertEqual(len(fixture.calls), 2)
+            self.assertTrue(fixture.disconnected.wait(2), "Client must close the held attempt")
+
+    def test_reply_resolve_and_comments_do_not_retry_preparing(self):
+        with server() as fixture:
+            flags = ("--repo-id", "42", "--head-sha", SHA, "--comment-id", "id", "--generation", "gen", "--version", "7")
+            for output in (lambda: invoke(fixture, "reply", *flags, body=b"reply"),
+                           lambda: invoke(fixture, "resolve", *flags),
+                           lambda: comments(fixture)):
+                preparing(fixture, 1)
+                calls = len(fixture.calls)
+                result = self.result(output(), False)
+                self.assertEqual(result["error"], "review_preparing")
+                self.assertEqual(len(fixture.calls), calls + 1)
 
     def test_missing_review_200_and_repeated_reads(self):
         with server() as fixture:

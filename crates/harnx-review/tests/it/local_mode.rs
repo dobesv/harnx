@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod delivery;
+mod link;
 mod plan_api;
 mod plan_source;
 pub(crate) mod process;
@@ -166,7 +167,7 @@ fn token_file(f: &AuthFixture) -> Option<PathBuf> {
 }
 
 fn instances(f: &AuthFixture) -> CacheLocation {
-    CacheLocation::Instances(f.git.root.path().join("cache"))
+    CacheLocation::Shared(f.git.root.path().join("cache"))
 }
 
 #[tokio::test]
@@ -419,8 +420,8 @@ async fn oauth_and_machine_routes_are_not_mounted() {
 #[tokio::test]
 async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let parent = CacheLocation::instances_parent(&f.git.root.path().join("cache"));
-    // Two instances start concurrently on one parent without cache lock errors.
+    let shared = CacheLocation::shared_root(&f.git.root.path().join("cache"));
+    // Two instances start concurrently on one base and share its single root.
     let (a, b) = tokio::join!(
         Local::start(&f, instances(&f), token_file(&f)),
         Local::start(&f, instances(&f), token_file(&f)),
@@ -429,13 +430,13 @@ async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     b.ready().await;
     let a_root = a.runtime.service.cache.config().cache_root.clone();
     let b_root = b.runtime.service.cache.config().cache_root.clone();
-    assert_ne!(a_root, b_root);
-    assert!(a_root.starts_with(std::fs::canonicalize(&parent).unwrap()));
+    assert_eq!(a_root, b_root);
+    assert_eq!(a_root, std::fs::canonicalize(&shared).unwrap());
 
     let comparison = a.comment("from a").await;
     let a_base = a.base();
-    // Drop a's router and runtime so its cache lock is released for scavenging, but keep its
-    // listener bound so `c` cannot be handed a's port and make the rebasing check ambiguous.
+    // Drop a's router and runtime, but keep its listener bound so `c` cannot be handed a's
+    // port and make the rebasing check ambiguous.
     let Local {
         runtime,
         app,
@@ -444,13 +445,11 @@ async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     drop(app);
     drop(runtime);
     drop(b);
-    assert!(a_root.is_dir());
 
     let c = Local::start(&f, instances(&f), token_file(&f)).await;
     c.ready().await;
-    // Exited instances' directories are removed once their owner locks are free.
-    assert!(!a_root.exists());
-    assert!(!b_root.exists());
+    // The shared root outlives the instances that used it.
+    assert!(a_root.join(".owner.lock").is_file());
     let (status, review) = c.get(&review_path(&comparison, "")).await;
     assert_eq!(status, StatusCode::OK, "{review}");
     let doc = &review["review"];
@@ -528,86 +527,25 @@ async fn hosted_replica_rebases_urls_saved_by_a_local_instance() {
 async fn default_cache_works_in_a_group_writable_user_cache_dir() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    // Like ~/.cache under umask 002, with no private ancestor above it.
+    // Like ~/.cache under umask 002. Nothing checks the base's mode or group.
     let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let started = Local::try_start(&f, CacheLocation::Instances(base.path().to_owned())).await;
-    let expected = group_is_user_private(base.path());
-    let local = match started {
-        Ok(local) => {
-            assert_ne!(
-                expected,
-                Some(false),
-                "base whose group is shared was accepted"
-            );
-            local
-        }
-        Err(error) => {
-            // Group-write is only trusted when the group is the user's own.
-            assert_ne!(
-                expected,
-                Some(true),
-                "private-group base refused: {error:#}"
-            );
-            assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
-            return;
-        }
-    };
+    let local = Local::try_start(&f, CacheLocation::Shared(base.path().to_owned()))
+        .await
+        .unwrap();
     local.ready().await;
     let root = local.runtime.service.cache.config().cache_root.clone();
-    let parent = CacheLocation::instances_parent(&std::fs::canonicalize(base.path()).unwrap());
-    assert!(root.starts_with(&parent), "{}", root.display());
+    let shared = CacheLocation::shared_root(&std::fs::canonicalize(base.path()).unwrap());
+    assert_eq!(root, shared);
+    // The base is left alone; what the cache creates below it starts private.
+    let base_mode = std::fs::metadata(base.path()).unwrap();
+    assert_eq!(base_mode.mode() & 0o777, 0o775);
     let app = std::fs::metadata(base.path().join("harnx-review")).unwrap();
     assert_eq!(app.mode() & 0o777, 0o700);
 }
 
-/// Mirrors `privacy::user_private_group` for the group of `dir`, which may be inherited from a
-/// setgid `/tmp` rather than the user's primary group. The group must be the user's primary
-/// group, named after the user, with no other members. `None` when the members can't be listed
-/// (no `getent`, as on macOS), in which case either outcome is accepted.
-#[cfg(unix)]
-fn group_is_user_private(dir: &std::path::Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let id = |flag: &str| {
-        let output = std::process::Command::new("id").arg(flag).output().ok()?;
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
-    };
-    let (user, group, gid) = (id("-un")?, id("-gn")?, id("-g")?);
-    let dir_gid = std::fs::metadata(dir).ok()?.gid().to_string();
-    if user != group || gid != dir_gid {
-        return Some(false);
-    }
-    let entry = std::process::Command::new("getent")
-        .args(["group", &gid])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let entry = String::from_utf8(entry.stdout).ok()?;
-    let members = entry.trim().rsplit(':').next().unwrap_or("");
-    Some(
-        members
-            .split(',')
-            .all(|member| member.is_empty() || member == user),
-    )
-}
-
-#[cfg(unix)]
 #[tokio::test]
-async fn other_writable_user_cache_dir_is_refused_with_a_cache_root_hint() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let error = Local::try_start(&f, CacheLocation::Instances(base.path().to_owned()))
-        .await
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
-    assert!(!base.path().join("harnx-review").exists());
-}
-
-#[tokio::test]
-async fn cache_root_option_uses_that_root_exclusively() {
+async fn cache_root_option_shares_that_root_between_local_instances() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("review-cache");
@@ -618,53 +556,30 @@ async fn cache_root_option_uses_that_root_exclusively() {
     assert_eq!(
         local.runtime.service.cache.config().cache_root,
         std::fs::canonicalize(&root).unwrap(),
-        "an explicit root is used as given, not as an instances parent"
+        "an explicit root is used as given"
     );
     assert!(root.join(".owner.lock").is_file());
     let (status, _) = local.get(COMPARE).await;
     assert_eq!(status, StatusCode::OK);
-    // A second instance on the same root is refused instead of sharing it.
-    let error = Local::try_start(&f, CacheLocation::Root(root.clone()))
+    // A second local instance on the same root shares it.
+    let second = Local::try_start(&f, CacheLocation::Root(root.clone()))
         .await
-        .err()
         .unwrap();
-    assert!(format!("{error:#}").contains("already owned"), "{error:#}");
-}
-
-#[tokio::test]
-async fn cache_root_option_refuses_a_generated_instance_directory() {
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let dir = tempfile::tempdir().unwrap();
-    // An exited instance's directory, which the next instance start may scavenge. Reusing it
-    // explicitly would lock it without the parent lock, so a scavenger could delete it live.
-    let parent = CacheLocation::instances_parent(dir.path());
-    let claim =
-        harnx_review::cache::instances::InstanceClaim::claim(&parent, None, Duration::from_secs(5))
-            .unwrap();
-    let exited = claim.root().to_owned();
-    drop(claim);
-    let error = Local::try_start(&f, CacheLocation::Root(exited.clone()))
-        .await
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains("--cache-root"), "{error:#}");
-    assert!(!exited.join(".owner.lock").exists());
+    second.ready().await;
+    let (status, _) = second.get(COMPARE).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cache_root_option_keeps_the_strict_ancestor_rule() {
+async fn cache_root_option_accepts_a_group_writable_ancestor() {
     use std::os::unix::fs::PermissionsExt;
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    // Owned by the user and group-writable, which only the default cache location tolerates.
     let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let error = Local::try_start(&f, CacheLocation::Root(base.path().join("cache")))
+    let local = Local::try_start(&f, CacheLocation::Root(base.path().join("cache")))
         .await
-        .err()
         .unwrap();
-    assert!(
-        format!("{error:#}").contains("group/other-writable"),
-        "{error:#}"
-    );
+    local.ready().await;
+    assert!(base.path().join("cache/.owner.lock").is_file());
 }
