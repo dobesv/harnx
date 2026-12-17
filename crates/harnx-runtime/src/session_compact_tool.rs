@@ -52,6 +52,7 @@ It's refused when the context is still small, when compacting would free little,
         history = crate::session_history::TOOL_NAME,
     );
     ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: TOOL_NAME.to_string(),
         description,

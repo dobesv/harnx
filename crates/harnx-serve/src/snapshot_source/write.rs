@@ -55,22 +55,38 @@ impl SnapshotSource {
         writer
             .raw(b"data: {\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":[")
             .await?;
-        let mut first = true;
-        if let Some(compaction) = compaction {
-            writer.json(compaction.message()).await?;
-            first = false;
-        }
-        let mut reasoning = BTreeMap::<String, usize>::new();
+        let first = match compaction {
+            Some(compaction) => {
+                writer.json(compaction.message()).await?;
+                false
+            }
+            None => true,
+        };
+        let companions = self.write_snapshot_rows(writer, features, first).await?;
+        writer.raw(b"]}").await?;
+        // The unit completes on its final frame: the last enabled companion.
+        writer
+            .end_event(false, unit_end && !features.has_companions())
+            .await?;
+        self.write_companions(writer, features, companions, unit_end)
+            .await
+    }
+
+    /// Stream every projected row, collecting what the enabled companions
+    /// need: reasoning group indexes and the tool call coalescing map.
+    async fn write_snapshot_rows(
+        &self,
+        writer: &SseWriter,
+        features: SnapshotFeatures,
+        mut first: bool,
+    ) -> Result<SnapshotCompanions> {
+        let mut companions = SnapshotCompanions::default();
         let mut reader = self.projection.reader();
         for (index, group) in self.projection.groups().iter().enumerate() {
             let group = self.projection.read_group(*group, &mut reader).await?;
             let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
             drop(group);
-            if features.history_reasoning {
-                if let Some((id, _)) = &projected.reasoning {
-                    reasoning.insert(id.clone(), index);
-                }
-            }
+            companions.collect(features, index, &projected);
             for row in projected.rows {
                 if !first {
                     writer.raw(b",").await?;
@@ -81,12 +97,32 @@ impl SnapshotSource {
         }
         reader.clear();
         self.projection.replay().cut().validate().await?;
-        writer.raw(b"]}").await?;
-        writer
-            .end_event(false, unit_end && !features.history_reasoning)
-            .await?;
+        Ok(companions)
+    }
+
+    async fn write_companions(
+        &self,
+        writer: &SseWriter,
+        features: SnapshotFeatures,
+        companions: SnapshotCompanions,
+        unit_end: bool,
+    ) -> Result<()> {
+        let SnapshotCompanions {
+            reasoning,
+            tool_coalesce,
+        } = companions;
         if features.history_reasoning {
-            self.write_reasoning(writer, reasoning, unit_end).await?;
+            self.write_reasoning(writer, reasoning, unit_end && !features.tool_coalesce)
+                .await?;
+        }
+        if features.tool_coalesce {
+            writer
+                .event(
+                    crate::transcript_snapshot::tool_coalesce_event(&tool_coalesce),
+                    false,
+                    unit_end,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -177,5 +213,32 @@ impl SnapshotSource {
             }
         }
         Ok(())
+    }
+}
+
+/// Companion data gathered while snapshot rows stream. Coalescing keys are
+/// short bounded digests, so the map grows only with the number of keyed calls.
+#[derive(Default)]
+struct SnapshotCompanions {
+    reasoning: BTreeMap<String, usize>,
+    tool_coalesce: crate::history_projection::HistoryToolCoalesce,
+}
+
+impl SnapshotCompanions {
+    fn collect(
+        &mut self,
+        features: SnapshotFeatures,
+        index: usize,
+        projected: &crate::history_projection::ProjectedMessage,
+    ) {
+        if features.history_reasoning {
+            if let Some((id, _)) = &projected.reasoning {
+                self.reasoning.insert(id.clone(), index);
+            }
+        }
+        if features.tool_coalesce {
+            self.tool_coalesce
+                .extend(projected.tool_coalesce.iter().cloned());
+        }
     }
 }

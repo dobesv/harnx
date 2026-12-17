@@ -94,6 +94,35 @@ pub type PrepareHandoffFn = dyn Fn(
 #[derive(Clone)]
 pub struct ToolEvalRenderContext {
     pub decl_map: Arc<HashMap<String, harnx_core::tool::ToolDeclaration>>,
+    /// Coalescing keys the runtime emitted on `ToolEvent::Started`, shared
+    /// with the emitter so the call's result persists exactly that key.
+    pub started_coalesce_keys: StartedCoalesceKeys,
+}
+
+/// Coalescing keys emitted on `ToolEvent::Started`, by tool call ID.
+///
+/// The runtime's Started emitter records each key it emits, and result
+/// rendering copies it onto the same call's `ToolResult`. A call that never
+/// started (refused before admission, unparsable arguments) has no entry, so
+/// its result stays unkeyed.
+#[derive(Clone, Default)]
+pub struct StartedCoalesceKeys(Arc<parking_lot::Mutex<HashMap<String, String>>>);
+
+impl StartedCoalesceKeys {
+    /// Record the key emitted for `call_id`. `None` clears any earlier entry,
+    /// so a later unkeyed call that reuses the id doesn't inherit its key.
+    pub fn record(&self, call_id: &str, key: Option<String>) {
+        let mut keys = self.0.lock();
+        match key {
+            Some(key) => keys.insert(call_id.to_string(), key),
+            None => keys.remove(call_id),
+        };
+    }
+
+    /// The key emitted for `call_id`, if its Started event carried one.
+    pub fn get(&self, call_id: &str) -> Option<String> {
+        self.0.lock().get(call_id).cloned()
+    }
 }
 
 #[derive(Clone, Copy)]

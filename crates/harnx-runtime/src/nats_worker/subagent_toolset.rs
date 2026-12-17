@@ -1550,6 +1550,7 @@ fn session_load_spec(agent: &str) -> ToolSpec {
     .with_call_template(&format!("@ {agent} load {SHORT_SESSION_ID}"))
     .with_result_template(&async_session::session_result_template(LOAD_SUMMARY_ARM))
     .with_kind(ToolProgressKind::Read)
+    .with_coalesce(harnx_toolset::CoalesceRule::new(["session_id"]))
 }
 
 fn standalone_context() -> ToolInvocationContext {
@@ -1562,6 +1563,14 @@ fn standalone_context() -> ToolInvocationContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_load_declares_session_coalesce_rule() {
+        assert_eq!(
+            session_load_spec("pkg/helper").coalesce_rule(),
+            Ok(Some(harnx_toolset::CoalesceRule::new(["session_id"])))
+        );
+    }
 
     #[test]
     fn blank_transport_scope_is_not_reinserted_as_parent_argument() {

@@ -2,7 +2,10 @@ use super::{
     groups::{message_groups, Group},
     params::{Cursor, Selector, Window},
 };
-use crate::{history_projection::HistoryReasoning, transcript_snapshot::SessionCompaction};
+use crate::{
+    history_projection::{HistoryReasoning, HistoryToolCoalesce},
+    transcript_snapshot::SessionCompaction,
+};
 use ag_ui_core::types::message::Message as AgUiMessage;
 use anyhow::{ensure, Result};
 use harnx_core::{
@@ -15,6 +18,8 @@ use serde::Serialize;
 pub(crate) struct HistoryPage {
     pub history_snapshot: Vec<AgUiMessage>,
     pub history_reasoning: HistoryReasoning,
+    /// Persisted coalesce keys for this page's tool calls, by projected call ID.
+    pub history_tool_coalesce: HistoryToolCoalesce,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<SessionCompaction>,
     pub next_cursor: Option<String>,
@@ -52,6 +57,7 @@ impl Projection {
                     to: marker.compaction_seq,
                     messages: vec![marker.message()],
                     reasoning: None,
+                    tool_coalesce: Vec::new(),
                     marker: true,
                 },
             );
@@ -85,6 +91,10 @@ impl Projection {
                 .iter()
                 .filter_map(|group| group.reasoning.clone())
                 .collect(),
+            history_tool_coalesce: groups
+                .iter()
+                .flat_map(|group| group.tool_coalesce.iter().cloned())
+                .collect(),
             compaction: groups
                 .iter()
                 .any(|group| group.marker)
@@ -105,6 +115,11 @@ impl Projection {
                     + group.reasoning.as_ref().map_or(0, |reasoning| {
                         serde_json::to_vec(reasoning).map_or(0, |bytes| bytes.len())
                     })
+                    + group
+                        .tool_coalesce
+                        .iter()
+                        .map(|(id, key)| id.len() + key.len())
+                        .sum::<usize>()
                     + std::mem::size_of::<Group>()
             })
             .sum();

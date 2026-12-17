@@ -48,6 +48,7 @@ fn round(calls: &[(&str, &str)], output: Value) -> [SessionLogEntry; 2] {
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 })
                 .collect(),
             timestamp: None,

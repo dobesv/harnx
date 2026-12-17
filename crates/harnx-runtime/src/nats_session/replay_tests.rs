@@ -89,6 +89,7 @@ fn replay_emits_messages_and_tool_events_in_order() {
                     markdown: Some("# Harnx".into()),
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },
@@ -108,6 +109,7 @@ fn replay_emits_messages_and_tool_events_in_order() {
                 markdown: None,
                 input: json!({"path": "README.md"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
             AgentEvent::Model(ModelEvent::MessageChunk {
                 blocks: vec![ContentBlock::Text("reading file".into())],
@@ -155,12 +157,14 @@ fn replay_with_declarations_renders_tool_call_and_result_templates() {
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },
         ),
     ];
     let declaration = ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: "read".into(),
         description: String::new(),
@@ -219,6 +223,7 @@ fn replay_with_kind_propagates_declared_kind() {
 
     // Declaration with Edit kind
     let declaration = ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: "edit".into(),
         description: String::new(),
@@ -453,5 +458,148 @@ fn replay_effective_entries_keeps_replacement_order_and_shared_physical_sequence
             final_event("retained reply"),
             seq_event(2),
         ],
+    );
+}
+
+fn wait_round(text: &str, ids: &[&str]) -> SessionLogEntry {
+    SessionLogEntry::ToolCalls {
+        text: text.into(),
+        thought: None,
+        calls: ids
+            .iter()
+            .map(|id| {
+                ToolCall::new(
+                    "metis_session_wait".into(),
+                    json!({"session_id": "s1", "prompt_id": "p1"}),
+                    Some((*id).into()),
+                    None,
+                )
+            })
+            .collect(),
+        timestamp: None,
+        fence_token: None,
+    }
+}
+
+fn wait_output(id: &str, coalesce_key: Option<&str>) -> ToolOutput {
+    ToolOutput {
+        user_surfaces: Vec::new(),
+        id: Some(id.into()),
+        name: "metis_session_wait".into(),
+        output: json!({"status": "pending"}),
+        markdown: None,
+        content: vec![],
+        switch_agent: None,
+        coalesce_key: coalesce_key.map(str::to_string),
+    }
+}
+
+fn replayed_started_keys(
+    entries: &[(u64, SessionLogEntry)],
+    decl_map: &HashMap<String, ToolDeclaration>,
+) -> Vec<(String, Option<String>)> {
+    let sink = Arc::new(RecordingSink::default());
+    replay_entries_to_sink_with_decls(entries, decl_map, sink.clone());
+    let events = sink.0.lock().unwrap();
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Tool(ToolEvent::Started {
+                id, coalesce_key, ..
+            }) => Some((id.clone(), coalesce_key.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Replay reads each call's key from its persisted result. The declaration
+/// in force at replay time (here a different rule) never recomputes it, and
+/// a legacy result without a key replays unkeyed.
+#[test]
+fn replay_emits_persisted_keys_and_never_recomputes() {
+    let entries = vec![
+        (1, wait_round("", &["recorded", "legacy", "no-result"])),
+        (
+            2,
+            SessionLogEntry::ToolResults {
+                handoff_selection: None,
+                results: vec![
+                    wait_output("recorded", Some("recorded-key")),
+                    wait_output("legacy", None),
+                ],
+                timestamp: None,
+            },
+        ),
+    ];
+    let declaration = ToolDeclaration {
+        coalesce: Some(harnx_core::tool::CoalesceRule::new(["session_id"])),
+        prompt: None,
+        name: "metis_session_wait".into(),
+        description: String::new(),
+        parameters: Default::default(),
+        mcp_tool_name: None,
+        mcp_server_name: None,
+        call_template: None,
+        result_template: None,
+        idempotent_hint: None,
+        read_only_hint: None,
+        kind: None,
+    };
+    let decl_map = HashMap::from([(declaration.name.clone(), declaration)]);
+
+    assert_eq!(
+        replayed_started_keys(&entries, &decl_map),
+        [
+            ("recorded".to_string(), Some("recorded-key".to_string())),
+            ("legacy".to_string(), None),
+            ("no-result".to_string(), None),
+        ]
+    );
+}
+
+/// Interrupted calls never finished, so their synthetic outputs carry no
+/// key even when the call was a keyed polling call.
+#[test]
+fn interrupted_outputs_are_unkeyed() {
+    let calls = vec![ToolCall::new(
+        "metis_session_wait".into(),
+        json!({"session_id": "s", "prompt_id": "p"}),
+        Some("call-1".into()),
+        None,
+    )];
+    let outputs = crate::config::session::interrupted_tool_outputs(&calls, Some("cancel-1"));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].coalesce_key, None);
+    assert!(serde_json::to_value(&outputs[0])
+        .unwrap()
+        .get("coalesce_key")
+        .is_none());
+}
+
+/// Providers may reuse a call ID in a later round. Each round's Started reads
+/// the key persisted for that round, not one from another round that shares
+/// the ID.
+#[test]
+fn replay_pairs_keys_with_their_own_round_when_call_ids_repeat() {
+    let results = |key: Option<&str>| SessionLogEntry::ToolResults {
+        handoff_selection: None,
+        results: vec![wait_output("reused", key)],
+        timestamp: None,
+    };
+    let entries = vec![
+        (1, wait_round("", &["reused"])),
+        (2, results(Some("first-key"))),
+        (3, wait_round("", &["reused"])),
+        (4, results(None)),
+        (5, wait_round("", &["reused"])),
+        (6, results(Some("third-key"))),
+    ];
+    assert_eq!(
+        replayed_started_keys(&entries, &HashMap::new()),
+        [
+            ("reused".to_string(), Some("first-key".to_string())),
+            ("reused".to_string(), None),
+            ("reused".to_string(), Some("third-key".to_string())),
+        ]
     );
 }

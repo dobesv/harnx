@@ -323,6 +323,12 @@ enum ModelOutputSource {
     },
 }
 
+/// Optional fields of a live `tool_summary` CUSTOM event.
+struct ToolSummary {
+    markdown: Option<String>,
+    coalesce_key: Option<String>,
+}
+
 #[derive(Default)]
 struct ModelOutputState {
     streamed_text: bool,
@@ -615,16 +621,6 @@ impl AgUiSink {
             .and_then(|session_context| session_context())
     }
 
-    fn emit_tool_summary(&self, tool_call_id: String, markdown: String) {
-        self.emit_custom(
-            "tool_summary",
-            json!({
-                "tool_call_id": tool_call_id,
-                "markdown": markdown,
-            }),
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn emit_tool_update(
         &self,
@@ -718,11 +714,20 @@ impl AgUiSink {
                 name,
                 markdown,
                 input,
+                coalesce_key,
                 ..
             } => {
                 // A tool round ends its model call without emitting Final.
                 self.take_model_output(source);
-                self.emit_tool_start(id, name, markdown, input);
+                self.emit_tool_start(
+                    id,
+                    name,
+                    ToolSummary {
+                        markdown,
+                        coalesce_key,
+                    },
+                    input,
+                );
             }
             ToolEvent::Completed {
                 id,
@@ -759,13 +764,7 @@ impl AgUiSink {
         }
     }
 
-    fn emit_tool_start(
-        &self,
-        id: String,
-        name: String,
-        markdown: Option<String>,
-        input: JsonValue,
-    ) {
+    fn emit_tool_start(&self, id: String, name: String, summary: ToolSummary, input: JsonValue) {
         self.close_text_segment();
         self.send(Event::ToolCallStart(ToolCallStartEvent {
             base: Self::base_event(),
@@ -773,7 +772,7 @@ impl AgUiSink {
             tool_call_name: name,
             parent_message_id: Some(self.message_id.clone()),
         }));
-        self.emit_optional_tool_summary(&id, markdown);
+        self.emit_optional_tool_summary(&id, summary);
         self.send(Event::ToolCallArgs(ToolCallArgsEvent {
             base: Self::base_event(),
             tool_call_id: Self::tool_call_id(id),
@@ -781,10 +780,21 @@ impl AgUiSink {
         }));
     }
 
-    fn emit_optional_tool_summary(&self, id: &str, markdown: Option<String>) {
-        if let Some(markdown) = markdown {
-            self.emit_tool_summary(id.to_owned(), markdown);
+    /// `tool_summary` carries the call template's markdown and the call's
+    /// coalesce key; either may be absent. Without both, nothing is sent, so
+    /// calls with neither keep the traffic they had before keys existed.
+    fn emit_optional_tool_summary(&self, id: &str, summary: ToolSummary) {
+        if summary.markdown.is_none() && summary.coalesce_key.is_none() {
+            return;
         }
+        let mut value = json!({ "tool_call_id": id });
+        if let Some(markdown) = summary.markdown {
+            value["markdown"] = json!(markdown);
+        }
+        if let Some(coalesce_key) = summary.coalesce_key {
+            value["coalesce_key"] = json!(coalesce_key);
+        }
+        self.emit_custom("tool_summary", value);
     }
 
     fn content_text(blocks: &[ContentBlock]) -> String {

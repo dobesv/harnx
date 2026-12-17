@@ -34,6 +34,7 @@ fn result(seq: u64, request_seq: Option<u64>) -> (u64, SessionLogEntry) {
             markdown: None,
             content: vec![],
             switch_agent: None,
+            coalesce_key: None,
         }],
         handoff_selection: None,
         timestamp: None,

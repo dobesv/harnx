@@ -112,6 +112,7 @@ fn read_round(id: &str, repeat: usize) -> [SessionLogEntry; 2] {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         },

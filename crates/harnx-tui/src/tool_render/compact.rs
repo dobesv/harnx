@@ -1,7 +1,7 @@
 //! Keep session-wait labels inline with their status, kind and timer.
 
 use super::{tool_kind_icon, tool_status_icon, tool_status_label, RenderToolCallArgs};
-use crate::markdown_render::{render_markdown, MarkdownBlockData, RenderedEntry};
+use crate::markdown_render::{render_markdown, RenderedEntry};
 use crate::types::ToolCallBody;
 use harnx_core::event::ToolKind;
 use ratatui::style::{Color, Style};
@@ -18,9 +18,12 @@ fn render_without_header(args: &RenderToolCallArgs<'_>, style: Style) -> Option<
         || !args.locations.is_empty()
         || args.is_running
         || args.timer.is_some();
-    match args.body {
-        Some(ToolCallBody::Markdown(markdown)) if !has_metadata => {
+    match (args.body, args.fold_marker) {
+        (Some(ToolCallBody::Markdown(markdown)), None) if !has_metadata => {
             Some(render_markdown(markdown, style, args.width, args.theme))
+        }
+        (Some(ToolCallBody::Markdown(markdown)), Some(marker)) if !has_metadata => {
+            label::render_label_with_marker(args, markdown, marker, style)
         }
         _ => None,
     }
@@ -36,27 +39,19 @@ fn render_inline(args: &RenderToolCallArgs<'_>, style: Style) -> Option<Rendered
     let Some(ToolCallBody::Markdown(markdown)) = args.body else {
         return None;
     };
-    if markdown.contains(['\r', '\n']) {
-        return None;
-    }
     let mut line = status_prefix(args, style);
-    let timer = Span::styled(args.timer.unwrap_or_default().to_string(), style);
-    let available = usize::from(args.width).checked_sub(line.width() + timer.width())?;
-    if available == 0 {
-        return None;
-    }
-    let mut entry = render_markdown(markdown, style, available.try_into().ok()?, args.theme);
-    let [MarkdownBlockData::Paragraph { lines, height: 1 }] = entry.blocks.as_mut_slice() else {
-        return None;
-    };
-    let [body] = lines.as_mut_slice() else {
-        return None;
-    };
-    line.spans.append(&mut body.spans);
-    line.spans.push(timer);
-    let mut rendered = RenderedEntry::from_lines(vec![line], args.width);
-    rendered.links = entry.links;
-    Some(rendered)
+    let trailing: Vec<Span<'static>> = std::iter::once(Span::styled(
+        args.timer.unwrap_or_default().to_string(),
+        style,
+    ))
+    .chain(args.fold_marker.map(super::fold_marker_span))
+    .collect();
+    let trailing_width: usize = trailing.iter().map(Span::width).sum();
+    let available = usize::from(args.width).checked_sub(line.width() + trailing_width)?;
+    let (body, links) = label::single_line_label(args, markdown, available, style)?;
+    line.spans.extend(body.spans);
+    line.spans.extend(trailing);
+    Some(label::entry_from_line(line, links, args.width))
 }
 
 fn status_prefix(args: &RenderToolCallArgs<'_>, style: Style) -> Line<'static> {
@@ -89,6 +84,8 @@ fn is_wait_label(args: &RenderToolCallArgs<'_>) -> bool {
         && markdown.starts_with("@ ")
         && markdown.contains("] wait ")
 }
+
+mod label;
 
 #[cfg(test)]
 mod tests;

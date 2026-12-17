@@ -41,6 +41,7 @@ fn tool_results(surfaces: Vec<Value>) -> SessionLogEntry {
             content: Vec::new(),
             user_surfaces: surfaces,
             switch_agent: None,
+            coalesce_key: None,
         }],
         handoff_selection: None,
         timestamp: None,

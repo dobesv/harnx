@@ -37,6 +37,7 @@ fn completed_child(invocation: &str) -> SessionLogEntry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
     }
 }

@@ -92,6 +92,8 @@ pub(crate) struct RenderToolCallArgs<'a> {
     pub is_running: bool,
     pub spinner_index: usize,
     pub timer: Option<&'a str>,
+    /// ` ×N` marker for a folded run of N same-key calls (see `tool_fold`).
+    pub fold_marker: Option<&'a str>,
     pub width: u16,
     pub theme: Option<&'a Theme>,
 }
@@ -154,7 +156,11 @@ pub(crate) fn render_tool_call(args: RenderToolCallArgs<'_>) -> RenderedEntry {
         suffix_text = format_locations(args.locations);
     }
 
-    let timer_width = args.timer.map_or(0, UnicodeWidthStr::width);
+    let trailing = trailing_spans(&args);
+    let timer_width = trailing
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum::<usize>();
     if !suffix_text.is_empty() {
         let prefix_width = spans
             .iter()
@@ -167,14 +173,7 @@ pub(crate) fn render_tool_call(args: RenderToolCallArgs<'_>) -> RenderedEntry {
         }
     }
 
-    if let Some(t) = args.timer {
-        spans.push(Span::styled(
-            t.to_string(),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::DIM),
-        ));
-    }
+    spans.extend(trailing);
 
     let header_line = Line::from(spans);
 
@@ -201,6 +200,23 @@ pub(crate) fn render_tool_call(args: RenderToolCallArgs<'_>) -> RenderedEntry {
         }
         None => RenderedEntry::from_lines(vec![header_line], args.width),
     }
+}
+
+/// Header spans after the title: the timer, then a folded run's ` ×N`.
+fn trailing_spans(args: &RenderToolCallArgs<'_>) -> Vec<Span<'static>> {
+    let timer_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::DIM);
+    let timer = args.timer.map(|t| Span::styled(t.to_string(), timer_style));
+    timer
+        .into_iter()
+        .chain(args.fold_marker.map(fold_marker_span))
+        .collect()
+}
+
+/// Style the ` ×N` count of a folded tool-call run.
+pub(crate) fn fold_marker_span(marker: &str) -> Span<'static> {
+    Span::styled(marker.to_string(), Style::default().fg(Color::Magenta))
 }
 
 /// Payload for live tool updates dispatched to transcript items.
@@ -265,8 +281,7 @@ pub(crate) fn apply_tool_event_update(
         return;
     }
 
-    // Synthesize fallback row when Started was missing.
-    // Use generic "tool" for tool_name so title is not rendered twice (P-DUPTITLE).
+    // No Started row: synthesize one. tool_name "tool" avoids a duplicate title (P-DUPTITLE).
     transcript.push(TranscriptItem::ToolCall {
         tool_name: "tool".to_string(),
         body: update.markdown.map(crate::types::ToolCallBody::Markdown),
@@ -284,6 +299,7 @@ pub(crate) fn apply_tool_event_update(
         kind: update.kind,
         locations: update.locations.unwrap_or_default(),
         usage: update.usage,
+        coalesce_key: None,
     });
     refresh_tool_call_links(transcript, transcript.len() - 1);
 }

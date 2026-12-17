@@ -246,6 +246,7 @@ async fn history_research_config(
             content: Vec::new(),
             user_surfaces: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     })

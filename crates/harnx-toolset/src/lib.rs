@@ -45,6 +45,8 @@ pub enum CancellationGuarantee {
 
 mod cancellation;
 pub use cancellation::*;
+mod coalesce;
+pub use coalesce::*;
 mod progress;
 pub use progress::*;
 mod partial_result;
@@ -174,6 +176,29 @@ impl ToolSpec {
             Value::String(kind.to_string()),
         );
         self
+    }
+
+    /// Declare which arguments identify repeated calls of this tool, so
+    /// clients fold consecutive calls with the same key into one row. Stored
+    /// under [`COALESCE_META_KEY`]; see [`CoalesceRule`].
+    #[must_use]
+    pub fn with_coalesce(mut self, rule: CoalesceRule) -> Self {
+        self.meta.get_or_insert_with(serde_json::Map::new).insert(
+            COALESCE_META_KEY.to_string(),
+            serde_json::to_value(rule).unwrap_or(Value::Null),
+        );
+        self
+    }
+
+    /// The rule declared under [`COALESCE_META_KEY`]. `Ok(None)` when absent;
+    /// `Err` with a reason when the value is malformed (the tool then doesn't
+    /// coalesce).
+    pub fn coalesce_rule(&self) -> Result<Option<CoalesceRule>, String> {
+        self.meta
+            .as_ref()
+            .and_then(|meta| meta.get(COALESCE_META_KEY))
+            .map(parse_coalesce_rule)
+            .transpose()
     }
 
     /// Declare that this tool's waits end early when a new message arrives
@@ -1327,6 +1352,82 @@ mod tests {
         // Check it deserializes back
         let back: ToolSpec = serde_json::from_value(json).expect("deserialize spec");
         assert_eq!(back.kind(), Some(ToolProgressKind::Read));
+    }
+
+    #[test]
+    fn coalesce_rule_round_trips_through_meta() {
+        let rule = CoalesceRule::new(["session_id", "prompt_id"]).with_group("waits");
+        let spec = tool_spec()
+            .with_call_template("call")
+            .with_coalesce(rule.clone());
+
+        let json = serde_json::to_value(&spec).expect("serialize spec");
+        assert_eq!(
+            json["meta"]["harnx:coalesce"],
+            json!({"key_args": ["session_id", "prompt_id"], "group": "waits"})
+        );
+        assert_eq!(json["meta"]["call_template"], json!("call"));
+        let back: ToolSpec = serde_json::from_value(json).expect("deserialize spec");
+        assert_eq!(back.coalesce_rule(), Ok(Some(rule)));
+    }
+
+    #[test]
+    fn coalesce_rule_group_is_optional_and_empty_key_args_are_valid() {
+        let spec = tool_spec().with_coalesce(CoalesceRule::new(Vec::<String>::new()));
+        assert_eq!(
+            spec.meta.as_ref().unwrap()["harnx:coalesce"],
+            json!({"key_args": []})
+        );
+        assert_eq!(
+            spec.coalesce_rule(),
+            Ok(Some(CoalesceRule::new(Vec::<String>::new())))
+        );
+        assert_eq!(tool_spec().coalesce_rule(), Ok(None));
+    }
+
+    #[test]
+    fn malformed_coalesce_rules_are_rejected() {
+        for bad in [
+            json!("session_id"),
+            json!(["session_id"]),
+            json!({}),
+            json!({"group": "g"}),
+            json!({"key_args": "session_id"}),
+            json!({"key_args": ["a", 1]}),
+            json!({"key_args": null}),
+            json!({"key_args": ["a"], "extra": true}),
+            json!({"key_args": ["a"], "group": 3}),
+            json!({"key_args": ["a", "__harnx_tool_call_id"]}),
+            json!({"key_args": [""]}),
+            json!({"key_args": ["a", "  "]}),
+            json!({"key_args": ["a"], "group": ""}),
+            json!({"key_args": ["a"], "group": " "}),
+        ] {
+            let mut spec = tool_spec();
+            spec.meta = json!({ "harnx:coalesce": bad }).as_object().cloned();
+            assert!(spec.coalesce_rule().is_err(), "accepted {bad}");
+        }
+    }
+
+    /// Rule errors reach a WARN log, so they never echo what an untrusted
+    /// server sent: not a field name, not a value.
+    #[test]
+    fn coalesce_rule_errors_never_echo_server_values() {
+        for (bad, secret) in [
+            (
+                json!({"key_args": ["a"], "secret-field": 1}),
+                "secret-field",
+            ),
+            (json!({"key_args": ["a"], "group": 7531}), "7531"),
+            (json!({"key_args": ["a"], "group": true}), "true"),
+            (json!({"key_args": [8642]}), "8642"),
+            (json!({"key_args": "secret-arg"}), "secret-arg"),
+        ] {
+            let mut spec = tool_spec();
+            spec.meta = json!({ "harnx:coalesce": bad }).as_object().cloned();
+            let error = spec.coalesce_rule().unwrap_err();
+            assert!(!error.contains(secret), "{error} echoes {secret}");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::history_projection::HistoryToolCoalesce;
 use crate::session_actor::{SessionCapabilities, SessionInfo, SessionState};
 
 const FIRST_SUMMARY: &str =
@@ -34,6 +35,7 @@ fn info(snapshot: HistorySnapshot) -> SessionInfo {
         worker_active: false,
         history_snapshot: snapshot.messages,
         history_reasoning: snapshot.reasoning,
+        history_tool_coalesce: snapshot.tool_coalesce,
         compaction: snapshot.compaction,
         history_warnings: Vec::new(),
         capabilities: SessionCapabilities {
@@ -344,4 +346,146 @@ fn empty_archive_metadata_preserves_reversed_bounds() {
     let actual = HistorySnapshot::from_entries(&entries, &Session::default(), false).unwrap();
     let metadata = actual.compaction.unwrap();
     assert_eq!((metadata.from_seq, metadata.to_seq), (1, 0));
+}
+
+const FEATURE_SETS: [SnapshotFeatures; 4] = [
+    SnapshotFeatures {
+        history_reasoning: false,
+        tool_coalesce: false,
+    },
+    SnapshotFeatures::WITH_HISTORY_REASONING,
+    SnapshotFeatures::WITH_TOOL_COALESCE,
+    SnapshotFeatures::ALL,
+];
+
+fn log_entry(value: Value) -> SessionLogEntry {
+    serde_json::from_value(value).unwrap()
+}
+
+/// Two waits keyed alike, an unkeyed read and a round whose call has no
+/// stored ID (its projected AG-UI ID is synthesized from the message).
+pub(crate) fn keyed_tool_entries() -> Vec<(u64, SessionLogEntry)> {
+    [
+        json!({"type":"message","id":"prompt","role":"user","content":"wait for the child"}),
+        json!({"type":"tool_calls","text":"<think>\nchild is busy\n</think>\nwaiting","calls":[
+            {"name":"metis_session_wait","arguments":{"session_id":"s","prompt_id":"p"},"id":"wait-1"},
+            {"name":"read","arguments":{"path":"a"},"id":"read-1"}]}),
+        json!({"type":"tool_results","results":[
+            {"name":"metis_session_wait","id":"wait-1","output":"pending","coalesce_key":"key-a"},
+            {"name":"read","id":"read-1","output":"text"}]}),
+        json!({"type":"tool_calls","text":"","calls":[
+            {"name":"metis_session_wait","arguments":{"session_id":"s","prompt_id":"p"}}]}),
+        json!({"type":"tool_results","results":[
+            {"name":"metis_session_wait","output":"done","coalesce_key":"key-a"}]}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, value)| (index as u64 + 1, log_entry(value)))
+    .collect()
+}
+
+fn tool_call_ids(rows: &[Value]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| row["toolCalls"].as_array())
+        .flatten()
+        .map(|call| call["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn snapshot_features_parse_each_token_independently() {
+    let parse = |values: &[&str]| {
+        let mut headers = http::HeaderMap::new();
+        for value in values {
+            headers.append("x-harnx-snapshot-features", value.parse().unwrap());
+        }
+        let features = SnapshotFeatures::from_headers(&headers);
+        (features.history_reasoning, features.tool_coalesce)
+    };
+    assert_eq!(parse(&[]), (false, false));
+    assert_eq!(parse(&["tool-coalesce"]), (false, true));
+    assert_eq!(parse(&["history-reasoning"]), (true, false));
+    assert_eq!(parse(&[" tool-coalesce , history-reasoning"]), (true, true));
+    assert_eq!(parse(&["history-reasoning", "tool-coalesce"]), (true, true));
+    assert_eq!(parse(&["tool-coalescing,coalesce"]), (false, false));
+}
+
+#[test]
+fn history_tool_coalesce_is_keyed_by_projected_tool_call_ids() {
+    let snapshot =
+        HistorySnapshot::from_entries(&keyed_tool_entries(), &Session::default(), false).unwrap();
+    let ids = tool_call_ids(&message_rows(&snapshot));
+    assert_eq!(ids.len(), 3);
+    assert_eq!(&ids[..2], ["wait-1", "read-1"]);
+    assert!(ids[2].ends_with("-tool-0"), "synthesized ID: {}", ids[2]);
+    let expected: HistoryToolCoalesce = [
+        ("wait-1".to_owned(), "key-a".to_owned()),
+        (ids[2].clone(), "key-a".to_owned()),
+    ]
+    .into();
+    assert_eq!(snapshot.tool_coalesce, expected);
+
+    let result = crate::ag_ui_rpc::session_get_result(&info(snapshot), "nats");
+    assert_eq!(result["history_tool_coalesce"], json!(expected));
+    assert_eq!(
+        tool_call_ids(result["history_snapshot"].as_array().unwrap()),
+        ids
+    );
+}
+
+#[test]
+fn history_tool_coalesce_omits_pending_calls_and_is_empty_without_keys() {
+    // The second round has no result yet: no history key until it settles.
+    let entries = keyed_tool_entries()[..4].to_vec();
+    let active = HistorySnapshot::from_entries(&entries, &Session::default(), true).unwrap();
+    assert_eq!(
+        active.tool_coalesce,
+        [("wait-1".to_owned(), "key-a".to_owned())].into()
+    );
+    let result = crate::ag_ui_rpc::session_get_result(&info(snapshot(23)), "nats");
+    assert_eq!(result["history_tool_coalesce"], json!({}));
+}
+
+#[test]
+fn companions_follow_snapshot_in_negotiated_order_and_match_live_expansion() {
+    let keyed =
+        HistorySnapshot::from_entries(&keyed_tool_entries(), &Session::default(), false).unwrap();
+    for snapshot in [keyed, HistorySnapshot::default()] {
+        for features in FEATURE_SETS {
+            let expected = snapshot.clone().events_for(features);
+            let names: Vec<_> = expected
+                .iter()
+                .map(|event| {
+                    let value = serde_json::to_value(event).unwrap();
+                    value["name"]
+                        .as_str()
+                        .or_else(|| value["type"].as_str())
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            let mut wanted = vec!["session_compaction", "MESSAGES_SNAPSHOT"];
+            if features.history_reasoning {
+                wanted.push("history_reasoning");
+            }
+            if features.tool_coalesce {
+                wanted.push("history_tool_coalesce");
+            }
+            assert_eq!(names, wanted);
+            if features.tool_coalesce {
+                let Event::Custom(companion) = expected.last().unwrap() else {
+                    panic!("companion is CUSTOM")
+                };
+                // An empty map still replaces the client's history layer.
+                assert_eq!(companion.value, json!(snapshot.tool_coalesce));
+            }
+            let live = snapshot
+                .clone()
+                .live_events()
+                .into_iter()
+                .flat_map(|event| features.expand_live_event(event))
+                .collect::<Vec<_>>();
+            assert_eq!(live, expected);
+        }
+    }
 }

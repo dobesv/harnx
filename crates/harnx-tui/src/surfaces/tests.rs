@@ -107,6 +107,7 @@ async fn durable_entries_hydrate_resolution_for_history_rebuild() {
             content: Vec::new(),
             user_surfaces: vec![envelope("deploy-1")],
             switch_agent: None,
+            coalesce_key: None,
         }],
         handoff_selection: None,
         timestamp: None,

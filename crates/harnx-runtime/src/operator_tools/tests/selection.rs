@@ -94,6 +94,7 @@ fn inner_declarations_intersect_discovered_and_drop_control_tools() {
     ]
     .iter()
     .map(|name| ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: (*name).to_string(),
         description: String::new(),
@@ -135,6 +136,7 @@ fn inner_declarations_intersect_discovered_and_drop_control_tools() {
 #[test]
 fn operator_inner_declarations_include_selected_in_process_tools() {
     let nats_declaration = |name: &str, description: &str| ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: name.to_string(),
         description: description.to_string(),

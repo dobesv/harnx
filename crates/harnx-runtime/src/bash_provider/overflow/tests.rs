@@ -351,6 +351,7 @@ mod strict_provider_regressions {
         let declarations: Vec<ToolDeclaration> = ["side_effect", "slow"]
             .into_iter()
             .map(|name| ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: name.to_string(),
                 description: format!("Call {name}."),

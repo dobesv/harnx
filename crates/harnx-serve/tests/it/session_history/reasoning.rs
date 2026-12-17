@@ -119,38 +119,6 @@ async fn sse_history_reasoning_companion_requires_opt_in_and_follows_snapshot() 
     Ok(())
 }
 
-async fn attach(f: &Fixture, features: Option<&str>) -> Result<Vec<Value>> {
-    let mut request = f
-        .http
-        .client
-        .post(format!(
-            "{}/v1/agents/allowed/sessions/history",
-            f.http.base
-        ))
-        .header("x-user", "alice")
-        .header("accept", "text/event-stream")
-        .json(&json!({"messages":[]}));
-    if let Some(features) = features {
-        request = request.header("x-harnx-snapshot-features", features);
-    }
-    let response = request.send().await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    response
-        .text()
-        .await?
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
-}
-
-fn snapshot_index(events: &[Value]) -> usize {
-    events
-        .iter()
-        .position(|event| event["type"] == "MESSAGES_SNAPSHOT")
-        .unwrap()
-}
-
 fn assert_companion_sequence(events: &[Value]) {
     let index = snapshot_index(events);
     let rows = events[index]["messages"].as_array().unwrap();

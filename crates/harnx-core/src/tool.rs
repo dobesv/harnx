@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
+pub use crate::coalesce::{coalesce_key, CoalesceRule};
 use crate::execution_context::ExecutionContextObservation;
 use crate::message::MessageContentPart;
 use async_trait::async_trait;
@@ -75,6 +76,12 @@ pub struct ToolResult {
     pub user_surfaces: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_agent: Option<SwitchAgentData>,
+    /// The coalescing key the runtime emitted on this call's
+    /// `ToolEvent::Started`, if any. Set only for calls that started; refused,
+    /// unparsable and interrupted calls stay `None`. Persisted so replay and
+    /// history read it instead of recomputing from current declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_key: Option<String>,
     /// Private execution observation removed from protocol result metadata
     /// before hooks, rendering, model input, or transcript persistence.
     #[serde(skip)]
@@ -116,6 +123,7 @@ impl ToolResult {
             content: Vec::new(),
             user_surfaces: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
             execution_context: None,
             agent_compact: None,
         }
@@ -511,6 +519,10 @@ pub struct ToolDeclaration {
     /// Presentation-only, not authorization evidence.
     #[serde(skip, default)]
     pub kind: Option<crate::event::ToolKind>,
+    /// Display-folding rule from the tool's `harnx:coalesce` metadata. Runtime
+    /// metadata only: never serialized to the model or persisted.
+    #[serde(skip, default)]
+    pub coalesce: Option<CoalesceRule>,
 }
 
 /// Map a shebang interpreter name to a Markdown code-fence language label.
@@ -841,6 +853,26 @@ pub fn extract_user_display_text(result: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Results without a key serialize as before keys existed, and results
+    /// written before then deserialize unkeyed.
+    #[test]
+    fn tool_result_coalesce_key_is_optional_on_the_wire() {
+        let mut result = ToolResult::new(
+            ToolCall::new("wait".into(), json!({}), Some("c1".into()), None),
+            json!({"ok": true}),
+        );
+        let unkeyed = serde_json::to_value(&result).unwrap();
+        assert!(unkeyed.get("coalesce_key").is_none(), "{unkeyed}");
+        let back: ToolResult = serde_json::from_value(unkeyed).unwrap();
+        assert_eq!(back, result);
+
+        result.coalesce_key = Some("k".into());
+        let keyed = serde_json::to_value(&result).unwrap();
+        assert_eq!(keyed["coalesce_key"], "k");
+        let back: ToolResult = serde_json::from_value(keyed).unwrap();
+        assert_eq!(back, result);
+    }
 
     #[test]
     fn validate_url_accepts_https_and_loopback_http_only() {

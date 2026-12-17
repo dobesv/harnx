@@ -163,6 +163,10 @@ with [durable `SessionLogEntry` variants](sessions.md#session-log-entries-and-tr
 New `TranscriptItem::ToolCall` fields (`start_anchor`, `final_elapsed_ms`, `id`) support tool-call
 timer display and completion correlation. These are TUI-local; no protocol change.
 
+`coalesce_key` on `ToolCall` and `tool_call_id` on result, failure and sub-agent rows drive
+render-time folding of same-key tool-call runs; see
+[TUI tool-call run folding](tui.md#tui-tool-call-run-folding).
+
 ### Runtime notes: id-based identity, content-based display
 
 Runtime notes are user-role rows the runtime injects (timing notices, replayed

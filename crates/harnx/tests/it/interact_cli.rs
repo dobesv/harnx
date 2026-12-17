@@ -148,6 +148,7 @@ impl Fixture {
                     content: Vec::new(),
                     user_surfaces: vec![payload],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 handoff_selection: None,
                 timestamp: None,

@@ -77,6 +77,7 @@ async fn append_bash_round(
         content: vec![],
         user_surfaces: vec![],
         switch_agent: None,
+        coalesce_key: None,
     };
     let entries = [
         SessionLogEntry::ToolCalls {

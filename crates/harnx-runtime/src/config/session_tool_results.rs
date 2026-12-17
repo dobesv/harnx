@@ -146,18 +146,7 @@ fn externalize_results(
 }
 
 fn tool_outputs(results: &[ToolResult]) -> Vec<ToolOutput> {
-    results
-        .iter()
-        .map(|result| ToolOutput {
-            id: result.call.id.clone(),
-            name: result.call.name.clone(),
-            output: result.output.clone(),
-            markdown: result.markdown.clone(),
-            content: result.content.clone(),
-            user_surfaces: result.user_surfaces.clone(),
-            switch_agent: result.switch_agent.clone(),
-        })
-        .collect()
+    results.iter().map(ToolOutput::from).collect()
 }
 
 fn accept_tool_result_replacements(
@@ -192,6 +181,9 @@ fn accept_tool_result_replacements(
             // and frontends read the surface envelopes from them (T5.1).
             slot.user_surfaces = replacement.user_surfaces;
             slot.switch_agent = replacement.switch_agent;
+            // The key the call's Started event carried; replay reads it
+            // from the durable row.
+            slot.coalesce_key = replacement.coalesce_key;
         }
     }
     accepted_observations

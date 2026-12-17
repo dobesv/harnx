@@ -187,6 +187,7 @@ pub(super) fn request_data(
         temperature: None,
         top_p: None,
         functions: Some(vec![harnx_core::tool::ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: spec.name.clone(),
             description: spec.description.clone(),

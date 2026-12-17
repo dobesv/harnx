@@ -22,6 +22,7 @@ export const NAVIGATION_CONTROL_EVENTS = [
   'session_handoff',
   'message_attachments',
   'history_reasoning',
+  'history_tool_coalesce',
   'session_compaction',
   'session_compacting_started',
   'session_compacting_completed',
@@ -66,6 +67,10 @@ export interface HarnxCustomEventCallbacks {
   onMessageAttachments?: (messageId: string, attachments: MessageAttachmentMeta[]) => void;
   /** Called when a history_reasoning CUSTOM event is received. */
   onHistoryReasoning?: (reasoning: HistoryReasoningMap) => void;
+  /** Called when a tool_summary carries a non-empty coalesce_key. */
+  onToolCoalesceKey?: (toolCallId: string, key: string) => void;
+  /** Called when a history_tool_coalesce CUSTOM event is received. */
+  onHistoryToolCoalesce?: (keys: Map<string, string>) => void;
   /** Called when session_compacting_started is received. */
   onCompactingStarted?: (compactionId?: string) => void;
   /** Called when session_compacting_completed is received. */
@@ -309,6 +314,27 @@ export function parseA2uiSurface(value: unknown): A2uiSurfaceEvent | undefined {
   return result;
 }
 
+/**
+ * Parse a `history_tool_coalesce` value: a JSON object from tool call ID to
+ * coalesce key. Entries with blank IDs or non-string or empty keys are
+ * dropped; a non-object value is rejected.
+ */
+export function parseHistoryToolCoalesce(value: unknown): Map<string, string> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const parsed = new Map<string, string>();
+  for (const [callId, key] of Object.entries(value as Record<string, unknown>)) {
+    // Like fold_runs in crates/harnx-core/src/coalesce.rs, only an empty key
+    // means unkeyed; keys are opaque and compared exactly.
+    if (callId.trim().length === 0 || typeof key !== 'string' || key.length === 0) {
+      continue;
+    }
+    parsed.set(callId, key);
+  }
+  return parsed;
+}
+
 export function parseHistoryReasoning(value: unknown): HistoryReasoningMap | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return undefined;
@@ -340,8 +366,15 @@ const handlers: Record<string, CustomEventHandler> = {
   },
   tool_summary: (callbacks, value) => {
     const id = stringField(value, 'tool_call_id');
+    if (id === undefined) return;
+    // A key-only summary sets the coalesce key without touching the stored
+    // markdown summary.
     const summary = stringField(value, 'markdown');
-    if (id !== undefined && summary !== undefined) callbacks.onToolSummary(id, summary);
+    if (summary !== undefined) callbacks.onToolSummary(id, summary);
+    const coalesceKey = stringField(value, 'coalesce_key');
+    if (coalesceKey !== undefined && coalesceKey.length > 0) {
+      callbacks.onToolCoalesceKey?.(id, coalesceKey);
+    }
   },
   session_title_updated: (callbacks, value) => {
     const title = stringField(value, 'title');
@@ -384,6 +417,12 @@ const handlers: Record<string, CustomEventHandler> = {
     const parsed = parseHistoryReasoning(value);
     if (parsed !== undefined) {
       callbacks.onHistoryReasoning?.(parsed);
+    }
+  },
+  history_tool_coalesce: (callbacks, value) => {
+    const parsed = parseHistoryToolCoalesce(value);
+    if (parsed !== undefined) {
+      callbacks.onHistoryToolCoalesce?.(parsed);
     }
   },
   session_compacting_started: (callbacks, value) => {

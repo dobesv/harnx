@@ -402,6 +402,7 @@ fn terminal_archive_json_matches_documented_wire_contract() {
                 {"role":"assistant","id":"ac5ec19d-b65e-5eca-92af-74349ef65e1f","content":"Tool calls and results are separate log entries."}
             ],
             "history_reasoning": {},
+            "history_tool_coalesce": {},
             "next_cursor":null, "prev_cursor":null, "earlier_compaction":null
         })
     );

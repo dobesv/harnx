@@ -303,5 +303,9 @@ pub(super) fn tool_output_from_reply(
         content: Vec::new(),
         user_surfaces: Vec::new(),
         switch_agent: None,
+        // The journal records no coalesce key and this process never emitted
+        // the call's Started, so the saved row stays unkeyed (see
+        // docs/development/tool-servers.md).
+        coalesce_key: None,
     }
 }

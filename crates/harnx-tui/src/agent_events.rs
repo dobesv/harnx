@@ -2,8 +2,7 @@
 
 use crate::strip_ansi;
 use crate::tool_transcript::{
-    blocked_tool_to_transcript_items, tool_completed_to_transcript_items,
-    tool_started_to_transcript_items,
+    blocked_tool_to_transcript_items, owned_tool_result_items, tool_started_to_transcript_items,
 };
 use crate::types::{TranscriptItem, Tui};
 use crossterm::ExecutableCommand;
@@ -300,11 +299,14 @@ impl Tui {
                 ..
             } => {
                 crate::tool_render::complete_tool_call(&mut self.app.transcript, &id);
-                tool_completed_to_transcript_items(&output, markdown.as_deref())
+                owned_tool_result_items(&output, markdown.as_deref(), Some(&id))
             }
             ToolEvent::Failed { id, error } => {
                 crate::tool_render::fail_tool_call(&mut self.app.transcript, &id);
-                vec![TranscriptItem::ErrorText(format!("tool failed: {error}"))]
+                vec![TranscriptItem::ToolFailure {
+                    text: format!("tool failed: {error}"),
+                    tool_call_id: Some(id),
+                }]
             }
             ToolEvent::Update {
                 id,
@@ -620,6 +622,7 @@ mod tests {
                 markdown: Some("Prompt [Session Docs](https://session.example.com)".into()),
                 input: serde_json::json!({"message": "test"}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         ))
         .await

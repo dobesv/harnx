@@ -11,6 +11,7 @@ import { HttpAgent } from '@ag-ui/client';
 import type { AgentStateMutation, AgentSubscriber, Message } from '@ag-ui/client';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
 import { UsageContext, type UsageData } from './UsageContext';
+import { EMPTY_TOOL_COALESCE_KEYS, withHistoryCoalesce, withLiveCoalesceKey, type ToolCoalesceKeys } from './toolCoalescing';
 import { uploadAttachment } from './api';
 import { RuntimeSessionSubscriber } from './RuntimeSessionSubscriber';
 import { handleHarnxCustomEvent, NAVIGATION_CONTROL_EVENTS, parseHistoryReasoning, type HistoryReasoningMap, type MessageAttachmentMeta, type CompactionOutcome, type PendingInteraction } from './harnxCustomEvents';
@@ -180,6 +181,13 @@ export interface HarnxHttpAgentOptions {
   onSessionCompaction?: (compaction: CompactionMetadata | null) => void;
   onToolUpdate?: (patch: import('./toolUpdates').ToolCallUpdatePatch) => void;
   onHistoryReasoning?: (reasoning: HistoryReasoningMap) => void;
+  /** A live tool_summary carried a coalesce key for this call. */
+  onToolCoalesceKey?: (toolCallId: string, key: string) => void;
+  /**
+   * A history_tool_coalesce companion arrived. `resultIds` holds the call IDs
+   * with a tool result in the snapshot it belongs to (design D6 precedence).
+   */
+  onHistoryToolCoalesce?: (keys: Map<string, string>, resultIds: Set<string>) => void;
   onRunTerminal?: () => void;
   onTurnInterrupted?: () => void;
   isForeground?: boolean;
@@ -217,6 +225,18 @@ function isTransportFailure(error: unknown, message: string): boolean {
 
 const SNAPSHOT_REASONING_FLUSH_MS = 50;
 
+function snapshotToolResultIds(messages: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(messages)) return ids;
+  for (const message of messages) {
+    if (message && typeof message === 'object' && message.role === 'tool') {
+      const id = (message as { toolCallId?: unknown }).toolCallId;
+      if (typeof id === 'string' && id) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 // eslint-disable-next-line react-refresh/only-export-components
 export class HarnxHttpAgent extends HttpAgent {
   private readonly onStatus: (text: string | null) => void;
@@ -235,6 +255,11 @@ export class HarnxHttpAgent extends HttpAgent {
   private readonly onSessionCompaction?: (compaction: CompactionMetadata | null) => void;
   private readonly onToolUpdate?: (patch: import('./toolUpdates').ToolCallUpdatePatch) => void;
   private readonly onHistoryReasoning?: (reasoning: HistoryReasoningMap) => void;
+  private readonly onToolCoalesceKey?: (toolCallId: string, key: string) => void;
+  private readonly onHistoryToolCoalesceCb?: (keys: Map<string, string>, resultIds: Set<string>) => void;
+  // Call IDs with a tool result in the latest MESSAGES_SNAPSHOT. The
+  // history_tool_coalesce companion that follows the snapshot applies them.
+  private snapshotResultIds = new Set<string>();
   private readonly onRunTerminalCb?: () => void;
   private readonly onTurnInterruptedCb?: () => void;
   private readonly isForeground: boolean;
@@ -247,7 +272,7 @@ export class HarnxHttpAgent extends HttpAgent {
       ...(isSameOriginUrl(options.url)
         ? {
             headers: {
-              'x-harnx-snapshot-features': 'history-reasoning',
+              'x-harnx-snapshot-features': 'history-reasoning, tool-coalesce',
             },
           }
         : {}),
@@ -268,6 +293,8 @@ export class HarnxHttpAgent extends HttpAgent {
     this.onSessionCompaction = options.onSessionCompaction;
     this.onToolUpdate = options.onToolUpdate;
     this.onHistoryReasoning = options.onHistoryReasoning;
+    this.onToolCoalesceKey = options.onToolCoalesceKey;
+    this.onHistoryToolCoalesceCb = options.onHistoryToolCoalesce;
     this.onRunTerminalCb = options.onRunTerminal;
     this.onTurnInterruptedCb = options.onTurnInterrupted;
     this.isForeground = options.isForeground !== false;
@@ -298,6 +325,10 @@ export class HarnxHttpAgent extends HttpAgent {
       onSessionCompaction: this.onSessionCompaction,
       onToolUpdate: this.onToolUpdate,
       onHistoryReasoning: this.onHistoryReasoning,
+      onToolCoalesceKey: this.onToolCoalesceKey,
+      onHistoryToolCoalesce: (keys) => {
+        this.onHistoryToolCoalesceCb?.(keys, this.snapshotResultIds);
+      },
       onTurnInterrupted: () => {
         this.onTurnInterruptedCb?.();
         this.onRunTerminalCb?.();
@@ -317,7 +348,9 @@ export class HarnxHttpAgent extends HttpAgent {
 
   private handleAgentEvent(event: any) {
     this.onSubAgentEvent(event);
-    if (event?.type === 'CUSTOM') {
+    if (event?.type === 'MESSAGES_SNAPSHOT') {
+      this.snapshotResultIds = snapshotToolResultIds(event.messages);
+    } else if (event?.type === 'CUSTOM') {
       this.handleCustomEvent(event.name, event.value);
     } else if (event?.type === 'RUN_FINISHED' || event?.type === 'RUN_ERROR') {
       this.handleTerminalEvent(event);
@@ -445,10 +478,13 @@ export class HarnxHttpAgent extends HttpAgent {
         ...subscriber,
         onEvent: async (payload) => {
           const event = payload?.event as { type?: unknown; name?: unknown } | undefined;
-          const isHistoryReasoning =
-            event?.type === 'CUSTOM' && event?.name === 'history_reasoning';
+          // Snapshot companions must not flush the pending snapshot or the
+          // idle-sync state that history_reasoning relies on.
+          const isSnapshotCompanion =
+            event?.type === 'CUSTOM' &&
+            (event?.name === 'history_reasoning' || event?.name === 'history_tool_coalesce');
           let flushedMessages: Message[] | undefined;
-          if (event?.type !== 'MESSAGES_SNAPSHOT' && !isHistoryReasoning) {
+          if (event?.type !== 'MESSAGES_SNAPSHOT' && !isSnapshotCompanion) {
             flushedMessages = await consumeFlushedMessages();
           }
           this.handleAgentEvent(event);
@@ -500,6 +536,9 @@ export class HarnxHttpAgent extends HttpAgent {
             }
             return;
           }
+          // Handled in onEvent. Never delays snapshot hydration and never
+          // reaches assistant-ui.
+          if (event?.name === 'history_tool_coalesce') return;
           const flushedMessages = await consumeFlushedMessages();
           if (!this.forwardsCustomEvent(event?.name)) {
             return withFlushedMessages(undefined, flushedMessages);
@@ -561,6 +600,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageData | null>(null);
   const [toolSummaries, setToolSummaries] = useState<Map<string, string>>(new Map());
+  const [coalesceKeys, setCoalesceKeys] = useState<ToolCoalesceKeys>(EMPTY_TOOL_COALESCE_KEYS);
   const [compactionMetadata, setCompactionMetadata] = useState<CompactionMetadata | null>(null);
   const [compactionPhase, setCompactionPhase] = useState<{ phase: CompactionPhase; compactionId?: string }>({ phase: 'idle' });
   const [subAgentState, dispatchSubAgentEvent] = useReducer(
@@ -758,6 +798,26 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
         }
         setHasHistoryReasoning(true);
       },
+      onToolCoalesceKey: (toolCallId, key) => {
+        if (
+          currentAgentRef.current !== agentInstance ||
+          currentSessionRef.current.agentName !== boundAgentName ||
+          currentSessionRef.current.sessionId !== boundSessionId
+        ) {
+          return;
+        }
+        setCoalesceKeys((prev) => withLiveCoalesceKey(prev, toolCallId, key));
+      },
+      onHistoryToolCoalesce: (keys, resultIds) => {
+        if (
+          currentAgentRef.current !== agentInstance ||
+          currentSessionRef.current.agentName !== boundAgentName ||
+          currentSessionRef.current.sessionId !== boundSessionId
+        ) {
+          return;
+        }
+        setCoalesceKeys((prev) => withHistoryCoalesce(prev, keys, resultIds));
+      },
     });
     currentAgentRef.current = agentInstance;
     return agentInstance;
@@ -792,6 +852,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     clearHydratedApprovals();
     clearPendingInteraction();
     setHasHistoryReasoning(false);
+    setCoalesceKeys(EMPTY_TOOL_COALESCE_KEYS);
   }, [agentName, sessionId, clearHydratedApprovals, clearPendingInteraction]);
 
   const subAgentContext = useMemo(() => ({
@@ -855,7 +916,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
         hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
         pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch
       }}>
-        <UsageContext.Provider value={{ usage, toolSummaries, toolUpdates: toolUpdatesState }}>
+        <UsageContext.Provider value={{ usage, toolSummaries, toolUpdates: toolUpdatesState, coalesceKeys }}>
           <AssistantRuntimeProvider key={`${agentName}:${sessionId}`} runtime={runtime}>
             {/* Passive listener for existing sessions: when !isFreshSession, we follow the
                 session-updated stream and hydrate without re-executing. The first message

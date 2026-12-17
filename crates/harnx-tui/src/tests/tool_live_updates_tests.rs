@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[tokio::test]
+// qual:allow(complexity, max_function_lines=150) reason: "scripted event sequence; each ToolEvent::Started literal lists every field"
 async fn test_inplace_tool_call_update_sequence() {
     let config = test_config();
     let mut tui = Tui::init(&config).await.unwrap();
@@ -22,6 +23,7 @@ async fn test_inplace_tool_call_update_sequence() {
             path: PathBuf::from("src/main.rs"),
             line: None,
         }],
+        coalesce_key: None,
     });
     tui.render_agent_event(started).await;
 
@@ -255,6 +257,7 @@ async fn test_tool_update_fallback_late_update_after_completed_ignored() {
         markdown: None,
         input: serde_json::json!({}),
         locations: vec![],
+        coalesce_key: None,
     });
     tui.render_agent_event(started).await;
 
@@ -320,6 +323,7 @@ fn test_locations_clearing_on_empty_vec() {
             },
         ],
         usage: None,
+        coalesce_key: None,
     };
 
     // Apply patch with Some(vec![]) - must clear locations per D3/D4
@@ -350,6 +354,7 @@ fn test_patch_cannot_set_terminal_status() {
         kind: None,
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     };
 
     // Attempt to set Completed via patch
@@ -438,6 +443,7 @@ fn test_render_tool_call_with_live_progress_row() {
             line: Some(10),
         }],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);
@@ -475,6 +481,7 @@ fn test_render_tool_call_completed_shows_check_icon() {
             line: None,
         }],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);
@@ -507,6 +514,7 @@ fn test_render_tool_call_running_timer_preserved() {
         kind: Some(ToolKind::Read),
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);
@@ -535,6 +543,7 @@ fn test_render_tool_call_final_timer_preserved() {
         kind: Some(ToolKind::Read),
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);
@@ -565,6 +574,7 @@ async fn test_tool_call_inplace_updates_snapshot() {
                 path: PathBuf::from("crates/harnx-tui"),
                 line: None,
             }],
+            coalesce_key: None,
         }))
         .await;
 
@@ -625,6 +635,7 @@ async fn test_tool_call_completed_transitions_status_with_metadata_only() {
         markdown: None,
         input: serde_json::json!({}),
         locations: vec![],
+        coalesce_key: None,
     }))
     .await;
 
@@ -679,6 +690,7 @@ async fn test_tool_call_failed_transitions_status_with_metadata_only() {
         markdown: None,
         input: serde_json::json!({}),
         locations: vec![],
+        coalesce_key: None,
     }))
     .await;
 
@@ -734,6 +746,7 @@ fn test_tool_call_render_no_duplicate_title_when_name_equals_title() {
         kind: Some(ToolKind::Other),
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);
@@ -766,6 +779,7 @@ fn test_tool_call_timer_rendered_on_header_line_not_body() {
         kind: Some(ToolKind::Execute),
         locations: vec![],
         usage: None,
+        coalesce_key: None,
     };
 
     let lines = render_entry_lines(&item, false, false, false);

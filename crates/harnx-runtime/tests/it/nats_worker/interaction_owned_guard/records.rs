@@ -29,6 +29,7 @@ fn output(id: &str) -> ToolOutput {
         markdown: None,
         content: vec![],
         switch_agent: None,
+        coalesce_key: None,
     }
 }
 

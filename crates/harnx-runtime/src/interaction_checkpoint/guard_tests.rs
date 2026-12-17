@@ -93,6 +93,7 @@ fn clear_abandons_selected_handoff_without_hiding_later_handoffs() {
                 session_id: None,
                 tool_call_id: Some("handoff".into()),
             }),
+            coalesce_key: None,
         }],
         handoff_selection: Some("handoff".into()),
         timestamp: None,

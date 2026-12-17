@@ -15,11 +15,11 @@ pub use harnx_core::tool::{
     extract_user_display_text, render_tool_call_template, render_tool_result_template, JsonSchema,
     SwitchAgentData, ToolCall, ToolDeclaration, ToolResult, ToolUpdatePatch, Tools,
 };
-use harnx_engine::tool::ToolEvalRenderContext;
 pub use harnx_engine::tool::{
     eval_tool_calls, ConfirmToolUseFn, PrepareHandoffFn, PreparedHandoff, ToolCallEmitFn,
     ToolEvalContext, ToolUpdateEmitFn, ToolUseConfirmation,
 };
+use harnx_engine::tool::{StartedCoalesceKeys, ToolEvalRenderContext};
 
 /// The LLM text completion that immediately preceded a tool round.
 /// Groups the assistant output text and optional chain-of-thought together
@@ -492,8 +492,9 @@ async fn persist_stopped_tool_results(
 }
 
 /// Build tool lifecycle emit closures over a shared declaration map.
-fn build_emit_fns(
+pub(crate) fn build_emit_fns(
     decl_map: &Arc<HashMap<String, ToolDeclaration>>,
+    started_keys: &StartedCoalesceKeys,
 ) -> (
     Arc<ToolCallEmitFn>,
     Arc<ToolCallEmitFn>,
@@ -501,9 +502,10 @@ fn build_emit_fns(
     Arc<ToolUpdateEmitFn>,
 ) {
     let m1 = Arc::clone(decl_map);
+    let keys = started_keys.clone();
     let emit_tool_call_fn: Arc<ToolCallEmitFn> =
         Arc::new(move |call: &ToolCall, json_data: &Value| {
-            emit_tool_call_with_template(call, json_data, &m1);
+            emit_tool_call_with_template(call, json_data, &m1, &keys);
         });
     let m2 = Arc::clone(decl_map);
     let emit_tool_result_fn: Arc<ToolCallEmitFn> =
@@ -632,8 +634,9 @@ fn assemble_tool_eval_context(
         &snapshot.provider_declarations,
         params.command_bash.as_ref(),
     ));
+    let started_coalesce_keys = StartedCoalesceKeys::default();
     let (emit_tool_call_fn, emit_tool_result_fn, emit_tool_blocked_fn, emit_tool_update_fn) =
-        build_emit_fns(&decl_map);
+        build_emit_fns(&decl_map, &started_coalesce_keys);
     let mut ctx = ToolEvalContext {
         structured_results: false,
         on_tool_call_completed: None,
@@ -644,6 +647,7 @@ fn assemble_tool_eval_context(
         tool_round: None,
         render: Some(ToolEvalRenderContext {
             decl_map: Arc::clone(&decl_map),
+            started_coalesce_keys,
         }),
         allowed_tool_names: decl_map.keys().cloned().collect(),
         providers: build_tool_providers(BuildToolProvidersParams {
@@ -1092,6 +1096,11 @@ fn script_provider_for_round(
     )) as Arc<dyn ToolProvider>
 }
 
+/// Render each result's display markdown from its tool's result template.
+///
+/// Also sets `coalesce_key` from the key the call's Started event carried
+/// (see [`attach_started_coalesce_key`]), so every path that persists results
+/// through here logs the same key the live row was folded under.
 pub(crate) fn populate_result_markdown(
     results: Vec<ToolResult>,
     eval_ctx: &ToolEvalContext,
@@ -1100,6 +1109,7 @@ pub(crate) fn populate_result_markdown(
         .into_iter()
         .map(|mut result| {
             let raw_fallback = tool_result_raw_fallback(&result.output);
+            attach_started_coalesce_key(&mut result, eval_ctx);
             result.markdown = eval_ctx.render.as_ref().and_then(|render| {
                 render_result_for_display(
                     &result.call,
@@ -1111,6 +1121,18 @@ pub(crate) fn populate_result_markdown(
             result
         })
         .collect()
+}
+
+/// Persist the key the call's Started event carried. A call that never
+/// started has none recorded and keeps whatever it had (unkeyed, or a key
+/// restored from a checkpoint).
+pub(crate) fn attach_started_coalesce_key(result: &mut ToolResult, eval_ctx: &ToolEvalContext) {
+    if let Some(key) = eval_ctx.render.as_ref().and_then(|render| {
+        let id = result.call.id.as_deref()?;
+        render.started_coalesce_keys.get(id)
+    }) {
+        result.coalesce_key = Some(key);
+    }
 }
 
 fn tool_result_raw_fallback(output: &Value) -> String {
@@ -1160,10 +1182,15 @@ fn render_result(
 }
 
 /// Emit a tool call event with optional template rendering.
+///
+/// The call's coalescing key is computed here, once, from the parsed
+/// arguments and recorded in `started_keys` so the persisted result carries
+/// the same key the live Started event did.
 fn emit_tool_call_with_template(
     call: &ToolCall,
     json_data: &Value,
     decl_map: &HashMap<String, ToolDeclaration>,
+    started_keys: &StartedCoalesceKeys,
 ) {
     use harnx_core::event::{AgentEvent, ToolEvent, ToolKind};
 
@@ -1174,10 +1201,16 @@ fn emit_tool_call_with_template(
 
     let markdown = render_call(call, json_data, &raw_fallback, decl_map);
 
-    let kind = decl_map
-        .get(&call.name)
-        .and_then(|decl| decl.kind)
-        .unwrap_or(ToolKind::Other);
+    let decl = decl_map.get(&call.name);
+    let kind = decl.and_then(|decl| decl.kind).unwrap_or(ToolKind::Other);
+    let coalesce_key = harnx_core::coalesce::coalesce_key(
+        decl.and_then(|decl| decl.coalesce.as_ref()),
+        &call.name,
+        json_data,
+    );
+    if let Some(id) = call.id.as_deref() {
+        started_keys.record(id, coalesce_key.clone());
+    }
 
     let event = AgentEvent::Tool(ToolEvent::Started {
         id: call.id.clone().unwrap_or_default(),
@@ -1186,6 +1219,7 @@ fn emit_tool_call_with_template(
         markdown,
         input: json_data.clone(),
         locations: Vec::new(),
+        coalesce_key,
     });
 
     if !harnx_core::sink::emit_agent_event(event) && *IS_STDOUT_TERMINAL {
@@ -1649,6 +1683,7 @@ mod tests {
         result_template: Option<&str>,
     ) -> ToolDeclaration {
         ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: name.to_string(),
             description: String::new(),
@@ -1710,7 +1745,7 @@ mod tests {
         let args = json!({"command": "ls -la"});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1, "expected one Started event");
             match &events[0] {
@@ -1741,7 +1776,7 @@ mod tests {
         let args = json!({"x": 1});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1759,6 +1794,7 @@ mod tests {
 
         // Declaration with kind
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "fs_read".to_string(),
             description: String::new(),
@@ -1781,7 +1817,12 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({"path": "/tmp/file.txt"}), &decl_map);
+            emit_tool_call_with_template(
+                &call,
+                &json!({"path": "/tmp/file.txt"}),
+                &decl_map,
+                &Default::default(),
+            );
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1800,6 +1841,7 @@ mod tests {
 
         // Declaration without kind
         let decl = ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "unknown_tool".to_string(),
             description: String::new(),
@@ -1822,7 +1864,7 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({}), &decl_map);
+            emit_tool_call_with_template(&call, &json!({}), &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1848,7 +1890,7 @@ mod tests {
         );
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &json!({}), &decl_map);
+            emit_tool_call_with_template(&call, &json!({}), &decl_map, &Default::default());
             let events = sink.events.lock().unwrap();
             assert_eq!(events.len(), 1);
             match &events[0] {
@@ -1947,6 +1989,33 @@ mod tests {
         assert!(result.is_none(), "no result_template => should return None");
     }
 
+    /// Started keys are keyed by call id. A later call that reuses an id but
+    /// has no key must clear the earlier entry, or its result would persist
+    /// a key its Started event never carried.
+    #[test]
+    fn an_unkeyed_call_reusing_an_id_clears_the_earlier_started_key() {
+        let mut keyed = make_decl_with_templates("keyed_tool", None, None);
+        keyed.coalesce = Some(harnx_core::tool::CoalesceRule::new(Vec::<String>::new()));
+        let mut decl_map = HashMap::new();
+        decl_map.insert("keyed_tool".to_string(), keyed);
+        decl_map.insert(
+            "plain_tool".to_string(),
+            make_decl_with_templates("plain_tool", None, None),
+        );
+        let decl_map = Arc::new(decl_map);
+        let keys = StartedCoalesceKeys::default();
+        let (emit_call, ..) = build_emit_fns(&decl_map, &keys);
+        with_recording_sink(|_sink| {
+            let first = ToolCall::new("keyed_tool".into(), json!({}), Some("c1".into()), None);
+            emit_call(&first, &json!({}));
+            assert!(keys.get("c1").is_some(), "the keyed call recorded its key");
+
+            let reused = ToolCall::new("plain_tool".into(), json!({}), Some("c1".into()), None);
+            emit_call(&reused, &json!({}));
+        });
+        assert_eq!(keys.get("c1"), None);
+    }
+
     #[test]
     fn populate_result_markdown_renders_templates_and_leaves_missing_templates_none() {
         let mut decl_map = HashMap::new();
@@ -1964,6 +2033,7 @@ mod tests {
             tool_round: None,
             render: Some(ToolEvalRenderContext {
                 decl_map: Arc::new(decl_map),
+                started_coalesce_keys: Default::default(),
             }),
             providers: Vec::new(),
             allowed_tool_names: HashSet::new(),
@@ -2010,7 +2080,7 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let captured = harnx_core::sink::with_agent_event_sink(sink.clone(), async {
             let declarations = Arc::new(HashMap::new());
-            build_emit_fns(&declarations).3
+            build_emit_fns(&declarations, &Default::default()).3
         })
         .await;
 
@@ -2100,7 +2170,7 @@ result_template: >-
         let result = json!({"issues": [{"key": "X-1"}, {"key": "X-2"}]});
 
         with_recording_sink(|sink| {
-            emit_tool_call_with_template(&call, &args, &decl_map);
+            emit_tool_call_with_template(&call, &args, &decl_map, &Default::default());
             emit_tool_result_with_template(&call, &result, &decl_map);
             // A failed run has no `issues`; the template shows its error.
             let failure = json!({"is_error": true, "error": "script tool 'jira_issue_search' timed out after 5s"});

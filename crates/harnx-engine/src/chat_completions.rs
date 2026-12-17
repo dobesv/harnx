@@ -564,6 +564,7 @@ mod tests {
     fn plan_tool_data(stream: bool) -> ChatCompletionsData {
         ChatCompletionsData {
             functions: Some(vec![harnx_core::tool::ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: "add_plan".into(),
                 description: String::new(),

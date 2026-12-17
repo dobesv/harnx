@@ -1077,6 +1077,7 @@ mod tests {
                 markdown: None,
                 input: serde_json::Value::Null,
                 locations: vec![],
+                coalesce_key: None,
             });
         });
 

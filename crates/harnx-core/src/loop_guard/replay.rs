@@ -667,6 +667,7 @@ mod tests {
                 markdown: None,
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         }
@@ -851,6 +852,7 @@ mod tests {
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 })
                 .collect(),
             timestamp: None,

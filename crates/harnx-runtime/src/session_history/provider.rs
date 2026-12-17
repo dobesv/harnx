@@ -45,6 +45,8 @@ the exact arguments to continue with; send them unchanged.";
 /// Build the tool declaration (name, description, JSON-schema parameters).
 pub fn tool_declaration() -> ToolDeclaration {
     ToolDeclaration {
+        // Consecutive history reads fold into one row whatever they read.
+        coalesce: Some(harnx_core::tool::CoalesceRule::new(Vec::<String>::new())),
         prompt: None,
         name: TOOL_NAME.to_string(),
         description: DESCRIPTION.to_string(),

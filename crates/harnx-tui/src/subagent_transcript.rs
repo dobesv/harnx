@@ -339,6 +339,7 @@ mod tests {
                 markdown: Some("[Child Docs](https://child.example.com)".into()),
                 input: serde_json::json!({}),
                 locations: vec![],
+                coalesce_key: None,
             }),
         );
         // Should have ToolCall followed by MarkdownLink

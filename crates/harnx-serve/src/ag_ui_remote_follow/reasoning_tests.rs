@@ -43,6 +43,58 @@ async fn queued_remote_snapshot_and_reasoning_share_one_fenced_batch() {
 }
 
 #[tokio::test]
+async fn queued_remote_snapshot_and_both_companions_share_one_fenced_batch() {
+    let [_, snapshot] = HistorySnapshot::from_entries(&reply_history(), &Session::default(), false)
+        .unwrap()
+        .live_events();
+    for (features, names) in [
+        (
+            SnapshotFeatures::WITH_TOOL_COALESCE,
+            &["history_tool_coalesce"][..],
+        ),
+        (
+            SnapshotFeatures::ALL,
+            &["history_reasoning", "history_tool_coalesce"][..],
+        ),
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(QueuedEvent {
+            after_seq: 1,
+            event: snapshot.clone(),
+        })
+        .unwrap();
+        drop(tx);
+        let frames = event_frames_with_guard(
+            rx,
+            LiveEventState::default(),
+            1,
+            Arc::new(Mutex::new(LiveStreamGuard::default())),
+            features,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(
+            frames.len(),
+            1,
+            "snapshot and companions must share a batch"
+        );
+        let events = decode_frames(&frames);
+        let at = events
+            .iter()
+            .position(|e| e["type"] == "MESSAGES_SNAPSHOT")
+            .unwrap();
+        assert!(events[at].get("rawEvent").is_none());
+        let companions: Vec<_> = events[at + 1..]
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(companions, names);
+        // A snapshot without keyed calls still replaces the map with `{}`.
+        assert_eq!(events.last().unwrap()["value"], json!({}));
+    }
+}
+
+#[tokio::test]
 async fn remote_attach_completed_before_follow_hydrates_opted_in_reasoning() {
     let history = reply_history();
     for opted_in in [false, true] {

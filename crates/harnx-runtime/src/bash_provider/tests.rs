@@ -164,6 +164,7 @@ fn inner_declarations() -> Vec<harnx_core::tool::ToolDeclaration> {
     ["fs_read", "slow", "big", "broken"]
         .into_iter()
         .map(|name| harnx_core::tool::ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: name.to_string(),
             description: format!("Call {name}."),

@@ -629,7 +629,7 @@ describe('toAgUiMessages', () => {
       expect(onRunTerminal).toHaveBeenCalledTimes(4);
     });
 
-    it('sends the x-harnx-snapshot-features: history-reasoning opt-in header only for same-origin URLs and suppresses forwarding history_reasoning', async () => {
+    it('sends the x-harnx-snapshot-features opt-in header only for same-origin URLs and suppresses forwarding snapshot companions', async () => {
       const { HarnxHttpAgent } = await import('../ChatProvider');
       const sameOriginAgent = new HarnxHttpAgent({
         url: '/url',
@@ -640,8 +640,9 @@ describe('toAgUiMessages', () => {
         onSubAgentEvent: vi.fn(),
       });
 
-      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe('history-reasoning');
+      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe('history-reasoning, tool-coalesce');
       expect((sameOriginAgent as any).forwardsCustomEvent('history_reasoning')).toBe(false);
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_tool_coalesce')).toBe(false);
 
       const crossOriginAgent = new HarnxHttpAgent({
         url: 'https://cross-origin.example/v1/agents/a/sessions/s',
@@ -750,6 +751,80 @@ describe('toAgUiMessages', () => {
         await wrappedRef.onRunFinishedEvent({ event: finished });
         expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
         expect(onRunFinishedEvent).toHaveBeenCalledTimes(1);
+
+        resolveRun();
+        await runPromise;
+      } finally {
+        runAgentSpy.mockRestore();
+      }
+    });
+
+    it('applies history_tool_coalesce with the preceding snapshot result IDs without delaying or forwarding', async () => {
+      const { HarnxHttpAgent } = await import('../ChatProvider');
+      const onHistoryToolCoalesce = vi.fn();
+      const agent = new HarnxHttpAgent({
+        url: '/url',
+        onStatus: vi.fn(),
+        onRunFailed: vi.fn(),
+        onUsage: vi.fn(),
+        onToolSummary: vi.fn(),
+        onSubAgentEvent: vi.fn(),
+        onHistoryToolCoalesce,
+      });
+
+      const wrappedRef: any = {};
+      let resolveRun!: () => void;
+      const runAgentSpy = vi.spyOn(Object.getPrototypeOf(Object.getPrototypeOf(agent)), 'runAgent').mockImplementation((_params: any, sub: any) => {
+        Object.assign(wrappedRef, sub);
+        return new Promise<void>((resolve) => {
+          resolveRun = resolve;
+        });
+      });
+
+      try {
+        const onMessagesSnapshotEvent = vi.fn();
+        const onCustomEvent = vi.fn();
+        const runPromise = agent.runAgent({}, { onMessagesSnapshotEvent, onCustomEvent });
+
+        const snapshotEvent = {
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'a1', role: 'assistant', content: '', toolCalls: [{ id: 'c1', type: 'function', function: { name: 'wait', arguments: '{}' } }] },
+            { id: 't1', role: 'tool', toolCallId: 'c1', content: 'done' },
+            { id: 'a2', role: 'assistant', content: '', toolCalls: [{ id: 'c2', type: 'function', function: { name: 'wait', arguments: '{}' } }] },
+          ],
+        };
+        await wrappedRef.onEvent({ event: snapshotEvent });
+        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
+        const reasoningEvent = { type: 'CUSTOM', name: 'history_reasoning', value: {} };
+        await wrappedRef.onEvent({ event: reasoningEvent });
+        await wrappedRef.onCustomEvent({ event: reasoningEvent });
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
+
+        const coalesceEvent = { type: 'CUSTOM', name: 'history_tool_coalesce', value: { c1: 'wait:x', c2: 'wait:x', '': 'bad', c3: '' } };
+        const eventMutation = await wrappedRef.onEvent({ event: coalesceEvent });
+        const customMutation = await wrappedRef.onCustomEvent({ event: coalesceEvent });
+
+        expect(onHistoryToolCoalesce).toHaveBeenCalledTimes(1);
+        const [keys, resultIds] = onHistoryToolCoalesce.mock.calls[0];
+        expect(keys).toEqual(new Map([['c1', 'wait:x'], ['c2', 'wait:x']]));
+        expect(resultIds).toEqual(new Set(['c1']));
+        expect(onCustomEvent).not.toHaveBeenCalled();
+        expect(customMutation).toBeUndefined();
+        expect(eventMutation).toBeUndefined();
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
+
+        // Without history_reasoning the companion must not hold the snapshot
+        // back either: the run's next event flushes it as before.
+        onMessagesSnapshotEvent.mockClear();
+        await wrappedRef.onEvent({ event: snapshotEvent });
+        await wrappedRef.onMessagesSnapshotEvent({ event: snapshotEvent });
+        await wrappedRef.onEvent({ event: coalesceEvent });
+        await wrappedRef.onCustomEvent({ event: coalesceEvent });
+        expect(onMessagesSnapshotEvent).not.toHaveBeenCalled();
+        const finished = { type: 'RUN_FINISHED' };
+        await wrappedRef.onEvent({ event: finished });
+        expect(onMessagesSnapshotEvent).toHaveBeenCalledTimes(1);
 
         resolveRun();
         await runPromise;

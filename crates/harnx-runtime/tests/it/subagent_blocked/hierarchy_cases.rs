@@ -92,6 +92,7 @@ async fn subagent_blocked_parent_continues_and_grandchild_nonpropagation() -> Re
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 timestamp: None,
             },

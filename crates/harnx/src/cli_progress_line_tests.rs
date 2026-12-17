@@ -227,6 +227,7 @@ fn printed_tool_update_breaks_the_chain() {
             markdown: None,
             input: serde_json::Value::Null,
             locations: vec![],
+            coalesce_key: None,
         }));
         age_tool(&sink, "call-1", 10_500);
         sink.tool_timer_tick();

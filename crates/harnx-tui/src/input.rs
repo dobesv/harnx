@@ -179,6 +179,8 @@ impl Tui {
     }
 
     pub(super) async fn handle_browsing_key(&mut self, key: KeyEvent) -> Result<()> {
+        // Events since the last frame may have folded the focused row away.
+        self.refold_transcript();
         match (key.code, key.modifiers) {
             (KeyCode::Esc, KeyModifiers::NONE) => {
                 self.handle_browsing_esc();
@@ -543,25 +545,18 @@ impl Tui {
         self.app.input.lines().join("\n").is_empty()
     }
 
+    // Rows hidden by a folded tool-call run are skipped: the run's latest
+    // call stands for every member.
     fn find_prev_navigable(&self, start: usize) -> Option<usize> {
-        let mut focus = start;
-        while focus > 0 {
-            focus -= 1;
-            if self.app.transcript[focus].is_navigable() {
-                return Some(focus);
-            }
-        }
-        None
+        let fold = crate::tool_fold::TranscriptFold::compute(&self.app.transcript);
+        (0..start.min(self.app.transcript.len()))
+            .rev()
+            .find(|&i| fold.is_navigable(&self.app.transcript, i))
     }
 
-    fn find_next_navigable(&self, mut focus: usize) -> Option<usize> {
-        while focus + 1 < self.app.transcript.len() {
-            focus += 1;
-            if self.app.transcript[focus].is_navigable() {
-                return Some(focus);
-            }
-        }
-        None
+    fn find_next_navigable(&self, focus: usize) -> Option<usize> {
+        let fold = crate::tool_fold::TranscriptFold::compute(&self.app.transcript);
+        (focus + 1..self.app.transcript.len()).find(|&i| fold.is_navigable(&self.app.transcript, i))
     }
 
     fn preview_history_prev(&mut self) {

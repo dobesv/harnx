@@ -160,6 +160,7 @@ mod tests {
             content,
             switch_agent: None,
             execution_context: None,
+            coalesce_key: None,
         }
     }
     use serde_json::json;

@@ -67,6 +67,7 @@ fn subagent_pending_interaction_catchup_survives_persisted_tool_results_and_ag_u
                     markdown: None,
                     content: vec![],
                     switch_agent: None,
+                    coalesce_key: None,
                 }],
                 handoff_selection: None,
                 timestamp: None,

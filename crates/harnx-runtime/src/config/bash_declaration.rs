@@ -20,6 +20,7 @@ pub(crate) const BASH_CALL_TEMPLATE: &str = "```bash\n{{ args.script }}\n```{% i
 /// already exclude control tools (see `tool_selection::select_bash_inner_tools`).
 pub(crate) fn synthesize_bash_declaration(inner_tools: &[ToolDeclaration]) -> ToolDeclaration {
     ToolDeclaration {
+        coalesce: None,
         prompt: Some(harnx_core::tool_prompt::ToolPrompt {
             server: "builtin:bash-code-mode".into(),
             template: "{{ server_tools[0].description }}".into(),

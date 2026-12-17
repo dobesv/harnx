@@ -1384,6 +1384,7 @@ You are an agent.\n";
         );
         let tools = vec![
             ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: "fs_read".to_string(),
                 description: "Read files".to_string(),
@@ -1397,6 +1398,7 @@ You are an agent.\n";
                 kind: None,
             },
             ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: "bash_exec".to_string(),
                 description: "Run shell commands".to_string(),
@@ -1758,6 +1760,7 @@ You are an agent.\n";
         agent.set_shared_variables(shared);
         agent.set_session_variables(session);
         let tools = Tools::init_from_mcp(Some(vec![ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "agent_owned".to_string(),
             description: "Owned by this agent".to_string(),

@@ -78,6 +78,7 @@ fn text_message(role: MessageRole, text: &str) -> Message {
 
 fn declaration(name: &str, description: &str) -> ToolDeclaration {
     ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: name.into(),
         description: description.into(),

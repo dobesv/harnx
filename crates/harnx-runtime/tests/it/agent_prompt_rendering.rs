@@ -682,6 +682,7 @@ fn clio_prompt_loads_publisher_and_delivery_metadata_contract() {
     *config.nats_tool_declarations.write() = required_tools
         .iter()
         .map(|name| ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: (*name).to_string(),
             description: "plan publication tool".to_string(),
@@ -1588,6 +1589,7 @@ fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDe
     names
         .into_iter()
         .map(|name| ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: name.to_string(),
             description: "advertised tool".to_string(),
@@ -2310,6 +2312,7 @@ const TARGET_AGENTS: [&str; 10] = [
 /// Synthetic sandbox_connect tool declaration for testing.
 fn sandbox_connect_tool() -> ToolDeclaration {
     ToolDeclaration {
+        coalesce: None,
         prompt: None,
         name: "sandbox_connect".to_string(),
         description: "Connect to sandbox".to_string(),
@@ -2925,6 +2928,7 @@ fn worker_session_declarations(agents_dir: &Path) -> Vec<ToolDeclaration> {
     for stem in agent_stems(agents_dir, &mut scratch) {
         for tool in SESSION_TOOL_SUFFIXES {
             declarations.push(ToolDeclaration {
+                coalesce: None,
                 prompt: None,
                 name: format!("{stem}_{tool}"),
                 description: "subagent session tool".to_string(),

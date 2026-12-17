@@ -545,6 +545,7 @@ fn test_orphan_partition_logic() {
     decl_map.insert(
         "echo".to_string(),
         ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "echo".to_string(),
             description: "Echo tool".to_string(),
@@ -561,6 +562,7 @@ fn test_orphan_partition_logic() {
     decl_map.insert(
         "write_file".to_string(),
         ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "write_file".to_string(),
             description: "Write tool".to_string(),
@@ -629,6 +631,7 @@ fn test_non_idempotent_output_is_synthesized() {
         markdown: None,
         content: Vec::new(),
         switch_agent: None,
+        coalesce_key: None,
     };
 
     let output_str = lost.output.to_string();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::markdown_render::MarkdownBlockData;
 use crate::tool_render::render_tool_call;
 use harnx_core::event::{ToolLocation, ToolStatus};
 
@@ -13,6 +14,7 @@ fn args(body: &ToolCallBody) -> RenderToolCallArgs<'_> {
         is_running: false,
         spinner_index: 0,
         timer: Some(" (240s)"),
+        fold_marker: None,
         width: 100,
         theme: None,
     }

@@ -118,8 +118,11 @@ impl Drop for DropSignal {
     }
 }
 
-#[tokio::test]
-async fn shutdown_mid_snapshot_completes_messages_and_reasoning_before_reconnect_error(
+/// Shut down mid-snapshot: the snapshot and every negotiated companion
+/// complete before the reconnect error.
+async fn assert_shutdown_completes_snapshot_unit(
+    features: SnapshotFeatures,
+    companions: &[&str],
 ) -> Result<()> {
     let entries = vec![message(
         Some("thought"),
@@ -134,7 +137,7 @@ async fn shutdown_mid_snapshot_completes_messages_and_reasoning_before_reconnect
     let guard = open_guard_lifecycles()?;
     let shutdown = fast_shutdown();
     let output = source.stream(
-        SnapshotFeatures::WITH_HISTORY_REASONING,
+        features,
         Some(guard.clone()),
         OutputBudget {
             chunk_bytes: 11,
@@ -150,30 +153,28 @@ async fn shutdown_mid_snapshot_completes_messages_and_reasoning_before_reconnect
         parser.push(&frame?.into_data().unwrap());
     }
     assert!(parser.pending.is_empty());
-    assert_eq!(
-        event_names(&parser.events),
-        [
-            "session_compaction",
-            "TEXT_MESSAGE_END",
-            "STEP_FINISHED",
-            "TOOL_CALL_END",
-            "THINKING_TEXT_MESSAGE_END",
-            "THINKING_END",
-            "MESSAGES_SNAPSHOT",
-            "history_reasoning",
-            "RUN_ERROR",
-        ]
-    );
+    let mut expected = vec![
+        "session_compaction",
+        "TEXT_MESSAGE_END",
+        "STEP_FINISHED",
+        "TOOL_CALL_END",
+        "THINKING_TEXT_MESSAGE_END",
+        "THINKING_END",
+        "MESSAGES_SNAPSHOT",
+    ];
+    expected.extend_from_slice(companions);
+    expected.push("RUN_ERROR");
+    assert_eq!(event_names(&parser.events), expected);
     assert_eq!(
         parser.events.last().unwrap()["message"],
         "Server is shutting down; reconnect to continue the run."
     );
     assert!(guard.lock().unwrap().finalize_open_lifecycles().is_empty());
 
-    let mut actual_snapshot = parser.events[6..8].to_vec();
+    let mut actual_snapshot = parser.events[6..7 + companions.len()].to_vec();
     let mut expected_snapshot: Vec<Value> =
         HistorySnapshot::from_entries(&raw(&entries), &Default::default(), false)?
-            .events_for(SnapshotFeatures::WITH_HISTORY_REASONING)
+            .events_for(features)
             .into_iter()
             .skip(1)
             .map(|event| serde_json::to_value(event).unwrap())
@@ -182,6 +183,25 @@ async fn shutdown_mid_snapshot_completes_messages_and_reasoning_before_reconnect
     normalize_ids(&mut expected_snapshot);
     assert_eq!(actual_snapshot, expected_snapshot);
     Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_mid_snapshot_completes_messages_and_reasoning_before_reconnect_error(
+) -> Result<()> {
+    assert_shutdown_completes_snapshot_unit(
+        SnapshotFeatures::WITH_HISTORY_REASONING,
+        &["history_reasoning"],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn shutdown_mid_snapshot_completes_every_companion_before_reconnect_error() -> Result<()> {
+    assert_shutdown_completes_snapshot_unit(
+        SnapshotFeatures::ALL,
+        &["history_reasoning", "history_tool_coalesce"],
+    )
+    .await
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 use super::{
     completion::public_output,

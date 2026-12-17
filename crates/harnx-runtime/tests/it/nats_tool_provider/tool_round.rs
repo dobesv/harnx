@@ -11,6 +11,8 @@ use harnx_runtime::tool::{CompletionText, ToolRoundParams, ToolRoundPersistence}
 use harnx_runtime::{AgentLoopContext, LoopResult, PendingToolRound, ToolApprovalDecision};
 use harnx_toolset_server::invocation_journal::InvocationJournal;
 
+#[path = "tool_round/coalesce.rs"]
+mod coalesce;
 #[path = "tool_round/compaction.rs"]
 mod compaction;
 #[path = "tool_round/no_middleware.rs"]
@@ -120,6 +122,16 @@ impl RoundHarness {
         calls: Vec<ToolCall>,
         persistence: ToolRoundPersistence,
     ) -> Result<()> {
+        self.run_guarded_round(calls, persistence, None).await
+    }
+
+    /// [`Self::run_round`] under a turn's loop guard.
+    async fn run_guarded_round(
+        &self,
+        calls: Vec<ToolCall>,
+        persistence: ToolRoundPersistence,
+        tool_loop_guard: Option<harnx_runtime::tool_loop_guard::ToolLoopGuardHandle>,
+    ) -> Result<()> {
         let input = self.input();
         let abort = create_abort_signal();
         harnx_runtime::tool::execute_tool_round_with_persistence(
@@ -136,7 +148,7 @@ impl RoundHarness {
                 prepare_handoff_fn: None,
 
                 pending_async_context: None,
-                tool_loop_guard: None,
+                tool_loop_guard,
             },
             calls,
             persistence,

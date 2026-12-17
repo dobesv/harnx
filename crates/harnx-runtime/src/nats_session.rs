@@ -2257,8 +2257,79 @@ pub fn replay_entries_to_sink_with_decls(
     sink: Arc<dyn AgentEventSink>,
 ) {
     let history_window = active_context_window(entries);
-    for (seq, entry) in entries {
-        render_log_entry_to_sink(entry, *seq, &history_window, decl_map, sink.clone());
+    let replay = ReplayRender::new(decl_map, entries);
+    for (index, (seq, entry)) in entries.iter().enumerate() {
+        render_log_entry_to_sink(
+            entry,
+            *seq,
+            &history_window,
+            &replay.entry(index),
+            sink.clone(),
+        );
+    }
+}
+
+/// Display inputs shared by every entry of one replay.
+struct ReplayRender<'a> {
+    decl_map: &'a HashMap<String, ToolDeclaration>,
+    /// Coalescing keys persisted on the replayed tool results, by the index
+    /// of the `ToolCalls` entry they answer and then by call ID. Providers
+    /// may reuse call IDs across rounds, so a result pairs with the latest
+    /// earlier round holding its ID. Replay never recomputes a key from the
+    /// current declarations: a call whose result has no persisted key
+    /// (legacy, interrupted, refused, or not yet in this slice) replays
+    /// unkeyed.
+    round_keys: HashMap<usize, HashMap<String, String>>,
+}
+
+/// The replay inputs for one entry: shared display state plus the keys
+/// persisted for that entry's round, when it is a `ToolCalls` entry.
+struct ReplayEntry<'a> {
+    decl_map: &'a HashMap<String, ToolDeclaration>,
+    coalesce_keys: Option<&'a HashMap<String, String>>,
+}
+
+impl<'a> ReplayRender<'a> {
+    fn new(
+        decl_map: &'a HashMap<String, ToolDeclaration>,
+        entries: &[(u64, SessionLogEntry)],
+    ) -> Self {
+        let mut open_rounds: HashMap<&str, usize> = HashMap::new();
+        let mut round_keys: HashMap<usize, HashMap<String, String>> = HashMap::new();
+        for (index, (_, entry)) in entries.iter().enumerate() {
+            match entry {
+                SessionLogEntry::ToolCalls { calls, .. } => {
+                    for id in calls.iter().filter_map(|call| call.id.as_deref()) {
+                        open_rounds.insert(id, index);
+                    }
+                }
+                SessionLogEntry::ToolResults { results, .. } => {
+                    for output in results {
+                        let (Some(id), Some(key)) = (&output.id, &output.coalesce_key) else {
+                            continue;
+                        };
+                        if let Some(&round) = open_rounds.get(id.as_str()) {
+                            round_keys
+                                .entry(round)
+                                .or_default()
+                                .insert(id.clone(), key.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            decl_map,
+            round_keys,
+        }
+    }
+
+    fn entry(&self, index: usize) -> ReplayEntry<'_> {
+        ReplayEntry {
+            decl_map: self.decl_map,
+            coalesce_keys: self.round_keys.get(&index),
+        }
     }
 }
 
@@ -2266,7 +2337,7 @@ fn render_log_entry_to_sink(
     entry: &SessionLogEntry,
     physical_seq: u64,
     history_window: &ActiveContextWindow<'_, (u64, SessionLogEntry)>,
-    decl_map: &HashMap<String, ToolDeclaration>,
+    replay: &ReplayEntry<'_>,
     sink: Arc<dyn AgentEventSink>,
 ) {
     let rendered = match entry {
@@ -2275,11 +2346,11 @@ fn render_log_entry_to_sink(
             true
         }
         SessionLogEntry::ToolCalls { text, calls, .. } => {
-            render_tool_calls_entry(text, calls, decl_map, &sink);
+            render_tool_calls_entry(text, calls, replay, &sink);
             true
         }
         SessionLogEntry::ToolResults { results, .. } => {
-            render_tool_results_entry(results, decl_map, &sink);
+            render_tool_results_entry(results, replay.decl_map, &sink);
             false
         }
         SessionLogEntry::Cancel { .. } => {
@@ -2478,11 +2549,17 @@ fn render_message_entry(
 fn render_tool_calls_entry(
     text: &str,
     calls: &[ToolCall],
-    decl_map: &HashMap<String, ToolDeclaration>,
+    replay: &ReplayEntry<'_>,
     sink: &Arc<dyn AgentEventSink>,
 ) {
     use harnx_core::event::{ContentBlock, ToolEvent, ToolKind};
 
+    // Emit calls before the round's text even though live turns stream text
+    // first: moving `text` above `calls` changes `harnx dump session`, ACP
+    // `session/load`, and TUI `session_overlay` ordering. Folding renderers
+    // (`lifecycle.rs`, `history_projection.rs`) read the log directly; ACP
+    // clients handle load order per `crates/harnx-serve/docs/clients.md`.
+    let decl_map = replay.decl_map;
     for call in calls {
         let raw_fallback = match &call.arguments {
             serde_json::Value::Null => String::new(),
@@ -2501,6 +2578,10 @@ fn render_tool_calls_entry(
             markdown,
             input: call.arguments.clone(),
             locations: vec![],
+            coalesce_key: call
+                .id
+                .as_ref()
+                .and_then(|id| replay.coalesce_keys?.get(id).cloned()),
         }));
     }
 
@@ -3089,7 +3170,13 @@ mod tests {
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 1);
 
         // Test user message
@@ -3102,7 +3189,13 @@ mod tests {
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
@@ -3311,12 +3404,19 @@ mod tests {
                 markdown: Some("rendered summary".to_string()),
                 content: vec![],
                 switch_agent: None,
+                coalesce_key: None,
             }],
             timestamp: None,
         };
         let empty: Vec<(u64, SessionLogEntry)> = vec![];
         let window = active_context_window(&empty);
-        render_log_entry_to_sink(&entry, 0, &window, &HashMap::new(), sink.clone());
+        render_log_entry_to_sink(
+            &entry,
+            0,
+            &window,
+            &ReplayRender::new(&HashMap::new(), &[]).entry(0),
+            sink.clone(),
+        );
         assert_eq!(count.load(Ordering::SeqCst), 1);
         let events = sink.events.lock().unwrap();
         assert_eq!(events.len(), 1);

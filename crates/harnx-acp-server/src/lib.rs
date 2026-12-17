@@ -68,6 +68,9 @@ pub const HARNX_ERROR_META: &str = "harnx:error";
 pub const HARNX_MARKDOWN_META: &str = "harnx:markdown";
 /// Metadata key carrying the latest per-call token usage snapshot.
 pub const HARNX_USAGE_META: &str = "harnx:usage";
+/// Metadata key carrying a tool call's opaque coalescing key. Consecutive
+/// calls with equal keys may be folded into one row by clients.
+pub const HARNX_COALESCE_KEY_META: &str = "harnx:coalesce_key";
 /// The ACP agent implementation for harnx.
 ///
 /// Holds:

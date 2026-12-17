@@ -760,6 +760,7 @@ fn tool_result_ok() -> SessionLogEntry {
             markdown: None,
             content: Vec::new(),
             switch_agent: None,
+            coalesce_key: None,
         }],
         timestamp: None,
     }

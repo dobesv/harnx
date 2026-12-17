@@ -1,0 +1,14 @@
+---
+source: crates/harnx-tui/src/tests/tool_fold_tests.rs
+expression: screen
+---
+→ pantheon_session_wait ×3
+@ pantheon/metis [ayLYlw00]
+wait w3
+result of w3
+
+
+
+
+
+• Input

@@ -11,6 +11,8 @@ async fn assert_parity(
     for features in [
         SnapshotFeatures::default(),
         SnapshotFeatures::WITH_HISTORY_REASONING,
+        SnapshotFeatures::WITH_TOOL_COALESCE,
+        SnapshotFeatures::ALL,
     ] {
         let mut actual = events(source.hydration_stream(
             features,
@@ -40,6 +42,36 @@ async fn assert_parity(
         normalize_ids(&mut actual);
         normalize_ids(&mut expected);
         assert_eq!(actual, expected, "pending={pending}, rows={}", raw.len());
+    }
+    Ok(())
+}
+
+fn keyed_results(id: &str, key: &str) -> SessionLogEntry {
+    entry(json!({"type":"tool_results", "results":[
+        {"name":"read", "id":id, "output":{"text":"done"}, "coalesce_key":key}
+    ]}))
+}
+
+#[tokio::test]
+async fn streamed_tool_coalesce_companion_matches_reference_with_pending_calls() -> Result<()> {
+    let entries = [
+        message(Some("user"), MessageRole::User, "wait for the children"),
+        calls("a"),
+        keyed_results("a", "k1"),
+        calls("b"),
+        results("b"),
+        calls("c"),
+        keyed_results("c", "k1"),
+        calls("pending"),
+    ];
+    let mut fixture = Fixture::new(&[]).await?;
+    for (index, entry) in entries.iter().enumerate() {
+        fixture.log.append_event_async(entry).await?;
+        if [1, 3, 5, 7, 8].contains(&(index + 1)) {
+            for pending in [false, true] {
+                assert_parity(&mut fixture, &raw(&entries[..=index]), pending).await?;
+            }
+        }
     }
     Ok(())
 }

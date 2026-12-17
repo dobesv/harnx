@@ -973,6 +973,7 @@ impl SessionActor {
             worker_active: self.worker_active,
             history_snapshot: snapshot.messages,
             history_reasoning: snapshot.reasoning,
+            history_tool_coalesce: snapshot.tool_coalesce,
             compaction: snapshot.compaction,
             history_warnings: warnings,
             capabilities: SessionCapabilities {

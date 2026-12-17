@@ -194,6 +194,7 @@ mod tests {
 
     fn fs_read() -> ToolDeclaration {
         ToolDeclaration {
+            coalesce: None,
             prompt: None,
             name: "fs_read".into(),
             description: String::new(),

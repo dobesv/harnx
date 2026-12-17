@@ -207,6 +207,7 @@ fn child_result_history(
                 content: vec![],
                 switch_agent: None,
                 user_surfaces: Vec::new(),
+                coalesce_key: None,
             }],
             timestamp: None,
         },

@@ -92,6 +92,7 @@ async fn live_log_seq_assigned_after_streamed_text_shares_seq_with_tool_call() {
         markdown: None,
         input: yaml_to_json("command: echo hi"),
         locations: vec![],
+        coalesce_key: None,
     })))
     .await
     .unwrap();

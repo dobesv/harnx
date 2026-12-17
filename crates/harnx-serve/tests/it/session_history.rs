@@ -1,6 +1,7 @@
 //! Backend browse-back contract through real HTTP dispatch and JetStream.
 mod reasoning;
 mod support;
+mod tool_coalesce;
 
 use anyhow::Result;
 use harnx_core::session::SessionLogEntry;

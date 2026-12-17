@@ -197,6 +197,7 @@ mod tests {
             markdown: None,
             input: serde_json::json!({"command": "echo hello"}),
             locations: vec![],
+            coalesce_key: None,
         }));
         let output = sink.lines();
         assert!(output.contains("── tool call ──"), "output: {output}");

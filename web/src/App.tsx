@@ -7,7 +7,14 @@ import {
   useAui,
   useAuiState,
 } from '@assistant-ui/react';
-import { ToolCallCard } from './ToolCallCard';
+import { FoldableToolCallCard } from './FoldableToolCallCard';
+import {
+  ToolFoldContext,
+  ToolGroupExpansionContext,
+  useThreadToolFold,
+  useToolGroupExpansionState,
+} from './ToolFoldContext';
+import { isMessageFullyFolded, type FoldPart } from './toolCoalescing';
 import { ReasoningPartAdapter } from './components/ReasoningPartAdapter';
 import { MessageTextPart } from './components/MessageTextPart';
 import { useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
@@ -63,7 +70,7 @@ export const MessageContent = () => (
   <MessagePrimitive.Content components={{
     Text: (props: any) => <MessageTextPart {...props} />,
     Reasoning: (props: any) => <ReasoningPartAdapter {...props} />,
-    tools: { Fallback: ToolCallCard }
+    tools: { Fallback: FoldableToolCallCard }
   }} />
 );
 
@@ -76,6 +83,25 @@ export const MyMessage = () => {
     return <CompactionMarker metadata={compactionMetadata} />;
   }
   return <ChatMessage />;
+};
+
+/**
+ * The thread's messages with consecutive same-key tool calls folded: the fold
+ * and each run's expanded state live here so every message and tool card
+ * sees the same view.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export const ThreadMessages = () => {
+  const threadMessages = useAuiState(s => s.thread.messages);
+  const toolFold = useThreadToolFold(threadMessages);
+  const groupExpansion = useToolGroupExpansionState();
+  return (
+    <ToolFoldContext.Provider value={toolFold}>
+      <ToolGroupExpansionContext.Provider value={groupExpansion}>
+        <ThreadPrimitive.Messages components={{ Message: MyMessage }} />
+      </ToolGroupExpansionContext.Provider>
+    </ToolFoldContext.Provider>
+  );
 };
 
 const ChatMessage = () => {
@@ -93,12 +119,22 @@ const ChatMessage = () => {
   );
   const [systemExpanded, setSystemExpanded] = useState(false);
   const { notes, openSession } = useContext(SubAgentNotesContext);
+  const fold = useContext(ToolFoldContext);
+  const content = useAuiState((s) => s.message.content) as readonly FoldPart[] | undefined;
 
+  // Sub-agent rows of a folded-away call move into its group's expanded list.
   const messageNotes = role === 'assistant'
-    ? notes.filter((note) => note.parentMessageId === messageId)
+    ? notes.filter((note) =>
+        note.parentMessageId === messageId &&
+        !(note.toolCallId !== undefined && fold.hidden.has(note.toolCallId)))
     : [];
 
-  if (isEmpty && messageNotes.length === 0) return null;
+  // A message whose only visible content is folded into a later card renders
+  // nothing, so it leaves no blank gap.
+  const fullyFolded = role === 'assistant' &&
+    isMessageFullyFolded({ id: messageId, role, content: content ?? [] }, fold);
+
+  if ((isEmpty || fullyFolded) && messageNotes.length === 0) return null;
 
   if (role === 'system') {
     return (
@@ -1180,7 +1216,7 @@ const MyThread = ({
 
       {(!isEmpty || reconciled.prompts.length > 0 || unattachedSurfaces.length > 0) && (
         <ThreadPrimitive.Viewport className="aui-thread-viewport">
-          <ThreadPrimitive.Messages components={{ Message: MyMessage }} />
+          <ThreadMessages />
           {unattachedSurfaces.map((surface) => (
             <A2uiSurfaceCard
               key={`${surface.surfaceId}:${surface.publishSeq}`}

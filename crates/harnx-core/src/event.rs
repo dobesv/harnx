@@ -89,6 +89,13 @@ pub enum ToolEvent {
         markdown: Option<String>,
         input: serde_json::Value,
         locations: Vec<ToolLocation>,
+        /// Opaque key from the tool's `harnx:coalesce` rule. Consecutive calls
+        /// with the same key can be folded into one row. `None` when the tool
+        /// declares no rule or a key argument is missing. Live emission
+        /// computes it once; replay copies the key persisted on the call's
+        /// result and never recomputes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coalesce_key: Option<String>,
     },
     Progress {
         id: String,
@@ -420,6 +427,41 @@ impl AgentSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Old readers and writers never see `coalesce_key` unless a call has one.
+    #[test]
+    fn started_coalesce_key_is_optional_on_the_wire() {
+        let started = |coalesce_key: Option<&str>| ToolEvent::Started {
+            id: "c1".into(),
+            name: "metis_session_wait".into(),
+            kind: ToolKind::Other,
+            markdown: None,
+            input: serde_json::json!({"session_id": "s"}),
+            locations: vec![],
+            coalesce_key: coalesce_key.map(str::to_string),
+        };
+        let unkeyed = serde_json::to_value(started(None)).unwrap();
+        assert!(
+            unkeyed["Started"].get("coalesce_key").is_none(),
+            "{unkeyed}"
+        );
+        let back: ToolEvent = serde_json::from_value(unkeyed).unwrap();
+        assert!(matches!(
+            back,
+            ToolEvent::Started {
+                coalesce_key: None,
+                ..
+            }
+        ));
+
+        let keyed = serde_json::to_value(started(Some("k"))).unwrap();
+        assert_eq!(keyed["Started"]["coalesce_key"], "k");
+        let back: ToolEvent = serde_json::from_value(keyed).unwrap();
+        assert!(matches!(
+            back,
+            ToolEvent::Started { coalesce_key: Some(key), .. } if key == "k"
+        ));
+    }
 
     #[test]
     fn agent_event_constructs_and_serializes() {
