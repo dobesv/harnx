@@ -3,7 +3,9 @@
 Run frontend commands from `review-web/`, never the repo root.
 Use [the standalone review UI verification and invariants](../docs/development/web.md#standalone-review-ui-review-web):
 `pnpm exec tsc -b` (never `tsc --noEmit`), `pnpm exec oxlint`, `pnpm exec vitest run`,
-`pnpm build`, and `umask 0002 && pnpm test:e2e`.
+`pnpm build`, and `umask 0002 && pnpm test:e2e`. The `umask 0002` only mirrors hosts with
+user-private groups; harnx-review enforces no cache permissions, and its startup under that
+umask is covered by `crates/harnx-review/tests/it/permissive_paths.rs`, not by e2e.
 
 - Backend HTTP, OAuth/CSRF, 429 throttle, and NATS review contracts:
   [harnx-review](../crates/harnx-review/README.md), [review state API](../crates/harnx-review/docs/state-api.md).

@@ -6,37 +6,64 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// Settings that keep git from reading user config, prompting, or reaching beyond HTTPS.
+const HARDENING: [&str; 20] = [
+    "credential.helper=",
+    "credential.useHttpPath=true",
+    "http.extraHeader=",
+    "http.followRedirects=false",
+    "http.sslVerify=true",
+    "core.fsmonitor=false",
+    "core.untrackedCache=false",
+    "core.sshCommand=false",
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.http.allow=never",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "fetch.fsckObjects=true",
+    "transfer.fsckObjects=true",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "pack.threads=1",
+    "pack.windowMemory=32m",
+    "core.deltaBaseCacheLimit=32m",
+];
+
 impl Git {
     pub(super) fn command(
         &self,
         repo: Option<&Path>,
         args: &[&str],
         token: Option<&Secret>,
+        supervise: Option<std::time::Duration>,
     ) -> Command {
-        let mut command = Command::new("git");
+        let mut command = match supervise {
+            Some(_) => {
+                let mut command = Command::new(&self.askpass);
+                command.arg("git");
+                command
+            }
+            None => Command::new("git"),
+        };
         self.isolate_git_environment(&mut command, args, token);
+        if let Some(deadline) = supervise {
+            command.env(
+                super::supervised::SUPERVISE_ENV,
+                deadline.as_millis().to_string(),
+            );
+        }
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        for setting in HARDENING {
+            command.arg("-c").arg(setting);
+        }
+        // A stalled transfer fails long before the clone/fetch deadline.
         for setting in [
-            "credential.helper=",
-            "credential.useHttpPath=true",
-            "http.extraHeader=",
-            "http.followRedirects=false",
-            "http.sslVerify=true",
-            "core.fsmonitor=false",
-            "core.untrackedCache=false",
-            "core.sshCommand=false",
-            "protocol.allow=never",
-            "protocol.https.allow=always",
-            "protocol.http.allow=never",
-            "submodule.recurse=false",
-            "fetch.recurseSubmodules=false",
-            "fetch.fsckObjects=true",
-            "transfer.fsckObjects=true",
-            "gc.auto=0",
-            "maintenance.auto=false",
-            "pack.threads=1",
-            "pack.windowMemory=32m",
-            "core.deltaBaseCacheLimit=32m",
+            format!("http.lowSpeedLimit={}", crate::policy::HTTP_LOW_SPEED_BYTES),
+            format!(
+                "http.lowSpeedTime={}",
+                crate::policy::HTTP_LOW_SPEED_SECONDS
+            ),
         ] {
             command.arg("-c").arg(setting);
         }
@@ -57,7 +84,7 @@ impl Git {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(supervise.is_none());
         command
     }
     fn isolate_git_environment(

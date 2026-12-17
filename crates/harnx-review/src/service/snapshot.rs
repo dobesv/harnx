@@ -21,6 +21,7 @@ impl Service {
     }
 
     /// Like `file`, reusing the gate's backend authorization when `access` carries a proof.
+    // qual:allow(iosp) — the requested file must be matched against the pinned comparison before its content is read.
     pub async fn file_with(
         &self,
         request: FileRequest,
@@ -66,6 +67,7 @@ impl Service {
     /// Like `verified_snapshot`, reusing the gate's backend authorization when `access` carries
     /// a proof. Clone acquisition, worktree checks and `ensure_commits` still run every call.
     /// The file list is shared with this replica's memo, so a hit doesn't copy it.
+    // qual:allow(iosp) — authorization, pin checks and the comparison must happen under one cache handle.
     pub async fn verified_snapshot_with(
         &self,
         snapshot: &Snapshot,

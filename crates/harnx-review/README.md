@@ -117,20 +117,30 @@ harnx-review --local-mode --addr 127.0.0.1:0
   session and review routes answer `503 initializing`; the web app retries with backoff. A
   rejected or stalled probe turns into `503 github_identity_failed` until restart; the
   cause is printed to stderr.
-- Without `--cache-root`, each process claims a private `i-<random>` cache directory
-  under `<user cache dir>/harnx-review/instances/` (with
-  `<temp dir>/harnx-review-<uid>` as the user cache dir when the OS reports none) and removes directories left by instances that are no
-  longer running. `--local-cache-base`
-  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. The base is accepted if
-  it isn't group- or other-writable (whoever owns it), if it's sticky like `/tmp`, if
-  it's below a 0700 directory you own, or if you own it, it isn't other-writable and its
-  group is your user-private group (umask 002 setups). Otherwise startup fails and asks
-  for `--cache-root`. `harnx-review/` below it is created 0700. `--cache-root` pins one
-  root, which only one process may use at a time, and keeps the strict rule that no
-  ancestor is group/other-writable. It can't be a generated `i-<random>` directory under
-  `harnx-review/instances/`, because another instance's cleanup could remove it. On Windows these checks don't run and ACLs aren't
-  inspected: the default `%LOCALAPPDATA%` is private to the user, and a custom base must
-  be too.
+- Without `--cache-root`, every local process on the host shares one cache root,
+  `<user cache dir>/harnx-review/` (`<temp dir>/harnx-review-<uid>` stands in for the user
+  cache dir when the OS reports none). A repository is cloned once and later processes,
+  including ones started after a restart, reuse the clone; warm fetches update it in place
+  while other processes keep reading. `--local-cache-base`
+  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. `--cache-root` names the
+  shared root directly, and local processes given the same `--cache-root` share it too. A
+  hosted replica can't use a root that local processes hold, or the other way round.
+- The shared root assumes one user and a local filesystem: processes coordinate with
+  `flock` locks under `.locks/` in the root. If your home directory is on NFS or another
+  network filesystem, point `--local-cache-base` at a host-local directory.
+- Nothing checks the mode, owner or symlinks of any existing cache root, base, fallback
+  (`<temp dir>/harnx-review-<uid>`), or ancestor: a group-writable `~/.cache` (umask 002), a
+  pre-created `<temp dir>/harnx-review-<uid>`, or a symlinked path works, and missing
+  directories along it (`harnx-review-<uid>/harnx-review/`) are created `0700` on Unix. Its
+  `.locks/` and `.failures/` directories are created by the service and rejected if they're
+  symlinks. Keeping the default, fallback, or chosen path and its ancestors private is your
+  responsibility; on a multi-user host, put `--local-cache-base` or `--cache-root` under a
+  directory only you can access instead of relying on defaults or a shared temp directory.
+  See [cache filesystem permissions](../../docs/deployment/review.md#cache-filesystem-permissions).
+- Upgrading from a version that used per-process `harnx-review/instances/` directories:
+  the new version ignores that tree. Stop the old local processes, then delete it with
+  `rm -rf ~/.cache/harnx-review/instances` (or the same path under your
+  `--local-cache-base`).
 - `--auth-config`, `--public-base`, non-loopback `--addr` and GitHub App credentials are
   rejected. OAuth (`/auth/*`) and machine (`api/machine/*`) routes aren't mounted.
 - Every request must carry `Host: <bound addr>`. Writes also need
@@ -265,33 +275,85 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 - 4 concurrent Git subprocesses, 120-second command/queue deadline, 8 MiB per output pipe.
 - 1 MiB per rendered file side; binary/large placeholders retain file ids and paths.
 - 2,000 changed files; 20,000 tree entries; 128 MiB total local scan bytes, streamed in 8 KiB chunks.
-- 128 cached/active repositories, 2 GiB per repo, 10 GiB total cache; idle TTL 7 days.
+- 128 cached/active repositories, 2 GiB per repo, 10 GiB total cache; idle TTL 14 days
+  (`--cache-idle-seconds`). Clone and fetch commands get 30 minutes; other git commands keep
+  the 120-second deadline.
 - Fetch throttle 30 seconds, with a missing-ref retry; successful fetch prunes deleted refs
   and applies force updates to `refs/remotes/origin/*`. Branch inventory is limited to
   40 GitHub API pages of 100 heads. An incomplete inventory never replaces tracking refs.
 - 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
   64 KiB URL, 8 MiB JSON response/static asset cap. Text diff computation has a 100 ms budget.
 
-Each replica owns its cache root with an OS file lock. On Unix, new roots are created
-with mode `0700` before any Git fetch; existing roots must already have that mode and
-belong to the service's effective UID. Insecure roots fail startup without changing
-permissions or sweeping data. Staged and published objects stay beneath this private
-root. See [cache filesystem privacy](../../docs/deployment/review.md#cache-filesystem-privacy)
-for upgrade recovery, trusted-parent requirements and non-Unix ACL prerequisites.
+A hosted replica owns its cache root exclusively with an OS file lock; local-mode processes
+share theirs (see [Local mode](#local-mode)). The cache holds clones of the
+repositories under review, so keep it away from other users. harnx-review doesn't check or
+change the mode, owner or symlinks of any existing cache root, default/fallback base, or
+ancestor; missing directories it creates start as `0700` on Unix, and keeping the path
+private is the operator's responsibility. See [cache filesystem
+permissions](../../docs/deployment/review.md#cache-filesystem-permissions) for multi-user
+and container guidance.
 Configured-local checkouts are never chmodded or moved by cache management.
 
-Active handles exclude eviction;
-idle eviction atomically renames a clone before deletion. Clone publication is atomic.
-Network cache mutations serialize under a storage-budget lock; cached reads in other repos
-remain independent. Reserve worst-case repo growth before fetching, monitor disk usage
-every 200 ms, and reject over-limit publication/completion. Short transient disk overshoot
-between checks is possible; provision filesystem/container disk quotas for a hard physical
-limit. No shared cache volume, partial clone/promisor fetch or per-blob GitHub API read.
+Processes sharing a root coordinate per repository with `flock` locks in `.locks/`: readers
+hold a shared lock, one writer at a time holds the write lock, and storage admission,
+eviction, sweeps, cold clones, and growing warm fetches (both branch refreshes and
+missing-commit fetches) hold a root-wide maintenance lock across the `git` clone or fetch. A
+cold clone or growing warm fetch on one repository therefore delays other cold clones and
+growing fetches on the same root, while ready reads that need no writer continue without
+blocking. A cold clone is built in a hidden
+`.clone-<id>-<nonce>` stage and published by renaming it into place; a dead writer's stage
+is never published and is removed by the next writer or sweep. Warm fetches update the
+clone in place, and new commits become visible only once they're published, so readers in
+other processes keep serving the commits they had. Idle eviction renames a clone to an
+`.evict-` tombstone before deleting it, and never while another process reads it; the
+last-use time is the mtime of the clone's `harnx-review-used` file. Reserve worst-case repo
+growth before fetching, monitor disk usage every 200 ms, and measure the clone after every
+fetch, even a failed one. Before warm publication, also admit a conservative bound on new
+loose refs, existing reflog appends and binding growth under the same reservation; an
+already-present pin reserves only its metadata growth. A clone over the per-repo limit is
+marked condemned in `.failures/` before any ref is published, so new requests get an error,
+and is deleted once current readers finish. Short transient disk overshoot between checks
+is possible; provision filesystem/container disk quotas for a hard physical limit. No partial
+clone/promisor fetch or per-blob GitHub API read, and no cache volume shared between hosts.
+
+Clones and fetches run as detached writer jobs, so a request never holds one open. A
+request that needs a clone or a missing commit starts the job (or joins one already
+running for the same repository and commit) and waits up to 3 seconds for it. If the job
+hasn't finished, the request answers `503 preparing` with `Retry-After: 2` (see
+[state API](docs/state-api.md#preparing)) and the job keeps running; dropping the request
+doesn't cancel it. A refresh that only checks whether a branch moved never delays a
+request: it serves the tip already cached. Each process runs at most 4 writer jobs at a
+time; past that, a request needing a new one also gets `preparing`. While another process
+holds a repository's write lock, requests in this process get `preparing` too. A busy
+cleanup read lock at writer handoff or cache capacity held by active readers/writers also
+returns `preparing` without clone-failure backoff. `reviews_link`
+starts the cold clone in the background, so the linked page usually finds it running or
+done. A clone that fails with a repository error (for example oversize) records the error
+in `.failures/<id>.json`; every process sharing the root returns that error without
+retrying for 3 minutes, and the next successful clone clears the record. Job failures are
+logged to stderr. Configured-local sources never answer `preparing`.
+
+On Unix, Git commands that write to the cache run under a small supervisor (the `harnx-review`
+binary itself, re-executed; no external tool is needed) that inherits the repository's write
+lock (and the root-wide maintenance lock during cold clones and growing warm fetches). If
+the service process is killed, the supervisor keeps those locks held until it has killed
+and reaped the git process group, so no other process can touch the repository while an
+orphaned git could still write, and other repositories' cold clones and growing fetches on
+the same root wait until it clears (ready reads that need no writer keep running). On Linux
+the worst case before another process can take over is the fetch timeout (30 minutes) plus a
+2-second kill grace. On other Unix systems the bound is best effort: the supervisor can't
+adopt grandchildren that escape the process group. Windows uses kill-on-drop and a Windows
+Job Object to terminate Git children instead of a Unix supervisor with inherited locks.
+The next writer removes leftover temp packs and stale ref `.lock` files.
 
 Numeric cache directories include checked immutable-id sidecars. Corrupt/unbound directories
-are never reused or automatically evicted; they count toward quotas but do not prevent
-unrelated repositories starting. To recover, stop this replica and remove its corrupt cache
-directory. Hidden incomplete clones/eviction tombstones are removed at startup/cleanup.
+are never reused or automatically evicted; they count toward quotas. Unrelated repositories
+can start when capacity permits. If those directories alone leave too little capacity even
+after every trusted eviction, requests return terminal `413 resource_limit` naming operator
+removal, not `preparing`. This root-capacity error is not recorded as a clone failure; an
+immediate retry can succeed after recovery. To recover, stop processes sharing the root
+and remove the corrupt cache directory. Hidden incomplete clones/eviction tombstones are
+removed at startup/cleanup.
 
 **Upgrading a pre-provenance cache:** An old id-only sidecar does not prove which
 repository supplied its objects. Stop the old replica and start the new one with an empty
@@ -299,6 +361,14 @@ cache root; never add the provenance field to an old sidecar. Reopening a pin on
 replica still requires GitHub to have its objects. Upgrade all replicas and their web
 assets together; see [committed review key compatibility](docs/state-api.md#upgrade-from-mixed-source-committed-keys)
 for the separate NATS migration boundary.
+
+**Rolling back to an older binary:** Drain all writers (including Unix supervisor children)
+before downgrading and start the older binary on a separate, fresh, private cache root. Newer
+`harnx-review-binding.json` files contain `inventory_generation` and `publishing` fields
+rejected by older binaries (`deny_unknown_fields`), and older startup sweeps delete
+`.clone-*` directories without honoring `.locks/` writer leases held by orphaned Unix
+supervisors. Expect cold clones and potentially unrecoverable old pins on the fresh root;
+see [Rolling back to an older binary](../../docs/deployment/review.md#rolling-back-to-an-older-binary).
 
 ## Verify
 

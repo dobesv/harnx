@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 const PLAN_URL_MAX: usize = 1024;
 
 /// Each call may compare a pushed head against GitHub before it answers.
-const TOOL_TIMEOUT_SECS: u64 = 60;
+pub(super) const TOOL_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +89,7 @@ pub(super) fn all() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", "description": "GitHub owner/name"},
-                    "head": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Pushed branch, tag or commit to review"},
+                    "head": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Pushed branch name or full 40-character commit id to review"},
                     "base": {"type": "string", "minLength": 1, "maxLength": 255, "description": "Base branch or commit; defaults to the repository's default branch"}
                 },
                 "required": ["repo", "head"],

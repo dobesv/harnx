@@ -37,7 +37,7 @@ export HARNX_REVIEW_CA_CERT=/run/secrets/harnx-review/ca.pem
 | `HARNX_REVIEW_TOKEN` | Optional injected bearer instead of file; never a CLI flag. Prefer the file mount. |
 | `HARNX_REVIEW_CLIENT_CERT`, `HARNX_REVIEW_CLIENT_KEY` | Optional independent mTLS pair, configured together. Unencrypted PEM files. |
 | `HARNX_REVIEW_CA_CERT` | Optional private ingress CA; otherwise curl's configured/system trust. |
-| `HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS` | Each helper request, including connect/read: 15 seconds, configurable >0 through 180. Connect budget is at most 10 seconds. Cold clones may need a higher request budget. |
+| `HARNX_REVIEW_REQUEST_TIMEOUT_SECONDS` | Each helper request, including connect/read: 15 seconds, configurable >0 through 180. Connect budget is at most 10 seconds. A cold clone doesn't need a higher budget: the server answers `preparing` within a few seconds (see below). |
 
 HTTPS required except loopback HTTP fixtures/development. Curl configuration files are
 disabled. Bearer header goes to curl on stdin, JSON body through a separate private file
@@ -86,6 +86,15 @@ replies/completion and explicit empty approvals. An absent review returns HTTP 2
 `review_exists:false,ready:false,comments:[]` after repository/machine authorization. URL
 operation resolves and opens a review; comments reads don't create one. No journal,
 submission sequence, cursor, consumption file or exactly-once guarantee.
+
+While the service is still cloning the repository (or fetching a commit it needs), it
+answers HTTP 503 `preparing` with `retry_after_seconds`. The `url` operation retries it,
+sleeping `retry_after_seconds` (capped at 30) between attempts, for up to 240 seconds in
+total; each attempt still uses the request budget, cut short at that deadline. If the
+repository still isn't ready, it returns exit 1 with
+`{"error":"review_preparing","message":"Repository is still being cloned; retry in N seconds","url":...,"retry_after_seconds":N}`.
+Run `url` again later; nothing was created. `comments`, `reply` and `resolve` make a single
+attempt and return that same `review_preparing` result instead of retrying.
 
 `reply` reads 1..16384 UTF-8 bytes from stdin. Mutations need current retention generation
 and thread `version`, not `content_version`. On conflict/expiry/ambiguous transport

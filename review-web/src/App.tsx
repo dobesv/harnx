@@ -16,8 +16,19 @@ import type {
   ViewedState,
   ViewedVersion,
 } from './types.ts';
-import { ReviewApiClient, isApiError, newIdempotencyKey, type ApiError } from './lib/api.ts';
-import { FILE_FETCH_TIMEOUT_MS, FileFetchScheduler } from './lib/fileScheduler.ts';
+import {
+  ReviewApiClient,
+  isApiError,
+  isPreparingError,
+  newIdempotencyKey,
+  PREPARING_MAX_WAIT_MS,
+  type ApiError,
+} from './lib/api.ts';
+import {
+  FILE_FETCH_TIMEOUT_MS,
+  FileFetchScheduler,
+  type FileFetchOutcome,
+} from './lib/fileScheduler.ts';
 import {
   createCooldownSchedule,
   DEFAULT_RATE_LIMIT_RETRY_AFTER_SECONDS,
@@ -175,6 +186,7 @@ export function App() {
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const [retainedTarget, setRetainedTarget] = useState<ReviewTarget | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
+  const [comparePreparing, setComparePreparing] = useState(false);
   const [compareError, setCompareError] = useState<FormErrorState | null>(null);
 
   const [reviewVersion, setReviewVersion] = useState<ReviewVersion | null>(null);
@@ -470,6 +482,7 @@ export function App() {
     setViewedBusyKeys({});
     setCompareError(null);
     setCompareLoading(false);
+    setComparePreparing(false);
     setActiveFileKey(null);
     setSidebarOpen(false);
     setAccessDenied(null);
@@ -993,6 +1006,11 @@ export function App() {
           handleForbidden(error.code, error.message);
         } else if (error.status === 429) {
           applyRateLimitCooldown(error, mode);
+        } else if (mode === 'mutation' && isPreparingError(error)) {
+          return {
+            code: 'preparing',
+            message: 'Repository is updating; try again in a moment',
+          };
         }
         return { code: error.code, message: error.message };
       }
@@ -1018,14 +1036,27 @@ export function App() {
       const { epoch: capturedEpoch, signal: epochSignal } = bumpReadEpoch();
       clearProtectedPayloads();
       const requestScope = { csrfToken: activeSession.csrf_token, signal: epochSignal };
+      const preparingDeadlineMs = Date.now() + PREPARING_MAX_WAIT_MS;
+      const onPreparing = () => {
+        if (isCurrentEpoch(capturedEpoch, epochSignal)) {
+          setComparePreparing(true);
+        }
+      };
       setCompareLoading(true);
+      setComparePreparing(false);
       let comparisonCommitted = false;
 
       try {
         if (params.snapshot) {
-          const verified = await client.reopenSnapshot(params.snapshot, requestScope);
+          const verified = await client.reopenSnapshotWhenReady(params.snapshot, requestScope, {
+            deadlineMs: preparingDeadlineMs,
+            onPreparing,
+          });
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-          const openedReview = await client.openReview(verified.snapshot, requestScope);
+          const openedReview = await client.openReviewWhenReady(verified.snapshot, requestScope, {
+            deadlineMs: preparingDeadlineMs,
+            onPreparing,
+          });
           if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
           if (!isSameReviewTarget(openedReview.review.target, verified.target)) return;
 
@@ -1068,7 +1099,11 @@ export function App() {
           return;
         }
 
-        const result = await client.compare(params, epochSignal);
+        const result = await client.compareWhenReady(params, {
+          signal: epochSignal,
+          deadlineMs: preparingDeadlineMs,
+          onPreparing,
+        });
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (result.review && !isSameReviewTarget(result.review.review.target, result.target)) {
           return;
@@ -1167,6 +1202,7 @@ export function App() {
       } finally {
         if (isCurrentEpoch(capturedEpoch, epochSignal)) {
           setCompareLoading(false);
+          setComparePreparing(false);
         }
       }
     },
@@ -1221,10 +1257,16 @@ export function App() {
   ]);
 
   const fetchSingleFile = useCallback(
-    async (snapshot: Snapshot, file: FileEntry, callerSignal?: AbortSignal) => {
+    async (
+      snapshot: Snapshot,
+      file: FileEntry,
+      callerSignal?: AbortSignal,
+    ): Promise<FileFetchOutcome> => {
       const activeSession = sessionRef.current;
       const capturedCooldownSeq = rateLimitSeqRef.current;
-      if (!client || !activeSession || isRateLimitCooldownActive()) return;
+      if (!client || !activeSession || isRateLimitCooldownActive()) {
+        return { status: 'done' };
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       // Use setTimeout + AbortController rather than AbortSignal.timeout() so Vitest fake
@@ -1242,6 +1284,7 @@ export function App() {
       );
       const key = fileKey(file);
       let isRateLimitedError = false;
+      let retryingPreparing = false;
 
       setFileLoading((prev) => ({ ...prev, [key]: true }));
       failedFileKeysRef.current.delete(key);
@@ -1256,13 +1299,18 @@ export function App() {
           csrfToken: activeSession.csrf_token,
           signal: combinedSignal,
         });
-        if (!isCurrentEpoch(capturedEpoch, epochSignal) || callerSignal?.aborted) return;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal) || callerSignal?.aborted) {
+          return { status: 'done' };
+        }
         loadedFileKeysRef.current.add(key);
         setFileContents((prev) => ({ ...prev, [key]: content }));
         clearRateLimitCooldownSince(capturedCooldownSeq);
+        return { status: 'done' };
       } catch (error) {
         isRateLimitedError = isApiError(error) && error.status === 429;
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) {
+          return { status: 'done' };
+        }
         if (callerSignal?.aborted && !isRateLimitedError) {
           if (isRateLimitCooldownActive()) {
             const rateLimitError: FormErrorState = {
@@ -1275,7 +1323,7 @@ export function App() {
               [key]: rateLimitError,
             }));
           }
-          return;
+          return { status: 'done' };
         }
         if (timedOut && !isRateLimitedError) {
           const timeoutError: FormErrorState = {
@@ -1284,19 +1332,27 @@ export function App() {
           };
           failedFileKeysRef.current.add(key);
           setFileErrors((prev) => ({ ...prev, [key]: timeoutError }));
-          return;
+          return { status: 'done' };
+        }
+        if (isPreparingError(error)) {
+          retryingPreparing = true;
+          return { status: 'preparing', error };
         }
         const formatted = handleApiFailure(error, 'file');
-        if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+        if (!isCurrentEpoch(capturedEpoch, epochSignal)) {
+          return { status: 'done' };
+        }
         failedFileKeysRef.current.add(key);
         setFileErrors((prev) => ({ ...prev, [key]: formatted }));
         if (isApiError(error) && (error.status === 409 || error.status === 410)) {
           setCompareError(formatted);
         }
+        return { status: 'done' };
       } finally {
         globalThis.clearTimeout(timeoutId);
         cleanup();
         if (
+          !retryingPreparing &&
           isCurrentEpoch(capturedEpoch, epochSignal) &&
           (!callerSignal?.aborted || isRateLimitedError || isRateLimitCooldownActive())
         ) {
@@ -1308,13 +1364,15 @@ export function App() {
   );
 
   const fetchSingleFileRef = useRef(fetchSingleFile);
+  const handleApiFailureRef = useRef(handleApiFailure);
 
   useLayoutEffect(() => {
     clientRef.current = client;
     accessDeniedRef.current = accessDenied;
     comparisonSnapshotRef.current = comparison?.snapshot ?? null;
     fetchSingleFileRef.current = fetchSingleFile;
-  }, [client, accessDenied, comparison, fetchSingleFile]);
+    handleApiFailureRef.current = handleApiFailure;
+  }, [client, accessDenied, comparison, fetchSingleFile, handleApiFailure]);
 
   useLayoutEffect(() => {
     const scheduler = new FileFetchScheduler({
@@ -1344,6 +1402,29 @@ export function App() {
         return true;
       },
       startFetch: (snapshot, file, signal) => fetchSingleFileRef.current(snapshot, file, signal),
+      onPreparingExhausted: (snapshot, file, error) => {
+        if (
+          epochControllerRef.current.signal.aborted ||
+          comparisonSnapshotRef.current !== snapshot
+        ) {
+          return;
+        }
+        const key = fileKey(file);
+        const formatted = handleApiFailureRef.current(error, 'file');
+        failedFileKeysRef.current.add(key);
+        setFileErrors((prev) => ({ ...prev, [key]: formatted }));
+        setFileLoading((prev) => ({ ...prev, [key]: false }));
+      },
+      onPreparingCancelled: (snapshot, file) => {
+        if (
+          epochControllerRef.current.signal.aborted ||
+          comparisonSnapshotRef.current !== snapshot
+        ) {
+          return;
+        }
+        const key = fileKey(file);
+        setFileLoading((prev) => ({ ...prev, [key]: false }));
+      },
     });
     fileSchedulerRef.current = scheduler;
     return () => {
@@ -3509,7 +3590,9 @@ export function App() {
           <main className="rv-content-column">
             {compareLoading && !visibleComparison && !visibleReviewVersion && (
               <div className="rv-loading-panel" role="status">
-                Loading comparison and review state...
+                {comparePreparing
+                  ? "Cloning repository. Large repositories can take a few minutes; this page will update when it's ready."
+                  : 'Loading comparison and review state...'}
               </div>
             )}
 

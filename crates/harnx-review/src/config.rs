@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod limits;
+
 use crate::policy;
+pub use limits::Limits;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context};
@@ -48,65 +51,6 @@ impl std::str::FromStr for LocalRepo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Limits {
-    pub git_timeout: Duration,
-    pub git_processes: usize,
-    pub git_output_bytes: usize,
-    pub max_file_bytes: usize,
-    pub max_files: usize,
-    pub max_tree_files: usize,
-    pub max_worktree_bytes: u64,
-    pub max_repo_bytes: u64,
-    pub max_cache_bytes: u64,
-    pub max_repositories: usize,
-    pub cache_idle_ttl: Duration,
-    pub fetch_interval: Duration,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            git_timeout: Duration::from_secs(policy::GIT_TIMEOUT_SECONDS),
-            git_processes: policy::GIT_PROCESSES,
-            git_output_bytes: policy::GIT_OUTPUT_BYTES,
-            max_file_bytes: policy::RENDER_FILE_BYTES,
-            max_files: policy::COMPARE_FILES,
-            max_tree_files: policy::TREE_FILES,
-            max_worktree_bytes: policy::WORKTREE_BYTES,
-            max_repo_bytes: policy::REPOSITORY_BYTES,
-            max_cache_bytes: policy::CACHE_BYTES,
-            max_repositories: policy::CACHE_REPOSITORIES,
-            cache_idle_ttl: Duration::from_secs(policy::CACHE_IDLE_SECONDS),
-            fetch_interval: Duration::from_secs(policy::FETCH_INTERVAL_SECONDS),
-        }
-    }
-}
-
-impl Limits {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        let zero_counts = [
-            self.git_processes,
-            self.git_output_bytes,
-            self.max_file_bytes,
-            self.max_files,
-            self.max_tree_files,
-            self.max_repositories,
-        ]
-        .contains(&0);
-        let zero_storage = [self.max_worktree_bytes, self.max_repo_bytes].contains(&0);
-        if zero_counts
-            || zero_storage
-            || self.max_cache_bytes < self.max_repo_bytes
-            || self.git_timeout.is_zero()
-            || self.cache_idle_ttl.is_zero()
-        {
-            bail!("resource limits must be positive; cache size must cover repository size");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct ServiceConfig {
     pub public_base: Url,
     pub cache_root: PathBuf,
@@ -117,11 +61,6 @@ pub struct ServiceConfig {
     pub web_assets: Option<PathBuf>,
     pub limits: Limits,
     pub askpass: PathBuf,
-    /// The local-mode cache base (the user's cache directory or `--local-cache-base`) when
-    /// `cache_root` lies beneath it. It may be group-writable when the user owns it and its
-    /// group is the user's private group; see `cache::privacy::prepare_root_in_owned`. `None`
-    /// keeps the strict ancestor rule.
-    pub owned_cache_base: Option<PathBuf>,
 }
 
 impl ServiceConfig {
@@ -174,12 +113,12 @@ pub struct Cli {
     /// Default http://127.0.0.1:8086/. Local mode derives it from the bound address instead.
     #[arg(long, env = "HARNX_REVIEW_PUBLIC_BASE")]
     pub public_base: Option<Url>,
-    /// Default .harnx-review-cache. Local mode defaults to a per-process directory under the
-    /// user cache directory.
+    /// Default .harnx-review-cache. Local mode defaults to `harnx-review` under the user
+    /// cache directory, shared by every local-mode process of this user.
     #[arg(long, env = "HARNX_REVIEW_CACHE_ROOT")]
     pub cache_root: Option<PathBuf>,
-    /// Local mode only: keep the per-process cache roots under this directory instead of the
-    /// user cache directory. Unlike --cache-root, several instances can share it.
+    /// Local mode only: use `<this directory>/harnx-review` as the shared cache root instead
+    /// of the one under the user cache directory.
     #[arg(
         long,
         env = "HARNX_REVIEW_LOCAL_CACHE_BASE",
@@ -212,7 +151,7 @@ pub struct Cli {
     pub max_repo_bytes: u64,
     #[arg(long, default_value_t = 10_737_418_240)]
     pub max_cache_bytes: u64,
-    #[arg(long, default_value_t = 604800)]
+    #[arg(long, default_value_t = policy::CACHE_IDLE_SECONDS)]
     pub cache_idle_seconds: u64,
 }
 
@@ -236,7 +175,6 @@ impl Cli {
             local_root: self.local_root,
             web_assets,
             askpass: std::env::current_exe()?,
-            owned_cache_base: None,
             limits: Limits {
                 git_processes: self.git_processes,
                 git_timeout: Duration::from_secs(self.git_timeout_seconds),
@@ -420,6 +358,25 @@ mod tests {
             "/keys/app.pem"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn idle_ttl_defaults_to_the_policy_constant_and_the_flag_overrides_it() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = EnvGuard::remove("HARNX_REVIEW_GITHUB_TOKEN_FILE");
+        let cli = Cli::try_parse_from(["harnx-review"]).unwrap();
+        assert_eq!(cli.cache_idle_seconds, policy::CACHE_IDLE_SECONDS);
+        assert_eq!(policy::CACHE_IDLE_SECONDS, 14 * 86_400);
+        let config = cli.service_config().unwrap();
+        assert_eq!(
+            config.limits.cache_idle_ttl,
+            Duration::from_secs(policy::CACHE_IDLE_SECONDS)
+        );
+        let cli = Cli::try_parse_from(["harnx-review", "--cache-idle-seconds", "60"]).unwrap();
+        assert_eq!(
+            cli.service_config().unwrap().limits.cache_idle_ttl,
+            Duration::from_secs(60)
+        );
     }
 
     #[test]

@@ -199,16 +199,33 @@ async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     drop(service);
     let mut config = fixture.config("cache");
     config.limits.max_repositories = 1;
-    let service = Service::new(config, fixture.github()).await.unwrap();
+    let root = config.cache_root.clone();
+    let service = Service::new_shared(config.clone(), fixture.github())
+        .await
+        .unwrap();
+    let peer = Service::new_shared(config, fixture.github()).await.unwrap();
     fixture.state.id.store(100, Ordering::SeqCst);
-    assert_eq!(
-        service
-            .compare(request(&fixture), 100)
-            .await
-            .unwrap_err()
-            .code,
-        "resource_limit"
-    );
+    // No reader release can free the unknown directory's slot. Surface operator action,
+    // without poisoning the next clone after that action (in this process or its peer).
+    for service in [&service, &peer] {
+        let error = service.compare(request(&fixture), 100).await.unwrap_err();
+        assert_eq!(error.code, "resource_limit");
+        assert_eq!(
+            error.message,
+            "cache full; unbound repositories require operator removal"
+        );
+        assert!(!root.join(".failures/100.json").exists());
+        assert!(root.join("999/invalid").exists());
+        assert!(
+            root.join("42").exists(),
+            "do not evict healthy clones for an impossible admission"
+        );
+    }
+    std::fs::remove_dir_all(root.join("999")).unwrap();
+    for service in [&service, &peer] {
+        let ready = service.compare(request(&fixture), 100).await.unwrap();
+        assert_eq!(ready.snapshot.repo.id, 100);
+    }
 }
 
 #[tokio::test]
@@ -611,54 +628,8 @@ async fn replica_render_limits_and_presentation_flags_cannot_change_pinned_file_
 #[tokio::test]
 async fn criss_cross_uses_github_best_ancestor_and_cold_reopen_keeps_it() {
     let fixture = Fixture::new().await;
-    let tree = git(
-        &fixture.checkout,
-        &["rev-parse", &format!("{}^{{tree}}", fixture.base)],
-    )
-    .await;
-    let a = git(
-        &fixture.checkout,
-        &["commit-tree", &tree, "-p", &fixture.base, "-m", "side a"],
-    )
-    .await;
-    let b = git(
-        &fixture.checkout,
-        &["commit-tree", &tree, "-p", &fixture.base, "-m", "side b"],
-    )
-    .await;
-    let left = git(
-        &fixture.checkout,
-        &["commit-tree", &tree, "-p", &a, "-p", &b, "-m", "left merge"],
-    )
-    .await;
-    let right = git(
-        &fixture.checkout,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            &b,
-            "-p",
-            &a,
-            "-m",
-            "right merge",
-        ],
-    )
-    .await;
-    git(
-        &fixture.checkout,
-        &[
-            "push",
-            "--force",
-            fixture.remote.to_str().unwrap(),
-            &format!("{left}:refs/heads/main"),
-            &format!("{right}:refs/heads/feature/name"),
-        ],
-    )
-    .await;
-    let candidates = git(&fixture.remote, &["merge-base", "--all", &left, &right]).await;
-    assert_eq!(candidates.lines().count(), 2);
-    let expected = candidates.lines().last().unwrap();
+    let (_, _, expected) = fixture.push_criss_cross().await;
+    let expected = expected.as_str();
     let service = fixture.service("criss-a").await;
     let comparison = service.compare(request(&fixture), 42).await.unwrap();
     assert_eq!(comparison.snapshot.merge_base_sha, expected);

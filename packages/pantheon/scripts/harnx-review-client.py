@@ -17,6 +17,11 @@ import time
 from urllib.parse import quote, urlsplit
 
 MAX_BYTES = 64 * 1024
+# How long `url` keeps retrying while the service clones the repository (`503 preparing`).
+# Covers the sleeps and every attempt's curl --max-time.
+PREPARING_WAIT_SECONDS = 240
+PREPARING_RETRY_DEFAULT = 2
+PREPARING_RETRY_MAX = 30
 SECRET_DIR = Path("/run/secrets/harnx-review")
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 
@@ -28,6 +33,24 @@ class ClientError(Exception):
 
 def fail(code, message, url=""):
     raise ClientError(code, message, url)
+
+
+class Preparing(ClientError):
+    """The service is still cloning or fetching the repository; the same request may be
+    retried after `retry_after_seconds`."""
+
+    def __init__(self, retry_after, url):
+        super().__init__("review_preparing",
+                         f"Repository is still being cloned; retry in {retry_after} seconds", url)
+        self.retry_after = retry_after
+        self.result["retry_after_seconds"] = retry_after
+
+
+def retry_after(result):
+    value = result.get("retry_after_seconds")
+    if type(value) is not int or value <= 0:
+        return PREPARING_RETRY_DEFAULT
+    return min(value, PREPARING_RETRY_MAX)
 
 
 def encode(value):
@@ -173,7 +196,7 @@ def capture_response(child, timeout, url, token):
         fail("invalid_response", "Missing HTTP status", url)
 
 
-def request(args, path, method="GET", body=None):
+def request(args, path, method="GET", body=None, deadline=None):
     base = public_base(args.base_url)
     token = token_value()
     url = fallback_url(args, base)
@@ -182,6 +205,10 @@ def request(args, path, method="GET", body=None):
     timeout = args.request_timeout_seconds
     if not math.isfinite(timeout) or timeout <= 0 or timeout > 180:
         fail("invalid_configuration", "Request timeout must be >0 and <=180 seconds", url)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise Preparing(PREPARING_RETRY_DEFAULT, url)
     command = ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*",
                "--proto", "=http,https", "--max-redirs", "0", "--connect-timeout", str(min(10, timeout)),
                "--max-time", str(timeout), "--request", method, "--header", "@-",
@@ -206,6 +233,8 @@ def request(args, path, method="GET", body=None):
     recovery = result.get("url")
     if safe_public_url(recovery):
         url = recovery
+    if status == 503 and result.get("error") == "preparing":
+        raise Preparing(retry_after(result), url)
     if status != 200:
         code = result.get("error", "")
         if code not in ("review_output_too_large", "review_conflict", "review_expired", "review_unavailable", "comment_not_submitted"):
@@ -217,6 +246,29 @@ def request(args, path, method="GET", body=None):
     if len(encode(result)) > MAX_BYTES:
         fail("review_output_too_large", "Rendered response exceeds 64 KiB; open review URL", url)
     return result
+
+
+def while_preparing(send):
+    """Repeats `send` while the service answers `preparing`, sleeping as it asks, until
+    `PREPARING_WAIT_SECONDS` have passed. An attempt cut off by that deadline after a
+    `preparing` answer reports `review_preparing`, not a transport error."""
+    deadline = time.monotonic() + PREPARING_WAIT_SECONDS
+    last = None
+    while True:
+        try:
+            return send(deadline)
+        except Preparing as error:
+            last = error
+        except ClientError as error:
+            # curl starts its --max-time after the deadline arithmetic, so an attempt the
+            # deadline cut off ends at or just after it; earlier failures are real.
+            if last is None or error.result["error"] != "review_transport_error" or time.monotonic() < deadline - 1:
+                raise
+            raise last from error
+        remaining = deadline - time.monotonic()
+        if remaining <= last.retry_after:
+            raise last
+        time.sleep(last.retry_after)
 
 
 def fallback_url(args, base):
@@ -293,7 +345,7 @@ def operation(args):
         owner, name = args.repo.split("/")
         body = {"repo": {"owner": owner, "name": name}, "head": args.head,
                 "base": args.base, "head_label": args.head_label, "repo_id": args.repo_id}
-        return request(args, "api/machine/url", "POST", body)
+        return while_preparing(lambda deadline: request(args, "api/machine/url", "POST", body, deadline))
     if args.repo_id <= 0 or not SHA.fullmatch(args.head_sha):
         fail("invalid_argument", "Positive immutable repository id and full pushed SHA required")
     path = f"api/machine/reviews/{args.repo_id}/{args.head_sha.lower()}"

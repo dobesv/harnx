@@ -9,7 +9,6 @@ use std::{
     },
 };
 
-use process_wrap::tokio::ChildWrapper;
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -33,19 +32,33 @@ pub struct Git {
     pub metrics: GitMetrics,
 }
 
-struct Running(Box<dyn ChildWrapper>);
-impl Drop for Running {
-    fn drop(&mut self) {
-        if self.0.id().is_some() {
-            let _ = self.0.start_kill();
-        }
-    }
+/// A write-capable git command: it runs under the supervisor with `timeout` as its deadline
+/// and inherits `locks`, so they stay held until git's whole process tree is gone.
+pub(crate) struct Supervision<'a> {
+    pub locks: &'a [&'a std::fs::File],
+    pub timeout: std::time::Duration,
 }
 
 #[derive(Debug)]
 pub struct Output {
     pub success: bool,
     pub stdout: Vec<u8>,
+    code: Option<i32>,
+}
+
+pub(crate) fn git_timeout() -> Error {
+    Error::new(
+        axum::http::StatusCode::GATEWAY_TIMEOUT,
+        "git_timeout",
+        "Git deadline exceeded",
+    )
+}
+pub(crate) fn git_failed() -> Error {
+    Error::new(
+        axum::http::StatusCode::BAD_GATEWAY,
+        "git_failed",
+        "Git operation failed",
+    )
 }
 impl Output {
     pub fn text(&self) -> Result<&str> {
@@ -56,11 +69,7 @@ impl Output {
         if self.success {
             Ok(self)
         } else {
-            Err(Error::new(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "git_failed",
-                "Git operation failed",
-            ))
+            Err(git_failed())
         }
     }
 }
@@ -97,17 +106,56 @@ impl Git {
         disk_guard: Option<&Path>,
         input: Option<&[u8]>,
     ) -> Result<Output> {
+        self.execute(repo, args, token, disk_guard, input, None)
+            .await
+    }
+
+    /// Like [`Self::run_with_input`] for a command that writes to a cached repository.
+    // qual:allow(srp, max_parameters=6) reason: "run_with_input's arguments plus the supervision that holds the caller's locks"
+    pub(crate) async fn run_held(
+        &self,
+        repo: Option<&Path>,
+        args: &[&str],
+        token: Option<&Secret>,
+        disk_guard: Option<&Path>,
+        input: Option<&[u8]>,
+        held: &Supervision<'_>,
+    ) -> Result<Output> {
+        self.execute(repo, args, token, disk_guard, input, Some(held))
+            .await
+    }
+
+    // qual:allow(srp, max_parameters=6) reason: "the one place every run variant funnels into; the variants name the options"
+    async fn execute(
+        &self,
+        repo: Option<&Path>,
+        args: &[&str],
+        token: Option<&Secret>,
+        disk_guard: Option<&Path>,
+        input: Option<&[u8]>,
+        held: Option<&Supervision<'_>>,
+    ) -> Result<Output> {
         let _permit = tokio::time::timeout(self.limits.git_timeout, self.slots.acquire())
             .await
             .map_err(|_| Error::limit("Git concurrency queue deadline exceeded"))?
             .map_err(|_| Error::internal())?;
-        let mut command = self.command(repo, args, token);
+        let supervised = held.filter(|_| cfg!(unix));
+        let mut command = self.command(repo, args, token, supervised.map(|held| held.timeout));
         if input.is_some() {
             command.stdin(std::process::Stdio::piped());
         }
         self.metrics.commands.fetch_add(1, Ordering::Relaxed);
-        let child = command::spawn_git(command)?;
-        let mut child = Running(child);
+        let mut child = match supervised {
+            Some(held) => Running::Supervised(supervised::spawn(command, held.locks)?),
+            None => Running::wrapped(command::spawn_git(command)?),
+        };
+        let deadline = held.map_or(self.limits.git_timeout, |held| {
+            if supervised.is_some() {
+                held.timeout + supervised::SERVICE_MARGIN
+            } else {
+                held.timeout
+            }
+        });
         let operation = async {
             let pipes = io::collect(&mut child, self.limits.git_output_bytes, input);
             let monitor = async {
@@ -125,28 +173,35 @@ impl Git {
             };
             tokio::select! { result = pipes => result, result = monitor => result }
         };
-        let result = tokio::time::timeout(self.limits.git_timeout, operation)
+        let mut result = tokio::time::timeout(deadline, operation)
             .await
-            .unwrap_or_else(|_| {
-                Err(Error::new(
-                    axum::http::StatusCode::GATEWAY_TIMEOUT,
-                    "git_timeout",
-                    "Git deadline exceeded",
-                ))
-            });
+            .unwrap_or_else(|_| Err(git_timeout()));
+        if !result.as_ref().is_ok_and(|output| output.success) {
+            let stopped = child.stop().await.map_err(|_| Error::internal());
+            result = stopped.and(result);
+        }
+        if supervised.is_some()
+            && result
+                .as_ref()
+                .is_ok_and(|output| output.code == Some(supervised::TIMED_OUT))
+        {
+            result = Err(git_timeout());
+        }
         if !result.as_ref().is_ok_and(|output| output.success) {
             self.metrics.failures.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
 
-    pub async fn fetch(
+    // qual:allow(srp, max_parameters=6) reason: "the fetch target, credentials, refspecs and the write supervision are all independent"
+    pub(crate) async fn fetch(
         &self,
         path: &Path,
         remote: &str,
         token: &Secret,
         refs: &[&str],
         disk_guard: bool,
+        supervision: Option<&Supervision<'_>>,
     ) -> Result<()> {
         self.metrics.fetches.fetch_add(1, Ordering::Relaxed);
         // Never import a name from the mutable Git URL, even when it matches a
@@ -164,12 +219,13 @@ impl Git {
             "--",
             remote,
         ];
-        self.run_with_input(
+        self.execute(
             Some(path),
             &args,
             Some(token),
             disk_guard.then_some(path),
             Some(refs.join("\n").as_bytes()),
+            supervision,
         )
         .await?
         .checked()?;
@@ -222,6 +278,13 @@ pub fn askpass() -> Option<std::process::ExitCode> {
 
 mod command;
 mod io;
+mod running;
+use running::Running;
+#[cfg(unix)]
+mod supervise;
+#[cfg(unix)]
+pub use supervise::supervise;
+mod supervised;
 
 fn credential_prompt_matches(prompt: &str) -> bool {
     let Some((_, rest)) = prompt.split_once('\'') else {

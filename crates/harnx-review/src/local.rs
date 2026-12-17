@@ -16,7 +16,6 @@ pub use access::{Identity, LocalAccess, RequestGuard};
 pub use settings::settings_from_cli;
 
 use crate::{
-    cache::instances::InstanceClaim,
     config::ServiceConfig,
     github::{read_token_file, Backend, Github},
     http::{self, AppState},
@@ -39,32 +38,33 @@ use tokio::net::TcpListener;
 
 /// How long the startup `GET /user` check may take before routes report a configuration error.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long startup waits for a sibling instance to finish claiming its cache directory.
-const INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// Where the git cache lives.
+/// Where the git cache lives. Either way the root is shared: every local-mode process of this
+/// OS user on it reuses the same clones, and a hosted owner of the root excludes them.
 #[derive(Clone, Debug)]
 pub enum CacheLocation {
-    /// An operator-chosen root, used as-is (a second instance on it fails to start).
+    /// An operator-chosen root, used as-is.
     Root(PathBuf),
-    /// The user's cache directory, or `--local-cache-base`. Each process claims a fresh
-    /// `i-<random>` child of `<dir>/harnx-review/instances` and removes dead siblings. The
-    /// directory itself may be group-writable only if the user owns it and its group is the
-    /// user's private group (`cache::privacy::prepare_root_in_owned`); `harnx-review` below it
-    /// is created private (0700).
-    Instances(PathBuf),
+    /// The user's cache directory, or `--local-cache-base`; the root is `<dir>/harnx-review`.
+    Shared(PathBuf),
 }
 
 impl CacheLocation {
     /// The OS user cache directory, or a per-user directory under the temp dir without one.
-    pub fn default_instances() -> Self {
-        Self::Instances(dirs::cache_dir().unwrap_or_else(user_temp_dir))
+    pub fn default_shared() -> Self {
+        Self::Shared(dirs::cache_dir().unwrap_or_else(user_temp_dir))
     }
 
-    /// Parent of the per-process roots for [`Self::Instances`].
-    pub fn instances_parent(base: &Path) -> PathBuf {
-        let [app, instances] = crate::cache::instances::MANAGED_PARENT;
-        base.join(app).join(instances)
+    /// The cache root below a local-mode cache base.
+    pub fn shared_root(base: &Path) -> PathBuf {
+        base.join("harnx-review")
+    }
+
+    fn root(self) -> PathBuf {
+        match self {
+            Self::Root(root) => root,
+            Self::Shared(base) => Self::shared_root(&base),
+        }
     }
 }
 
@@ -196,25 +196,8 @@ async fn open_service(
     cache: CacheLocation,
     github: Arc<Github>,
 ) -> anyhow::Result<Arc<Service>> {
-    match cache {
-        CacheLocation::Root(root) => {
-            config.cache_root = root;
-            Service::new(config, github).await
-        }
-        CacheLocation::Instances(base) => {
-            config.owned_cache_base = Some(base.clone());
-            let claim = tokio::task::spawn_blocking(move || {
-                let parent = CacheLocation::instances_parent(&base);
-                InstanceClaim::claim(&parent, Some(&base), INSTANCE_LOCK_WAIT)
-            })
-            .await??;
-            config.cache_root = claim.root().to_owned();
-            // The claim keeps the parent locked until the cache owns its root.
-            let service = Service::new(config, github).await?;
-            tokio::task::spawn_blocking(move || claim.finish()).await??;
-            Ok(service)
-        }
-    }
+    config.cache_root = cache.root();
+    Service::new_shared(config, github).await
 }
 
 /// `main` prints startup errors, and both the shared connect error and the client's own error

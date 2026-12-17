@@ -16,7 +16,6 @@ fn config(bindings: &[&str]) -> ServiceConfig {
         web_assets: None,
         limits: Limits::default(),
         askpass: PathBuf::from("harnx-review"),
-        owned_cache_base: None,
     }
 }
 
@@ -139,6 +138,10 @@ fn limits_accept_positive_minima_equal_storage_and_disabled_fetch_throttle() {
         max_repositories: 1,
         cache_idle_ttl: Duration::from_nanos(1),
         fetch_interval: Duration::ZERO,
+        fetch_timeout: Duration::from_nanos(1),
+        prepare_wait: Duration::ZERO,
+        writer_jobs: 1,
+        failure_backoff: Duration::ZERO,
     }
     .validate()
     .unwrap();
@@ -147,13 +150,14 @@ fn limits_accept_positive_minima_equal_storage_and_disabled_fetch_throttle() {
 #[test]
 fn limits_reject_each_zero_bound_and_cache_smaller_than_repository() {
     type InvalidLimit = (&'static str, fn(&mut Limits));
-    let cases: [InvalidLimit; 12] = [
+    let cases: [InvalidLimit; 13] = [
         ("git_processes", |l| l.git_processes = 0),
         ("git_output_bytes", |l| l.git_output_bytes = 0),
         ("max_file_bytes", |l| l.max_file_bytes = 0),
         ("max_files", |l| l.max_files = 0),
         ("max_tree_files", |l| l.max_tree_files = 0),
         ("max_repositories", |l| l.max_repositories = 0),
+        ("writer_jobs", |l| l.writer_jobs = 0),
         ("max_worktree_bytes", |l| l.max_worktree_bytes = 0),
         ("max_repo_bytes", |l| l.max_repo_bytes = 0),
         ("max_cache_bytes", |l| l.max_cache_bytes = 0),

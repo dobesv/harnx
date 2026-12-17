@@ -219,7 +219,6 @@ fn local_service_config(cache_root: &Path, web_assets: PathBuf) -> anyhow::Resul
         web_assets: Some(web_assets),
         limits: Limits::default(),
         askpass: std::env::current_exe()?,
-        owned_cache_base: None,
     })
 }
 
@@ -239,7 +238,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         addr: "127.0.0.1:0".parse()?,
         token_file: Some(token_file),
         service: local_service_config(&cache_base, web_assets)?,
-        cache: CacheLocation::Instances(cache_base),
+        cache: CacheLocation::Root(cache_base),
         nats: NatsEndpoint {
             url: nats_url,
             ..Default::default()

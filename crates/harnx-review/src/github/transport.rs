@@ -43,6 +43,24 @@ pub(super) fn missing_commit_response(url: &Url, bytes: &[u8]) -> bool {
         .is_ok_and(|failure| failure.message == format!("No commit found for SHA: {reference}"))
 }
 
+/// Compare answers 404 "No common ancestor between A and B." for unrelated histories. That is
+/// a property of the commits, not a hidden repository, so it must not look like one.
+pub(super) fn no_common_ancestor_response(url: &Url, bytes: &[u8]) -> bool {
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<_> = segments.collect();
+    let ["repos", _, _, "compare", _] = segments.as_slice() else {
+        return false;
+    };
+    #[derive(Deserialize)]
+    struct Failure {
+        message: String,
+    }
+    serde_json::from_slice::<Failure>(bytes)
+        .is_ok_and(|failure| failure.message.starts_with("No common ancestor between "))
+}
+
 const NOT_FOUND_MESSAGE: &str = "repository or published ref unavailable";
 
 /// GitHub's plain 404: the credential can't see the repository (or the path is gone).
@@ -79,6 +97,10 @@ pub(super) fn decode_response<T: serde::de::DeserializeOwned>(
             "ref_unavailable",
             "requested commit unavailable",
         )),
+        // Same error the local path gives when `git merge-base` finds nothing.
+        StatusCode::NOT_FOUND if no_common_ancestor_response(url, bytes) => {
+            Err(Error::invalid("commits have no merge base"))
+        }
         StatusCode::NOT_FOUND => Err(repository_not_found()),
         StatusCode::CONFLICT => Err(Error::new(
             StatusCode::UNPROCESSABLE_ENTITY,

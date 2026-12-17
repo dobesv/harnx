@@ -9,6 +9,11 @@ where
     F: FnOnce(PathBuf) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    // Fixture binaries are their own git supervisor and askpass helper, like `harnx-review`.
+    #[cfg(unix)]
+    if let Some(code) = harnx_review::git::supervise() {
+        return code;
+    }
     if let Some(code) = harnx_review::git::askpass() {
         return code;
     }

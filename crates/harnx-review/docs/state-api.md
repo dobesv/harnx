@@ -398,6 +398,32 @@ limits return 413 without partially applying the mutation; remove/shorten old fe
 clear viewed entries before retrying. Shared NATS failures return 503 `review_unavailable`;
 write outcome may be unknown, so refetch before retrying.
 
+### Preparing
+
+While a managed repository is being cloned, or a commit the request needs is still being
+fetched, routes that read repository content answer:
+
+```http
+HTTP/1.1 503 Service Unavailable
+Retry-After: 2
+Content-Type: application/json
+
+{"error":"preparing","message":"cloning repository; retry shortly","retry_after_seconds":2}
+```
+
+This covers compare (GET and POST), snapshot reopen, `POST /api/reviews/open`, file and
+diff reads, comment creation (which needs the quoted code) and `POST /api/machine/url`,
+after authorization. The server waits up to 3 seconds before answering; the clone or
+fetch keeps running in the background, and retrying the same request after
+`retry_after_seconds` succeeds once it lands. Nothing was written, so retrying is always
+safe. The server doesn't retry comment creation itself. Writer admission saturation,
+capacity held by active readers/writers, and a busy cleanup read lock at writer handoff
+also return `preparing`, without clone-failure backoff. Capacity permanently occupied by
+unbound/corrupt cache directories returns terminal `413 resource_limit` requiring operator
+removal, without recording a clone failure. A failed clone or fetch returns its real error
+instead (for example 413 `resource_limit` for an oversize repository, or
+`github_unavailable`), not `preparing`. Configured-local sources never answer `preparing`.
+
 Inactive retention defaults to 30 days (`--review-retention-seconds` /
 `HARNX_REVIEW_RETENTION_SECONDS`). Broker expiry and revision-fenced maintenance delete
 inactive rows. Reads/heartbeats don't renew retention. Recreation always uses a new random

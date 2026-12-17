@@ -12,24 +12,20 @@ pub(super) async fn collect(
     max: usize,
     input: Option<&[u8]>,
 ) -> Result<Output> {
-    let stdout = child.0.stdout().take().ok_or_else(Error::internal)?;
-    let stderr = child.0.stderr().take().ok_or_else(Error::internal)?;
-    let stdin = child.0.stdin().take();
+    let stdout = child.stdout().ok_or_else(Error::internal)?;
+    let stderr = child.stderr().ok_or_else(Error::internal)?;
+    let stdin = child.stdin();
     // Feed refspecs/transactions while draining both bounded pipes, under the same deadline.
     let (stdout, _, ()) = tokio::try_join!(
         bounded_read(stdout, max),
         bounded_read(stderr, max),
         write_input(stdin, input)
     )?;
-    let status = child
-        .0
-        .inner_mut()
-        .wait()
-        .await
-        .map_err(|_| Error::internal())?;
+    let status = child.wait().await.map_err(|_| Error::internal())?;
     Ok(Output {
         success: status.success(),
         stdout,
+        code: status.code(),
     })
 }
 

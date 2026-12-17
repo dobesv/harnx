@@ -79,6 +79,8 @@ pub struct OAuthState {
     pub service_contents_id: AtomicU64,
     /// GET /user with the service token never answers (local-mode identity probe).
     pub hold_user: AtomicBool,
+    /// GET compare never answers (`reviews_link`'s merge-base lookup).
+    pub hold_compare: AtomicBool,
 }
 pub struct AuthFixture {
     pub git: Fixture,
@@ -348,6 +350,7 @@ async fn serve_mock(state: Arc<OAuthState>) -> (Url, tokio::task::JoinHandle<()>
         .route("/repos/{owner}/{repo}", get(metadata))
         .route("/graphql", post(graphql))
         .route("/repos/{owner}/{repo}/commits/{*reference}", get(commit))
+        .route("/repos/{owner}/{repo}/compare/{range}", get(compare))
         .route(
             "/repos/{owner}/{repo}/pulls",
             get(|| async { Json(json!([])) }),
@@ -460,7 +463,10 @@ async fn commit(State(state): State<Arc<OAuthState>>, request: Request) -> Respo
     )
     .decode_utf8()
     .unwrap();
-    if state.missing_ref.load(Ordering::SeqCst) && reference != "main" {
+    if state.missing_ref.load(Ordering::SeqCst)
+        && reference != "main"
+        && reference != "refs/heads/main"
+    {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"message":format!("No commit found for SHA: {reference}")})),
@@ -469,6 +475,20 @@ async fn commit(State(state): State<Arc<OAuthState>>, request: Request) -> Respo
     }
     let id = contents_id(&state, token, request.uri().path());
     crate::github_objects::get_commit(&state.remote, id, &reference).await
+}
+
+async fn compare(State(state): State<Arc<OAuthState>>, request: Request) -> Response {
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push((request.uri().to_string(), auth_header(&request).into()));
+    if state.hold_compare.load(Ordering::SeqCst) {
+        std::future::pending::<()>().await;
+    }
+    let range = request.uri().path().split("/compare/").nth(1).unwrap();
+    crate::fixtures::github_compare(&state.remote, state.repo_id.load(Ordering::SeqCst), range)
+        .await
 }
 
 fn contents_id(state: &OAuthState, token: &str, path: &str) -> u64 {

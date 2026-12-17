@@ -9,6 +9,7 @@ pub(crate) mod fixture;
 mod idempotency;
 mod metrics;
 mod open;
+mod preparing;
 mod provenance;
 mod races;
 mod readiness;

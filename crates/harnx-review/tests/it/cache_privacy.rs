@@ -86,8 +86,9 @@ async fn ordinary_umask_searchable_parent_keeps_cold_and_warm_objects_private() 
         })
     };
     wait_for_fetch(&f).await;
-    assert!(!live.exists());
-    assert_objects(&staged_repository(&root).join("repository"));
+    // Warm fetches write into the live clone, which stays private throughout.
+    assert!(live.is_dir());
+    assert_objects(&live);
     private_root(&root);
     f.state.hold_git.store(false, SeqCst);
     f.state.release_git.notify_waiters();
@@ -139,65 +140,74 @@ fn assert_objects(repository: &Path) {
 }
 
 #[tokio::test]
-async fn existing_insecure_root_is_rejected_without_sweep_lock_or_fetch() {
+async fn existing_root_is_used_as_is_without_chmod_or_sweeping_other_names() {
     let f = Fixture::new().await;
     let _umask = OrdinaryUmask::set();
     let parent = searchable_parent();
-    let mut config = f.config("insecure");
+    let mut config = f.config("existing");
     config.cache_root = parent.path().join("existing");
     let root = &config.cache_root;
     fs::create_dir(root).unwrap();
     mode(root, 0o755);
-    let residue = root.join(".clone-update-private-data");
-    fs::create_dir(&residue).unwrap();
-    fs::write(residue.join("private-object"), b"prior cached contents").unwrap();
-    assert!(Service::new(config.clone(), f.github()).await.is_err());
-    assert_eq!(
-        fs::read(residue.join("private-object")).unwrap(),
-        b"prior cached contents"
-    );
+    let kept = root.join("unrelated-data");
+    fs::write(&kept, b"prior contents").unwrap();
+    let service = Service::new(config.clone(), f.github()).await.unwrap();
+    assert_eq!(service.git.metrics.fetches.load(SeqCst), 0);
+    assert_eq!(fs::read(&kept).unwrap(), b"prior contents");
+    // Startup never chmods an existing root, whatever its mode.
     assert_eq!(fs::metadata(root).unwrap().mode() & 0o777, 0o755);
-    assert!(!root.join(".owner.lock").exists());
-    // Operator recovery uses a new private root; startup never chmods legacy data.
-    let recovered = Service::new(f.config("replacement"), f.github())
-        .await
-        .unwrap();
-    assert_eq!(recovered.git.metrics.fetches.load(SeqCst), 0);
-    private_root(&recovered.cache.config().cache_root);
+    assert!(root.join(".owner.lock").is_file());
 }
 
 #[tokio::test]
-async fn symlink_roots_locks_and_unsafe_parents_are_rejected_but_parent_aliases_resolve() {
+async fn symlinked_root_and_parent_aliases_resolve_to_the_physical_directory() {
     let f = Fixture::new().await;
     let target = f.root.path().join("target");
     fs::create_dir(&target).unwrap();
     mode(&target, 0o700);
     let link = f.root.path().join("link");
     symlink(&target, &link).unwrap();
-    assert!(Service::new(f.config("link"), f.github()).await.is_err());
-    assert!(!target.join(".owner.lock").exists());
+    let via_root = Service::new(f.config("link"), f.github()).await.unwrap();
+    let target = fs::canonicalize(&target).unwrap();
+    assert_eq!(via_root.cache.config().cache_root, target);
+    assert!(target.join(".owner.lock").is_file());
+    drop(via_root);
     let via_parent = Service::new(f.config("link/nested/cache"), f.github())
         .await
         .unwrap();
     assert_eq!(
         via_parent.cache.config().cache_root,
-        fs::canonicalize(target.join("nested/cache")).unwrap()
+        target.join("nested/cache")
     );
     private_root(&via_parent.cache.config().cache_root);
+}
+
+#[tokio::test]
+async fn symlinked_or_non_regular_lock_files_and_file_roots_are_rejected() {
+    let f = Fixture::new().await;
+    let target = f.root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    mode(&target, 0o700);
     let sentinel = f.root.path().join("sentinel");
     fs::write(&sentinel, b"do not modify").unwrap();
     symlink(&sentinel, target.join(".owner.lock")).unwrap();
     assert!(Service::new(f.config("target"), f.github()).await.is_err());
     assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
+    // A root path that is a regular file is not a directory.
     assert!(Service::new(f.config("sentinel"), f.github())
         .await
         .is_err());
-    let parent = searchable_parent();
-    mode(parent.path(), 0o777);
-    let mut unsafe_config = f.config("unsafe");
-    unsafe_config.cache_root = parent.path().join("cache");
-    assert!(Service::new(unsafe_config, f.github()).await.is_err());
-    assert!(!parent.path().join("cache").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
+    // A lock path that is not a regular file (here a FIFO, which opens without blocking).
+    let fifo_root = f.root.path().join("fifo-root");
+    fs::create_dir(&fifo_root).unwrap();
+    let fifo = std::ffi::CString::new(fifo_root.join(".owner.lock").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let error = Service::new(f.config("fifo-root"), f.github())
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("regular file"), "{error:#}");
 }
 
 #[tokio::test]

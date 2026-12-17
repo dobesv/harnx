@@ -22,7 +22,7 @@ pub use server::{scope_from_env, serve, serve_with_http};
 use crate::{
     error::{Error, Result},
     local::LocalAccess,
-    model::{CompareRequest, RepoName, ReviewTarget, Source},
+    model::{CompareRequest, LinkedComparison, RepoName, ReviewTarget, Source},
     plan_source::{PlanSource, PlanUrl},
     reviews::{
         registrations::{Registrations, Route},
@@ -62,12 +62,52 @@ pub struct ReviewTools {
     js: async_nats::jetstream::Context,
     local: Option<Arc<LocalAccess>>,
     session_cluster: Option<String>,
+    /// Bound on `link`'s GitHub calls; tests shorten it.
+    link_deadline: Duration,
     plans: Option<Arc<dyn PlanSource>>,
+}
+
+const _: () = assert!(crate::policy::LINK_GITHUB_SECONDS < specs::TOOL_TIMEOUT_SECS);
+
+/// The pushed-head comparison `link` asks for, checked before any lease or GitHub lookup.
+fn link_request(args: specs::LinkArgs) -> Result<CompareRequest> {
+    let (owner, name) = args
+        .repo
+        .split_once('/')
+        .ok_or(Error::invalid("repo must be owner/name"))?;
+    let repo = RepoName::new(owner, name)?;
+    if args.head == "WORKTREE" {
+        return Err(Error::invalid("reviews_link supports pushed heads only"));
+    }
+    let request = CompareRequest {
+        repo,
+        repo_id: None,
+        base: args.base,
+        merge_base_sha: None,
+        head: args.head,
+        source: Source::Github,
+        base_label: None,
+        head_label: None,
+    };
+    request.validate()?;
+    Ok(request)
 }
 
 impl ReviewTools {
     /// Opens the registration bucket. Fails if the NATS account can't create or read it.
     pub async fn open(deps: ToolDeps) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_link_deadline(
+            deps,
+            Duration::from_secs(crate::policy::LINK_GITHUB_SECONDS),
+        )
+        .await
+    }
+
+    /// `open` with a different bound on `link`'s GitHub phase.
+    pub async fn open_with_link_deadline(
+        deps: ToolDeps,
+        link_deadline: Duration,
+    ) -> anyhow::Result<Arc<Self>> {
         let js = async_nats::jetstream::new(deps.nats);
         let registrations = Registrations::open(&js, deps.replicas, deps.retention)
             .await
@@ -98,6 +138,7 @@ impl ReviewTools {
             session_cluster: deps
                 .session_cluster
                 .filter(|cluster| !cluster.trim().is_empty()),
+            link_deadline,
             plans: deps.plans,
         }))
     }
@@ -111,47 +152,27 @@ impl ReviewTools {
 
     async fn link(&self, caller: Caller, args: specs::LinkArgs) -> Result<Value> {
         self.ready()?;
-        let (owner, name) = args
-            .repo
-            .split_once('/')
-            .ok_or(Error::invalid("repo must be owner/name"))?;
-        let repo = RepoName::new(owner, name)?;
-        if args.head == "WORKTREE" {
-            return Err(Error::invalid("reviews_link supports pushed heads only"));
-        }
+        let request = link_request(args)?;
         let (cluster, route) = self.route(&caller.storage_key).await?;
         let session_created_at = self
             .incarnation(&caller.storage_key)
             .await?
             .ok_or_else(session_not_found)?;
-        let repository = self
-            .service
-            .github
-            .authorize(&repo, Some(&args.head))
-            .await?;
-        let request = CompareRequest {
-            repo,
-            repo_id: None,
-            base: args.base,
-            merge_base_sha: None,
-            head: args.head,
-            source: Source::Github,
-            base_label: None,
-            head_label: None,
-        };
-        let comparison = self.service.compare(request, repository.id).await?;
+        let linked = self.pin_link(request).await?;
+        let repository = linked.snapshot.repo.clone();
         let review = self
             .store
-            .open_review(&comparison.target, &repository, &comparison.url)
+            .open_review(&linked.target, &repository, &linked.url)
             .await?;
-        let head_sha = comparison.snapshot.head_sha;
+        let head_sha = linked.snapshot.head_sha;
         let row =
             caller.into_registration(cluster, route, review.review.generation, session_created_at);
-        self.registrations.put_for(&comparison.target, &row).await?;
+        self.registrations.put_for(&linked.target, &row).await?;
+        self.service.kick_preparation(&repository);
         Ok(json!({
             "repo": repository,
             "head_sha": head_sha,
-            "url": comparison.url,
+            "url": linked.url,
             "generation": row.generation,
         }))
     }
@@ -183,6 +204,20 @@ impl ReviewTools {
             "url": url,
             "generation": row.generation,
         }))
+    }
+
+    /// GitHub is the only slow dependency of `link`. Bounding it below the tool timeout means a
+    /// stalled API answers with a clear error before any review or registration is written.
+    async fn pin_link(&self, request: CompareRequest) -> Result<LinkedComparison> {
+        tokio::time::timeout(self.link_deadline, self.service.pin_from_github(request))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "github_timeout",
+                    "GitHub did not answer in time; no review link was created, retry the call",
+                )
+            })?
     }
 
     /// Where submit delivery should wake the caller's session, from its worker lease.
