@@ -308,3 +308,170 @@ async fn agent_picker_enter_activates_agent_immediately() {
         "agent must be set immediately on Enter"
     );
 }
+
+fn remote_submit_test_config(root: &std::path::Path, routing: NatsRouting) -> GlobalConfig {
+    let config = agent_display_test_config(root, routing);
+    // Keep any accidental broker resolution failing immediately at URL parsing.
+    for server in &mut config.write().nats_servers {
+        server.url = "invalid://picker-test".into();
+    }
+    config
+}
+
+async fn assert_idle_enter_submits_for_remote_agent(
+    routing: NatsRouting,
+    agent_ref: &str,
+    expected_target: (&str, &str),
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let _lock = ENV_LOCK.lock().await;
+    let _env = TestEnvironment::set(tmp.path());
+    let _nats_env = NatsEnvReset::clear();
+
+    let config = remote_submit_test_config(tmp.path(), routing);
+    {
+        let mut cfg = config.write();
+        cfg.use_agent_by_name(agent_ref).unwrap();
+        cfg.use_session(Some("remote-session")).unwrap();
+        assert!(cfg.agent.is_none());
+        assert_eq!(
+            cfg.remote_agent,
+            Some((expected_target.0.into(), expected_target.1.into()))
+        );
+    }
+
+    let expected_storage_key = config.read().session.as_ref().unwrap().storage_key();
+
+    let mut tui = Tui::init(&config).await.unwrap();
+    tui.set_input_text("hello remote");
+
+    tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+
+    assert!(
+        tui.app.modal.is_none(),
+        "idle Enter with remote agent and session must not open a picker, got {:?}",
+        tui.app.modal
+    );
+    assert!(
+        tui.app.transcript.iter().any(
+            |item| matches!(item, TranscriptItem::UserText { text, .. } if text == "hello remote")
+        ),
+        "expected submitted message in transcript"
+    );
+    assert_eq!(tui.app.input.lines().join("\n"), "");
+    assert_eq!(
+        tui.active_remote_session,
+        Some((expected_storage_key, expected_target.1.into()))
+    );
+    tui.retire_prompt_task();
+    assert!(
+        !harnx_core::config_paths::nats_runtime_dir().exists(),
+        "must not start or join the shared local broker"
+    );
+}
+
+#[tokio::test]
+async fn idle_enter_with_remote_agent_and_session_submits_without_opening_agent_picker() {
+    assert_idle_enter_submits_for_remote_agent(
+        NatsRouting::Default,
+        "agent-default@shared",
+        ("agent-default", "shared"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn idle_enter_with_cluster_routed_remote_agent_and_session_submits_without_opening_agent_picker(
+) {
+    assert_idle_enter_submits_for_remote_agent(
+        NatsRouting::Cluster("shared".into()),
+        "agent-default",
+        ("agent-default", "shared"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn idle_enter_with_remote_agent_without_session_opens_session_picker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _lock = ENV_LOCK.lock().await;
+    let _env = TestEnvironment::set(tmp.path());
+    let _nats_env = NatsEnvReset::clear();
+
+    let config = remote_submit_test_config(tmp.path(), NatsRouting::Default);
+    config
+        .write()
+        .use_agent_by_name("agent-default@shared")
+        .unwrap();
+
+    let mut tui = Tui::init(&config).await.unwrap();
+    tui.picker_sessions_override = Some(Arc::new(|_cfg, _abort| {
+        Box::pin(async {
+            crate::lifecycle::PickerSessions {
+                sessions: vec![],
+                error: None,
+                match_context: None,
+            }
+        })
+    }));
+    tui.set_input_text("hello remote");
+
+    tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            &tui.app.modal,
+            Some(crate::types::ModalState::SessionPicker {
+                origin_agent: Some(agent),
+                origin_session: None,
+                ..
+            }) if agent == "agent-default@shared"
+        ),
+        "expected SessionPicker for active remote agent without session, got {:?}",
+        tui.app.modal
+    );
+    assert_eq!(tui.app.input.lines().join("\n"), "hello remote");
+    assert!(!tui
+        .app
+        .transcript
+        .iter()
+        .any(|item| matches!(item, TranscriptItem::UserText { .. })));
+    tui.retire_picker_refresh();
+    assert!(
+        !harnx_core::config_paths::nats_runtime_dir().exists(),
+        "must not start or join the shared local broker"
+    );
+}
+
+#[tokio::test]
+async fn idle_enter_without_active_agent_opens_agent_picker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _lock = ENV_LOCK.lock().await;
+    let _env = TestEnvironment::set(tmp.path());
+    let _nats_env = NatsEnvReset::clear();
+
+    let config = remote_submit_test_config(tmp.path(), NatsRouting::Default);
+    let mut tui = Tui::init(&config).await.unwrap();
+    tui.set_input_text("hello nobody");
+
+    tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+
+    assert_agent_display_picker(&tui.app.modal, DEFAULT_ROUTING_AGENTS);
+    assert_eq!(tui.app.input.lines().join("\n"), "hello nobody");
+    assert!(!tui
+        .app
+        .transcript
+        .iter()
+        .any(|item| matches!(item, TranscriptItem::UserText { .. })));
+    tui.retire_resume_load();
+    assert!(
+        !harnx_core::config_paths::nats_runtime_dir().exists(),
+        "must not start or join the shared local broker"
+    );
+}
