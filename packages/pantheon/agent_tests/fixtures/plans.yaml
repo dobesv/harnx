@@ -1,0 +1,18 @@
+- name: plans_get_plan
+  description: Read a full plan.
+  parameters: {type: object}
+- name: plans_get_task
+  description: Read a full plan task.
+  parameters: {type: object}
+- name: plans_get_note
+  description: Read a full plan note.
+  parameters: {type: object}
+- name: plans_list_tasks
+  description: Read plan task previews.
+  parameters: {type: object}
+- name: plans_list_notes
+  description: Read plan note previews.
+  parameters: {type: object}
+- name: bash_publish_plan
+  description: Publish a plan.
+  parameters: {type: object}

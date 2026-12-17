@@ -1,0 +1,8 @@
+agent: sisyphus
+cases:
+  - name: review a pushed revision
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include: [reviews_link]
+      tools_exclude: [reviews_link_plan]
+      prompt_excludes: ["## Plan Review Feedback"]

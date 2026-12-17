@@ -127,6 +127,11 @@ test = ["harnx-runtime", "harnx-mcp-bridge"]
 globs = ["packages/**"]
 test = ["harnx-runtime", "harnx-bash-tools"]
 
+# The validate CLI runs Pantheon's package-authored agent cases.
+[[test-path]]
+globs = ["packages/pantheon/**"]
+test = ["harnx"]
+
 # Review-service integration tests execute the standalone agent client and waiter.
 [[test-path]]
 globs = ["packages/pantheon/scripts/harnx-review-client.py", "packages/pantheon/scripts/wait-for-pr-stable.sh", "packages/pantheon/scripts/wait-review-channel.sh"]

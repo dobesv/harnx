@@ -359,7 +359,11 @@ mod tests {
         let selected = packages(select_paths(&["packages/pantheon/agents/zeus.md"]));
         assert_eq!(
             selected,
-            BTreeSet::from(["harnx-bash-tools".to_owned(), "harnx-runtime".to_owned()])
+            BTreeSet::from([
+                "harnx".to_owned(),
+                "harnx-bash-tools".to_owned(),
+                "harnx-runtime".to_owned(),
+            ])
         );
     }
 
