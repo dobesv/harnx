@@ -2,6 +2,8 @@
 
 //! The in-process `reviews` toolset against a local-mode runtime and its NATS.
 
+pub(super) mod plan;
+
 use super::{instances, review_path, token_file, Local};
 use crate::nats_auth::fixture::AuthFixture;
 use async_nats::jetstream;
@@ -56,6 +58,7 @@ impl Harness {
             retention: RETENTION,
             local: Some(local.runtime.access.clone()),
             session_cluster: session_cluster.map(str::to_owned),
+            plans: Some(local.runtime.plans.clone()),
         })
         .await
         .unwrap();
@@ -554,7 +557,25 @@ fn list_tools_reads_the_flags_config_check_passes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["link", "reply", "resolve"]);
+    assert_eq!(names, ["link", "link_plan", "reply", "resolve"]);
+    let schema = |name: &str| {
+        listing["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["input_schema"]
+            .clone()
+    };
+    assert_eq!(schema("link_plan")["required"], json!(["plan_url"]));
+    for name in ["reply", "resolve"] {
+        let thread = schema(name);
+        for target in ["repo_id", "head_sha", "plan_url"] {
+            assert!(thread["properties"][target].is_object(), "{name}.{target}");
+        }
+        let required = thread["required"].as_array().unwrap();
+        assert!(!required.contains(&json!("plan_url")) && !required.contains(&json!("repo_id")));
+    }
 }
 
 #[tokio::test]

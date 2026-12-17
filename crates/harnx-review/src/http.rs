@@ -120,7 +120,7 @@ impl AppState {
 /// All paths are relative to public_base. Keep proxy prefix intact; no root-absolute asset URLs.
 pub fn router(state: AppState) -> Router {
     let prefix = state.service.cache.config().prefix().to_owned();
-    let inner = Router::new()
+    let mut inner = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/metrics", get(metrics))
         .route("/api/config", get(runtime_config))
@@ -130,6 +130,10 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/compare/{*spec}", get(compare_page))
         .route("/", get(index))
         .fallback(get(asset));
+    if state.local {
+        // Plan review is local mode only; hosted mode has no plan routes at all.
+        inner = inner.route("/plans/{plan}", get(assets::plan_page));
+    }
     let mounted = if prefix.is_empty() {
         inner
     } else {
@@ -222,17 +226,71 @@ async fn file(state: AppState, headers: HeaderMap, request: FileRequest) -> Resu
 }
 
 pub fn bounded_json(value: &impl Serialize) -> Result<Response> {
-    let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
-    if bytes.len() > policy::HTTP_RESPONSE_BYTES {
-        return Err(Error::limit(
-            "response exceeds 8 MiB; select fewer/smaller files",
-        ));
+    bounded_json_or(value, "response exceeds 8 MiB; select fewer/smaller files")
+}
+
+/// [`bounded_json`] with the limit error's message. Serialization stops as soon as the
+/// output passes the limit, so an oversized value is never fully buffered.
+pub fn bounded_json_or(value: &impl Serialize, too_large: &'static str) -> Result<Response> {
+    json_within(value, policy::HTTP_RESPONSE_BYTES, too_large)
+}
+
+fn json_within(value: &impl Serialize, limit: usize, too_large: &'static str) -> Result<Response> {
+    let mut bytes = BoundedBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    match serde_json::to_writer(&mut bytes, value) {
+        Ok(()) => Ok(([(header::CONTENT_TYPE, "application/json")], bytes.bytes).into_response()),
+        Err(error) if error.is_io() => Err(Error::limit(too_large)),
+        Err(_) => Err(Error::internal()),
     }
-    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+/// A buffer that refuses writes past `limit` bytes.
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + buf.len() > self.limit {
+            return Err(std::io::Error::other("response limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 async fn metrics(State(state): State<AppState>) -> String {
     let metrics = &state.service.git.metrics;
     format!("# TYPE harnx_review_git_commands_total counter\nharnx_review_git_commands_total {}\n# TYPE harnx_review_git_fetches_total counter\nharnx_review_git_fetches_total {}\n# TYPE harnx_review_git_failures_total counter\nharnx_review_git_failures_total {}\n",
         metrics.commands.load(Ordering::Relaxed), metrics.fetches.load(Ordering::Relaxed), metrics.failures.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_json_stops_at_the_limit() {
+        // `"abcd"` serializes to 6 bytes.
+        let fits = json_within(&"abcd", 6, "too big").unwrap();
+        assert_eq!(fits.status(), StatusCode::OK);
+        assert_eq!(fits.headers()[header::CONTENT_TYPE], "application/json");
+
+        let error = json_within(&"abcd", 5, "too big").unwrap_err();
+        assert_eq!(
+            (error.status, error.code, error.message),
+            (StatusCode::PAYLOAD_TOO_LARGE, "resource_limit", "too big")
+        );
+
+        let error = bounded_json(&"x".repeat(policy::HTTP_RESPONSE_BYTES)).unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

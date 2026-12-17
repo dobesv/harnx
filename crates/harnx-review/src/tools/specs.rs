@@ -6,6 +6,9 @@ use harnx_toolset::{CancellationGuarantee, ToolProgressKind, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// Longest plan URL the schemas advertise; real ones are far shorter.
+const PLAN_URL_MAX: usize = 1024;
+
 /// Each call may compare a pushed head against GitHub before it answers.
 const TOOL_TIMEOUT_SECS: u64 = 60;
 
@@ -18,14 +21,42 @@ pub(super) struct LinkArgs {
     pub base: Option<String>,
 }
 
-/// Identifies one submitted comment thread and the versions the caller last read.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LinkPlanArgs {
+    pub plan_url: String,
+}
+
+/// Identifies one submitted comment thread and the versions the caller last read. The review is
+/// either a pushed head (`repo_id` and `head_sha`) or a plan (`plan_url`); [`Self::review`]
+/// checks that exactly one was given.
 #[derive(Deserialize)]
 pub(super) struct ThreadArgs {
-    pub repo_id: u64,
-    pub head_sha: String,
+    #[serde(default)]
+    pub repo_id: Option<u64>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub plan_url: Option<String>,
     pub comment_id: String,
     pub generation: String,
     pub version: u64,
+}
+
+/// The review a thread belongs to.
+pub(super) enum ThreadReview<'a> {
+    Commit { repo_id: u64, head_sha: &'a str },
+    Plan { plan_url: &'a str },
+}
+
+impl ThreadArgs {
+    pub fn review(&self) -> Result<ThreadReview<'_>, &'static str> {
+        match (self.repo_id, self.head_sha.as_deref(), self.plan_url.as_deref()) {
+            (Some(repo_id), Some(head_sha), None) => Ok(ThreadReview::Commit { repo_id, head_sha }),
+            (None, None, Some(plan_url)) => Ok(ThreadReview::Plan { plan_url }),
+            _ => Err("name exactly one review: repo_id with head_sha (a pushed-head review), or plan_url (a plan review)"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,6 +98,22 @@ pub(super) fn all() -> Vec<ToolSpec> {
             true,
         ),
         spec(
+            "link_plan",
+            "Open the review page for a harnx plan (its index, tasks, notes and linked attachments) and link it to this session. \
+             When the user submits the review, its comments arrive in this session as a new message. \
+             Returns the URL to give the user plus the plan_url and generation that reply and resolve take. \
+             Available only when harnx-review runs in local mode.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan_url": {"type": "string", "pattern": "^cid:plan:", "maxLength": PLAN_URL_MAX, "description": "Plan index URL (cid:plan:<agent>/<session>/<slug>), not a task or note URL"}
+                },
+                "required": ["plan_url"],
+                "additionalProperties": false
+            }),
+            true,
+        ),
+        spec(
             "reply",
             "Reply to a submitted review comment. Pass the comment's current version; returns the thread's new version.",
             thread_schema(
@@ -90,13 +137,14 @@ pub(super) fn all() -> Vec<ToolSpec> {
 }
 
 fn thread_schema(field: &str, schema: Value, required: bool) -> Value {
-    let mut required_fields = vec!["repo_id", "head_sha", "comment_id", "generation", "version"];
+    let mut required_fields = vec!["comment_id", "generation", "version"];
     if required {
         required_fields.push(field);
     }
     let mut properties = json!({
-        "repo_id": {"type": "integer", "minimum": 1},
-        "head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$"},
+        "repo_id": {"type": "integer", "minimum": 1, "description": "Pushed-head review: the repo id reviews_link returned; pass with head_sha, without plan_url"},
+        "head_sha": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$", "description": "Pushed-head review: the head_sha reviews_link returned; pass with repo_id"},
+        "plan_url": {"type": "string", "pattern": "^cid:plan:", "maxLength": PLAN_URL_MAX, "description": "Plan review: the plan_url reviews_link_plan returned; pass instead of repo_id and head_sha"},
         "comment_id": {"type": "string", "minLength": 1, "maxLength": 128},
         "generation": {"type": "string", "minLength": 1, "maxLength": 128},
         "version": {"type": "integer", "minimum": 1}
@@ -139,5 +187,47 @@ mod tests {
         });
         let args: ResolveArgs = serde_json::from_value(args).unwrap();
         assert!(args.completed && completed_default());
+    }
+
+    #[test]
+    fn a_thread_names_exactly_one_review() {
+        let thread = |extra: Value| {
+            let mut args = json!({"comment_id": "c", "generation": "g", "version": 1});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ThreadArgs>(args).unwrap()
+        };
+        let sha = "a".repeat(40);
+        assert!(matches!(
+            thread(json!({"repo_id": 1, "head_sha": sha})).review(),
+            Ok(ThreadReview::Commit { repo_id: 1, .. })
+        ));
+        assert!(matches!(
+            thread(json!({"plan_url": "cid:plan:a/b/c"})).review(),
+            Ok(ThreadReview::Plan {
+                plan_url: "cid:plan:a/b/c"
+            })
+        ));
+        for wrong in [
+            json!({}),
+            json!({"repo_id": 1}),
+            json!({"head_sha": sha}),
+            json!({"head_sha": sha, "plan_url": "cid:plan:a/b/c"}),
+            json!({"repo_id": 1, "head_sha": sha, "plan_url": "cid:plan:a/b/c"}),
+        ] {
+            assert!(thread(wrong.clone()).review().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn every_schema_closes_its_properties() {
+        for spec in all() {
+            assert_eq!(
+                spec.input_schema["additionalProperties"], false,
+                "{}",
+                spec.name
+            );
+        }
     }
 }

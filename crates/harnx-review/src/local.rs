@@ -20,8 +20,9 @@ use crate::{
     config::ServiceConfig,
     github::{read_token_file, Backend, Github},
     http::{self, AppState},
+    plan_source::{NatsPlanSource, PlanSource},
     reviews::{
-        api::{ReviewAccess, ReviewState},
+        api::{plan::PlanReviewState, ReviewAccess, ReviewState},
         ReviewPolicy, ReviewStore,
     },
     Service,
@@ -102,6 +103,8 @@ pub struct LocalRuntime {
     pub store: Arc<ReviewStore>,
     pub access: Arc<LocalAccess>,
     pub nats: async_nats::Client,
+    /// Plan content for plan reviews, read from the session's NATS plan stores.
+    pub plans: Arc<dyn PlanSource>,
     pub addr: SocketAddr,
 }
 
@@ -138,11 +141,13 @@ impl LocalRuntime {
         let store =
             ReviewStore::open(&js, settings.nats.resolved_replicas(), settings.policy).await?;
         let access = LocalAccess::start(github, token, addr, settings.probe_timeout)?;
+        let plans = Arc::new(NatsPlanSource::new(js));
         let runtime = Arc::new(Self {
             service,
             store,
             access,
             nats,
+            plans,
             addr,
         });
         Ok((runtime, listener))
@@ -155,7 +160,10 @@ impl LocalRuntime {
             .local();
         let reviews = ReviewState::from(self);
         let prefix = self.service.cache.config().prefix().to_owned();
-        let app = http::router(state).merge(reviews.router());
+        let plans = PlanReviewState::from(self);
+        let app = http::router(state)
+            .merge(reviews.router())
+            .merge(plans.router());
         routes::protect(self.access.clone(), &prefix, app)
     }
 }
@@ -167,6 +175,18 @@ impl From<&LocalRuntime> for ReviewState {
             service: Arc::clone(&runtime.service),
             store: Arc::clone(&runtime.store),
             access: Arc::clone(&runtime.access) as Arc<dyn ReviewAccess>,
+        }
+    }
+}
+
+/// Local plan review routes: the same store and access as code reviews, plus the plan store.
+impl From<&LocalRuntime> for PlanReviewState {
+    fn from(runtime: &LocalRuntime) -> Self {
+        Self {
+            service: Arc::clone(&runtime.service),
+            store: Arc::clone(&runtime.store),
+            access: Arc::clone(&runtime.access),
+            plans: Arc::clone(&runtime.plans),
         }
     }
 }

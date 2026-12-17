@@ -46,6 +46,7 @@ import { HeaderBar, type LiveConnectionState } from './components/HeaderBar.tsx'
 import { LandingPage } from './components/LandingPage.tsx';
 import { FileTree } from './components/FileTree.tsx';
 import { DiffWorkspace, type ActiveLineComposer } from './components/DiffWorkspace.tsx';
+import { PlanWorkspace } from './components/PlanWorkspace.tsx';
 import { SubmitBar, type SubmitConflictState } from './components/SubmitBar.tsx';
 import type {
   EditBaseline,
@@ -151,6 +152,10 @@ export function App() {
   const [csrfChecking, setCsrfChecking] = useState(false);
   const [sessionRefreshError, setSessionRefreshError] = useState<FormErrorState | null>(null);
   const [compareRefreshNonce, setCompareRefreshNonce] = useState(0);
+  const [planRefreshNonce, setPlanRefreshNonce] = useState(0);
+  const [planTitle, setPlanTitle] = useState<string | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [planHasView, setPlanHasView] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [localRetryBusy, setLocalRetryBusy] = useState(false);
   const [logoutError, setLogoutError] = useState<FormErrorState | null>(null);
@@ -165,6 +170,7 @@ export function App() {
     pathname: window.location.pathname,
     search: window.location.search,
   }));
+  const locationUrlRef = useRef(locationUrl);
 
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const [retainedTarget, setRetainedTarget] = useState<ReviewTarget | null>(null);
@@ -282,6 +288,7 @@ export function App() {
   const lastRefetchFailedRef = useRef<boolean>(false);
   const viewedQueueRef = useRef<Promise<void>>(Promise.resolve());
   const viewedOpSeqRef = useRef<Record<string, number>>({});
+  const planItemsButtonRef = useRef<HTMLButtonElement | null>(null);
   const rateLimitUntilRef = useRef<number>(0);
   // Latest create/reply request per busy key; only that request clears the busy flag.
   const writeBusyTokenRef = useRef<Record<string, object>>({});
@@ -466,6 +473,9 @@ export function App() {
     setActiveFileKey(null);
     setSidebarOpen(false);
     setAccessDenied(null);
+    setPlanTitle(null);
+    setPlanLoading(false);
+    setPlanHasView(false);
     // Create and reply busy flags are cleared by their own request when it settles
     // (see writeBusyTokenRef). A read 429 lets those writes finish, and clearing the
     // flag here would let the draft be cancelled (dropping its idempotency key) and
@@ -572,6 +582,13 @@ export function App() {
         pathname: window.location.pathname,
         search: window.location.search,
       };
+      if (
+        next.pathname === locationUrlRef.current.pathname &&
+        next.search === locationUrlRef.current.search
+      ) {
+        return;
+      }
+      locationUrlRef.current = next;
       setLocationUrl(next);
       resetCompareView();
       setAuthBanner(null);
@@ -650,10 +667,12 @@ export function App() {
   const navigateTo = useCallback(
     (nextPath: string) => {
       const url = new URL(nextPath, window.location.origin);
-      window.history.pushState(null, '', `${url.pathname}${url.search}`);
+      const next = { pathname: url.pathname, search: url.search };
+      window.history.pushState(null, '', `${next.pathname}${next.search}`);
       resetCompareView();
       setAuthBanner(null);
-      setLocationUrl({ pathname: url.pathname, search: url.search });
+      locationUrlRef.current = next;
+      setLocationUrl(next);
     },
     [resetCompareView],
   );
@@ -1172,7 +1191,9 @@ export function App() {
       return;
     }
     if (route.kind !== 'compare') {
-      bumpContextEpoch();
+      if (route.kind !== 'plan') {
+        bumpContextEpoch();
+      }
       return;
     }
 
@@ -1543,6 +1564,7 @@ export function App() {
       !session ||
       !target ||
       !generation ||
+      route.kind !== 'compare' ||
       logoutError ||
       accessDenied ||
       hasRateLimitCooldown
@@ -1703,6 +1725,7 @@ export function App() {
     session,
     target,
     generation,
+    route.kind,
     logoutError,
     accessDenied,
     hasRateLimitCooldown,
@@ -1998,8 +2021,8 @@ export function App() {
         const matchesDraft = (c: ReviewComment) =>
           isOwnComment(c, activeSession.actor) &&
           c.body === body &&
-          c.anchor.file.old_path === file.old_path &&
-          c.anchor.file.new_path === file.new_path &&
+          c.anchor.file?.old_path === file.old_path &&
+          c.anchor.file?.new_path === file.new_path &&
           (lines === null
             ? c.anchor.quote === null
             : c.anchor.quote?.side === lines.side &&
@@ -3007,6 +3030,16 @@ export function App() {
       !visibleReviewVersion &&
       rateLimitCooldown?.mode === 'read',
   );
+  const suppressPlanReadCooldownBanner = Boolean(
+    session &&
+      !logoutError &&
+      !accessDenied &&
+      route.kind === 'plan' &&
+      !planHasView &&
+      rateLimitCooldown?.mode === 'read',
+  );
+  const activePlanRoute =
+    session && !logoutError && !accessDenied && route.kind === 'plan' ? route.planUrl : null;
 
   const effectiveLiveState: LiveConnectionState =
     !client ||
@@ -3042,6 +3075,19 @@ export function App() {
               }
             : null
         }
+        planUrl={activePlanRoute}
+        planTitle={planTitle}
+        planHasSidebar={planHasView}
+        planItemsButtonRef={planItemsButtonRef}
+        onRefreshPlan={
+          activePlanRoute
+            ? () => {
+                setPlanRefreshNonce((n) => n + 1);
+              }
+            : null
+        }
+        planRefreshBusy={planLoading}
+        planRefreshDisabled={rateLimitActive}
       />
 
       {authBanner && !localSessionError && (
@@ -3096,7 +3142,11 @@ export function App() {
         </div>
       )}
 
-      {rateLimitCooldown && !showRateLimitReadCard && !logoutError && !accessDenied && (
+      {rateLimitCooldown &&
+        !showRateLimitReadCard &&
+        !suppressPlanReadCooldownBanner &&
+        !logoutError &&
+        !accessDenied && (
         <div className="rv-banner rv-banner-warn" role={rateLimitActive ? 'alert' : 'status'}>
           <div className="rv-banner-body">
             <strong>{rateLimitCooldown.code}:</strong> {rateLimitCooldown.message}{' '}
@@ -3160,7 +3210,7 @@ export function App() {
               <strong>{accessDenied.code}:</strong> {accessDenied.message}
             </p>
             <div className="rv-form-actions">
-              {route.kind === 'compare' && (
+              {(route.kind === 'compare' || route.kind === 'plan') && (
                 <button
                   type="button"
                   className="rv-btn rv-btn-primary"
@@ -3170,8 +3220,10 @@ export function App() {
                     setAuthBanner(null);
                     if (!sessionRef.current) {
                       void handleResumeSession();
-                    } else {
+                    } else if (route.kind === 'compare') {
                       void loadComparison(route.params);
+                    } else {
+                      setPlanRefreshNonce((n) => n + 1);
                     }
                   }}
                 >
@@ -3350,6 +3402,70 @@ export function App() {
             </div>
           </section>
         </main>
+      ) : route.kind === 'plan' && client ? (
+        <PlanWorkspace
+          key={`plan:${route.planUrl}:${session.actor.github_user_id}`}
+          planUrl={route.planUrl}
+          publicBase={config.public_base}
+          client={client}
+          actor={session.actor}
+          csrfToken={session.csrf_token}
+          refreshNonce={planRefreshNonce + compareRefreshNonce}
+          sidebarOpen={sidebarOpen}
+          hasUnsavedDrafts={hasUnsavedDrafts}
+          onCloseMobileSidebar={(options) => {
+            setSidebarOpen(false);
+            if (options?.restoreFocus) {
+              const btn = planItemsButtonRef.current;
+              if (btn && window.getComputedStyle(btn).display !== 'none') {
+                btn.focus();
+              }
+            }
+          }}
+          onNavigateHome={() => navigateTo(config.public_base)}
+          onPlanTitleChange={setPlanTitle}
+          onPlanLoadingChange={setPlanLoading}
+          onPlanHasViewChange={setPlanHasView}
+          handleApiFailure={handleApiFailure}
+          isRateLimitCooldownActive={isRateLimitCooldownActive}
+          rateLimitActive={rateLimitActive}
+          rateLimitMode={rateLimitCooldown?.mode ?? null}
+          rateLimitRetryAfterSeconds={rateLimitCooldown?.retryAfterSeconds ?? null}
+          rateLimitMessage={rateLimitCooldown?.message ?? null}
+          rateLimitCode={rateLimitCooldown?.code ?? null}
+          rateLimitSeqRef={rateLimitSeqRef}
+          clearRateLimitCooldownSince={clearRateLimitCooldownSince}
+          settleCooldownAfterReload={settleCooldownAfterReload}
+          contextEpochRef={contextEpochRef}
+          writeEpochRef={writeEpochRef}
+          epochControllerRef={epochControllerRef}
+          writeControllerRef={writeControllerRef}
+          bumpReadEpoch={bumpReadEpoch}
+          isCurrentEpoch={isCurrentEpoch}
+          isCurrentWriteEpoch={isCurrentWriteEpoch}
+          scopedDrafts={scopedDrafts}
+          scopedDraftsRef={scopedDraftsRef}
+          updateScopedDrafts={updateScopedDrafts}
+          scopedEditBaselines={scopedEditBaselines}
+          scopedEditBaselinesRef={scopedEditBaselinesRef}
+          updateScopedEditBaselines={updateScopedEditBaselines}
+          scopedOpenEdits={scopedOpenEdits}
+          setScopedOpenEdits={setScopedOpenEdits}
+          scopedEditErrors={scopedEditErrors}
+          setScopedEditErrors={setScopedEditErrors}
+          scopedDeleteErrors={scopedDeleteErrors}
+          setScopedDeleteErrors={setScopedDeleteErrors}
+          scopedOpenReplies={scopedOpenReplies}
+          setScopedOpenReplies={setScopedOpenReplies}
+          scopedReplyErrors={scopedReplyErrors}
+          setScopedReplyErrors={setScopedReplyErrors}
+          scopedCompleteErrors={scopedCompleteErrors}
+          setScopedCompleteErrors={setScopedCompleteErrors}
+          draftIdempotencyKey={draftIdempotencyKey}
+          dropIdempotencyKey={dropIdempotencyKey}
+          rememberUnsettledKey={rememberUnsettledKey}
+          draftsGenerationRef={draftsGenerationRef}
+        />
       ) : (
         <div className="rv-main-layout">
           {visibleComparison && (

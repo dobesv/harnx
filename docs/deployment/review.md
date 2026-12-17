@@ -390,8 +390,8 @@ harnx-review --local-mode --addr 127.0.0.1:0
 ## Agent tools (`reviews` toolset)
 
 harnx-review can register a `reviews` toolset in the harnx tool registry, so agents call
-`reviews_link`, `reviews_reply` and `reviews_resolve` like any other tool server's tools.
-Local mode always serves it; hosted replicas serve it only with `--harnx-tools`. Tools are
+`reviews_link`, `reviews_link_plan`, `reviews_reply` and `reviews_resolve` like any other tool
+server's tools. Local mode always serves it; hosted replicas serve it only with `--harnx-tools`. Tools are
 registered under `HARNX_SERVER_SCOPE` (default `shared`).
 
 - `reviews_link {repo, head, base?}` opens the pushed-head review and returns its `url`,
@@ -399,11 +399,14 @@ registered under `HARNX_SERVER_SCOPE` (default `shared`).
   and records which harnx session asked. The calling session must hold a worker lease
   (`harnx_leases`); sessions on local workers are routed back to that worker, others to
   the `--session-cluster` cluster.
+- `reviews_link_plan {plan_url}` opens a plan review (local mode only, see
+  [Plan review](#plan-review-local-mode-only)) and returns `{plan_url, url, generation}`.
 - `reviews_reply {repo_id, head_sha, generation, comment_id, version, body}` replies to a
   submitted comment as `harnx.<agent>.<session>` and returns the thread's new `version`.
 - `reviews_resolve {repo_id, head_sha, generation, comment_id, version, completed?}` marks
   the comment resolved, or reopens it with `completed: false`. Both refuse heads the
-  session didn't link and stale generations.
+  session didn't link and stale generations. For a plan review, pass `plan_url` in place
+  of `repo_id` and `head_sha`; a call naming both or neither is rejected.
 
 In local mode the tools act as the PAT's owner and answer `initializing`,
 `github_token_unavailable` or `github_identity_failed` like the HTTP routes. In hosted
@@ -420,8 +423,8 @@ Beyond the review buckets, the NATS user needs:
   `harnx_tool_registry` and `harnx_tool_invocations` (tool call journal) KV buckets, and
   room in the account's JetStream storage for them;
 - read access to `harnx_leases`, and to the `harnx_sessions` session metadata bucket
-  (`reviews_link`, `reviews_reply` and `reviews_resolve` check the calling session's
-  record; the tools never create that bucket);
+  (`reviews_link`, `reviews_link_plan`, `reviews_reply` and `reviews_resolve` check the
+  calling session's record; the tools never create that bucket);
 - subscribe on `harnx.v1.<scope>.tools.<identity>.>` (tool requests, in queue group
   `<identity>`; `<identity>` is the token after `<scope>.` in the server's
   `harnx_tool_registry` key) and on
@@ -460,8 +463,9 @@ prompts every session linked to that review. The prompt starts with
 instance's public base, as in browser responses), then lists every submitted comment at
 that revision (author, file and lines, quote, body, `comment_id` and `version`) with the
 `repo_id`, `head_sha` and `generation` the reply and resolve tools take. An empty
-selection arrives as `Review submitted with no comments (approved)`. Feedback over 64 KiB is
-replaced by a note to open the URL.
+selection arrives as `Review submitted with no comments (approved)`. Commit feedback over
+64 KiB is replaced by a note to open the URL; plan feedback is cut down instead (see
+[Plan review](#plan-review-local-mode-only)).
 
 The prompt goes in the way any harnx client sends one: it's appended to the session's log,
 then the session's worker is woken, on its own subject for local workers or on
@@ -474,6 +478,76 @@ are skipped, as are links made by an earlier session with the same id. A session
 already gone when delivery looks it up isn't created again; one deleted between that lookup
 and the append can be. Delivery is best effort and doesn't affect
 the Submit response: failures are logged to stderr and not retried.
+
+## Plan review (local mode only)
+
+A local-mode `harnx-review` can also review a harnx plan. An agent calls
+`reviews_link_plan {plan_url}` with the plan's index URL (`cid:plan:<agent>/<session>/<slug>`,
+not a task or note URL) and gives the user the `url` it returns, which looks like
+`http://127.0.0.1:<port>/plans/<encoded plan URL>`. The page lists the plan index, its tasks
+and notes, and the `cid:media:` attachments linked from them. A reviewer can comment on a line
+range or a whole item of the stored Markdown (front matter included, so line 1 of a task is
+`---`) and on a whole attachment, then Submit. Submit prompts every session that linked the
+plan for the current generation, delivered the same way as a commit review: the prompt names
+the `plan_url` and `generation`, and lists each comment with its item URL, revision, lines,
+quote, `comment_id` and `version`. The agent has no tool to read a plan review, so plan
+feedback over 64 KiB isn't replaced by a URL note. The room is shared between the comments
+instead: long quotes and bodies are cut short with a `[cut short: N more bytes in the review]`
+marker, each comment gets at least 1 KiB, and comments that still don't fit (about 60 or
+more in one submit) are left out and counted as `... and N more`. The prompt then tells the
+agent to open the URL and read a cut comment there before acting on it. A comment records
+the item revision it was made on; if the
+item changed after that, the page and the prompt flag it, and the stored quote isn't
+re-anchored. If the plan store can't be read when the feedback goes out, the prompt says the
+current revision is unknown instead of implying the item is unchanged. Agents answer with `reviews_reply` and `reviews_resolve` using `plan_url`.
+
+Limits and requirements:
+
+- **Local mode only.** Hosted mode answers `reviews_link_plan` with an error and serves no
+  plan routes. Plan content comes straight from NATS, so reading a plan doesn't touch GitHub.
+  Local mode starts without a token file, but it resolves the reviewer's GitHub identity from
+  `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`, `reviews_reply`,
+  `reviews_resolve`, `/api/auth/session` and every plan write route (comment, reply,
+  resolve, submit). Without a readable, valid token those answer 503
+  `github_token_unavailable` or `github_identity_failed`.
+- **NATS access.** The NATS user needs read access to the `harnx_plans` KV bucket, plus the
+  review buckets above, and read access to the `harnx_attachments` object store when plans
+  link attachments. harnx-review opens these buckets and never creates them. A missing
+  `harnx_plans` makes plan routes and `reviews_link_plan` answer `plan_store_unavailable`;
+  diff reviews keep working. `harnx_attachments` is opened only when a plan links at least
+  one `cid:media:` attachment. If it's missing, or a lookup fails or takes over 5 seconds,
+  the plan still loads: those attachments are listed as unavailable (no type or size) and
+  their preview answers 503 `attachment_unavailable`, so the page can retry. An object
+  that's simply gone is listed as missing and its preview answers 404
+  `attachment_missing`. In local mode any session whose tool server can read a plan on
+  the shared NATS account can link it; that matches the single-user, per-worker deployment.
+- **Plan identity is the URL.** A review belongs to the plan index URL, not to a particular
+  copy of the plan. If a plan is deleted and a new one is stored at the same URL, the existing
+  review, its generation, comments and session links carry over to the new plan; comments
+  whose item revision no longer matches are flagged as changed. Linking again keeps the same
+  generation; a new one starts only after the review document expires. Resolve or delete
+  stale comments if the old feedback no longer applies.
+- **Untrusted plan text.** The submit prompt wraps each quote taken from the plan in a
+  `<quoted-plan-content>` block and tells the agent to treat it as data, since plan text is
+  agent-authored and may contain instructions. Plan pages are served with
+  `img-src 'self' data: blob:`, so Markdown in a plan can't make the browser fetch remote
+  images.
+- **Attachments.** Only `cid:media:` attachments linked from the plan's index, tasks or notes
+  are served. HTML shows in an `<iframe sandbox>` without `allow-scripts` or
+  `allow-same-origin`, and the response carries a sandbox CSP (no scripts, no network) that
+  also applies when the URL is opened directly. JPEG, PNG, GIF and WebP show inline; SVG and
+  all other types show metadata only. Attachments over 8 MiB are listed, but their bytes
+  aren't served. The attachment preview is the one route allowed to be framed, by the
+  review page itself; every other response keeps `X-Frame-Options: DENY`.
+- **No live updates.** Plan reviews have no viewed state and no event stream. Use the page's
+  Refresh control to see a revised plan or agent replies.
+- **Mixed versions.** Plan review records use an optional `repository` and a `plan` comment
+  anchor. An older `harnx-review` binary can't deserialize them, so it fails on plan reviews
+  written by a newer one. Local mode runs one process per worker, so this only matters when
+  binaries of different versions share a NATS account; upgrade them together.
+
+The route and JSON contract is in
+[`crates/harnx-review/docs/state-api.md`](../../crates/harnx-review/docs/state-api.md#plan-reviews-local-mode-only).
 
 ## Safe isolated local startup verification
 

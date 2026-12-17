@@ -24,12 +24,77 @@ impl ReviewAuthor {
         matches!(self, Self::Github { github_user_id, .. } if *github_user_id == user)
     }
 }
+/// Where a comment points, plus the browser URL that shows it.
+///
+/// Stored git anchors keep their original flat shape (`snapshot`, `file`, `quote`, `url`); plan
+/// anchors are `{ "plan": {...}, "url": ... }`. Both live in the same `comments` array, so the
+/// location is flattened and told apart by which fields are present.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommentAnchor {
+    #[serde(flatten)]
+    pub location: AnchorLocation,
+    pub url: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AnchorLocation {
+    /// A file in a git comparison. Every record stored before plan review has this form.
+    Git(Box<GitAnchor>),
+    /// A plan item or a plan attachment.
+    Plan { plan: PlanAnchor },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitAnchor {
     pub snapshot: Snapshot,
     pub file: FileEntry,
     pub quote: Option<Quote>,
-    pub url: String,
+}
+impl CommentAnchor {
+    pub fn git(&self) -> Option<&GitAnchor> {
+        match &self.location {
+            AnchorLocation::Git(git) => Some(git.as_ref()),
+            AnchorLocation::Plan { .. } => None,
+        }
+    }
+    pub fn plan(&self) -> Option<&PlanAnchor> {
+        match &self.location {
+            AnchorLocation::Git(_) => None,
+            AnchorLocation::Plan { plan } => Some(plan),
+        }
+    }
+}
+/// A comment on a plan item (`cid:plan:` index, task or note URL) or on an attachment
+/// (`cid:media:` URL) referenced from the plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanAnchor {
+    pub item_url: String,
+    /// KV revision of the item the comment was made against. Absent for attachments, which are
+    /// content addressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// 1-based inclusive line range over the item's stored content. Absent for a comment on the
+    /// whole item or attachment; attachments never carry lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<PlanLines>,
+    /// The quoted lines at `revision`, derived by the server. Kept when the item changes later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<PlanQuote>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanLines {
+    pub start: u32,
+    pub end: u32,
+}
+/// Plan item lines as they read when the comment was made. Unlike [`Quote`] there is no git side
+/// or blob id: the item URL and revision in the anchor identify the content.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanQuote {
+    pub start: u32,
+    pub end: u32,
+    pub text: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewReply {
@@ -65,7 +130,9 @@ pub struct ReviewerReady {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewDoc {
-    pub repository: Repository,
+    /// The reviewed repository. `None` for plan reviews, which have no repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<Repository>,
     pub target: ReviewTarget,
     pub generation: String,
     pub url: String,
@@ -83,6 +150,10 @@ pub struct ReviewDoc {
 pub struct IdempotencyRecord {
     pub key: String,
     pub request: String,
+    /// Id of the comment or reply the write created, so a replay can name it. Absent in
+    /// records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewVersion {
@@ -132,7 +203,8 @@ fn compare_route(path: &str) -> Option<&str> {
 fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Public<'a> {
-        repository: &'a Repository,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repository: &'a Option<Repository>,
         target: &'a ReviewTarget,
         generation: &'a str,
         url: &'a str,
@@ -240,6 +312,7 @@ mod tests {
         doc.idempotency.push(IdempotencyRecord {
             key: "k".into(),
             request: "r".into(),
+            created: Some("c".into()),
         });
         let public = public_review(&doc, serde_json::value::Serializer).unwrap();
         let stored = serde_json::to_value(&doc).unwrap();
@@ -351,4 +424,164 @@ pub struct PutViewed {
     pub generation: String,
     pub expected_revision: u64,
     pub file: ViewedFile,
+}
+#[cfg(test)]
+mod serde_compat {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const PLAN: &str = "cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling";
+
+    fn author() -> Value {
+        json!({"kind": "github", "github_user_id": 7, "login": "octo"})
+    }
+
+    fn comment(id: &str, anchor: Value) -> Value {
+        json!({
+            "id": id,
+            "author": author(),
+            "content_version": 1,
+            "version": 2,
+            "body": "looks off",
+            "anchor": anchor,
+            "replies": [{"id": "r1", "author": author(), "body": "fixed", "created_at": "2026-12-11T00:00:00Z"}],
+            "completed": false,
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z",
+        })
+    }
+
+    fn git_anchor(source: &str, worktree: Value, quote: Value) -> Value {
+        json!({
+            "snapshot": {
+                "repo": {"id": 42, "name": {"owner": "o", "name": "r"}, "default_branch": "main"},
+                "source": source,
+                "base_sha": "b".repeat(40),
+                "head_sha": "a".repeat(40),
+                "merge_base_sha": "c".repeat(40),
+                "worktree": worktree,
+            },
+            "file": {
+                "status": "modified",
+                "old_path": "src/lib.rs",
+                "new_path": "src/lib.rs",
+                "old_id": "d".repeat(40),
+                "new_id": "e".repeat(40),
+                "old_mode": "100644",
+                "new_mode": "100644",
+                "additions": 3,
+                "deletions": 1,
+                "binary": false,
+                "large": false,
+            },
+            "quote": quote,
+            "url": "http://localhost/o/r/compare/b...a#c-1",
+        })
+    }
+
+    fn doc(repository: Option<Value>, target: Value, comments: Vec<Value>) -> Value {
+        let mut doc = json!({
+            "target": target,
+            "generation": "0123456789abcdef0123456789abcdef",
+            "url": "http://localhost/review",
+            "comments": comments,
+            "reviewers": {"7": {"author": author(), "selected": [{"id": "c1", "content_version": 1}]}},
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z",
+        });
+        if let Some(repository) = repository {
+            doc["repository"] = repository;
+        }
+        doc
+    }
+
+    fn round_trip(stored: Value) -> ReviewDoc {
+        let parsed: ReviewDoc = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), stored);
+        parsed
+    }
+
+    fn repository() -> Option<Value> {
+        Some(json!({"id": 42, "name": {"owner": "o", "name": "r"}, "default_branch": "main"}))
+    }
+
+    #[test]
+    fn stored_git_reviews_round_trip_unchanged() {
+        let quote = json!({"side": "new", "start": 3, "end": 4, "text": "a\nb\n", "blob_id": "e".repeat(40)});
+        let head = "a".repeat(40);
+        let commit = round_trip(doc(
+            repository(),
+            json!({"kind": "commit", "repo_id": 42, "head_sha": head}),
+            vec![
+                comment("c1", git_anchor("github", Value::Null, quote.clone())),
+                comment("c2", git_anchor("github", Value::Null, Value::Null)),
+            ],
+        ));
+        assert!(commit.repository.is_some());
+        assert!(commit.comments.iter().all(|c| c.anchor.git().is_some()));
+
+        round_trip(doc(
+            repository(),
+            json!({"kind": "local_commit", "repo_id": 42, "head_sha": head}),
+            vec![comment(
+                "c1",
+                git_anchor("local", Value::Null, quote.clone()),
+            )],
+        ));
+        let pin = json!({"mapping": "m", "fingerprint": "f".repeat(64)});
+        round_trip(doc(
+            repository(),
+            json!({"kind": "worktree", "repo_id": 42, "mapping": "m", "head_sha": head, "fingerprint": "f".repeat(64)}),
+            vec![comment("c1", git_anchor("local", pin, quote))],
+        ));
+    }
+
+    #[test]
+    fn plan_reviews_round_trip_without_repository() {
+        let media = format!("cid:media:pantheon%2Fdaedalus/ayLHiQ/{}", "0".repeat(64));
+        let stored = doc(
+            None,
+            json!({"kind": "plan", "plan_url": PLAN}),
+            vec![
+                comment(
+                    "c1",
+                    json!({
+                        "plan": {
+                            "item_url": format!("{PLAN}/tasks/t1"),
+                            "revision": 12,
+                            "lines": {"start": 5, "end": 6},
+                            "quote": {"start": 5, "end": 6, "text": "five\nsix\n"},
+                        },
+                        "url": "http://localhost/plan#c-1",
+                    }),
+                ),
+                comment(
+                    "c2",
+                    json!({"plan": {"item_url": PLAN, "revision": 3}, "url": "http://localhost/plan#c-2"}),
+                ),
+                comment(
+                    "c3",
+                    json!({"plan": {"item_url": media}, "url": "http://localhost/plan#c-3"}),
+                ),
+            ],
+        );
+        let parsed = round_trip(stored);
+        assert!(parsed.repository.is_none());
+        let anchors: Vec<_> = parsed
+            .comments
+            .iter()
+            .map(|c| c.anchor.plan().unwrap())
+            .collect();
+        assert_eq!(anchors[0].revision, Some(12));
+        assert_eq!(anchors[0].lines, Some(PlanLines { start: 5, end: 6 }));
+        assert_eq!(anchors[0].quote.as_ref().unwrap().text, "five\nsix\n");
+        assert!(anchors[1].lines.is_none());
+        assert!(anchors[2].revision.is_none());
+    }
+
+    #[test]
+    fn plan_anchor_rejects_unknown_fields() {
+        let anchor = json!({"plan": {"item_url": PLAN, "revision": 1, "side": "new"}, "url": "u"});
+        assert!(serde_json::from_value::<CommentAnchor>(anchor).is_err());
+    }
 }

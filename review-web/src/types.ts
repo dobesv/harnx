@@ -93,6 +93,10 @@ export type ReviewTarget =
       mapping: string;
       head_sha: string;
       fingerprint: string;
+    }
+  | {
+      kind: 'plan';
+      plan_url: string;
     };
 
 export interface Comparison {
@@ -125,10 +129,29 @@ export interface Quote {
   blob_id: string;
 }
 
+export interface PlanLines {
+  start: number;
+  end: number;
+}
+
+export interface PlanQuote {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface PlanAnchor {
+  item_url: string;
+  revision?: number;
+  lines?: PlanLines;
+  quote?: PlanQuote | null;
+}
+
 export interface CommentAnchor {
-  snapshot: Snapshot;
-  file: FileEntry;
-  quote: Quote | null;
+  snapshot?: Snapshot;
+  file?: FileEntry;
+  quote?: Quote | null;
+  plan?: PlanAnchor;
   url: string;
 }
 
@@ -163,7 +186,7 @@ export interface ReviewerReady {
 }
 
 export interface ReviewDoc {
-  repository: Repository;
+  repository?: Repository | null;
   target: ReviewTarget;
   generation: string;
   url: string;
@@ -176,6 +199,10 @@ export interface ReviewDoc {
 export interface ReviewVersion {
   revision: number;
   review: ReviewDoc;
+}
+
+export interface CreatedReviewVersion extends ReviewVersion {
+  comment_id?: string | null;
 }
 
 export interface ComparisonWithReview extends Comparison {
@@ -229,4 +256,42 @@ export interface ApiErrorBody {
   error: string;
   message: string;
   retry_after_seconds?: number;
+}
+
+export type PlanItemKind = 'index' | 'task' | 'note';
+
+export interface PlanItemView {
+  url: string;
+  kind: PlanItemKind;
+  title: string;
+  content: string;
+  revision: number;
+}
+
+export type AttachmentPreviewKind = 'html' | 'image' | 'none';
+
+export type AttachmentRefusalReason = 'missing' | 'unavailable' | 'too_large' | 'no_preview';
+
+export interface AttachmentView {
+  url: string;
+  mime_type: string | null;
+  size: number | null;
+  referenced_by: string[];
+  preview: AttachmentPreviewKind;
+  eligible: boolean;
+  reason?: AttachmentRefusalReason;
+}
+
+export interface StaleComment {
+  current_revision: number | null;
+}
+
+export interface PlanReviewView {
+  plan_url: string;
+  page_url: string;
+  max_attachment_bytes: number;
+  review: ReviewVersion;
+  items: PlanItemView[];
+  attachments: AttachmentView[];
+  stale_comments: Record<string, StaleComment>;
 }

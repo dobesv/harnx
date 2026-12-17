@@ -190,6 +190,7 @@ fn entry(
 }
 
 mod content;
+pub(crate) use content::quoted_lines;
 mod local;
 mod worktree;
 pub use content::{blob_bytes, file_content, quote};

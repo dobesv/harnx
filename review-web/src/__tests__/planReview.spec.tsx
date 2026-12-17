@@ -1,0 +1,3359 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import App from '../App.tsx';
+import { PlanMarkdown } from '../components/PlanMarkdown.tsx';
+import { buildCompareUrl, buildPlanUrl, parseCompareRoute } from '../lib/routes.ts';
+import type { PlanReviewView, ReviewComment, ReviewVersion } from '../types.ts';
+
+const PLAN_URL = 'cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling';
+const TASK_URL = `${PLAN_URL}/tasks/t4`;
+const NOTE_URL = `${PLAN_URL}/notes/t2-api-contract`;
+const HTML_ATT_URL =
+  'cid:media:pantheon%2Fdaedalus/ayLHiQ/b9756446053911150726835683a1baf9b10853740e64b0e78919d1362058918c';
+const PNG_ATT_URL =
+  'cid:media:pantheon%2Fdaedalus/ayLHiQ/1111111111111111111111111111111111111111111111111111111111111111';
+const PDF_ATT_URL =
+  'cid:media:pantheon%2Fdaedalus/ayLHiQ/2222222222222222222222222222222222222222222222222222222222222222';
+
+const SESSION = {
+  actor: { github_user_id: 7, login: 'alice' },
+  csrf_token: 'csrf-plan-1',
+  expires_at: '2030-01-01T00:00:00Z',
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function makePlanView(overrides?: Partial<PlanReviewView>): PlanReviewView {
+  const pageUrl = `http://localhost${buildPlanUrl('http://localhost/', PLAN_URL)}`;
+  const staleComment: ReviewComment = {
+    id: 'c'.repeat(32),
+    author: { kind: 'github', github_user_id: 7, login: 'alice' },
+    content_version: 1,
+    version: 1,
+    body: 'Old line feedback',
+    anchor: {
+      plan: {
+        item_url: TASK_URL,
+        revision: 1,
+        lines: { start: 2, end: 2 },
+        quote: { start: 2, end: 2, text: 'previous task line' },
+      },
+      url: pageUrl,
+    },
+    replies: [],
+    completed: false,
+    created_at: '2026-12-11T00:00:00Z',
+    updated_at: '2026-12-11T00:00:00Z',
+  };
+
+  const reviewVersion: ReviewVersion = {
+    revision: 1,
+    review: {
+      target: { kind: 'plan', plan_url: PLAN_URL },
+      generation: 'g'.repeat(32),
+      url: pageUrl,
+      comments: [staleComment],
+      reviewers: {},
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    },
+  };
+
+  return {
+    plan_url: PLAN_URL,
+    page_url: pageUrl,
+    max_attachment_bytes: 5_242_880,
+    items: [
+      {
+        kind: 'index',
+        url: PLAN_URL,
+        title: 'Plan Review Tooling',
+        revision: 3,
+        content: '---\ntitle: Plan Review Tooling\n---\n# Overview\nLine two\nLine three\n',
+      },
+      {
+        kind: 'task',
+        url: TASK_URL,
+        title: 'T4: review-web plan review page',
+        revision: 2,
+        content: 'Task line 1\nTask line 2 updated\nTask line 3',
+      },
+      {
+        kind: 'note',
+        url: NOTE_URL,
+        title: 't2-api-contract',
+        revision: 1,
+        content: 'API contract notes',
+      },
+    ],
+    attachments: [
+      {
+        url: HTML_ATT_URL,
+        mime_type: 'text/html',
+        size: 1024,
+        eligible: true,
+        preview: 'html',
+        referenced_by: [PLAN_URL],
+      },
+      {
+        url: PNG_ATT_URL,
+        mime_type: 'image/png',
+        size: 2048,
+        eligible: true,
+        preview: 'image',
+        referenced_by: [PLAN_URL],
+      },
+      {
+        url: PDF_ATT_URL,
+        mime_type: 'application/pdf',
+        size: 9_000_000,
+        eligible: false,
+        preview: 'none',
+        reason: 'too_large',
+        referenced_by: [NOTE_URL],
+      },
+    ],
+    review: reviewVersion,
+    stale_comments: {
+      [staleComment.id]: {
+        current_revision: 2,
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe('plan review routes', () => {
+  beforeEach(() => {
+    const base = document.querySelector('base') ?? document.createElement('base');
+    base.href = 'http://localhost/';
+    if (!base.parentNode) {
+      document.head.appendChild(base);
+    }
+  });
+
+  it('round-trips /plans/<encoded> including %2F in the agent segment with single decode', () => {
+    const built = buildPlanUrl('http://localhost/review/', PLAN_URL);
+    expect(built).toBe(
+      '/review/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling',
+    );
+    const parsed = parseCompareRoute(built, '', 'http://localhost/review/');
+    expect(parsed).toEqual({
+      kind: 'plan',
+      planUrl: PLAN_URL,
+    });
+  });
+
+  it('rejects malformed or double-decoded plan routes', () => {
+    expect(
+      parseCompareRoute('/plans/cid:plan:pantheon/daedalus/ayLHiQ/plan-review-tooling', '', '/'),
+    ).toMatchObject({ kind: 'invalid' });
+    expect(parseCompareRoute('/plans/%E0%A4%A', '', '/')).toMatchObject({
+      kind: 'invalid',
+    });
+    expect(parseCompareRoute('/plans/not-a-cid-url', '', '/')).toMatchObject({
+      kind: 'invalid',
+    });
+  });
+
+  it('routes compare URLs for an owner named "plans" instead of reserving all /plans/... prefixes', () => {
+    const compareUrl = buildCompareUrl('http://localhost/review/', {
+      owner: 'plans',
+      repo: 'tooling',
+      base: 'main',
+      head: 'feature/fix',
+    });
+    expect(compareUrl).toBe('/review/plans/tooling/compare/main...feature%2Ffix');
+    expect(parseCompareRoute(compareUrl, '', 'http://localhost/review/')).toEqual({
+      kind: 'compare',
+      params: {
+        owner: 'plans',
+        repo: 'tooling',
+        base: 'main',
+        head: 'feature/fix',
+        repo_id: undefined,
+        merge_base_sha: undefined,
+        source: undefined,
+        base_label: undefined,
+        head_label: undefined,
+        snapshot: undefined,
+      },
+    });
+    expect(parseCompareRoute('/plans/tooling/compare/feature/fix', '', '/')).toMatchObject({
+      kind: 'compare',
+      params: { owner: 'plans', repo: 'tooling', head: 'feature/fix' },
+    });
+  });
+});
+
+describe('PlanMarkdown security and rendering', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('strips YAML front matter, blocks raw HTML execution and javascript: links, and handles cid links', async () => {
+    const onSelectCidUrl = vi.fn();
+    const content = [
+      '---',
+      'title: Secret Front Matter',
+      'status: draft',
+      '---',
+      '# Safe Heading',
+      '',
+      '<script>window.__xssExecuted = true;</script>',
+      '<img src="x" onerror="window.__xssImg = true" />',
+      '<iframe src="https://evil.example/"></iframe>',
+      '',
+      '[Bad link](javascript:alert(1))',
+      `[Open Task](${TASK_URL})`,
+    ].join('\n');
+
+    const { container } = render(
+      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+    );
+
+    expect(screen.getByRole('heading', { name: 'Safe Heading' })).toBeInTheDocument();
+    expect(screen.queryByText(/Secret Front Matter/)).not.toBeInTheDocument();
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+    expect((window as unknown as { __xssExecuted?: boolean }).__xssExecuted).toBeUndefined();
+    expect((window as unknown as { __xssImg?: boolean }).__xssImg).toBeUndefined();
+
+    const badLink = screen.getByText('Bad link');
+    expect(badLink.getAttribute('href') ?? '').not.toMatch(/^javascript:/i);
+
+    const taskLink = screen.getByRole('link', { name: 'Open Task' });
+    expect(taskLink).toHaveAttribute('href', TASK_URL);
+    await userEvent.click(taskLink);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(TASK_URL);
+  });
+
+  it('renders markdown images without fetching remote or relative URLs and wraps GFM tables', async () => {
+    const onSelectCidUrl = vi.fn();
+    const content = [
+      '![remote tracker](https://evil.example/pixel.png)',
+      '',
+      '![relative api](/api/secret.png)',
+      '',
+      `![diagram](${PNG_ATT_URL})`,
+      '',
+      '| Col A | Col B |',
+      '| --- | --- |',
+      '| 1 | 2 |',
+    ].join('\n');
+
+    const { container } = render(
+      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+    );
+
+    expect(container.querySelector('img')).toBeNull();
+
+    const remoteLink = screen.getByRole('link', { name: '[Image: remote tracker]' });
+    expect(remoteLink).toHaveAttribute('href', 'https://evil.example/pixel.png');
+    expect(remoteLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    expect(screen.getByText('[Image: relative api]').tagName).toBe('SPAN');
+
+    const cidImgLink = screen.getByRole('link', { name: '[Image: diagram]' });
+    await userEvent.click(cidImgLink);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(PNG_ATT_URL);
+
+    const tableWrap = container.querySelector('.rv-plan-table-wrap');
+    expect(tableWrap).not.toBeNull();
+    expect(tableWrap?.querySelector('table')).not.toBeNull();
+  });
+
+  it('renders linked markdown images as non-interactive spans inside outer anchors (no nested <a>)', async () => {
+    const onSelectCidUrl = vi.fn();
+    const content = [
+      '[![badge](https://img.example/a.png)](https://example.com)',
+      '',
+      `[![diagram](${PNG_ATT_URL})](${TASK_URL})`,
+    ].join('\n');
+
+    const { container } = render(
+      <PlanMarkdown content={content} onSelectCidUrl={onSelectCidUrl} />,
+    );
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelectorAll('a a').length).toBe(0);
+
+    const extAnchor = screen.getByRole('link', { name: '[Image: badge]' });
+    expect(extAnchor).toHaveAttribute('href', 'https://example.com');
+    expect(within(extAnchor).getByText('[Image: badge]').tagName).toBe('SPAN');
+
+    const cidAnchor = screen.getByRole('link', { name: '[Image: diagram]' });
+    expect(cidAnchor).toHaveAttribute('href', TASK_URL);
+    expect(within(cidAnchor).getByText('[Image: diagram]').tagName).toBe('SPAN');
+    await userEvent.click(cidAnchor);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(TASK_URL);
+  });
+});
+
+describe('PlanWorkspace end-to-end UI flow', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function stubPlanFetch(
+    handler: (
+      url: string,
+      method: string,
+      init?: RequestInit,
+    ) => Promise<Response> | Response,
+  ) {
+    vi.stubGlobal('EventSource', vi.fn());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        return handler(url, method, init);
+      }),
+    );
+  }
+
+  function makeCreatedPlanComment(
+    id: string,
+    body: string,
+    planUrl: string,
+    reviewUrl: string,
+    opts: {
+      itemUrl: string;
+      revision?: number;
+      lines?: { start: number; end: number };
+      quoteText?: string;
+    },
+  ): ReviewComment {
+    return {
+      id,
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body,
+      anchor: {
+        plan: {
+          item_url: opts.itemUrl,
+          revision: opts.revision,
+          lines: opts.lines,
+          quote: opts.lines
+            ? { start: opts.lines.start, end: opts.lines.end, text: opts.quoteText ?? '---' }
+            : null,
+        },
+        url: reviewUrl || planUrl,
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:05:00Z',
+      updated_at: '2026-12-11T00:05:00Z',
+    };
+  }
+
+  beforeEach(() => {
+    const base = document.querySelector('base') ?? document.createElement('base');
+    base.href = 'http://localhost/';
+    if (!base.parentNode) {
+      document.head.appendChild(base);
+    }
+    window.history.replaceState(null, '', buildPlanUrl('http://localhost/', PLAN_URL));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('loads plan, renders sandboxed attachments and stale quote, preserves draft on 409, and completes create/reply/complete/submit/refresh', async () => {
+    let currentView = makePlanView();
+    let getPlanCalls = 0;
+    let createCalls = 0;
+    let conflictOnce = true;
+    let failRangeOnce = true;
+    const requestedUrls: string[] = [];
+    const seenCsrfHeaders: (string | null)[] = [];
+    const seenIdempotencyKeys: (string | null)[] = [];
+    const seenCreatePayloads: Array<{
+      item_url: string;
+      revision?: number;
+      lines?: { start: number; end: number };
+      body: string;
+    }> = [];
+    const seenReplyVersions: number[] = [];
+    const seenCompleteVersions: number[] = [];
+    const seenSubmitPayloads: Array<{
+      generation: string;
+      expected_revision: number;
+      selected: Array<{ id: string; content_version: number }>;
+    }> = [];
+
+    const eventSourceMock = vi.fn();
+    vi.stubGlobal('EventSource', eventSourceMock);
+
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        const headers = new Headers(init?.headers);
+
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && (!init?.method || init.method === 'GET')) {
+          getPlanCalls += 1;
+          return jsonResponse(currentView);
+        }
+        if (url === `${planApiBase}/comments` && init?.method === 'POST') {
+          createCalls += 1;
+          seenCsrfHeaders.push(headers.get('X-CSRF-Token'));
+          seenIdempotencyKeys.push(headers.get('Idempotency-Key'));
+          const payload = JSON.parse(String(init.body)) as {
+            item_url: string;
+            revision?: number;
+            lines?: { start: number; end: number };
+            body: string;
+          };
+          seenCreatePayloads.push(payload);
+
+          if (conflictOnce) {
+            conflictOnce = false;
+            currentView = {
+              ...currentView,
+              items: currentView.items.map((item) =>
+                item.url === PLAN_URL
+                  ? { ...item, revision: item.revision + 1 }
+                  : item,
+              ),
+            };
+            return jsonResponse(
+              {
+                error: 'plan_item_changed',
+                message: 'Plan item changed; reloaded latest item.',
+              },
+              409,
+            );
+          }
+
+          const currentItem = currentView.items.find((item) => item.url === payload.item_url);
+          if (currentItem && payload.revision !== currentItem.revision) {
+            return jsonResponse(
+              {
+                error: 'plan_item_changed',
+                message: `Stale item revision ${payload.revision}, expected ${currentItem.revision}`,
+              },
+              409,
+            );
+          }
+
+          if (payload.lines && failRangeOnce) {
+            failRangeOnce = false;
+            return jsonResponse(
+              { error: 'transient_error', message: 'Temporary server failure' },
+              500,
+            );
+          }
+
+          const newComment: ReviewComment = {
+            id: `${createCalls}`.repeat(32).slice(0, 32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: payload.body,
+            anchor: {
+              plan: {
+                item_url: payload.item_url,
+                revision: payload.revision,
+                lines: payload.lines ?? undefined,
+                quote: payload.lines
+                  ? { start: payload.lines.start, end: payload.lines.end, text: 'Line two' }
+                  : null,
+              },
+              url: currentView.review.review.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:01:00Z',
+            updated_at: '2026-12-11T00:01:00Z',
+          };
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: [...currentView.review.review.comments, newComment],
+              },
+            },
+          };
+          return jsonResponse({ ...currentView.review, comment_id: newComment.id });
+        }
+        if (url.startsWith(`${planApiBase}/comments/`) && url.endsWith('/replies') && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body)) as { version: number; body: string };
+          const commentId = url.split('/').slice(-2)[0];
+          const target = currentView.review.review.comments.find((c) => c.id === commentId);
+          seenReplyVersions.push(payload.version);
+          if (!target || payload.version !== target.version) {
+            return jsonResponse({ error: 'version_conflict', message: 'Stale comment version' }, 409);
+          }
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: currentView.review.review.comments.map((c) =>
+                  c.id === commentId
+                    ? {
+                        ...c,
+                        version: c.version + 1,
+                        replies: [
+                          ...c.replies,
+                          {
+                            id: 'r'.repeat(32),
+                            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                            body: payload.body,
+                            created_at: '2026-12-11T00:02:00Z',
+                          },
+                        ],
+                      }
+                    : c,
+                ),
+              },
+            },
+          };
+          return jsonResponse(currentView.review);
+        }
+        if (url.startsWith(`${planApiBase}/comments/`) && url.endsWith('/completed') && init?.method === 'PUT') {
+          const payload = JSON.parse(String(init.body)) as { version: number; completed: boolean };
+          const commentId = url.split('/').slice(-2)[0];
+          const target = currentView.review.review.comments.find((c) => c.id === commentId);
+          seenCompleteVersions.push(payload.version);
+          if (!target || payload.version !== target.version) {
+            return jsonResponse({ error: 'version_conflict', message: 'Stale comment version' }, 409);
+          }
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: currentView.review.review.comments.map((c) =>
+                  c.id === commentId ? { ...c, version: c.version + 1, completed: payload.completed } : c,
+                ),
+              },
+            },
+          };
+          return jsonResponse(currentView.review);
+        }
+        if (url === `${planApiBase}/submit` && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body)) as {
+            generation: string;
+            expected_revision: number;
+            selected: Array<{ id: string; content_version: number }>;
+          };
+          seenSubmitPayloads.push(payload);
+          if (payload.expected_revision !== currentView.review.revision) {
+            return jsonResponse({ error: 'revision_conflict', message: 'Stale revision' }, 409);
+          }
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                reviewers: {
+                  '7': {
+                    author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                    selected: payload.selected,
+                  },
+                },
+              },
+            },
+          };
+          return jsonResponse(currentView.review);
+        }
+
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Plan loads, no SSE or /viewed calls
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+    expect(eventSourceMock).not.toHaveBeenCalled();
+    expect(requestedUrls.some((u) => new URL(u).pathname.endsWith('/viewed'))).toBe(false);
+
+    // Sidebar has grouped Plan, Tasks, Notes, Attachments
+    const sidebar = screen.getByRole('navigation', { name: 'Plan items navigation' });
+    expect(within(sidebar).getByText('Plan')).toBeInTheDocument();
+    expect(within(sidebar).getByText('Tasks')).toBeInTheDocument();
+    expect(within(sidebar).getByText('Notes')).toBeInTheDocument();
+    expect(within(sidebar).getByText('Attachments')).toBeInTheDocument();
+
+    // SubmitBar wording for plans
+    expect(
+      screen.getByText(/Submit saves your ready selection \(or empty approval\) and attempts background delivery to the linked agent session; Ready shows saved readiness, not confirmed receipt\./i),
+    ).toBeInTheDocument();
+
+    // Stale line comment stays detached in top annotations with stored quote (never inline)
+    const taskSection = screen.getByRole('region', {
+      name: 'Task: T4: review-web plan review page',
+    });
+    expect(screen.getByText('Item changed since comment')).toBeInTheDocument();
+    expect(screen.getByText('previous task line')).toBeInTheDocument();
+    expect(
+      within(taskSection.querySelector('.rv-file-annotations') as HTMLElement).getByText(
+        'Old line feedback',
+      ),
+    ).toBeInTheDocument();
+    expect(taskSection.querySelector('.rv-plan-inline-thread')).toBeNull();
+
+    // Sidebar hides zero-count pills on items with no comments
+    const planSidebarLink = within(sidebar).getByRole('button', { name: /Plan Review Tooling/i });
+    expect(planSidebarLink.querySelector('.rv-count-pill')).toBeNull();
+
+    // Attachment preview cards: sandboxed HTML iframe, <img>, and metadata fallback
+    const htmlIframe = screen.getByTitle(/HTML preview for/i) as HTMLIFrameElement;
+    expect(htmlIframe.getAttribute('sandbox')).toBe('');
+    expect(htmlIframe.getAttribute('src')).toContain('/attachment?url=');
+    expect(screen.getByAltText(/Attachment preview for/i)).toBeInTheDocument();
+    expect(screen.getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
+
+    // Source / Rendered toggle strips front matter in Rendered mode
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(within(planSection).getByRole('button', { name: 'Rendered' }));
+    expect(within(planSection).getByRole('heading', { name: 'Overview' })).toBeInTheDocument();
+    expect(within(planSection).queryByText(/title: Plan Review Tooling/)).not.toBeInTheDocument();
+    await user.click(within(planSection).getByRole('button', { name: 'Source' }));
+
+    // Whole-item comment: 409 plan_item_changed reloads new item rev 4 while keeping the draft, then retry sends rev 4
+    await user.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+    const itemTextarea = within(planSection).getByLabelText(/Item comment on/i);
+    await user.type(itemTextarea, 'Whole plan comment draft');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+
+    expect(await screen.findByText(/Plan item changed/i)).toBeInTheDocument();
+    expect(itemTextarea).toHaveValue('Whole plan comment draft');
+    await waitFor(() => expect(getPlanCalls).toBeGreaterThanOrEqual(2));
+    expect(within(planSection).getByText('rev 4')).toBeInTheDocument();
+
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    expect(await screen.findByText('Whole plan comment draft')).toBeInTheDocument();
+    expect(seenCreatePayloads[0]).toMatchObject({ item_url: PLAN_URL, revision: 3 });
+    expect(seenCreatePayloads[1]).toMatchObject({ item_url: PLAN_URL, revision: 4 });
+    expect(seenCsrfHeaders.every((v) => v === 'csrf-plan-1')).toBe(true);
+    expect(seenIdempotencyKeys.every((v) => typeof v === 'string' && v.length > 0)).toBe(true);
+
+    // Line-range selection via Shift-click on lines 5..6 using userEvent, plus unchanged 500 retry reusing Idempotency-Key
+    const line5Btn = within(planSection).getByRole('button', {
+      name: 'Select line 5 of Plan Review Tooling',
+    });
+    const line6Btn = within(planSection).getByRole('button', {
+      name: 'Select line 6 of Plan Review Tooling',
+    });
+    await user.click(line5Btn);
+    await user.keyboard('{Shift>}');
+    await user.click(line6Btn);
+    await user.keyboard('{/Shift}');
+
+    const lineTextarea = within(planSection).getByLabelText('Comment on L5–L6');
+    await user.type(lineTextarea, 'Range note');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    expect(await screen.findByText(/Temporary server failure/i)).toBeInTheDocument();
+    expect(lineTextarea).toHaveValue('Range note');
+
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    expect(await screen.findByText('Range note')).toBeInTheDocument();
+    expect(seenCreatePayloads[2]).toMatchObject({
+      item_url: PLAN_URL,
+      revision: 4,
+      lines: { start: 5, end: 6 },
+      body: 'Range note',
+    });
+    expect(seenCreatePayloads[3]).toEqual(seenCreatePayloads[2]);
+    expect(seenIdempotencyKeys[2]).toBe(seenIdempotencyKeys[3]);
+
+    // Reply (version 1 -> 2) and complete (requires version 2) on the stale comment
+    const staleCard = screen.getByText('Old line feedback').closest('article')!;
+    await user.click(within(staleCard).getByRole('button', { name: 'Reply' }));
+    await user.type(within(staleCard).getByLabelText('Write a reply'), 'Follow-up reply');
+    await user.click(within(staleCard).getByRole('button', { name: 'Add reply' }));
+    expect(await screen.findByText('Follow-up reply')).toBeInTheDocument();
+
+    await user.click(within(staleCard).getByRole('button', { name: 'Mark completed' }));
+    await waitFor(() =>
+      expect(within(staleCard).getByRole('button', { name: 'Reopen' })).toBeInTheDocument(),
+    );
+    expect(seenReplyVersions).toEqual([1]);
+    expect(seenCompleteVersions).toEqual([2]);
+
+    // Submit selected comments to agent and validate exact expected_revision + selected pairs
+    const revisionBeforeSubmit = currentView.review.revision;
+    await user.click(screen.getByRole('button', { name: /Submit 3 to agent/i }));
+    await waitFor(() => expect(screen.getByText('Ready (3 selected)')).toBeInTheDocument());
+    expect(seenSubmitPayloads).toEqual([
+      {
+        generation: currentView.review.review.generation,
+        expected_revision: revisionBeforeSubmit,
+        selected: [
+          { id: '2'.repeat(32), content_version: 1 },
+          { id: '4'.repeat(32), content_version: 1 },
+          { id: 'c'.repeat(32), content_version: 1 },
+        ],
+      },
+    ]);
+
+    // Explicit Refresh triggers another GET /api/plan
+    const callsBeforeRefresh = getPlanCalls;
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(getPlanCalls).toBe(callsBeforeRefresh + 1));
+  });
+
+  it('supports comment edit with 409 baseline reconciliation, newer-draft preservation, and two-step delete', async () => {
+    let currentView = makePlanView();
+    let editConflictOnce = true;
+    let patchCount = 0;
+    let releaseRebasedPatch: (() => void) | null = null;
+    const seenMethods: string[] = [];
+    const seenPatchVersions: number[] = [];
+    const seenCsrf: (string | null)[] = [];
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const headers = new Headers(init?.headers);
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(currentView);
+        }
+        if (url.startsWith(`${planApiBase}/comments/`) && method === 'PATCH') {
+          patchCount += 1;
+          seenMethods.push('PATCH');
+          seenCsrf.push(headers.get('X-CSRF-Token'));
+          const payload = JSON.parse(String(init?.body)) as {
+            content_version: number;
+            body: string;
+          };
+          seenPatchVersions.push(payload.content_version);
+          const commentId = url.split('/').pop()!;
+          if (editConflictOnce) {
+            editConflictOnce = false;
+            currentView = {
+              ...currentView,
+              review: {
+                revision: currentView.review.revision + 1,
+                review: {
+                  ...currentView.review.review,
+                  comments: currentView.review.review.comments.map((c) =>
+                    c.id === commentId
+                      ? { ...c, content_version: 2, version: 2, body: 'Server v2 body' }
+                      : c,
+                  ),
+                },
+              },
+            };
+            return jsonResponse(
+              { error: 'content_version_conflict', message: 'Comment edited concurrently.' },
+              409,
+            );
+          }
+          if (patchCount === 2) {
+            await new Promise<void>((resolve) => {
+              releaseRebasedPatch = resolve;
+            });
+          }
+          const target = currentView.review.review.comments.find((c) => c.id === commentId)!;
+          expect(payload.content_version).toBe(target.content_version);
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: currentView.review.review.comments.map((c) =>
+                  c.id === commentId
+                    ? { ...c, content_version: c.content_version + 1, version: c.version + 1, body: payload.body }
+                    : c,
+                ),
+              },
+            },
+          };
+          return jsonResponse(currentView.review);
+        }
+        if (url.startsWith(`${planApiBase}/comments/`) && method === 'DELETE') {
+          seenMethods.push('DELETE');
+          seenCsrf.push(headers.get('X-CSRF-Token'));
+          const payload = JSON.parse(String(init?.body)) as { content_version: number };
+          const commentId = url.split('/').pop()!;
+          expect(payload.content_version).toBe(4);
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: currentView.review.review.comments.filter((c) => c.id !== commentId),
+              },
+            },
+          };
+          return jsonResponse(currentView.review);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+    const commentCard = screen.getByText('Old line feedback').closest('article')!;
+
+    await user.click(within(commentCard).getByRole('button', { name: 'Edit' }));
+    const editBox = within(commentCard).getByLabelText('Edit comment');
+    await user.clear(editBox);
+    await user.type(editBox, 'My edited feedback');
+    await user.click(within(commentCard).getByRole('button', { name: 'Save edit' }));
+
+    expect(await screen.findByText(/Concurrent edit detected/i)).toBeInTheDocument();
+    expect(editBox).toHaveValue('My edited feedback');
+
+    await user.click(
+      within(commentCard).getByRole('button', { name: /Keep my draft \(rebase to v2\)/i }),
+    );
+    await user.click(within(commentCard).getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(releaseRebasedPatch).not.toBeNull());
+
+    // Type newer text while the rebased PATCH is in flight; editor must stay open with newer text
+    await user.type(editBox, ' + more');
+    await act(async () => {
+      releaseRebasedPatch!();
+      await Promise.resolve();
+    });
+    expect(within(commentCard).getByLabelText('Edit comment')).toHaveValue(
+      'My edited feedback + more',
+    );
+
+    // Next save sends the acknowledged content_version (3)
+    await user.click(within(commentCard).getByRole('button', { name: 'Save edit' }));
+    expect(await screen.findByText('My edited feedback + more')).toBeInTheDocument();
+    expect(seenPatchVersions).toEqual([1, 2, 3]);
+
+    // First Delete click shows confirmation without deleting or sending DELETE
+    await user.click(within(commentCard).getByRole('button', { name: 'Delete' }));
+    expect(screen.getByText('My edited feedback + more')).toBeInTheDocument();
+    expect(seenMethods.filter((m) => m === 'DELETE')).toHaveLength(0);
+
+    // Confirm delete sends a single DELETE and removes comment
+    await user.click(within(commentCard).getByRole('button', { name: 'Confirm delete' }));
+    await waitFor(() => expect(screen.queryByText('My edited feedback + more')).not.toBeInTheDocument());
+
+    expect(seenMethods).toEqual(['PATCH', 'PATCH', 'PATCH', 'DELETE']);
+    expect(seenCsrf.every((token) => token === 'csrf-plan-1')).toBe(true);
+  });
+
+  it('clears mutation busy flags when Refresh bumps the read epoch mid-request', async () => {
+    const currentView = makePlanView();
+    let patchCount = 0;
+    let releaseFirstPatch: (() => void) | null = null;
+    let releaseSecondPatch: (() => void) | null = null;
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(currentView);
+        }
+        if (url.startsWith(`${planApiBase}/comments/`) && method === 'PATCH') {
+          patchCount += 1;
+          if (patchCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstPatch = resolve;
+            });
+          } else {
+            await new Promise<void>((resolve) => {
+              releaseSecondPatch = resolve;
+            });
+          }
+          return jsonResponse(currentView.review);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const commentCard = screen.getByText('Old line feedback').closest('article')!;
+    await user.click(within(commentCard).getByRole('button', { name: 'Edit' }));
+    await user.type(within(commentCard).getByLabelText('Edit comment'), ' (edited)');
+    await user.click(within(commentCard).getByRole('button', { name: 'Save edit' }));
+    expect(within(commentCard).getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    await waitFor(() => expect(releaseFirstPatch).not.toBeNull());
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() =>
+      expect(within(commentCard).getByRole('button', { name: 'Save edit' })).toBeEnabled(),
+    );
+
+    // Start a second save before releasing the first PATCH; late first response must leave second save busy and editor open
+    await user.click(within(commentCard).getByRole('button', { name: 'Save edit' }));
+    await waitFor(() => expect(releaseSecondPatch).not.toBeNull());
+    expect(within(commentCard).getByRole('button', { name: 'Saving...' })).toBeDisabled();
+
+    await act(async () => {
+      releaseFirstPatch!();
+      await Promise.resolve();
+    });
+    expect(within(commentCard).getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    expect(within(commentCard).getByLabelText('Edit comment')).toHaveValue(
+      'Old line feedback (edited)',
+    );
+
+    await act(async () => {
+      releaseSecondPatch!();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(within(commentCard).queryByLabelText('Edit comment')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('does not swallow the next line click after a mouse drag selection', async () => {
+    const currentView = makePlanView();
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase) {
+          return jsonResponse(currentView);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    const line1 = within(planSection).getByRole('button', {
+      name: 'Select line 1 of Plan Review Tooling',
+    });
+    const line3 = within(planSection).getByRole('button', {
+      name: 'Select line 3 of Plan Review Tooling',
+    });
+    const line5 = within(planSection).getByRole('button', {
+      name: 'Select line 5 of Plan Review Tooling',
+    });
+
+    fireEvent.mouseDown(line1, { button: 0 });
+    fireEvent.mouseEnter(line3);
+    fireEvent.mouseUp(window);
+
+    expect(within(planSection).getByLabelText('Comment on L1–L3')).toBeInTheDocument();
+
+    await user.click(line5);
+    expect(within(planSection).getByLabelText('Comment on L5')).toBeInTheDocument();
+  });
+
+  it('centers initial load error without mobile Items button, filters sidebar, renders orphan comments, and handles read 429 cooldown', async () => {
+    vi.useFakeTimers();
+    const flushMicrotasks = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    try {
+      const orphanComment: ReviewComment = {
+        id: 'd'.repeat(32),
+        author: { kind: 'github', github_user_id: 7, login: 'alice' },
+        content_version: 1,
+        version: 1,
+        body: 'Orphaned item feedback',
+        anchor: {
+          plan: {
+            item_url: `${PLAN_URL}/tasks/deleted-task`,
+            revision: 1,
+            quote: null,
+          },
+          url: `http://localhost${buildPlanUrl('http://localhost/', PLAN_URL)}`,
+        },
+        replies: [],
+        completed: false,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      };
+      const baseView = makePlanView();
+      const viewWithOrphan = makePlanView({
+        review: {
+          ...baseView.review,
+          review: {
+            ...baseView.review.review,
+            comments: [...baseView.review.review.comments, orphanComment],
+          },
+        },
+        stale_comments: {
+          ...baseView.stale_comments,
+          [orphanComment.id]: { current_revision: null },
+        },
+      });
+
+      let getCount = 0;
+      vi.stubGlobal('EventSource', vi.fn());
+      const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/',
+              api_base: 'http://localhost/api/',
+              auth_required: false,
+            });
+          }
+          if (url.endsWith('/api/auth/session')) {
+            return jsonResponse(SESSION);
+          }
+          if (url === planApiBase) {
+            getCount += 1;
+            if (getCount === 1) {
+              return jsonResponse({ error: 'backend_down', message: 'NATS unavailable' }, 503);
+            }
+            if (getCount === 2 || getCount >= 4) {
+              return jsonResponse(viewWithOrphan);
+            }
+            return new Response(
+              JSON.stringify({
+                error: 'rate_limited',
+                message: 'Slow down',
+                retry_after_seconds: 120,
+              }),
+              {
+                status: 429,
+                headers: { 'content-type': 'application/json', 'retry-after': '120' },
+              },
+            );
+          }
+          return jsonResponse({ error: 'unexpected', message: url }, 500);
+        }),
+      );
+
+      const { container } = render(<App />);
+      await flushMicrotasks();
+
+      // Initial error renders inside .rv-center-stage and hides mobile Items toggle
+      expect(screen.getByRole('heading', { name: 'Unable to load plan review' })).toBeInTheDocument();
+      expect(container.querySelector('.rv-center-stage')).not.toBeNull();
+      expect(screen.queryByRole('button', { name: /plan items sidebar/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Back to review home' })).toBeInTheDocument();
+
+      // Reload recovers and shows Items button, orphan comment, and sidebar filter
+      fireEvent.click(screen.getByRole('button', { name: 'Reload plan' }));
+      await flushMicrotasks();
+      expect(screen.getByText('Orphaned item feedback')).toBeInTheDocument();
+      expect(screen.getByText('removed from plan')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Show plan items sidebar/i })).toBeInTheDocument();
+
+      const filterInput = screen.getByLabelText('Filter plan items');
+      fireEvent.change(filterInput, { target: { value: 'no-such-item-xyz' } });
+      expect(screen.getByText('No items match current filter.')).toBeInTheDocument();
+      fireEvent.change(filterInput, { target: { value: '' } });
+
+      // Leave a draft, then hit a 429 on Refresh and check formatted duration + draft notice
+      const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+      fireEvent.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(planSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Unsaved draft' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await flushMicrotasks();
+
+      expect(screen.getByRole('heading', { name: 'Rate limit reached' })).toBeInTheDocument();
+      expect(screen.getByText(/Wait 2m before explicitly retrying/i)).toBeInTheDocument();
+      expect(screen.getByText(/Your unsaved edits are preserved/i)).toBeInTheDocument();
+
+      // Advance past cooldown, click Retry, and verify Retry restores the item editor draft
+      await act(async () => {
+        vi.advanceTimersByTime(120_000);
+      });
+      await flushMicrotasks();
+      const retryBtn = screen.getByRole('button', { name: 'Retry' });
+      expect(retryBtn).toBeEnabled();
+      fireEvent.click(retryBtn);
+      await flushMicrotasks();
+
+      const restoredPlanSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+      expect(within(restoredPlanSection).getByLabelText(/Item comment on/i)).toHaveValue(
+        'Unsaved draft',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushes deferred pendingReloadRef after 429 cooldown with loading guard, settles concurrent write 429, and surfaces non-429 reload errors', async () => {
+    vi.useFakeTimers();
+    const flushMicrotasks = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    try {
+      let currentView = makePlanView();
+      let getCount = 0;
+      let postCount = 0;
+      let releaseFirstPost: (() => void) | null = null;
+      let releaseAutoReload: (() => void) | null = null;
+      let releaseConcurrentWrite429: (() => void) | null = null;
+      let releaseMutationCooldownWrite: (() => void) | null = null;
+      let failNextGet503 = false;
+
+      vi.stubGlobal('EventSource', vi.fn());
+      const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.endsWith('/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/',
+              api_base: 'http://localhost/api/',
+              auth_required: false,
+            });
+          }
+          if (url.endsWith('/api/auth/session')) {
+            return jsonResponse(SESSION);
+          }
+          if (url === planApiBase && method === 'GET') {
+            getCount += 1;
+            if (getCount === 1) {
+              return jsonResponse(currentView);
+            }
+            if (getCount === 2) {
+              return new Response(
+                JSON.stringify({
+                  error: 'github_rate_limited',
+                  message: 'Read throttled',
+                  retry_after_seconds: 5,
+                }),
+                {
+                  status: 429,
+                  headers: { 'content-type': 'application/json', 'retry-after': '5' },
+                },
+              );
+            }
+            if (getCount === 3) {
+              await new Promise<void>((resolve) => {
+                releaseAutoReload = resolve;
+              });
+              return jsonResponse(currentView);
+            }
+            if (failNextGet503) {
+              failNextGet503 = false;
+              return jsonResponse({ error: 'backend_down', message: 'Reload failed 503' }, 503);
+            }
+            return jsonResponse(currentView);
+          }
+          if (url === `${planApiBase}/comments` && method === 'POST') {
+            postCount += 1;
+            const payload = JSON.parse(String(init?.body)) as {
+              body: string;
+              item_url: string;
+              revision?: number;
+            };
+            if (postCount === 1) {
+              await new Promise<void>((resolve) => {
+                releaseFirstPost = resolve;
+              });
+              const created: ReviewComment = {
+                id: 'e'.repeat(32),
+                author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                content_version: 1,
+                version: 1,
+                body: payload.body,
+                anchor: {
+                  plan: { item_url: payload.item_url, revision: payload.revision, quote: null },
+                  url: currentView.review.review.url,
+                },
+                replies: [],
+                completed: false,
+                created_at: '2026-12-11T00:05:00Z',
+                updated_at: '2026-12-11T00:05:00Z',
+              };
+              currentView = {
+                ...currentView,
+                items: currentView.items.map((item) =>
+                  item.url === PLAN_URL
+                    ? { ...item, revision: item.revision + 1, content: `${item.content}\nReloaded line` }
+                    : item,
+                ),
+                review: {
+                  revision: 2,
+                  review: {
+                    ...currentView.review.review,
+                    comments: [...currentView.review.review.comments, created],
+                  },
+                },
+              };
+              return jsonResponse({ ...currentView.review, comment_id: created.id });
+            }
+            if (postCount === 2) {
+              await new Promise<void>((resolve) => {
+                releaseConcurrentWrite429 = resolve;
+              });
+              return new Response(
+                JSON.stringify({
+                  error: 'github_rate_limited',
+                  message: 'Write throttled',
+                  retry_after_seconds: 10,
+                }),
+                {
+                  status: 429,
+                  headers: { 'content-type': 'application/json', 'retry-after': '10' },
+                },
+              );
+            }
+            if (postCount === 3) {
+              await new Promise<void>((resolve) => {
+                releaseMutationCooldownWrite = resolve;
+              });
+            }
+            const created3: ReviewComment = {
+              id: (postCount === 3 ? '0' : 'f').repeat(32),
+              author: { kind: 'github', github_user_id: 7, login: 'alice' },
+              content_version: 1,
+              version: 1,
+              body: payload.body,
+              anchor: {
+                plan: { item_url: payload.item_url, revision: payload.revision, quote: null },
+                url: currentView.review.review.url,
+              },
+              replies: [],
+              completed: false,
+              created_at: '2026-12-11T00:06:00Z',
+              updated_at: '2026-12-11T00:06:00Z',
+            };
+            currentView = {
+              ...currentView,
+              review: {
+                revision: 3,
+                review: {
+                  ...currentView.review.review,
+                  comments: [...currentView.review.review.comments, created3],
+                },
+              },
+            };
+            return jsonResponse({ ...currentView.review, comment_id: created3.id });
+          }
+          return jsonResponse({ error: 'unexpected', message: url }, 500);
+        }),
+      );
+
+      render(<App />);
+      await flushMicrotasks();
+      expect(screen.getByText('Old line feedback')).toBeInTheDocument();
+      expect(getCount).toBe(1);
+
+      // Start three item comments: first succeeds during read 429 cooldown; second hits write 429 while auto-reload is in flight; third succeeds during mutation cooldown
+      const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+      const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+      const taskSection = screen.getByRole('region', { name: /Task: t4/i });
+      fireEvent.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(planSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Queued during cooldown' },
+      });
+      fireEvent.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+
+      fireEvent.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(noteSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Concurrent write 429' },
+      });
+      fireEvent.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+
+      fireEvent.click(within(taskSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(taskSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Queued during mutation cooldown' },
+      });
+      fireEvent.click(within(taskSection).getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+
+      // Trigger read 429 via Refresh while all three writes are in flight
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await flushMicrotasks();
+      expect(screen.getByRole('heading', { name: 'Rate limit reached' })).toBeInTheDocument();
+      expect(getCount).toBe(2);
+
+      // First write finishes during active cooldown -> reloadPlanAfterMutation() queues pendingReloadRef without sending GET
+      releaseFirstPost!();
+      await flushMicrotasks();
+      expect(getCount).toBe(2);
+
+      // Advance past the 5s cooldown -> auto-reload fires GET #3 and marks loading (Retry + Refresh disabled)
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushMicrotasks();
+      expect(getCount).toBe(3);
+      expect(screen.getByRole('button', { name: 'Retrying...' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /Refresh/i })).toBeDisabled();
+
+      // While GET #3 is in flight, second write hits 429 (App keeps rateLimitMode === 'read' until reload settles)
+      releaseConcurrentWrite429!();
+      await flushMicrotasks();
+
+      // GET #3 settles -> settleCooldownAfterReload downgrades 'read' to 'mutation', revealing reloaded view & comment
+      releaseAutoReload!();
+      await flushMicrotasks();
+      expect(screen.queryByRole('heading', { name: 'Rate limit reached' })).not.toBeInTheDocument();
+      expect(screen.getByText('Queued during cooldown')).toBeInTheDocument();
+      expect(screen.getByText('Reloaded line')).toBeInTheDocument();
+      const remountedNoteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+      expect(screen.getByText(/Write throttled.*wait 10s/i)).toBeInTheDocument();
+      expect(within(remountedNoteSection).getByRole('alert')).toHaveTextContent('Write throttled');
+
+      // Third pre-429 write settles during active 'mutation' cooldown (planView !== null) -> queues pendingReloadRef
+      releaseMutationCooldownWrite!();
+      await flushMicrotasks();
+      expect(getCount).toBe(3);
+
+      // Advance past the 10s write cooldown -> flushes pendingReloadRef via reloadPlanAfterMutation() (GET #4)
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      await flushMicrotasks();
+      expect(getCount).toBe(4);
+      expect(screen.getByText('Queued during mutation cooldown')).toBeInTheDocument();
+
+      // Verify non-429 reloadPlanAfterMutation error surfaces in banner
+      failNextGet503 = true;
+      fireEvent.change(within(remountedNoteSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Trigger reload 503' },
+      });
+      fireEvent.click(within(remountedNoteSection).getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(screen.getByText(/Reload failed 503/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Reload plan' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('guards loadPlan and reloadPlanAfterMutation against stale revisions, keeps newer line composer on closeOnSuccess, and deduplicates attachment CID labels', async () => {
+    const pngAttComment: ReviewComment = {
+      id: 'a'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Attachment label check',
+      anchor: {
+        plan: { item_url: PNG_ATT_URL, quote: null },
+        url: `http://localhost${buildPlanUrl('http://localhost/', PLAN_URL)}`,
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+    const baseView = makePlanView();
+    const initialView = makePlanView({
+      review: {
+        ...baseView.review,
+        review: {
+          ...baseView.review.review,
+          comments: [...baseView.review.review.comments, pngAttComment],
+        },
+      },
+    });
+
+    let getCount = 0;
+    let releaseStaleRefresh: (() => void) | null = null;
+    let releaseL1Post: (() => void) | null = null;
+    let releaseStaleReloadAfterMutation: (() => void) | null = null;
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          getCount += 1;
+          if (getCount === 1) {
+            return jsonResponse(initialView);
+          }
+          if (getCount === 2) {
+            await new Promise<void>((resolve) => {
+              releaseStaleRefresh = resolve;
+            });
+            // Stale rev 1 arrives after concurrent write already committed rev 2
+            return jsonResponse(initialView);
+          }
+          await new Promise<void>((resolve) => {
+            releaseStaleReloadAfterMutation = resolve;
+          });
+          // Stale rev 1 in reloadPlanAfterMutation must also be ignored
+          return jsonResponse(initialView);
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          const payload = JSON.parse(String(init?.body)) as {
+            body: string;
+            item_url: string;
+            revision?: number;
+            lines?: { start: number; end: number };
+          };
+          await new Promise<void>((resolve) => {
+            releaseL1Post = resolve;
+          });
+          const created: ReviewComment = {
+            id: 'b'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: payload.body,
+            anchor: {
+              plan: {
+                item_url: payload.item_url,
+                revision: payload.revision,
+                lines: payload.lines,
+                quote: payload.lines
+                  ? { start: payload.lines.start, end: payload.lines.end, text: 'line' }
+                  : null,
+              },
+              url: initialView.review.review.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:05:00Z',
+            updated_at: '2026-12-11T00:05:00Z',
+          };
+          return jsonResponse({
+            revision: 2,
+            comment_id: created.id,
+            review: {
+              ...initialView.review.review,
+              comments: [...initialView.review.review.comments, created],
+            },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Attachment label check')).toBeInTheDocument();
+
+    // thalia-F6: Attachment comment header shows shortCidLabel once (no "label (label)" duplication)
+    const attCommentCard = screen.getByText('Attachment label check').closest('article')!;
+    const attAnchorText = attCommentCard.querySelector('.rv-comment-anchor-meta')?.textContent ?? '';
+    expect(attAnchorText).toContain('cid:media:…/11111111…111111');
+    expect(attAnchorText).not.toContain('(cid:media:');
+
+    // Start Refresh (GET #2, will resolve late with stale rev 1)
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(getCount).toBe(2));
+
+    // Start L1 line comment while GET #2 is in flight, then open a line composer on another item before L1 POST resolves
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 1 of Plan Review Tooling' }),
+    );
+    await user.type(within(planSection).getByLabelText('Comment on L1'), 'L1 feedback');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+
+    await user.click(
+      within(noteSection).getByRole('button', { name: 'Select line 1 of t2-api-contract' }),
+    );
+    const noteLineBox = within(noteSection).getByLabelText('Comment on L1');
+    await user.type(noteLineBox, 'Note L1 draft kept');
+
+    // L1 POST resolves with rev 2 while Refresh GET #2 is still in flight; Note L1 composer must remain open
+    await act(async () => {
+      releaseL1Post!();
+      await Promise.resolve();
+    });
+    expect(
+      await within(planSection).findByText('L1 feedback', { selector: '.rv-comment-body' }),
+    ).toBeInTheDocument();
+    expect(within(noteSection).getByLabelText('Comment on L1')).toHaveValue('Note L1 draft kept');
+
+    // Stale rev 1 from Refresh (loadPlan) and from reloadPlanAfterMutation must NOT wipe rev 2 comment
+    releaseStaleRefresh!();
+    await waitFor(() => expect(getCount).toBe(3));
+    expect(screen.getByText('L1 feedback')).toBeInTheDocument();
+    // Overlapping reloadPlanAfterMutation (GET #3) is still in flight, so Refresh stays disabled
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+
+    releaseStaleReloadAfterMutation!();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled());
+    expect(screen.getByText('L1 feedback')).toBeInTheDocument();
+  });
+
+  it('shows transient retry message for unavailable attachments (not no-preview) and allows commenting on them', async () => {
+    const unavailableUrl =
+      'cid:media:pantheon%2Fdaedalus/ayLHiQ/3333333333333333333333333333333333333333333333333333333333333333';
+    const missingUrl =
+      'cid:media:pantheon%2Fdaedalus/ayLHiQ/4444444444444444444444444444444444444444444444444444444444444444';
+    const baseView = makePlanView();
+    let currentView: PlanReviewView = {
+      ...baseView,
+      attachments: [
+        {
+          url: unavailableUrl,
+          mime_type: null,
+          size: null,
+          eligible: false,
+          preview: 'none',
+          reason: 'unavailable',
+          referenced_by: [TASK_URL],
+        },
+        {
+          url: missingUrl,
+          mime_type: null,
+          size: null,
+          eligible: false,
+          preview: 'none',
+          reason: 'missing',
+          referenced_by: [NOTE_URL],
+        },
+      ],
+    };
+
+    const postedPayloads: Array<{
+      generation: string;
+      body: string;
+      item_url: string;
+      revision?: number;
+      lines?: { start: number; end: number };
+    }> = [];
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(currentView);
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          const payload = JSON.parse(String(init?.body)) as {
+            generation: string;
+            body: string;
+            item_url: string;
+            revision?: number;
+            lines?: { start: number; end: number };
+          };
+          postedPayloads.push(payload);
+          const created: ReviewComment = {
+            id: 'd'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: payload.body,
+            anchor: {
+              plan: { item_url: payload.item_url, quote: null },
+              url: currentView.review.review.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:05:00Z',
+            updated_at: '2026-12-11T00:05:00Z',
+          };
+          currentView = {
+            ...currentView,
+            review: {
+              revision: 2,
+              review: {
+                ...currentView.review.review,
+                comments: [...currentView.review.review.comments, created],
+              },
+            },
+          };
+          return jsonResponse({ ...currentView.review, comment_id: created.id });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText('Attachment temporarily unavailable')).toBeInTheDocument();
+    const unavailableSection = screen.getByRole('region', {
+      name: /Attachment cid:media:…\/33333333…333333/,
+    });
+    expect(within(unavailableSection).getByText(/can't be read right now — retry/i)).toBeInTheDocument();
+    expect(within(unavailableSection).queryByText(/Preview not available/i)).not.toBeInTheDocument();
+    expect(within(unavailableSection).queryByText(/metadata only/i)).not.toBeInTheDocument();
+
+    // Missing attachment still displays its distinct missing copy
+    const missingSection = screen.getByRole('region', {
+      name: /Attachment cid:media:…\/44444444…444444/,
+    });
+    expect(within(missingSection).getByText('Attachment missing from store')).toBeInTheDocument();
+
+    // Commenting on an unavailable attachment behaves like missing (attachment-level comment, no revision/lines)
+    await user.click(
+      within(unavailableSection).getByRole('button', { name: 'Comment on attachment' }),
+    );
+    await user.type(
+      within(unavailableSection).getByLabelText(/Attachment comment on/i),
+      'Check attachment store permissions',
+    );
+    await user.click(within(unavailableSection).getByRole('button', { name: 'Save comment' }));
+
+    expect(
+      await within(unavailableSection).findByText('Check attachment store permissions'),
+    ).toBeInTheDocument();
+    expect(postedPayloads).toEqual([
+      {
+        generation: currentView.review.review.generation,
+        body: 'Check attachment store permissions',
+        item_url: unavailableUrl,
+      },
+    ]);
+  });
+
+  it('clears planLoading when overlapping plan GETs hit 429, clears stale planError on reloadPlanAfterMutation, and avoids nested alerts in the rate-limit card', async () => {
+    vi.useFakeTimers();
+    const flushMicrotasks = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+
+    try {
+      let currentView = makePlanView();
+      let getCount = 0;
+      let postCount = 0;
+      let releaseNewerGet429: (() => void) | null = null;
+      let olderGetAborted = false;
+
+      vi.stubGlobal('EventSource', vi.fn());
+      const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          if (url.endsWith('/api/config')) {
+            return jsonResponse({
+              public_base: 'http://localhost/',
+              api_base: 'http://localhost/api/',
+              auth_required: false,
+            });
+          }
+          if (url.endsWith('/api/auth/session')) {
+            return jsonResponse(SESSION);
+          }
+          if (url === planApiBase && method === 'GET') {
+            getCount += 1;
+            if (getCount === 1) {
+              return jsonResponse(currentView);
+            }
+            if (getCount === 2) {
+              return jsonResponse({ error: 'backend_down', message: 'Stale reload error 503' }, 503);
+            }
+            if (getCount === 3) {
+              return new Promise<Response>((_, reject) => {
+                if (init?.signal?.aborted) {
+                  olderGetAborted = true;
+                  reject(new DOMException('Aborted', 'AbortError'));
+                  return;
+                }
+                init?.signal?.addEventListener('abort', () => {
+                  olderGetAborted = true;
+                  reject(new DOMException('Aborted', 'AbortError'));
+                });
+              });
+            }
+            if (getCount === 4) {
+              await new Promise<void>((resolve) => {
+                releaseNewerGet429 = resolve;
+              });
+              return new Response(
+                JSON.stringify({
+                  error: 'github_rate_limited',
+                  message: 'Read throttled',
+                  retry_after_seconds: 5,
+                }),
+                {
+                  status: 429,
+                  headers: { 'content-type': 'application/json', 'retry-after': '5' },
+                },
+              );
+            }
+            return jsonResponse({ error: 'backend_down', message: 'Retry failed 503' }, 503);
+          }
+          if (url === `${planApiBase}/comments` && method === 'POST') {
+            postCount += 1;
+            const payload = JSON.parse(String(init?.body)) as {
+              body: string;
+              item_url: string;
+              revision?: number;
+            };
+            const created: ReviewComment = {
+              id: String(postCount).repeat(32),
+              author: { kind: 'github', github_user_id: 7, login: 'alice' },
+              content_version: 1,
+              version: 1,
+              body: payload.body,
+              anchor: {
+                plan: { item_url: payload.item_url, revision: payload.revision, quote: null },
+                url: currentView.review.review.url,
+              },
+              replies: [],
+              completed: false,
+              created_at: '2026-12-11T00:05:00Z',
+              updated_at: '2026-12-11T00:05:00Z',
+            };
+            currentView = {
+              ...currentView,
+              review: {
+                revision: currentView.review.revision + 1,
+                review: {
+                  ...currentView.review.review,
+                  comments: [...currentView.review.review.comments, created],
+                },
+              },
+            };
+            return jsonResponse({ ...currentView.review, comment_id: created.id });
+          }
+          return jsonResponse({ error: 'unexpected', message: url }, 500);
+        }),
+      );
+
+      render(<App />);
+      await flushMicrotasks();
+      expect(screen.getByText('Old line feedback')).toBeInTheDocument();
+
+      // Mutation #1 triggers reloadPlanAfterMutation() GET #2 -> 503 sets planError banner
+      const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+      const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+      fireEvent.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(planSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'First comment' },
+      });
+      fireEvent.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(screen.getByText(/Stale reload error 503/i)).toBeInTheDocument();
+
+      // Mutation #2 starts reloadPlanAfterMutation() GET #3 (clears stale 503 planError on start)
+      fireEvent.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(noteSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Second comment' },
+      });
+      fireEvent.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(getCount).toBe(3);
+      expect(screen.queryByText(/Stale reload error 503/i)).not.toBeInTheDocument();
+
+      // Mutation #3 starts overlapping reloadPlanAfterMutation() GET #4 sharing the same epoch
+      const taskSection = screen.getByRole('region', { name: /Task: t4/i });
+      fireEvent.click(within(taskSection).getByRole('button', { name: 'Comment on item' }));
+      fireEvent.change(within(taskSection).getByLabelText(/Item comment on/i), {
+        target: { value: 'Third comment' },
+      });
+      fireEvent.click(within(taskSection).getByRole('button', { name: 'Save comment' }));
+      await flushMicrotasks();
+      expect(getCount).toBe(4);
+
+      // Latest GET #4 hits 429 -> bumps read epoch and aborts overlapping GET #3; seq-owned finally clears planLoading
+      releaseNewerGet429!();
+      await flushMicrotasks();
+      expect(olderGetAborted).toBe(true);
+
+      const rateLimitCard = screen
+        .getByRole('heading', { name: 'Rate limit reached' })
+        .closest('section')!;
+      expect(rateLimitCard).toHaveAttribute('role', 'alert');
+      expect(rateLimitCard.querySelectorAll('[role="alert"]')).toHaveLength(0);
+      expect(within(rateLimitCard).queryByText(/Stale reload error 503/i)).not.toBeInTheDocument();
+      expect(within(rateLimitCard).getAllByText(/Read throttled/i)).toHaveLength(1);
+
+      // After cooldown expires, Retry and header Refresh are enabled (not stuck in Retrying...)
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushMicrotasks();
+      const retryButton = screen.getByRole('button', { name: 'Retry' });
+      expect(retryButton).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+      // Subsequent non-429 Retry error renders inline inside rate-limit card without nested role="alert"
+      fireEvent.click(retryButton);
+      await flushMicrotasks();
+      expect(getCount).toBe(5);
+      const updatedCard = screen
+        .getByRole('heading', { name: 'Rate limit reached' })
+        .closest('section')!;
+      expect(within(updatedCard).getByText(/Retry failed 503/i)).toBeInTheDocument();
+      expect(updatedCard.querySelectorAll('[role="alert"]')).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not clear the replacement workspace loading flag when an unmounted plan GET settles after plan-to-plan navigation', async () => {
+    const planBUrl = 'cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling-b';
+    const planAView = makePlanView();
+    const planBView: PlanReviewView = {
+      ...makePlanView(),
+      items: [
+        {
+          url: planBUrl,
+          kind: 'index',
+          title: 'Plan B Review',
+          content: '# Plan B\nSecond plan body',
+          revision: 1,
+        },
+      ],
+      attachments: [],
+      review: {
+        revision: 1,
+        review: {
+          ...planAView.review.review,
+          target: { kind: 'plan', plan_url: planBUrl },
+          generation: 'gen-plan-b',
+          comments: [],
+        },
+      },
+      stale_comments: {},
+    };
+
+    const planAApiUrl = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    const planBApiUrl = `http://localhost/api/plans/${encodeURIComponent(planBUrl)}`;
+    let releasePlanAGet: (() => void) | null = null;
+    let releasePlanBGet: (() => void) | null = null;
+
+    vi.stubGlobal('EventSource', vi.fn());
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planAApiUrl && method === 'GET') {
+          await new Promise<void>((resolve) => {
+            releasePlanAGet = resolve;
+          });
+          return jsonResponse(planAView);
+        }
+        if (url === planBApiUrl && method === 'GET') {
+          await new Promise<void>((resolve) => {
+            releasePlanBGet = resolve;
+          });
+          return jsonResponse(planBView);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => expect(releasePlanAGet).not.toBeNull());
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+
+    // Navigate directly from Plan A to Plan B while Plan A's GET is still pending
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', planBUrl));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    await waitFor(() => expect(releasePlanBGet).not.toBeNull());
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+
+    // Settling the unmounted Plan A GET must NOT clear Plan B's Refresh busy state
+    releasePlanAGet!();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+
+    // Settling Plan B's GET finishes loading and enables Refresh
+    releasePlanBGet!();
+    expect(await screen.findByRole('region', { name: 'Plan: Plan B Review' })).toBeInTheDocument();
+    expect(screen.getByText('Second plan body')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+  });
+
+  it('keeps fragment-only GFM footnote and backlink anchors in the current tab while opening external links in a new tab', () => {
+    const content = [
+      'Footnote usage[^1] and [External](https://example.com).',
+      '',
+      '[^1]: Footnote explanation.',
+    ].join('\n');
+
+    render(<PlanMarkdown content={content} />);
+
+    const footnoteLink = screen.getByRole('link', { name: '1' });
+    expect(footnoteLink.getAttribute('href')).toMatch(/^#/);
+    expect(footnoteLink).not.toHaveAttribute('target');
+    expect(footnoteLink).not.toHaveAttribute('rel');
+
+    const backlink = screen.getByRole('link', { name: /Back to/i });
+    expect(backlink.getAttribute('href')).toMatch(/^#/);
+    expect(backlink).not.toHaveAttribute('target');
+    expect(backlink).not.toHaveAttribute('rel');
+
+    const external = screen.getByRole('link', { name: 'External' });
+    expect(external).toHaveAttribute('href', 'https://example.com');
+    expect(external).toHaveAttribute('target', '_blank');
+    expect(external).toHaveAttribute('rel', 'noopener noreferrer');
+
+    // Multiple rendered cards with footnotes must not emit duplicate DOM ids or dangling aria-describedby
+    const { container } = render(
+      <>
+        <div data-testid="md-card-1">
+          <PlanMarkdown content={content} />
+        </div>
+        <div data-testid="md-card-2">
+          <PlanMarkdown content={content} />
+        </div>
+      </>,
+    );
+    const allIds = Array.from(container.querySelectorAll('[id]')).map((el) => el.id);
+    expect(allIds.length).toBeGreaterThanOrEqual(6);
+    expect(new Set(allIds).size).toBe(allIds.length);
+
+    const card1 = within(within(container).getByTestId('md-card-1'));
+    const card2 = within(within(container).getByTestId('md-card-2'));
+    const heading1 = card1.getByRole('heading', { name: 'Footnotes' });
+    const heading2 = card2.getByRole('heading', { name: 'Footnotes' });
+    expect(heading1.id).not.toBe('footnote-label');
+    expect(heading2.id).not.toBe('footnote-label');
+    expect(heading1.id).not.toBe(heading2.id);
+    expect(card1.getByRole('link', { name: '1' })).toHaveAttribute('aria-describedby', heading1.id);
+    expect(card2.getByRole('link', { name: '1' })).toHaveAttribute('aria-describedby', heading2.id);
+  });
+
+  it('keeps line comments from a different item revision detached with stored quote even when applyReviewOnly runs before follow-up GET', async () => {
+    const baseView = makePlanView();
+    const initialView: PlanReviewView = {
+      ...baseView,
+      items: baseView.items.map((item) =>
+        item.url === TASK_URL
+          ? { ...item, revision: 1, content: 'Task line 1\nTask line 2' }
+          : item,
+      ),
+      review: {
+        revision: 1,
+        review: {
+          ...baseView.review.review,
+          comments: [
+            {
+              ...baseView.review.review.comments[0],
+              body: 'Current rev 1 comment',
+              anchor: {
+                plan: {
+                  item_url: TASK_URL,
+                  revision: 1,
+                  lines: { start: 1, end: 1 },
+                  quote: { start: 1, end: 1, text: 'Task line 1' },
+                },
+                url: baseView.review.review.url,
+              },
+            },
+          ],
+        },
+      },
+      stale_comments: {},
+    };
+
+    const otherReviewerComment: ReviewComment = {
+      id: '9'.repeat(32),
+      author: { kind: 'github', github_user_id: 8, login: 'bob' },
+      content_version: 1,
+      version: 1,
+      body: 'From task rev 2',
+      anchor: {
+        plan: {
+          item_url: TASK_URL,
+          revision: 2,
+          lines: { start: 1, end: 1 },
+          quote: { start: 1, end: 1, text: 'Revised task line 1' },
+        },
+        url: baseView.review.review.url,
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:03:00Z',
+      updated_at: '2026-12-11T00:03:00Z',
+    };
+
+    let getCount = 0;
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          getCount += 1;
+          if (getCount === 1) {
+            return jsonResponse(initialView);
+          }
+          return jsonResponse({ error: 'backend_down', message: 'Follow-up GET failed' }, 503);
+        }
+        if (url.endsWith('/replies') && method === 'POST') {
+          return jsonResponse({
+            revision: 2,
+            review: {
+              ...initialView.review.review,
+              comments: [...initialView.review.review.comments, otherReviewerComment],
+            },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Current rev 1 comment')).toBeInTheDocument();
+
+    const taskCard = screen.getByRole('region', { name: 'Task: T4: review-web plan review page' });
+    const rev1Article = screen.getByText('Current rev 1 comment').closest('article')!;
+    await user.click(within(rev1Article).getByRole('button', { name: 'Reply' }));
+    await user.type(within(rev1Article).getByLabelText('Write a reply'), 'Ack');
+    await user.click(within(rev1Article).getByRole('button', { name: 'Add reply' }));
+
+    expect(await screen.findByText('From task rev 2')).toBeInTheDocument();
+    expect(await screen.findByText(/Follow-up GET failed/i)).toBeInTheDocument();
+
+    // Must stay detached in top annotations with stored quote and stale indicator, never inline on rev 1
+    const detachedWrap = taskCard.querySelector('.rv-file-annotations') as HTMLElement;
+    expect(detachedWrap).not.toBeNull();
+    const detachedArticle = within(detachedWrap).getByText('From task rev 2').closest('article')!;
+    expect(within(detachedArticle).getByText('Item changed since comment')).toBeInTheDocument();
+    expect(within(detachedArticle).getByLabelText('Stored quoted lines')).toHaveTextContent(
+      'Revised task line 1',
+    );
+    expect(
+      within(taskCard.querySelector('.rv-plan-inline-thread') as HTMLElement).queryByText(
+        'From task rev 2',
+      ),
+    ).not.toBeInTheDocument();
+  });
+
+  it('fences superseded full-view GET results and submit-conflict refreshes by load sequence', async () => {
+    const baseView = makePlanView();
+    const viewRev2Task2: PlanReviewView = {
+      ...baseView,
+      items: baseView.items.map((item) =>
+        item.url === TASK_URL ? { ...item, revision: 2, content: 'Task rev 2 body' } : item,
+      ),
+      review: {
+        ...baseView.review,
+        revision: 2,
+      },
+    };
+    const viewOlderTask1SameReviewRev2: PlanReviewView = {
+      ...baseView,
+      items: baseView.items.map((item) =>
+        item.url === TASK_URL ? { ...item, revision: 1, content: 'Task rev 1 stale body' } : item,
+      ),
+      review: {
+        ...baseView.review,
+        revision: 2,
+      },
+    };
+
+    let getCount = 0;
+    let releaseSupersededGet: (() => void) | null = null;
+    let releaseSupersededConflictGet: (() => void) | null = null;
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          getCount += 1;
+          if (getCount === 1) {
+            return jsonResponse(baseView);
+          }
+          if (getCount === 2) {
+            // POST /comments reloadPlanAfterMutation GET (superseded by Refresh GET #3)
+            await new Promise<void>((resolve) => {
+              releaseSupersededGet = resolve;
+            });
+            return jsonResponse(viewOlderTask1SameReviewRev2);
+          }
+          if (getCount === 3) {
+            // Refresh GET resolves first with task rev 2
+            return jsonResponse(viewRev2Task2);
+          }
+          if (getCount === 4) {
+            // Submit 409 conflict refresh GET (superseded by Refresh GET #5)
+            await new Promise<void>((resolve) => {
+              releaseSupersededConflictGet = resolve;
+            });
+            return jsonResponse({ ...viewRev2Task2, review: { ...viewRev2Task2.review, revision: 5 } });
+          }
+          return jsonResponse({ ...viewRev2Task2, review: { ...viewRev2Task2.review, revision: 6 } });
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          return jsonResponse({
+            ...baseView.review,
+            revision: 2,
+            comment_id: baseView.review.review.comments[0].id,
+          });
+        }
+        if (url === `${planApiBase}/submit` && method === 'POST') {
+          return jsonResponse({ error: 'revision_conflict', message: 'Stale submit' }, 409);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    // Create comment -> triggers reloadPlanAfterMutation (GET #2, held open)
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Trigger reload');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(releaseSupersededGet).not.toBeNull());
+
+    // Create comment #2 -> triggers newer reloadPlanAfterMutation (GET #3) which resolves immediately with Task rev 2
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(planSection).getByLabelText(/Item comment on/i), 'Trigger newer reload');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    expect(await screen.findByText('Task rev 2 body')).toBeInTheDocument();
+
+    // Releasing superseded GET #2 (same review rev 2, older task rev 1) must NOT overwrite Task rev 2
+    await act(async () => {
+      releaseSupersededGet!();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Task rev 2 body')).toBeInTheDocument();
+    expect(screen.queryByText('Task rev 1 stale body')).not.toBeInTheDocument();
+
+    // Submit hits 409 and starts conflict GET #4 (held open); Refresh GET #5 (new epoch) supersedes it
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(releaseSupersededConflictGet).not.toBeNull());
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(getCount).toBe(5));
+
+    await act(async () => {
+      releaseSupersededConflictGet!();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+  });
+
+  it('guards 409 submit-conflict refresh against same-epoch superseding reloads, unchanged revisions, and 503 failures while surfacing the rejected submit', async () => {
+    const baseView = makePlanView();
+    const viewWithRev = (rev: number, taskRev = 2, taskBody = 'Task rev 2 fresh body'): PlanReviewView => ({
+      ...baseView,
+      items: baseView.items.map((item) =>
+        item.url === TASK_URL ? { ...item, revision: taskRev, content: taskBody } : item,
+      ),
+      review: {
+        ...baseView.review,
+        revision: rev,
+      },
+    });
+
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    let getCount = 0;
+    let nextCommentRev = 2;
+    let conflictGetGate: ReturnType<typeof deferred<Response>> | null = null;
+    let newerReloadGate: ReturnType<typeof deferred<Response>> | null = null;
+    let olderReloadGate: ReturnType<typeof deferred<Response>> | null = null;
+    let holdNextCommentReload = false;
+    let holdNextSubmitConflictGet = false;
+    let holdOlderReloadGet = false;
+
+    stubPlanFetch(async (url, method) => {
+      if (url === planApiBase && method === 'GET') {
+        getCount += 1;
+        if (getCount === 1) {
+          return jsonResponse(baseView);
+        }
+        if (holdNextSubmitConflictGet) {
+          holdNextSubmitConflictGet = false;
+          conflictGetGate = deferred<Response>();
+          return conflictGetGate.promise;
+        }
+        if (holdNextCommentReload) {
+          holdNextCommentReload = false;
+          newerReloadGate = deferred<Response>();
+          return newerReloadGate.promise;
+        }
+        if (holdOlderReloadGet) {
+          holdOlderReloadGet = false;
+          olderReloadGate = deferred<Response>();
+          return olderReloadGate.promise;
+        }
+        return jsonResponse(viewWithRev(nextCommentRev));
+      }
+      if (url === `${planApiBase}/comments` && method === 'POST') {
+        return jsonResponse({
+          ...baseView.review,
+          revision: nextCommentRev,
+          comment_id: baseView.review.review.comments[0].id,
+        });
+      }
+      if (url === `${planApiBase}/submit` && method === 'POST') {
+        return jsonResponse({ error: 'revision_conflict', message: 'Stale submit' }, 409);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+
+    // Case 1: Same-epoch reloadPlanAfterMutation (GET #3) supersedes 409 conflict refresh (GET #2).
+    // GET #2 resolves with same review rev 2 and older task rev 1; guard must prevent view overwrite,
+    // while rejected Submit still surfaces Submit conflict banner.
+    holdNextSubmitConflictGet = true;
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(conflictGetGate).not.toBeNull());
+
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Same-epoch comment');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    expect(await screen.findByText('Task rev 2 fresh body')).toBeInTheDocument();
+
+    await act(async () => {
+      conflictGetGate!.resolve(
+        jsonResponse(viewWithRev(2, 1, 'Task rev 1 stale conflict body')),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Task rev 2 fresh body')).toBeInTheDocument();
+    expect(screen.queryByText('Task rev 1 stale conflict body')).not.toBeInTheDocument();
+    expect(screen.getByText(/Submit conflict detected \(revision 1 → 2\)/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Case 2: Superseded 409 conflict refresh resolves with HTTP 503 while newer same-epoch reload
+    // (rev 3) is in flight -> no leaked 503 error, Refresh stays disabled until newer GET finishes,
+    // and rejected Submit still surfaces Submit conflict banner (revision 2 → 3).
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    conflictGetGate = null;
+    holdNextSubmitConflictGet = true;
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(conflictGetGate).not.toBeNull());
+
+    nextCommentRev = 3;
+    holdNextCommentReload = true;
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Second concurrent');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(newerReloadGate).not.toBeNull());
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+
+    await act(async () => {
+      conflictGetGate!.resolve(
+        jsonResponse({ error: 'unavailable', message: 'Stale 409 refresh 503' }, 503),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Stale 409 refresh 503/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+    expect(screen.getByText(/Submit conflict detected \(revision 2 → 3\)/i)).toBeInTheDocument();
+
+    await act(async () => {
+      newerReloadGate!.resolve(jsonResponse(viewWithRev(3)));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Case 3 (thalia-fe-F3): Superseded 409 conflict refresh resolves HTTP 503 when concurrent comment
+    // keeps reviewRevisionRef === expectedRevision (3) -> must show plain 409 error, not "3 → 3" banner.
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    conflictGetGate = null;
+    newerReloadGate = null;
+    holdNextSubmitConflictGet = true;
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(conflictGetGate).not.toBeNull());
+
+    holdNextCommentReload = true;
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Unchanged rev reload');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(newerReloadGate).not.toBeNull());
+
+    await act(async () => {
+      conflictGetGate!.resolve(
+        jsonResponse({ error: 'unavailable', message: 'Superseded 503 same rev' }, 503),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Superseded 503 same rev/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Stale submit')).toBeInTheDocument();
+
+    nextCommentRev = 4;
+    await act(async () => {
+      newerReloadGate!.resolve(jsonResponse(viewWithRev(4)));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Case 4 (nemesis-g3-F4): Superseded 409 conflict refresh SUCCEEDS BEFORE concurrent reload,
+    // while reviewRevisionRef is still expectedRevision (4) -> must show plain 409 error, not "4 → 4".
+    conflictGetGate = null;
+    newerReloadGate = null;
+    holdNextSubmitConflictGet = true;
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(conflictGetGate).not.toBeNull());
+
+    holdNextCommentReload = true;
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Slow superseding reload');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(newerReloadGate).not.toBeNull());
+
+    await act(async () => {
+      conflictGetGate!.resolve(jsonResponse(viewWithRev(5, 1, 'Task rev 1 superseded body')));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('Task rev 1 superseded body')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Stale submit')).toBeInTheDocument();
+
+    await act(async () => {
+      newerReloadGate!.resolve(jsonResponse(viewWithRev(5)));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Case 5 (thalia-fe-F4): Same-epoch older reloadPlanAfterMutation GET resolving HTTP 503
+    // after newer reloadPlanAfterMutation GET succeeded must NOT show an error banner.
+    holdOlderReloadGet = true;
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Older reload');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(olderReloadGate).not.toBeNull());
+
+    nextCommentRev = 6;
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Newer reload');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    await act(async () => {
+      olderReloadGate!.resolve(
+        jsonResponse({ error: 'unavailable', message: 'Older reload 503' }, 503),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Older reload 503/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Case 6 (thalia-F2): Latest 409 conflict refresh applies (applied === true),
+    // but refreshed revision still equals expectedRevision (6) -> plain 409 error, no "6 → 6" banner.
+    conflictGetGate = null;
+    holdNextSubmitConflictGet = true;
+    await user.click(screen.getByRole('button', { name: /Submit 1 to agent/i }));
+    await waitFor(() => expect(conflictGetGate).not.toBeNull());
+
+    await act(async () => {
+      conflictGetGate!.resolve(jsonResponse(viewWithRev(6, 2, 'Task rev 2 applied same rev')));
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Task rev 2 applied same rev')).toBeInTheDocument();
+    expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Stale submit')).toBeInTheDocument();
+  });
+
+  it('blocks moving a line draft range while its save is in flight while keeping other drafts usable', async () => {
+    const currentView = makePlanView();
+    let releasePost: (() => void) | null = null;
+    const postedRanges: Array<{ start: number; end: number }> = [];
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(currentView);
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          const payload = JSON.parse(String(init?.body)) as {
+            lines?: { start: number; end: number };
+            body: string;
+          };
+          if (payload.lines) {
+            postedRanges.push(payload.lines);
+          }
+          await new Promise<void>((resolve) => {
+            releasePost = resolve;
+          });
+          const created: ReviewComment = {
+            id: '7'.repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: payload.body,
+            anchor: {
+              plan: {
+                item_url: PLAN_URL,
+                revision: 3,
+                lines: payload.lines ?? undefined,
+                quote: payload.lines
+                  ? { start: payload.lines.start, end: payload.lines.end, text: '---' }
+                  : null,
+              },
+              url: currentView.review.review.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:05:00Z',
+            updated_at: '2026-12-11T00:05:00Z',
+          };
+          return jsonResponse({
+            revision: 2,
+            comment_id: created.id,
+            review: {
+              ...currentView.review.review,
+              comments: [...currentView.review.review.comments, created],
+            },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    const line1 = within(planSection).getByRole('button', {
+      name: 'Select line 1 of Plan Review Tooling',
+    });
+    const line3 = within(planSection).getByRole('button', {
+      name: 'Select line 3 of Plan Review Tooling',
+    });
+
+    await user.click(line1);
+    await user.type(within(planSection).getByLabelText('Comment on L1'), 'In-flight line note');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(releasePost).not.toBeNull());
+
+    // Shift-click and drag attempts on the same item must be ignored while L1 save is busy,
+    // and line buttons advertise aria-disabled="true"
+    expect(line3).toHaveAttribute('aria-disabled', 'true');
+    await user.keyboard('{Shift>}');
+    await user.click(line3);
+    await user.keyboard('{/Shift}');
+    expect(within(planSection).getByLabelText('Comment on L1')).toHaveValue('In-flight line note');
+    expect(within(planSection).queryByLabelText('Comment on L1–L3')).not.toBeInTheDocument();
+
+    fireEvent.mouseDown(line1, { button: 0 });
+    fireEvent.mouseEnter(line3);
+    fireEvent.mouseUp(window);
+    expect(within(planSection).getByLabelText('Comment on L1')).toHaveValue('In-flight line note');
+    expect(within(planSection).queryByLabelText('Comment on L1–L3')).not.toBeInTheDocument();
+
+    // Another item's draft remains interactive
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Other item draft');
+    expect(within(noteSection).getByLabelText(/Item comment on/i)).toHaveValue('Other item draft');
+
+    await act(async () => {
+      releasePost!();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('In-flight line note')).toBeInTheDocument();
+    expect(line3).not.toHaveAttribute('aria-disabled');
+    expect(postedRanges).toEqual([{ start: 1, end: 1 }]);
+  });
+
+  it('selects the exact comment_id returned by idempotent replay and skips auto-select when comment_id is absent', async () => {
+    const baseView = makePlanView();
+    const firstId = '1'.repeat(32);
+    const secondId = '2'.repeat(32);
+    const duplicateBase = (id: string): ReviewComment => ({
+      id,
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Identical body',
+      anchor: {
+        plan: { item_url: NOTE_URL, revision: 1, quote: null },
+        url: baseView.review.review.url,
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:01:00Z',
+      updated_at: '2026-12-11T00:01:00Z',
+    });
+
+    const viewWithDuplicates: PlanReviewView = {
+      ...baseView,
+      review: {
+        revision: 3,
+        review: {
+          ...baseView.review.review,
+          comments: [baseView.review.review.comments[0], duplicateBase(firstId), duplicateBase(secondId)],
+        },
+      },
+    };
+
+    let postCount = 0;
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(viewWithDuplicates);
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          postCount += 1;
+          if (postCount === 1) {
+            return jsonResponse({ ...viewWithDuplicates.review, comment_id: firstId });
+          }
+          // Missing/null comment_id on ambiguous match must NOT auto-select
+          return jsonResponse({ ...viewWithDuplicates.review, comment_id: null });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    // Unselect all first so only explicit auto-selection changes checkbox state
+    await user.click(screen.getByRole('button', { name: /Clear \(empty approval\)/i }));
+
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Identical body');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+
+    await waitFor(() => {
+      const firstCard = noteSection.querySelector(`article[data-comment-id="${firstId}"]`)!;
+      const secondCard = noteSection.querySelector(`article[data-comment-id="${secondId}"]`)!;
+      expect(within(firstCard as HTMLElement).getByRole('checkbox')).toBeChecked();
+      expect(within(secondCard as HTMLElement).getByRole('checkbox')).not.toBeChecked();
+    });
+
+    // Second create returns comment_id: null -> must NOT auto-select secondId either
+    await user.click(screen.getByRole('button', { name: /Clear \(empty approval\)/i }));
+    await user.click(within(noteSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(noteSection).getByLabelText(/Item comment on/i), 'Identical body');
+    await user.click(within(noteSection).getByRole('button', { name: 'Save comment' }));
+
+    await waitFor(() => expect(postCount).toBe(2));
+    const firstCard = noteSection.querySelector(`article[data-comment-id="${firstId}"]`)!;
+    const secondCard = noteSection.querySelector(`article[data-comment-id="${secondId}"]`)!;
+    expect(within(firstCard as HTMLElement).getByRole('checkbox')).not.toBeChecked();
+    expect(within(secondCard as HTMLElement).getByRole('checkbox')).not.toBeChecked();
+  });
+
+  it('restores focus to Items button on mobile sidebar dismissal and moves focus to selected card on mobile selection without changing desktop behavior', async () => {
+    const currentView = makePlanView();
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase) {
+          return jsonResponse(currentView);
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const itemsButton = await screen.findByRole('button', { name: /Show plan items sidebar/i });
+    const sidebar = screen.getByRole('navigation', { name: 'Plan items navigation' });
+
+    // Desktop selection (sidebarOpen === false) keeps focus on sidebar item button
+    const desktopTaskBtn = within(sidebar).getByRole('button', {
+      name: /T4: review-web plan review page/i,
+    });
+    await user.click(desktopTaskBtn);
+    expect(document.activeElement).toBe(desktopTaskBtn);
+
+    // Open mobile sidebar, focus filter, dismiss with Escape -> focus returns to Items button
+    await user.click(itemsButton);
+    expect(itemsButton).toHaveAttribute('aria-expanded', 'true');
+    const filterInput = screen.getByLabelText('Filter plan items');
+    filterInput.focus();
+    await user.keyboard('{Escape}');
+    expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(itemsButton);
+
+    // Open mobile sidebar, click Close -> focus returns to Items button
+    await user.click(itemsButton);
+    await user.click(screen.getByRole('button', { name: 'Close plan items sidebar' }));
+    expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+    expect(document.activeElement).toBe(itemsButton);
+
+    // Open mobile sidebar, select task -> closes sidebar and focuses selected task card
+    await user.click(itemsButton);
+    await user.click(desktopTaskBtn);
+    expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+    const taskSection = screen.getByRole('region', {
+      name: 'Task: T4: review-web plan review page',
+    });
+    expect(document.activeElement).toBe(taskSection);
+
+    // Open mobile sidebar, select attachment -> closes sidebar and focuses selected attachment card
+    await user.click(itemsButton);
+    const attachmentBtn = within(sidebar).getByRole('button', { name: /b9756446/i });
+    await user.click(attachmentBtn);
+    expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+    const attachmentSection = screen.getByRole('region', {
+      name: /Attachment .*b9756446/i,
+    });
+    expect(document.activeElement).toBe(attachmentSection);
+
+    // If Items button is hidden at desktop breakpoint when Escape is pressed, do not focus hidden button
+    await user.click(itemsButton);
+    filterInput.focus();
+    const origGetComputedStyle = window.getComputedStyle;
+    const styleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((elt, pseudoElt) => {
+      const style = origGetComputedStyle.call(window, elt, pseudoElt);
+      if (elt === itemsButton) {
+        return { ...style, display: 'none' } as CSSStyleDeclaration;
+      }
+      return style;
+    });
+    try {
+      await user.keyboard('{Escape}');
+      expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+      expect(document.activeElement).not.toBe(itemsButton);
+    } finally {
+      styleSpy.mockRestore();
+    }
+  });
+
+  it('ignores hash-only fragment popstate navigation without resetting plan UI state while still resetting on path or search changes', async () => {
+    const currentView = makePlanView();
+    let planGetCount = 0;
+    let holdRefreshGate: ReturnType<typeof deferred<Response>> | null = null;
+    let heldRefreshSignal: AbortSignal | undefined;
+
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    stubPlanFetch(async (url, _method, init) => {
+      if (url === planApiBase) {
+        planGetCount += 1;
+        if (planGetCount === 3) {
+          heldRefreshSignal = init?.signal ?? undefined;
+          holdRefreshGate = deferred<Response>();
+          return holdRefreshGate.promise;
+        }
+        return jsonResponse(currentView);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+    expect(planGetCount).toBe(1);
+
+    // Exercise navigateTo's locationUrlRef sync (plan -> home -> popstate back to plan)
+    await user.click(screen.getByRole('button', { name: 'Harnx Review home' }));
+    expect(await screen.findByRole('heading', { name: 'Open a GitHub diff review' })).toBeInTheDocument();
+
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', PLAN_URL));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+    expect(planGetCount).toBe(2);
+
+    const header = document.querySelector('header.rv-header') as HTMLElement;
+    expect(within(header).getByText('Plan Review Tooling')).toBeInTheDocument();
+    expect(within(header).getByRole('button', { name: /Show plan items sidebar/i })).toBeInTheDocument();
+
+    // Open a draft comment and start an in-flight Refresh so any accidental resetCompareView()
+    // would clear header title/Items button and abort the epoch AbortSignal
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(planSection).getByLabelText(/Item comment on/i), 'Keep me across hash');
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(holdRefreshGate).not.toBeNull());
+    expect(heldRefreshSignal?.aborted).toBe(false);
+
+    // Hash-only popstate (same pathname & search) must be ignored
+    await act(async () => {
+      const current = new URL(window.location.href);
+      window.history.pushState(null, '', `${current.pathname}${current.search}#user-content-fn-1`);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(planGetCount).toBe(3);
+    expect(heldRefreshSignal?.aborted).toBe(false);
+    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeDisabled();
+    expect(within(header).getByText('Plan Review Tooling')).toBeInTheDocument();
+    expect(within(header).queryByText('Plan review')).not.toBeInTheDocument();
+    expect(within(header).getByRole('button', { name: /Show plan items sidebar/i })).toBeInTheDocument();
+    expect(within(planSection).getByLabelText(/Item comment on/i)).toHaveValue(
+      'Keep me across hash',
+    );
+
+    await act(async () => {
+      holdRefreshGate!.resolve(jsonResponse(currentView));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+
+    // Search/path popstate change must still trigger resetCompareView() and clear plan header state
+    await act(async () => {
+      window.history.pushState(null, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('heading', { name: 'Open a GitHub diff review' })).toBeInTheDocument();
+    expect(within(header).queryByText('Plan Review Tooling')).not.toBeInTheDocument();
+    expect(
+      within(header).queryByRole('button', { name: /Show plan items sidebar/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('requires reviewer confirmation or a new line selection before retrying a line draft after plan_item_changed', async () => {
+    let currentView = makePlanView();
+    let conflictToRev: number | null = 4;
+    let createSeq = 0;
+    const seenCreates: Array<{ revision?: number; lines?: { start: number; end: number } }> = [];
+
+    vi.stubGlobal('EventSource', vi.fn());
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/',
+            api_base: 'http://localhost/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/api/auth/session')) {
+          return jsonResponse(SESSION);
+        }
+        if (url === planApiBase && method === 'GET') {
+          return jsonResponse(currentView);
+        }
+        if (url === `${planApiBase}/comments` && method === 'POST') {
+          const payload = JSON.parse(String(init?.body)) as {
+            revision?: number;
+            lines?: { start: number; end: number };
+            body: string;
+            item_url: string;
+          };
+          seenCreates.push({ revision: payload.revision, lines: payload.lines });
+          if (conflictToRev !== null) {
+            const nextRev = conflictToRev;
+            conflictToRev = null;
+            currentView = {
+              ...currentView,
+              items: currentView.items.map((item) =>
+                item.url === PLAN_URL
+                  ? {
+                      ...item,
+                      revision: nextRev,
+                      content: '---\ntitle: Plan Review Tooling\n---\n# Overview\nReplaced line five\nLine six\n',
+                    }
+                  : item,
+              ),
+            };
+            return jsonResponse(
+              { error: 'plan_item_changed', message: `Item updated to rev ${nextRev}.` },
+              409,
+            );
+          }
+          createSeq += 1;
+          const created: ReviewComment = {
+            id: (createSeq === 1 ? '8' : '9').repeat(32),
+            author: { kind: 'github', github_user_id: 7, login: 'alice' },
+            content_version: 1,
+            version: 1,
+            body: payload.body,
+            anchor: {
+              plan: {
+                item_url: payload.item_url,
+                revision: payload.revision,
+                lines: payload.lines ?? undefined,
+                quote: payload.lines
+                  ? { start: payload.lines.start, end: payload.lines.end, text: 'Replaced line five' }
+                  : null,
+              },
+              url: currentView.review.review.url,
+            },
+            replies: [],
+            completed: false,
+            created_at: '2026-12-11T00:05:00Z',
+            updated_at: '2026-12-11T00:05:00Z',
+          };
+          currentView = {
+            ...currentView,
+            review: {
+              revision: currentView.review.revision + 1,
+              review: {
+                ...currentView.review.review,
+                comments: [...currentView.review.review.comments, created],
+              },
+            },
+          };
+          return jsonResponse({ ...currentView.review, comment_id: created.id });
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 5 of Plan Review Tooling' }),
+    );
+    await user.type(within(planSection).getByLabelText('Comment on L5'), 'Line 5 feedback');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+
+    // After 409 reload to rev 4, Save comment stays disabled until reviewer confirms rev 4
+    expect(await within(planSection).findByText(/Item changed from rev 3 to rev 4/i)).toBeInTheDocument();
+    expect(within(planSection).getByText('Item updated to rev 4.')).toBeInTheDocument();
+    expect(within(planSection).getByText('Replaced line five')).toBeInTheDocument();
+    expect(within(planSection).getByRole('button', { name: 'Save comment' })).toBeDisabled();
+    expect(seenCreates).toEqual([{ revision: 3, lines: { start: 5, end: 5 } }]);
+
+    await user.click(within(planSection).getByRole('button', { name: 'Confirm rev 4' }));
+    const saveBtn = within(planSection).getByRole('button', { name: 'Save comment' });
+    expect(saveBtn).toBeEnabled();
+    expect(document.activeElement).toBe(saveBtn);
+    expect(within(planSection).queryByText('Item updated to rev 4.')).not.toBeInTheDocument();
+    await user.click(saveBtn);
+
+    expect(await within(planSection).findByText('Line 5 feedback')).toBeInTheDocument();
+    expect(seenCreates).toEqual([
+      { revision: 3, lines: { start: 5, end: 5 } },
+      { revision: 4, lines: { start: 5, end: 5 } },
+    ]);
+
+    // Selecting a new line range after 409 plan_item_changed also clears stale banner and 409 error
+    conflictToRev = 5;
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 5 of Plan Review Tooling' }),
+    );
+    await user.type(within(planSection).getByLabelText('Comment on L5'), 'Re-range draft');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    expect(await within(planSection).findByText(/Item changed from rev 4 to rev 5/i)).toBeInTheDocument();
+    expect(within(planSection).getByText('Item updated to rev 5.')).toBeInTheDocument();
+
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 1 of Plan Review Tooling' }),
+    );
+    expect(within(planSection).queryByText(/Item changed from rev 4 to rev 5/i)).not.toBeInTheDocument();
+    expect(within(planSection).queryByText('Item updated to rev 5.')).not.toBeInTheDocument();
+    expect(within(planSection).getByLabelText('Comment on L1')).toHaveValue('Re-range draft');
+    const rerangeSaveBtn = within(planSection).getByRole('button', { name: 'Save comment' });
+    expect(rerangeSaveBtn).toBeEnabled();
+    await user.click(rerangeSaveBtn);
+    expect(await within(planSection).findByText('Re-range draft')).toBeInTheDocument();
+    expect(seenCreates).toEqual([
+      { revision: 3, lines: { start: 5, end: 5 } },
+      { revision: 4, lines: { start: 5, end: 5 } },
+      { revision: 4, lines: { start: 5, end: 5 } },
+      { revision: 5, lines: { start: 1, end: 1 } },
+    ]);
+  });
+
+  it('disables confirmation and save when a line draft becomes out of range after item shrink, and disables Confirm rev during rate-limit cooldown', async () => {
+    let currentView = makePlanView();
+    let conflictOnce = true;
+    let holdWrite429Gate: ReturnType<typeof deferred<Response>> | null = null;
+    let holdNextWrite429 = false;
+    const seenCreates: Array<{ revision?: number; lines?: { start: number; end: number } }> = [];
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+
+    stubPlanFetch(async (url, method, init) => {
+      if (url === planApiBase && method === 'GET') {
+        return jsonResponse(currentView);
+      }
+      if (url === `${planApiBase}/comments` && method === 'POST') {
+        const payload = JSON.parse(String(init?.body)) as {
+          revision?: number;
+          lines?: { start: number; end: number };
+          body: string;
+          item_url: string;
+        };
+        if (holdNextWrite429) {
+          holdNextWrite429 = false;
+          holdWrite429Gate = deferred<Response>();
+          return holdWrite429Gate.promise;
+        }
+        seenCreates.push({ revision: payload.revision, lines: payload.lines });
+        if (conflictOnce) {
+          conflictOnce = false;
+          currentView = {
+            ...currentView,
+            items: currentView.items.map((item) =>
+              item.url === PLAN_URL
+                ? {
+                    ...item,
+                    revision: 4,
+                    content: '---\ntitle: Plan Review Tooling\n---\n',
+                  }
+                : item,
+            ),
+          };
+          return jsonResponse(
+            { error: 'plan_item_changed', message: 'Item shrunk to 3 lines.' },
+            409,
+          );
+        }
+        const created = makeCreatedPlanComment('a'.repeat(32), payload.body, PLAN_URL, currentView.review.review.url, {
+          itemUrl: payload.item_url,
+          revision: payload.revision,
+          lines: payload.lines,
+        });
+        currentView = {
+          ...currentView,
+          review: {
+            revision: currentView.review.revision + 1,
+            review: {
+              ...currentView.review.review,
+              comments: [...currentView.review.review.comments, created],
+            },
+          },
+        };
+        return jsonResponse({ ...currentView.review, comment_id: created.id });
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 5 of Plan Review Tooling' }),
+    );
+    await user.type(within(planSection).getByLabelText('Comment on L5'), 'Out of range draft');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+
+    expect(
+      await within(planSection).findByText(/The selected lines exceed the updated item length/i),
+    ).toBeInTheDocument();
+    expect(within(planSection).queryByRole('button', { name: /Confirm rev/i })).not.toBeInTheDocument();
+    expect(within(planSection).getByRole('button', { name: 'Save comment' })).toBeDisabled();
+
+    // Selecting an in-range line migrates the draft and re-enables Save at rev 4
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 2 of Plan Review Tooling' }),
+    );
+    expect(within(planSection).getByLabelText('Comment on L2')).toHaveValue('Out of range draft');
+    const saveBtn = within(planSection).getByRole('button', { name: 'Save comment' });
+    expect(saveBtn).toBeEnabled();
+    await user.click(saveBtn);
+
+    expect(await within(planSection).findByText('Out of range draft')).toBeInTheDocument();
+    expect(seenCreates).toEqual([
+      { revision: 3, lines: { start: 5, end: 5 } },
+      { revision: 4, lines: { start: 2, end: 2 } },
+    ]);
+
+    // erato-F1 & thalia-F3: If rate-limit cooldown arrives in the same commit as Confirm rev,
+    // Save is disabled so focus falls back to Cancel; and Confirm rev stays disabled during cooldown
+    const noteSection = screen.getByRole('region', { name: 'Note: t2-api-contract' });
+    await user.click(within(noteSection).getByRole('button', { name: 'Select line 1 of t2-api-contract' }));
+    await user.type(within(noteSection).getByLabelText('Comment on L1'), 'Stale during cooldown');
+    currentView = {
+      ...currentView,
+      items: currentView.items.map((item) =>
+        item.url === NOTE_URL ? { ...item, revision: 2 } : item,
+      ),
+    };
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    const noteConfirmBtn = await within(noteSection).findByRole('button', { name: 'Confirm rev 2' });
+    expect(noteConfirmBtn).toBeEnabled();
+
+    // Create a second stale line draft on Task to test disabled Confirm rev during cooldown
+    const taskSection = screen.getByRole('region', { name: 'Task: T4: review-web plan review page' });
+    await user.click(
+      within(taskSection).getByRole('button', {
+        name: 'Select line 1 of T4: review-web plan review page',
+      }),
+    );
+    await user.type(within(taskSection).getByLabelText('Comment on L1'), 'Task stale draft');
+    currentView = {
+      ...currentView,
+      items: currentView.items.map((item) =>
+        item.url === TASK_URL ? { ...item, revision: 3 } : item,
+      ),
+    };
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await within(taskSection).findByRole('button', { name: 'Confirm rev 3' })).toBeEnabled();
+
+    holdNextWrite429 = true;
+    await user.click(within(planSection).getByRole('button', { name: 'Comment on item' }));
+    await user.type(within(planSection).getByLabelText(/Item comment on/i), 'Trigger 429');
+    await user.click(within(planSection).getByRole('button', { name: 'Save comment' }));
+    await waitFor(() => expect(holdWrite429Gate).not.toBeNull());
+
+    await act(async () => {
+      holdWrite429Gate!.resolve(
+        jsonResponse(
+          { error: 'rate_limited', message: 'Slow down writes', retry_after_seconds: 10 },
+          429,
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      fireEvent.click(noteConfirmBtn);
+    });
+    expect(await screen.findByText(/wait 10s before explicitly retrying/i)).toBeInTheDocument();
+    expect(within(noteSection).getByRole('button', { name: 'Save comment' })).toBeDisabled();
+    expect(document.activeElement).toBe(within(noteSection).getByRole('button', { name: 'Cancel' }));
+    expect(within(taskSection).getByRole('button', { name: 'Confirm rev 3' })).toBeDisabled();
+  });
+
+  it('requires confirming restored line drafts after plan-to-plan remount and blocks out-of-range restored drafts', async () => {
+    const planAView = makePlanView();
+    const planBUrl = 'cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling-b';
+    const planBView: PlanReviewView = {
+      ...planAView,
+      items: [
+        {
+          url: planBUrl,
+          kind: 'index',
+          title: 'Plan B',
+          content: 'Line B1',
+          revision: 1,
+        },
+      ],
+      attachments: [],
+      review: {
+        revision: 1,
+        review: {
+          ...planAView.review.review,
+          target: { kind: 'plan', plan_url: planBUrl },
+          generation: 'gen-plan-b',
+          comments: [],
+        },
+      },
+      stale_comments: {},
+    };
+    let currentPlanAView = planAView;
+    const seenCreates: Array<{ revision?: number; lines?: { start: number; end: number } }> = [];
+    const planAApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    const planBApiBase = `http://localhost/api/plans/${encodeURIComponent(planBUrl)}`;
+
+    stubPlanFetch(async (url, method, init) => {
+      if (url === planAApiBase && method === 'GET') {
+        return jsonResponse(currentPlanAView);
+      }
+      if (url === planBApiBase && method === 'GET') {
+        return jsonResponse(planBView);
+      }
+      if (url === `${planAApiBase}/comments` && method === 'POST') {
+        const payload = JSON.parse(String(init?.body)) as {
+          revision?: number;
+          lines?: { start: number; end: number };
+          body: string;
+          item_url: string;
+        };
+        seenCreates.push({ revision: payload.revision, lines: payload.lines });
+        const created = makeCreatedPlanComment('b'.repeat(32), payload.body, PLAN_URL, currentPlanAView.review.review.url, {
+          itemUrl: payload.item_url,
+          revision: payload.revision,
+          lines: payload.lines,
+        });
+        return jsonResponse({
+          ...currentPlanAView.review,
+          revision: currentPlanAView.review.revision + 1,
+          comment_id: created.id,
+          review: {
+            ...currentPlanAView.review.review,
+            comments: [...currentPlanAView.review.review.comments, created],
+          },
+        });
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    expect(await screen.findByText('Old line feedback')).toBeInTheDocument();
+
+    const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+    await user.click(
+      within(planSection).getByRole('button', { name: 'Select line 1 of Plan Review Tooling' }),
+    );
+    await user.type(within(planSection).getByLabelText('Comment on L1'), 'Restored draft');
+
+    // Navigate away to Plan B and back to Plan A while Plan A updates to rev 4
+    currentPlanAView = {
+      ...planAView,
+      items: planAView.items.map((item) =>
+        item.url === PLAN_URL ? { ...item, revision: 4 } : item,
+      ),
+    };
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', planBUrl));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('region', { name: 'Plan: Plan B' })).toBeInTheDocument();
+
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', PLAN_URL));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    const restoredSection = await screen.findByRole('region', { name: 'Plan: Plan Review Tooling' });
+    expect(within(restoredSection).getByLabelText('Comment on L1')).toHaveValue('Restored draft');
+    expect(
+      within(restoredSection).getByText(/Draft restored without a verified revision \(current rev 4\)/i),
+    ).toBeInTheDocument();
+    expect(within(restoredSection).getByRole('button', { name: 'Save comment' })).toBeDisabled();
+
+    await user.click(within(restoredSection).getByRole('button', { name: 'Confirm rev 4' }));
+    const saveBtn = within(restoredSection).getByRole('button', { name: 'Save comment' });
+    expect(saveBtn).toBeEnabled();
+    expect(document.activeElement).toBe(saveBtn);
+    await user.click(saveBtn);
+
+    expect(await within(restoredSection).findByText('Restored draft')).toBeInTheDocument();
+    expect(seenCreates).toEqual([{ revision: 4, lines: { start: 1, end: 1 } }]);
+
+    // thalia-fe-F3: Restored draft (draftRevision === null) whose line range is now out of range
+    await user.click(
+      within(restoredSection).getByRole('button', { name: 'Select line 5 of Plan Review Tooling' }),
+    );
+    await user.type(within(restoredSection).getByLabelText('Comment on L5'), 'Out of range restored');
+
+    currentPlanAView = {
+      ...planAView,
+      items: planAView.items.map((item) =>
+        item.url === PLAN_URL
+          ? { ...item, revision: 5, content: '---\ntitle: Plan Review Tooling\n---\n' }
+          : item,
+      ),
+    };
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', planBUrl));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('region', { name: 'Plan: Plan B' })).toBeInTheDocument();
+
+    await act(async () => {
+      window.history.pushState(null, '', buildPlanUrl('http://localhost/', PLAN_URL));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    const shrunkSection = await screen.findByRole('region', { name: 'Plan: Plan Review Tooling' });
+    expect(
+      within(shrunkSection).getByText('Selected line range is no longer in range.'),
+    ).toBeInTheDocument();
+    expect(within(shrunkSection).queryByRole('button', { name: /Confirm rev/i })).not.toBeInTheDocument();
+    expect(within(shrunkSection).getByRole('button', { name: 'Save comment' })).toBeDisabled();
+  });
+});

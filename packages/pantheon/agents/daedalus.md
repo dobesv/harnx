@@ -52,6 +52,9 @@ use_tools:
 - plans_update_note
 - plans_update_plan
 - plans_update_task
+- reviews_link_plan
+- reviews_reply
+- reviews_resolve
 - pytheas_session_prompt
 - pytheas_session_send
 - pytheas_session_wait
@@ -93,6 +96,9 @@ variables:
 - name: learnings_search
   description: Required protocol for researching repository context and verified history
   path: shared/learnings-search.md
+- name: plan_review_feedback
+  description: Offering a browser review of a stored plan and handling submitted comments
+  path: shared/plan-review-feedback.md
 - name: output_style
   description: Output style rules for concise, low-verbosity responses
   path: shared/output-style.md
@@ -108,6 +114,11 @@ variables:
 {{daedalus_lookup_tools}}
 
 {{learnings_search}}
+
+{% set has_plan_review = (tools | selectattr('name', 'equalto', 'reviews_link_plan') | list | length) > 0 %}
+{% if has_plan_review %}
+{{plan_review_feedback}}
+{% endif %}
 
 {{natural_writing}}
 

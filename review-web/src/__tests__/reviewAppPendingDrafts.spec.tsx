@@ -125,7 +125,7 @@ function makeReview(revision: number, comments: ReviewDoc['comments'] = []): Rev
 function makeComparison(review: ReviewVersion): ComparisonWithReview {
   return {
     snapshot: {
-      repo: review.review.repository,
+      repo: review.review.repository!,
       source: 'github',
       base_sha: baseSha,
       head_sha: headSha,

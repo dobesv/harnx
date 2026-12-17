@@ -91,10 +91,30 @@ impl ReviewStore {
         repository: &Repository,
         url: &str,
     ) -> Result<ReviewVersion> {
-        let key = target_key(target)?;
         if super::validation::target_parts(target)?.0 != repository.id {
             return Err(Error::forbidden());
         }
+        self.open_document(target, Some(repository), url).await
+    }
+    /// Opens (or reuses) the review document of a plan. Only [`ReviewTarget::Plan`] targets are
+    /// accepted; the caller checks the plan exists before linking it.
+    pub async fn open_plan_review(
+        &self,
+        target: &ReviewTarget,
+        url: &str,
+    ) -> Result<ReviewVersion> {
+        if !matches!(target, ReviewTarget::Plan { .. }) {
+            return Err(Error::invalid("expected a plan review target"));
+        }
+        self.open_document(target, None, url).await
+    }
+    async fn open_document(
+        &self,
+        target: &ReviewTarget,
+        repository: Option<&Repository>,
+        url: &str,
+    ) -> Result<ReviewVersion> {
+        let key = target_key(target)?;
         for _ in 0..CAS_ATTEMPTS {
             let entry = self.docs.entry(&key).await?;
             if let Some(entry) = entry.as_ref().filter(|e| e.operation == kv::Operation::Put) {
@@ -113,7 +133,7 @@ impl ReviewStore {
             }
             let now = Utc::now();
             let doc = ReviewDoc {
-                repository: repository.clone(),
+                repository: repository.cloned(),
                 target: target.clone(),
                 generation: random_id()?,
                 url: url.into(),

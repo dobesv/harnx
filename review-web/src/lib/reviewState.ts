@@ -14,6 +14,9 @@ import type {
 } from '../types.ts';
 
 export function reviewTargetKey(target: ReviewTarget): string {
+  if (target.kind === 'plan') {
+    return JSON.stringify(['plan', target.plan_url]);
+  }
   if (target.kind === 'commit' || target.kind === 'local_commit') {
     return JSON.stringify([target.kind, target.repo_id, target.head_sha]);
   }
@@ -146,7 +149,8 @@ export function classifyComment(
   snapshot: Snapshot | null,
   files: FileEntry[],
 ): CommentClassification {
-  if (!snapshot) {
+  const anchorFile = comment.anchor.file;
+  if (!snapshot || !comment.anchor.snapshot || !anchorFile) {
     return { sameContext: false, outdated: false, matchingFile: null };
   }
 
@@ -154,12 +158,12 @@ export function classifyComment(
     comment.anchor.snapshot.base_sha === snapshot.base_sha &&
     comment.anchor.snapshot.merge_base_sha === snapshot.merge_base_sha;
 
-  const anchorPath = filePath(comment.anchor.file);
+  const anchorPath = filePath(anchorFile);
   const matchingFile =
     files.find(
       (candidate) =>
-        candidate.old_path === comment.anchor.file.old_path &&
-        candidate.new_path === comment.anchor.file.new_path,
+        candidate.old_path === anchorFile.old_path &&
+        candidate.new_path === anchorFile.new_path,
     ) ??
     files.find((candidate) => filePath(candidate) === anchorPath) ??
     null;
@@ -172,8 +176,8 @@ export function classifyComment(
   if (!quote) {
     // Whole-file outdated marker checks BOTH blob ids
     const outdated =
-      matchingFile.old_id !== comment.anchor.file.old_id ||
-      matchingFile.new_id !== comment.anchor.file.new_id;
+      matchingFile.old_id !== anchorFile.old_id ||
+      matchingFile.new_id !== anchorFile.new_id;
     return { sameContext, outdated, matchingFile };
   }
 

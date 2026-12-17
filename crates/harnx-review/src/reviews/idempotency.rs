@@ -131,13 +131,23 @@ impl Idempotency {
         Ok(true)
     }
 
-    /// Records the key. Call it in the same CAS update as the write it dedupes.
-    pub(super) fn record(&self, doc: &mut ReviewDoc) {
+    /// The id of what the write for this key created, when `doc` still records it.
+    pub(super) fn created(&self, doc: &ReviewDoc) -> Option<String> {
+        doc.idempotency
+            .iter()
+            .find(|r| r.key == self.key && r.request == self.request)
+            .and_then(|r| r.created.clone())
+    }
+
+    /// Records the key and the id of what the write `created`. Call it in the same CAS update
+    /// as the write it dedupes.
+    pub(super) fn record(&self, doc: &mut ReviewDoc, created: &str) {
         push_bounded(
             &mut doc.idempotency,
             IdempotencyRecord {
                 key: self.key.clone(),
                 request: self.request.clone(),
+                created: Some(created.to_owned()),
             },
         );
     }
@@ -190,6 +200,7 @@ mod tests {
         IdempotencyRecord {
             key: format!("k{n}"),
             request: "r".into(),
+            created: None,
         }
     }
 
@@ -211,6 +222,35 @@ mod tests {
         // Far over: everything but the newest goes, and the write is left to fail.
         fit(&mut doc, 0).unwrap();
         assert_eq!(doc.idempotency, vec![record(9)]);
+    }
+
+    #[test]
+    fn a_record_stored_before_created_ids_replays_without_one() {
+        let legacy: IdempotencyRecord =
+            serde_json::from_value(serde_json::json!({"key": "k", "request": "r"})).unwrap();
+        assert_eq!(legacy.created, None);
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"key": "k", "request": "r"}),
+            "stays absent"
+        );
+
+        let alice = ReviewAuthor::Machine {
+            principal: "alice".into(),
+        };
+        let write = Idempotency::create(&alice, "draft-1", &"body").unwrap();
+        let mut doc = crate::reviews::model::test_support::doc();
+        doc.idempotency.push(IdempotencyRecord {
+            key: write.key.clone(),
+            request: write.request.clone(),
+            created: None,
+        });
+        assert!(write.seen(&doc).unwrap());
+        assert_eq!(write.created(&doc), None);
+        doc.idempotency.clear();
+        write.record(&mut doc, "c1");
+        assert_eq!(write.created(&doc).as_deref(), Some("c1"));
     }
 
     #[test]

@@ -7,8 +7,8 @@ use crate::{
     http::bounded_json,
     reviews::idempotency::{self, Idempotency},
     reviews::model::{
-        AddReply, CommentAnchor, CreateComment, DeleteComment, EditComment, PutViewed,
-        SetCompleted, SubmitReview,
+        AddReply, AnchorLocation, CommentAnchor, CreateComment, DeleteComment, EditComment,
+        GitAnchor, PutViewed, SetCompleted, SubmitReview,
     },
     reviews::mutation::NewComment,
 };
@@ -77,7 +77,8 @@ pub(super) async fn create(
     api.respond(
         api.store
             .create_comment(&route.target, &grant.actor, new)
-            .await?,
+            .await?
+            .0,
     )
 }
 /// Resolves the request's locator to a stored anchor with the quoted lines.
@@ -104,9 +105,11 @@ async fn comment_anchor(
     };
     Ok(CommentAnchor {
         url: api.snapshot_url(&request.locator.snapshot)?,
-        snapshot: request.locator.snapshot.clone(),
-        file: file.file,
-        quote,
+        location: AnchorLocation::Git(Box::new(GitAnchor {
+            snapshot: request.locator.snapshot.clone(),
+            file: file.file,
+            quote,
+        })),
     })
 }
 pub(super) async fn edit(

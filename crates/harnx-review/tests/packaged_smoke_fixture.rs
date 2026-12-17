@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -36,6 +36,8 @@ use harnx_review::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[path = "support/fixture_cli.rs"]
+mod fixture_cli;
 #[path = "support/github_objects.rs"]
 mod github_objects;
 use sha2::{Digest, Sha256};
@@ -84,26 +86,7 @@ struct ProxyState {
 }
 
 fn main() -> ExitCode {
-    if let Some(code) = harnx_review::git::askpass() {
-        return code;
-    }
-    if !std::env::args().any(|arg| arg == "--web-assets") {
-        return ExitCode::SUCCESS;
-    }
-
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(run()));
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("packaged_smoke_fixture error: {err:#}");
-            ExitCode::FAILURE
-        }
-    }
+    fixture_cli::run_fixture("packaged_smoke_fixture", run)
 }
 
 fn build_fixture_auth_config(
@@ -126,7 +109,7 @@ fn build_fixture_auth_config(
         client_id: "test-client-id".into(),
         machines: vec![MachineGrant {
             principal: "review-bot".into(),
-            token_sha256: sha256_hex(MACHINE_KEY),
+            token_sha256: fixture_cli::sha256_hex(MACHINE_KEY.as_bytes()),
             repo_ids: BTreeSet::from([42]),
             scopes: BTreeSet::from([
                 MachineScope::Read,
@@ -138,23 +121,8 @@ fn build_fixture_auth_config(
     }
 }
 
-fn private_fixture_root() -> std::io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        const OWNER_ONLY: u32 = 0o700;
-        // Cache ancestors must be private even when the caller's umask allows group writes.
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(OWNER_ONLY))
-            .tempdir()
-    }
-    #[cfg(not(unix))]
-    tempfile::tempdir()
-}
-
-async fn run() -> anyhow::Result<()> {
-    let web_assets = parse_web_assets_arg()?;
-    let root = private_fixture_root()?;
+async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
+    let root = fixture_cli::private_fixture_root()?;
     let broker = harnx_test_bins::spawn_nats_server()
         .await?
         .ok_or_else(|| anyhow::anyhow!("pinned nats-server required on PATH"))?;
@@ -251,28 +219,11 @@ async fn run() -> anyhow::Result<()> {
         .with_state(proxy_state);
 
     axum::serve(proxy_listener, proxy_app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(fixture_cli::shutdown_signal())
         .await?;
 
     drop(broker);
     Ok(())
-}
-
-fn parse_web_assets_arg() -> anyhow::Result<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--web-assets" {
-            let value = args
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("--web-assets requires a directory path"))?;
-            let path = PathBuf::from(value);
-            if !path.join("index.html").is_file() {
-                anyhow::bail!("missing index.html in {}", path.display());
-            }
-            return Ok(path);
-        }
-    }
-    anyhow::bail!("usage: packaged_smoke_fixture --web-assets <dir>")
 }
 
 struct ReplicaDeps<'a> {
@@ -967,17 +918,4 @@ async fn fixture_run_waiter(
         "stdout": String::from_utf8_lossy(&out.stdout),
         "stderr": String::from_utf8_lossy(&out.stderr),
     })))
-}
-
-fn sha256_hex(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-async fn shutdown_signal() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let _ = tokio::signal::ctrl_c().await;
-    stop.store(true, Ordering::SeqCst);
 }

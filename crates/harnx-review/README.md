@@ -541,8 +541,8 @@ submit reviews. After editing selected text, author must explicitly resubmit.
 ## Agent tools
 
 harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
-`reviews_reply`, `reviews_resolve`): always in local mode, and in hosted mode with
-`--harnx-tools`. `reviews_link` records which harnx session opened a review in the
+`reviews_link_plan` in local mode only, `reviews_reply`, `reviews_resolve`): always in local
+mode, and in hosted mode with `--harnx-tools`. `reviews_link` records which harnx session opened a review in the
 `harnx_review_registrations` bucket, and a Submit that changes a reviewer's ready selection
 prompts every linked session with the submitted feedback. Pantheon starts the local server through
 `packages/pantheon/tool_servers/reviews.yaml`. See

@@ -1,0 +1,9 @@
+---
+harnx: minor
+pantheon: minor
+---
+`harnx-review --local-mode` can now review a harnx plan.
+
+The new `reviews_link_plan {plan_url}` tool takes a `cid:plan:<agent>/<session>/<slug>` index URL and returns `{plan_url, url, generation}`; the URL opens a page listing the plan index, tasks, notes and the `cid:media:` attachments they link. Reviewers comment on line ranges or whole items of the stored Markdown, and on whole attachments. HTML attachments preview in a sandboxed iframe without scripts and raster images show inline, both up to 8 MiB; other types show metadata only. A comment records the item revision it was made on, and the page flags it when the item has changed since. Submit prompts every session that linked the plan for the current generation, as commit reviews do. `reviews_reply` and `reviews_resolve` take either `repo_id` with `head_sha` or `plan_url`, and reject calls that name both or neither. Plan review is local mode only: hosted mode answers `reviews_link_plan` with an error and serves no plan routes. The review process needs read access to the `harnx_plans` KV bucket and the `harnx_attachments` object store, and never creates them. Review documents now store `repository` as optional and comment anchors can carry a `plan` anchor, so an older `harnx-review` binary can't read plan review records written by this one; local mode runs one process per worker, so this only matters when binaries of different versions share a NATS account.
+
+Pantheon gives Daedalus `reviews_link_plan`, `reviews_reply` and `reviews_resolve`. When `reviews_link_plan` is available, its prompt tells it to offer the review URL after storing a plan, then update the plan and reply to and resolve each submitted comment with `plan_url`. The shared review feedback prompt for Atlas and Sisyphus notes that reply and resolve accept `plan_url`.
