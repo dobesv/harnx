@@ -19,6 +19,7 @@ fn batch(events: &[Event], incomplete: bool) -> String {
         pr_url: URL,
         events,
         incomplete,
+        opened: None,
     })
 }
 
@@ -67,7 +68,7 @@ fn small_batch_has_header_notice_and_full_entries() {
     assert!(text.contains("Check failed: lint (failure) on abc1234 u4"));
     assert!(text.contains("Status failed: ci/build (error) on abc1234: broke"));
     assert!(text.contains("Merge conflict"));
-    assert!(!text.contains("watch has ended"));
+    assert!(!text.contains("watch has stopped"));
     let (_, block) = text.split_once("<untrusted-github-activity>\n").unwrap();
     let (inside, after) = block.split_once("\n</untrusted-github-activity>").unwrap();
     for field in [
@@ -131,7 +132,7 @@ fn over_budget_batch_represents_every_event_with_closure_last() {
         .expect("rest line");
     assert!(full > 0 && short == 200);
     assert_eq!(full + short + rest, 400);
-    assert!(text.ends_with("o/r#7 was merged; this watch has ended."));
+    assert!(text.ends_with("o/r#7 was merged. This watch has stopped. Register a new watch if you push this branch again for a new pull request."));
     let block_end = text.find("</untrusted-github-activity>").unwrap();
     assert!(text.find(" more events not listed").unwrap() > block_end);
     assert!(text.contains("Some final activity could not be loaded; see"));
@@ -145,7 +146,10 @@ fn over_budget_batch_represents_every_event_with_closure_last() {
 fn closed_without_merge() {
     let text = batch(&[Event::Closed { merged: false }], false);
     assert!(text.starts_with("[GitHub PR watch] o/r#7: 1 new event ("));
-    assert!(text.ends_with("o/r#7 was closed without merging; this watch has ended."));
+    assert!(text.ends_with(
+        "o/r#7 was closed without merging. This watch has stopped. Register a new watch \
+         if you push this branch again for a new pull request."
+    ));
     assert!(
         !text.contains("<untrusted-github-activity>"),
         "no empty block"

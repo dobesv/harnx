@@ -1,7 +1,7 @@
 //! The watch bucket: handle, reads and checked writes.
 
-use super::record::{check_storage_key, decode, encode, unavailable};
-use super::{watch_key, PrWatch, StoredPrWatch, WriteError};
+use super::record::{check_storage_key, check_watch_key, decode, encode, unavailable};
+use super::{Binding, PrWatch, StoredPrWatch, WriteError};
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, kv};
 use harnx_nats_common::{cas, leader_reads};
@@ -122,19 +122,16 @@ impl PrWatches {
             })
     }
 
-    /// One watch, or `None` when it doesn't exist or the bucket doesn't.
-    pub async fn get(
-        &self,
-        storage_key: &str,
-        owner: &str,
-        repo: &str,
-        number: u64,
-    ) -> Result<Option<StoredPrWatch>> {
-        check_storage_key(storage_key)?;
+    /// The watch stored under `key` ([`PrWatch::key`], [`watch_key`](super::watch_key)
+    /// or [`branch_watch_key`](super::branch_watch_key)), or `None` when it doesn't
+    /// exist or the bucket doesn't. To reread a watch you hold, pass its own
+    /// `key()`.
+    pub async fn get(&self, key: &str) -> Result<Option<StoredPrWatch>> {
+        check_watch_key(key)?;
         let Some(store) = self.existing_store().await? else {
             return Ok(None);
         };
-        Self::read(store, &watch_key(storage_key, owner, repo, number)).await
+        Self::read(store, key).await
     }
 
     /// Every watch of one session, whatever its incarnation: callers compare
@@ -190,19 +187,33 @@ impl PrWatches {
         Self::write(store, &watch.key(), bytes, Some(revision)).await
     }
 
-    /// Delete a record, provided it is still at `revision`. A record already
-    /// deleted or rewritten since is a [`WriteError::Conflict`].
-    pub async fn delete_checked(
+    /// Bind a waiting branch watch to its pull request in one checked write:
+    /// number, URL, cursors and the staged opening batch land together, under
+    /// the same key, provided the record is still at `revision`. Returns the
+    /// bound record; deliver its pending batch next. A watch that isn't
+    /// waiting, or a batch staged under another sequence number, is refused
+    /// as [`WriteError::Unavailable`] without writing.
+    pub async fn bind_checked(
         &self,
-        storage_key: &str,
-        owner: &str,
-        repo: &str,
-        number: u64,
+        watch: &PrWatch,
         revision: u64,
-    ) -> Result<(), WriteError> {
-        check_storage_key(storage_key).map_err(unavailable)?;
+        binding: Binding,
+    ) -> Result<StoredPrWatch, WriteError> {
+        let bound = watch.bound(binding).map_err(unavailable)?;
+        let revision = self.update_checked(&bound, revision).await?;
+        Ok(StoredPrWatch {
+            watch: bound,
+            revision,
+        })
+    }
+
+    /// Delete a record, provided it is still at `revision`. The key comes from
+    /// the record itself. A record already deleted or rewritten since is a
+    /// [`WriteError::Conflict`].
+    pub async fn delete_checked(&self, watch: &PrWatch, revision: u64) -> Result<(), WriteError> {
+        check_storage_key(&watch.storage_key).map_err(unavailable)?;
         let store = self.writable_store().await?;
-        let key = watch_key(storage_key, owner, repo, number);
+        let key = watch.key();
         harnx_nats_common::markers::purge(store, &key, Some(revision))
             .await
             .map_err(|error| match error.kind() {

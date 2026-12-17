@@ -2,7 +2,8 @@
 
 //! Delivery, crash safety and leadership.
 
-use super::{admission, notified, outcomes, Env, PR_URL};
+use super::{admission, notified, outcomes, Env, HEAD, PR_URL};
+use crate::mock::query_value;
 use async_trait::async_trait;
 use chrono::Duration;
 use harnx_github_pr_tools::poller::BatchDelivery;
@@ -450,4 +451,193 @@ async fn only_the_lease_holder_polls_and_a_new_leader_finishes_a_pending_batch_o
     );
     let _ = outcomes(&env.poller).await;
     assert_eq!(env.prompts(&session).await.len(), 2);
+}
+
+// Branch watches waiting for their pull request.
+
+/// The opening header for PR #7 from `o:feature-x`, before the link.
+fn opened(events: &str) -> String {
+    format!("[GitHub PR watch] o/r#7: opened from {HEAD}{events} ({PR_URL})")
+}
+
+#[tokio::test]
+async fn a_waiting_watch_binds_to_its_new_pull_request_with_everything_already_on_it() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    let waiting = env.wait_for_branch(&session, None).await;
+    assert_eq!(env.wake().await, [PollOutcome::Unchanged]);
+    assert!(env.prompts(&session).await.is_empty());
+
+    env.comment(1, "first look");
+    env.open_pull(7, "main");
+    env.advance(due());
+    assert_eq!(env.wake().await, [PollOutcome::Delivered]);
+    let prompts = env.prompts(&session).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0].0, admission(&waiting.watch, 0));
+    assert!(
+        prompts[0].1.starts_with(&opened(", 1 event so far")),
+        "{}",
+        prompts[0].1
+    );
+    assert!(prompts[0].1.contains("first look"), "{}", prompts[0].1);
+    let watch = env.only().await.watch;
+    assert_eq!(watch.key(), waiting.watch.key());
+    assert_eq!(
+        (watch.number, watch.pr_url.as_deref()),
+        (Some(7), Some(PR_URL))
+    );
+    assert_eq!(watch.batch_seq, 1);
+    assert!(watch.pending.is_none());
+
+    // From here on it's an ordinary watch.
+    env.comment(2, "second look");
+    env.advance(due());
+    assert_eq!(env.wake().await, [PollOutcome::Delivered]);
+    let prompts = env.prompts(&session).await;
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let later = &prompts[1].1;
+    assert!(
+        later.starts_with("[GitHub PR watch] o/r#7: 1 new event ("),
+        "{later}"
+    );
+    assert!(later.contains("second look") && !later.contains("first look"));
+}
+
+#[tokio::test]
+async fn an_opening_with_nothing_on_it_still_announces_the_pull_request() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    env.wait_for_branch(&session, None).await;
+    env.open_pull(7, "main");
+    assert_eq!(env.wake().await, [PollOutcome::Delivered]);
+    let prompts = env.prompts(&session).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0].1, opened(""));
+    env.advance(due());
+    assert_eq!(env.wake().await, [PollOutcome::Unchanged]);
+}
+
+#[tokio::test]
+async fn the_lookup_asks_only_for_open_pull_requests_from_the_head_into_the_base() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    env.wait_for_branch(&session, Some("release")).await;
+    env.open_pull(7, "main");
+    assert_eq!(env.wake().await, [PollOutcome::Unchanged]);
+    assert!(env.only().await.watch.is_waiting());
+    let lookups = env.lookups();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    for (name, value) in [("state", "open"), ("head", HEAD), ("base", "release")] {
+        assert_eq!(
+            query_value(&lookups[0], name).as_deref(),
+            Some(value),
+            "{name}"
+        );
+    }
+
+    env.mock.world().open_by_head.clear();
+    env.open_pull(7, "release");
+    env.advance(due());
+    assert_eq!(env.wake().await, [PollOutcome::Delivered]);
+    assert_eq!(env.only().await.watch.number, Some(7));
+}
+
+#[tokio::test]
+async fn a_lookup_without_base_sends_none() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    env.wait_for_branch(&session, None).await;
+    env.wake().await;
+    let lookups = env.lookups();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert_eq!(query_value(&lookups[0], "state").as_deref(), Some("open"));
+    assert_eq!(query_value(&lookups[0], "head").as_deref(), Some(HEAD));
+    assert_eq!(query_value(&lookups[0], "base"), None);
+}
+
+/// Real delivery that appends, then fails as if the poller crashed right after.
+struct CrashesAfterAppend {
+    inner: SessionDelivery,
+}
+
+#[async_trait]
+impl BatchDelivery for CrashesAfterAppend {
+    fn jetstream(&self) -> &async_nats::jetstream::Context {
+        self.inner.jetstream()
+    }
+
+    async fn deliver_text(
+        &self,
+        target: &DeliveryTarget,
+        id: &str,
+        text: &str,
+    ) -> anyhow::Result<DeliveryOutcome> {
+        self.inner.deliver_text(target, id, text).await?;
+        anyhow::bail!("poller crashed after the append")
+    }
+}
+
+#[tokio::test]
+async fn an_opening_appended_before_a_crash_is_delivered_once() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    let waiting = env.wait_for_branch(&session, None).await;
+    env.comment(1, "first look");
+    env.open_pull(7, "main");
+    let crashing = env.poller_with(Arc::new(CrashesAfterAppend {
+        inner: env.delivery(),
+    }));
+    assert_eq!(outcomes(&crashing).await, [PollOutcome::DeliveryPending]);
+    let bound = env.only().await.watch;
+    assert_eq!(bound.number, Some(7));
+    assert_eq!(bound.pending.as_ref().map(|p| p.batch_seq), Some(0));
+
+    let mut notify = env.subscribe_notify().await;
+    assert_eq!(env.wake().await, [PollOutcome::Delivered]);
+    assert!(
+        notified(&mut notify).await,
+        "recovery activates the session"
+    );
+    let prompts = env.prompts(&session).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_eq!(prompts[0].0, admission(&waiting.watch, 0));
+    assert!(prompts[0].1.starts_with(&opened(", 1 event so far")));
+    let watch = env.only().await.watch;
+    assert!(watch.pending.is_none());
+    assert_eq!(watch.batch_seq, 1);
+}
+
+#[tokio::test]
+async fn a_waiting_watch_on_a_pull_request_the_session_already_watches_ends_quietly() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    env.watch(&session).await;
+    let numbered = env.only().await.watch.key();
+    env.wait_for_branch(&session, None).await;
+    env.open_pull(7, "main");
+    let mut polled = env.wake().await;
+    polled.sort_by_key(|outcome| outcome.label());
+    assert_eq!(polled, [PollOutcome::NotDue, PollOutcome::Superseded]);
+    assert_eq!(env.only().await.watch.key(), numbered);
+    assert!(env.prompts(&session).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_expired_watch_on_the_same_pull_request_does_not_suppress_the_opening() {
+    let env = Env::start().await;
+    let session = env.session().await;
+    env.watch(&session).await;
+    env.advance(env.settings.ttl + Duration::minutes(1));
+    let waiting = env.wait_for_branch(&session, None).await;
+    env.open_pull(7, "main");
+    // Poll only the waiting watch, so the expired one is still stored meanwhile.
+    assert_eq!(
+        env.poller.poll_one(waiting).await.unwrap(),
+        PollOutcome::Delivered
+    );
+    assert_eq!(env.stored().await.len(), 2);
+    let prompts = env.prompts(&session).await;
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(prompts[0].1.starts_with(&opened("")), "{}", prompts[0].1);
 }

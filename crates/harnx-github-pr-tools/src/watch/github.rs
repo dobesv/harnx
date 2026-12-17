@@ -10,7 +10,7 @@ mod model;
 mod read;
 
 pub use cache::Tick;
-pub use fetch::{FetchOutcome, Fetcher};
+pub use fetch::{head_filter, FetchOutcome, Fetched, Fetcher, LookupOutcome, OpenPull, RepoName};
 pub use model::*;
 pub use read::LIST_BODY_CAP_BYTES;
 

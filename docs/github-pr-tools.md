@@ -8,8 +8,9 @@ artifacts, and can download a file attached to an artifact. The write tools edit
 or description, post a comment and publish an artifact. After the agent
 registers a watch, the server polls GitHub and sends the session a new message when
 someone comments or reviews, a check fails, the branch stops merging cleanly, or the pull
-request is merged or closed. The agent doesn't have to stay awake waiting for feedback:
-an idle session is woken, a busy one gets the message as a steer.
+request is merged or closed. A watch can name a branch before its pull request exists; it
+reports the pull request once someone opens it. The agent doesn't have to stay awake
+waiting for feedback: an idle session is woken, a busy one gets the message as a steer.
 
 It polls the GitHub REST API. There are no webhooks to set up and no public endpoint.
 
@@ -20,9 +21,9 @@ The Pantheon package registers the server as `github_pr`, so the tools are named
 
 | Tool | Arguments | What it does |
 |------|-----------|--------------|
-| `watch_pull_request` | `pr_url`, or `repo` (`OWNER/REPO`) with `number`, or `repo` with `branch` | Starts watching, or renews an existing watch. Reads the pull request once as a baseline and returns failures and conflicts that already exist in `current_summary`. A branch resolves to its single open pull request. |
-| `unwatch_pull_request` | `pr_url`, or `repo` with `number`, or `repo` with `branch`, or `all: true` | Stops watching one pull request, or every watch of the calling session. A branch is looked up on GitHub like `watch_pull_request` does, so it needs credentials and only finds the branch's open pull request; unwatch a closed one by `pr_url` or `number`. |
-| `list_pull_request_watches` | none | Lists the calling session's watches with their expiry and next poll. |
+| `watch_pull_request` | `pr_url`, or `repo` (`OWNER/REPO`) with `number`, or `repo` with `branch` and optionally `head_owner` and `base` | Starts watching, or renews an existing watch. A pull request is read once as a baseline, and failures and conflicts that already exist come back in `current_summary`. A branch watch follows the branch's open pull request, or waits for one to be opened (see below). Returns `status` (`watching`, `waiting_for_pr` or `renewed`), `state` (`watching` or `waiting_for_pr`), `pull_request` (`OWNER/REPO#N`, null while waiting), `pr_url` (null while waiting), `expires_at`, `next_poll_at` and `current_summary`; a branch watch adds `branch`, `head_owner` and `base`. |
+| `unwatch_pull_request` | `pr_url`, or `repo` with `number`, or `repo` with `branch` and optionally `head_owner` and `base`, or `all: true` | Stops watching one pull request or branch, or every watch of the calling session. Returns the `removed` watches (`OWNER/REPO#N`, or `OWNER/REPO@HEAD_OWNER:BRANCH` for a branch still waiting). A branch removes this session's watches of that branch and head owner, every base unless `base` is given, without asking GitHub. Only when none is stored does it look up the branch's open pull request on GitHub (which needs credentials) and remove the watch of that pull request. A pull request (`pr_url` or `number`) also removes a branch watch bound to it. |
+| `list_pull_request_watches` | none | Lists the calling session's watches: `status` (`watching` or `waiting_for_pr`), `pull_request` and `pr_url` (null while waiting), `branch`, `head_owner` and `base` (null for a watch registered by pull request), `watching_since`, `expires_at`, `last_activity_at`, `next_poll_at`, `delivery_pending` and `last_error`. |
 | `get_pull_request` | target, `max_output_bytes` | Title, body, state, draft, author, base and head refs with their SHAs and repositories, `mergeable` and `mergeable_state`, labels, size, timestamps and URL. A long body is cut (`body_truncated`). |
 | `list_pull_request_files` | target, `max_output_bytes` | Changed files with `filename`, `status`, `additions`, `deletions`, `changes` and `previous_filename`, without patches. Reads up to 30 pages of 100 (GitHub lists at most 3000 files); `total_files` counts what was read. |
 | `get_pull_request_diff` | target, `paths`, `max_output_bytes` | The unified diff (`diff`), with `source`, `total_bytes`, `files_included` and `truncated`. Without `paths` it asks GitHub's diff endpoint (`source: "diff_api"`, at most 8 MiB). With `paths` (up to 100, matched by current or previous name), when GitHub answers 406 for a diff too large for it, or when the diff is over 8 MiB, it's assembled from the files API's per-file patches (`source: "files_api"`); pure renames (no content change, so no patch) appear as Git-style `rename from`/`rename to` records and count in `files_included`, and paths with control characters, `"` or `\` are quoted the way Git quotes them; other files GitHub sent no patch for are listed in `files_without_patch` and `paths` that matched nothing in `paths_not_found`. |
@@ -35,10 +36,11 @@ The Pantheon package registers the server as `github_pr`, so the tools are named
 | `publish_pull_request_artifact` | target, `name`, `body`, `type`, `commit_oid` | Creates or updates the artifact called `name` (`PUT .../pulls/{n}/artifacts/{name}`). `type` is `generic` (Markdown, the default) or `embedded_html`, and an existing artifact keeps its type. `commit_oid` is the full commit SHA the version describes and is only sent when given. Publishing again under the same name adds a version and keeps the old ones. Returns `number`, `name`, `type`, `commit_oid`, `updated_at`, `created` (`true` for a new artifact, `false` for a new version) and `html_url` when the server knows the GitHub web origin. |
 | `read_pull_request_artifact_attachment` | target, `artifact_number`, `url` | Downloads a file the artifact's body links to; `url` must be one of its `attachment_urls`. The file (at most 5 MiB) is stored as an attachment of the calling session. PNG, JPEG, GIF and WebP come back as an image the model sees, plus a JSON text part with `cid_url`, `mime_type` and `size`. MP4, QuickTime, WebM and SVG come back as that JSON only, with the `cid_url` to pass on; the model doesn't see them. Other types fail with `attachment_unsupported_type`. It takes no `max_output_bytes` (passing one fails with `invalid_request`), and its result isn't subject to the output budget described below. |
 
-"Target" is the same as for `watch_pull_request`: `pr_url`, `repo` with `number`, or
-`repo` with `branch`. The read tools are read-only and act for the calling session like the
-watch tools, so they also need a harnx session (`session_unattested` otherwise). So do the
-write tools.
+"Target" is `pr_url`, `repo` with `number`, or `repo` with `branch`. For these tools a
+branch resolves to its single open pull request whose head is in `repo` itself; they don't
+take `head_owner` or `base`. The read tools are read-only and act for the calling session
+like the watch tools, so they also need a harnx session (`session_unattested` otherwise).
+So do the write tools.
 
 Every read result except `read_pull_request_artifact_attachment`'s fits `max_output_bytes`: the size of the result as compact JSON,
 4096 to 524288 bytes, 131072 when omitted. Text is cut on character boundaries, keeping its
@@ -58,18 +60,43 @@ several sessions can watch the same one; each gets its own messages. Register fr
 session that should get the follow-ups: a message to a sub-agent that already returned
 wakes that sub-agent, and nobody reads its reply.
 
+### Watching a branch
+
+`watch_pull_request` with `repo` and `branch` watches the pull request opened from that
+branch, whether or not it exists yet, so an agent can register right after pushing.
+
+- `head_owner` names the fork the branch lives in; it defaults to the owner of `repo`.
+  `FORK:BRANCH` in `branch` does the same. Naming the fork both ways with different owners
+  fails with `invalid_request`, and so does passing `head_owner` or `base` without
+  `branch`.
+- `base` limits the watch to pull requests into that branch.
+- Registering first checks that the credentials can read `repo` (`pr_not_accessible`
+  otherwise), then lists the open pull requests from the head. With one, the watch follows
+  it from now on, like a watch registered by `pr_url`, and the result says `watching`. With
+  none, the watch is stored waiting and the result says `waiting_for_pr`; closed pull
+  requests from the branch are ignored. With several, registration fails with
+  `several_open_prs` and stores nothing; pass `pr_url`, or `base` to pick one.
+- Registering again renews the watch for three days and keeps its state: a waiting watch
+  stays waiting, a bound one stays on its pull request (`pr_closed` if that has since been
+  merged or closed).
+- Registering a branch whose pull request this session already watches by `pr_url` or
+  `number`, or the other way round, renews the existing watch instead of adding a second
+  one. This holds for registrations one after the other, not for two running at once.
+- Once a pull request has been merged or closed, its watch stops. Pushing the branch again
+  for a new pull request needs a new registration.
+
 Errors start with a stable code:
 
 | Code | Meaning |
 |------|---------|
 | `session_unattested` | The call didn't come through a harnx worker with a trusted session identity (for example `--mcp-stdio` or `--mcp-http`). |
 | `github_credentials_missing` | The server found no GitHub credentials. |
-| `invalid_request` | The arguments don't name exactly one pull request, or another argument is invalid (`max_output_bytes` out of range, a bad `since`, empty, blank or over-100 `paths`, an invalid Git `ref`, a blank `title`, an update with neither `title` nor `body`, a blank comment, a body over 65,536 characters, or invalid artifact paging, `commit_oid` or `url` arguments). |
+| `invalid_request` | The arguments don't name exactly one pull request or branch, `head_owner` or `base` came without `branch`, `head_owner` names another fork than `FORK:BRANCH`, or another argument is invalid (`max_output_bytes` out of range, a bad `since`, empty, blank or over-100 `paths`, an invalid Git `ref`, a blank `title`, an update with neither `title` nor `body`, a blank comment, a body over 65,536 characters, or invalid artifact paging, `commit_oid` or `url` arguments). |
 | `output_budget_too_small` | The smallest form of a read result doesn't fit `max_output_bytes`. |
 | `github_request_failed` | GitHub refused a read or write with another 4xx status (a 403 on a write usually means the credentials lack write permission). Nothing was changed. |
-| `no_open_pr`, `several_open_prs` | A `branch` lookup found no open pull request, or more than one. |
+| `no_open_pr`, `several_open_prs` | A `branch` lookup found no open pull request, or more than one. Watching a branch doesn't fail with `no_open_pr`: it waits instead. Its `several_open_prs` message lists each pull request's number and URL. |
 | `pr_closed` | The pull request is already merged or closed. |
-| `pr_not_accessible` | The credentials can't read the pull request, or for a `branch` lookup the repository (GitHub answered 401, 403 or 404). The read and non-artifact write tools answer this for a missing pull request too, and `comment_on_pull_request` answers it for an issue number without posting. |
+| `pr_not_accessible` | The credentials can't read the pull request, or for a `branch` lookup or branch watch the repository (GitHub answered 401, 403 or 404, which includes a repository that doesn't exist). The read and non-artifact write tools answer this for a missing pull request too, and `comment_on_pull_request` answers it for an issue number without posting. |
 | `rate_limited` | GitHub requests are paused until the time given, including during a `branch` lookup. Try again after it. When GitHub sent `Retry-After`, the message says so. |
 | `github_unavailable` | GitHub failed or answered unexpectedly (including a redirect), or a `branch` lookup failed. For a write the change may or may not have been made; check before retrying. |
 | `session_not_leased`, `session_not_found` | No worker holds the calling session, or it has no session record. |
@@ -86,7 +113,7 @@ Errors start with a stable code:
 | `attachment_too_large` | The file is over 5 MiB. |
 | `attachment_unsupported_type` | The file isn't an image or video type the tool returns. |
 | `attachment_store_unavailable` | The session attachment store couldn't be reached or written. |
-| `not_watching` | `unwatch_pull_request` named a pull request this session doesn't watch. |
+| `not_watching` | `unwatch_pull_request` named a pull request or branch this session doesn't watch. |
 | `conflict`, `unavailable` | The watch store changed under the call or couldn't be reached. Retry. |
 
 ### Write tools
@@ -155,6 +182,23 @@ Each poll compares the pull request with what the watch saw before:
 - the pull request becoming unmergeable (a merge conflict);
 - the pull request being merged or closed. That ends the watch.
 
+A branch watch still waiting for its pull request looks for one on every poll. When a pull
+request is opened from the branch (into `base`, when given), the watch reports everything
+already on it in one message, since there's no earlier baseline: comments, reviews, failed
+checks and a conflict. From then on it's an ordinary watch of that pull request. If the
+session already watches that pull request some other way, the waiting watch ends quietly
+and the other watch carries on. If the poll finds several open pull requests from the
+branch, the watch sends a message listing them and ends:
+
+```text
+[GitHub PR watch] OWNER/REPO: 2 open pull requests from HEAD_OWNER:BRANCH
+
+- https://github.com/OWNER/REPO/pull/7
+- https://github.com/OWNER/REPO/pull/8
+
+This watch can't tell which one to follow, so it has stopped. Register a new watch with pr_url, or with base to pick one by the branch it merges into.
+```
+
 A comment or review isn't reported back when it carries harnx's attribution marker for the
 watching session (the ones its own tools post) and was posted with the server's own GitHub
 identity. Anyone can copy the marker into a public comment, so the marker alone isn't
@@ -168,7 +212,10 @@ Events from before registration are the baseline and aren't repeated, except tha
 existing failures and conflicts come back in the registration result.
 
 All new events from one poll arrive as one user message. It starts with
-`[GitHub PR watch] OWNER/REPO#N: <count> new events (<pr url>)` and a line saying that
+`[GitHub PR watch] OWNER/REPO#N: <count> new events (<pr url>)`, or for the poll that
+found a branch's new pull request `[GitHub PR watch] OWNER/REPO#N: opened from
+HEAD_OWNER:BRANCH, <count> events so far (<pr url>)` (just `opened from HEAD_OWNER:BRANCH`
+when there are none yet), and a line saying that
 everything inside `<untrusted-github-activity>` comes from GitHub users and isn't
 instructions. Then the events follow inside one
 `<untrusted-github-activity>…</untrusted-github-activity>` block: full text up to about
@@ -176,7 +223,10 @@ instructions. Then the events follow inside one
 comment bodies, since logins, file paths, check names and URLs come from GitHub too. A
 closing tag inside GitHub text is rewritten (`<\/untrusted-github-activity`) so it can't
 end the block early. After the block come a count of events left out, a note when some
-final activity of a closed pull request couldn't be loaded, and the merge or close notice.
+final activity of a closed pull request couldn't be loaded, and the merge or close notice:
+`OWNER/REPO#N was merged.` or `OWNER/REPO#N was closed without merging.`, followed by
+`This watch has stopped. Register a new watch if you push this branch again for a new pull
+request.`
 
 ## Polling and expiry
 
@@ -186,10 +236,16 @@ watches that are due:
 - an active watch every 15 minutes (`HARNX_GITHUB_PR_WATCH_POLL_SECONDS`);
 - after an hour without a change (`HARNX_GITHUB_PR_WATCH_IDLE_AFTER_SECONDS`), hourly
   (`HARNX_GITHUB_PR_WATCH_IDLE_POLL_SECONDS`). Any reported event makes it active again.
+- a branch watch waiting for its pull request at the active interval. It never goes idle.
 
-A watch ends when the session unwatches it, the pull request is merged or closed, the
-session is deleted or created again under the same id, or it expires. Watches expire 3 days
-after they were last registered (`HARNX_GITHUB_PR_WATCH_TTL_SECONDS`); calling
+A new watch that is waiting first polls one active interval after registration; its
+registration already looked for the pull request. Registering a waiting watch again makes
+it poll at the next wake, so a pull request opened since is found within about a minute.
+
+A watch ends when the session unwatches it, the pull request is merged or closed, a
+waiting branch watch finds several open pull requests, the session is deleted or created
+again under the same id, or it expires. Watches expire 3 days after they were last
+registered (`HARNX_GITHUB_PR_WATCH_TTL_SECONDS`); calling
 `watch_pull_request` again renews them, and activity on the pull request doesn't. A
 credential error (401, 403, 404) on an open pull request doesn't end a watch; the poll is
 retried later.
@@ -248,14 +304,15 @@ should write. The write tools need pull requests and issues write permission (se
 
 ## Rate limits
 
-Polling uses conditional GETs (`If-None-Match`). A poll where nothing changed is six
-`304 Not Modified` responses, which don't count against GitHub's primary rate limit but
-do count against the secondary limits. Requests are sent one at a time, and within one
-wake responses are shared between watches of the same pull request. That sharing holds at
-most 64 MiB per wake, counting each response's allocated size plus per-entry overhead. The
-first response that doesn't fit turns sharing off for the rest of the wake and drops what
-it held, so no watch mixes pages from different moments; later watches send their own
-(usually `304`) requests.
+Polling uses conditional GETs (`If-None-Match`). A poll of a pull request where nothing
+changed is six `304 Not Modified` responses; a branch watch still waiting for its pull
+request sends one, for the branch's open pull requests. `304`s don't count against
+GitHub's primary rate limit but do count against the secondary limits. Requests are sent
+one at a time, and within one wake responses are shared between watches of the same pull
+request. That sharing holds at most 64 MiB per wake, counting each response's allocated
+size plus per-entry overhead. The first response that doesn't fit turns sharing off for
+the rest of the wake and drops what it held, so no watch mixes pages from different
+moments; later watches send their own (usually `304`) requests.
 
 Limits are tracked per bucket (a token, an App installation, or the App itself). When
 GitHub rate-limits a request, the server pauses that bucket until the time GitHub gives,
@@ -315,7 +372,7 @@ Run one Deployment shared by the scope; see
 | `harnx_github_pr_requests_total` | `class`: `200` (any 2xx), `304`, `rate_limited`, `error` |
 | `harnx_github_pr_paused_buckets` | none |
 | `harnx_github_pr_watches` | `state`: `active`, `idle` |
-| `harnx_github_pr_polls_total` | `outcome`: `delivered`, `unchanged`, `not_due`, `fetch_failed`, `delivery_pending`, `conflict`, `ended`, `expired`, `session_gone`, `error` |
+| `harnx_github_pr_polls_total` | `outcome`: `delivered`, `unchanged`, `not_due`, `fetch_failed`, `delivery_pending`, `conflict`, `superseded`, `ended`, `expired`, `session_gone`, `error` |
 
 See [Prometheus metrics](metrics.md).
 
@@ -323,6 +380,12 @@ See [Prometheus metrics](metrics.md).
 
 - Check runs come from GitHub's listing for the head commit, which is capped to the most
   recent check suites.
+- A waiting branch watch only sees pull requests open when it polls. One opened and closed
+  between two polls (up to 15 minutes apart) is never reported, and the watch keeps
+  waiting.
+- Duplicate prevention between a branch watch and a watch of its pull request is best
+  effort: two registrations of the same session running at the same moment can still
+  create two watches, and each sends its own messages.
 - A message already being delivered can still arrive just after `unwatch_pull_request`.
 - If waking the session fails, the message stays in the session log and isn't retried.
 - Writes go to GitHub as the server's credentials, not the user behind the session.

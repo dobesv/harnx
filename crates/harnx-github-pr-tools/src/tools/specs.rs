@@ -36,6 +36,8 @@ pub(super) struct WatchArgs {
     pub repo: Option<String>,
     pub number: Option<u64>,
     pub branch: Option<String>,
+    pub head_owner: Option<String>,
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +47,8 @@ pub(super) struct UnwatchArgs {
     pub repo: Option<String>,
     pub number: Option<u64>,
     pub branch: Option<String>,
+    pub head_owner: Option<String>,
+    pub base: Option<String>,
     #[serde(default)]
     pub all: bool,
 }
@@ -89,32 +93,58 @@ fn target_properties(branch_effect: &str) -> Value {
     })
 }
 
+/// The watch tools' targets: a branch may name its head owner and base, and a
+/// branch watch doesn't need its pull request to exist yet.
+fn watch_properties(branch: &str) -> Value {
+    let mut properties = target_properties("");
+    properties["branch"]["description"] = json!(branch);
+    properties["head_owner"] = json!({
+        "type": "string", "pattern": "^[A-Za-z0-9_.-]+$",
+        "description": "Owner of the fork the branch lives in, with branch (default: the repo owner; branch may also be written FORK:BRANCH)"
+    });
+    properties["base"] = json!({
+        "type": "string", "minLength": 1, "maxLength": 255,
+        "description": "Only a pull request into this base branch, with branch"
+    });
+    properties
+}
+
 pub fn all() -> Vec<ToolSpec> {
-    let mut unwatch = target_properties("unwatched");
+    let mut unwatch = watch_properties(
+        "Head branch in repo: removes this session's watches of it (every base unless base is given), or the watch of its single open pull request",
+    );
     unwatch["all"] = json!({"type": "boolean", "description": "Stop every watch of this session"});
     let mut specs = vec![
         spec(
             WATCH,
             "Watch a GitHub pull request for this session. New comments, reviews, failed checks, \
              merge conflicts and the merge or close arrive in this session as a new message, \
-             polled every few minutes. Name the PR with pr_url, with repo and number, or with \
-             repo and branch. Calling again renews the watch for another three days. Returns \
-             the failures and conflicts that already exist.",
-            json!({"type": "object", "properties": target_properties("watched"), "additionalProperties": false}),
+             polled every few minutes; the watch stops by itself once the pull request is \
+             merged or closed. Name the PR with pr_url, with repo and number, or with repo and \
+             branch. A branch with no open pull request yet is watched until one is opened \
+             (status waiting_for_pr), then its pull request is watched. Calling again renews \
+             the watch for another three days. Returns the failures and conflicts that \
+             already exist.",
+            json!({"type": "object", "properties": watch_properties(
+                "Head branch in repo; its open pull request is watched, or the first one opened from it"
+            ), "additionalProperties": false}),
             (true, false),
             ToolProgressKind::Other,
         ),
         spec(
             UNWATCH,
-            "Stop watching a pull request (pr_url, repo and number, or repo and branch for its \
-             open pull request) or, with all=true, every pull request this session watches.",
+            "Stop watching a pull request (pr_url, repo and number, or repo and branch with the \
+             same head_owner and base it was watched with) or, with all=true, every pull \
+             request this session watches.",
             json!({"type": "object", "properties": unwatch, "additionalProperties": false}),
             (true, false),
             ToolProgressKind::Delete,
         ),
         spec(
             LIST,
-            "List the pull requests this session watches, with when each expires and its last error.",
+            "List the pull requests and branches this session watches, with each one's status \
+             (watching, or waiting_for_pr for a branch with no pull request yet), when it \
+             expires and its last error.",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
             (true, true),
             ToolProgressKind::Read,
@@ -222,5 +252,17 @@ mod tests {
     fn unknown_arguments_are_rejected() {
         let error = serde_json::from_value::<WatchArgs>(json!({"url": "x"})).unwrap_err();
         assert!(error.to_string().contains("unknown field"), "{error}");
+    }
+
+    /// Branch watches change only the three watch tools; every other tool's spec is
+    /// pinned as it was before them.
+    #[test]
+    fn the_other_tools_keep_their_specs() {
+        let others: Vec<ToolSpec> = all()
+            .into_iter()
+            .filter(|spec| ![WATCH, UNWATCH, LIST].contains(&spec.name.as_str()))
+            .collect();
+        let pinned: Value = serde_json::from_str(include_str!("specs/other_tools.json")).unwrap();
+        assert_eq!(serde_json::to_value(others).unwrap(), pinned);
     }
 }

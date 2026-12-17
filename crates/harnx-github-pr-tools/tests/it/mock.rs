@@ -124,7 +124,8 @@ pub struct World {
     pub mints: usize,
     /// Sent as `x-ratelimit-remaining` (with a reset an hour out) on every response.
     pub rate_remaining: Option<u64>,
-    /// Open pull requests by `head` filter (`owner:branch`), for branch lookups.
+    /// Open pull requests by `head` filter (`owner:branch`), for branch lookups. A
+    /// lookup with `base` gets only those whose `base.ref` matches.
     pub open_by_head: HashMap<String, Vec<Value>>,
     /// The login `GET /user` returns; unset answers 403 like an App installation token.
     pub login: Option<String>,
@@ -342,13 +343,35 @@ fn serve(world: &mut World, hit: &Hit) -> Response {
                 return reply(StatusCode::NOT_FOUND, &[], "{}");
             };
             match rest {
+                [] => conditional(
+                    hit,
+                    &json!({ "full_name": name, "name": repo, "owner": { "login": owner } }),
+                    &[],
+                ),
                 ["installation"] => match installation {
                     Some(id) => conditional(hit, &json!({ "id": id }), &[]),
                     None => reply(StatusCode::NOT_FOUND, &[], "{}"),
                 },
                 ["pulls"] => {
                     let head = query_value(hit, "head").unwrap_or_default();
-                    let open = world.open_by_head.get(&head).cloned().unwrap_or_default();
+                    let base = query_value(hit, "base");
+                    // Pulls without a state are open; a closed one only shows up when the
+                    // caller asks for more than open pulls.
+                    let state = query_value(hit, "state").unwrap_or_else(|| "open".into());
+                    let open = world
+                        .open_by_head
+                        .get(&head)
+                        .into_iter()
+                        .flatten()
+                        .filter(|pull| {
+                            state == "all" || pull["state"].as_str().unwrap_or("open") == state
+                        })
+                        .filter(|pull| {
+                            base.as_deref()
+                                .is_none_or(|base| pull["base"]["ref"].as_str() == Some(base))
+                        })
+                        .cloned()
+                        .collect();
                     conditional(hit, &Value::Array(open), &[])
                 }
                 ["pulls", "7"] if wants_diff(hit) => match &pr.diff {

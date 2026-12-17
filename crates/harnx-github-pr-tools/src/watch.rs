@@ -21,7 +21,8 @@ pub use diff::{
 };
 pub use event::Event;
 pub use github::{
-    watch_client_options, FetchOutcome, Fetcher, Snapshot, Tick, LIST_BODY_CAP_BYTES,
+    head_filter, watch_client_options, FetchOutcome, Fetched, Fetcher, LookupOutcome, OpenPull,
+    RepoName, Snapshot, Tick, LIST_BODY_CAP_BYTES,
 };
-pub use message::{render, Batch};
+pub use message::{render, several_open, Batch};
 pub use ratelimit::{ignoring_low_remaining_pauses, RateLimitPolicy, DEFAULT_MIN_REMAINING};

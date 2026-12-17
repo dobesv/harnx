@@ -4,7 +4,11 @@
 //! due ones, diffs the pull request against the stored cursors and delivers
 //! the new events to the session. One record per (session, pull request)
 //! lives in the `harnx_pr_watches` KV bucket under
-//! `w.<storage_key>.<hex16(sha256("owner/repo#number"))>`. The dot-separated
+//! `w.<storage_key>.<hex16(sha256("owner/repo#number"))>`. A watch registered
+//! by branch is keyed by its [`BranchTarget`] instead ([`branch_watch_key`])
+//! and may wait there for a pull request; binding it later rewrites the same
+//! key, so every reader rereads and deletes a watch by its own
+//! [`PrWatch::key`]. The dot-separated
 //! key lets a subject filter list one session's watches (`w.<storage_key>.*`)
 //! without matching a storage key that merely starts with the same characters.
 //!
@@ -28,7 +32,8 @@ mod store;
 mod tests;
 
 pub use record::{
-    watch_key, PendingBatch, PrWatch, StoredPrWatch, WriteError, MAX_RECORD_BYTES, RECORD_VERSION,
+    branch_watch_key, watch_key, Binding, BranchTarget, PendingBatch, PrWatch, StoredPrWatch,
+    WriteError, MAX_RECORD_BYTES, RECORD_VERSION,
 };
 pub use registration::{Registered, Registration, RegistrationKind};
 pub use store::{PrWatches, PR_WATCHES_BUCKET};

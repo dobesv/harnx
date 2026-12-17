@@ -197,10 +197,11 @@ async fn closure_with_a_failing_list_ends_with_the_incomplete_notice() {
         pr_url: &snapshot.pull.html_url,
         events: &result.events,
         incomplete: result.incomplete,
+        opened: None,
     });
     assert!(text
         .contains("Some final activity could not be loaded; see https://github.com/o/r/pull/7."));
-    assert!(text.ends_with("o/r#7 was merged; this watch has ended."));
+    assert!(text.ends_with("o/r#7 was merged. This watch has stopped. Register a new watch if you push this branch again for a new pull request."));
 }
 
 /// A list that fails the same way on every retry (another 4xx, a body that doesn't
