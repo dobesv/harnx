@@ -433,7 +433,7 @@ dependencies = [
  "nkeys 0.4.5",
  "pin-project",
  "portable-atomic",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "ring",
  "rustls-native-certs",
@@ -4478,7 +4478,7 @@ dependencies = [
  "path-absolutize",
  "pretty_assertions",
  "process-wrap",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ratatui",
  "ratatui-textarea",
  "ratatui_widget_scrolling",
@@ -4732,7 +4732,7 @@ dependencies = [
  "log",
  "parking_lot 0.13.0",
  "path-absolutize",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "reqwest-eventsource",
  "serde",
@@ -5142,7 +5142,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "parking_lot 0.13.0",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "rmcp",
  "schemars 1.2.3",
@@ -5601,7 +5601,7 @@ dependencies = [
  "path-absolutize",
  "percent-encoding",
  "pretty_assertions",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rcgen",
  "reqwest",
  "reqwest-eventsource",
@@ -5712,7 +5712,7 @@ dependencies = [
  "multer",
  "parking_lot 0.13.0",
  "percent-encoding",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "serde",
  "serde_json",
@@ -5941,7 +5941,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "pretty_assertions",
  "pulldown-cmark",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ratatui",
  "ratatui-textarea",
  "ratatui_widget_scrolling",
@@ -6082,7 +6082,7 @@ dependencies = [
  "num-traits",
  "num_cpus",
  "parking_lot 0.12.5",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rayon",
  "serde",
 ]
@@ -6200,7 +6200,7 @@ dependencies = [
  "hyper-tungstenite",
  "hyper-util",
  "moka",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rcgen",
  "thiserror 2.0.21",
  "time",
@@ -7500,7 +7500,7 @@ dependencies = [
  "metrics",
  "ordered-float 5.5.0",
  "quanta",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xoshiro",
  "rapidhash",
  "sketches-ddsketch",
@@ -7765,7 +7765,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.2.17",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "zeroize",
 ]
 
@@ -9321,9 +9321,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -9790,7 +9790,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "process-wrap",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "rmcp-macros",
  "schemars 1.2.3",
@@ -11121,7 +11121,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -11497,7 +11497,7 @@ dependencies = [
  "futures-sink",
  "http",
  "httparse",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sha1_smol",
  "simdutf8",
  "tokio",
@@ -11912,7 +11912,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
