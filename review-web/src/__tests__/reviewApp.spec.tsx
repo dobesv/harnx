@@ -4147,4 +4147,239 @@ describe('Review App UX & contract invariants', () => {
     expect(await screen.findByText('Stale submit rev 6')).toBeInTheDocument();
     expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
   });
+
+  it('retains visible submit rejection notice when a newer SSE read invalidates active Confirm while preserving reverse-order protection and fresh submit recovery', async () => {
+    const aliceComment: ReviewDoc['comments'][number] = {
+      id: '2'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Existing comment',
+      anchor: {
+        snapshot: {
+          repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+          source: 'github',
+          base_sha: baseSha,
+          head_sha: headSha,
+          merge_base_sha: mergeBaseSha,
+          worktree: null,
+        },
+        file: {
+          status: 'M',
+          old_path: 'edit.txt',
+          new_path: 'edit.txt',
+          old_id: '1'.repeat(40),
+          new_id: '2'.repeat(40),
+          old_mode: '100644',
+          new_mode: '100644',
+          additions: 1,
+          deletions: 1,
+          binary: false,
+          large: false,
+        },
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+
+    const gen2 = 'f'.repeat(32);
+    const makeReviewWithGen = (rev: number, gen: string, ready = false): ReviewVersion => {
+      const base = makeReview(rev, [aliceComment]);
+      return {
+        ...base,
+        review: {
+          ...base.review,
+          generation: gen,
+          reviewers: ready
+            ? {
+                '7': {
+                  author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                  selected: [{ id: aliceComment.id, content_version: 1 }],
+                },
+              }
+            : {},
+        },
+      };
+    };
+
+    const rev1 = makeReviewWithGen(1, generation);
+    const rev2 = makeReviewWithGen(2, generation);
+    const rev3 = makeReviewWithGen(3, generation);
+    const rev4 = makeReviewWithGen(4, generation, true);
+    const rev5 = makeReviewWithGen(5, generation, true);
+    const gen2Rev1 = makeReviewWithGen(1, gen2, false);
+
+    let currentReview = rev1;
+    let conflictGetResponse = rev2;
+    let viewedGetCount = 0;
+    const submitPayloads: Array<{ generation: string; expected_revision: number }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-sse-notice-test',
+            expires_at: '2030-01-01T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(rev1));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: aliceComment.anchor.file!,
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          return jsonResponse({
+            revision: 0,
+            viewed: { generation: currentReview.review.generation, github_user_id: 7, files: {} },
+            review: currentReview,
+          } satisfies ViewedVersion);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          return jsonResponse(conflictGetResponse);
+        }
+        if (url.includes('/submit') && method === 'POST') {
+          const body = JSON.parse(String(init?.body)) as {
+            generation: string;
+            expected_revision: number;
+          };
+          submitPayloads.push({
+            generation: body.generation,
+            expected_revision: body.expected_revision,
+          });
+          if (
+            body.generation === generation &&
+            (body.expected_revision === 1 || body.expected_revision === 4)
+          ) {
+            return jsonResponse(
+              { error: 'review_conflict', message: `Stale submit rev ${body.expected_revision}` },
+              409,
+            );
+          }
+          return jsonResponse(makeReviewWithGen(body.expected_revision + 1, body.generation, true));
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('Existing comment');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+
+    // 1. Submit at rev 1 -> 409 -> conflict GET applies rev 2 and shows Confirm
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    expect(
+      await screen.findByText(/Submit conflict detected \(revision 1 → 2\)/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Confirm Submit feedback \(1\)/i })).toBeEnabled();
+
+    // 2. Reverse-order protection: SSE invalidate resolves with older rev 1 -> ignored, Confirm stays
+    currentReview = rev1;
+    const viewedBeforeReverse = viewedGetCount;
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'review',
+        generation,
+        review_revision: 1,
+      });
+    });
+    await waitFor(() => expect(viewedGetCount).toBe(viewedBeforeReverse + 1));
+    expect(screen.getByText(/Submit conflict detected \(revision 1 → 2\)/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Confirm Submit feedback \(1\)/i })).toBeEnabled();
+
+    // 3. Forward SSE invalidate applies rev 3 -> stale Confirm disappears, rejection notice remains
+    currentReview = rev3;
+    const viewedBeforeForward = viewedGetCount;
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'review',
+        generation,
+        review_revision: 3,
+      });
+    });
+    await waitFor(() => expect(viewedGetCount).toBe(viewedBeforeForward + 1));
+    await waitFor(() => {
+      expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('button', { name: /Confirm Submit feedback/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Stale submit rev 1 Review updated again (revision 2 → 3); review the current state and submit again.',
+      ),
+    ).toBeInTheDocument();
+
+    // 4. Fresh Submit at rev 3 succeeds and clears the retained rejection notice
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Ready \(1 selected\)/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Stale submit rev 1/i)).not.toBeInTheDocument();
+
+    // 5. Generation change via SSE after rev 4 -> 5 conflict clears Confirm and retains notice
+    conflictGetResponse = rev5;
+    currentReview = rev4;
+    await user.click(screen.getByRole('button', { name: /Already ready \(1\)/i }));
+    expect(
+      await screen.findByText(/Submit conflict detected \(revision 4 → 5\)/i),
+    ).toBeInTheDocument();
+
+    currentReview = gen2Rev1;
+    const viewedBeforeGen2 = viewedGetCount;
+    await act(async () => {
+      MockEventSource.instances[MockEventSource.instances.length - 1].emit('invalidate', {
+        reason: 'review',
+        generation: gen2,
+        review_revision: 1,
+      });
+    });
+    await waitFor(() => expect(viewedGetCount).toBe(viewedBeforeGen2 + 1));
+    await waitFor(() => {
+      expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('button', { name: /Confirm Submit feedback/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Stale submit rev 4 Review generation changed (revision 5 → 1); review the current state and submit again.',
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Ready \(1 selected\)/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Stale submit rev 4/i)).not.toBeInTheDocument();
+    expect(submitPayloads).toEqual([
+      { generation, expected_revision: 1 },
+      { generation, expected_revision: 3 },
+      { generation, expected_revision: 4 },
+      { generation: gen2, expected_revision: 1 },
+    ]);
+  });
 });

@@ -8,6 +8,7 @@ import type {
   InvalidateEvent,
   LineSelection,
   PlanCreatePayload,
+  PlanUnsettledPhase,
   ReviewComment,
   ReviewTarget,
   ReviewVersion,
@@ -41,6 +42,7 @@ import {
   buildViewedFilePayload,
   classifyComment,
   fileKey,
+  formatStaleSubmitConflictNotice,
   isOwnComment,
   isSameReviewTarget,
   makeCompareScopeKey,
@@ -257,6 +259,12 @@ export function App() {
   const [submitBusy, setSubmitBusy] = useState(false);
   const [submitError, setSubmitError] = useState<FormErrorState | null>(null);
   const [submitConflict, setSubmitConflict] = useState<SubmitConflictState | null>(null);
+  const submitConflictRef = useRef<SubmitConflictState | null>(null);
+
+  const setActiveSubmitConflict = useCallback((next: SubmitConflictState | null) => {
+    submitConflictRef.current = next;
+    setSubmitConflict(next);
+  }, []);
 
   const client = useMemo(() => (config ? new ReviewApiClient(config) : null), [config]);
   const clientRef = useRef<ReviewApiClient | null>(null);
@@ -467,13 +475,19 @@ export function App() {
       key: string,
       body: string,
       draftsGeneration: number,
-      planPayload?: PlanCreatePayload,
+      planPayloads?: PlanCreatePayload[],
+      planPhase?: PlanUnsettledPhase,
     ) => {
       if (draftsGeneration !== draftsGenerationRef.current) return;
       const others = (unsettledKeysRef.current[scope]?.[draftKey] ?? []).filter(
         (a) => a.key !== key && a.body !== body,
       );
-      const nextAttempt: UnsettledAttempt = planPayload ? { key, body, planPayload } : { key, body };
+      const nextAttempt: UnsettledAttempt =
+        planPayloads && planPayloads.length > 0
+          ? planPhase
+            ? { key, body, planPayloads, planPhase }
+            : { key, body, planPayloads }
+          : { key, body };
       setUnsettledAttempts(scope, draftKey, [...others, nextAttempt].slice(-UNSETTLED_PER_DRAFT));
     },
     [setUnsettledAttempts],
@@ -488,6 +502,7 @@ export function App() {
     setFileLoading({});
     setFileErrors({});
     setSelectedSubmitIds(new Set());
+    submitConflictRef.current = null;
     setSubmitConflict(null);
     setSubmitError(null);
     setSubmitBusy(false);
@@ -796,17 +811,20 @@ export function App() {
       reviewRevisionRef.current = nextReview.revision;
       reviewCommentsRef.current = nextReview.review.comments;
       setReviewVersion(nextReview);
-      setSubmitConflict((prev) =>
-        prev && (prev.generation !== nextGen || prev.refreshedRevision !== nextReview.revision)
-          ? null
-          : prev,
-      );
+      const prevConflict = submitConflictRef.current;
+      if (
+        prevConflict &&
+        (prevConflict.generation !== nextGen || prevConflict.refreshedRevision !== nextReview.revision)
+      ) {
+        setActiveSubmitConflict(null);
+        setSubmitError(formatStaleSubmitConflictNotice(prevConflict, nextGen, nextReview.revision));
+      }
       if (options?.syncSelection !== false) {
         syncSelectionForNewReview(nextReview, actorId);
       }
       return true;
     },
-    [syncSelectionForNewReview],
+    [setActiveSubmitConflict, syncSelectionForNewReview],
   );
 
   const applyViewedState = useCallback(
@@ -2182,7 +2200,7 @@ export function App() {
           }
         }
         if (reviewIsCurrent()) {
-          setSubmitConflict(null);
+          setActiveSubmitConflict(null);
         }
         // Never clear a cooldown that started while this write was in flight.
         clearRateLimitCooldownSince(capturedCooldownSeq);
@@ -2237,6 +2255,7 @@ export function App() {
       clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
+      setActiveSubmitConflict,
       refetchShownReview,
     ],
   );
@@ -2377,7 +2396,7 @@ export function App() {
             return { ...prev, [capturedScope]: nextBucket };
           });
         }
-        setSubmitConflict(null);
+        setActiveSubmitConflict(null);
         clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -2417,6 +2436,7 @@ export function App() {
       clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
+      setActiveSubmitConflict,
       refetchReviewAndViewed,
     ],
   );
@@ -2536,7 +2556,7 @@ export function App() {
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
         applyReviewState(nextReview, capturedActorId);
-        setSubmitConflict(null);
+        setActiveSubmitConflict(null);
         clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -2574,6 +2594,7 @@ export function App() {
       clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
+      setActiveSubmitConflict,
       refetchReviewAndViewed,
     ],
   );
@@ -2857,7 +2878,20 @@ export function App() {
         (reviewVersion.review.generation !== confirmConflict.generation ||
           reviewVersion.revision !== confirmConflict.revision)
       ) {
-        setSubmitConflict(null);
+        const prevConflict = submitConflictRef.current;
+        setActiveSubmitConflict(null);
+        setSubmitError(
+          prevConflict
+            ? formatStaleSubmitConflictNotice(
+                prevConflict,
+                reviewVersion.review.generation,
+                reviewVersion.revision,
+              )
+            : {
+                code: 'submit_conflict_stale',
+                message: `Submit confirmation for revision ${confirmConflict.revision} is stale (current revision ${reviewVersion.revision}); review the current state and submit again.`,
+              },
+        );
         return;
       }
       const capturedEpoch = contextEpochRef.current;
@@ -2887,8 +2921,9 @@ export function App() {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (!isSameReviewTarget(nextReview.review.target, capturedTarget)) return;
 
+        setActiveSubmitConflict(null);
+        setSubmitError(null);
         applyReviewState(nextReview, capturedActorId);
-        setSubmitConflict(null);
         clearRateLimitCooldownSince(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
@@ -2900,6 +2935,7 @@ export function App() {
             const fresh = await client.getReview(capturedTarget, epochSignal);
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             if (!isSameReviewTarget(fresh.review.target, capturedTarget)) return;
+            setActiveSubmitConflict(null);
             const applied = applyReviewState(fresh, capturedActorId, { syncSelection: false });
             const resolvedGen = applied ? fresh.review.generation : reviewGenRef.current;
             const resolvedRev = applied ? fresh.revision : reviewRevisionRef.current;
@@ -2908,21 +2944,22 @@ export function App() {
               resolvedRev !== null &&
               resolvedRev !== expectedRevision
             ) {
-              setSubmitConflict({
+              setActiveSubmitConflict({
                 generation: resolvedGen,
                 staleRevision: expectedRevision,
                 refreshedRevision: resolvedRev,
                 message: formatted.message,
               });
+              setSubmitError(null);
             } else {
-              setSubmitConflict(null);
+              setActiveSubmitConflict(null);
               setSubmitError(formatted);
             }
           } catch (innerError) {
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             const innerFormatted = handleApiFailure(innerError, 'read');
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
-            setSubmitConflict(null);
+            setActiveSubmitConflict(null);
             setSubmitError(innerFormatted);
           }
         } else {
@@ -2944,6 +2981,7 @@ export function App() {
       clearRateLimitCooldownSince,
       handleApiFailure,
       applyReviewState,
+      setActiveSubmitConflict,
     ],
   );
 
@@ -3681,7 +3719,7 @@ export function App() {
                 submitBusy={submitBusy}
                 submitError={submitError}
                 submitConflict={submitConflict}
-                onDismissConflict={() => setSubmitConflict(null)}
+                onDismissConflict={() => setActiveSubmitConflict(null)}
                 rateLimitActive={rateLimitActive}
               />
             )}
