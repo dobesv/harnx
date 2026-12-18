@@ -131,8 +131,9 @@ pub(super) fn plan_prompt(
     let (reviewers, comments) = submitted_feedback(committed);
     let generation = &committed.review.generation;
     let mut head = format!(
-        "Plan review submitted for {plan_url}\n{}\n\nplan_url: {plan_url}\ngeneration: {generation}\n",
-        committed.review.url
+        "Plan review submitted for {plan_url}\n{}\n\nplan_url: {plan_url}\ngeneration: {generation}\nrevision: {}\n{}",
+        committed.review.url, committed.revision,
+        crate::reviews::feedback::retrieval_notice(&committed.review.target, committed)
     );
     let approvers: Vec<String> = reviewers
         .iter()

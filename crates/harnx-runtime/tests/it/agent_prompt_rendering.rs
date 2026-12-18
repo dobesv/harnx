@@ -1194,16 +1194,22 @@ fn delivery_tool_declarations() -> Vec<ToolDeclaration> {
 
 /// Tools the worker-hosted `harnx-review` server (pantheon's `reviews` tool
 /// server) registers.
-const REVIEWS_SERVER_TOOLS: [&str; 4] = [
+const REVIEWS_SERVER_TOOLS: [&str; 5] = [
     "reviews_link",
     "reviews_link_plan",
+    "reviews_feedback",
     "reviews_reply",
     "reviews_resolve",
 ];
 
 /// The server tools Atlas and Sisyphus use for pushed-head reviews. Only the
 /// planner (Daedalus) also gets `reviews_link_plan`.
-const PUSHED_HEAD_REVIEWS_TOOLS: [&str; 3] = ["reviews_link", "reviews_reply", "reviews_resolve"];
+const PUSHED_HEAD_REVIEWS_TOOLS: [&str; 4] = [
+    "reviews_link",
+    "reviews_feedback",
+    "reviews_reply",
+    "reviews_resolve",
+];
 
 fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDeclaration> {
     names

@@ -295,3 +295,17 @@ export interface PlanReviewView {
   attachments: AttachmentView[];
   stale_comments: Record<string, StaleComment>;
 }
+
+export interface PlanCreatePayload {
+  generation: string;
+  body: string;
+  item_url: string;
+  revision?: number;
+  lines?: PlanLines;
+}
+
+export interface UnsettledAttempt {
+  key: string;
+  body: string;
+  planPayload?: PlanCreatePayload;
+}

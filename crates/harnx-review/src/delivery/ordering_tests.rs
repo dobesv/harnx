@@ -2,18 +2,24 @@
 
 //! Delivery ordering through [`Delivery::deliver`], with the sessions faked: an older
 //! revision that reaches admission after a newer one is dropped, deliveries to one review go
-//! out one at a time, and a delivery that reached no session doesn't block an older one.
+//! out one at a time, a delivery that reached no session doesn't block an older one, and a
+//! task still reading plan items keeps its review's record through fence pruning.
 
-use super::{admission_id, outbox::Outbox, plan::plan_admission_id, Delivery};
+use super::{admission_id, fence::PRUNE_AT, outbox::Outbox, plan::plan_admission_id, Delivery};
 use crate::{
     error::Result,
     model::ReviewTarget,
+    plan_source::{
+        AttachmentBytes, AttachmentInfo, ItemContent, PlanContent, PlanItemKind, PlanSource,
+        PlanSourceError, PlanUrl,
+    },
     reviews::{
         model::{test_support::doc, ReviewVersion},
         registrations::{Registration, Route},
     },
 };
 use async_trait::async_trait;
+use harnx_core::cid_url::CidUrl;
 use harnx_session_delivery::{DeliveryOutcome, DeliveryTarget};
 use std::{
     sync::{
@@ -182,4 +188,114 @@ async fn deliveries_to_one_review_go_out_one_at_a_time() {
     gate.add_permits(1);
     second.await.unwrap();
     assert_eq!(fake.sent(), vec![plan_id(6), plan_id(7)]);
+}
+
+/// A plan store whose item reads announce themselves on `entered` and then wait for a permit.
+struct SlowItems {
+    gate: Semaphore,
+    entered: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl PlanSource for SlowItems {
+    async fn load(&self, _: &PlanUrl) -> std::result::Result<PlanContent, PlanSourceError> {
+        unreachable!()
+    }
+    async fn linked_attachment(
+        &self,
+        _: &PlanUrl,
+        _: &CidUrl,
+    ) -> std::result::Result<Option<AttachmentInfo>, PlanSourceError> {
+        unreachable!()
+    }
+    async fn item(&self, url: &CidUrl) -> std::result::Result<ItemContent, PlanSourceError> {
+        self.entered.send(()).unwrap();
+        self.gate.acquire().await.unwrap().forget();
+        Ok(ItemContent {
+            url: url.to_string(),
+            kind: PlanItemKind::Task,
+            title: String::new(),
+            content: String::new(),
+            revision: 3,
+        })
+    }
+    async fn attachment(
+        &self,
+        _: &CidUrl,
+        _: u64,
+    ) -> std::result::Result<AttachmentBytes, PlanSourceError> {
+        unreachable!()
+    }
+}
+
+/// A plan review at `revision` with one submitted comment on a task revision, so delivering
+/// it reads that task first.
+fn plan_with_comment(revision: u64) -> ReviewVersion {
+    let mut version = plan(revision);
+    let author = serde_json::json!({"kind": "github", "github_user_id": 5, "login": "alice"});
+    version.review.comments.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "c0",
+            "author": author,
+            "content_version": 1,
+            "version": 2,
+            "body": "Clarify.",
+            "anchor": {
+                "plan": {"item_url": format!("{PLAN}/tasks/t1"), "revision": 3},
+                "url": "http://localhost/plans/p#c0",
+            },
+            "replies": [],
+            "completed": false,
+            "created_at": "2026-12-11T00:00:00Z",
+            "updated_at": "2026-12-11T00:00:00Z",
+        }))
+        .unwrap(),
+    );
+    version.review.reviewers.insert(
+        5,
+        serde_json::from_value(serde_json::json!({
+            "author": author,
+            "selected": [{"id": "c0", "content_version": 1}],
+        }))
+        .unwrap(),
+    );
+    version
+}
+
+#[tokio::test]
+async fn a_task_reading_plan_items_keeps_its_review_through_pruning() {
+    let fake = Fake::new();
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let items = Arc::new(SlowItems {
+        gate: Semaphore::new(0),
+        entered: entered_tx,
+    });
+    let delivery = Arc::new(Delivery::with_outbox(
+        Box::new(Arc::clone(&fake)),
+        "http://localhost/".parse().unwrap(),
+        Some(Arc::clone(&items) as Arc<dyn PlanSource>),
+    ));
+
+    // Revision 6 is still reading its task when revision 7 goes out, and then enough other
+    // reviews are delivered that the fence prunes every target no task holds.
+    let older = tokio::spawn({
+        let delivery = Arc::clone(&delivery);
+        async move { delivery.deliver(plan_with_comment(6)).await }
+    });
+    entered.recv().await.unwrap();
+    delivery.deliver(plan(7)).await;
+    for n in 0..PRUNE_AT {
+        let mut other = commit(1);
+        other.review.target = ReviewTarget::Commit {
+            repo_id: 42,
+            head_sha: format!("{n:040}"),
+        };
+        delivery.deliver(other).await;
+    }
+    items.gate.add_permits(1);
+    older.await.unwrap();
+
+    let sent = fake.sent();
+    assert!(sent.contains(&plan_id(7)));
+    assert!(!sent.contains(&plan_id(6)), "revision 6 went out after 7");
 }

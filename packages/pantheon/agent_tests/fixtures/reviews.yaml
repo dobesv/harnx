@@ -10,3 +10,6 @@
 - name: reviews_resolve
   description: Resolve a review comment.
   parameters: {type: object}
+- name: reviews_feedback
+  description: Read complete submitted feedback with revision-pinned pagination.
+  parameters: {type: object}

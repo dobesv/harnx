@@ -255,7 +255,8 @@ and tool selection.
 `tool_servers/reviews.yaml` runs `harnx-review --local-mode` as the `reviews` tool server.
 Atlas and Sisyphus open a review page for a pushed commit with `reviews_link`; a submitted
 review arrives in the session as a new message, and they answer it with `reviews_reply` and
-`reviews_resolve`. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's
+`reviews_resolve`. Use `reviews_feedback` to retrieve complete submitted feedback, including
+large reviews that need revision-pinned pages. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's
 environment. See [Deploying harnx-review](../../docs/deployment/review.md#local-mode-single-user-tool-server).
 
 ## Plan publishing

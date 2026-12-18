@@ -14,9 +14,15 @@ import {
 import type { FormErrorState } from './CommentThread.tsx';
 
 export interface SubmitConflictState {
+  generation: string;
   staleRevision: number;
   refreshedRevision: number;
   message: string;
+}
+
+export interface SubmitConflictConfirm {
+  generation: string;
+  revision: number;
 }
 
 interface SubmitBarProps {
@@ -27,7 +33,7 @@ interface SubmitBarProps {
   selectedIds: Set<string>;
   onSelectAllMine: () => void;
   onClearSelection: () => void;
-  onSubmit: (confirmConflictRevision?: number) => Promise<void>;
+  onSubmit: (confirmConflict?: SubmitConflictConfirm) => Promise<void>;
   submitBusy: boolean;
   submitError: FormErrorState | null;
   submitConflict: SubmitConflictState | null;
@@ -58,6 +64,12 @@ export function SubmitBar({
   const selected = normalizeSelection(review.comments, actor, selectedIds);
   const readiness = getAuthorReadiness(review, actor, selectedIds);
   const allReviewers = Object.values(review.reviewers);
+  const activeSubmitConflict =
+    submitConflict &&
+    review.generation === submitConflict.generation &&
+    reviewRevision === submitConflict.refreshedRevision
+      ? submitConflict
+      : null;
 
   const buttonLabel =
     target?.kind === 'plan'
@@ -123,7 +135,7 @@ export function SubmitBar({
             </div>
           )}
 
-          {!submitConflict && (
+          {!activeSubmitConflict && (
             <button
               type="button"
               className="rv-btn rv-btn-primary"
@@ -161,18 +173,23 @@ export function SubmitBar({
         </div>
       )}
 
-      {submitConflict && (
+      {activeSubmitConflict && (
         <div className="rv-conflict-banner" role="alert">
           <div className="rv-conflict-text">
-            <strong>Submit conflict detected (revision {submitConflict.staleRevision} → {submitConflict.refreshedRevision}).</strong>{' '}
-            <span>{submitConflict.message} Your local selection was preserved — review the refreshed state and reconfirm to submit.</span>
+            <strong>Submit conflict detected (revision {activeSubmitConflict.staleRevision} → {activeSubmitConflict.refreshedRevision}).</strong>{' '}
+            <span>{activeSubmitConflict.message} Your local selection was preserved — review the refreshed state and reconfirm to submit.</span>
           </div>
           <div className="rv-conflict-actions">
             <button
               type="button"
               className="rv-btn rv-btn-primary rv-btn-sm"
               disabled={submitBusy || reviewRevision === null || rateLimitActive}
-              onClick={() => void onSubmit(submitConflict.refreshedRevision)}
+              onClick={() =>
+                void onSubmit({
+                  generation: activeSubmitConflict.generation,
+                  revision: activeSubmitConflict.refreshedRevision,
+                })
+              }
             >
               {submitBusy ? 'Confirming...' : `Confirm ${buttonLabel}`}
             </button>

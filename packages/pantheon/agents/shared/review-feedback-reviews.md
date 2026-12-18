@@ -8,3 +8,13 @@ its comments, reply with `reviews_reply` and pass the `version` it returns to
 `reviews_resolve`, then fix, push a new commit, link the new head and end the turn.
 A submitted plan review names a `plan_url` instead of a repo and head; pass that `plan_url`
 to `reviews_reply` and `reviews_resolve` in place of `repo_id` and `head_sha`.
+
+Read complete submitted feedback with `reviews_feedback` using `repo_id`, `head_sha` and
+`generation` from the message (or `plan_url` for plans). Use its `revision` and
+`byte_offset: 0` to pin a delivered revision. Small results contain `comments` and
+`reviewers`; large results have `format: submitted_review_json`. Concatenate `text` over
+pages, keeping the same target, generation, revision and optional comment_id and passing
+`next_byte_offset` as `byte_offset` until null, then parse JSON. On `feedback_changed`,
+discard collected pages and restart without revision or byte_offset. Never treat an
+incomplete page as an empty approval. Review URLs are for sharing with the user, not for
+agent feedback retrieval.

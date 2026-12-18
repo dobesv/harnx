@@ -55,6 +55,7 @@ use_tools:
 - reviews_link_plan
 - reviews_reply
 - reviews_resolve
+- reviews_feedback
 - pytheas_session_prompt
 - pytheas_session_send
 - pytheas_session_wait

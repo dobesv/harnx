@@ -26,6 +26,7 @@ use_tools:
 - reviews_link
 - reviews_reply
 - reviews_resolve
+- reviews_feedback
 - github_pr_watch_pull_request
 - github_pr_unwatch_pull_request
 - github_pr_list_pull_request_watches

@@ -617,7 +617,7 @@ async fn worker_activates_shipped_pantheon_agent() -> Result<()> {
 /// render time. The `reviews_*` tools come from a worker-hosted tool server,
 /// so this drives the real worker: it must start pantheon's `reviews` server
 /// on activation and have its tools registered before the first prompt
-/// renders, or the agent would be told to use the bash review tools instead.
+/// renders, or the review workflow would be missing from its prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> Result<()> {
     require_nextest();
@@ -660,7 +660,12 @@ async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> R
             .unwrap()
             .clone()
             .context("worker must have built a system message for the turn")?;
-        for tool in ["reviews_link", "reviews_reply", "reviews_resolve"] {
+        for tool in [
+            "reviews_link",
+            "reviews_feedback",
+            "reviews_reply",
+            "reviews_resolve",
+        ] {
             assert!(
                 tools.iter().any(|name| name == tool),
                 "{agent}: {tool} must be among the tools the prompt renders with; got {tools:?}"
@@ -686,7 +691,12 @@ async fn worker_renders_reviews_workflow_when_review_server_is_configured() -> R
         .unwrap()
         .clone()
         .context("worker must have built a system message for the Daedalus turn")?;
-    for tool in ["reviews_link_plan", "reviews_reply", "reviews_resolve"] {
+    for tool in [
+        "reviews_link_plan",
+        "reviews_reply",
+        "reviews_resolve",
+        "reviews_feedback",
+    ] {
         assert!(
             tools.iter().any(|name| name == tool),
             "pantheon/daedalus: {tool} must be among the tools the prompt renders with; got {tools:?}"

@@ -56,6 +56,13 @@ class MockEventSource {
     this.listeners.set(type, existing);
   }
 
+  emit(type: string, data: unknown): void {
+    const event = new MessageEvent(type, { data: JSON.stringify(data) });
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+
   close(): void {
     // no-op
   }
@@ -2278,5 +2285,208 @@ describe('503 preparing retry and UI waiting state (T4)', () => {
     await settleFakeTimersUntil(
       () => within(cardA).queryByTestId('mock-pierre-diff') !== null,
     );
+  });
+
+  it('integrates compare/create/submit 503 preparing with unsettled-key retry and stale-GET-after-SSE Submit confirmation', async () => {
+    const file = makeFile('src/combined.ts');
+    const rev1 = makeReview(headSha);
+    const comparison = makeComparison(rev1, [file]);
+    const createdComment: ReviewVersion['review']['comments'][number] = {
+      id: '1'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Combined integration note',
+      anchor: {
+        snapshot: comparison.snapshot,
+        file,
+        quote: null,
+        url: rev1.review.url,
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+    const rev2 = {
+      ...makeReview(headSha, [createdComment]),
+      revision: 2,
+    };
+    const rev3Stale = {
+      ...makeReview(headSha, [createdComment]),
+      revision: 3,
+    };
+    const rev4Sse = {
+      ...makeReview(headSha, [createdComment]),
+      revision: 4,
+    };
+
+    let currentReview: ReviewVersion = rev1;
+    let compareCalls = 0;
+    let viewedCalls = 0;
+    const commentKeys: string[] = [];
+    const submitPayloads: Array<{
+      generation: string;
+      expected_revision: number;
+      selected: Array<{ id: string; content_version: number }>;
+    }> = [];
+    let submitCalls = 0;
+    let resolveConflictGet: ((res: Response) => void) | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/review/api/config')) return jsonResponse(configBody);
+        if (url.endsWith('/review/api/auth/session')) return jsonResponse(sessionBody);
+        if (url.includes('/review/api/compare')) {
+          compareCalls += 1;
+          if (compareCalls === 1) {
+            return preparingResponse(2);
+          }
+          return jsonResponse(comparison);
+        }
+        if (url.includes('/viewed')) {
+          viewedCalls += 1;
+          return jsonResponse({
+            revision: 1,
+            viewed: { generation, github_user_id: 7, files: {} },
+            review: currentReview,
+          });
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse(makeFileContent(file, 'export const ok = true;\n'));
+        }
+        if (url.includes('/comments') && method === 'POST') {
+          const key = new Headers(init?.headers).get('Idempotency-Key') ?? '';
+          commentKeys.push(key);
+          if (commentKeys.length === 1) {
+            return preparingResponse(2);
+          }
+          currentReview = rev2;
+          return jsonResponse(rev2);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          return await new Promise<Response>((resolve) => {
+            resolveConflictGet = resolve;
+          });
+        }
+        if (url.includes('/submit') && method === 'POST') {
+          submitCalls += 1;
+          const body = JSON.parse(String(init?.body)) as {
+            generation: string;
+            expected_revision: number;
+            selected: Array<{ id: string; content_version: number }>;
+          };
+          submitPayloads.push(body);
+          if (submitCalls === 1) {
+            return preparingResponse(2);
+          }
+          if (submitCalls === 2) {
+            return jsonResponse({ error: 'review_conflict', message: 'Stale submit rev 2' }, 409);
+          }
+          currentReview = {
+            ...rev4Sse,
+            revision: 5,
+            review: {
+              ...rev4Sse.review,
+              reviewers: {
+                '7': {
+                  author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                  selected: [{ id: createdComment.id, content_version: 1 }],
+                },
+              },
+            },
+          };
+          return jsonResponse(currentReview);
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    render(<App />);
+
+    // 1. Compare hits 503 preparing -> shows cloning banner -> succeeds on retry
+    await settleFakeTimersUntil(
+      () =>
+        screen.queryByText(
+          "Cloning repository. Large repositories can take a few minutes; this page will update when it's ready.",
+        ) !== null,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    await settleFakeTimersUntil(() => screen.queryByTestId('mock-pierre-diff') !== null);
+    await settleFakeTimersUntil(() => MockEventSource.instances.length === 1);
+
+    // 2. Create comment hits 503 preparing -> keeps draft + unsettled key -> manual retry reuses key
+    fireEvent.click(screen.getByRole('button', { name: /Comment on file/i }));
+    fireEvent.change(screen.getByPlaceholderText('Write feedback...'), {
+      target: { value: 'Combined integration note' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+    await settleFakeTimersUntil(
+      () => screen.queryByText('Repository is updating; try again in a moment') !== null,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save comment' }));
+    await settleFakeTimersUntil(
+      () => screen.queryByRole('button', { name: /Submit feedback \(1\)/i }) !== null,
+    );
+    expect(screen.getByText('Combined integration note')).toBeInTheDocument();
+    expect(commentKeys).toHaveLength(2);
+    expect(commentKeys[1]).toBe(commentKeys[0]);
+
+    // 3. Submit hits 503 preparing -> surfaces retryable message without auto-replay
+    fireEvent.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await settleFakeTimersUntil(
+      () => screen.queryByText('Repository is updating; try again in a moment') !== null,
+    );
+    expect(submitCalls).toBe(1);
+
+    // 4. Retry Submit -> 409 -> SSE advances to rev 4 -> stale conflict GET rev 3 resolves ->
+    // UI offers confirmation against actual applied rev 4 (not hidden rev 3)
+    fireEvent.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await settleFakeTimersUntil(() => resolveConflictGet !== null);
+
+    const viewedBeforeSse = viewedCalls;
+    currentReview = rev4Sse;
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'review',
+        generation,
+        review_revision: 4,
+      });
+      await Promise.resolve();
+    });
+    await settleFakeTimersUntil(() => viewedCalls === viewedBeforeSse + 1);
+
+    await act(async () => {
+      resolveConflictGet!(jsonResponse(rev3Stale));
+      await Promise.resolve();
+    });
+    await settleFakeTimersUntil(
+      () => screen.queryByText(/Submit conflict detected \(revision 2 → 4\)/i) !== null,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Submit feedback \(1\)/i }));
+    await settleFakeTimersUntil(() => screen.queryByText(/Ready \(1 selected\)/i) !== null);
+    expect(submitPayloads).toEqual([
+      {
+        generation,
+        expected_revision: 2,
+        selected: [{ id: createdComment.id, content_version: 1 }],
+      },
+      {
+        generation,
+        expected_revision: 2,
+        selected: [{ id: createdComment.id, content_version: 1 }],
+      },
+      {
+        generation,
+        expected_revision: 4,
+        selected: [{ id: createdComment.id, content_version: 1 }],
+      },
+    ]);
   });
 });

@@ -31,7 +31,7 @@ use crate::{
     Service,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
     routing::{get, patch, post, put},
@@ -83,6 +83,7 @@ impl PlanReviewState {
         let prefix = self.service.cache.config().prefix().to_owned();
         let routes = Router::new()
             .route("/api/plans/{plan}", get(view::read))
+            .route("/api/plans/{plan}/feedback", get(feedback))
             .route("/api/plans/{plan}/attachment", get(view::attachment))
             .route("/api/plans/{plan}/comments", post(create::create))
             .route(
@@ -132,6 +133,24 @@ async fn linked(store: &ReviewStore, plan: &str) -> Result<(PlanUrl, ReviewTarge
     };
     let review = store.read(&target).await?.ok_or(NOT_LINKED)?;
     Ok((plan, target, review))
+}
+
+/// Submitted-only local reader. Uses the same host/origin gate as the plan read routes;
+/// hosted routers never mount it.
+async fn feedback(
+    State(api): State<PlanReviewState>,
+    Path(plan): Path<String>,
+    Query(query): Query<crate::reviews::feedback::FeedbackQuery>,
+) -> Result<Response> {
+    api.access.actor()?;
+    let (_, target, stored) = linked(&api.store, &plan).await?;
+    let result = crate::reviews::feedback::read_feedback(
+        &target,
+        Some(&stored),
+        serde_json::Value::Null,
+        &query,
+    )?;
+    crate::reviews::projection::machine_json(&result, "")
 }
 
 /// [`linked`] for a route naming one comment: a malformed comment id is a 400, like the

@@ -295,7 +295,7 @@ only affects entries created after it is set.
 | `harnx_review_browser_sessions` | 7 d TTL, 32 KiB/record, 64 MiB bucket | Absolute lifetime (not extended by refresh); 60 s refresh lease, 15 s OAuth timeout. |
 | `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment, 300 ready reviewers, 16 KiB body/quote. |
 | `harnx_review_viewed` | Matches `--review-retention-seconds`, 128 KiB/record, 128 MiB bucket | History 1, limit markers; 2,000 file entries per user per generation. |
-| Machine JSON response | 64 KiB max | Exceeding returns `413 review_output_too_large` with URL; never truncated or turned into `ready: false`. |
+| Submitted feedback | 32 KiB serialized pages; legacy machine inline reads up to 64 KiB | Machine diff reads opt into pages with `byte_offset=0`; legacy reads over 64 KiB return `413 review_output_too_large`. Native/local plan reads page automatically. Complete feedback uses generation/revision pins; stale reads return `409 feedback_changed`. Other machine JSON keeps a 64 KiB defensive cap. |
 | Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 14 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
 | SSE streams (`.../events`) | `--review-stream-limit` (default 128/replica) | Exact-key header-only NATS watches (`docs` + user `viewed`), 1-slot queue, 15 s reconcile, `<=30 s` / expiry auth recheck, no `Last-Event-ID` replay. |
 
@@ -391,7 +391,8 @@ harnx-review --local-mode --addr 127.0.0.1:0
 ## Agent tools (`reviews` toolset)
 
 harnx-review can register a `reviews` toolset in the harnx tool registry, so agents call
-`reviews_link`, `reviews_link_plan`, `reviews_reply` and `reviews_resolve` like any other tool
+`reviews_link`, `reviews_link_plan`, `reviews_reply`, `reviews_resolve` and
+`reviews_feedback` like any other tool
 server's tools. Local mode always serves it; hosted replicas serve it only with `--harnx-tools`. Tools are
 registered under `HARNX_SERVER_SCOPE` (default `shared`).
 
@@ -412,6 +413,17 @@ registered under `HARNX_SERVER_SCOPE` (default `shared`).
   the comment resolved, or reopens it with `completed: false`. Both refuse heads the
   session didn't link and stale generations. For a plan review, pass `plan_url` in place
   of `repo_id` and `head_sha`; a call naming both or neither is rejected.
+- `reviews_feedback {repo_id?, head_sha?, plan_url?, generation, revision?, comment_id?, byte_offset?}`
+  reads complete submitted feedback for exactly one target (repo_id with head_sha, or plan_url).
+  Small results contain comments and reviewers; larger results return bounded JSON text pages.
+  Continue with the same target/generation/revision/comment_id and returned next_byte_offset;
+  concatenate text and parse JSON after the last page. Nonzero offsets require both pins.
+  No history is retained and `revision` is the review document's raw KV revision, so any KV
+  write (including another reviewer's private draft edits) invalidates the cursor with
+  `feedback_changed`: discard collected pages and restart without revision or byte_offset, and
+  re-link if the review expired. Native reads keep reply/resolve's link, incarnation and
+  repository checks.
+  Plans remain local-only.
 
 In local mode the tools act as the PAT's owner and answer `initializing`,
 `github_token_unavailable` or `github_identity_failed` like the HTTP routes. In hosted
@@ -428,7 +440,7 @@ Beyond the review buckets, the NATS user needs:
   `harnx_tool_registry` and `harnx_tool_invocations` (tool call journal) KV buckets, and
   room in the account's JetStream storage for them;
 - read access to `harnx_leases`, and to the `harnx_sessions` session metadata bucket
-  (`reviews_link`, `reviews_link_plan`, `reviews_reply` and `reviews_resolve` check the
+  (every `reviews` tool checks the
   calling session's record; the tools never create that bucket);
 - subscribe on `harnx.v1.<scope>.tools.<identity>.>` (tool requests, in queue group
   `<identity>`; `<identity>` is the token after `<scope>.` in the server's
@@ -469,8 +481,10 @@ instance's public base, as in browser responses), then lists every submitted com
 that revision (author, file and lines, quote, body, `comment_id` and `version`) with the
 `repo_id`, `head_sha` and `generation` the reply and resolve tools take. An empty
 selection arrives as `Review submitted with no comments (approved)`. Commit feedback over
-64 KiB is replaced by a note to open the URL; plan feedback is cut down instead (see
-[Plan review](#plan-review-local-mode-only)).
+64 KiB is replaced by a retrieval notice with exact `reviews_feedback` arguments, including
+immutable target, generation, committed review revision and byte_offset=0. Plan feedback keeps
+bounded previews plus the same retrieval information (see [Plan review](#plan-review-local-mode-only)).
+No agent needs the browser to retrieve feedback; URLs remain for human reviewers.
 
 The prompt goes in the way any harnx client sends one: it's appended to the session's log,
 then the session's worker is woken, on its own subject for local workers or on
@@ -495,12 +509,14 @@ range or a whole item of the stored Markdown (front matter included, so line 1 o
 `---`) and on a whole attachment, then Submit. Submit prompts every session that linked the
 plan for the current generation, delivered the same way as a commit review: the prompt names
 the `plan_url` and `generation`, and lists each comment with its item URL, revision, lines,
-quote, `comment_id` and `version`. The agent has no tool to read a plan review, so plan
-feedback over 64 KiB isn't replaced by a URL note. The room is shared between the comments
-instead: long quotes and bodies are cut short with a `[cut short: N more bytes in the review]`
+quote, `comment_id` and `version`. Plan feedback over 64 KiB isn't replaced by a URL note;
+the room is shared between the comments instead: long quotes and bodies are cut short with a `[cut short: N more bytes in the review]`
 marker, each comment gets at least 1 KiB, and comments that still don't fit (about 60 or
 more in one submit) are left out and counted as `... and N more`. The prompt then tells the
-agent to open the URL and read a cut comment there before acting on it. A comment records
+agent to retrieve complete feedback with `reviews_feedback` before acting, using the exact
+plan_url, generation, revision and byte_offset=0 arguments in the prompt. It returns only
+submitted feedback, with bounded pages for large results, under the same linked-session
+checks as `reviews_reply`. A comment records
 the item revision it was made on; if the
 item changed after that, the page and the prompt flag it, and the stored quote isn't
 re-anchored. If the plan store can't be read when the feedback goes out, the prompt says the
@@ -511,10 +527,10 @@ Limits and requirements:
 - **Local mode only.** Hosted mode answers `reviews_link_plan` with an error and serves no
   plan routes. Plan content comes straight from NATS, so reading a plan doesn't touch GitHub.
   Local mode starts without a token file, but it resolves the reviewer's GitHub identity from
-  `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`, `reviews_reply`,
-  `reviews_resolve`, `/api/auth/session` and every plan write route (comment, reply,
-  resolve, submit). Without a readable, valid token those answer 503
-  `github_token_unavailable` or `github_identity_failed`.
+  `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`, `reviews_feedback`,
+  `reviews_reply`, `reviews_resolve`, `/api/auth/session`, `GET /api/plans/{plan}/feedback`
+  and every plan write route (comment, reply, resolve, submit). Without a readable, valid
+  token those answer 503 `github_token_unavailable` or `github_identity_failed`.
 - **NATS access.** The NATS user needs read access to the `harnx_plans` KV bucket, plus the
   review buckets above, and read access to the `harnx_attachments` object store when plans
   link attachments. harnx-review opens these buckets and never creates them. A missing

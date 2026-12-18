@@ -50,6 +50,7 @@ impl Toolset for ReviewTools {
             "link_plan" => self.link_plan(caller, parse(invocation.args)?).await,
             "reply" => self.reply(&caller, parse(invocation.args)?).await,
             "resolve" => self.resolve(&caller, parse(invocation.args)?).await,
+            "feedback" => self.feedback(&caller, parse(invocation.args)?).await,
             other => {
                 return Err(ToolInvokeError::Recoverable(format!(
                     "unknown reviews tool: {other}"

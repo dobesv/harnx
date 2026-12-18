@@ -432,6 +432,13 @@ impl ReviewFixture {
         (comparison, saved, generation)
     }
 
+    pub async fn submitted_comment(&self, text: &str) -> (Value, Value, String) {
+        let (comparison, saved, generation) = self.saved_comment(text).await;
+        let selected = selection(saved["review"]["comments"].as_array().unwrap());
+        self.submit(&self.a, &self.alice, &saved, selected).await;
+        (comparison, saved, generation)
+    }
+
     /// Saves one comment and returns the review, the new thread's id and the generation.
     pub async fn saved_thread(&self, text: &str) -> (Value, String, String) {
         let (_, saved, generation) = self.saved_comment(text).await;

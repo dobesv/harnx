@@ -251,6 +251,9 @@ URL operation accepts `{repo: {owner, name}, base?, head}` and optional T1 pins/
 labels. It resolves name, checks the canonical immutable-id grant, and returns an encoded
 public URL under configured subpath. No raw code/diff data is returned. Local sources,
 WORKTREE targets and cross-repository comparisons aren't supported by machine operations.
+Feedback GET accepts `source=github` as equivalent to omitting `source`, including with
+pagination fields. Local sources, worktree selectors (`mapping`/`fingerprint`) and unknown
+query fields are rejected.
 
 ```typescript
 type SubmittedReview = {
@@ -274,10 +277,73 @@ for a keyed replay of a reply that already committed (see Machine operations).
 Success never returns a shared document containing other reviewers' unsubmitted text.
 Scopes are independent; reply-only keys don't implicitly acquire read scope.
 
-Machine JSON is capped at 64 KiB, independently of browser/storage limits. Oversized
-submitted state returns 413 `{error: 'review_output_too_large', message, url}`. It is never
-truncated, consumed, or converted into `ready: false`. Helpers must reject redirects,
-non-JSON/error responses and oversized output rather than reporting no feedback.
+### Feedback pagination
+
+GET `api/machine/reviews/{repo_id}/{head_sha}` and local-only GET
+`api/plans/{encoded_plan_url}/feedback` share the submitted-feedback reader with
+`reviews_feedback`. The plan route uses existing local
+host/origin checks and the local token owner's identity; hosted mode never mounts it.
+The machine diff route still requires `reviews:read` and repository access on every page.
+Native tools additionally require a current linked session, generation and session incarnation.
+Feedback reads use stored review state without preparing a Git cache, resolving moving refs
+or loading current plan items. A cold replica can serve pinned pages while its clone is still
+running; preparation failures don't become empty feedback or invalidate otherwise current pins.
+Native `reviews_link` registers the session before starting background preparation, so
+`reviews_feedback` is usable immediately, even before the review's code can be displayed.
+
+Query fields: `generation?`, `revision?` (positive KV revision), `comment_id?`,
+`byte_offset?` (nonnegative). An omitted offset returns the existing small diff shape above
+plus `revision`; a small plan result substitutes `plan_url` for `repo`/`head_sha`.
+`comment_id` restricts comments to one currently submitted thread; draft/unknown ids return
+404 `comment_not_submitted`. Reviewer selections remain in the result. Reads don't consume.
+
+Machine diff HTTP reads without `byte_offset` preserve the legacy full-result shape up to
+64 KiB, including results between 32 and 64 KiB. Larger results return HTTP 413
+`review_output_too_large` with the review URL, not a page an older client can't interpret.
+HTTP callers opt into bounded pages with `byte_offset=0`; arbitrary oversized
+or non-JSON transport responses are still errors. Native tools and local plan HTTP reads
+page automatically above 32 KiB. Explicit `byte_offset=0` requests this bounded envelope
+on every feedback route:
+
+```typescript
+type FeedbackPage = {
+  format: "submitted_review_json";
+  repo_id?: number; head_sha?: string; plan_url?: string;
+  generation: string | null; revision: number | null;
+  ready: boolean; review_exists: boolean;
+  comment_id: string | null;
+  byte_offset: number; next_byte_offset: number | null; total_bytes: number;
+  text: string;
+};
+```
+
+Concatenate `text` in order and parse JSON only after `next_byte_offset` is null.
+The combined JSON has the small-result shape, with complete bodies, quotes, replies and
+reviewer selections. `ready` on a page describes the entire submitted projection, not an
+approval: a partial page must never be interpreted as an empty comment list.
+All variable metadata lives inside the pageable JSON. Each serialized envelope (including
+escaped text) is at most 32 KiB, Unicode boundaries are preserved, and even one oversized
+thread can be retrieved. `byte_offset`/`total_bytes` count UTF-8 bytes in the combined text.
+
+Continue with the **same target, generation, revision and comment_id**, passing returned
+`next_byte_offset` as `byte_offset`. Nonzero offsets without generation and revision are
+400 `invalid_request`. Generation/revision mismatch returns 409 `feedback_changed`
+with no feedback text: discard collected pages and restart without revision or byte_offset.
+Expired diff HTTP reads with pins also return `feedback_changed`; native tools and local plan
+HTTP reads can instead reject an expired or replaced link before reading feedback. Re-link
+an expired review and use its new generation; never combine pages across these errors.
+No history is retained, and `revision` is the review document's raw KV revision rather than
+a submitted-only version: any KV write to the document—including another reviewer's private
+draft create/edit/delete, idempotency-key updates, replies, completion and submissions—
+advances `revision` and triggers `feedback_changed`, even when submitted feedback did not
+change. Pages serialize stored anchor URLs and plan-item revisions, not rebased URLs or
+current item lookups, so a review revision is byte-identical across replicas. Re-read a plan
+item to check whether its quote is stale. Offsets beyond the end or inside a UTF-8 character
+are rejected.
+
+Other machine JSON retains the 64 KiB defensive cap; malformed/oversized upstream responses
+remain errors, never false no-feedback. Callers must treat non-JSON/error responses as errors.
+
 
 ## Plan reviews (local mode only)
 
@@ -304,6 +370,7 @@ anything else is 400.
 | Method | Path | Body | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/plans/{plan}` | | Plan review view, below |
+| GET | `/api/plans/{plan}/feedback` | | Submitted feedback (or `FeedbackPage`), see [Feedback pagination](#feedback-pagination) |
 | GET | `/api/plans/{plan}/attachment?url=<cid:media URL>` | | Attachment preview bytes |
 | POST | `/api/plans/{plan}/comments` | `CreatePlanComment` | Optional `Idempotency-Key` |
 | PATCH | `/api/plans/{plan}/comments/{comment_id}` | `{generation, content_version, body}` | Same as commit reviews |
@@ -319,7 +386,10 @@ are unchanged. POST `/comments` also returns `comment_id`, the id of the comment
 so the client can select it without diffing the comment list. A replay with the same
 `Idempotency-Key` returns the same id; it is `null` only when replaying a create recorded
 before the field existed. A comment on the index, a task or a note of a plan whose index can
-no longer be read is refused with 404 `plan_not_found`.
+no longer be read is refused with 404 `plan_not_found`. Submitted feedback reads
+(`GET /api/plans/{plan}/feedback` and `reviews_feedback`) read only the retained review
+document without consulting `harnx_plans`, so submitted feedback and stored quotes stay
+readable during the review's retention window even if the plan is deleted.
 
 Read view:
 

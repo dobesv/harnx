@@ -4,15 +4,31 @@ use super::{ReviewApi, ReviewRoute};
 use crate::{
     auth::{machine::MachineScope, RepoAccess},
     error::{Error, Result},
-    model::{CompareRequest, Repository},
+    model::{CompareRequest, Repository, ReviewTarget},
     reviews::{
+        feedback::{read_machine_feedback, FeedbackQuery},
         idempotency::{self, Idempotency},
         model::{AddReply, ReviewAuthor, SetCompleted},
         projection::machine_json,
     },
 };
-use axum::{extract::State, http::HeaderMap, response::Response, Json};
-use serde::Serialize;
+use axum::{
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    response::Response,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MachineFeedbackQuery {
+    source: Option<crate::model::Source>,
+    generation: Option<String>,
+    revision: Option<u64>,
+    comment_id: Option<String>,
+    byte_offset: Option<usize>,
+}
 
 pub(super) async fn url(
     State(api): State<ReviewApi>,
@@ -60,15 +76,31 @@ pub(super) async fn url(
 }
 pub(super) async fn read(
     State(api): State<ReviewApi>,
-    route: ReviewRoute,
+    Path((repo_id, head_sha)): Path<(u64, String)>,
     headers: HeaderMap,
+    Query(query): Query<MachineFeedbackQuery>,
 ) -> Result<Response> {
-    let (repo, head) = super::super::validation::pushed_parts(&route.target)?;
+    if query
+        .source
+        .is_some_and(|source| source != crate::model::Source::Github)
+    {
+        return Err(Error::invalid(
+            "machine feedback supports pushed GitHub comparisons only",
+        ));
+    }
+    let query = FeedbackQuery {
+        generation: query.generation,
+        revision: query.revision,
+        comment_id: query.comment_id,
+        byte_offset: query.byte_offset,
+    };
+    let target = ReviewTarget::Commit { repo_id, head_sha };
+    let (repo, head) = super::super::validation::pushed_parts(&target)?;
     let (_, repository) = api
         .auth
         .machine_repository_id(&headers, repo, Some(head), MachineScope::Read)
         .await?;
-    submitted_response(&api, &route, repository).await
+    submitted_response(&api, &target, repository, &query).await
 }
 pub(super) async fn reply(
     State(api): State<ReviewApi>,
@@ -118,10 +150,11 @@ pub(super) async fn complete(
 }
 async fn submitted_response(
     api: &ReviewApi,
-    route: &ReviewRoute,
+    target: &ReviewTarget,
     repository: Repository,
+    query: &FeedbackQuery,
 ) -> Result<Response> {
-    let (_, head) = super::super::validation::target_parts(&route.target)?;
+    let (_, head) = super::super::validation::target_parts(target)?;
     let mut url = api.service.cache.config().public_base.clone();
     url.path_segments_mut()
         .map_err(|_| Error::internal())?
@@ -134,9 +167,14 @@ async fn submitted_response(
         ]);
     url.query_pairs_mut()
         .append_pair("repo_id", &repository.id.to_string());
-    let result = api
-        .store
-        .submitted(&route.target, repository, url.into())
-        .await?;
-    machine_json(&result, &result.url)
+    let stored = api.store.read(target).await?;
+    let fallback =
+        super::super::projection::submitted_projection(None, repository, head, url.into());
+    let result = read_machine_feedback(
+        target,
+        stored.as_ref(),
+        serde_json::to_value(fallback).map_err(|_| Error::internal())?,
+        query,
+    )?;
+    machine_json(&result, result["url"].as_str().unwrap_or_default())
 }
