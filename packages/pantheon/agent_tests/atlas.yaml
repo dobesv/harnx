@@ -1,0 +1,19 @@
+agent: atlas
+cases:
+  - name: sandbox connection available
+    tool_inventory: fixtures/sandbox.yaml
+    expect:
+      tools_include: [sandbox_connect]
+      prompt_contains: ["## Sandbox environment workflow"]
+      prompt_excludes: ["## Default Repository"]
+  - name: local environment
+    expect:
+      tools_exclude: [sandbox_connect]
+      prompt_contains: ["## Default Repository"]
+      prompt_excludes: ["## Sandbox environment workflow"]
+  - name: review a pushed revision
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include: [reviews_link]
+      tools_exclude: [reviews_link_plan]
+      prompt_excludes: ["## Plan Review Feedback"]

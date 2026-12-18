@@ -1,0 +1,13 @@
+agent: pytheas
+cases:
+  - name: sandbox connection available
+    tool_inventory: fixtures/sandbox.yaml
+    expect:
+      tools_include: [sandbox_connect]
+      prompt_contains: ["## Sandbox environment workflow"]
+      prompt_excludes: ["## Local environment Workflow"]
+  - name: local environment
+    expect:
+      tools_exclude: [sandbox_connect]
+      prompt_contains: ["## Local environment Workflow"]
+      prompt_excludes: ["## Sandbox environment workflow"]

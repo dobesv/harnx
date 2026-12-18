@@ -7,6 +7,7 @@ use globset::GlobMatcher;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::settings::{compile_file_glob, AllowRule, CheckSettings};
+use super::Summary;
 
 /// How bad a finding is. Errors fail the run; warnings fail it only in strict
 /// mode.
@@ -37,6 +38,7 @@ pub enum Code {
     EmptyConfig,
     SilentDrop,
     AgentLoad,
+    AgentTest,
     ModelUnresolved,
     ModelNotInCatalog,
     AccessAgentUnmatched,
@@ -54,12 +56,13 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order the documentation lists them.
-    pub const ALL: [Code; 19] = [
+    pub const ALL: [Code; 20] = [
         Self::ParseError,
         Self::UnknownKey,
         Self::UnknownClientType,
         Self::SilentDrop,
         Self::AgentLoad,
+        Self::AgentTest,
         Self::ModelUnresolved,
         Self::AgentNotFound,
         Self::UnknownTool,
@@ -85,6 +88,7 @@ impl Code {
             Self::EmptyConfig => "empty-config",
             Self::SilentDrop => "silent-drop",
             Self::AgentLoad => "agent-load",
+            Self::AgentTest => "agent-test",
             Self::ModelUnresolved => "model-unresolved",
             Self::ModelNotInCatalog => "model-not-in-catalog",
             Self::AccessAgentUnmatched => "access-agent-unmatched",
@@ -111,6 +115,7 @@ impl Code {
             | Self::UnknownClientType
             | Self::SilentDrop
             | Self::AgentLoad
+            | Self::AgentTest
             | Self::ModelUnresolved
             | Self::UnknownTool
             | Self::AgentNotFound => Severity::Error,
@@ -221,19 +226,6 @@ fn serialize_file<S: Serializer>(file: &Option<PathBuf>, serializer: S) -> Resul
     file.as_deref().map(slash_path).serialize(serializer)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct Summary {
-    pub files_checked: usize,
-    pub errors: usize,
-    pub warnings: usize,
-    /// Findings an `allow` rule removed.
-    pub suppressed: usize,
-    /// Tool references the check couldn't confirm or rule out.
-    pub tools_unverified: usize,
-    /// Tool references matched by `ignore_tools`.
-    pub tools_ignored: usize,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub findings: Vec<Finding>,
@@ -306,36 +298,6 @@ impl Report {
 struct JsonReport<'a> {
     findings: &'a [Finding],
     summary: &'a Summary,
-}
-
-impl Summary {
-    fn render_text(&self) -> String {
-        let mut parts = vec![
-            counted(self.files_checked, "file checked", "files checked"),
-            counted(self.errors, "error", "errors"),
-            counted(self.warnings, "warning", "warnings"),
-        ];
-        if self.suppressed > 0 {
-            parts.push(format!("{} suppressed", self.suppressed));
-        }
-        parts.push(counted(
-            self.tools_unverified,
-            "tool reference unverified",
-            "tool references unverified",
-        ));
-        if self.tools_ignored > 0 {
-            parts.push(counted(
-                self.tools_ignored,
-                "tool reference ignored",
-                "tool references ignored",
-            ));
-        }
-        parts.join(", ")
-    }
-}
-
-fn counted(count: usize, singular: &str, plural: &str) -> String {
-    format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
 /// An `allow` rule with its file glob compiled. `*` stops at `/`, so

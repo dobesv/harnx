@@ -1,0 +1,24 @@
+agent: clio
+cases:
+  - name: publish plans from complete records
+    tool_inventory: fixtures/plans.yaml
+    expect:
+      tools_include:
+        - plans_get_plan
+        - plans_get_task
+        - plans_get_note
+        - plans_list_tasks
+        - plans_list_notes
+        - bash_publish_plan
+        - stage_plan_visual
+      prompt_contains:
+        - plans_get_plan
+        - plans_get_task
+        - plans_get_note
+        - |-
+          List bodies
+          are first-line previews, not full records
+        - 'on_overflow: "error"'
+        - "instead of publishing incomplete content"
+        - "plan_url:"
+        - "head_sha:"

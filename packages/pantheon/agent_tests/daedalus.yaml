@@ -1,0 +1,32 @@
+agent: daedalus
+cases:
+  - name: plan review server available
+    tool_inventory: fixtures/reviews.yaml
+    expect:
+      tools_include:
+        - reviews_link_plan
+        - reviews_reply
+        - reviews_resolve
+      tools_exclude:
+        - reviews_link
+      prompt_contains:
+        - "## Plan Review Feedback"
+        - "`reviews_link_plan`"
+        - "never blocks handoff"
+      prompt_excludes:
+        - "{{"
+        - "{%"
+  - name: plan review server absent
+    expect:
+      tools_exclude:
+        - reviews_link
+        - reviews_link_plan
+        - reviews_reply
+        - reviews_resolve
+      prompt_excludes:
+        - "## Plan Review Feedback"
+        - "reviews_link_plan"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
+        - "{{"
+        - "{%"

@@ -103,6 +103,7 @@ and `--allow` can match on it:
 | `unknown-client-type` | error | A client's `type:` names no provider. |
 | `silent-drop` | error | harnx would drop something at runtime: all of a package's clients because one file is bad, or a client whose package patch fails. |
 | `agent-load` | error | An agent doesn't load the way a session loads it: its package patch fails, a `variables[].path` file is missing, a `patches` filter doesn't compile, middleware or hooks don't bind, or the prompt doesn't render. |
+| `agent-test` | error | A package agent test case could not run or an assertion failed. |
 | `model-unresolved` | error | A `model` or `model_fallbacks` entry names a client that isn't configured, or the configured client can't resolve it. With `--package`, a model on a top-level client (`/openai:gpt-x`) that the package doesn't configure is a warning instead, since the config that installs the package provides that client. |
 | `agent-not-found` | error | `compaction_agent` or `title_agent` names no agent, so harnx falls back to its default prompt. |
 | `unknown-tool` | error | A tool name no built-in, script tool, sub-agent, handoff or listed tool server provides. Also a `toolsets:` member written as a pattern, since members are matched by exact name, and a control tool (`bash`, `switch_agent`, `ask_user` or a handoff) in `bash_tools`, middleware `tools:` or script tools' `tools:`, which scripts can't call. |
@@ -117,6 +118,71 @@ and `--allow` can match on it:
 | `models-override-version` | warning | `models-override.yaml` is for another harnx version, so harnx ignores it. |
 | `env-line-invalid` | warning | A `.env` line isn't `KEY=value`, so harnx skips it. |
 | `empty-config` | warning | The directory holds nothing to check. |
+
+### Offline package agent tests
+
+Run a package's agent cases from a checkout with an installed `harnx` binary.
+Editing a case, fixture or prompt requires no Rust build.
+
+```sh
+harnx validate --package ./my-package --tools skip
+```
+
+In `--package` mode, validation treats each `.yaml` file directly under
+`agent_tests/` as a suite for one agent in that package. Use its filename
+stem as `agent` (`helper` for `agents/helper.md`). Each case can supply string
+`variables` that override the agent's defaults and an optional
+`tool_inventory` path relative to `agent_tests/`. Use a subdirectory like
+`fixtures/` for tool inventories.
+
+```yaml
+agent: helper
+cases:
+  - name: read tool available
+    variables:
+      audience: researcher
+    tool_inventory: fixtures/local-tools.yaml
+    expect:
+      role: assistant
+      compaction_agent: compact
+      model_chain: ["my-package/client:primary", "my-package/client:fallback"]
+      tools_include: [docs_read]
+      tools_exclude: [bash_exec]
+      prompt_contains: ["Use the documentation"]
+      prompt_excludes: ["Ask for the documentation"]
+```
+
+The inventory is a YAML list of declarations in the agent's tool namespace.
+Use the model-facing name the worker advertises (`docs_read` for a
+same-package tool, `other__docs_read` for one from package `other`).
+
+```yaml
+- name: docs_read
+  description: Read documentation.
+  parameters: {type: object}
+```
+
+An omitted inventory supplies no external tool declarations. Configured
+script tools and generated built-in and handoff tools still go through
+runtime selection. Neither the case nor its inventory executes any tool.
+With `--tools skip`, the rest of validation also leaves tool servers stopped.
+
+Every expectation is optional. `role` compares the exact loaded role.
+`compaction_agent` compares the name in the loaded spec, and `null` checks
+that the spec has no compactor. `model_chain` compares the primary model
+followed by all fallbacks in order, using model IDs after package-relative
+client names are resolved. Use `[]` to assert an empty chain. Tool checks
+compare exact selected names. Prompt checks look for literal, case-sensitive
+substrings and treat LF and CRLF line endings alike.
+
+The text and JSON summaries include the number of cases. Each failing
+assertion produces an `agent-test` error naming the suite file, case,
+agent, and assertion. Use the same inventory across agents to check that a
+tool advertised by a worker only reaches agents that grant it. Pantheon's
+[Daedalus](../../packages/pantheon/agent_tests/daedalus.yaml) and
+[Atlas](../../packages/pantheon/agent_tests/atlas.yaml) cases use the same
+review inventory to check different grants for plan and pushed-revision
+review.
 
 ### Tool names
 
