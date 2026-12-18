@@ -1,0 +1,3 @@
+- name: github_pr_list_pull_request_comments
+  description: List comments and reviews.
+  parameters: {type: object}

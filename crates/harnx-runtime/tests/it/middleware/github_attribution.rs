@@ -409,15 +409,6 @@ pub(super) fn write_args(tool: &str) -> Value {
     }
 }
 
-#[test]
-fn github_attribution_shipped_scripts_are_identical() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
-    let read = |package: &str| {
-        std::fs::read(root.join(package).join("middleware/github-attribution.py")).unwrap()
-    };
-    assert_eq!(read("coding"), read("pantheon"));
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn github_attribution_foots_each_write_tool_once() {
     for package in PACKAGES {

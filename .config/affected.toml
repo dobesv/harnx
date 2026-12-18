@@ -120,9 +120,8 @@ test = ["harnx-mcp-server"]
 on-affected = ["harnx-plans-tools"]
 test = ["harnx-runtime", "harnx-mcp-bridge"]
 
-# The shipped agent packages: harnx-runtime embeds their bash tool-server
-# config and activates their agents; harnx-bash-tools runs their tool templates
-# and scripts.
+# Runtime integration tests load shipped agents and run their middleware.
+# harnx-bash-tools runs package tool templates and scripts.
 [[test-path]]
 globs = ["packages/**"]
 test = ["harnx-runtime", "harnx-bash-tools"]

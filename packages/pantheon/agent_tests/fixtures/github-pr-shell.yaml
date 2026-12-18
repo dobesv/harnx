@@ -1,0 +1,12 @@
+- name: bash_exec
+  description: Run a command.
+  parameters: {type: object}
+- name: bash_gh_issue_comment
+  description: Comment on an issue.
+  parameters: {type: object}
+- name: bash_gh_pr_comment
+  description: Comment on a PR.
+  parameters: {type: object}
+- name: bash_gh_pr_reply
+  description: Reply to an inline comment.
+  parameters: {type: object}

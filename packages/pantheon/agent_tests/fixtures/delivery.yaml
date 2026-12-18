@@ -1,0 +1,18 @@
+- name: github_pr_watch_pull_request
+  description: Watch a branch for PR updates.
+  parameters: {type: object}
+- name: github_pr_unwatch_pull_request
+  description: Stop a watch.
+  parameters: {type: object}
+- name: github_pr_list_pull_request_watches
+  description: List active watches.
+  parameters: {type: object}
+- name: clio_session_send
+  description: Delegate delivery to Clio.
+  parameters: {type: object}
+- name: bash_publish_plan
+  description: Publish a plan.
+  parameters: {type: object}
+- name: plans_add_plan
+  description: Create a plan.
+  parameters: {type: object}

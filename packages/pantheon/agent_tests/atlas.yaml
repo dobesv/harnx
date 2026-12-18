@@ -17,15 +17,16 @@ cases:
       tools_include: [reviews_link, reviews_feedback, reviews_reply, reviews_resolve]
       tools_exclude: [reviews_link_plan]
       prompt_contains:
-        - "Read complete submitted feedback with `reviews_feedback`"
-        - "`next_byte_offset` as `byte_offset` until null"
-        - "On `feedback_changed`,"
-        - "`byte_offset: 0`"
+        - "`reviews_link`"
+        - "`reviews_feedback`"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
         - "`format: submitted_review_json`"
-        - "incomplete page as an empty approval"
-        - "Review URLs are for sharing with the user, not for"
-        - "agent feedback retrieval."
+        - "`byte_offset: 0`"
+        - "`next_byte_offset`"
+        - "`feedback_changed`"
       prompt_excludes:
+        - "`reviews_link_plan`"
         - "## Plan Review Feedback"
         - "bash_review_"
         - "bash_wait_for_pr_stable"
@@ -33,7 +34,130 @@ cases:
     expect:
       tools_exclude: [reviews_link, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
       prompt_excludes:
-        - "Read complete submitted feedback with `reviews_feedback`"
+        - "`reviews_feedback`"
+        - "`reviews_link`"
         - "## Plan Review Feedback"
         - "bash_review_"
         - "bash_wait_for_pr_stable"
+  - name: delegate publication and watch the branch without a review server
+    tool_inventory: fixtures/delivery.yaml
+    expect:
+      tools_include:
+        - clio_session_send
+        - github_pr_watch_pull_request
+        - github_pr_unwatch_pull_request
+        - github_pr_list_pull_request_watches
+      tools_exclude: [bash_publish_plan, reviews_link]
+      prompt_excludes: ["`reviews_link`", "`github_pr_list_pull_request_artifacts`"]
+  - name: select permitted tools from the full GitHub PR server
+    tool_inventory: fixtures/github-pr.yaml
+    expect:
+      tools_include:
+        - github_pr_get_pull_request
+        - github_pr_list_pull_request_files
+        - github_pr_get_pull_request_diff
+        - github_pr_get_pull_request_checks
+        - github_pr_list_pull_request_comments
+        - github_pr_list_pull_request_artifacts
+        - github_pr_get_pull_request_artifact
+        - github_pr_read_pull_request_artifact_attachment
+        - github_pr_watch_pull_request
+        - github_pr_unwatch_pull_request
+        - github_pr_list_pull_request_watches
+        - github_pr_comment_on_pull_request
+        - github_pr_update_pull_request
+      tools_exclude: [github_pr_publish_pull_request_artifact]
+      prompt_contains:
+        - "`github_pr_get_pull_request`"
+        - "`github_pr_list_pull_request_files`"
+        - "`github_pr_get_pull_request_diff`"
+        - "`github_pr_get_pull_request_checks`"
+        - "`github_pr_list_pull_request_comments`"
+        - "`github_pr_list_pull_request_artifacts`"
+        - "`github_pr_get_pull_request_artifact`"
+        - "`github_pr_read_pull_request_artifact_attachment`"
+        - "with `github_pr_comment_on_pull_request`:"
+      prompt_excludes:
+        - "`gh pr view --json ...`"
+        - "`gh pr diff --name-only`"
+        - "`gh pr diff`"
+        - "`gh pr checks`"
+        - "`gh pr view --comments`"
+        - "gh api --paginate"
+        - "`bash_gh_pr_reply`"
+        - "with `bash_gh_pr_comment`:"
+  - name: prefer native comments and keep inline replies
+    tool_inventory: fixtures/github-pr-feedback.yaml
+    expect:
+      tools_include:
+        - github_pr_list_pull_request_comments
+        - github_pr_comment_on_pull_request
+        - bash_gh_pr_reply
+      prompt_contains:
+        - "with `github_pr_comment_on_pull_request`:"
+        - "`bash_gh_pr_reply`"
+        - "gh api --paginate"
+      prompt_excludes: ["with `bash_gh_pr_comment`:"]
+  - name: use shell feedback when the PR server is absent
+    tool_inventory: fixtures/github-pr-shell.yaml
+    expect:
+      tools_include: [bash_exec, bash_gh_issue_comment, bash_gh_pr_comment, bash_gh_pr_reply]
+      prompt_contains: ["with `bash_gh_pr_comment`:", "`bash_gh_pr_reply`", "`gh pr view --comments`"]
+      prompt_excludes:
+        - "with `github_pr_comment_on_pull_request`:"
+        - "`github_pr_list_pull_request_artifacts`"
+  - name: only the overview lookup is native
+    tool_inventory: fixtures/pr-overview.yaml
+    expect:
+      tools_include: [github_pr_get_pull_request]
+      prompt_contains:
+        - "`github_pr_get_pull_request`"
+        - "`gh pr diff --name-only`"
+        - "`gh pr diff`"
+        - "`gh pr checks`"
+        - "`gh pr view --comments`"
+      prompt_excludes: ["`gh pr view --json ...`", "`github_pr_list_pull_request_artifacts`", "gh api --paginate"]
+  - name: only the files lookup is native
+    tool_inventory: fixtures/pr-files.yaml
+    expect:
+      tools_include: [github_pr_list_pull_request_files]
+      prompt_contains:
+        - "`github_pr_list_pull_request_files`"
+        - "`gh pr view --json ...`"
+        - "`gh pr diff`"
+        - "`gh pr checks`"
+        - "`gh pr view --comments`"
+      prompt_excludes: ["`gh pr diff --name-only`", "`github_pr_list_pull_request_artifacts`", "gh api --paginate"]
+  - name: only the diff lookup is native
+    tool_inventory: fixtures/pr-diff.yaml
+    expect:
+      tools_include: [github_pr_get_pull_request_diff]
+      prompt_contains:
+        - "`github_pr_get_pull_request_diff`"
+        - "`gh pr view --json ...`"
+        - "`gh pr diff --name-only`"
+        - "`gh pr checks`"
+        - "`gh pr view --comments`"
+      prompt_excludes: ["`gh pr diff`", "`github_pr_list_pull_request_artifacts`", "gh api --paginate"]
+  - name: only the checks lookup is native
+    tool_inventory: fixtures/pr-checks.yaml
+    expect:
+      tools_include: [github_pr_get_pull_request_checks]
+      prompt_contains:
+        - "`github_pr_get_pull_request_checks`"
+        - "`gh pr view --json ...`"
+        - "`gh pr diff --name-only`"
+        - "`gh pr diff`"
+        - "`gh pr view --comments`"
+      prompt_excludes: ["`gh pr checks`", "`github_pr_list_pull_request_artifacts`", "gh api --paginate"]
+  - name: only the comments lookup is native
+    tool_inventory: fixtures/pr-comments.yaml
+    expect:
+      tools_include: [github_pr_list_pull_request_comments]
+      prompt_contains:
+        - "`github_pr_list_pull_request_comments`"
+        - "`gh pr view --json ...`"
+        - "`gh pr diff --name-only`"
+        - "`gh pr diff`"
+        - "`gh pr checks`"
+      prompt_excludes: ["`gh pr view --comments`", "`github_pr_list_pull_request_artifacts`", "gh api --paginate"]

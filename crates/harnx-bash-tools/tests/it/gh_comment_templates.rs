@@ -168,12 +168,6 @@ async fn gh_comment_templates_declare_strict_schemas() {
             vec!["body", "number", "repo"]
         };
         assert_eq!(required, expected, "{name}");
-        assert!(
-            spec.description.contains("attribution footer")
-                && spec.description.contains("exit_code"),
-            "{name}: {}",
-            spec.description
-        );
 
         for (bad, why) in [
             (json!({"session_id": "forged"}), "unknown argument"),

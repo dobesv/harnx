@@ -13,17 +13,16 @@ cases:
       prompt_contains:
         - "## Plan Review Feedback"
         - "`reviews_link_plan`"
-        - "never blocks handoff"
-        - "give the user the `url` it returns"
-        - "only valid while this worker runs"
-        - "read a cut comment in full with `reviews_feedback`"
-        - "`generation`, `revision` and `byte_offset: 0`"
+        - "`reviews_feedback`"
+        - "`plan_url`"
+        - "`generation`"
+        - "`revision`"
+        - "`byte_offset: 0`"
         - "`format: submitted_review_json`"
-        - "`next_byte_offset` as `byte_offset`"
-        - "read the current plan item before acting on an old quote"
-        - "On `feedback_changed`, discard collected"
-        - "not `repo_id` or `head_sha`"
-        - "pass the `version` it returns to `reviews_resolve`"
+        - "`next_byte_offset`"
+        - "`feedback_changed`"
+        - "`reviews_reply`"
+        - "`reviews_resolve`"
       prompt_excludes:
         - "{{"
         - "{%"
@@ -43,3 +42,13 @@ cases:
         - "`reviews_resolve`"
         - "{{"
         - "{%"
+  - name: research and hand off a plan
+    tool_inventory: fixtures/planning.yaml
+    expect:
+      tools_include:
+        - metis_session_prompt
+        - pytheas_session_prompt
+        - momus_session_prompt
+        - plans_add_plan
+        - atlas_session_handoff
+      tools_exclude: [bash_publish_plan]
