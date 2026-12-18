@@ -359,8 +359,14 @@ async fn test_apply_compaction_summary_skips_swapped_session() {
     swapped_session.id = "swapped-session".to_string();
     config.write().session = Some(swapped_session);
 
-    let applied =
-        Config::apply_compaction_summary(&config, &original_id, "summary".to_string(), keep_plan);
+    let applied = Config::apply_compaction_summary(
+        &config,
+        &original_id,
+        &session::CompactionFence::capture(&original_session),
+        "summary".to_string(),
+        keep_plan,
+    )
+    .unwrap();
 
     let guard = config.read();
     let active = guard.session.as_ref().unwrap();
@@ -449,7 +455,14 @@ fn titled_session_config() -> GlobalConfig {
 #[tokio::test]
 async fn test_apply_compaction_summary_marks_title_for_refresh() {
     let config = titled_session_config();
-    let id = config.read().session.as_ref().unwrap().id.clone();
+    let (id, fence) = {
+        let guard = config.read();
+        let session = guard.session.as_ref().unwrap();
+        (
+            session.id.clone(),
+            session::CompactionFence::capture(session),
+        )
+    };
     let keep_plan = crate::config::compaction::KeepPlan {
         prompt_idx: None,
         tail_from: 1,
@@ -457,9 +470,11 @@ async fn test_apply_compaction_summary_marks_title_for_refresh() {
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        &fence,
         "summary".to_string(),
         keep_plan
-    ));
+    )
+    .unwrap());
     assert!(
         config
             .read()

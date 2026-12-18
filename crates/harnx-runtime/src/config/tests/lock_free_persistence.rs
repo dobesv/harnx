@@ -177,6 +177,7 @@ fn compaction_appends_without_the_config_lock() {
     });
     let session_id = active_session_id(&config);
 
+    let fence = session::CompactionFence::capture(config.read().session.as_ref().unwrap());
     let keep_plan = crate::config::compaction::KeepPlan {
         prompt_idx: None,
         tail_from: 2,
@@ -184,9 +185,11 @@ fn compaction_appends_without_the_config_lock() {
     assert!(Config::apply_compaction_summary(
         &config,
         &session_id,
+        &fence,
         "summary".to_string(),
         keep_plan
-    ));
+    )
+    .unwrap());
 
     sink.assert_called_without_lock("append");
     let entries = sink.entries.lock().unwrap().clone();
@@ -206,10 +209,9 @@ fn compaction_appends_without_the_config_lock() {
     assert_eq!(session.compressed_messages.len(), 2);
     assert_eq!(session.messages.len(), 3);
     let kept_seqs: Vec<_> = session.messages.iter().map(|m| m.log_seq).collect();
-    // A message's log seq is the log length before its first entry. The
-    // kept messages follow the `Compress` marker at seq 1, and the tool round
-    // takes two entries.
-    assert_eq!(kept_seqs, vec![Some(1), Some(2), Some(4)]);
+    // Fenced compaction records the durable sequence of each first row.
+    // The tool round takes two entries after the marker at sequence 1.
+    assert_eq!(kept_seqs, vec![Some(2), Some(3), Some(5)]);
     assert_eq!(session.log_entry_count, 5);
     assert!(!session.dirty);
 }

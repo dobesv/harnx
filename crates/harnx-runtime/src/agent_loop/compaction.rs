@@ -1,10 +1,9 @@
 //! Preflight compaction runs once per tool round, before preparing the next model request.
 //!
 //! The shared agent loop calls `preflight` from `prepare_round_input`, which runs
-//! after tool results are merged and before `before_chat_completion` persists the
-//! input cursor. Compaction never fires for fresh user input (`tool_calls.is_none()`)
-//! or sessionless inputs. This ordering matters: compacting after input preparation
-//! would invalidate `session_input_start`.
+//! after tool results are merged. Most inputs are prepared after compaction.
+//! Already-durable injected prompts are prepared first so they are part of
+//! the snapshot. Keep their suffix and rebase the input cursor after compaction.
 use super::*;
 use crate::config::session_ops_compaction::SummarySource;
 use harnx_core::event::{AgentEvent, SessionEvent};
@@ -17,28 +16,35 @@ pub(super) async fn preflight(ctx: &AgentLoopContext, input: &mut Input) -> Resu
         return Ok(());
     }
     ctx.check_generation("before-compaction")?;
-    if let Some(request) = agent_request {
-        // One attempt per preflight: the agent's request replaces the
-        // threshold check. If the request is still too large afterwards,
-        // overflow recovery handles it as usual.
-        if let Err(error) = compact_on_agent_request(ctx, &request).await {
-            ctx.check_generation("compaction-failed")?;
-            log::warn!(
-                "Agent-requested compaction failed; continuing with uncompacted history: {error:#}"
-            );
-        }
-        return ctx.check_generation("after-compaction");
+    if agent_request.is_none() && !request_needs_compaction(&ctx.config, input)? {
+        return Ok(());
     }
-    if request_needs_compaction(&ctx.config, input)? {
-        if let Err(error) = compact_in_turn(ctx).await {
-            ctx.check_generation("compaction-failed")?;
-            // The estimate has headroom; a failed summarizer doesn't prove the
-            // main request won't fit. Provider overflow recovery stays strict.
-            log::warn!(
-                "Preflight compaction failed; continuing with uncompacted history: {error:#}"
-            );
-        }
-        ctx.check_generation("after-compaction")?;
+    let prepared = input
+        .session_input_start
+        .map(|_| overflow::PreparedInput::capture(&ctx.config, input))
+        .transpose()?;
+    // The agent's request replaces the threshold check. Its protected tool
+    // round precedes any injected prompts and protects the entire suffix.
+    let (result, operation) = if let Some(request) = agent_request {
+        (
+            compact_on_agent_request(ctx, &request).await,
+            "Agent-requested compaction",
+        )
+    } else {
+        let protected_from = prepared.as_ref().map(|input| input.protected_from);
+        (
+            compact_preserving(ctx, protected_from).await,
+            "Preflight compaction",
+        )
+    };
+    if let Err(error) = result {
+        ctx.check_generation("compaction-failed")?;
+        // Provider overflow recovery remains strict if this request fails.
+        log::warn!("{operation} failed; continuing with uncompacted history: {error:#}");
+    }
+    ctx.check_generation("after-compaction")?;
+    if let Some(prepared) = prepared {
+        prepared.rebase(&ctx.config, input)?;
     }
     Ok(())
 }
@@ -124,12 +130,8 @@ pub(crate) fn tool_round_index(
     })
 }
 
-/// Await the ordinary compaction path and emit the same lifecycle as maintenance.
-/// Overflow recovery uses `compact_preserving` for already prepared input.
-pub(super) async fn compact_in_turn(ctx: &AgentLoopContext) -> Result<()> {
-    compact_preserving(ctx, None).await
-}
-
+/// Await compaction with the maintenance lifecycle. Preserve any input
+/// already prepared for preflight or an overflow retry.
 pub(super) async fn compact_preserving(
     ctx: &AgentLoopContext,
     protected_from: Option<usize>,

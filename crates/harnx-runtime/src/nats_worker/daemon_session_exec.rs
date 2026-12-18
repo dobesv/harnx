@@ -785,7 +785,6 @@ impl WorkerRuntime {
             after_seq_observer: prepared.after_seq_observer,
             pending_input: prepared.pending_input,
             pending_compaction: prepared.pending_compaction,
-            prepare_turn_entries: None,
             agent_setup: prepared.agent_setup,
         };
         RunningSessionRuntime {

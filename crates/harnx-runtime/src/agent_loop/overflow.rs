@@ -51,14 +51,14 @@ async fn recover(ctx: &AgentLoopContext, input: &mut Input) -> Result<()> {
     super::compaction_limit::enforce(ctx, input).await
 }
 
-struct PreparedInput {
+pub(super) struct PreparedInput {
     session_id: String,
     appended_count: usize,
-    protected_from: usize,
+    pub(super) protected_from: usize,
 }
 
 impl PreparedInput {
-    fn capture(config: &GlobalConfig, input: &Input) -> Result<Self> {
+    pub(super) fn capture(config: &GlobalConfig, input: &Input) -> Result<Self> {
         let guard = config.read();
         let session = guard.session.as_ref().context("No session")?;
         let start = input.session_input_start.unwrap_or(session.messages.len());
@@ -81,7 +81,7 @@ impl PreparedInput {
         })
     }
 
-    fn rebase(self, config: &GlobalConfig, input: &mut Input) -> Result<()> {
+    pub(super) fn rebase(self, config: &GlobalConfig, input: &mut Input) -> Result<()> {
         let guard = config.read();
         let session = guard
             .session

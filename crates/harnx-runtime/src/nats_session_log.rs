@@ -35,6 +35,9 @@ mod cohort;
 /// Sending a read to the session's layout.
 mod by_layout;
 
+mod compaction_append;
+pub(crate) use compaction_append::append_compaction_marker;
+
 /// Opening a legacy session's own stream.
 mod legacy_stream;
 
@@ -221,8 +224,18 @@ impl NatsSessionLog {
             .await
         {
             Ok(seq) => Ok(Some(seq)),
-            Err(error) if is_sequence_conflict(&error) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => match by_layout::off_stack(|| {
+                compaction_append::confirm_legacy_prompt(self, entry, expected_tail, message_id)
+            })
+            .await
+            {
+                Ok(Some(seq)) => Ok(Some(seq)),
+                Ok(None) if is_sequence_conflict(&error) => Ok(None),
+                Ok(None) => Err(error),
+                Err(read_error) => Err(error.context(format!(
+                    "could not confirm the retained prompt: {read_error:#}"
+                ))),
+            },
         }
     }
 

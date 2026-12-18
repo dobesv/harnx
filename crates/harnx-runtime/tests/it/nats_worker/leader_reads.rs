@@ -169,8 +169,8 @@ fn injection_decision_points_use_leader_authoritative_read() {
             .lines()
             .filter(|line| line.contains("load_events_latest_async()"))
             .count(),
-        18,
-        "turn decisions use leader reads in daemon_family; session_turn has retry cleanup + prepare_turn + drain + compaction safety + dedupe + fallback"
+        17,
+        "turn decisions use leader reads in daemon_family, including the shared safety and snapshot read for manual compaction"
     );
     assert_eq!(
         daemon_family

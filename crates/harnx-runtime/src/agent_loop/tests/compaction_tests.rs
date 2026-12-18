@@ -91,7 +91,7 @@ async fn cancelled_mid_turn_compaction_releases_single_flight_flag() {
     let call_fn: AgentCallFn = Arc::new(|_, _, _| unreachable!("no model request expected"));
     let ctx = make_test_context(config.clone(), call_fn, no_op_tool_round());
     ctx.abort_signal.set_ctrlc();
-    assert!(super::super::compaction::compact_in_turn(&ctx)
+    assert!(super::super::compaction::compact_preserving(&ctx, None)
         .await
         .is_err());
     assert!(!config.read().session.as_ref().unwrap().compressing());

@@ -58,6 +58,84 @@ fn reload(config: &GlobalConfig, log: &CaptureLog) {
     reload_session(config, "continuity", &log.0.lock().unwrap());
 }
 
+fn compaction_target(config: &GlobalConfig) -> (String, session::CompactionFence) {
+    let guard = config.read();
+    let session = guard.session.as_ref().unwrap();
+    (
+        session.id.clone(),
+        session::CompactionFence::capture(session),
+    )
+}
+
+#[test]
+fn compaction_records_the_durable_sequence_of_a_retained_legacy_prompt() {
+    let entries = [
+        SessionLogEntry::Message {
+            id: None,
+            role: MessageRole::User,
+            content: MessageContent::Text("legacy prompt".into()),
+            timestamp: None,
+            fence_token: None,
+        },
+        entry(MessageRole::Assistant, "reply"),
+    ];
+    let (config, log) = setup(&entries, "");
+    let (id, fence) = compaction_target(&config);
+    let keep_plan = crate::config::compaction::KeepPlan {
+        prompt_idx: Some(0),
+        tail_from: 1,
+    };
+    assert!(
+        Config::apply_compaction_summary(&config, &id, &fence, "summary".into(), keep_plan)
+            .unwrap()
+    );
+    let assert_kept_prompt = || {
+        let guard = config.read();
+        let messages = &guard.session.as_ref().unwrap().messages;
+        let prompt = &messages[0];
+        assert_eq!(prompt.content.to_text(), "legacy prompt");
+        assert_eq!(prompt.id, None);
+        assert_eq!(prompt.log_seq, Some(4));
+        assert_eq!(messages[1].log_seq, Some(5));
+    };
+    assert_kept_prompt();
+    reload(&config, &log);
+    assert_kept_prompt();
+}
+
+#[test]
+fn compaction_rejects_a_replaced_window_after_snapshot() {
+    let entries = [entry(MessageRole::User, "first prompt")];
+    let (config, log) = setup(&entries, "");
+    let (id, fence) = compaction_target(&config);
+    let mut input = from_str(&config, "new prompt", None);
+    {
+        let mut guard = config.write();
+        let session = guard.session.as_mut().unwrap();
+        session::clear_messages(session).unwrap();
+        session::prepare_input(session, &mut input).unwrap();
+    }
+    let keep_plan = crate::config::compaction::KeepPlan {
+        prompt_idx: None,
+        tail_from: 1,
+    };
+    assert!(
+        Config::apply_compaction_summary(&config, &id, &fence, "summary".into(), keep_plan)
+            .is_err()
+    );
+
+    reload(&config, &log);
+    let guard = config.read();
+    let session = guard.session.as_ref().unwrap();
+    assert_eq!(session.compaction_count, 0);
+    let prompts: Vec<_> = session
+        .messages
+        .iter()
+        .map(|msg| msg.content.to_text())
+        .collect();
+    assert_eq!(prompts, ["new prompt"]);
+}
+
 fn request(config: &GlobalConfig, client: &MockClient, input: &mut Input) -> Vec<Message> {
     prepare_completion_data(input, config, client.model(), false, client)
         .unwrap()
@@ -122,7 +200,7 @@ fn assert_compacted_request(suffix: Vec<SessionLogEntry>, prompt: &str) {
     entries.extend(suffix);
     let (config, log) = setup(&entries, prompt);
     let live_suffix = config.read().session.as_ref().unwrap().messages[2..].to_vec();
-    let id = config.read().session.as_ref().unwrap().id.clone();
+    let (id, fence) = compaction_target(&config);
     let keep_plan = crate::config::compaction::KeepPlan {
         prompt_idx: None,
         tail_from: 2,
@@ -130,9 +208,11 @@ fn assert_compacted_request(suffix: Vec<SessionLogEntry>, prompt: &str) {
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        &fence,
         "completed prior work".into(),
         keep_plan
-    ));
+    )
+    .unwrap());
     let client = MockClient::builder().build();
     let mut expected = vec![];
     if !prompt.is_empty() {
@@ -198,17 +278,15 @@ fn prepare_completion_data_keeps_logged_user_once_with_queued_and_transient_inpu
         entry(MessageRole::User, "live"),
     ];
     let (config, log) = setup(&entries, "");
-    let id = config.read().session.as_ref().unwrap().id.clone();
+    let (id, fence) = compaction_target(&config);
     let keep_plan = crate::config::compaction::KeepPlan {
         prompt_idx: None,
         tail_from: 2,
     };
-    assert!(Config::apply_compaction_summary(
-        &config,
-        &id,
-        "done work".into(),
-        keep_plan
-    ));
+    assert!(
+        Config::apply_compaction_summary(&config, &id, &fence, "done work".into(), keep_plan)
+            .unwrap()
+    );
     let client = MockClient::builder().build();
     for reloaded in [false, true] {
         if reloaded {
@@ -393,7 +471,7 @@ fn session_with_middle_output(output: Value) -> (GlobalConfig, Arc<CaptureLog>) 
 
 fn split_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
     let (config, log) = session_with_large_middle();
-    let (id, plan, expected) = {
+    let (id, fence, plan, expected) = {
         let guard = config.read();
         let sess = guard.session.as_ref().unwrap();
         let budget = sess.model().messages_tokens(&sess.messages[4..])
@@ -415,14 +493,21 @@ fn split_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
             sess.messages[4].clone(),
             sess.messages[5].clone(),
         ];
-        (sess.id.clone(), plan, expected)
+        (
+            sess.id.clone(),
+            session::CompactionFence::capture(sess),
+            plan,
+            expected,
+        )
     };
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        &fence,
         "completed prior work".into(),
         plan
-    ));
+    )
+    .unwrap());
     assert_eq!(
         view(&config.read().session.as_ref().unwrap().messages),
         view(&expected)
@@ -649,7 +734,7 @@ async fn compaction_summarizer_receives_only_complement_of_prompt_and_tail() {
 
 fn reply_only_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
     let (config, log) = setup(&tool_suffix(), "");
-    let (id, plan) = {
+    let (id, fence, plan) = {
         let guard = config.read();
         let sess = guard.session.as_ref().unwrap();
         let budget = sess.model().messages_tokens(&sess.messages[..1])
@@ -665,14 +750,20 @@ fn reply_only_compacted_session() -> (GlobalConfig, Arc<CaptureLog>) {
             180_000,
         );
         assert_eq!(plan.kept_indices(sess.messages.len()), vec![0, 2]);
-        (sess.id.clone(), plan)
+        (
+            sess.id.clone(),
+            session::CompactionFence::capture(sess),
+            plan,
+        )
     };
     assert!(Config::apply_compaction_summary(
         &config,
         &id,
+        &fence,
         "middle summarized".into(),
         plan
-    ));
+    )
+    .unwrap());
     (config, log)
 }
 
@@ -740,6 +831,7 @@ fn injected_durable_messages_survive_compaction_with_identity() {
         .expect("injection pushed into memory");
     assert_eq!(pushed.id.as_deref(), Some("late-1"));
     assert_eq!(pushed.log_seq, Some(3));
+    assert_eq!(session.next_seq(), 3, "snapshot includes the injected row");
 
     let relogged = compact_before_second_message(&mut session, &log);
     let late_rows: Vec<&SessionLogEntry> = relogged
