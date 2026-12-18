@@ -17,12 +17,13 @@ results, and a multi-agent code review pipeline.
 
 ### Product Discovery and Design
 
-Coeus turns a product idea into a decision brief. It delegates customer feedback
+Coeus interviews you about a product idea, then validates the problem or opportunity
+and writes a decision brief to support prioritization. It delegates customer feedback
 analysis to Pendo, competitive research to Scout, prior work and market context
 to Pytheas and Librarian, and brief review to Elenchus. Five Chorus personas
 simulate feedback from a teacher, administrator, student, curriculum lead, and
-IT administrator. If the user accepts the handoff, Techne develops the design
-with Iris and asks Aporia to review it.
+IT administrator. If you accept the handoff, Techne turns the validated problem into a
+feature specification with acceptance criteria and designs from Iris for Aporia to review.
 
 To iterate from a checkout, run these commands from the repository root with the
 workspace binaries on `PATH` and a configured model provider. Harnx starts its
