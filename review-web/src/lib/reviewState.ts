@@ -313,3 +313,22 @@ export function shortSha(sha: string | null | undefined): string {
   }
   return sha.slice(0, 7);
 }
+
+export function formatStaleSubmitConflictNotice(
+  conflict: {
+    generation: string;
+    refreshedRevision: number;
+    message: string;
+  },
+  nextGen: string,
+  nextRevision: number,
+): { code: string; message: string } {
+  const changeDetail =
+    conflict.generation !== nextGen
+      ? `Review generation changed (revision ${conflict.refreshedRevision} → ${nextRevision})`
+      : `Review updated again (revision ${conflict.refreshedRevision} → ${nextRevision})`;
+  return {
+    code: 'submit_conflict_stale',
+    message: `${conflict.message} ${changeDetail}; review the current state and submit again.`,
+  };
+}

@@ -296,6 +296,8 @@ export interface PlanReviewView {
   stale_comments: Record<string, StaleComment>;
 }
 
+export type PlanUnsettledPhase = 'retry_original' | 'rebase' | 'reconcile_original';
+
 export interface PlanCreatePayload {
   generation: string;
   body: string;
@@ -307,5 +309,6 @@ export interface PlanCreatePayload {
 export interface UnsettledAttempt {
   key: string;
   body: string;
-  planPayload?: PlanCreatePayload;
+  planPayloads?: PlanCreatePayload[];
+  planPhase?: PlanUnsettledPhase;
 }
