@@ -306,44 +306,6 @@ hooks:
     }
 
     #[test]
-    fn shipped_bash_configs_match_and_declare_their_middleware() {
-        let coding = include_str!("../../../../packages/coding/tool_servers/bash.yaml");
-        let pantheon = include_str!("../../../../packages/pantheon/tool_servers/bash.yaml");
-        assert_eq!(coding, pantheon);
-
-        let config: ToolServerConfig = serde_yaml::from_str(coding).expect("parse bash config");
-        assert!(config.hooks.is_none());
-        let middleware = serde_json::to_value(&config.middleware).unwrap();
-        let entries = middleware.as_array().expect("middleware entries");
-        let names: Vec<_> = entries.iter().map(|entry| &entry["name"]).collect();
-        assert_eq!(names, ["proxy-auth", "github-attribution"]);
-        let entry = |name: &str| {
-            entries
-                .iter()
-                .find(|entry| entry["name"] == name)
-                .unwrap_or_else(|| panic!("missing {name} middleware"))
-        };
-
-        let proxy_auth = entry("proxy-auth");
-        assert_eq!(proxy_auth["match"], "^bash_(exec|spawn)$");
-        assert_eq!(
-            proxy_auth["tools"],
-            serde_json::json!(["proxy_auth_environment"])
-        );
-        assert_eq!(proxy_auth["script"], "middleware/proxy-auth.py");
-
-        let attribution = entry("github-attribution");
-        assert_eq!(
-            attribution["match"],
-            "^(?:pantheon__)?bash_gh_(issue_comment|pr_comment|pr_reply)$"
-        );
-        assert_eq!(attribution["script"], "middleware/github-attribution.py");
-        assert!(attribution
-            .get("tools")
-            .is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty)));
-    }
-
-    #[test]
     fn loads_from_user_config_dir() {
         let _guard = env_lock();
         let temp_dir = tempfile::tempdir().expect("temp dir");

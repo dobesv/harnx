@@ -1,0 +1,3 @@
+- name: github_pr_list_pull_request_files
+  description: List changed files.
+  parameters: {type: object}

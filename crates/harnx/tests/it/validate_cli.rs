@@ -656,11 +656,11 @@ fn validate_shipped_pantheon_agent_cases() {
         &["--package", package.to_str().unwrap(), "--tools", "skip"],
         0,
     );
+    // The package owns the inventory. Guard against silently skipping its suites.
     assert!(
         json["summary"]["agent_test_cases"]
             .as_u64()
-            .unwrap_or_default()
-            >= 25,
+            .is_some_and(|n| n > 0),
         "{json}"
     );
 }

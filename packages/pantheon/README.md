@@ -248,6 +248,12 @@ can't express, such as when to prefer one tool or how long to keep waiting.
 The shipped-agent tests exercise package loading, prompt assembly and branches,
 and tool selection.
 
+Use cases in `agent_tests/` to check which tools an agent receives and how its
+prompt changes when a server advertises different tools. Share inventories
+under `agent_tests/fixtures/` across agents with different grants. Prefer a
+short marker that distinguishes two branches over a quotation from a shared
+fragment.
+
 ---
 
 ## Pushed-commit reviews

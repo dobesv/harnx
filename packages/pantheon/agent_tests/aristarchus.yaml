@@ -1,0 +1,26 @@
+agent: aristarchus
+cases:
+  - name: select permitted tools from the full GitHub PR server
+    tool_inventory: fixtures/github-pr.yaml
+    expect:
+      tools_include:
+        - github_pr_get_pull_request
+        - github_pr_list_pull_request_files
+        - github_pr_get_pull_request_diff
+        - github_pr_get_pull_request_checks
+        - github_pr_list_pull_request_comments
+        - github_pr_list_pull_request_artifacts
+        - github_pr_get_pull_request_artifact
+        - github_pr_read_pull_request_artifact_attachment
+      tools_exclude:
+        - github_pr_comment_on_pull_request
+        - github_pr_update_pull_request
+        - github_pr_publish_pull_request_artifact
+        - github_pr_watch_pull_request
+        - github_pr_unwatch_pull_request
+        - github_pr_list_pull_request_watches
+      prompt_excludes:
+        - "### Shareable report"
+        - "### Bounded summary comment"
+        - "`github_pr_comment_on_pull_request`"
+        - "`github_pr_publish_pull_request_artifact`"
