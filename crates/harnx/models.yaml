@@ -184,72 +184,6 @@
       cache_read_price: 1.25
       supports_vision: true
       supports_tool_use: true
-    - name: gpt-5
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 1.25
-      output_price: 10
-      cache_read_price: 0.125
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 1.25
-      output_price: 10
-      cache_read_price: 0.125
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-mini
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.25
-      output_price: 2
-      cache_read_price: 0.025
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-mini-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.25
-      output_price: 2
-      cache_read_price: 0.025
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-nano
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.05
-      output_price: 0.4
-      cache_read_price: 0.005
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: gpt-5-nano-2025-08-07
-      max_input_tokens: 272000
-      max_output_tokens: 128000
-      input_price: 0.05
-      output_price: 0.4
-      cache_read_price: 0.005
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
     - name: gpt-5-search-api
       max_input_tokens: 272000
       max_output_tokens: 128000
@@ -763,6 +697,18 @@
       patches:
       - del(.body.temperature) | del(.body.top_p) | .body.reasoning = {"effort":"max","summary":"auto"}
       endpoint: responses
+    - name: gpt-6.3-astra
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+      input_price: 8
+      output_price: 40
+      cache_read_price: 0.4
+      cache_write_price: 10
+      supports_vision: true
+      supports_tool_use: true
+      patches:
+      - .body.reasoning = {"summary":"auto"}
+      endpoint: responses
     - name: gpt-audio
       max_input_tokens: 128000
       max_output_tokens: 16384
@@ -810,28 +756,6 @@
       input_price: 5
       output_price: 25
       cache_read_price: 0.5
-    - name: o3
-      max_input_tokens: 200000
-      max_output_tokens: 100000
-      input_price: 2
-      output_price: 8
-      cache_read_price: 0.5
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
-    - name: o3-2025-04-16
-      max_input_tokens: 200000
-      max_output_tokens: 100000
-      input_price: 2
-      output_price: 8
-      cache_read_price: 0.5
-      supports_vision: true
-      supports_tool_use: true
-      patches:
-      - .body.reasoning = {"summary":"auto"}
-      endpoint: responses
     - name: text-embedding-3-large
       max_input_tokens: 8191
       input_price: 0.13
@@ -6093,6 +6017,15 @@
       cache_write_price: 2.75
       supports_vision: true
       supports_tool_use: true
+    - name: us.openai.gpt-6.3-astra
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+      input_price: 8.8
+      output_price: 44
+      cache_read_price: 0.44
+      cache_write_price: 11
+      supports_vision: true
+      supports_tool_use: true
     - name: us.openai.gpt-daybreak-blue-5.6-sol
       max_input_tokens: 922000
       max_output_tokens: 128000
@@ -6168,6 +6101,15 @@
       supports_tool_use: true
       patches:
       - if (.body | has("inferenceConfig")) then .body.additionalModelRequestFields = ((.body.additionalModelRequestFields // {}) + {"reasoning_effort":"high"}) else .body.reasoning_effort = "high" end
+    - name: us.zai.glm-5.4
+      max_input_tokens: 872000
+      max_output_tokens: 128000
+      input_price: 1.54
+      output_price: 4.84
+      cache_read_price: 0.286
+      cache_write_price: 1.925
+      supports_vision: true
+      supports_tool_use: true
     - name: writer.palmyra-vision-7b
       max_input_tokens: 4096
       max_output_tokens: 4096
@@ -6531,6 +6473,117 @@
 #  - https://cloud.tencent.com/document/product/1729/111007
 - provider: hunyuan
   models:
+    - name: ap-guangzhou/deepseek-v3.2
+      max_input_tokens: 96000
+      max_output_tokens: 32000
+      input_price: 0.28
+      output_price: 0.42
+      cache_read_price: 0.056
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.2
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.12
+      output_price: 3.92
+      cache_read_price: 0.28
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.1116
+      output_price: 3.8907
+      cache_read_price: 0.2779
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 0.11116
+      output_price: 0.38907
+      cache_read_price: 0.03196
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.3-flashx
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 0.28
+      output_price: 0.97
+      cache_read_price: 0.079
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.1116
+      output_price: 3.8907
+      cache_read_price: 0.2779
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k2.5
+      max_input_tokens: 224000
+      max_output_tokens: 16000
+      input_price: 0.56
+      output_price: 2.94
+      cache_read_price: 0.098
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 2.731
+      output_price: 13.653
+      cache_read_price: 0.2731
+      cache_write_price: 2.731
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3.1-pro
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 1.775
+      output_price: 9.284
+      cache_read_price: 0.177
+      cache_write_price: 1.775
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/kimi-k3.1-pro-highspeed
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 3.55
+      output_price: 18.567
+      cache_read_price: 0.177
+      cache_write_price: 3.55
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/minimax-m3.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 512000
+      input_price: 0.139
+      output_price: 0.556
+      cache_read_price: 0.014
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: ap-guangzhou/minimax-m4
+      max_input_tokens: 1000000
+      max_output_tokens: 256000
+      input_price: 0.695
+      output_price: 2.779
+      cache_read_price: 0.042
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: deepseek-v3.2
+      max_input_tokens: 96000
+      max_output_tokens: 32000
+      input_price: 0.57
+      output_price: 1.71
+      cache_read_price: 0.114
+      cache_write_price: 0
+      supports_tool_use: true
     - name: deepseek-v4-flash
       max_input_tokens: 1000000
       max_output_tokens: 384000
@@ -6539,6 +6592,14 @@
       cache_read_price: 0.0028
       cache_write_price: 0
       supports_vision: false
+      supports_tool_use: true
+    - name: deepseek-v4-flash-202605
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 0.3
+      output_price: 1.2
+      cache_read_price: 0.006
+      cache_write_price: 0
       supports_tool_use: true
     - name: deepseek-v4-pro
       max_input_tokens: 1000000
@@ -6558,7 +6619,24 @@
       cache_write_price: 0
       supports_vision: false
       supports_tool_use: true
+    - name: deepseek-v4-pro-202606
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 1.32
+      output_price: 3.96
+      cache_read_price: 0.044
+      cache_write_price: 0
+      supports_tool_use: true
     - name: deepseek-v4.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 384000
+      input_price: 0.3
+      output_price: 1.2
+      cache_read_price: 0.006
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: deepseek-v4.1-flash-1017
       max_input_tokens: 1000000
       max_output_tokens: 384000
       input_price: 0.3
@@ -6603,12 +6681,28 @@
       cache_write_price: 0
       supports_vision: true
       supports_tool_use: true
+    - name: glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.4
+      output_price: 4.4
+      cache_read_price: 0.26
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
     - name: hunyuan-embedding
       input_price: 0.01
       type: embedding
       max_tokens_per_chunk: 1024
       default_chunk_size: 1000
       max_batch_size: 100
+    - name: hy3
+      max_input_tokens: 192000
+      max_output_tokens: 128000
+      input_price: 0.132
+      output_price: 0.528
+      cache_read_price: 0.033
+      supports_tool_use: true
     - name: hy4
       max_input_tokens: 960000
       max_output_tokens: 64000
@@ -6617,12 +6711,36 @@
       cache_read_price: 0.021
       supports_vision: true
       supports_tool_use: true
+    - name: hy4-flash
+      max_input_tokens: 960000
+      max_output_tokens: 64000
+      input_price: 0.07
+      output_price: 0.281
+      cache_read_price: 0.003
+      supports_vision: true
+      supports_tool_use: true
     - name: hy4-preview
       max_input_tokens: 960000
       max_output_tokens: 64000
       input_price: 0.417
       output_price: 1.2505
       cache_read_price: 0.021
+      supports_tool_use: true
+    - name: kimi-k2.5
+      max_input_tokens: 224000
+      max_output_tokens: 16000
+      input_price: 0.6
+      output_price: 3
+      cache_read_price: 0.1
+      cache_write_price: 0
+      supports_tool_use: true
+    - name: kimi-k2.6
+      max_input_tokens: 256000
+      max_output_tokens: 256000
+      input_price: 0.858
+      output_price: 3.566
+      cache_read_price: 0.145
+      cache_write_price: 0
       supports_tool_use: true
     - name: kimi-k2.7-code
       max_input_tokens: 256000
@@ -6657,8 +6775,26 @@
       input_price: 3
       output_price: 15
       cache_read_price: 0.3
-      cache_write_price: 0
+      cache_write_price: 3
       supports_vision: false
+      supports_tool_use: true
+    - name: kimi-k3.1-pro
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 2
+      output_price: 10
+      cache_read_price: 0.2
+      cache_write_price: 2
+      supports_vision: true
+      supports_tool_use: true
+    - name: kimi-k3.1-pro-highspeed
+      max_input_tokens: 1000000
+      max_output_tokens: 1000000
+      input_price: 4
+      output_price: 20
+      cache_read_price: 0.2
+      cache_write_price: 4
+      supports_vision: true
       supports_tool_use: true
     - name: minimax-m3
       max_input_tokens: 1000000
@@ -6667,6 +6803,24 @@
       cache_read_price: 0.06
       cache_write_price: 0
       supports_vision: false
+      supports_tool_use: true
+    - name: minimax-m3.1-flash
+      max_input_tokens: 1000000
+      max_output_tokens: 512000
+      input_price: 0.15
+      output_price: 0.6
+      cache_read_price: 0.015
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: minimax-m4
+      max_input_tokens: 1000000
+      max_output_tokens: 256000
+      input_price: 0.8
+      output_price: 3.1
+      cache_read_price: 0.05
+      cache_write_price: 0
+      supports_vision: true
       supports_tool_use: true
 
 # Links:
@@ -6760,24 +6914,6 @@
       input_price: 0.28
       output_price: 0.4
       cache_read_price: 0.028
-      supports_tool_use: true
-    - name: deepseek-v4-flash
-      max_input_tokens: 1000000
-      max_output_tokens: 393216
-      input_price: 0.3
-      output_price: 1.2
-      cache_read_price: 0.006
-      cache_write_price: 0
-      supports_vision: true
-      supports_tool_use: true
-    - name: deepseek-v4-flash-vision-exp
-      max_input_tokens: 1000000
-      max_output_tokens: 393216
-      input_price: 0.3
-      output_price: 1.2
-      cache_read_price: 0.006
-      cache_write_price: 0
-      supports_vision: true
       supports_tool_use: true
     - name: deepseek-v4-pro
       max_input_tokens: 1000000
@@ -12251,6 +12387,15 @@
       input_price: 0.15
       output_price: 0.5
       cache_read_price: 0.03
+      cache_write_price: 0
+      supports_vision: true
+      supports_tool_use: true
+    - name: glm-5.4
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+      input_price: 1.4
+      output_price: 4.4
+      cache_read_price: 0.26
       cache_write_price: 0
       supports_vision: true
       supports_tool_use: true
