@@ -76,64 +76,6 @@ fn render_agent_prompt(qualified_name: &str, tools: &[ToolDeclaration]) -> Resul
         .map_err(|e| format!("{qualified_name}: failed to render prompt: {e}"))
 }
 
-struct FragmentChecker<'a> {
-    file_name: &'a str,
-    content: &'a str,
-    failures: &'a mut Vec<String>,
-}
-
-impl<'a> FragmentChecker<'a> {
-    fn check_jinja(&mut self) {
-        for tag in ["{%", "{{"] {
-            if self.content.contains(tag) {
-                self.failures.push(format!(
-                    "{}: contains forbidden Jinja tag '{tag}'",
-                    self.file_name
-                ));
-            }
-        }
-    }
-
-    fn check_terms(&mut self) {
-        const FORBIDDEN_TERMS: [&str; 6] = [
-            "icap",
-            "github_token",
-            "caching-proxy",
-            "sidecar",
-            "agentgateway",
-            "formative",
-        ];
-        let lower = self.content.to_lowercase();
-        for term in FORBIDDEN_TERMS {
-            if lower.contains(term) {
-                self.failures.push(format!(
-                    "{}: contains forbidden term '{term}'",
-                    self.file_name
-                ));
-            }
-        }
-        if lower.contains("extend") && lower.contains("expiry") {
-            self.failures.push(format!(
-                "{}: contains forbidden expiry extension guidance",
-                self.file_name
-            ));
-        }
-    }
-}
-
-/// Verify sandbox workflow fragments contain no forbidden content.
-fn check_fragment_hygiene(file_name: &str, content: &str) -> Vec<String> {
-    let mut failures = Vec::new();
-    let mut checker = FragmentChecker {
-        file_name,
-        content,
-        failures: &mut failures,
-    };
-    checker.check_jinja();
-    checker.check_terms();
-    failures
-}
-
 /// Point `HARNX_CONFIG_DIR` at a temp dir whose `packages/` mirrors the
 /// workspace's, so `Config::agent_file("pantheon/sisyphus")` resolves to the
 /// real shipped agent.
@@ -279,116 +221,19 @@ fn agent_prompt_rendering_renders_all_shipped_agents() {
     );
 }
 
-const ELIGIBLE_SHELL_AGENTS: [&str; 33] = [
-    "coding/coder",
-    "pantheon/aeacus",
-    "pantheon/apollo",
-    "pantheon/arachne",
-    "pantheon/argus",
-    "pantheon/aristarchus",
-    "pantheon/atlas",
-    "pantheon/calliope",
-    "pantheon/clio",
-    "pantheon/erato",
-    "pantheon/euterpe",
-    "pantheon/hephaestus",
-    "pantheon/hermes",
-    "pantheon/iris",
-    "pantheon/laocoon",
-    "pantheon/melpomene",
-    "pantheon/metis",
-    "pantheon/minos",
-    "pantheon/mnemosyne",
-    "pantheon/momus",
-    "pantheon/nemesis",
-    "pantheon/opis",
-    "pantheon/peitho",
-    "pantheon/plato",
-    "pantheon/polyhymnia",
-    "pantheon/pytheas",
-    "pantheon/rhadamanthus",
-    "pantheon/sisyphus",
-    "pantheon/terpsichore",
-    "pantheon/thalia",
-    "pantheon/tyche",
-    "pantheon/urania",
-    "pantheon/zosimus",
-];
-
-const INELIGIBLE_SHELL_AGENTS: [&str; 12] = [
-    "coding/compact-coder",
-    "pantheon/compact-argus",
-    "pantheon/compact-deploy",
-    "pantheon/compact-dev",
-    "pantheon/compact-mnemosyne",
-    "pantheon/compact-planner",
-    "pantheon/compact-reliability",
-    "pantheon/compact-researcher",
-    "pantheon/compact-reviewer",
-    "pantheon/daedalus",
-    "pantheon/librarian",
-    "pantheon/oracle",
-];
-
 const SHELL_EXECUTION_TOOLS: [&str; 4] =
     ["bash_spawn", "bash_status", "bash_wait", "bash_terminate"];
 
-fn assert_eligible_shell_prompt(qualified_name: &str, prompt: &str) {
-    assert!(
-        prompt.contains("bash_spawn"),
-        "{qualified_name}: missing bash_spawn"
-    );
-    assert!(
-        prompt.contains("wait: {}") && prompt.contains("wait: {forever: true}"),
-        "{qualified_name}: missing wait example"
-    );
-    let lower = prompt.to_lowercase();
-    assert!(
-        lower.contains("prefer") && lower.contains("`bash_status`"),
-        "{qualified_name}: missing wait preference"
-    );
-    assert!(
-        prompt.contains("bash_status")
-            && prompt.contains("bash_wait")
-            && prompt.contains("bash_terminate"),
-        "{qualified_name}: missing follow-up tools"
-    );
-    assert!(
-        lower.contains("wait expiry is not process termination")
-            || lower.contains("wait expiry does not terminate")
-            || lower.contains("wait expires, the process continues running"),
-        "{qualified_name}: missing expiry lifecycle guidance"
-    );
-    assert!(
-        lower.contains("up to 240 seconds") && lower.contains("stopped_by: new_message"),
-        "{qualified_name}: missing 240-second wait and new-message guidance"
-    );
-}
-
-fn assert_ineligible_shell_prompt(qualified_name: &str, prompt: &str, granted: &[String]) {
-    assert!(
-        !SHELL_EXECUTION_TOOLS
-            .iter()
-            .any(|tool| granted.iter().any(|name| name == tool)),
-        "{qualified_name}: ineligible agent has shell-tool grants: {granted:?}"
-    );
-    let lower = prompt.to_lowercase();
-    assert!(
-        !SHELL_EXECUTION_TOOLS
-            .iter()
-            .any(|tool| lower.contains(tool)),
-        "{qualified_name}: ineligible prompt mentions unavailable shell tools"
-    );
-    assert!(
-        !lower.contains("`bash_status`")
-            && !lower.contains("wait expiry is not process termination"),
-        "{qualified_name}: ineligible prompt contains nested-wait guidance"
-    );
-}
-
-fn rendered_shell_agent_inventory(workspace_root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut eligible = BTreeSet::new();
-    let mut ineligible = BTreeSet::new();
+/// Check deployed guidance and tool grants on fully rendered activation prompts.
+#[test]
+fn rendered_shell_guidance_matches_agent_tool_eligibility() {
+    harnx_core::require_nextest();
+    let Some(workspace_root) = workspace_root() else {
+        return;
+    };
+    let (_temp, _config_guard) = install_packages(&workspace_root);
+    let config = Config::default();
+    *config.nats_tool_declarations.write() = tool_declarations(SHELL_EXECUTION_TOOLS);
     for package in PACKAGES {
         let agents_dir = workspace_root.join("packages").join(package).join("agents");
         let mut failures = Vec::new();
@@ -399,53 +244,22 @@ fn rendered_shell_agent_inventory(workspace_root: &Path) -> (BTreeSet<String>, B
             agents_dir.display()
         );
         for stem in stems {
-            let qualified_name = format!("{package}/{stem}");
-            let agent =
-                load_with_qualified_name(&Config::agent_file(&qualified_name), &qualified_name)
-                    .unwrap_or_else(|error| panic!("{qualified_name}: failed to load: {error}"));
-            let granted = agent.use_tools().unwrap_or_default();
-            let prompt = render_agent_prompt(&qualified_name, &[])
-                .unwrap_or_else(|error| panic!("{qualified_name}: {error}"));
-            if SHELL_EXECUTION_TOOLS
-                .iter()
-                .all(|tool| granted.iter().any(|name| name == tool))
-            {
-                eligible.insert(qualified_name.clone());
-                assert_eligible_shell_prompt(&qualified_name, &prompt);
-            } else {
-                ineligible.insert(qualified_name.clone());
-                assert_ineligible_shell_prompt(&qualified_name, &prompt, &granted);
+            let name = format!("{package}/{stem}");
+            let agent = load_with_qualified_name(&Config::agent_file(&name), &name)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let tools = config.select_tools(&agent).unwrap_or_default();
+            let prompt = render_agent_prompt(&name, &tools)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            for tool in SHELL_EXECUTION_TOOLS {
+                let available = tools.iter().any(|declaration| declaration.name == tool);
+                assert_eq!(
+                    prompt.contains(tool),
+                    available,
+                    "{name}: guidance for {tool} disagrees with tool selection"
+                );
             }
         }
     }
-    (eligible, ineligible)
-}
-
-/// Check deployed guidance and tool grants on fully rendered activation prompts.
-#[test]
-fn rendered_shell_guidance_matches_agent_tool_eligibility() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-    let (eligible, ineligible) = rendered_shell_agent_inventory(&workspace_root);
-    let expected_eligible: BTreeSet<_> = ELIGIBLE_SHELL_AGENTS
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let expected_ineligible: BTreeSet<_> = INELIGIBLE_SHELL_AGENTS
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        eligible, expected_eligible,
-        "eligible agent inventory changed"
-    );
-    assert_eq!(
-        ineligible, expected_ineligible,
-        "ineligible agent inventory changed"
-    );
 }
 
 async fn check_agent_models(config: &Config, qualified_name: &str) -> (usize, Vec<String>) {
@@ -571,34 +385,6 @@ async fn optional_zai_patch_prefers_direct_glm_and_retains_bedrock() {
 }
 
 #[test]
-fn clio_prompt_checks_for_an_existing_pull_request_after_push() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-
-    let qualified_name = "pantheon/clio";
-    let agent_path = Config::agent_file(qualified_name);
-    let mut agent = load_with_qualified_name(&agent_path, qualified_name).expect("load Clio");
-    resolve_variables(&mut agent).expect("resolve Clio variables");
-    let prompt = agent.system_text().expect("render Clio prompt");
-
-    assert!(
-        prompt.contains("gh pr list --head \"$branch\" --state open --limit 1"),
-        "Clio must query for an open pull request on the pushed branch"
-    );
-    assert!(
-        prompt.contains("url,state,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup"),
-        "Clio must retrieve the existing pull request's link and status"
-    );
-    assert!(
-        prompt.contains("Only when no open pull request exists for the branch"),
-        "Clio must reserve the compare-link fallback for branches without an open pull request"
-    );
-}
-
-#[test]
 fn prompt_text_matching_accepts_lf_and_crlf_without_false_positives() {
     const REQUIRED: &str = "List bodies\nare first-line previews, not full records";
 
@@ -612,61 +398,6 @@ fn prompt_text_matching_accepts_lf_and_crlf_without_false_positives() {
         .replace("not full records", "different records")
         .replace('\n', "\r\n");
     assert!(!contains_prompt_text(&missing_text, REQUIRED));
-}
-
-#[test]
-fn delivery_verification_stays_with_the_coordinator() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-
-    let normalized = |name| {
-        render_agent_prompt(name, &[])
-            .expect("render delivery prompt")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    for name in ["pantheon/atlas", "pantheon/sisyphus"] {
-        let prompt = normalized(name);
-        for rule in [
-            "a standalone rebase",
-            "Never ask Clio to run pre-submit checks",
-            "Reuse passing results when the branch's patches are unchanged",
-            "If Clio stops for fresh checks, run them yourself",
-            "Reconcile any remote feature branch changes",
-        ] {
-            assert!(prompt.contains(rule), "{name}: missing rule: {rule}");
-        }
-    }
-    let clio = normalized("pantheon/clio");
-    // A plain rebase can drop a merge resolution that range-diff never compares.
-    let (before_rebase, _) = clio
-        .split_once("git rebase $target")
-        .expect("Clio must rebase onto the remote base");
-    for guard in [
-        "git rev-list --merges <old-base>..<approved-head>",
-        "stop before rebasing",
-        "return the history to the caller for integration and verification",
-    ] {
-        assert!(
-            before_rebase.contains(guard),
-            "Clio: missing guard: {guard}"
-        );
-    }
-    for rule in [
-        "Never run builds, tests, linters or other pre-submit checks during delivery",
-        "stop before squashing or pushing",
-        "restored head, target commit ID and conflicting files",
-        "git range-diff <old-base>..<approved-head> $target..HEAD",
-        "--force-with-lease=refs/heads/<branch>:<recorded-tip>",
-        "only if the caller allows it and every patch matches",
-        "stop and return the comparison to the caller",
-    ] {
-        assert!(clio.contains(rule), "Clio: missing rule: {rule}");
-    }
 }
 
 /// Check that caller configurations can delegate to Clio.
@@ -810,7 +541,9 @@ const GITHUB_PR_WATCH_TOOLS: [&str; 3] = [
 ];
 
 const GITHUB_PR_COMMENT: &str = "github_pr_comment_on_pull_request";
+
 const GITHUB_PR_UPDATE: &str = "github_pr_update_pull_request";
+
 const GITHUB_PR_PUBLISH: &str = "github_pr_publish_pull_request_artifact";
 
 fn assert_prompt_contains(label: &str, prompt: &str, phrases: &[&str]) {
@@ -1493,24 +1226,6 @@ fn tool_declarations<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<ToolDe
 }
 
 #[test]
-fn clio_prompt_hands_off_pushed_sha() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-    let prompt = render_agent_prompt("pantheon/clio", &[]).expect("render Clio prompt");
-    let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-
-    for contract in ["head_sha: <delivered head commit SHA>", "`head_sha` always"] {
-        assert!(
-            prompt.contains(contract),
-            "Clio must preserve the pushed-SHA delivery contract: {contract}"
-        );
-    }
-}
-
-#[test]
 fn watch_guidance_renders_without_review_server() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
@@ -1797,50 +1512,10 @@ fn plan_creating_agents_expose_add_plan() {
     }
 }
 
-/// Check the assembled prompts: stale reminders in an outer agent must not
-/// contradict its shared policy. This does not establish model behavior.
-#[test]
-fn planning_prompts_do_not_restore_question_quotas_or_early_approval_gates() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-
-    for (name, policy) in [
-        ("pantheon/daedalus", "zero questions is valid"),
-        ("pantheon/metis", "zero candidate questions is valid"),
-        ("pantheon/momus", "without a numeric quota"),
-    ] {
-        let prompt = render_agent_prompt(name, &[]).expect("render planning agent");
-        let normalized = prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        assert!(normalized.contains(policy), "{name}: missing {policy}");
-        for obsolete in [
-            "3-5 key questions maximum",
-            "maximum 5 questions",
-            "approve by default",
-            "80% clear is good enough",
-            "explicit confirmation before moving to phase 2",
-            "max 3 issues",
-            "maximum 3 issues per rejection",
-            "do not proceed without user confirmation",
-        ] {
-            assert!(
-                !normalized.contains(obsolete),
-                "{name}: assembled prompt restores obsolete policy: {obsolete}"
-            );
-        }
-    }
-}
-
 /// Exercise installation and assembly, not model judgment. Compare whole core
 /// fragments so a resolved variable whose body is omitted or truncated fails.
 #[test]
-fn review_prompts_assemble_full_role_guidance_without_obsolete_overrides() {
+fn review_prompts_assemble_full_role_guidance() {
     harnx_core::require_nextest();
     let Some(workspace_root) = workspace_root() else {
         return;
@@ -1870,31 +1545,6 @@ fn review_prompts_assemble_full_role_guidance_without_obsolete_overrides() {
         let prompt =
             render_agent_prompt(&format!("pantheon/{name}"), &[]).expect("render reviewer");
         assert_eq!(prompt.matches(core.trim()).count(), 1, "{name}");
-    }
-
-    let momus = render_agent_prompt("pantheon/momus", &[]).expect("render Momus");
-    let normalized = momus.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(!normalized.contains("alternative designs without a correctness consequence"));
-    let argus = render_agent_prompt("pantheon/argus", &[]).expect("render Argus");
-    for obsolete in [
-        "Run the **full** project test suite",
-        "Also run targeted tests",
-        "When in doubt, FAIL",
-        "Non-trivial functions and types should live in their",
-    ] {
-        assert!(!argus.contains(obsolete), "Argus restores: {obsolete}");
-    }
-
-    let aristarchus = render_agent_prompt("pantheon/aristarchus", &[]).expect("render Aristarchus");
-    for obsolete in [
-        "pr_type",
-        "Draft/WIP blast-radius cap",
-        "Draft/WIP review — only promotion-blocking",
-    ] {
-        assert!(
-            !aristarchus.contains(obsolete),
-            "Aristarchus restores: {obsolete}"
-        );
     }
 }
 
@@ -2094,44 +1744,6 @@ fn self_compaction_rollout_covers_only_opted_in_agents() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Argus is the between-task check; Aristarchus is the final review. The
-/// assembled coordinator prompts must not ask for Argus right before or
-/// alongside the review (#2728), but must keep it for review-exempt changes.
-#[test]
-fn coordinator_prompts_skip_argus_before_and_alongside_aristarchus() {
-    harnx_core::require_nextest();
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let (_temp, _config_guard) = install_packages(&workspace_root);
-
-    for name in ["pantheon/atlas", "pantheon/sisyphus"] {
-        let prompt = render_agent_prompt(name, &[]).expect("render coordinator agent");
-        let normalized = prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        for rule in [
-            "don't run argus on the final task before review, on fixes for review findings, or alongside aristarchus",
-            "verify the final task with argus as usual",
-            "without an argus pass in between",
-        ] {
-            assert!(normalized.contains(rule), "{name}: missing rule: {rule}");
-        }
-        for obsolete in [
-            "individually verified by argus",
-            "verify each fix via argus",
-            "argus verification, review",
-        ] {
-            assert!(
-                !normalized.contains(obsolete),
-                "{name}: assembled prompt restores obsolete Argus step: {obsolete}"
-            );
-        }
-    }
-}
-
 #[test]
 fn daedalus_research_and_review_tools_keep_the_execution_approval_middleware() {
     harnx_core::require_nextest();
@@ -2193,169 +1805,6 @@ fn daedalus_research_and_review_tools_keep_the_execution_approval_middleware() {
     assert!(confirm < dispatch, "approval must precede dispatch");
 }
 
-/// Verify all shared sandbox-workflow-*.md fragments are pure markdown and harnx-native:
-/// - NO Jinja tags ({% or {{)
-/// - NO forbidden terms: ICAP, GITHUB_TOKEN, caching-proxy, sidecar, agentgateway, formative, "extend .*expiry"
-#[test]
-fn shared_sandbox_workflow_fragments_are_pure_markdown_and_harnx_native() {
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-
-    let fragments_dir = workspace_root.join("packages/pantheon/agents/shared");
-    let sandbox_workflow_files: Vec<_> = fs::read_dir(&fragments_dir)
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("sandbox-workflow-"))
-        })
-        .collect();
-
-    assert!(
-        !sandbox_workflow_files.is_empty(),
-        "no sandbox-workflow-*.md files found in {}",
-        fragments_dir.display()
-    );
-
-    let mut failures = Vec::new();
-
-    for entry in sandbox_workflow_files {
-        let path = entry.path();
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        failures.extend(check_fragment_hygiene(file_name, &content));
-    }
-
-    assert!(
-        failures.is_empty(),
-        "sandbox workflow fragments contain forbidden content:\n{}",
-        failures.join("\n")
-    );
-}
-
-const COMPACTION_PROMPT_PHRASES: [&str; 4] = [
-    "someone reading only the summary should be able to tell what the user last asked and what the agent last answered",
-    "The summary is the only place a result survives",
-    "If the latest user prompt isn't kept verbatim after the summary, quote it",
-    "Only `<user>` elements are the user's own words",
-];
-
-/// What every compaction prompt, packaged or example, must say about the
-/// "Sources worth reloading" section. The default prompt in
-/// `config/compaction.rs` has its own test for the same points.
-const SOURCES_SECTION_PHRASES: [&str; 13] = [
-    "\"Sources worth reloading\" section of at most 15 entries",
-    "and its `call_id`",
-    "Copy each `call_id` exactly from the `call_id` attribute of a `<tool_result>` in the transcript, or from the same section of the earlier summary",
-    "never take one from the bare `<tool_call>` tags",
-    "never invent or reconstruct an id",
-    "merging duplicates",
-    "so the section stays within 15 entries",
-    "Leave the section out when nothing qualifies",
-    "`harnx_agent_session_history_read` and `{\"call_id\": \"<id>\", \"view\": \"body\", \"grep\": \"<regex>\"}`",
-    "`status: \"scanning\"` means",
-    "repeat",
-    "a text-only response says \"the scan stopped\"",
-    "pass that entry as `index_min` and check the reply names it",
-];
-
-fn compaction_prompt_paths(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for package in PACKAGES {
-        let agents_dir = workspace_root.join("packages").join(package).join("agents");
-        let entries = fs::read_dir(&agents_dir)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", agents_dir.display()));
-        paths.extend(
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("compact-") && name.ends_with(".md"))
-                }),
-        );
-    }
-    paths.push(workspace_root.join("example_config/agents/example-compaction-agent.md"));
-    paths
-}
-
-fn assert_compaction_prompt_contains_phrases(path: &Path) {
-    let content = fs::read_to_string(path)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-    let missing: Vec<_> = COMPACTION_PROMPT_PHRASES
-        .iter()
-        .filter(|phrase| !content.contains(**phrase))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "{} is missing compaction instruction phrases: {:?}",
-        path.display(),
-        missing
-    );
-}
-
-/// Verify all packaged compaction prompts and the example compaction agent.
-#[test]
-fn compaction_prompts_contain_shared_request_reply_instruction() {
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    let prompt_paths = compaction_prompt_paths(&workspace_root);
-    assert!(
-        prompt_paths.len() >= 10,
-        "expected at least 10 markdown compaction prompts to be checked"
-    );
-    prompt_paths
-        .iter()
-        .for_each(|path| assert_compaction_prompt_contains_phrases(path));
-}
-
-/// Every compaction prompt asks for the bounded sources section, not just a heading.
-#[test]
-fn compaction_prompts_ask_for_a_bounded_sources_section() {
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-    for path in compaction_prompt_paths(&workspace_root) {
-        let content = fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-        let missing: Vec<_> = SOURCES_SECTION_PHRASES
-            .iter()
-            .filter(|phrase| !content.contains(**phrase))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "{} is missing sources-section phrases: {missing:?}",
-            path.display()
-        );
-    }
-}
-
-/// What every rendered compaction prompt must say about the "Progress check"
-/// section. The default prompt in `config/compaction.rs` has its own test for
-/// the same points.
-const PROGRESS_CHECK_PHRASES: [&str; 12] = [
-    "`## Progress check`",
-    "placed immediately before the \"Sources worth reloading\" section",
-    "address it to that agent in the second person (\"You should…\")",
-    "Compare the transcript with `<earlier_summary>`",
-    "Choose exactly one verdict",
-    "`progressing`: ",
-    "`stalled`: ",
-    "`looping`: ",
-    "Every verdict needs evidence from the transcript",
-    "choose `progressing`",
-    "Never invent failures or repetition",
-    "overriding earlier advice to stop",
-];
-
-/// Last words of the progress-check text. The sources section must come after them.
-const PROGRESS_CHECK_END: &str = "it doesn't end the task.";
-
 /// Rendered text of every compaction agent: Pantheon and coding agents through
 /// the production variable resolver (so the shared include is expanded), the
 /// example agent from its path.
@@ -2386,8 +1835,7 @@ fn rendered_compaction_prompts(workspace_root: &Path) -> Vec<(String, String)> {
     prompts
 }
 
-/// Every compaction prompt asks for the progress check, with all three
-/// verdicts, and places it before the sources section.
+/// Check that the rendered compactor includes the shared sections once and in order.
 #[test]
 fn compaction_prompts_contain_progress_check() {
     harnx_core::require_nextest();
@@ -2396,41 +1844,20 @@ fn compaction_prompts_contain_progress_check() {
     };
     let (_temp, _config_guard) = install_packages(&workspace_root);
     let prompts = rendered_compaction_prompts(&workspace_root);
-    assert!(
-        prompts.len() >= 10,
-        "expected at least 10 compaction prompts, got {}",
-        prompts.len()
-    );
+    assert!(!prompts.is_empty(), "no compaction prompts were rendered");
     for (name, prompt) in &prompts {
-        // Windows checkouts may render the markdown with CRLF line endings;
-        // normalize once so the heading and ordering checks see LF text.
-        let prompt = &prompt.replace("\r\n", "\n");
-        let missing: Vec<_> = PROGRESS_CHECK_PHRASES
-            .iter()
-            .filter(|phrase| !contains_prompt_text(prompt, phrase))
+        assert!(
+            !prompt.contains("{{") && !prompt.contains("{%"),
+            "{name}: unresolved prompt template marker"
+        );
+        let sections: Vec<_> = prompt
+            .lines()
+            .filter(|line| matches!(*line, "## Progress check" | "## Sources worth reloading"))
             .collect();
-        assert!(
-            missing.is_empty(),
-            "{name} is missing progress-check phrases: {missing:?}"
-        );
-        assert!(
-            !prompt.contains("{{"),
-            "{name} rendered with an unresolved placeholder"
-        );
         assert_eq!(
-            prompt.matches("\n## Progress check\n").count(),
-            1,
-            "{name} should include the progress check exactly once"
-        );
-        let end = prompt
-            .find(PROGRESS_CHECK_END)
-            .unwrap_or_else(|| panic!("{name} lacks the end of the progress check text"));
-        let sources = prompt
-            .find("\"Sources worth reloading\" section of at most 15 entries")
-            .unwrap_or_else(|| panic!("{name} lacks the sources section"));
-        assert!(
-            end < sources,
-            "{name} must ask for the progress check before the sources section"
+            sections,
+            ["## Progress check", "## Sources worth reloading"],
+            "{name}: expected each shared compaction section once and in order"
         );
     }
 }
@@ -2478,12 +1905,7 @@ fn shipped_agents_with_compaction_agent_set_compaction_limit() {
     let agent = load_with_qualified_name(&example, "example-agent").expect("load example agent");
     check_compaction_limit("example-agent", &agent, &mut checked, &mut failures);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // 35 Pantheon agents, `coder` and the example agent.
-    assert_eq!(
-        checked.len(),
-        37,
-        "agents that compact changed: {checked:?}"
-    );
+    assert!(!checked.is_empty(), "no compacting agents were checked");
 }
 
 fn check_compaction_limit(
@@ -2517,40 +1939,11 @@ fn check_compaction_limit(
     }
 }
 
-/// Agents that integrate the shared async-delegation policy. Every one of
-/// them must resolve the `{{async_delegation}}` include and select the
-/// send/wait/load tools for each of its delegation targets.
-const ASYNC_DELEGATION_AGENTS: [&str; 15] = [
-    "apollo",
-    "arachne",
-    "aristarchus",
-    "atlas",
-    "daedalus",
-    "hephaestus",
-    "hermes",
-    "iris",
-    "melpomene",
-    "metis",
-    "peitho",
-    "plato",
-    "polyhymnia",
-    "sisyphus",
-    "urania",
-];
-
 /// Heading the shared async-delegation include contributes. A rendered prompt
 /// that resolves the include contains it exactly once; a duplicate include
 /// renders it twice, and an unresolved one (or a missing protocol) renders it
 /// zero times.
 const ASYNC_DELEGATION_HEADING: &str = "# Async Sub-Agent Delegation";
-
-/// Pantheon owns orchestration preferences; the runtime owns the shared tool
-/// contract (covered by nats_tool_provider::prompt_tests against native specs).
-const ASYNC_DELEGATION_PHRASES: [&str; 3] = [
-    "Send with `wait: {}` to wait up to 240 seconds",
-    "Harnx supplies the session-tool contract once in the system prompt",
-    "repeat 240-second waits until it finishes",
-];
 
 /// Every session tool name the pantheon worker registers per configured agent,
 /// spelled the way the provider exposes them to same-package agents.
@@ -2620,20 +2013,10 @@ fn async_selection_failures(agent: &AsyncAgentSelection<'_>) -> Vec<String> {
     failures
 }
 
-/// Rendered-prompt semantics: every policy phrase present, the shared
-/// protocol heading exactly once (resolved, not duplicated), and no
-/// unresolved template markers leaking into the prompt.
+/// Check that the shared guidance resolves exactly once.
 fn async_prompt_semantic_failures(agent: &AsyncAgentSelection<'_>, prompt: &str) -> Vec<String> {
     let qualified_name = agent.qualified_name;
-    let mut failures: Vec<String> = ASYNC_DELEGATION_PHRASES
-        .iter()
-        .filter(|phrase| !prompt.contains(**phrase))
-        .map(|phrase| {
-            format!(
-                "{qualified_name}: rendered prompt is missing async delegation phrase '{phrase}'"
-            )
-        })
-        .collect();
+    let mut failures = Vec::new();
 
     let headings = prompt.matches(ASYNC_DELEGATION_HEADING).count();
     if headings != 1 {
@@ -2707,7 +2090,8 @@ fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agent
     *config.nats_tool_declarations.write() = worker_session_declarations(&agents_dir);
 
     let mut failures = Vec::new();
-    for agent_name in ASYNC_DELEGATION_AGENTS {
+    let mut checked = 0;
+    for agent_name in agent_stems(&agents_dir, &mut failures) {
         let qualified_name = format!("pantheon/{agent_name}");
 
         let (agent, use_tools) = match loaded_async_agent(&qualified_name) {
@@ -2717,6 +2101,14 @@ fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agent
                 continue;
             }
         };
+        if !agent
+            .defined_variables()
+            .iter()
+            .any(|variable| variable.path.as_deref() == Some("shared/async-delegation.md"))
+        {
+            continue;
+        }
+        checked += 1;
 
         let selected = config.select_tools(&agent).unwrap_or_default();
         let selected_names: std::collections::HashSet<&str> =
@@ -2742,57 +2134,8 @@ fn async_delegation_guidance_renders_and_selects_tools_for_all_integrating_agent
         "async delegation guidance or tool selection broken:\n{}",
         failures.join("\n")
     );
-}
-
-/// Fragment hygiene for the shared async-delegation include (review B1):
-/// like the sandbox fragments it must stay pure markdown — no Jinja tags —
-/// and keep the policy anchors the integrating agents inherit verbatim.
-/// The runtime now supplies protocol details, so this fragment checks only
-/// Pantheon's orchestration preferences and avoids repeating that contract.
-#[test]
-fn shared_async_delegation_fragment_is_pure_markdown_and_policy_aligned() {
-    let Some(workspace_root) = workspace_root() else {
-        return;
-    };
-
-    let path = workspace_root.join("packages/pantheon/agents/shared/async-delegation.md");
-    let content = fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-
-    let mut failures = Vec::new();
-    let mut checker = FragmentChecker {
-        file_name: "async-delegation.md",
-        content: &content,
-        failures: &mut failures,
-    };
-    checker.check_jinja();
-
-    // Unconditional cancellation or unmapped paging wording would be copied
-    // verbatim into every integrating agent's prompt.
-    failures.extend(
-        [
-            "Stop the child with",
-            "page forward with the returned",
-            "86400",
-            "604800",
-        ]
-        .iter()
-        .filter(|forbidden| content.contains(*forbidden))
-        .map(|forbidden| format!("async-delegation.md: contains forbidden wording '{forbidden}'")),
-    );
-
-    failures.extend(
-        ASYNC_DELEGATION_PHRASES
-            .iter()
-            .filter(|phrase| !content.contains(**phrase))
-            .map(|phrase| {
-                format!("async-delegation.md: missing required policy phrase '{phrase}'")
-            }),
-    );
-
     assert!(
-        failures.is_empty(),
-        "shared async delegation fragment failed hygiene or policy checks:\n{}",
-        failures.join("\n")
+        checked > 0,
+        "no agents use the shared async-delegation prompt"
     );
 }

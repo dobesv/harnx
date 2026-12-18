@@ -1,0 +1,6 @@
+- name: reviews_link_plan
+  description: Link a plan for browser review.
+  parameters: {type: object}
+- name: reviews_reply
+  description: Reply to a review comment.
+  parameters: {type: object}

@@ -15,6 +15,56 @@ results, and a multi-agent code review pipeline.
 | `daedalus` | claude-opus-5-5 | Strategic planner — interviews users, researches codebases, produces implementation plans, then hands off to Atlas. |
 | `atlas` | claude-opus-5-5 | Plan execution orchestrator — takes Daedalus plans and drives them to completion via specialist delegation. |
 
+### Product Discovery and Design
+
+Coeus turns a product idea into a decision brief. It delegates customer feedback
+analysis to Pendo, competitive research to Scout, prior work and market context
+to Pytheas and Librarian, and brief review to Elenchus. Five Chorus personas
+simulate feedback from a teacher, administrator, student, curriculum lead, and
+IT administrator. If the user accepts the handoff, Techne develops the design
+with Iris and asks Aporia to review it.
+
+To iterate from a checkout, run these commands from the repository root with the
+workspace binaries on `PATH` and a configured model provider. Harnx starts its
+local worker and broker when no remote NATS server is selected.
+
+```sh
+harnx validate --package packages/pantheon --tools skip
+export HARNX_CONFIG_DIR="$(mktemp -d)"
+mkdir -p "$HARNX_CONFIG_DIR/packages"
+ln -s "$PWD/packages/pantheon" "$HARNX_CONFIG_DIR/packages/pantheon"
+env -u HARNX_CONFIG_FILE -u HARNX_NATS_SERVER harnx --agent pantheon/coeus
+```
+
+The validation command runs the [offline agent cases](../../docs/configuration/validation.md#offline-package-agent-tests)
+with fixture tool inventories. Starting an interactive session uses the local broker.
+
+For a fixture-only run, try this prompt:
+
+> Assess printable exit tickets for middle-school math teachers. F1 and F2 are
+> synthetic reports from teachers who need a paper backup when devices fail. F3
+> is a synthetic report from a teacher who wants to avoid grading by hand. Use
+> these records for demand, gather simulated Chorus feedback, and ask Elenchus
+> to review the saved brief. Skip live research for this run.
+
+Live web search needs `EXA_API_KEY`. A local checkout gives Pytheas a source for
+feasibility research. For a browser review, configure the bundled
+[local review server](../../docs/deployment/review.md).
+
+Pendo can analyze supplied text or Harnx attachments. For live Listen access,
+configure a read-only MCP bridge as the top-level server `pendomcp` and append
+the tools it exposes to Pendo's grants in `packages/pantheon.patch.yaml` under
+`HARNX_CONFIG_DIR`. Set the bridge's credentials separately and supply the
+subscription ID when the bridge requires it.
+
+```yaml
+agents:
+  - >-
+    if .name == "pendo" then
+      .use_tools += ["pendomcp_getIdeas", "pendomcp_getFeedbackItems", "pendomcp_getFeedbackInsights"]
+    end
+```
+
 ### Specialist Workers
 
 | Agent | Model | Best For |
@@ -195,8 +245,8 @@ descriptions: the bash tools, the `<agent>_session_*` tools (which also carry
 each target agent's `description:`) and the `bash_tools/` templates describe
 their own parameters and results. A fragment should hold only policy the tools
 can't express, such as when to prefer one tool or how long to keep waiting.
-`crates/harnx-runtime/tests/it/agent_prompt_rendering.rs` pins some phrases with
-plain substring matches, so a line break inside a pinned phrase fails the test.
+The shipped-agent tests exercise package loading, prompt assembly and branches,
+and tool selection.
 
 ---
 

@@ -1,0 +1,20 @@
+agent: techne
+cases:
+  - name: local feature design and implementation handoff
+    tool_inventory: fixtures/product-discovery.yaml
+    expect:
+      tools_include:
+        - iris_session_send
+        - aporia_session_send
+        - scout_session_send
+        - pytheas_session_send
+        - librarian_session_send
+        - chorus-admin_session_send
+        - chorus-curriculum_session_send
+        - chorus-it_session_send
+        - chorus-student_session_send
+        - chorus-teacher_session_send
+        - sisyphus_session_handoff
+      tools_exclude: [bash_exec, pendo_session_send, elenchus_session_send]
+      prompt_contains: ["# Async Sub-Agent Delegation"]
+      prompt_excludes: ["{{", "{%"]

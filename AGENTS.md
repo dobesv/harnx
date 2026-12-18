@@ -33,6 +33,13 @@ Use `cargo xtask test` for routine local verification. It runs nextest for affec
 packages and reuses passing results. Use `cargo nextest run` directly for targeted
 or stress runs, never `cargo test`. An empty selection needs no test run.
 
+Skip tests that mirror static configuration, hardcode inventory counts without
+a behavioral requirement, or pin human-facing prompt prose. For agent specs,
+exercise a concrete contract such as package loading, variable
+resolution, rendered branches under different tool inventories, tool
+selection, or a machine-consumed format. Use stable tokens for assertions
+about rendered branches and review editorial changes in the prompt itself.
+
 For test infrastructure details, read [test sandbox](docs/development/test-sandbox.md)
 and [writing tests](docs/development/testing.md). For frontend changes, use the
 [Web verification commands](docs/development/web.md#webfrontend-verification) from `web/` (or `review-web/` for the standalone diff-review UI).
