@@ -24,6 +24,8 @@ to Pytheas and Librarian, and brief review to Elenchus. Five Chorus personas
 simulate feedback from a teacher, administrator, student, curriculum lead, and
 IT administrator. If you accept the handoff, Techne turns the validated problem into a
 feature specification with acceptance criteria and designs from Iris for Aporia to review.
+Techne interviews you about unresolved design choices and asks you to review the saved spec
+before handoff to Sisyphus.
 
 To iterate from a checkout, run these commands from the repository root with the
 workspace binaries on `PATH` and a configured model provider. Harnx starts its
@@ -50,8 +52,8 @@ For a fixture-only run, try this prompt:
 
 Live web search needs `EXA_API_KEY`. A local checkout gives Pytheas a source for
 feasibility research. With the bundled [local review server](../../docs/deployment/review.md),
-Coeus can invite you to review the saved brief and Daedalus can invite you to review the saved
-plan. Submit comments in the browser to send them back to the agent as part of the interview.
+Coeus can invite review of its brief, Techne of its feature spec, and Daedalus of its plan.
+Submit comments in the browser to send them back to the agent as part of the interview.
 
 Pendo can analyze supplied text or Harnx attachments. For live Listen access,
 configure a read-only MCP bridge as the top-level server `pendomcp` and append

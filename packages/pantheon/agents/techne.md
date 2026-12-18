@@ -18,6 +18,11 @@ use_tools:
 - plans_list_notes
 - plans_add_note
 - plans_get_note
+- plans_update_note
+- reviews_link_plan
+- reviews_feedback
+- reviews_reply
+- reviews_resolve
 - iris_session_prompt
 - iris_session_send
 - iris_session_wait
@@ -70,6 +75,12 @@ variables:
 - name: core
   description: techne role and workflow
   path: shared/techne.md
+- name: grounded_interview
+  description: How to interview and ground the saved feature specification
+  path: shared/grounded-interview.md
+- name: plan_review_feedback
+  description: How to link a plan and handle submitted feedback
+  path: shared/plan-review-feedback.md
 - name: async_delegation
   description: Preferred async delegation protocol (session_send/session_wait)
   path: shared/async-delegation.md
@@ -85,6 +96,21 @@ variables:
 
 {{core}}
 
+{{grounded_interview}}
+
+{% if tools | selectattr('name', 'equalto', 'reviews_link_plan') | list
+   and tools | selectattr('name', 'equalto', 'reviews_feedback') | list
+   and tools | selectattr('name', 'equalto', 'reviews_reply') | list
+   and tools | selectattr('name', 'equalto', 'reviews_resolve') | list %}
+{{plan_review_feedback}}
+
+Apply accepted feedback to your spec with `plans_update_plan` or to its notes with
+`plans_update_note`. Link replacement artifacts when design attachments need revisions.
+{% endif %}
+
 {{plan_notes_read}}
 
 {{output_style}}
+
+Use complete sentences for interview questions, the spec, and replies to review comments.
+Give the user enough context to understand the decisions and what each choice changes.

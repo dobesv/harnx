@@ -124,6 +124,10 @@ variables:
 {% set has_plan_review = (tools | selectattr('name', 'equalto', 'reviews_link_plan') | list | length) > 0 %}
 {% if has_plan_review %}
 {{plan_review_feedback}}
+
+Browser review is optional unless the user asks to review first. Update the relevant item with
+`plans_update_plan`, `plans_update_task`, or `plans_update_note` for comments you accept. Send
+revised plans back through Momus review when the changes are material.
 {% endif %}
 
 {{natural_writing}}
