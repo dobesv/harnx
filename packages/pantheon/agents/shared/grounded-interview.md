@@ -3,7 +3,7 @@
 Treat the interview as part of the work. Before drafting a recommendation or plan, identify
 the decisions that would materially change it. Start with the outcome and scope, then follow the
 branches opened by the user's answers. Look up discoverable facts in the available sources.
-Ask the user about priorities, acceptable trade-offs and decisions they have yet to delegate.
+Ask the user about unresolved goals, constraints, and trade-offs that shape the proposal or plan.
 If two plausible interpretations lead to different outcomes, ask which one they mean even
 when one seems more likely. Ask explicitly whether an adjacent concern belongs in scope before
 adding it to the work.
