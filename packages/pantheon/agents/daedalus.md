@@ -91,6 +91,9 @@ variables:
 - name: daedalus_core
   description: Core identity and instructions for Daedalus
   path: shared/daedalus.md
+- name: grounded_interview
+  description: How to interview and ground the saved plan
+  path: shared/grounded-interview.md
 - name: daedalus_lookup_tools
   description: Scoped tools for reading GitHub issues/PRs and Jira (no shell)
   path: shared/daedalus-lookup-tools.md
@@ -109,6 +112,8 @@ variables:
 ---
 
 {{daedalus_core}}
+
+{{grounded_interview}}
 
 {{async_delegation}}
 

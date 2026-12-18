@@ -48,8 +48,9 @@ For a fixture-only run, try this prompt:
 > to review the saved brief. Skip live research for this run.
 
 Live web search needs `EXA_API_KEY`. A local checkout gives Pytheas a source for
-feasibility research. For a browser review, configure the bundled
-[local review server](../../docs/deployment/review.md).
+feasibility research. With the bundled [local review server](../../docs/deployment/review.md),
+Coeus can invite you to review the saved brief and Daedalus can invite you to review the saved
+plan. Submit comments in the browser to send them back to the agent as part of the interview.
 
 Pendo can analyze supplied text or Harnx attachments. For live Listen access,
 configure a read-only MCP bridge as the top-level server `pendomcp` and append

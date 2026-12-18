@@ -28,3 +28,6 @@ variables:
 {{core}}
 
 {{output_style}}
+
+Use complete sentences for the decision paraphrase and challenges. Preserve qualifiers that
+affect the audience, scope, or recommendation.
