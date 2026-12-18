@@ -60,6 +60,17 @@ interface PlanMarkdownProps {
   onSelectCidUrl?: (cidUrl: string) => void;
 }
 
+function resolveFragmentHref(href: string): string {
+  if (!href.startsWith('#') || typeof window === 'undefined') {
+    return href;
+  }
+  try {
+    return new URL(href, window.location.href).toString();
+  } catch {
+    return href;
+  }
+}
+
 export function PlanMarkdown({ content, onSelectCidUrl }: PlanMarkdownProps) {
   const body = stripFrontMatter(content);
   const instanceId = useId();
@@ -98,7 +109,7 @@ export function PlanMarkdown({ content, onSelectCidUrl }: PlanMarkdownProps) {
       if (href?.startsWith('#')) {
         return (
           <InsideLinkContext.Provider value={true}>
-            <a {...props} aria-describedby={resolvedDescribedBy} href={href}>
+            <a {...props} aria-describedby={resolvedDescribedBy} href={resolveFragmentHref(href)}>
               {children}
             </a>
           </InsideLinkContext.Provider>

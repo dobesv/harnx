@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{
-    model::{ReviewAuthor, ReviewComment, ReviewVersion, ReviewerReady, SubmittedReview},
-    ReviewStore,
-};
+use super::model::{ReviewAuthor, ReviewComment, ReviewVersion, ReviewerReady, SubmittedReview};
+use super::ReviewStore;
 use crate::{
     error::{Error, Result},
     model::{Repository, ReviewTarget},
@@ -17,6 +15,7 @@ use serde::Serialize;
 
 pub(crate) const MACHINE_BYTES: usize = 64 * 1024;
 impl ReviewStore {
+    // qual:api — Retain the public store projection API; bounded tool/HTTP reads use feedback::read_feedback.
     pub async fn submitted(
         &self,
         target: &ReviewTarget,
@@ -113,7 +112,7 @@ fn same_author(left: &ReviewAuthor, right: &ReviewAuthor) -> bool {
 pub(super) fn machine_json(value: &impl Serialize, url: &str) -> Result<Response> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
     if bytes.len() > MACHINE_BYTES {
-        return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error":"review_output_too_large", "message":"submitted feedback exceeds 64 KiB; open review URL; no feedback was consumed", "url":url}))).into_response());
+        return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error":"review_output_too_large", "message":"response exceeds 64 KiB; request feedback pages with byte_offset=0; no feedback was consumed", "url":url}))).into_response());
     }
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }

@@ -116,11 +116,14 @@ async fn oversized_plan_feedback_cuts_each_body_short() {
     let draft = h.plan_draft(&key, &s.plan).await;
     let revision = h.item_revision(&s.plan, &s.task).await;
 
-    // Feedback over 64 KiB keeps every comment, each body cut short to its share.
-    let body = "x".repeat(16 * 1024);
+    // Feedback over 64 KiB keeps every comment, each body cut short to its share. Each body
+    // is a different letter, so a check can only be met by its own comment.
+    let bodies: Vec<String> = ('a'..='e')
+        .map(|c| c.to_string().repeat(16 * 1024))
+        .collect();
     let mut big = Vec::new();
-    for _ in 0..5 {
-        let comment = PlanComment::whole(&body, &s.task, Some(revision));
+    for body in &bodies {
+        let comment = PlanComment::whole(body, &s.task, Some(revision));
         big.push(h.plan_comment(&draft, comment).await.0);
     }
     let selected: Vec<&str> = big.iter().map(String::as_str).collect();
@@ -134,14 +137,18 @@ async fn oversized_plan_feedback_cuts_each_body_short() {
         big.len(),
         "{fallback}"
     );
-    for id in &big {
+    for (id, body) in big.iter().zip(&bodies) {
         let entry = format!("comment_id: {id}\nversion: 1\n");
-        let at = fallback
-            .find(&entry)
-            .unwrap_or_else(|| panic!("missing {id} in {fallback}"));
+        assert!(fallback.contains(&entry), "missing {id} in {fallback}");
+        let letter = &body[..1];
         assert!(
-            fallback[at..].contains(&format!("body:\n{}", &body[..8 * 1024])),
+            fallback.contains(&format!("body:\n{}", &body[..8 * 1024])),
             "{id} keeps the start of its body"
+        );
+        assert!(!fallback.contains(body.as_str()), "{id} is cut short");
+        assert!(
+            fallback.contains(&format!("{letter}\n[cut short: ")),
+            "{id}'s body ends in the cut marker"
         );
     }
 }

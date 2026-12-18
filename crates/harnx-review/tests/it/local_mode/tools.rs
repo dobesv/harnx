@@ -566,7 +566,7 @@ fn list_tools_reads_the_flags_config_check_passes() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["link", "link_plan", "reply", "resolve"]);
+    assert_eq!(names, ["link", "link_plan", "reply", "resolve", "feedback"]);
     let schema = |name: &str| {
         listing["tools"]
             .as_array()
@@ -577,6 +577,15 @@ fn list_tools_reads_the_flags_config_check_passes() {
             .clone()
     };
     assert_eq!(schema("link_plan")["required"], json!(["plan_url"]));
+    assert_eq!(schema("feedback")["required"], json!(["generation"]));
+    let feedback = listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "feedback")
+        .unwrap()
+        .clone();
+    assert_eq!(feedback["read_only_hint"], true, "{feedback}");
     for name in ["reply", "resolve"] {
         let thread = schema(name);
         for target in ["repo_id", "head_sha", "plan_url"] {
@@ -730,4 +739,62 @@ async fn shutdown_stops_http_then_joins_the_tool_server() {
         joined.load(Ordering::SeqCst),
         "serve returned before the tool server finished"
     );
+}
+
+#[tokio::test]
+async fn diff_feedback_pages_one_oversized_thread_and_keeps_drafts_private() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let h = Harness::new(&f, None).await;
+    h.local.ready().await;
+    let key = h.local_session("local-feedback-reader").await;
+    let linked = h.link(&key).await.unwrap();
+    let (comment, mut version) = h.comment(true).await;
+    let comparison = h.local.comment("private draft").await;
+    let path = review_path(&comparison, "");
+    let (_, current) = h.local.get(&path).await;
+    let (status, response) = h
+        .local
+        .send(
+            Method::POST,
+            &review_path(&comparison, "/submit"),
+            &h.local.write_headers(),
+            json!({"generation": linked["generation"], "expected_revision": current["revision"],
+            "selected": [{"id": comment, "content_version": 1}]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let reply = "é\"\\".repeat(3000);
+    for _ in 0..8 {
+        let mut args = thread(&linked, &comment, version);
+        args["body"] = json!(reply);
+        version = h.call(&key, "reply", args).await.unwrap()["version"]
+            .as_u64()
+            .unwrap();
+    }
+    let mut args = json!({"repo_id": linked["repo"]["id"], "head_sha": linked["head_sha"], "generation": linked["generation"]});
+    let mut recovered = String::new();
+    loop {
+        let page = h.call(&key, "feedback", args.clone()).await.unwrap();
+        assert_eq!(page["format"], "submitted_review_json");
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 32 * 1024);
+        recovered.push_str(page["text"].as_str().unwrap());
+        args["revision"] = page["revision"].clone();
+        match page["next_byte_offset"].as_u64() {
+            Some(next) => args["byte_offset"] = json!(next),
+            None => break,
+        }
+    }
+    assert!(recovered.len() > 64 * 1024);
+    let review: Value = serde_json::from_str(&recovered).unwrap();
+    assert_eq!(review["comments"].as_array().unwrap().len(), 1);
+    let replies = review["comments"][0]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 8);
+    assert!(replies.iter().all(|r| r["body"] == reply));
+    assert!(!recovered.contains("private draft"));
+    assert!(message(h.call(OTHER_KEY, "feedback", args.clone()).await)
+        .starts_with("session_not_linked"));
+    let mut resolve = thread(&linked, &comment, version);
+    resolve["completed"] = json!(true);
+    h.call(&key, "resolve", resolve).await.unwrap();
+    assert!(message(h.call(&key, "feedback", args).await).starts_with("feedback_changed"));
 }

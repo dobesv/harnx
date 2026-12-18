@@ -15,6 +15,7 @@ import {
 import type {
   AttachmentView,
   BrowserActor,
+  PlanCreatePayload,
   PlanItemKind,
   PlanLines,
   PlanReviewView,
@@ -22,6 +23,7 @@ import type {
   ReviewTarget,
   ReviewVersion,
   StaleComment,
+  UnsettledAttempt,
 } from '../types.ts';
 import { ReviewApiClient, isApiError, type RequestScope } from '../lib/api.ts';
 import { formatByteSize, shortCidLabel, splitPlanLines } from '../lib/planUtils.ts';
@@ -40,7 +42,11 @@ import {
 } from './CommentThread.tsx';
 import { PlanMarkdown } from './PlanMarkdown.tsx';
 import { PlanSidebar } from './PlanSidebar.tsx';
-import { SubmitBar, type SubmitConflictState } from './SubmitBar.tsx';
+import {
+  SubmitBar,
+  type SubmitConflictConfirm,
+  type SubmitConflictState,
+} from './SubmitBar.tsx';
 
 export interface ActivePlanLineComposer {
   itemUrl: string;
@@ -115,12 +121,44 @@ export interface PlanWorkspaceProps {
     key: string,
     body: string,
     draftsGeneration: number,
+    planPayload?: PlanCreatePayload,
   ) => void;
+  unsettledKeys: Record<string, Record<string, UnsettledAttempt[]>>;
+  unsettledKeysRef: MutableRefObject<Record<string, Record<string, UnsettledAttempt[]>>>;
   draftsGenerationRef: MutableRefObject<number>;
 }
 
 function writeMayHaveCommitted(error: unknown): boolean {
   return !isApiError(error) || error.status >= 500;
+}
+
+function samePlanLines(a?: PlanLines, b?: PlanLines): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.start === b.start && a.end === b.end;
+}
+
+function findUnsettledPlanAttempt(
+  unsettledMap: Record<string, Record<string, UnsettledAttempt[]>>,
+  scope: string | null,
+  draftKey: string,
+  body: string,
+  generation: string | null,
+  itemUrl: string,
+  lines?: PlanLines,
+): UnsettledAttempt | null {
+  if (!scope || !generation || !body.trim()) return null;
+  const attempts = unsettledMap[scope]?.[draftKey] ?? [];
+  return (
+    attempts.find(
+      (attempt) =>
+        attempt.body === body &&
+        attempt.planPayload !== undefined &&
+        attempt.planPayload.generation === generation &&
+        attempt.planPayload.item_url === itemUrl &&
+        samePlanLines(attempt.planPayload.lines, lines),
+    ) ?? null
+  );
 }
 
 function lineDraftKey(itemUrl: string, start: number, end: number): string {
@@ -202,6 +240,8 @@ export function PlanWorkspace({
   draftIdempotencyKey,
   dropIdempotencyKey,
   rememberUnsettledKey,
+  unsettledKeys,
+  unsettledKeysRef,
   draftsGenerationRef,
 }: PlanWorkspaceProps) {
   const [planView, setPlanView] = useState<PlanReviewView | null>(null);
@@ -322,6 +362,13 @@ export function PlanWorkspace({
       reviewRevisionRef.current = nextReview.revision;
       reviewCommentsRef.current = nextReview.review.comments;
       setPlanView((prev) => (prev ? { ...prev, review: nextReview } : prev));
+      setSubmitConflict((prev) =>
+        prev &&
+        (prev.generation !== nextReview.review.generation ||
+          prev.refreshedRevision !== nextReview.revision)
+          ? null
+          : prev,
+      );
       if (options?.syncSelection !== false) {
         syncSelectionForReview(nextReview, actor.github_user_id);
       }
@@ -344,6 +391,13 @@ export function PlanWorkspace({
       reviewRevisionRef.current = nextReview.revision;
       reviewCommentsRef.current = nextReview.review.comments;
       setPlanView(nextView);
+      setSubmitConflict((prev) =>
+        prev &&
+        (prev.generation !== nextReview.review.generation ||
+          prev.refreshedRevision !== nextReview.revision)
+          ? null
+          : prev,
+      );
       if (!options?.preserveError) {
         setPlanError(null);
       }
@@ -380,7 +434,9 @@ export function PlanWorkspace({
         }
         if (!isSameReviewTarget(view.review.review.target, target)) return;
 
-        applyFullPlanView(view);
+        if (!applyFullPlanView(view)) {
+          return;
+        }
         settleCooldownAfterReload(capturedCooldownSeq);
       } catch (error) {
         if (!isCurrentEpoch(capturedEpoch, epochSignal) || planLoadSeqRef.current !== loadSeq) {
@@ -742,12 +798,6 @@ export function PlanWorkspace({
       if (!generation || !planScopeKey || isRateLimitCooldownActive()) {
         return;
       }
-      if (
-        params.expectedCurrentRevision !== undefined &&
-        params.revision !== params.expectedCurrentRevision
-      ) {
-        return;
-      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedWriteEpoch = writeEpochRef.current;
@@ -756,7 +806,31 @@ export function PlanWorkspace({
       const capturedCooldownSeq = rateLimitSeqRef.current;
       const body = scopedDraftsRef.current[capturedScope]?.[params.draftKey] ?? '';
       if (!body.trim()) return;
-      const idempotencyKey = draftIdempotencyKey(capturedScope, params.draftKey, body);
+      const unsettledAttempt = findUnsettledPlanAttempt(
+        unsettledKeysRef.current,
+        capturedScope,
+        params.draftKey,
+        body,
+        generation,
+        params.itemUrl,
+        params.lines,
+      );
+      if (
+        !unsettledAttempt &&
+        params.expectedCurrentRevision !== undefined &&
+        params.revision !== params.expectedCurrentRevision
+      ) {
+        return;
+      }
+      const requestPayload: PlanCreatePayload = unsettledAttempt?.planPayload ?? {
+        generation,
+        body,
+        item_url: params.itemUrl,
+        revision: params.revision,
+        lines: params.lines,
+      };
+      const idempotencyKey =
+        unsettledAttempt?.key ?? draftIdempotencyKey(capturedScope, params.draftKey, body);
       const capturedDraftsGeneration = draftsGenerationRef.current;
       const writeIsCurrent = () => isCurrentWriteEpoch(capturedWriteEpoch, writeSignal);
       const reviewIsCurrent = () =>
@@ -767,17 +841,15 @@ export function PlanWorkspace({
       writeBusyTokenRef.current[`create:${params.draftKey}`] = busyToken;
       setCreateBusyKeys((prev) => ({ ...prev, [params.draftKey]: true }));
       clearCreateError(capturedScope, params.draftKey);
+      const beforeVisibleIds =
+        reviewGenRef.current === generation
+          ? new Set(reviewCommentsRef.current.map((c) => c.id))
+          : new Set<string>();
 
       try {
         const nextReview = await client.createPlanComment(
           planUrl,
-          {
-            generation,
-            body,
-            item_url: params.itemUrl,
-            revision: params.revision,
-            lines: params.lines,
-          },
+          requestPayload,
           { csrfToken, signal: writeSignal },
           idempotencyKey,
         );
@@ -788,6 +860,7 @@ export function PlanWorkspace({
             idempotencyKey,
             body,
             capturedDraftsGeneration,
+            requestPayload,
           );
           return;
         }
@@ -801,8 +874,15 @@ export function PlanWorkspace({
             : null;
 
         if (reviewIsCurrent()) {
-          applyReviewOnly(nextReview);
-          if (createdId) {
+          const currentVisibleIds =
+            reviewGenRef.current === nextReview.review.generation
+              ? new Set(reviewCommentsRef.current.map((c) => c.id))
+              : beforeVisibleIds;
+          const alreadyVisible =
+            createdId !== null &&
+            (beforeVisibleIds.has(createdId) || currentVisibleIds.has(createdId));
+          const applied = applyReviewOnly(nextReview);
+          if (applied && createdId && !alreadyVisible) {
             setSelectedSubmitIds((prev) => {
               const next = new Set(prev);
               next.add(createdId);
@@ -828,6 +908,7 @@ export function PlanWorkspace({
             idempotencyKey,
             body,
             capturedDraftsGeneration,
+            requestPayload,
           );
         }
         if (!writeIsCurrent()) return;
@@ -836,6 +917,29 @@ export function PlanWorkspace({
         if (isApiError(error) && error.code === 'idempotency_key_reused') {
           dropIdempotencyKey(capturedScope, params.draftKey, null);
           void reloadPlanAfterMutation();
+        } else if (
+          !writeMayHaveCommitted(error) &&
+          isApiError(error) &&
+          ![401, 403, 429].includes(error.status) &&
+          capturedDraftsGeneration === draftsGenerationRef.current
+        ) {
+          const hasUnsettledKey = (
+            unsettledKeysRef.current[capturedScope]?.[params.draftKey] ?? []
+          ).some((attempt) => attempt.key === idempotencyKey);
+          if (hasUnsettledKey) {
+            // Preserve the uncertain key across a 409/4xx on retry so a deferred first create
+            // cannot collide with a new key on a later save; clear only the pinned rev payload.
+            rememberUnsettledKey(
+              capturedScope,
+              params.draftKey,
+              idempotencyKey,
+              body,
+              capturedDraftsGeneration,
+            );
+          } else {
+            // A definitive non-auth/non-rate-limit 4xx on the first attempt proves it did not commit.
+            dropIdempotencyKey(capturedScope, params.draftKey, idempotencyKey);
+          }
         }
         setScopedCreateErrors((prev) => ({
           ...prev,
@@ -865,6 +969,7 @@ export function PlanWorkspace({
       writeControllerRef,
       rateLimitSeqRef,
       scopedDraftsRef,
+      unsettledKeysRef,
       draftIdempotencyKey,
       draftsGenerationRef,
       isCurrentWriteEpoch,
@@ -1378,15 +1483,22 @@ export function PlanWorkspace({
   );
 
   const publishSupersededSubmitResult = useCallback(
-    (expectedRevision: number, formatted: FormErrorState) => {
+    (expectedGeneration: string, expectedRevision: number, formatted: FormErrorState) => {
+      const currentGen = reviewGenRef.current;
       const currentRev = reviewRevisionRef.current;
-      if (currentRev !== null && currentRev !== expectedRevision) {
+      if (
+        currentGen === expectedGeneration &&
+        currentRev !== null &&
+        currentRev !== expectedRevision
+      ) {
         setSubmitConflict({
+          generation: currentGen,
           staleRevision: expectedRevision,
           refreshedRevision: currentRev,
           message: formatted.message,
         });
       } else {
+        setSubmitConflict(null);
         setSubmitError(formatted);
       }
     },
@@ -1395,6 +1507,7 @@ export function PlanWorkspace({
 
   const refreshAfterSubmitConflict = useCallback(
     async (
+      expectedGeneration: string,
       expectedRevision: number,
       formatted: FormErrorState,
       capturedEpoch: number,
@@ -1411,14 +1524,23 @@ export function PlanWorkspace({
           isLatestLoad && isSameReviewTarget(freshView.review.review.target, target)
             ? applyFullPlanView(freshView, { preserveError: true })
             : false;
-        if (applied && freshView.review.revision !== expectedRevision) {
-          setSubmitConflict({
-            staleRevision: expectedRevision,
-            refreshedRevision: freshView.review.revision,
-            message: formatted.message,
-          });
+        if (applied) {
+          if (
+            freshView.review.review.generation === expectedGeneration &&
+            freshView.review.revision !== expectedRevision
+          ) {
+            setSubmitConflict({
+              generation: freshView.review.review.generation,
+              staleRevision: expectedRevision,
+              refreshedRevision: freshView.review.revision,
+              message: formatted.message,
+            });
+          } else {
+            setSubmitConflict(null);
+            setSubmitError(formatted);
+          }
         } else {
-          publishSupersededSubmitResult(expectedRevision, formatted);
+          publishSupersededSubmitResult(expectedGeneration, expectedRevision, formatted);
         }
       } catch (innerError) {
         if (!mountedRef.current || !isCurrentEpoch(capturedEpoch, epochSignal)) {
@@ -1437,7 +1559,7 @@ export function PlanWorkspace({
         } else {
           // A concurrent reload superseded this conflict refresh; do not leak the stale
           // read failure or call handleApiFailure(innerError), and still surface the 409.
-          publishSupersededSubmitResult(expectedRevision, formatted);
+          publishSupersededSubmitResult(expectedGeneration, expectedRevision, formatted);
         }
       } finally {
         // Only clear planLoading when no newer load superseded this conflict refresh
@@ -1461,12 +1583,21 @@ export function PlanWorkspace({
   );
 
   const handleSubmitPlan = useCallback(
-    async (confirmConflictRevision?: number) => {
+    async (confirmConflict?: SubmitConflictConfirm) => {
       if (!reviewVersion || isRateLimitCooldownActive()) return;
+      if (
+        confirmConflict &&
+        (reviewVersion.review.generation !== confirmConflict.generation ||
+          reviewVersion.revision !== confirmConflict.revision)
+      ) {
+        setSubmitConflict(null);
+        return;
+      }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedCooldownSeq = rateLimitSeqRef.current;
-      const expectedRevision = confirmConflictRevision ?? reviewVersion.revision;
+      const expectedGeneration = confirmConflict?.generation ?? reviewVersion.review.generation;
+      const expectedRevision = confirmConflict?.revision ?? reviewVersion.revision;
       const selected = normalizeSelection(
         reviewVersion.review.comments,
         actor,
@@ -1482,7 +1613,7 @@ export function PlanWorkspace({
         const nextReview = await client.submitReview(
           target,
           {
-            generation: reviewVersion.review.generation,
+            generation: expectedGeneration,
             expected_revision: expectedRevision,
             selected,
           },
@@ -1500,7 +1631,13 @@ export function PlanWorkspace({
         const formatted = handleApiFailure(error, 'mutation');
         if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
         if (isApiError(error) && error.status === 409) {
-          await refreshAfterSubmitConflict(expectedRevision, formatted, capturedEpoch, epochSignal);
+          await refreshAfterSubmitConflict(
+            expectedGeneration,
+            expectedRevision,
+            formatted,
+            capturedEpoch,
+            epochSignal,
+          );
         } else {
           setSubmitError(formatted);
         }
@@ -1815,8 +1952,27 @@ export function PlanWorkspace({
 
                 const renderLineComposer = (composer: ActivePlanLineComposer) => {
                   const lDraftKey = lineDraftKey(item.url, composer.start, composer.end);
+                  const draftValue = drafts[lDraftKey] ?? '';
+                  const unsettledAttempt = findUnsettledPlanAttempt(
+                    unsettledKeys,
+                    planScopeKey,
+                    lDraftKey,
+                    draftValue,
+                    generation,
+                    item.url,
+                    { start: composer.start, end: composer.end },
+                  );
+                  const unsettledRetry =
+                    unsettledAttempt?.planPayload?.revision !== undefined &&
+                    (unsettledAttempt.planPayload.revision !== item.revision ||
+                      lineComposerOutOfRange)
+                      ? {
+                          attemptRevision: unsettledAttempt.planPayload.revision,
+                          currentRevision: item.revision,
+                        }
+                      : null;
                   const staleRevision =
-                    composer.revision !== item.revision
+                    !unsettledAttempt && composer.revision !== item.revision
                       ? {
                           draftRevision: composer.revision ?? null,
                           currentRevision: item.revision,
@@ -1828,12 +1984,13 @@ export function PlanWorkspace({
                         composer.end !== composer.start ? `–L${composer.end}` : ''
                       }`}
                       draftKey={lDraftKey}
-                      value={drafts[lDraftKey] ?? ''}
+                      value={draftValue}
                       error={createErrors[lDraftKey] ?? null}
                       busy={Boolean(createBusyKeys[lDraftKey])}
                       rateLimitActive={rateLimitActive}
                       staleRevision={staleRevision}
-                      outOfRange={lineComposerOutOfRange}
+                      unsettledRetry={unsettledRetry}
+                      outOfRange={!unsettledAttempt && lineComposerOutOfRange}
                       onConfirmRevision={() => {
                         setLineComposers((prev) => {
                           const current = prev[item.url] ?? composer;
@@ -1939,35 +2096,61 @@ export function PlanWorkspace({
                     </header>
 
                     <div className="rv-file-body">
-                      {itemComposerOpen && (
-                        <div className="rv-file-composer-wrap">
-                          <PlanCommentForm
-                            title={`Item comment on ${item.title}`}
-                            draftKey={iDraftKey}
-                            value={drafts[iDraftKey] ?? ''}
-                            error={createErrors[iDraftKey] ?? null}
-                            busy={Boolean(createBusyKeys[iDraftKey])}
-                            rateLimitActive={rateLimitActive}
-                            onChange={(val) => handleChangeDraft(iDraftKey, val)}
-                            onSubmit={() =>
-                              handleCreatePlanComment({
-                                itemUrl: item.url,
-                                revision: item.revision,
-                                draftKey: iDraftKey,
-                                closeOnSuccess: () =>
-                                  setOpenItemComposers((prev) => ({ ...prev, [item.url]: false })),
-                              })
-                            }
-                            onCancel={() => {
-                              setOpenItemComposers((prev) => ({ ...prev, [item.url]: false }));
-                              if (planScopeKey) {
-                                clearDraftKey(planScopeKey, iDraftKey);
-                                clearCreateError(planScopeKey, iDraftKey);
+                      {itemComposerOpen && (() => {
+                        const itemDraftValue = drafts[iDraftKey] ?? '';
+                        const unsettledItemAttempt = findUnsettledPlanAttempt(
+                          unsettledKeys,
+                          planScopeKey,
+                          iDraftKey,
+                          itemDraftValue,
+                          generation,
+                          item.url,
+                        );
+                        const itemUnsettledRetry =
+                          unsettledItemAttempt?.planPayload?.revision !== undefined &&
+                          unsettledItemAttempt.planPayload.revision !== item.revision
+                            ? {
+                                attemptRevision: unsettledItemAttempt.planPayload.revision,
+                                currentRevision: item.revision,
                               }
-                            }}
-                          />
-                        </div>
-                      )}
+                            : null;
+                        return (
+                          <div className="rv-file-composer-wrap">
+                            <PlanCommentForm
+                              title={`Item comment on ${item.title}`}
+                              draftKey={iDraftKey}
+                              value={itemDraftValue}
+                              error={createErrors[iDraftKey] ?? null}
+                              busy={Boolean(createBusyKeys[iDraftKey])}
+                              rateLimitActive={rateLimitActive}
+                              unsettledRetry={itemUnsettledRetry}
+                              onChange={(val) => handleChangeDraft(iDraftKey, val)}
+                              onSubmit={() =>
+                                handleCreatePlanComment({
+                                  itemUrl: item.url,
+                                  revision: item.revision,
+                                  draftKey: iDraftKey,
+                                  closeOnSuccess: () =>
+                                    setOpenItemComposers((prev) => ({
+                                      ...prev,
+                                      [item.url]: false,
+                                    })),
+                                })
+                              }
+                              onCancel={() => {
+                                setOpenItemComposers((prev) => ({
+                                  ...prev,
+                                  [item.url]: false,
+                                }));
+                                if (planScopeKey) {
+                                  clearDraftKey(planScopeKey, iDraftKey);
+                                  clearCreateError(planScopeKey, iDraftKey);
+                                }
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
 
                       {topComments.length > 0 && (
                         <div className="rv-file-annotations">
@@ -2143,6 +2326,7 @@ export function PlanWorkspace({
                       {attachment.eligible && attachment.preview === 'html' ? (
                         <div className="rv-attachment-frame-wrap">
                           <iframe
+                            key={refreshNonce}
                             className="rv-attachment-iframe"
                             sandbox=""
                             title={`HTML preview for ${label}`}
@@ -2152,6 +2336,7 @@ export function PlanWorkspace({
                       ) : attachment.eligible && attachment.preview === 'image' ? (
                         <div className="rv-attachment-image-wrap">
                           <img
+                            key={refreshNonce}
                             className="rv-attachment-image"
                             src={client.planAttachmentUrl(planUrl, attachment.url)}
                             alt={`Attachment preview for ${label}`}
@@ -2272,6 +2457,7 @@ interface PlanCommentFormProps {
   busy: boolean;
   rateLimitActive?: boolean;
   staleRevision?: { draftRevision: number | null; currentRevision: number } | null;
+  unsettledRetry?: { attemptRevision: number; currentRevision: number } | null;
   outOfRange?: boolean;
   onConfirmRevision?: () => void;
   onChange: (value: string) => void;
@@ -2287,6 +2473,7 @@ function PlanCommentForm({
   busy,
   rateLimitActive = false,
   staleRevision = null,
+  unsettledRetry = null,
   outOfRange = false,
   onConfirmRevision,
   onChange,
@@ -2329,7 +2516,20 @@ function PlanCommentForm({
         onChange={(event) => onChange(event.target.value)}
         required
       />
-      {outOfRange ? (
+      {unsettledRetry ? (
+        <div className="rv-conflict-banner" role="status">
+          <div className="rv-conflict-text">
+            <strong>
+              Previous save at rev {unsettledRetry.attemptRevision} may have committed (item is now
+              rev {unsettledRetry.currentRevision}).
+            </strong>{' '}
+            <span>
+              Save again to check whether the rev {unsettledRetry.attemptRevision} comment was
+              recorded before rebasing to rev {unsettledRetry.currentRevision}.
+            </span>
+          </div>
+        </div>
+      ) : outOfRange ? (
         <div className="rv-conflict-banner" role="status">
           <div className="rv-conflict-text">
             <strong>

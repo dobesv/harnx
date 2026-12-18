@@ -53,8 +53,20 @@ pub fn spawn(delivery: &Arc<Delivery>, committed: ReviewVersion) {
     ) {
         return;
     }
+    let Some(reserved) = delivery.reserve(&committed) else {
+        return;
+    };
     let delivery = Arc::clone(delivery);
-    tokio::spawn(async move { delivery.deliver(committed).await });
+    tokio::spawn(async move { delivery.deliver_reserved(committed, reserved).await });
+}
+
+/// The fence key of a delivered review's target, which also names it in logs.
+fn target_label(target: &ReviewTarget) -> Option<String> {
+    match target {
+        ReviewTarget::Commit { repo_id, head_sha } => Some(format!("repo {repo_id} @ {head_sha}")),
+        ReviewTarget::Plan { plan_url } => Some(format!("plan {plan_url}")),
+        _ => None,
+    }
 }
 
 impl Delivery {
@@ -85,39 +97,67 @@ impl Delivery {
         }
     }
 
+    /// Reserves the review's target in the fence before the task does anything else, so its
+    /// record outlives pruning while the task prepares its prompt.
+    fn reserve(&self, committed: &ReviewVersion) -> Option<fence::Reserved> {
+        target_label(&committed.review.target).map(|label| self.fence.reserve(&label))
+    }
+
+    #[cfg(test)]
     async fn deliver(&self, committed: ReviewVersion) {
+        if let Some(reserved) = self.reserve(&committed) {
+            self.deliver_reserved(committed, reserved).await;
+        }
+    }
+
+    async fn deliver_reserved(&self, committed: ReviewVersion, reserved: fence::Reserved) {
         match committed.review.target.clone() {
             ReviewTarget::Commit { repo_id, head_sha } => {
-                self.deliver_commit(committed, repo_id, &head_sha).await
+                self.deliver_commit(committed, reserved, repo_id, &head_sha)
+                    .await
             }
-            ReviewTarget::Plan { plan_url } => self.deliver_plan(committed, &plan_url).await,
+            ReviewTarget::Plan { plan_url } => {
+                self.deliver_plan(committed, reserved, &plan_url).await
+            }
             _ => {}
         }
     }
 
-    async fn deliver_commit(&self, committed: ReviewVersion, repo_id: u64, head_sha: &str) {
+    async fn deliver_commit(
+        &self,
+        committed: ReviewVersion,
+        reserved: fence::Reserved,
+        repo_id: u64,
+        head_sha: &str,
+    ) {
         let committed = committed.rebased(&self.url_base);
         let generation = committed.review.generation.clone();
         let revision = committed.revision;
-        let label = format!("repo {repo_id} @ {head_sha}");
         let Some(text) = prompt(&committed, repo_id, head_sha) else {
-            eprintln!("harnx-review delivery failed: review of {label} has no repository");
+            eprintln!(
+                "harnx-review delivery failed: review of {} has no repository",
+                reserved.key()
+            );
             return;
         };
-        self.fenced_send(&label, &committed, &text, |storage_key| {
+        self.fenced_send(reserved, &committed, &text, |storage_key| {
             admission_id(repo_id, head_sha, &generation, revision, storage_key)
         })
         .await;
     }
 
-    async fn deliver_plan(&self, committed: ReviewVersion, plan_url: &str) {
+    async fn deliver_plan(
+        &self,
+        committed: ReviewVersion,
+        reserved: fence::Reserved,
+        plan_url: &str,
+    ) {
         let committed = committed.rebased(&self.url_base);
         let generation = committed.review.generation.clone();
         let revision = committed.revision;
-        let label = format!("plan {plan_url}");
         let current = plan::current_revisions(self.plans.as_deref(), &committed).await;
         let text = plan::plan_prompt(&committed, plan_url, &current);
-        self.fenced_send(&label, &committed, &text, |storage_key| {
+        self.fenced_send(reserved, &committed, &text, |storage_key| {
             plan::plan_admission_id(plan_url, &generation, revision, storage_key)
         })
         .await;
@@ -129,14 +169,16 @@ impl Delivery {
     /// one still on its way.
     async fn fenced_send(
         &self,
-        label: &str,
+        reserved: fence::Reserved,
         committed: &ReviewVersion,
         text: &str,
         admission: impl Fn(&str) -> String,
     ) {
-        let Some(turn) = self.fence.admit(label, committed.revision).await else {
+        let label = reserved.key().to_owned();
+        let Some(turn) = reserved.admit(committed.revision).await else {
             return;
         };
+        let label = label.as_str();
         let rows = self.outbox.linked(&committed.review.target).await;
         let generation = &committed.review.generation;
         if self.send(label, rows, generation, text, admission).await {
@@ -261,14 +303,15 @@ pub(crate) fn prompt(committed: &ReviewVersion, repo_id: u64, head_sha: &str) ->
         head_sha,
         committed.review.url.clone(),
     );
-    let full = full_prompt(&review, repo_id);
+    let mut full = full_prompt(&review, repo_id);
+    let notice = crate::reviews::feedback::retrieval_notice(&committed.review.target, committed);
+    full.push_str(&format!("\nrevision: {}\n{notice}", committed.revision));
     if full.len() <= MACHINE_BYTES {
         return Some(full);
     }
     Some(format!(
-        "{}\n\nThe submitted feedback is larger than 64 KiB, too large to include here. Open the \
-         review URL to read it.\n",
-        header(&review)
+        "Review submitted for repo_id {repo_id}, head_sha {head_sha}\ngeneration: {}\nrevision: {}\n\nThe submitted feedback is larger than 64 KiB. {notice}",
+        committed.review.generation, committed.revision
     ))
 }
 
@@ -478,11 +521,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_feedback_falls_back_to_the_url() {
+    fn oversized_feedback_names_pinned_retrieval_arguments() {
         let body = "x".repeat(16 * 1024);
         let text = prompt(&version(5, &body, true), 42, &"a".repeat(40)).unwrap();
         assert!(text.len() < 1024, "{}", text.len());
-        assert!(text.contains("http://localhost/review"));
+        assert!(text.contains("reviews_feedback"));
+        assert!(text.contains("\"revision\":9"));
+        assert!(text.contains("\"repo_id\":42"));
+        assert!(text.contains("\"byte_offset\":0"));
+        assert!(!text.contains("Open the review URL"));
         assert!(text.contains("larger than 64 KiB"));
     }
 }

@@ -43,9 +43,28 @@ async fn link_answers_while_the_clone_fetch_is_held() {
         )
     );
     assert!(h.registration(&linked, &key).await.is_some());
+    // Registration and submitted feedback are usable before the background clone finishes.
+    let feedback = tokio::time::timeout(
+        Duration::from_secs(15),
+        h.call(
+            &key,
+            "feedback",
+            json!({"repo_id":42,"head_sha":linked["head_sha"],"generation":linked["generation"],"byte_offset":0}),
+        ),
+    )
+    .await
+    .expect("feedback must not wait for git")
+    .unwrap();
+    assert_eq!(feedback["review_exists"], true);
+    assert_eq!(feedback["ready"], false);
+    assert_eq!(feedback["generation"], linked["generation"]);
+    let projection: serde_json::Value =
+        serde_json::from_str(feedback["text"].as_str().unwrap()).unwrap();
+    assert_eq!(projection["comments"], json!([]));
+    assert_eq!(projection["reviewers"], json!([]));
     f.git.state.hold_git.store(false, Ordering::SeqCst);
     f.git.state.release_git.notify_waiters();
-    // No page request yet: the clone the link kicked off finishes on its own.
+    // No code request yet: the clone the link kicked off finishes on its own.
     let start = std::time::Instant::now();
     while cache.probe(42).await.unwrap() != RepoState::Ready
         || cache.try_elect(42).unwrap().is_none()

@@ -5,6 +5,7 @@ cases:
     expect:
       tools_include:
         - reviews_link_plan
+        - reviews_feedback
         - reviews_reply
         - reviews_resolve
       tools_exclude:
@@ -13,6 +14,16 @@ cases:
         - "## Plan Review Feedback"
         - "`reviews_link_plan`"
         - "never blocks handoff"
+        - "give the user the `url` it returns"
+        - "only valid while this worker runs"
+        - "read a cut comment in full with `reviews_feedback`"
+        - "`generation`, `revision` and `byte_offset: 0`"
+        - "`format: submitted_review_json`"
+        - "`next_byte_offset` as `byte_offset`"
+        - "read the current plan item before acting on an old quote"
+        - "On `feedback_changed`, discard collected"
+        - "not `repo_id` or `head_sha`"
+        - "pass the `version` it returns to `reviews_resolve`"
       prompt_excludes:
         - "{{"
         - "{%"
@@ -21,10 +32,12 @@ cases:
       tools_exclude:
         - reviews_link
         - reviews_link_plan
+        - reviews_feedback
         - reviews_reply
         - reviews_resolve
       prompt_excludes:
         - "## Plan Review Feedback"
+        - "reviews_feedback"
         - "reviews_link_plan"
         - "`reviews_reply`"
         - "`reviews_resolve`"

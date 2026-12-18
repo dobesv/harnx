@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `reviews_link_plan` and plan-targeted `reviews_reply` / `reviews_resolve`.
+//! `reviews_link_plan`, plan-targeted `reviews_reply` / `reviews_resolve`, and
+//! `reviews_feedback`.
 
 use super::{message, Harness, OTHER_KEY};
 use crate::{
@@ -371,6 +372,157 @@ async fn plan_reply_and_resolve_check_target_link_generation_and_incarnation() {
     assert!(message(h.call(&key, "resolve", again).await).starts_with("session_not_linked"));
 }
 
+async fn native_plan_feedback(h: &Harness, key: &str, args: Value) -> (String, Value, usize) {
+    let mut text = String::new();
+    let mut pages = 0;
+    let mut pinned = Value::Null;
+    loop {
+        let page = h
+            .call(key, "feedback", {
+                let mut a = args.clone();
+                a["byte_offset"] = json!(text.len());
+                if !pinned.is_null() {
+                    a["revision"] = pinned.clone();
+                }
+                a
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["byte_offset"], text.len());
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 32 * 1024);
+        pinned = page["revision"].clone();
+        text.push_str(page["text"].as_str().unwrap());
+        pages += 1;
+        match page["next_byte_offset"].as_u64() {
+            Some(next) => assert_eq!(next as usize, text.len()),
+            None => {
+                assert_eq!(page["total_bytes"].as_u64().unwrap(), text.len() as u64);
+                break;
+            }
+        }
+    }
+    (text, pinned, pages)
+}
+
+async fn http_plan_feedback(
+    h: &Harness,
+    plan: &PlanUrl,
+    generation: &str,
+    pinned: &Value,
+) -> String {
+    let mut text = String::new();
+    let mut next = 0;
+    loop {
+        let path = format!(
+            "{}?generation={generation}&revision={pinned}&byte_offset={next}",
+            api(plan, "/feedback")
+        );
+        let (status, page) = h.local.get(&path).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 32 * 1024);
+        assert_eq!(page["generation"], generation);
+        assert_eq!(&page["revision"], pinned);
+        assert_eq!(page["byte_offset"], text.len());
+        text.push_str(page["text"].as_str().unwrap());
+        match page["next_byte_offset"].as_u64() {
+            Some(n) => {
+                assert_eq!(n as usize, text.len());
+                next = n;
+            }
+            None => {
+                assert_eq!(page["total_bytes"], text.len());
+                break;
+            }
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn plan_feedback_pages_submitted_feedback_for_linked_sessions() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let (h, s, key) = with_local_session(&f).await;
+    let bodies: Vec<String> = ["a", "b", "c", "d", "é"]
+        .iter()
+        .map(|letter| letter.repeat(15 * 1024 / letter.len()))
+        .collect();
+    let draft = h.plan_draft(&key, &s.plan).await;
+    let revision = h.item_revision(&s.plan, &s.task).await;
+    let mut ids = Vec::new();
+    for body in &bodies {
+        let (id, _) = h
+            .plan_comment(&draft, PlanComment::line(body, &s.task, revision, 2))
+            .await;
+        ids.push(id);
+    }
+    let (private, _) = h
+        .plan_comment(&draft, PlanComment::whole("private draft", &s.html, None))
+        .await;
+    let submitted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    h.plan_submit(&s.plan, &submitted).await;
+    let args = |comment_id: Option<&str>, byte_offset: u64| {
+        let mut args = json!({
+            "plan_url": draft.plan.to_string(),
+            "generation": draft.generation,
+            "byte_offset": byte_offset,
+        });
+        if let Some(comment_id) = comment_id {
+            args["comment_id"] = json!(comment_id);
+        }
+        args
+    };
+
+    let (text, pinned, pages) = native_plan_feedback(&h, &key, args(None, 0)).await;
+    assert!(pages > 1, ">64 KiB of feedback takes more than one page");
+    for (id, body) in ids.iter().zip(&bodies) {
+        assert!(text.contains(id.as_str()), "{id} missing");
+        assert!(text.contains(body.as_str()), "a body was cut");
+    }
+    let decoded: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(decoded["plan_url"], s.plan.to_string());
+    assert!(!text.contains("private draft"), "drafts stay private");
+    assert!(!text.contains("[cut short"));
+
+    let http_text =
+        http_plan_feedback(&h, &s.plan, draft.generation.as_str().unwrap(), &pinned).await;
+    assert_eq!(http_text, text);
+
+    // A comment-only small read retains its structured shape.
+    let mut one_args = args(Some(&ids[1]), 0);
+    one_args.as_object_mut().unwrap().remove("byte_offset");
+    let one = h.call(&key, "feedback", one_args).await.unwrap();
+    assert_eq!(one["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(one["comments"][0]["body"], bodies[1]);
+
+    // Drafts, unknown comments and offsets past the end are refused.
+    for comment in [private.as_str(), "nope"] {
+        let error = message(h.call(&key, "feedback", args(Some(comment), 0)).await);
+        assert!(
+            error.contains("not a submitted comment"),
+            "{comment}: {error}"
+        );
+    }
+    let error = message(
+        h.call(&key, "feedback", args(None, text.len() as u64 + 1))
+            .await,
+    );
+    assert!(error.starts_with("invalid_request"), "{error}");
+    // Even a reply changes the pinned snapshot. No text is returned for a stale continuation.
+    let thread_version = decoded["comments"][0]["version"].as_u64().unwrap();
+    let mut reply = plan_thread(&draft, &ids[0], thread_version);
+    reply["body"] = json!("answered");
+    h.call(&key, "reply", reply).await.unwrap();
+    let mut stale_revision = args(None, 1);
+    stale_revision["revision"] = pinned.clone();
+    assert!(message(h.call(&key, "feedback", stale_revision).await).starts_with("feedback_changed"));
+    // Sessions that never linked the plan, and stale generations, read nothing.
+    assert!(message(h.call(OTHER_KEY, "feedback", args(None, 0)).await)
+        .starts_with("session_not_linked"));
+    let mut stale = args(None, 0);
+    stale["generation"] = json!("older-generation");
+    assert!(message(h.call(&key, "feedback", stale).await).starts_with("session_not_linked"));
+}
+
 #[tokio::test]
 async fn hosted_tools_refuse_plan_reviews() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
@@ -405,6 +557,15 @@ async fn hosted_tools_refuse_plan_reviews() {
             &key,
             "reply",
             json!({"plan_url": s.plan.to_string(), "comment_id": "c", "generation": "g", "version": 1, "body": "x"}),
+        )
+        .await,
+    );
+    assert!(error.starts_with("plan_reviews_unavailable"), "{error}");
+    let error = message(
+        h.call(
+            &key,
+            "feedback",
+            json!({"plan_url": s.plan.to_string(), "generation": "g"}),
         )
         .await,
     );

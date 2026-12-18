@@ -7,12 +7,14 @@ import type {
   FileEntry,
   InvalidateEvent,
   LineSelection,
+  PlanCreatePayload,
   ReviewComment,
   ReviewTarget,
   ReviewVersion,
   RuntimeConfig,
   SessionInfo,
   Snapshot,
+  UnsettledAttempt,
   ViewedState,
   ViewedVersion,
 } from './types.ts';
@@ -58,7 +60,11 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { FileTree } from './components/FileTree.tsx';
 import { DiffWorkspace, type ActiveLineComposer } from './components/DiffWorkspace.tsx';
 import { PlanWorkspace } from './components/PlanWorkspace.tsx';
-import { SubmitBar, type SubmitConflictState } from './components/SubmitBar.tsx';
+import {
+  SubmitBar,
+  type SubmitConflictConfirm,
+  type SubmitConflictState,
+} from './components/SubmitBar.tsx';
 import type {
   EditBaseline,
   EditReconcileMode,
@@ -101,11 +107,6 @@ function retainDraftKeys(
  */
 function writeMayHaveCommitted(error: unknown): boolean {
   return !isApiError(error) || error.status >= 500;
-}
-
-interface UnsettledAttempt {
-  key: string;
-  body: string;
 }
 
 /** Unsettled attempts kept per draft; the oldest give way first. */
@@ -250,6 +251,9 @@ export function App() {
   const [viewedBannerError, setViewedBannerError] = useState<FormErrorState | null>(null);
 
   const [selectedSubmitIds, setSelectedSubmitIds] = useState<Set<string>>(() => new Set());
+  const [unsettledKeys, setUnsettledKeys] = useState<
+    Record<string, Record<string, UnsettledAttempt[]>>
+  >({});
   const [submitBusy, setSubmitBusy] = useState(false);
   const [submitError, setSubmitError] = useState<FormErrorState | null>(null);
   const [submitConflict, setSubmitConflict] = useState<SubmitConflictState | null>(null);
@@ -406,7 +410,9 @@ export function App() {
       } else {
         nextBucket[draftKey] = attempts;
       }
-      unsettledKeysRef.current = { ...unsettledKeysRef.current, [scope]: nextBucket };
+      const next = { ...unsettledKeysRef.current, [scope]: nextBucket };
+      unsettledKeysRef.current = next;
+      setUnsettledKeys(next);
     },
     [],
   );
@@ -455,12 +461,20 @@ export function App() {
    * key clears it: a later 4xx (such as a 429) proves nothing about the earlier attempt.
    */
   const rememberUnsettledKey = useCallback(
-    (scope: string, draftKey: string, key: string, body: string, draftsGeneration: number) => {
+    (
+      scope: string,
+      draftKey: string,
+      key: string,
+      body: string,
+      draftsGeneration: number,
+      planPayload?: PlanCreatePayload,
+    ) => {
       if (draftsGeneration !== draftsGenerationRef.current) return;
       const others = (unsettledKeysRef.current[scope]?.[draftKey] ?? []).filter(
         (a) => a.key !== key && a.body !== body,
       );
-      setUnsettledAttempts(scope, draftKey, [...others, { key, body }].slice(-UNSETTLED_PER_DRAFT));
+      const nextAttempt: UnsettledAttempt = planPayload ? { key, body, planPayload } : { key, body };
+      setUnsettledAttempts(scope, draftKey, [...others, nextAttempt].slice(-UNSETTLED_PER_DRAFT));
     },
     [setUnsettledAttempts],
   );
@@ -548,6 +562,7 @@ export function App() {
     scopedDraftsRef.current = {};
     idempotencyKeysRef.current = {};
     unsettledKeysRef.current = {};
+    setUnsettledKeys({});
     draftsGenerationRef.current += 1;
     setScopedDrafts({});
     setScopedOpenFileComposers({});
@@ -781,6 +796,11 @@ export function App() {
       reviewRevisionRef.current = nextReview.revision;
       reviewCommentsRef.current = nextReview.review.comments;
       setReviewVersion(nextReview);
+      setSubmitConflict((prev) =>
+        prev && (prev.generation !== nextGen || prev.refreshedRevision !== nextReview.revision)
+          ? null
+          : prev,
+      );
       if (options?.syncSelection !== false) {
         syncSelectionForNewReview(nextReview, actorId);
       }
@@ -2826,17 +2846,26 @@ export function App() {
   );
 
   const handleSubmitReview = useCallback(
-    async (confirmConflictRevision?: number) => {
+    async (confirmConflict?: SubmitConflictConfirm) => {
       const activeSession = sessionRef.current;
       const capturedCooldownSeq = rateLimitSeqRef.current;
       if (!client || !activeSession || !target || !reviewVersion || isRateLimitCooldownActive()) {
+        return;
+      }
+      if (
+        confirmConflict &&
+        (reviewVersion.review.generation !== confirmConflict.generation ||
+          reviewVersion.revision !== confirmConflict.revision)
+      ) {
+        setSubmitConflict(null);
         return;
       }
       const capturedEpoch = contextEpochRef.current;
       const epochSignal = epochControllerRef.current.signal;
       const capturedTarget = target;
       const capturedActorId = activeSession.actor.github_user_id;
-      const expectedRevision = confirmConflictRevision ?? reviewVersion.revision;
+      const expectedGeneration = confirmConflict?.generation ?? reviewVersion.review.generation;
+      const expectedRevision = confirmConflict?.revision ?? reviewVersion.revision;
       const selected = normalizeSelection(
         reviewVersion.review.comments,
         activeSession.actor,
@@ -2849,7 +2878,7 @@ export function App() {
         const nextReview = await client.submitReview(
           capturedTarget,
           {
-            generation: reviewVersion.review.generation,
+            generation: expectedGeneration,
             expected_revision: expectedRevision,
             selected,
           },
@@ -2871,16 +2900,29 @@ export function App() {
             const fresh = await client.getReview(capturedTarget, epochSignal);
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             if (!isSameReviewTarget(fresh.review.target, capturedTarget)) return;
-            applyReviewState(fresh, capturedActorId, { syncSelection: false });
-            setSubmitConflict({
-              staleRevision: expectedRevision,
-              refreshedRevision: fresh.revision,
-              message: formatted.message,
-            });
+            const applied = applyReviewState(fresh, capturedActorId, { syncSelection: false });
+            const resolvedGen = applied ? fresh.review.generation : reviewGenRef.current;
+            const resolvedRev = applied ? fresh.revision : reviewRevisionRef.current;
+            if (
+              resolvedGen === expectedGeneration &&
+              resolvedRev !== null &&
+              resolvedRev !== expectedRevision
+            ) {
+              setSubmitConflict({
+                generation: resolvedGen,
+                staleRevision: expectedRevision,
+                refreshedRevision: resolvedRev,
+                message: formatted.message,
+              });
+            } else {
+              setSubmitConflict(null);
+              setSubmitError(formatted);
+            }
           } catch (innerError) {
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
             const innerFormatted = handleApiFailure(innerError, 'read');
             if (!isCurrentEpoch(capturedEpoch, epochSignal)) return;
+            setSubmitConflict(null);
             setSubmitError(innerFormatted);
           }
         } else {
@@ -3545,6 +3587,8 @@ export function App() {
           draftIdempotencyKey={draftIdempotencyKey}
           dropIdempotencyKey={dropIdempotencyKey}
           rememberUnsettledKey={rememberUnsettledKey}
+          unsettledKeys={unsettledKeys}
+          unsettledKeysRef={unsettledKeysRef}
           draftsGenerationRef={draftsGenerationRef}
         />
       ) : (

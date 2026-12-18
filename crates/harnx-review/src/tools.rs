@@ -4,12 +4,14 @@
 //!
 //! `link` opens the review for a pushed head and `link_plan` (local mode only) the review for a
 //! harnx plan; both record the calling session in [`Registrations`], so a later submit can
-//! prompt it. `reply` and `resolve` act on submitted comments for linked sessions only. Every
+//! prompt it. `reply` and `resolve` act on submitted comments for linked sessions only, and
+//! `feedback` lets a linked session page through submitted plan or diff feedback. Every
 //! call needs the session identity the worker attests in [`ToolInvocationContext`];
 //! model-supplied arguments never name the session.
 
 mod caller;
 mod dispatch;
+mod feedback;
 mod listing;
 mod server;
 mod specs;

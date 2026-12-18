@@ -14,6 +14,13 @@
 //! when a selection changes, so a revision bumped by an unrelated edit never blocks a later
 //! delivery. The order lives in this process: hosted instances running side by side each
 //! order only their own deliveries.
+//!
+//! A delivery task reserves its target ([`Fence::reserve`]) when it is spawned, before it
+//! reads plan items, and keeps the reservation until it has sent or been dropped. Pruning
+//! forgets only targets no task holds, so a newer revision's record can't be forgotten while
+//! an older task for the same review is still preparing its prompt. Reserving doesn't wait:
+//! item reads for one review still run side by side, and only admission and sending are
+//! serialized.
 
 use std::{
     collections::HashMap,
@@ -22,7 +29,7 @@ use std::{
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Targets remembered before idle entries are pruned.
-const PRUNE_AT: usize = 1024;
+pub(super) const PRUNE_AT: usize = 1024;
 
 /// The revision last delivered to one review target.
 type Last = Option<u64>;
@@ -49,36 +56,60 @@ impl Admitted {
     }
 }
 
-impl Fence {
-    /// Waits for any delivery to `key` already sending, then admits this one unless
+/// A delivery task's hold on its target, from when the task is spawned until it has sent.
+/// While any task holds one, the target's record isn't pruned.
+pub(super) struct Reserved {
+    key: String,
+    slot: Arc<Mutex<Last>>,
+}
+
+impl Reserved {
+    /// The target's name, for logs.
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Waits for any delivery to this target already sending, then admits this one unless
     /// `revision` or a later one was already delivered, which it logs.
-    pub(super) async fn admit(&self, key: &str, revision: u64) -> Option<Admitted> {
-        let last = self.slot(key).lock_owned().await;
+    pub(super) async fn admit(self, revision: u64) -> Option<Admitted> {
+        let last = self.slot.lock_owned().await;
         if let Some(delivered) = *last {
             if delivered >= revision {
                 eprintln!(
-                    "harnx-review delivery skipped: {key} revision {revision} is superseded by \
-                     revision {delivered}"
+                    "harnx-review delivery skipped: {} revision {revision} is superseded by \
+                     revision {delivered}",
+                    self.key
                 );
                 return None;
             }
         }
         Some(Admitted { last, revision })
     }
+}
 
-    fn slot(&self, key: &str) -> Arc<Mutex<Last>> {
+impl Fence {
+    /// Reserves `key` for a delivery task without waiting.
+    pub(super) fn reserve(&self, key: &str) -> Reserved {
         let mut targets = self
             .targets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if targets.len() >= PRUNE_AT {
-            // Every admission adds an entry, delivered or not, so this map holds one per
-            // review seen. An entry nobody holds only remembers a revision; once 1024 are kept,
-            // the idle ones are all forgotten, and a late, older delivery for one of those
-            // reviews then goes out: one stale prompt at most.
+            // An entry no task holds only remembers a revision. Once 1024 are kept, those are
+            // forgotten; a task for an older revision of one of them would have to be spawned
+            // after that, which a submit committed before the newer one almost never is.
             targets.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
-        Arc::clone(targets.entry(key.to_owned()).or_default())
+        let slot = Arc::clone(targets.entry(key.to_owned()).or_default());
+        Reserved {
+            key: key.to_owned(),
+            slot,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn admit(&self, key: &str, revision: u64) -> Option<Admitted> {
+        self.reserve(key).admit(revision).await
     }
 }
 
@@ -156,5 +187,24 @@ mod tests {
         );
         assert!(deliver(&fence, "plan 0", 1).await);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_target_keeps_its_record_through_pruning() {
+        // An older task reserves its target and is still reading plan items while a newer
+        // revision is delivered and enough other reviews go by to prune.
+        let fence = Fence::default();
+        let older = fence.reserve("plan");
+        assert!(deliver(&fence, "plan", 10).await);
+        for n in 0..PRUNE_AT {
+            assert!(deliver(&fence, &format!("other {n}"), 1).await);
+        }
+        assert!(older.admit(9).await.is_none());
+
+        // Once nobody holds it, the target is pruned like any other.
+        for n in 0..PRUNE_AT {
+            assert!(deliver(&fence, &format!("more {n}"), 1).await);
+        }
+        assert!(!fence.targets.lock().unwrap().contains_key("plan"));
     }
 }

@@ -3928,4 +3928,223 @@ describe('Review App UX & contract invariants', () => {
       expect(reviewGetCount).toBe(0);
     },
   );
+
+  it('surfaces visible confirmation against actual applied SSE state when 409 conflict GET returns stale revision, and errors on non-confirmable outcomes', async () => {
+    const aliceComment: ReviewDoc['comments'][number] = {
+      id: '1'.repeat(32),
+      author: { kind: 'github', github_user_id: 7, login: 'alice' },
+      content_version: 1,
+      version: 1,
+      body: 'Existing comment',
+      anchor: {
+        snapshot: {
+          repo: { id: 42, name: { owner: 'owner', name: 'repo' }, default_branch: 'main' },
+          source: 'github',
+          base_sha: baseSha,
+          head_sha: headSha,
+          merge_base_sha: mergeBaseSha,
+          worktree: null,
+        },
+        file: {
+          status: 'M',
+          old_path: 'edit.txt',
+          new_path: 'edit.txt',
+          old_id: '1'.repeat(40),
+          new_id: '2'.repeat(40),
+          old_mode: '100644',
+          new_mode: '100644',
+          additions: 1,
+          deletions: 1,
+          binary: false,
+          large: false,
+        },
+        quote: null,
+        url: 'http://localhost/review/owner/repo/compare/a...b',
+      },
+      replies: [],
+      completed: false,
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+
+    const rev1 = makeReview(1, [aliceComment]);
+    const rev2Stale = makeReview(2, [aliceComment]);
+    const rev3Sse = makeReview(3, [aliceComment]);
+    const rev6Accepted = makeReview(6, [aliceComment]);
+    const rev7OtherGen: ReviewVersion = {
+      revision: 7,
+      review: { ...rev1.review, generation: 'e'.repeat(32) },
+    };
+
+    let currentViewedReview = rev1;
+    let viewedGetCount = 0;
+    let conflictGetDeferred: { resolve: (res: Response) => void } | null = null;
+    let holdConflictGet = true;
+    let nextConflictGetResponse: Response | null = null;
+    const submitPayloads: Array<{
+      generation: string;
+      expected_revision: number;
+      selected: Array<{ id: string; content_version: number }>;
+    }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/review/api/config')) {
+          return jsonResponse({
+            public_base: 'http://localhost/review/',
+            api_base: 'http://localhost/review/api/',
+            auth_required: false,
+          });
+        }
+        if (url.endsWith('/review/api/auth/session')) {
+          return jsonResponse({
+            actor: { github_user_id: 7, login: 'alice' },
+            csrf_token: 'csrf-race-test',
+            expires_at: '2030-01-01T00:00:00Z',
+          });
+        }
+        if (url.includes('/review/api/compare')) {
+          return jsonResponse(makeComparison(rev1));
+        }
+        if (url.endsWith('/review/api/file')) {
+          return jsonResponse({
+            file: aliceComment.anchor.file!,
+            old_content: 'a\n',
+            new_content: 'b\n',
+            patch: null,
+            placeholder: null,
+          } satisfies FileContent);
+        }
+        if (url.includes('/viewed') && method === 'GET') {
+          viewedGetCount += 1;
+          return jsonResponse({
+            revision: 0,
+            viewed: { generation: currentViewedReview.review.generation, github_user_id: 7, files: {} },
+            review: currentViewedReview,
+          } satisfies ViewedVersion);
+        }
+        if (url.endsWith(`/review/api/reviews/42/${headSha}`) && method === 'GET') {
+          if (holdConflictGet) {
+            return await new Promise<Response>((resolve) => {
+              conflictGetDeferred = { resolve };
+            });
+          }
+          return nextConflictGetResponse ?? jsonResponse(rev6Accepted);
+        }
+        if (url.includes('/submit') && method === 'POST') {
+          const body = JSON.parse(String(init?.body)) as {
+            generation: string;
+            expected_revision: number;
+            selected: Array<{ id: string; content_version: number }>;
+          };
+          submitPayloads.push(body);
+          if (body.expected_revision === 1 || body.expected_revision === 4 || body.expected_revision === 6) {
+            return jsonResponse(
+              { error: 'review_conflict', message: `Stale submit rev ${body.expected_revision}` },
+              409,
+            );
+          }
+          return jsonResponse({
+            ...rev3Sse,
+            revision: body.expected_revision + 1,
+            review: {
+              ...rev3Sse.review,
+              generation: body.generation,
+              reviewers: {
+                '7': {
+                  author: { kind: 'github', github_user_id: 7, login: 'alice' },
+                  selected: [{ id: aliceComment.id, content_version: 1 }],
+                },
+              },
+            },
+          });
+        }
+        return jsonResponse({ error: 'unexpected', message: `${method} ${url}` }, 500);
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText('Existing comment');
+    await waitFor(() => expect(MockEventSource.instances.length).toBe(1));
+
+    // 1. Submit at rev 1 -> 409 -> conflict GET held open while SSE applies (gen1, rev 3)
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    await waitFor(() => expect(conflictGetDeferred).not.toBeNull());
+
+    currentViewedReview = rev3Sse;
+    const viewedBeforeSse = viewedGetCount;
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'review',
+        generation,
+        review_revision: 3,
+      });
+    });
+    await waitFor(() => {
+      expect(viewedGetCount).toBe(viewedBeforeSse + 1);
+    });
+    expect(screen.getByRole('button', { name: 'Submitting...' })).toBeDisabled();
+
+    // Stale conflict GET resolves with rev 2 (rejected by applyReviewState):
+    // UI must show visible confirmation bound to actual applied rev 3 (not hidden rev 2).
+    await act(async () => {
+      conflictGetDeferred!.resolve(jsonResponse(rev2Stale));
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText(/Submit conflict detected \(revision 1 → 3\)/i),
+    ).toBeInTheDocument();
+    const confirmBtn = screen.getByRole('button', { name: /Confirm Submit feedback \(1\)/i });
+    expect(confirmBtn).toBeEnabled();
+    await user.click(confirmBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Ready \(1 selected\)/i)).toBeInTheDocument();
+    });
+    expect(submitPayloads).toEqual([
+      {
+        generation,
+        expected_revision: 1,
+        selected: [{ id: aliceComment.id, content_version: 1 }],
+      },
+      {
+        generation,
+        expected_revision: 3,
+        selected: [{ id: aliceComment.id, content_version: 1 }],
+      },
+    ]);
+
+    // 2. Accepted GET at rev 6 after SSE rev 4 still shows normal confirmation (4 → 6)
+    currentViewedReview = makeReview(4, [aliceComment]);
+    const viewedBeforeStep2 = viewedGetCount;
+    await act(async () => {
+      MockEventSource.instances[0].emit('invalidate', {
+        reason: 'review',
+        generation,
+        review_revision: 4,
+      });
+    });
+    await waitFor(() => {
+      expect(viewedGetCount).toBe(viewedBeforeStep2 + 1);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Submit feedback \(1\)/i })).toBeEnabled();
+    });
+    holdConflictGet = false;
+    nextConflictGetResponse = jsonResponse(rev6Accepted);
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    expect(
+      await screen.findByText(/Submit conflict detected \(revision 4 → 6\)/i),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // 3. Generation change on 409 GET clears confirmation and renders a visible error
+    nextConflictGetResponse = jsonResponse(rev7OtherGen);
+    await user.click(screen.getByRole('button', { name: /Submit feedback \(1\)/i }));
+    expect(await screen.findByText('Stale submit rev 6')).toBeInTheDocument();
+    expect(screen.queryByText(/Submit conflict detected/i)).not.toBeInTheDocument();
+  });
 });

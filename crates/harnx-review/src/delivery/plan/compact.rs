@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Plan feedback over the 64 KiB prompt limit. The agent has no tool to read a review, so
+//! Plan feedback over the 64 KiB prompt limit. The shared reader provides complete text, so
 //! every comment keeps as much of its body as fits: the room left is shared between the
 //! comments still to come, and each body and quote is cut short to its share.
 
@@ -32,8 +32,8 @@ pub(super) fn compact_plan_feedback(
     let _ = writeln!(
         text,
         "\n{} submitted comment(s), larger than 64 KiB together: long bodies and quotes are \
-         cut short. Open the review URL to read them in full, and read a cut comment there \
-         before acting on it.",
+         cut short. Read complete feedback with reviews_feedback using the exact arguments above \
+         before acting; it includes comments left out below.",
         comments.len()
     );
     if comments.iter().any(has_quote) {

@@ -4,6 +4,7 @@
 
 pub mod api;
 mod events;
+pub(crate) mod feedback;
 pub mod idempotency;
 pub mod model;
 mod mutation;

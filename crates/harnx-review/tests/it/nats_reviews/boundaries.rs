@@ -134,7 +134,7 @@ async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and
 }
 
 #[tokio::test]
-async fn oversized_machine_output_is_explicit_and_review_quota_rejection_is_atomic() {
+async fn oversized_machine_output_is_paged_and_review_quota_rejection_is_atomic() {
     let f = ReviewFixture::new().await;
     let comparison = f.compare(&f.a, &f.alice).await;
     let mut saved = comparison["review"].clone();
@@ -149,19 +149,17 @@ async fn oversized_machine_output_is_explicit_and_review_quota_rejection_is_atom
         .request(
             &f.b,
             Method::GET,
-            &f.machine_path(),
+            &format!("{}?byte_offset=0", f.machine_path()),
             machine_headers(),
             None,
         )
         .await;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response.status(), StatusCode::OK);
     let value: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(value["error"], "review_output_too_large");
-    assert!(value["url"]
-        .as_str()
-        .unwrap()
-        .contains("/review/owner/repo/compare/"));
-    assert!(value.get("ready").is_none());
+    assert_eq!(value["format"], "submitted_review_json");
+    assert_eq!(value["ready"], true);
+    assert!(value["next_byte_offset"].as_u64().is_some());
+    assert_eq!(value["repo_id"], 42);
     loop {
         let previous = f.read(&f.a, &f.alice).await;
         let response = f.request(&f.a,Method::POST,&f.endpoint("/comments"),f.alice.write(),Some(json!({"generation":previous["review"]["generation"],"body":"x".repeat(16*1024),"locator":{"snapshot":comparison["snapshot"],"file":comparison["files"][0]},"lines":null}))).await;

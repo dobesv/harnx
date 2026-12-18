@@ -3,6 +3,26 @@ cases:
   - name: review a pushed revision
     tool_inventory: fixtures/reviews.yaml
     expect:
-      tools_include: [reviews_link]
+      tools_include: [reviews_link, reviews_feedback, reviews_reply, reviews_resolve]
       tools_exclude: [reviews_link_plan]
-      prompt_excludes: ["## Plan Review Feedback"]
+      prompt_contains:
+        - "Read complete submitted feedback with `reviews_feedback`"
+        - "`next_byte_offset` as `byte_offset` until null"
+        - "On `feedback_changed`,"
+        - "`byte_offset: 0`"
+        - "`format: submitted_review_json`"
+        - "incomplete page as an empty approval"
+        - "Review URLs are for sharing with the user, not for"
+        - "agent feedback retrieval."
+      prompt_excludes:
+        - "## Plan Review Feedback"
+        - "bash_review_"
+        - "bash_wait_for_pr_stable"
+  - name: review server absent
+    expect:
+      tools_exclude: [reviews_link, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      prompt_excludes:
+        - "Read complete submitted feedback with `reviews_feedback`"
+        - "## Plan Review Feedback"
+        - "bash_review_"
+        - "bash_wait_for_pr_stable"

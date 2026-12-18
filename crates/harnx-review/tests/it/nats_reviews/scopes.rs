@@ -39,14 +39,7 @@ async fn scoped_app(f: &ReviewFixture, scope: MachineScope) -> Router {
 #[tokio::test]
 async fn read_reply_resolve_scopes_are_independent_and_return_no_shared_drafts() {
     let f = ReviewFixture::new().await;
-    let (comparison, saved, generation) = f.saved_comment("submitted").await;
-    f.submit(
-        &f.a,
-        &f.alice,
-        &saved,
-        selection(saved["review"]["comments"].as_array().unwrap()),
-    )
-    .await;
+    let (comparison, saved, generation) = f.submitted_comment("submitted").await;
     f.comment(
         &f.a,
         &f.bob,
@@ -102,6 +95,108 @@ fn expected(allowed: bool) -> StatusCode {
     } else {
         StatusCode::FORBIDDEN
     }
+}
+
+#[tokio::test]
+async fn machine_feedback_explicit_github_matches_default_and_preserves_query_validation() {
+    let f = ReviewFixture::new().await;
+    let (comparison, saved, generation) = f.saved_comment(&"é".repeat(7 * 1024)).await;
+    f.submit(
+        &f.a,
+        &f.alice,
+        &saved,
+        selection(saved["review"]["comments"].as_array().unwrap()),
+    )
+    .await;
+    f.comment(&f.b, &f.bob, &comparison, "private draft").await;
+    let submitted = f.machine().await;
+    assert_eq!(submitted["comments"], saved["review"]["comments"]);
+    let path = f.machine_path();
+    let explicit = f
+        .json(
+            &f.b,
+            Method::GET,
+            &format!("{path}?source=github"),
+            machine_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(explicit, submitted);
+
+    let id = submitted["comments"][0]["id"].as_str().unwrap();
+    let revision = submitted["revision"].as_u64().unwrap();
+    let pins = format!("generation={generation}&revision={revision}&comment_id={id}");
+    let page = f
+        .json(
+            &f.a,
+            Method::GET,
+            &format!("{path}?source=github&{pins}&byte_offset=0"),
+            machine_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(page["format"], "submitted_review_json");
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 32 * 1024);
+    let mut recovered = page["text"].as_str().unwrap().to_owned();
+    let mut next = Some(page["next_byte_offset"].as_u64().unwrap());
+    while let Some(offset) = next {
+        let continuation = f
+            .json(
+                &f.b,
+                Method::GET,
+                &format!("{path}?source=github&{pins}&byte_offset={offset}"),
+                machine_headers(),
+                None,
+            )
+            .await;
+        assert!(serde_json::to_vec(&continuation).unwrap().len() <= 32 * 1024);
+        assert_eq!(continuation["revision"], page["revision"]);
+        recovered.push_str(continuation["text"].as_str().unwrap());
+        next = continuation["next_byte_offset"].as_u64();
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&recovered).unwrap(),
+        submitted
+    );
+
+    for query in [
+        "source=local",
+        "source=worktree",
+        "source=github&mapping=owner%2Frepo&fingerprint=abc",
+        "source=github&unexpected=true",
+        "source=github&revision=invalid",
+        "source=github&byte_offset=-1",
+        "source=github&byte_offset=1",
+        "source=github&source=github",
+    ] {
+        let response = f
+            .request(
+                &f.a,
+                Method::GET,
+                &format!("{path}?{query}"),
+                machine_headers(),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+    let stale = f
+        .request(
+            &f.a,
+            Method::GET,
+            &format!(
+                "{path}?source=github&generation={generation}&revision={}&byte_offset=1",
+                revision + 1
+            ),
+            machine_headers(),
+            None,
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale.json::<serde_json::Value>().await.unwrap()["error"],
+        "feedback_changed"
+    );
 }
 
 #[tokio::test]

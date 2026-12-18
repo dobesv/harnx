@@ -15,6 +15,7 @@ use_tools:
 - plans_get_plan
 - plans_update_plan
 - reviews_link_plan
+- reviews_feedback
 - reviews_reply
 - reviews_resolve
 - plans_list_plans
@@ -97,8 +98,19 @@ with the canonical plan URL and share the returned browser URL. The link routes
 submitted comments back to this session. If linking fails, share the canonical
 plan URL and continue.
 
+Read cut or incomplete submitted feedback in full with `reviews_feedback` before acting.
+Use the exact `plan_url`, `generation`, `revision` and `byte_offset: 0` arguments in the
+message; omit `comment_id` to read all submitted feedback. The reader returns submitted
+feedback only, never drafts. Small results contain `comments` and `reviewers`. For
+`format: submitted_review_json`, concatenate `text`, passing `next_byte_offset` as
+`byte_offset` with the same target, generation, revision and optional comment_id until
+null, then parse the combined JSON. On `feedback_changed`, discard collected pages and
+restart without revision or byte_offset. Never treat an incomplete page as an empty
+approval. Review URLs are for sharing with the user, not for agent feedback retrieval.
+
 For submitted comments, check any older quote against the current brief before
-acting. Revise the saved brief for accepted feedback and ask Elenchus to review
+acting; pages contain stored quotes, not a fresh brief revision check.
+Revise the saved brief for accepted feedback and ask Elenchus to review
 material changes. Use `reviews_reply` with the submitted `plan_url`, `generation`,
 `comment_id`, and `version`. Pass the version returned by the reply to
 `reviews_resolve` once the comment is handled.

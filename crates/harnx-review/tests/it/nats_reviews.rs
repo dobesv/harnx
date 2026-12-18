@@ -5,6 +5,7 @@ mod boundaries;
 mod events;
 pub(crate) mod fixture;
 mod idempotency;
+mod machine_feedback;
 mod machine_replies;
 mod metrics;
 mod open;

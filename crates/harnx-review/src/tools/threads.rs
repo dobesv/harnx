@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result},
     model::ReviewTarget,
     plan_source::PlanUrl,
-    reviews::model::{AddReply, ReviewAuthor, SetCompleted},
+    reviews::model::{AddReply, ReviewAuthor, ReviewVersion, SetCompleted},
 };
 use futures_util::future::OptionFuture;
 use serde_json::{json, Value};
@@ -18,16 +18,31 @@ impl ReviewTools {
     /// The review target for a linked session, after checking the row and, for a pushed head,
     /// repository access.
     async fn linked(&self, caller: &Caller, thread: &specs::ThreadArgs) -> Result<ReviewTarget> {
-        self.ready()?;
         let review = thread.review().map_err(Error::invalid)?;
+        let (target, _) = self
+            .linked_review(caller, review, &thread.generation)
+            .await?;
+        Ok(target)
+    }
+
+    /// [`Self::linked`] for a review and generation given directly, also returning the stored
+    /// review it checked.
+    pub(super) async fn linked_review(
+        &self,
+        caller: &Caller,
+        review: specs::ThreadReview<'_>,
+        generation: &str,
+    ) -> Result<(ReviewTarget, ReviewVersion)> {
+        self.ready()?;
         let (target, head) = thread_target(review, self.plans.is_some())?;
         let row = self
             .registrations
             .get_for(&target, &caller.storage_key)
             .await?
-            .filter(|row| row.generation == thread.generation)
+            .filter(|row| row.generation == generation)
             .ok_or(NOT_LINKED)?;
-        self.store
+        let stored = self
+            .store
             .read(&target)
             .await?
             .filter(|review| review.review.generation == row.generation)
@@ -45,7 +60,7 @@ impl ReviewTools {
         }))
         .await
         .transpose()?;
-        Ok(target)
+        Ok((target, stored))
     }
 
     pub(super) async fn reply(&self, caller: &Caller, args: specs::ReplyArgs) -> Result<Value> {
