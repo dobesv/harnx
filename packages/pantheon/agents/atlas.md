@@ -20,7 +20,6 @@ use_tools:
 - sandbox_connect
 - sandbox_status
 - sandbox_release
-- bash_wait_for_pr_stable
 - bash_gh_issue_comment
 - bash_gh_pr_comment
 - bash_gh_pr_reply
@@ -171,13 +170,13 @@ variables:
   description: Core identity and instructions for Atlas
   path: shared/atlas.md
 - name: quality_review
-  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR stability wait)
+  description: Quality gate (Aristarchus review) and delivery (Mnemosyne, Clio, PR watch)
   path: shared/quality-review.md
 - name: review_feedback_reviews
   description: Review feedback through the harnx-review `reviews_*` tools
   path: shared/review-feedback-reviews.md
 - name: pr_watch
-  description: Watching a pull request with the github_pr tools after delivery
+  description: Watching the delivered branch and its pull request with the github_pr tools
   path: shared/pr-watch.md
 - name: repo_docs
   description: Instructions for discovering repository documentation

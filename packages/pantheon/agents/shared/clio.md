@@ -201,8 +201,8 @@ plan_url: <published plan URL, when publication succeeded>
 head_sha: <delivered head commit SHA>
 ```
 
-The caller streams `delivery_url` to the user, then monitors an existing PR directly or passes
-`repository`, `branch`, `head_owner` and `base` to a waiter for the user to open one. Include
+The caller streams `delivery_url` to the user, then passes `repository`, `branch`,
+`head_owner` and `base` to a branch watch that follows the pull request, open or not. Include
 `base` only when the caller named the target branch, `plan_url` only when publication
 succeeded on this delivery, `head_sha` always, and a short sanitized warning if publication
 failed.

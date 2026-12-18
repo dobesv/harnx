@@ -7,7 +7,6 @@ mod capture_privacy;
 mod credential_env;
 #[cfg(test)]
 #[cfg(unix)]
-mod held_waiter;
 #[cfg(test)]
 #[cfg(unix)]
 mod helper_boundary;

@@ -452,3 +452,12 @@ async fn mcp_meta_timeout_policy_matches_native_toolset_specs() {
 
     let _ = toolset.cleanup_log_dir().await;
 }
+
+#[test]
+fn shipped_pantheon_templates_are_valid() {
+    let templates_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/pantheon/bash_tools");
+    let templates = discover_tool_templates(None, &[], &[templates_dir])
+        .expect("Pantheon command templates should load");
+    assert_eq!(templates.len(), 11);
+}
