@@ -1,6 +1,6 @@
 agent: techne
 cases:
-  - name: local feature design and implementation handoff
+  - name: local feature design with planning and implementation handoffs
     tool_inventory: fixtures/product-discovery.yaml
     expect:
       tools_include:
@@ -14,8 +14,9 @@ cases:
         - chorus-it_session_send
         - chorus-student_session_send
         - chorus-teacher_session_send
+        - daedalus_session_handoff
         - sisyphus_session_handoff
-      tools_exclude: [bash_exec, pendo_session_send, elenchus_session_send, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
+      tools_exclude: [atlas_session_handoff, bash_exec, pendo_session_send, elenchus_session_send, reviews_link_plan, reviews_feedback, reviews_reply, reviews_resolve]
       prompt_contains: ["# Async Sub-Agent Delegation"]
       prompt_excludes: ["## Plan Review Feedback", "{{", "{%"]
   - name: review a saved feature spec with all plan review tools
