@@ -17,7 +17,7 @@ use_tools:
 description: District IT administrator persona (James Thompson) — evaluates features from the perspective
   of a K-12 IT director focused on data privacy, SSO/SAML, API reliability, deployment simplicity, and
   compliance.
-version: '0.6.1'
+version: '0.6.2'
 variables:
 - name: core
   description: chorus-it role and workflow

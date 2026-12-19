@@ -16,7 +16,7 @@ use_tools:
 - harnx_agent_session_history_read
 description: K-12 teacher persona (Mrs. Sarah Chen) — evaluates features from the perspective of a busy
   classroom teacher focused on time savings, ease of use, student engagement, and assessment insights.
-version: '0.6.1'
+version: '0.6.2'
 variables:
 - name: core
   description: chorus-teacher role and workflow

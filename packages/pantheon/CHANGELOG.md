@@ -1,6 +1,57 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.6.2 (2026-12-19)
+
+### Features
+
+- watch branches before pull requests open (#3532)
+- run offline agent tests from package checkouts (#3541)
+- add the Coeus product discovery agents (#3540)
+- interview and review feature specs with Techne (#3551)
+- let Techne hand feature specs to Daedalus (#3563)
+- Pantheon agents can now read pull requests through the `github_pr` tool server instead of the `gh` CLI. Aristarchus, Atlas, Sisyphus and Pytheas get the eight read tools (pull request details, files, diffs, comments, reviews, checks and stored artifacts). Atlas also gets `comment_on_pull_request` and `update_pull_request` and answers PR feedback with them when they're registered. When it has the write tools (the local Pantheon spec grants it only the read tools) and is asked to post its review on a pull request, Aristarchus publishes it as an "Aristarchus review" artifact tied to the reviewed head commit plus a short linking comment, falling back to a bounded summary comment only when the artifact write is definitely rejected; it still stores the review-result note and replies to its caller either way. Prompts fall back to the `gh` CLI where the tools aren't registered. See docs/github-pr-tools.md.
+- `github_pr_watch_pull_request` can watch a branch before its pull request exists. Pass `repo` and `branch`, plus `head_owner` for a branch in a fork and `base` to pick the branch it merges into. With no open pull request the watch reports `waiting_for_pr` and sends the session a message once one is opened, with everything already on it. The watch stops on its own when the pull request is merged or closed, or when the branch has several open pull requests, and the message says so. `github_pr_unwatch_pull_request` takes the same branch arguments and no longer needs the pull request to be open, and `github_pr_list_pull_request_watches` shows each watch's status and branch. Atlas and Sisyphus now register the watch from Clio's branch right after pushing and no longer unwatch merged or closed pull requests.
+- Add Coeus and its product-discovery agents to Pantheon, including customer feedback analysis, five simulated edtech personas, and a handoff to Techne for feature design.
+- Remove the bash `review_url`, `review_comments`, `review_reply` and `review_resolve` tools, the `harnx-review-client.py` machine client behind them, and `REVIEW-CLIENT.md`. Atlas and Sisyphus now collect review feedback only through the `reviews` tool server (`reviews_link`, `reviews_reply`, `reviews_resolve`), which delivers submitted reviews to the session as messages. harnx-review's machine HTTP API is unchanged.
+- Remove the `wait_for_pr_stable` bash tool and its `wait-for-pr-stable.sh` script. After Clio pushes, Atlas and Sisyphus register a `github_pr` watch on the branch, give the user the delivery link (and the review link, when they made one), and end the turn instead of blocking until the pull request settles. The watch wakes them when the pull request is opened, gets comments, reviews or failed checks, stops merging cleanly, or is merged or closed. Passing checks send no message, so agents no longer report a pull request as stable.
+
+#### New `harnx-github-pr-tools` tool server lets an agent watch a GitHub pull request with `watch_pull_request`, `unwatch_pull_request` and `list_pull_request_watches`. It polls GitHub with conditional requests and sends the watching session one message per poll with new comments, submitted reviews, failed checks, a merge conflict, or the merge or close, waking the session if it's idle. Watches are stored in a new `harnx_pr_watches` NATS KV bucket (the `pr_watches` module in `harnx-blob-store`), expire 3 days after they were last registered, and one replica polls at a time under a lease. It uses a GitHub App, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`, and `HARNX_GITHUB_API_URL` can point it at a caching proxy such as ghproxy. The binary ships in release archives and the Docker image. See docs/github-pr-tools.md.
+
+Pantheon adds a `github_pr` tool server (`linger: never`), gives Sisyphus and Atlas the watch tools, and tells them to watch a pull request after opening or updating it; locally they still wait for it to stabilize first.
+
+#### harnx-review can serve a `reviews` harnx toolset over NATS with `reviews_link`, `reviews_reply` and `reviews_resolve`. Local mode always serves it; hosted replicas opt in with `--harnx-tools` and set `--session-cluster` for routing. `reviews_link` records the calling session in the new `harnx_review_registrations` bucket, and a Submit that changes a reviewer's ready selection then prompts every linked session with the submitted feedback, the same way any harnx client sends a prompt. A link is tied to the session's creation time, so a session deleted and recreated under the same id doesn't inherit it. In hosted mode the tools act with the service's GitHub reach; see the deployment runbook for the NATS permissions they need. `NatsSession::new_with_resolved_replicas` is now public so harnx-review can do that. Pantheon adds a `reviews` tool server (`linger: never`), gives Atlas and Sisyphus the tools, and their prompts describe the `reviews_*` review workflow when the worker has those tools registered, and the bash `review_*` workflow otherwise.
+
+Release archives for harnx-review now build in their own release job on every platform: linking the harnx runtime for these tools roughly tripled its link memory, and next to harnx-worker it would have pushed the shared job past the runners' 16 GB.
+
+#### `harnx-review --local-mode` can now review a harnx plan.
+
+The new `reviews_link_plan {plan_url}` tool takes a `cid:plan:<agent>/<session>/<slug>` index URL and returns `{plan_url, url, generation}`; the URL opens a page listing the plan index, tasks, notes and the `cid:media:` attachments they link. Reviewers comment on line ranges or whole items of the stored Markdown, and on whole attachments. HTML attachments preview in a sandboxed iframe without scripts and raster images show inline, both up to 8 MiB; other types show metadata only. A comment records the item revision it was made on, and the page flags it when the item has changed since. Submit prompts every session that linked the plan for the current generation, as commit reviews do. `reviews_reply` and `reviews_resolve` take either `repo_id` with `head_sha` or `plan_url`, and reject calls that name both or neither. Plan review is local mode only: hosted mode answers `reviews_link_plan` with an error and serves no plan routes. The review process needs read access to the `harnx_plans` KV bucket and the `harnx_attachments` object store, and never creates them. Review documents now store `repository` as optional and comment anchors can carry a `plan` anchor, so an older `harnx-review` binary can't read plan review records written by this one; local mode runs one process per worker, so this only matters when binaries of different versions share a NATS account.
+
+Pantheon gives Daedalus `reviews_link_plan`, `reviews_reply` and `reviews_resolve`. When `reviews_link_plan` is available, its prompt tells it to offer the review URL after storing a plan, then update the plan and reply to and resolve each submitted comment with `plan_url`. The shared review feedback prompt for Atlas and Sisyphus notes that reply and resolve accept `plan_url`.
+
+### Fixes
+
+- wrap and copy transcript code blocks (#3513)
+- withhold stalled comment cursor; name redirects (#3521)
+- reuse committed prompts during attach recovery (#3520)
+- ground Coeus and Daedalus plans in interviews (#3546)
+- start Coeus interviews with problem discovery (#3549)
+- Have Coeus start its interview by clarifying the problem or opportunity, who it affects, and what better would look like. Coeus uses the resulting evidence to recommend whether the proposal is worth pursuing.
+- Let Coeus read complete submitted plan feedback with reviews_feedback, including revision-pinned pages, before revising a brief or replying. Keep browser review links for users rather than agent feedback retrieval.
+- Read complete submitted plan and diff feedback through shared, revision-pinned pagination on native reviews_feedback and HTTP routes. Oversized submissions provide exact retrieval arguments instead of agent browser fallbacks; draft feedback stays private and stale continuations fail explicitly.
+- Techne now focuses feature specs on requirements and observable behavior. You can hand the spec to Daedalus for a separate implementation plan or to Sisyphus for direct implementation.
+- Have Techne ground feature specs in the user's interview answers and invite browser or chat review before implementation handoff. Save the Techne spec separately from its source discovery brief and incorporate feedback into the saved acceptance criteria and designs.
+- Add a per-server `linger` setting to worker-managed tool servers. In a `tool_servers/*.yaml` file, `linger: <seconds>` overrides the worker-wide 60-second idle window for that server, and `linger: never` prevents idle shutdown until the worker shuts down. A crashed `never` server stays down until the worker restarts. Leaving `linger` unset keeps today's behavior. Edits to `linger` take effect after a worker restart. A server whose first start was abandoned, for example by a timed-out tool reservation, is now started by the next request instead of staying unavailable.
+
+#### `harnx-review` no longer holds a request open while it clones a repository or fetches a missing commit. The clone or fetch runs as a background job; the request waits up to 3 seconds and, if the job hasn't finished, answers HTTP 503 `{"error":"preparing","message":"cloning repository; retry shortly","retry_after_seconds":2}` with `Retry-After: 2`. Retrying succeeds once the job lands, and closing the page or dropping the request doesn't cancel it. Branch freshness refreshes no longer delay a response: it serves the tip already cached while the refresh runs. `reviews_link` starts the clone in the background so the page usually finds it under way. Each process runs at most 4 clone/fetch jobs at a time. A clone that fails for a repository reason, such as exceeding the size limit, is recorded under `.failures/` in the cache root, and every process sharing the root returns that error for 3 minutes without retrying the clone. Job failures are logged to stderr.
+
+The pantheon machine review client's `url` operation retries `preparing` for up to 240 seconds, honouring `retry_after_seconds`, and then returns `{"error":"review_preparing",...,"retry_after_seconds":n}`. `comments`, `reply` and `resolve` don't retry and return the same `review_preparing` result.
+
+#### Have Coeus and Daedalus ask follow-up questions when an answer could change the recommendation or plan. Carry agreed scope and rationale into saved briefs and plans, and use fresh-reader review to catch consequential assumptions before handoff.
+
+Offer a browser review of the saved brief or plan when the local review server is available, and use submitted comments to continue the interview.
+
 ## 0.6.1 (2026-12-15)
 
 ### Features

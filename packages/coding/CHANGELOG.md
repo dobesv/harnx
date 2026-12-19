@@ -1,6 +1,25 @@
 # Changelog
 
 All notable changes to the `coding` agent package will be documented here.
+## 0.6.2 (2026-12-19)
+
+### Features
+
+- watch branches before pull requests open (#3532)
+- run offline agent tests from package checkouts (#3541)
+- add the Coeus product discovery agents (#3540)
+- interview and review feature specs with Techne (#3551)
+- let Techne hand feature specs to Daedalus (#3563)
+
+### Fixes
+
+- wrap and copy transcript code blocks (#3513)
+- withhold stalled comment cursor; name redirects (#3521)
+- reuse committed prompts during attach recovery (#3520)
+- ground Coeus and Daedalus plans in interviews (#3546)
+- start Coeus interviews with problem discovery (#3549)
+- Add a per-server `linger` setting to worker-managed tool servers. In a `tool_servers/*.yaml` file, `linger: <seconds>` overrides the worker-wide 60-second idle window for that server, and `linger: never` prevents idle shutdown until the worker shuts down. A crashed `never` server stays down until the worker restarts. Leaving `linger` unset keeps today's behavior. Edits to `linger` take effect after a worker restart. A server whose first start was abandoned, for example by a timed-out tool reservation, is now started by the next request instead of staying unavailable.
+
 ## 0.6.1 (2026-12-15)
 
 ### Features
