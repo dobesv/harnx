@@ -196,3 +196,153 @@ async fn runtime_notes_original_provenance_matches_materialized_streamed_and_arc
         .any(|event| event["name"] == "history_runtime_notes"));
     Ok(())
 }
+
+#[tokio::test]
+async fn runtime_notes_streamed_wire_units_close_before_adjacent_start_snapshot_nats() -> Result<()>
+{
+    use crate::transcript_snapshot::tests::runtime_units::{
+        assert_closes, assert_unit, open_guard,
+    };
+    for entries in [
+        vec![],
+        fixture_rows().into_iter().map(|(entry, _)| entry).collect(),
+        vec![entry(
+            serde_json::json!({"type":"compress","prompt":"summary"}),
+        )],
+    ] {
+        let mut fixture = Fixture::new(&entries).await?;
+        let source = fixture.source(false).await?;
+        let mut expected = HistorySnapshot {
+            compaction: source.compaction().await?,
+            ..Default::default()
+        };
+        if let Some(marker) = &expected.compaction {
+            expected.messages.push(marker.message());
+        }
+        let mut reader = source.projection.reader();
+        for (index, group) in source.projection.groups().iter().enumerate() {
+            let group = source.projection.read_group(*group, &mut reader).await?;
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
+            expected.messages.extend(projected.rows);
+            expected.reasoning.extend(projected.reasoning);
+            expected.tool_coalesce.extend(projected.tool_coalesce);
+            expected.runtime_notes.extend(projected.runtime_note);
+        }
+        for features in [
+            SnapshotFeatures::default(),
+            SnapshotFeatures::WITH_HISTORY_REASONING,
+            SnapshotFeatures::ALL,
+        ] {
+            let legacy = events(source.stream(
+                features,
+                None,
+                OutputBudget {
+                    chunk_bytes: 7,
+                    queue_slots: 2,
+                },
+            ))
+            .await?;
+            let materialized = expected.clone().events_for(features);
+            let live: Vec<_> = expected
+                .clone()
+                .live_events()
+                .into_iter()
+                .flat_map(|event| features.expand_live_event(event))
+                .collect();
+            assert_eq!(materialized, live);
+            let frames = materialized
+                .iter()
+                .map(crate::ag_ui_events::frame_event)
+                .collect::<Result<String, _>>()?;
+            let decoded =
+                crate::transcript_snapshot::tests::runtime_units::decode_chunks(frames.as_bytes());
+            assert_eq!(legacy, decoded);
+            assert!(legacy
+                .iter()
+                .all(|event| event["name"] != "history_snapshot_start"
+                    && event["name"] != "history_runtime_notes"));
+        }
+        for reasoning in [false, true] {
+            for coalesce in [false, true] {
+                let features = SnapshotFeatures {
+                    history_reasoning: reasoning,
+                    tool_coalesce: coalesce,
+                    runtime_notes: true,
+                };
+                let guard = Arc::new(std::sync::Mutex::new(open_guard()));
+                let encoded = events(source.stream(
+                    features,
+                    Some(guard.clone()),
+                    OutputBudget {
+                        chunk_bytes: 7,
+                        queue_slots: 2,
+                    },
+                ))
+                .await?;
+                assert_closes(&encoded);
+                assert_unit(&encoded, &expected, features);
+                assert!(guard.lock().unwrap().finalize_open_lifecycles().is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_notes_attachment_arrays_and_edited_replacements_keep_transport_parity_nats(
+) -> Result<()> {
+    let text = "[Runtime note] PRIVATE replacement body";
+    let entries = vec![
+        message(Some("runtime-note-v1-replaced"), MessageRole::User, text),
+        SessionLogEntry::EditEntries {
+            from: 1,
+            to: 1,
+            replacements: vec![serde_json::to_string(&message(
+                Some("01234567-89ab-4cde-8fab-0123456789ab"),
+                MessageRole::User,
+                text,
+            ))?],
+        },
+        entry(
+            serde_json::json!({"type":"message","id":"runtime-note-v1-array","role":"user","content":[{"type":"text","text":"[Runtime note] PRIVATE array body"},{"type":"image_url","image_url":{"url":"cid:image-note"}}]}),
+        ),
+    ];
+    let raw = raw(&entries);
+    let materialized = HistorySnapshot::from_entries(&raw, &Default::default(), false)?;
+    let labels = [None, Some("Runtime note".into())];
+    assert_scope(&materialized.messages, &materialized.runtime_notes, &labels);
+    let (archived, notes) = crate::session_history::runtime_note_test_projection(&raw)?;
+    assert_eq!(archived, materialized.messages);
+    assert_eq!(notes, materialized.runtime_notes);
+    let mut fixture = Fixture::new(&entries).await?;
+    let source = fixture.source(false).await?;
+    let encoded = events(source.stream(
+        SnapshotFeatures::WITH_RUNTIME_NOTES,
+        None,
+        OutputBudget {
+            chunk_bytes: 7,
+            queue_slots: 2,
+        },
+    ))
+    .await?;
+    crate::transcript_snapshot::tests::runtime_units::assert_unit(
+        &encoded,
+        &materialized,
+        SnapshotFeatures::WITH_RUNTIME_NOTES,
+    );
+    assert_eq!(
+        materialized.messages[0].id().to_string(),
+        "01234567-89ab-4cde-8fab-0123456789ab"
+    );
+    assert_eq!(encoded[1]["messages"][0]["content"], text);
+    assert!(encoded[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("PRIVATE array body"));
+    Ok(())
+}

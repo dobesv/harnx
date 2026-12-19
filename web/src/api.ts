@@ -533,6 +533,7 @@ export { cancel, CANCELLATION_TIMEOUT_MS } from './cancellationApi';
 export { compactSession, COMPACTION_TIMEOUT_MS, type CompactSubmit, type CompactOutcome } from './compactionApi';
 
 
+/** Read rows and their response-scoped display companions in one RPC. */
 export async function getSession(
   agent: string,
   session: string,
@@ -554,6 +555,7 @@ export async function getSession(
   return sessionRpcResponse<SessionInfo>(res, {});
 }
 
+/** Keep page companions with their rows; older servers may omit them. */
 export async function getSessionHistory(
   agent: string,
   session: string,

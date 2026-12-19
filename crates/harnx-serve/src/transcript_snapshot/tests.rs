@@ -1,3 +1,5 @@
+pub(crate) mod runtime_units;
+
 use super::*;
 use crate::history_projection::HistoryToolCoalesce;
 use crate::session_actor::{SessionCapabilities, SessionInfo, SessionState};
@@ -36,6 +38,7 @@ fn info(snapshot: HistorySnapshot) -> SessionInfo {
         history_snapshot: snapshot.messages,
         history_reasoning: snapshot.reasoning,
         history_tool_coalesce: snapshot.tool_coalesce,
+        history_runtime_notes: snapshot.runtime_notes,
         compaction: snapshot.compaction,
         history_warnings: Vec::new(),
         capabilities: SessionCapabilities {
@@ -352,6 +355,7 @@ const FEATURE_SETS: [SnapshotFeatures; 4] = [
     SnapshotFeatures {
         history_reasoning: false,
         tool_coalesce: false,
+        runtime_notes: false,
     },
     SnapshotFeatures::WITH_HISTORY_REASONING,
     SnapshotFeatures::WITH_TOOL_COALESCE,

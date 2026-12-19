@@ -403,6 +403,7 @@ fn terminal_archive_json_matches_documented_wire_contract() {
             ],
             "history_reasoning": {},
             "history_tool_coalesce": {},
+            "history_runtime_notes": {},
             "next_cursor":null, "prev_cursor":null, "earlier_compaction":null
         })
     );
@@ -542,4 +543,95 @@ fn ranges_ignore_deleted_compaction_markers() {
     let result = first(&entries, Selector::Range { from: 1, to: 2 }, 100);
     assert_eq!(content_texts(&result), ["message 1"]);
     assert!(result.get("compaction").is_none());
+}
+
+#[test]
+fn runtime_note_page_maps_and_cache_budget_use_exact_serialized_bytes() {
+    use harnx_core::message::{MessageContent, MessageRole};
+    let entries: Vec<_> = [
+        (
+            "runtime-note-v1-\"猫",
+            "[Runtime note] Started sub-agent 'agent\"猫' in session child.",
+        ),
+        ("ordinary-user", "[Runtime note] ordinary user text"),
+        ("runtime-note-v1-last", "[Runtime note] unknown note"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (id, text))| {
+        (
+            (index + 1) as u64,
+            SessionLogEntry::Message {
+                id: Some(id.into()),
+                role: MessageRole::User,
+                content: MessageContent::Text(text.into()),
+                timestamp: None,
+                fence_token: None,
+            },
+        )
+    })
+    .collect();
+    let window = window(Selector::Range { from: 1, to: 3 }, &entries);
+    let projection = Projection::build(&entries, &Session::default(), &window).unwrap();
+    let full_cursor = Cursor {
+        window: window.clone(),
+        offset: 0,
+        limit: 3,
+    };
+    let all = page(&projection, full_cursor.clone());
+    let notes = &all["history_runtime_notes"];
+    assert_eq!(notes.as_object().unwrap().len(), 2);
+    assert!(notes["ordinary-user"].is_null());
+    let row_bytes: usize = rows(&all)
+        .iter()
+        .map(|row| serde_json::to_vec(&vec![row]).unwrap().len())
+        .sum();
+    assert_eq!(
+        projection.byte_size(),
+        row_bytes
+            + 3 * std::mem::size_of::<super::groups::Group>()
+            + serde_json::to_vec(notes).unwrap().len()
+    );
+    for offset in 0..3 {
+        let one = page(
+            &projection,
+            Cursor {
+                offset,
+                limit: 1,
+                ..full_cursor.clone()
+            },
+        );
+        let id = one["history_snapshot"][0]["id"].as_str().unwrap();
+        let expected = if notes[id].is_null() {
+            json!({})
+        } else {
+            json!({id: notes[id]})
+        };
+        assert_eq!(one["history_runtime_notes"], expected);
+    }
+    let empty = Projection::build(
+        &entries,
+        &Session::default(),
+        &Window {
+            selector: Selector::Range { from: 2, to: 2 },
+            ..window.clone()
+        },
+    )
+    .unwrap();
+    let ordinary = page(
+        &empty,
+        Cursor {
+            limit: 1,
+            ..full_cursor
+        },
+    );
+    assert_eq!(ordinary["history_runtime_notes"], json!({}));
+    assert_eq!(
+        empty.byte_size(),
+        serde_json::to_vec(&ordinary["history_snapshot"])
+            .unwrap()
+            .len()
+            + std::mem::size_of::<super::groups::Group>()
+            + 2
+    );
 }

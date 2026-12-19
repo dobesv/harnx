@@ -974,6 +974,7 @@ impl SessionActor {
             history_snapshot: snapshot.messages,
             history_reasoning: snapshot.reasoning,
             history_tool_coalesce: snapshot.tool_coalesce,
+            history_runtime_notes: snapshot.runtime_notes,
             compaction: snapshot.compaction,
             history_warnings: warnings,
             capabilities: SessionCapabilities {

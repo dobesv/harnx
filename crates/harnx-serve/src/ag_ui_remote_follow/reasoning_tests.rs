@@ -14,7 +14,7 @@ const ANSWER: &str = "done";
 
 #[tokio::test]
 async fn queued_remote_snapshot_and_reasoning_share_one_fenced_batch() {
-    let [_, snapshot] = HistorySnapshot::from_entries(&reply_history(), &Session::default(), false)
+    let [snapshot] = HistorySnapshot::from_entries(&reply_history(), &Session::default(), false)
         .unwrap()
         .live_events();
     for opted_in in [false, true] {
@@ -44,7 +44,7 @@ async fn queued_remote_snapshot_and_reasoning_share_one_fenced_batch() {
 
 #[tokio::test]
 async fn queued_remote_snapshot_and_both_companions_share_one_fenced_batch() {
-    let [_, snapshot] = HistorySnapshot::from_entries(&reply_history(), &Session::default(), false)
+    let [snapshot] = HistorySnapshot::from_entries(&reply_history(), &Session::default(), false)
         .unwrap()
         .live_events();
     for (features, names) in [
@@ -181,5 +181,50 @@ fn assert_reasoning_frames(events: &[Value], opted_in: bool) {
                 "type": "CUSTOM", "name": "history_reasoning", "value": { (id): [THOUGHT] },
             })
         );
+    }
+}
+
+#[tokio::test]
+async fn runtime_notes_queued_remote_units_are_fenced_whole_and_never_interleave() {
+    use crate::transcript_snapshot::tests::runtime_units::{
+        assert_closes, assert_unit, decode_chunks, open_guard,
+    };
+    let snapshot = HistorySnapshot::from_messages(&[harnx_core::message::Message::new(
+        MessageRole::User,
+        MessageContent::Text("private future note\n雪".into()),
+    )
+    .with_id("runtime-note-v1-queued")]);
+    for accepted in [false, true] {
+        let (tx, rx) = tokio::sync::mpsc::channel(3);
+        for after_seq in [1, 2, 3] {
+            let [event] = snapshot.clone().live_events();
+            tx.try_send(QueuedEvent { after_seq, event }).unwrap();
+        }
+        drop(tx);
+        let features = SnapshotFeatures::WITH_RUNTIME_NOTES;
+        let frames = event_frames_with_guard(
+            rx,
+            LiveEventState::default(),
+            if accepted { 2 } else { 4 },
+            Arc::new(Mutex::new(open_guard())),
+            features,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        if accepted {
+            assert_eq!(frames.len(), 2, "one encoded unit per admitted snapshot");
+            let first = decode_chunks(&frames[0]);
+            assert_closes(&first);
+            assert_unit(&first, &snapshot, features);
+            assert_unit(&decode_chunks(&frames[1]), &snapshot, features);
+        } else {
+            let events = decode_frames(&frames);
+            assert_eq!(
+                events.len(),
+                5,
+                "only final lifecycle closes; no rejected prelude/compaction/map"
+            );
+            assert!(events.iter().all(|event| event["type"] != "CUSTOM"));
+        }
     }
 }

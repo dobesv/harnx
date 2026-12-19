@@ -117,6 +117,9 @@ See `web/src/ArchivedHistoryViewer.tsx`, `web/src/ArchivedHistoryMessages.tsx`,
 `web/src/useHistoryPageLoader.ts`, and `web/src/__tests__/archivedHistory.spec.tsx` for
 implementation and test coverage.
 
+Runtime-note transport negotiation and atomic snapshot ordering are defined in
+[`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions).
+
 Wire contract for `session/get` and live snapshots (AG-UI `MESSAGES_SNAPSHOT` /
 CUSTOM `session_compaction`): the synthetic summary message is an AG-UI **assistant** role with
 string `content`. External consumers (e.g. workflow-bot) read only `role` + string content and
@@ -149,7 +152,7 @@ Coalescing keys reach the Web client on two paths, both additive (existing
   `x-harnx-snapshot-features` (alongside `history-reasoning`). Every
   `MESSAGES_SNAPSHOT` is then followed by `CUSTOM history_tool_coalesce`, whose
   `value` maps tool call IDs in that snapshot to keys and replaces the previous
-  map wholesale, including `{}`. With both tokens the order is snapshot,
+  map wholesale, including `{}`. Without `runtime-notes`, with both tokens the order is snapshot,
   `history_reasoning`, `history_tool_coalesce`. JSON `session/get` and
   `session/history` always include the same map as `history_tool_coalesce`.
 

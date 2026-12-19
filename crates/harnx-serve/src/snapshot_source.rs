@@ -151,6 +151,7 @@ impl SnapshotSource {
 
     /// One writer owns the entire replacement and negotiated companion decision.
     /// Initial attach passes no guard; live replacement closes forwarded opens
+    /// before start/snapshot when runtime-notes is enabled; legacy streams close
     /// after session_compaction and before MESSAGES_SNAPSHOT.
     pub(crate) fn stream(
         &self,

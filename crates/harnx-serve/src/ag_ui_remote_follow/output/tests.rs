@@ -18,6 +18,8 @@ struct Fixture {
     js: JetstreamContext,
     storage_key: String,
     log: NatsSessionLog,
+    config: crate::Config,
+    key: SessionKey,
 }
 
 impl Fixture {
@@ -30,7 +32,7 @@ impl Fixture {
             "remote hydration refresh requires real NATS"
         );
         let key = SessionKey::local("plain", "remote-hydration-refresh");
-        let (_config, js) =
+        let (config, js) =
             crate::test_support::create_plain_nats_session(&sandbox, key.session()).await;
         let storage_key = key.storage_key();
         let log = NatsSessionLog::new(js.clone(), storage_key.clone()).with_replicas(1);
@@ -39,6 +41,8 @@ impl Fixture {
             js,
             storage_key,
             log,
+            config,
+            key,
         }
     }
 
@@ -183,4 +187,71 @@ async fn remote_nats_refresh_marker_read_failure_falls_back_to_previous_cut_and_
     assert_eq!(upper(&source), 2, "fallback keeps the previous cut");
     assert!(marker.is_none(), "previous cut has no compaction marker");
     assert!(reads.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn runtime_notes_guarded_empty_projection_fallback_has_complete_encoded_unit_nats() {
+    use crate::{
+        sse_output::{self, OutputBudget},
+        transcript_snapshot::{
+            tests::runtime_units::{assert_closes, assert_unit, decode_chunks, open_guard},
+            HistorySnapshot, SnapshotFeatures,
+        },
+    };
+    use http_body_util::BodyExt;
+    let fixture = Fixture::new().await;
+    fixture
+        .message("user", "runtime-note-v1-hidden-by-failure", "future note")
+        .await;
+    let source = fixture.source(&fixture.js).await;
+    let read = LocalObserver::from_replay(
+        source.projection().replay().clone(),
+        Default::default(),
+        false,
+        None,
+        Some(anyhow::anyhow!("injected projection error")),
+    )
+    .await
+    .unwrap();
+    assert!(
+        read.source().is_err(),
+        "must exercise empty fallback, not normal source"
+    );
+    let features = SnapshotFeatures::WITH_RUNTIME_NOTES;
+    let run = Run {
+        config: fixture.config.clone(),
+        key: fixture.key.clone(),
+        run_id: "run".into(),
+        thread_id: "thread".into(),
+        features,
+    };
+    let guard = Arc::new(Mutex::new(open_guard()));
+    let delivered_guard = guard.clone();
+    let output = sse_output::produce(
+        OutputBudget {
+            chunk_bytes: 7,
+            queue_slots: 2,
+        },
+        move |writer| async move { hydrate(&writer, &read, &run, Some(delivered_guard), false).await },
+    );
+    let output = crate::serve_shutdown::close_output_on_shutdown(
+        output,
+        guard.clone(),
+        Default::default(),
+        "thread",
+        "run",
+    );
+    let response = sse_output::response(output, "thread", ()).unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let events = decode_chunks(&bytes);
+    assert_closes(&events);
+    let end = events
+        .iter()
+        .position(|event| event["name"] == "history_runtime_notes")
+        .unwrap();
+    assert_unit(&events[..=end], &HistorySnapshot::default(), features);
+    assert!(events[end + 1..]
+        .iter()
+        .any(|event| event["name"] == "session_history_warning"));
+    assert!(guard.lock().unwrap().finalize_open_lifecycles().is_empty());
 }

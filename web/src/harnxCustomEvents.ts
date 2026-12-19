@@ -23,6 +23,8 @@ export const NAVIGATION_CONTROL_EVENTS = [
   'message_attachments',
   'history_reasoning',
   'history_tool_coalesce',
+  'history_snapshot_start',
+  'history_runtime_notes',
   'session_compaction',
   'session_compacting_started',
   'session_compacting_completed',

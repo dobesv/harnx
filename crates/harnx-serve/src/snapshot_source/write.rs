@@ -41,9 +41,11 @@ impl SnapshotSource {
         unit_end: bool,
         compaction: Option<crate::transcript_snapshot::SessionCompaction>,
     ) -> Result<()> {
-        writer
-            .event(compaction_event(compaction.as_ref()), false, false)
-            .await?;
+        if !features.runtime_notes {
+            writer
+                .event(compaction_event(compaction.as_ref()), false, false)
+                .await?;
+        }
         if let Some(guard) = guard {
             writer.delivered().await?;
             let closes = guard
@@ -52,10 +54,13 @@ impl SnapshotSource {
                 .reset_after_snapshot();
             writer.framed(closes, false, false).await?;
         }
+        if features.runtime_notes {
+            writer.event(features.start_event(), false, false).await?;
+        }
         writer
             .raw(b"data: {\"type\":\"MESSAGES_SNAPSHOT\",\"messages\":[")
             .await?;
-        let first = match compaction {
+        let first = match &compaction {
             Some(compaction) => {
                 writer.json(compaction.message()).await?;
                 false
@@ -68,6 +73,11 @@ impl SnapshotSource {
         writer
             .end_event(false, unit_end && !features.has_companions())
             .await?;
+        if features.runtime_notes {
+            writer
+                .event(compaction_event(compaction.as_ref()), false, false)
+                .await?;
+        }
         self.write_companions(writer, features, companions, unit_end)
             .await
     }
@@ -115,15 +125,29 @@ impl SnapshotSource {
         let SnapshotCompanions {
             reasoning,
             tool_coalesce,
+            runtime_notes,
         } = companions;
         if features.history_reasoning {
-            self.write_reasoning(writer, reasoning, unit_end && !features.tool_coalesce)
-                .await?;
+            self.write_reasoning(
+                writer,
+                reasoning,
+                unit_end && !features.tool_coalesce && !features.runtime_notes,
+            )
+            .await?;
         }
         if features.tool_coalesce {
             writer
                 .event(
                     crate::transcript_snapshot::tool_coalesce_event(&tool_coalesce),
+                    false,
+                    unit_end && !features.runtime_notes,
+                )
+                .await?;
+        }
+        if features.runtime_notes {
+            writer
+                .event(
+                    crate::transcript_snapshot::runtime_notes_event(&runtime_notes),
                     false,
                     unit_end,
                 )
@@ -237,6 +261,7 @@ impl SnapshotSource {
 struct SnapshotCompanions {
     reasoning: BTreeMap<String, usize>,
     tool_coalesce: crate::history_projection::HistoryToolCoalesce,
+    runtime_notes: crate::history_projection::HistoryRuntimeNotes,
 }
 
 impl SnapshotCompanions {
@@ -250,6 +275,10 @@ impl SnapshotCompanions {
             if let Some((id, _)) = &projected.reasoning {
                 self.reasoning.insert(id.clone(), index);
             }
+        }
+        if features.runtime_notes {
+            self.runtime_notes
+                .extend(projected.runtime_note.iter().cloned());
         }
         if features.tool_coalesce {
             self.tool_coalesce
