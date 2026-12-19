@@ -110,7 +110,14 @@ pub(super) async fn evaluate_round(
             });
             continue;
         }
-        match prepare_tool_call(evaluation.ctx, call.clone(), evaluation.abort_signal).await? {
+        match prepare_tool_call(
+            evaluation.ctx,
+            evaluation.origin,
+            call.clone(),
+            evaluation.abort_signal,
+        )
+        .await?
+        {
             ToolAdmission::Approved(call) => approved.push(*call),
             ToolAdmission::Immediate(result, status) => {
                 let result = finalize_immediate(evaluation, *result, status).await?;

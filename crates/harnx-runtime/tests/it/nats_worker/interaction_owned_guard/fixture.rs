@@ -91,7 +91,20 @@ impl Fixture {
         harnx_runtime::tool_context::refresh_nats_tool_declarations(&config, &scope).await;
         let id = "interaction-owned-guard";
         let key = storage_key(id);
-        let (metadata, _) = seed_session_metadata(&js, id).await?;
+        let metadata = SessionMetadataStore::ensure(&js, 1).await?;
+        metadata
+            .create(&SessionMetadata::new(
+                id,
+                SessionInitializer::inline(
+                    "",
+                    Default::default(),
+                    SessionOverrides {
+                        use_tools: Some(vec!["guard_read".into()]),
+                        ..Default::default()
+                    },
+                ),
+            ))
+            .await?;
         let log = NatsSessionLog::new_with_replicas(js.clone(), &key, 1);
         worker::append_admitted_fixture_user(&log, "original-prompt", "original request").await?;
         let round = log.append_event_async(&records::calls()).await?;

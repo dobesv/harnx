@@ -266,7 +266,7 @@ fn build_harness_with(
         tool_round: Some(1),
         render: None,
         providers,
-        allowed_tool_names: HashSet::new(),
+        allowed_tool_names: HashSet::from([BASH_TOOL_NAME.to_string()]),
         current_agent_package: None,
         handoff_targets: HashMap::new(),
         emit_tool_call_fn: Arc::new(|_, _| {}),

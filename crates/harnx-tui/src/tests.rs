@@ -336,6 +336,29 @@ fn test_config_with_mock_client_and_agent(
     config
 }
 
+// Transcript tests need an advertised tool even when they don't install its
+// provider: missing-provider results still exercise the normal tool row events.
+fn declare_model_tool(config: &GlobalConfig, name: &str) {
+    let declaration = serde_json::from_value(serde_json::json!({
+        "name": name,
+        "description": "Transcript test tool",
+        "parameters": {"type": "object", "properties": {}}
+    }))
+    .unwrap();
+    let mut config = config.write();
+    config.tools = harnx_core::tool::Tools::init_from_mcp(Some(vec![declaration]));
+    config
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec![name.into()]));
+    config
+        .session
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec![name.into()]));
+}
+
 fn non_broker_test_config_with_mock_client_and_agent(
     agent_name: &str,
     session_name: Option<&str>,
@@ -2355,6 +2378,7 @@ async fn live_log_seq_assignment_applies_to_blocked_tool_calls() {
 async fn test_streaming_with_tool_calls() {
     let config =
         test_config_with_mock_client_and_agent("test-agent", Some("streaming-tool-calls-session"));
+    declare_model_tool(&config, "search");
 
     // First turn: stream text, then make a tool call
     // Second turn: more text after tool result

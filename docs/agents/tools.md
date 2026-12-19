@@ -6,7 +6,19 @@ Select tools, script mode, attachments, and session metadata tools.
 
 ## Tools
 
-The `use_tools` field controls which MCP tools the agent can access. Tools are specified as a YAML list (a comma-separated string is also accepted for backward compatibility). Glob patterns are supported via the `globset` crate, including `*` wildcards and `{a,b}` brace expansion.
+The `use_tools` field selects tools the agent can call directly. Tools are specified as a YAML list (a comma-separated string is also accepted for backward compatibility). Glob patterns are supported via the `globset` crate, including `*` wildcards and `{a,b}` brace expansion.
+
+Model calls must use an exact name from the tool set declared for that completion.
+Undeclared names, including provider aliases, return a recoverable tool error before
+tool middleware or providers run. A completion that declared no tools permits no
+model calls. HITL resume without a completion snapshot resolves the current input
+agent's selection instead. Already-accepted results can still be replayed.
+
+`bash_tools` selects script helpers independently and advertises the synthesized
+`bash` tool when its helper set is non-empty. Custom script tools, middleware
+helpers, and explicit operator calls keep their own tool permissions; removing a
+tool from `use_tools` alone doesn't revoke those paths. Resource-level access
+controls still apply.
 
 ### Syntax
 

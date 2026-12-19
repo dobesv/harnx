@@ -61,7 +61,7 @@ fn model(requests: &Requests) -> AgentCallFn {
             requests.push(messages?);
             let calls = if round < 2 {
                 vec![ToolCall::new(
-                    "large_output".into(),
+                    "large_large_output".into(),
                     json!({"round": round}),
                     Some(format!("call-{round}")),
                     None,
@@ -127,7 +127,8 @@ async fn large_tool_results_compact_mid_turn_and_finish_without_post_turn_compac
     );
     let _mock = harnx_runtime::client::TestStateGuard::new(Some(summarizer.clone())).await;
     harness.config.write().stream = false;
-    harness.config.write().compress_threshold = 11_000;
+    // Keep one canonical tool round below the threshold and two above it.
+    harness.config.write().compress_threshold = 15_000;
     let requests = Requests::default();
     let mut ctx = harness.loop_context();
     ctx.call_fn = Some(model(&requests));
@@ -187,12 +188,20 @@ fn overflow_client() -> Arc<MockClient> {
         MockClient::builder()
             .add_turn(
                 MockTurnBuilder::new()
-                    .add_tool_call_with_id("large_output", json!({"round": 0}), "overflow-call-0")
+                    .add_tool_call_with_id(
+                        "large_large_output",
+                        json!({"round": 0}),
+                        "overflow-call-0",
+                    )
                     .build(),
             )
             .add_turn(
                 MockTurnBuilder::new()
-                    .add_tool_call_with_id("large_output", json!({"round": 1}), "overflow-call-1")
+                    .add_tool_call_with_id(
+                        "large_large_output",
+                        json!({"round": 1}),
+                        "overflow-call-1",
+                    )
                     .build(),
             )
             .add_turn(
@@ -261,7 +270,7 @@ fn compacting_model_in(requests: &Requests, mode: serde_json::Value) -> AgentCal
             requests.push(messages?);
             let calls = match round {
                 0 | 1 => vec![ToolCall::new(
-                    "large_output".into(),
+                    "large_large_output".into(),
                     json!({"round": round, "repeat": 10_000}),
                     Some(format!("call-{round}")),
                     None,
@@ -284,7 +293,7 @@ fn compacting_model_in(requests: &Requests, mode: serde_json::Value) -> AgentCal
 fn compacting_agent() -> harnx_runtime::config::agent::Agent {
     let front = format!(
         "---\ncompact_notice_tokens: 4000\ncompress_threshold: 1000000\nuse_tools:\n  \
-         - large_output\n  - {COMPACT_TOOL}\n  - harnx_agent_session_history_read\n---\nYou time things.\n"
+         - large_large_output\n  - {COMPACT_TOOL}\n  - harnx_agent_session_history_read\n---\nYou time things.\n"
     );
     harnx_runtime::config::agent::Agent::new(
         harnx_core::agent_config::AgentConfig::from_markdown("timer", &front).unwrap(),
