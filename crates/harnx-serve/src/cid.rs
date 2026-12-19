@@ -71,7 +71,7 @@ impl Server {
             req.headers(),
             resolved,
             protected,
-            req.uri().query() == Some("preview"),
+            matches!(req.uri().query(), Some("preview" | "preview=2")),
         )
     }
 
@@ -156,9 +156,14 @@ fn cid_blob_response(
     let mut response = Response::builder()
         .status(status)
         .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Security-Policy", policy)
         .header(http::header::CACHE_CONTROL, cache_control)
         .body(crate::full_body(body))?;
+    if let Some(policy) = policy {
+        response.headers_mut().insert(
+            "Content-Security-Policy",
+            http::HeaderValue::from_static(policy),
+        );
+    }
     if let Some(etag) = etag {
         response.headers_mut().insert(
             http::header::ETAG,
@@ -179,12 +184,15 @@ fn cid_blob_response(
     Ok(response)
 }
 
-fn cid_presentation(mime: &str, preview: bool) -> (&'static str, &'static str) {
+fn cid_presentation(mime: &str, preview: bool) -> (&'static str, Option<&'static str>) {
     let base = mime.split(';').next().unwrap_or_default().trim();
     if preview && base.eq_ignore_ascii_case("text/html") {
-        return ("inline", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox");
+        return ("inline", None);
     }
-    (cid_content_disposition(mime), CID_CONTENT_SECURITY_POLICY)
+    (
+        cid_content_disposition(mime),
+        Some(CID_CONTENT_SECURITY_POLICY),
+    )
 }
 
 fn if_none_match(headers: &http::HeaderMap, etag: &str) -> bool {

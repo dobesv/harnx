@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reading a plan review: the plan's items, linked attachments and stale comments, and the
-//! sandboxed preview of one attachment.
+//! Reading a plan review: the plan's items, linked attachments and stale comments, and
+//! serving linked attachments.
 
 use super::{linked, plan_page_url, PlanReviewState, SameOriginFraming, PLAN_ATTACHMENT_BYTES};
 use crate::{
@@ -18,9 +18,6 @@ use harnx_core::cid_url::CidUrl;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// CSP for HTML previews, copied from `harnx-serve`'s `cid.rs` preview policy: no scripts, no
-/// network, opaque origin. `frame-ancestors 'self'` lets only the review page frame it.
-const HTML_PREVIEW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox; frame-ancestors 'self'";
 /// CSP for raster image previews, matching `harnx-serve`'s `CID_CONTENT_SECURITY_POLICY`.
 const IMAGE_PREVIEW_CSP: &str =
     "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'";
@@ -53,7 +50,7 @@ const NO_PREVIEW: Error = Error::new(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
-    /// Sandboxed iframe from the preview route.
+    /// Original HTML opened in a new tab from the attachment route.
     Html,
     /// `<img>` from the preview route (raster allowlist, no SVG).
     Image,
@@ -238,11 +235,11 @@ pub(super) async fn attachment(
     preview_response(mime, csp, bytes.bytes)
 }
 
-/// The CSP an eligible attachment is served with, or why it is refused.
-fn preview_csp(view: &AttachmentView<'_>) -> Result<&'static str> {
+/// The CSP an eligible attachment is served with (`None` for direct HTML), or why it is refused.
+fn preview_csp(view: &AttachmentView<'_>) -> Result<Option<&'static str>> {
     match (view.reason, view.preview) {
-        (None, PreviewKind::Html) => Ok(HTML_PREVIEW_CSP),
-        (None, PreviewKind::Image) => Ok(IMAGE_PREVIEW_CSP),
+        (None, PreviewKind::Html) => Ok(None),
+        (None, PreviewKind::Image) => Ok(Some(IMAGE_PREVIEW_CSP)),
         (Some("missing"), _) => Err(ATTACHMENT_MISSING),
         (Some("unavailable"), _) => Err(ATTACHMENT_UNAVAILABLE),
         (Some("too_large"), _) => Err(ATTACHMENT_TOO_LARGE),
@@ -267,8 +264,8 @@ fn read_refusal(error: PlanSourceError) -> Error {
     }
 }
 
-/// Inline bytes under `csp`, framable by the review page only.
-fn preview_response(mime: &str, csp: &'static str, bytes: Vec<u8>) -> Result<Response> {
+/// Inline attachment bytes; only CSP-sandboxed image previews allow same-origin framing.
+fn preview_response(mime: &str, csp: Option<&'static str>, bytes: Vec<u8>) -> Result<Response> {
     let mut response = (
         [
             (
@@ -279,15 +276,17 @@ fn preview_response(mime: &str, csp: &'static str, bytes: Vec<u8>) -> Result<Res
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("inline"),
             ),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(csp),
-            ),
         ],
         bytes,
     )
         .into_response();
-    response.extensions_mut().insert(SameOriginFraming);
+    if let Some(csp) = csp {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(csp),
+        );
+        response.extensions_mut().insert(SameOriginFraming);
+    }
     Ok(response)
 }
 
@@ -332,8 +331,27 @@ mod tests {
         );
         assert_eq!(
             preview_csp(&attachment_view(&info(Some(1), false))).unwrap(),
+            Some(IMAGE_PREVIEW_CSP)
+        );
+        let html_info = crate::plan_source::AttachmentInfo {
+            mime_type: Some("text/html; charset=utf-8".into()),
+            ..info(Some(10), false)
+        };
+        assert_eq!(preview_csp(&attachment_view(&html_info)).unwrap(), None);
+
+        let html_resp = preview_response("text/html", None, b"<h1>hi</h1>".to_vec()).unwrap();
+        assert!(!html_resp
+            .headers()
+            .contains_key(header::CONTENT_SECURITY_POLICY));
+        assert!(html_resp.extensions().get::<SameOriginFraming>().is_none());
+
+        let img_resp =
+            preview_response("image/png", Some(IMAGE_PREVIEW_CSP), vec![1, 2, 3]).unwrap();
+        assert_eq!(
+            img_resp.headers()[header::CONTENT_SECURITY_POLICY],
             IMAGE_PREVIEW_CSP
         );
+        assert!(img_resp.extensions().get::<SameOriginFraming>().is_some());
     }
 
     #[test]

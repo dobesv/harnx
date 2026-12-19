@@ -47,18 +47,31 @@ never used as a persistence or routing key.
   - **Rules disabled**: Bearer capability; the URL itself authorizes access without session checks.
   - **Rules enabled**: The server validates caller permissions against the owning session embedded in the CID. Inline/temporary sessions (`SessionRef.agent == None`) and unauthorized callers return HTTP 404 (with no ETag leaked).
 - Resolves via `harnx_blob_store::resolve`, which handles both media object store and plan KV rendering.
-- **Security headers** on all responses:
-  - `X-Content-Type-Options: nosniff`
-  - The default CSP applies a sandbox, blocks scripts, and allows inline styles and same-origin images.
+- **Security headers**:
+  - CID handler responses (blob `200`/`304` and CID `400`/`404` responses) set `X-Content-Type-Options: nosniff`.
+  - Except for inline HTML, CID handler responses (including CID `400`/`404` errors) apply the default CSP (`sandbox`, scripts blocked, inline styles and same-origin images allowed).
+  - Pre-dispatch errors—such as `401` from request-identity middleware when access rules are enabled—return `application/json` without `nosniff` or CSP.
 - **Content-Disposition**:
   - `inline`: `text/plain` and non-SVG raster images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`).
-  - HTML downloads by default. The Web UI appends `?preview` to the HTTP URL to open `text/html` inline in a new tab. The sandboxed preview permits inline styles and data images and blocks scripts, form submissions and base URLs. Store the canonical CID in plan links so each client can choose its viewer.
-  - SVG, PDF, markdown and other types use `attachment`.
+  - HTML downloads by default. Existing Web UI attachment links append `?preview=2` to open `text/html` inline in a new tab, without another action. Both exact query forms `?preview` and `?preview=2` return the original bytes and MIME with no server-injected CSP, wrapper, sandbox or sanitization. Policies authored in the HTML remain intact. Store the canonical CID in plan links so each client can choose its viewer.
+  - SVG, PDF, markdown and other types use `attachment`. Their response policy is unchanged by either preview query.
 - **Caching**:
   - **Rules disabled**: `cid:media` emits `public, max-age=31536000, immutable`; `cid:plan` emits `no-cache` with ETag (`If-None-Match` returns `304 Not Modified`).
   - **Rules enabled**: Protected responses (including conditional `304 Not Modified` on plans) emit `Cache-Control: private, no-store`. Shared reverse proxies and CDNs should be purged when enabling access rules.
 
-Errors: 400 for malformed CIDs, 404 if blob not found or caller is unauthorized.
+Errors: CID resolution returns `400` for malformed CIDs and `404` if the blob is not found or the caller is unauthorized. With access rules enabled, missing or invalid caller identity returns `401` in pre-dispatch middleware before CID resolution.
+
+#### HTML execution and trust
+
+Opening HTML intentionally runs its JavaScript, including agent-produced HTML, with the serving site's logged-in read and write authority. It can read data and make changes using the browser's current permissions. Inline HTML omits `Content-Security-Policy` and `X-Frame-Options`, allowing top-level and framed execution unless restricted by an upstream proxy. A separate tab and `noopener noreferrer` separate the opener; they do not isolate the serving origin. Authorization still checks whether the caller can retrieve the attachment, not whether its code is safe. There is no confirmation or trust gate. Browser policies, attachment-authored CSP, and external dependency or relative-asset failures still apply.
+
+#### HTML preview upgrades and rollback
+
+Deploy matching server and Web UI assets, following [version pinning](../../../docs/deployment/overview.md#version-pinning). If deploying separately, upgrade the server first: old servers recognize only exact `?preview` and download `?preview=2` instead of rendering it. The version changes the cache key, not execution permissions.
+
+Unprotected media can be cached for a year with `immutable`. New Web UI links use `?preview=2` to avoid legacy cached sandbox headers. Saved legacy `?preview` URLs have the same updated server semantics, but may need browser/proxy cache eviction or a reload that fetches a fresh response. Changing server headers cannot update an already-fresh cached entry.
+
+Roll back with matching assets and server binary. While upgraded, both `?preview` and `?preview=2` unprotected responses can be cached for a year without CSP, so reverting alone leaves any fresh cached `?preview` or `?preview=2` entry active without hitting the reverted server. A rollback intended to restore isolation must invalidate or evict both exact `?preview` and `?preview=2` URLs from browser and shared caches; migrating Web UI links to a new query key avoids stale hits for new clicks, but does not invalidate already-cached `?preview` or `?preview=2` URLs. Protected responses remain `private, no-store`; this migration does not change cache lifetimes or ETags.
 
 ### Attachment Retrieval
 

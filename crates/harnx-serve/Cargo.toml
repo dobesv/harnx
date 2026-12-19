@@ -13,6 +13,11 @@ keywords.workspace = true
 name = "harnx-serve"
 path = "src/bin/harnx-serve.rs"
 
+[[test]]
+name = "web_cid_fixture"
+path = "tests/web_cid_fixture.rs"
+harness = false
+
 [dependencies]
 harnx-healthz = { workspace = true }
 ag-ui-core = "=0.1.0"

@@ -14,15 +14,30 @@ function MarkdownImage({
   src,
   alt,
   onSelectCidUrl,
+  htmlAttachmentUrls,
 }: {
   src?: string;
   alt?: string;
   onSelectCidUrl?: (cidUrl: string) => void;
+  htmlAttachmentUrls?: ReadonlyMap<string, string>;
 }) {
   const insideLink = useContext(InsideLinkContext);
   const label = alt?.trim() ? alt.trim() : null;
   if (!insideLink) {
     if (src && /^cid:(?:plan|media):/.test(src)) {
+      const htmlUrl = htmlAttachmentUrls?.get(src);
+      if (htmlUrl) {
+        return (
+          <a
+            href={htmlUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="rv-plan-cid-link"
+          >
+            {`[Image: ${label ?? shortCidLabel(src)}]`}
+          </a>
+        );
+      }
       return (
         <a
           href={src}
@@ -58,6 +73,7 @@ function MarkdownImage({
 interface PlanMarkdownProps {
   content: string;
   onSelectCidUrl?: (cidUrl: string) => void;
+  htmlAttachmentUrls?: ReadonlyMap<string, string>;
 }
 
 function resolveFragmentHref(href: string): string {
@@ -71,7 +87,7 @@ function resolveFragmentHref(href: string): string {
   }
 }
 
-export function PlanMarkdown({ content, onSelectCidUrl }: PlanMarkdownProps) {
+export function PlanMarkdown({ content, onSelectCidUrl, htmlAttachmentUrls }: PlanMarkdownProps) {
   const body = stripFrontMatter(content);
   const instanceId = useId();
   const clobberPrefix = `user-content-${instanceId.replace(/[^a-zA-Z0-9_-]/g, '')}-`;
@@ -87,6 +103,23 @@ export function PlanMarkdown({ content, onSelectCidUrl }: PlanMarkdownProps) {
       const resolvedDescribedBy =
         ariaDescribedBy === 'footnote-label' ? footnoteLabelId : ariaDescribedBy;
       if (href && /^cid:(?:plan|media):/.test(href)) {
+        const htmlUrl = htmlAttachmentUrls?.get(href);
+        if (htmlUrl) {
+          return (
+            <InsideLinkContext.Provider value={true}>
+              <a
+                {...props}
+                aria-describedby={resolvedDescribedBy}
+                href={htmlUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rv-plan-cid-link"
+              >
+                {children}
+              </a>
+            </InsideLinkContext.Provider>
+          );
+        }
         return (
           <InsideLinkContext.Provider value={true}>
             <a
@@ -130,7 +163,12 @@ export function PlanMarkdown({ content, onSelectCidUrl }: PlanMarkdownProps) {
       );
     },
     img: ({ src, alt }) => (
-      <MarkdownImage src={src} alt={alt} onSelectCidUrl={onSelectCidUrl} />
+      <MarkdownImage
+        src={src}
+        alt={alt}
+        onSelectCidUrl={onSelectCidUrl}
+        htmlAttachmentUrls={htmlAttachmentUrls}
+      />
     ),
     table: ({ children, ...props }) => (
       <div className="rv-plan-table-wrap">

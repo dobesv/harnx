@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Plan review HTTP routes in local mode: linked plans only, server-side anchor checks, the
-//! sandboxed attachment preview and its framing exception.
+//! Plan review HTTP routes in local mode: linked plans only, server-side anchor checks, direct
+//! HTML attachment delivery, sandboxed image previews, and framing policy.
 
 use super::{instances, review_path, token_file, Local, COMPARE};
 use crate::nats_auth::fixture::{body, call, headers, AuthFixture};
@@ -26,7 +26,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const HTML: &[u8] = b"<!doctype html><title>Mockup</title><p>Plan mockup</p>\n";
+const HTML: &[u8] =
+    b"<!doctype html><title>Mockup</title><p>Plan mockup</p><script>window.__ok=1;</script>\n";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
 const SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
 const TASK_BODY: &str = "Line one.\nLine two.\nLine three.\n";
 
@@ -35,6 +37,7 @@ pub(super) struct Seeded {
     pub(super) target: ReviewTarget,
     pub(super) task: CidUrl,
     pub(super) html: CidUrl,
+    pub(super) png: CidUrl,
     pub(super) big: CidUrl,
     pub(super) svg: CidUrl,
     pub(super) unlinked: CidUrl,
@@ -107,11 +110,12 @@ pub(super) async fn seed(js: &async_nats::jetstream::Context) -> Seeded {
         .unwrap();
     let big_bytes = vec![b'x'; 8 * 1024 * 1024 + 1];
     let media = |bytes: &[u8]| harnx_blob_store::media_cid_url(&session, &hash(bytes));
-    let (html, big, svg) = (media(HTML), media(&big_bytes), media(SVG));
+    let (html, png, big, svg) = (media(HTML), media(PNG), media(&big_bytes), media(SVG));
     let unlinked = media(b"not linked");
     let missing = media(b"never stored");
     for (url, bytes, mime) in [
         (&html, HTML, "text/html"),
+        (&png, PNG, "image/png"),
         (&big, &big_bytes[..], "text/html"),
         (&svg, SVG, "image/svg+xml"),
         (&unlinked, b"not linked".as_slice(), "text/html"),
@@ -148,7 +152,9 @@ pub(super) async fn seed(js: &async_nats::jetstream::Context) -> Seeded {
             updated_at: None,
             dependencies: vec![],
         },
-        body: format!("{TASK_BODY}\nMockup {html}, big {big}, vector {svg}, lost {missing}.\n"),
+        body: format!(
+            "{TASK_BODY}\nMockup {html}, image {png}, big {big}, vector {svg}, lost {missing}.\n"
+        ),
     })
     .unwrap();
     plans::create_document(&kv, &task, &task_content)
@@ -160,6 +166,7 @@ pub(super) async fn seed(js: &async_nats::jetstream::Context) -> Seeded {
         plan,
         task,
         html,
+        png,
         big,
         svg,
         unlinked,
@@ -329,11 +336,16 @@ async fn plan_view_lists_items_and_attachment_eligibility() {
     let task = item(&view, &s.task);
     assert_eq!(task["kind"], "task");
     assert!(task["content"].as_str().unwrap().contains("Line two.\n"));
-    assert_eq!(view["attachments"].as_array().unwrap().len(), 4);
+    assert_eq!(view["attachments"].as_array().unwrap().len(), 5);
     let html = attachment(&view, &s.html);
     assert_eq!(
         (&html["preview"], &html["eligible"], html.get("reason")),
         (&json!("html"), &json!(true), None)
+    );
+    let png = attachment(&view, &s.png);
+    assert_eq!(
+        (&png["preview"], &png["eligible"], png.get("reason")),
+        (&json!("image"), &json!(true), None)
     );
     let big = attachment(&view, &s.big);
     assert_eq!(
@@ -353,24 +365,38 @@ async fn plan_view_lists_items_and_attachment_eligibility() {
 }
 
 #[tokio::test]
-async fn attachment_previews_are_sandboxed_and_refusals_deny_framing() {
+async fn attachment_routes_serve_html_directly_sandbox_images_and_deny_refusals() {
     let fx = Fixture::linked().await;
     let s = &fx.s;
 
-    // The HTML preview is sandboxed and frameable by this origin only.
+    // HTML opens directly as original bytes without CSP or framing permission.
     let response = fx.read(&preview(&s.plan, &s.html)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers().clone();
-    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(headers[header::CONTENT_TYPE], "text/html");
+    assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
+    assert!(!headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(&bytes[..], HTML);
+
+    // Raster image previews remain sandboxed and frameable by this origin only.
+    let response = fx.read(&preview(&s.plan, &s.png)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
     assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
     let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(csp.contains("sandbox"), "{csp}");
-    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("img-src 'self'"), "{csp}");
     assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
     assert!(!csp.contains("allow-scripts"), "{csp}");
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    assert_eq!(&bytes[..], HTML);
+    assert_eq!(&bytes[..], PNG);
 
     // Refusals: unlinked, linked but not stored, over the bound and no preview type.
     // Refusals still deny framing.

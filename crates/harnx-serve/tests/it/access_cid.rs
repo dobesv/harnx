@@ -13,11 +13,14 @@ use reqwest::{header, RequestBuilder, Response, StatusCode};
 
 use crate::{access_agents::Fixture as HttpFixture, common};
 
+const HTML: &[u8] = b"<!doctype html>\r\n<button id=\"mockup-action\" onclick=\"document.getElementById('mockup-status').textContent='clicked'\">Click</button><p id=\"mockup-status\">ready</p>";
+const HTML_MIME: &str = "Text/HTML; charset=utf-8";
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const RULES: &str = "rules:\n  - agents: [allowed]\n    scopes: [prompt]\n    users: [alice, bob]\n  - agents: [allowed]\n    scopes: [admin]\n    users: [admin]\n  - agents: ['allowed@default']\n    scopes: [admin]\n    users: [suffix-admin]\n  - agents: ['*']\n    scopes: [admin]\n    users: [superadmin]\n";
 
 struct Blobs {
     media: CidUrl,
+    html: CidUrl,
     plan: CidUrl,
     plan_etag: String,
 }
@@ -49,6 +52,11 @@ async fn seed(
     };
     let media_store = ensure_attachments_bucket(jetstream, 1).await?;
     put_media(&media_store, &media, b"png bytes", "image/png").await?;
+    let html = CidUrl::Media {
+        session: session.clone(),
+        hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+    };
+    put_media(&media_store, &html, HTML, HTML_MIME).await?;
     let plan = CidUrl::Plan {
         session,
         slug: "project-plan".into(),
@@ -67,6 +75,7 @@ async fn seed(
     let revision = create_document(&plan_store, &plan, &serialize_plan(&document)?).await?;
     Ok(Blobs {
         media,
+        html,
         plan,
         plan_etag: format!("\"{revision}\""),
     })
@@ -299,6 +308,68 @@ async fn access_nats_cid_rules_off_preserve_public_media_plan_revalidation_and_b
             .await?;
         assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(conditional.headers()[header::CACHE_CONTROL], "no-cache");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn access_nats_cid_html_preview_preserves_bytes_headers_and_authorization() -> Result<()> {
+    let Some(f) = fixture(true).await? else {
+        return Ok(());
+    };
+    for query in ["", "?preview", "?preview=2"] {
+        let mut url = f.get(&f.owned.html, "alice").build()?.url().clone();
+        url.set_query(query.strip_prefix('?'));
+        let response = f
+            .http
+            .client
+            .get(url.clone())
+            .header("x-user", "alice")
+            .header(
+                header::IF_NONE_MATCH,
+                "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            )
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], HTML_MIME);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        assert_eq!(
+            response.headers()[header::ETAG],
+            "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+        );
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        if query.is_empty() {
+            assert_eq!(
+                response.headers()[header::CONTENT_DISPOSITION],
+                "attachment"
+            );
+            assert_security_headers(&response);
+        } else {
+            assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+            assert!(!response.headers().contains_key("content-security-policy"));
+        }
+        assert_eq!(response.bytes().await?.as_ref(), HTML);
+        assert_hidden(
+            f.http
+                .client
+                .get(url.clone())
+                .header("x-user", "bob")
+                .header(
+                    header::IF_NONE_MATCH,
+                    "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+                )
+                .send()
+                .await?,
+        )
+        .await?;
+        assert_eq!(
+            f.http.client.get(url).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
     Ok(())
 }

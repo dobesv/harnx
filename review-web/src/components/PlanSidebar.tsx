@@ -7,6 +7,7 @@ import { formatByteSize, shortCidLabel } from '../lib/planUtils.ts';
 interface PlanSidebarProps {
   items: PlanItemView[];
   attachments: AttachmentView[];
+  htmlAttachmentUrls?: ReadonlyMap<string, string>;
   commentCounts: Map<string, number>;
   selectedUrl: string | null;
   sidebarOpen: boolean;
@@ -17,6 +18,7 @@ interface PlanSidebarProps {
 export function PlanSidebar({
   items,
   attachments,
+  htmlAttachmentUrls,
   commentCounts,
   selectedUrl,
   sidebarOpen,
@@ -159,36 +161,58 @@ export function PlanSidebar({
                     const count = commentCounts.get(att.url) ?? 0;
                     const isSelected = selectedUrl === att.url;
                     const label = shortCidLabel(att.url);
+                    const htmlHref = htmlAttachmentUrls?.get(att.url);
+                    const titleText = `${att.url} (${att.mime_type ?? 'unknown'}, ${formatByteSize(att.size)})`;
+                    const content = (
+                      <>
+                        <span className="rv-file-item-path" title={titleText}>
+                          {label}
+                        </span>
+                        <span className="rv-file-item-meta">
+                          {htmlHref && <span className="rv-sr-only"> (opens in new tab)</span>}
+                          {count > 0 && (
+                            <span className="rv-count-pill">
+                              {count}
+                              <span className="rv-sr-only">
+                                {count === 1 ? ' comment' : ' comments'}
+                              </span>
+                            </span>
+                          )}
+                        </span>
+                      </>
+                    );
                     return (
                       <li key={att.url}>
-                        <button
-                          type="button"
-                          className={isSelected ? 'rv-file-item is-selected' : 'rv-file-item'}
-                          aria-current={isSelected ? 'location' : undefined}
-                          onClick={() => {
-                            onSelectTarget(att.url, { focusCard: sidebarOpen });
-                            if (sidebarOpen) {
-                              onCloseMobile({ restoreFocus: false });
-                            }
-                          }}
-                        >
-                          <span
-                            className="rv-file-item-path"
-                            title={`${att.url} (${att.mime_type ?? 'unknown'}, ${formatByteSize(att.size)})`}
+                        {htmlHref ? (
+                          <a
+                            href={htmlHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={isSelected ? 'rv-file-item is-selected' : 'rv-file-item'}
+                            aria-current={isSelected ? 'location' : undefined}
+                            onClick={() => {
+                              if (sidebarOpen) {
+                                onCloseMobile({ restoreFocus: true });
+                              }
+                            }}
                           >
-                            {label}
-                          </span>
-                          <span className="rv-file-item-meta">
-                            {count > 0 && (
-                              <span className="rv-count-pill">
-                                {count}
-                                <span className="rv-sr-only">
-                                  {count === 1 ? ' comment' : ' comments'}
-                                </span>
-                              </span>
-                            )}
-                          </span>
-                        </button>
+                            {content}
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            className={isSelected ? 'rv-file-item is-selected' : 'rv-file-item'}
+                            aria-current={isSelected ? 'location' : undefined}
+                            onClick={() => {
+                              onSelectTarget(att.url, { focusCard: sidebarOpen });
+                              if (sidebarOpen) {
+                                onCloseMobile({ restoreFocus: false });
+                              }
+                            }}
+                          >
+                            {content}
+                          </button>
+                        )}
                       </li>
                     );
                   })}
