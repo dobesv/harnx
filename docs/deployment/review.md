@@ -554,12 +554,17 @@ Limits and requirements:
   `img-src 'self' data: blob:`, so Markdown in a plan can't make the browser fetch remote
   images.
 - **Attachments.** Only `cid:media:` attachments linked from the plan's index, tasks or notes
-  are served. HTML shows in an `<iframe sandbox>` without `allow-scripts` or
-  `allow-same-origin`, and the response carries a sandbox CSP (no scripts, no network) that
-  also applies when the URL is opened directly. JPEG, PNG, GIF and WebP show inline; SVG and
-  all other types show metadata only. Attachments over 8 MiB are listed, but their bytes
-  aren't served. The attachment preview is the one route allowed to be framed, by the
-  review page itself; every other response keeps `X-Frame-Options: DENY`.
+  are served. Eligible `text/html` attachments open directly in a new browser tab from existing
+  sidebar items and rendered Markdown CID links rather than an embedded iframe, and the attachment
+  route serves their original bytes inline with no injected CSP and `X-Frame-Options: DENY`. Any
+  JavaScript inside an opened HTML attachment (including agent-produced HTML) runs on the review
+  origin with the logged-in user's full same-origin read and write authority—it can read review
+  data and `/api/auth/session` CSRF tokens and perform authenticated mutations as the local
+  service-token owner; `noopener` and `X-Frame-Options: DENY` do not isolate the serving origin.
+  JPEG, PNG, GIF and WebP show inline as `<img>` previews under a sandboxed CSP (no scripts, no
+  network) and `X-Frame-Options: SAMEORIGIN`—the only response allowed to be framed, by the review
+  page itself. SVG and all other types show metadata only. Attachments over 8 MiB are listed, but
+  their bytes aren't served. Every other response keeps `X-Frame-Options: DENY`.
 - **No live updates.** Plan reviews have no viewed state and no event stream. Use the page's
   Refresh control to see a revised plan or agent replies.
 - **Mixed versions.** Plan review records use an optional `repository` and a `plan` comment

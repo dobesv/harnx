@@ -53,8 +53,12 @@ sub-agent sessions, and markdown links. Press `Enter` on a focused sub-agent
 row to open it in the fullscreen transcript surface. On a compaction marker,
 `Enter` opens the archived history view (pre-compaction messages). On a markdown link,
 `Enter` opens the URL in your default browser (`http`/`https`). Plan and text
-`cid:` URLs open in a fullscreen document viewer; image and binary attachments
-open in their system application.
+`cid:` URLs open in a fullscreen document viewer, except HTML attachments:
+HTML opens unchanged in a temporary `.html` file through your system browser,
+including its own JavaScript and policies. Harnx adds no wrapper or execution
+restrictions; normal browser rules for local files still apply. Opening HTML
+from a plan leaves its document selection and navigation history unchanged.
+Image and binary attachments open in their system application.
 
 While a row is focused, these action keys apply to it (`Shift+↑` / `Shift+↓`
 extends the selection to a range of rows):

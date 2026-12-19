@@ -297,6 +297,61 @@ describe('PlanMarkdown security and rendering', () => {
     await userEvent.click(cidAnchor);
     expect(onSelectCidUrl).toHaveBeenCalledWith(TASK_URL);
   });
+
+  it('opens eligible HTML attachment CID links (ordinary and image-style) in a new tab while keeping ineligible CID links in-page', async () => {
+    const onSelectCidUrl = vi.fn();
+    const htmlResolvedUrl = `/api/plans/${encodeURIComponent(PLAN_URL)}/attachment?url=${encodeURIComponent(HTML_ATT_URL)}`;
+    const htmlAttachmentUrls = new Map([[HTML_ATT_URL, htmlResolvedUrl]]);
+    const content = [
+      `[Open Mockup](${HTML_ATT_URL})`,
+      '',
+      `![Mockup Shot](${HTML_ATT_URL})`,
+      '',
+      `[![Nested Mockup](${HTML_ATT_URL})](${TASK_URL})`,
+      '',
+      `[Oversized PDF](${PDF_ATT_URL})`,
+      '',
+      `![Oversized Img](${PDF_ATT_URL})`,
+    ].join('\n');
+
+    const { container } = render(
+      <PlanMarkdown
+        content={content}
+        onSelectCidUrl={onSelectCidUrl}
+        htmlAttachmentUrls={htmlAttachmentUrls}
+      />,
+    );
+
+    expect(container.querySelectorAll('a a')).toHaveLength(0);
+
+    const ordinaryHtml = screen.getByRole('link', { name: 'Open Mockup' });
+    expect(ordinaryHtml).toHaveAttribute('href', htmlResolvedUrl);
+    expect(ordinaryHtml).toHaveAttribute('target', '_blank');
+    expect(ordinaryHtml).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const imageStyleHtml = screen.getByRole('link', { name: '[Image: Mockup Shot]' });
+    expect(imageStyleHtml).toHaveAttribute('href', htmlResolvedUrl);
+    expect(imageStyleHtml).toHaveAttribute('target', '_blank');
+    expect(imageStyleHtml).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const nestedTask = screen.getByRole('link', { name: '[Image: Nested Mockup]' });
+    expect(nestedTask).toHaveAttribute('href', TASK_URL);
+    expect(nestedTask).not.toHaveAttribute('target');
+    expect(within(nestedTask).getByText('[Image: Nested Mockup]').tagName).toBe('SPAN');
+
+    const pdfLink = screen.getByRole('link', { name: 'Oversized PDF' });
+    expect(pdfLink).toHaveAttribute('href', PDF_ATT_URL);
+    expect(pdfLink).not.toHaveAttribute('target');
+    await userEvent.click(pdfLink);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(PDF_ATT_URL);
+
+    const pdfImgLink = screen.getByRole('link', { name: '[Image: Oversized Img]' });
+    expect(pdfImgLink).toHaveAttribute('href', PDF_ATT_URL);
+    expect(pdfImgLink).not.toHaveAttribute('target');
+    await userEvent.click(pdfImgLink);
+    expect(onSelectCidUrl).toHaveBeenCalledWith(PDF_ATT_URL);
+    expect(onSelectCidUrl).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('PlanWorkspace end-to-end UI flow', () => {
@@ -649,10 +704,17 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     const planSidebarLink = within(sidebar).getByRole('button', { name: /Plan Review Tooling/i });
     expect(planSidebarLink.querySelector('.rv-count-pill')).toBeNull();
 
-    // Attachment preview cards: sandboxed HTML iframe, <img>, and metadata fallback
-    const htmlIframe = screen.getByTitle(/HTML preview for/i) as HTMLIFrameElement;
-    expect(htmlIframe.getAttribute('sandbox')).toBe('');
-    expect(htmlIframe.getAttribute('src')).toContain('/attachment?url=');
+    // Attachment cards: no embedded HTML iframe, eligible HTML sidebar opens in new tab, <img> and metadata fallback remain
+    expect(screen.queryByTitle(/HTML preview for/i)).toBeNull();
+    const htmlCard = screen.getByRole('region', { name: /Attachment .*b9756446/i });
+    expect(within(htmlCard).getByText('opens in new tab')).toBeInTheDocument();
+    expect(within(htmlCard).queryByText('sandboxed preview')).toBeNull();
+    expect(within(htmlCard).queryByText(/Preview not available/i)).toBeNull();
+    expect(within(htmlCard).getByRole('button', { name: 'Comment on attachment' })).toBeInTheDocument();
+    const htmlSidebarLink = within(sidebar).getByRole('link', { name: /b9756446/i });
+    expect(htmlSidebarLink).toHaveAttribute('target', '_blank');
+    expect(htmlSidebarLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(htmlSidebarLink.getAttribute('href')).toContain('/attachment?url=');
     expect(screen.getByAltText(/Attachment preview for/i)).toBeInTheDocument();
     expect(screen.getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
 
@@ -2853,13 +2915,13 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     });
     expect(document.activeElement).toBe(taskSection);
 
-    // Open mobile sidebar, select attachment -> closes sidebar and focuses selected attachment card
+    // Open mobile sidebar, select non-HTML attachment -> closes sidebar and focuses selected attachment card
     await user.click(itemsButton);
-    const attachmentBtn = within(sidebar).getByRole('button', { name: /b9756446/i });
+    const attachmentBtn = within(sidebar).getByRole('button', { name: /11111111/i });
     await user.click(attachmentBtn);
     expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
     const attachmentSection = screen.getByRole('region', {
-      name: /Attachment .*b9756446/i,
+      name: /Attachment .*11111111/i,
     });
     expect(document.activeElement).toBe(attachmentSection);
 
@@ -4165,9 +4227,10 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     expect(submittedPayloads.map((p) => p.expected_revision)).toEqual([1, 3, 2]);
   });
 
-  it('remounts HTML iframe and image previews on explicit Refresh while preserving attachment cards and open comment editors', async () => {
+  it('remounts image previews on explicit Refresh without mounting HTML iframes or opening tabs, while preserving attachment cards and open comment editors', async () => {
     const view = makePlanView();
     const planApiUrl = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
 
     vi.stubGlobal('EventSource', vi.fn());
     stubPlanFetch(async (url, method) => {
@@ -4177,37 +4240,40 @@ describe('PlanWorkspace end-to-end UI flow', () => {
       return jsonResponse({ error: 'unexpected', message: url }, 500);
     });
 
-    const user = userEvent.setup();
-    render(<App />);
+    try {
+      const user = userEvent.setup();
+      const { container } = render(<App />);
 
-    const htmlIframeBefore = (await screen.findByTitle(/HTML preview for/i)) as HTMLIFrameElement;
-    const imgBefore = screen.getByAltText(/Attachment preview for/i) as HTMLImageElement;
-    const htmlCardBefore = htmlIframeBefore.closest('section')!;
-    const imgCardBefore = imgBefore.closest('section')!;
-    expect(htmlIframeBefore).toHaveAttribute('sandbox', '');
+      const imgBefore = (await screen.findByAltText(/Attachment preview for/i)) as HTMLImageElement;
+      const htmlCardBefore = screen.getByRole('region', { name: /Attachment .*b9756446/i });
+      const imgCardBefore = imgBefore.closest('section')!;
+      expect(container.querySelector('iframe')).toBeNull();
+      expect(openSpy).not.toHaveBeenCalled();
 
-    await user.click(within(htmlCardBefore).getByRole('button', { name: 'Comment on attachment' }));
-    const editorBefore = within(htmlCardBefore).getByLabelText(/Attachment comment on/i);
-    await user.type(editorBefore, 'Unsaved attachment draft');
+      await user.click(within(htmlCardBefore).getByRole('button', { name: 'Comment on attachment' }));
+      const editorBefore = within(htmlCardBefore).getByLabelText(/Attachment comment on/i);
+      await user.type(editorBefore, 'Unsaved attachment draft');
 
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
-    });
+      await user.click(screen.getByRole('button', { name: 'Refresh' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+      });
 
-    const htmlIframeAfter = screen.getByTitle(/HTML preview for/i) as HTMLIFrameElement;
-    const imgAfter = screen.getByAltText(/Attachment preview for/i) as HTMLImageElement;
-    const htmlCardAfter = htmlIframeAfter.closest('section')!;
-    const imgCardAfter = imgAfter.closest('section')!;
-    const editorAfter = within(htmlCardAfter).getByLabelText(/Attachment comment on/i);
+      const imgAfter = screen.getByAltText(/Attachment preview for/i) as HTMLImageElement;
+      const htmlCardAfter = screen.getByRole('region', { name: /Attachment .*b9756446/i });
+      const imgCardAfter = imgAfter.closest('section')!;
+      const editorAfter = within(htmlCardAfter).getByLabelText(/Attachment comment on/i);
 
-    expect(htmlIframeAfter).not.toBe(htmlIframeBefore);
-    expect(imgAfter).not.toBe(imgBefore);
-    expect(htmlIframeAfter).toHaveAttribute('sandbox', '');
-    expect(htmlCardAfter).toBe(htmlCardBefore);
-    expect(imgCardAfter).toBe(imgCardBefore);
-    expect(editorAfter).toBe(editorBefore);
-    expect(editorAfter).toHaveValue('Unsaved attachment draft');
+      expect(container.querySelector('iframe')).toBeNull();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(imgAfter).not.toBe(imgBefore);
+      expect(htmlCardAfter).toBe(htmlCardBefore);
+      expect(imgCardAfter).toBe(imgCardBefore);
+      expect(editorAfter).toBe(editorBefore);
+      expect(editorAfter).toHaveValue('Unsaved attachment draft');
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it('preserves deselection of already-visible comments when replaying an unsettled create draft after refresh while auto-selecting newly introduced replays', async () => {
@@ -5345,5 +5411,102 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     expect(currentView.review.review.comments).toHaveLength(initialCount + 1);
     expect(currentView.review.review.comments.at(-1)?.anchor.plan?.revision).toBe(3);
     expect(within(planSection).getByText('Multi-hop item comment')).toBeInTheDocument();
+  });
+
+  it('routes eligible HTML attachments to new-tab links in sidebar and rendered Markdown while keeping ineligible HTML selecting its refusal card', async () => {
+    const oversizedHtmlUrl =
+      'cid:media:pantheon%2Fdaedalus/ayLHiQ/9999999999999999999999999999999999999999999999999999999999999999';
+    const baseView = makePlanView();
+    const view: PlanReviewView = {
+      ...baseView,
+      items: [
+        {
+          ...baseView.items[0],
+          content: [
+            '---',
+            'title: Plan Review Tooling',
+            '---',
+            '# Overview',
+            `[Eligible HTML](${HTML_ATT_URL})`,
+            `![Eligible HTML Image](${HTML_ATT_URL})`,
+            `[Oversized HTML](${oversizedHtmlUrl})`,
+          ].join('\n'),
+        },
+        ...baseView.items.slice(1),
+      ],
+      attachments: [
+        baseView.attachments[0],
+        {
+          url: oversizedHtmlUrl,
+          mime_type: 'text/html',
+          size: 9_000_000,
+          eligible: false,
+          preview: 'html',
+          reason: 'too_large',
+          referenced_by: [PLAN_URL],
+        },
+      ],
+    };
+
+    const planApiUrl = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    const expectedHtmlHref = `${planApiUrl}/attachment?url=${encodeURIComponent(HTML_ATT_URL)}`;
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    vi.stubGlobal('EventSource', vi.fn());
+    stubPlanFetch(async (url, method) => {
+      if (url === planApiUrl && method === 'GET') {
+        return jsonResponse(view);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    try {
+      const user = userEvent.setup();
+      const { container } = render(<App />);
+
+      const sidebar = await screen.findByRole('navigation', { name: 'Plan items navigation' });
+      expect(container.querySelector('iframe')).toBeNull();
+      expect(openSpy).not.toHaveBeenCalled();
+
+      // Sidebar: eligible HTML is a native _blank link; ineligible HTML is a button selecting its refusal card.
+      const eligibleSidebarLink = within(sidebar).getByRole('link', { name: /b9756446/i });
+      expect(eligibleSidebarLink).toHaveAttribute('href', expectedHtmlHref);
+      expect(eligibleSidebarLink).toHaveAttribute('target', '_blank');
+      expect(eligibleSidebarLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+      const ineligibleSidebarBtn = within(sidebar).getByRole('button', { name: /99999999/i });
+      await user.click(ineligibleSidebarBtn);
+      const ineligibleCard = screen.getByRole('region', { name: /Attachment .*99999999/i });
+      expect(within(ineligibleCard).getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
+      expect(scrollIntoViewMock).toHaveBeenCalled();
+
+      // Rendered Markdown: eligible ordinary & image-style links open in new tab; ineligible HTML selects refusal card.
+      const planSection = screen.getByRole('region', { name: 'Plan: Plan Review Tooling' });
+      await user.click(within(planSection).getByRole('button', { name: 'Rendered' }));
+
+      const mdEligibleLink = within(planSection).getByRole('link', { name: 'Eligible HTML' });
+      expect(mdEligibleLink).toHaveAttribute('href', expectedHtmlHref);
+      expect(mdEligibleLink).toHaveAttribute('target', '_blank');
+      expect(mdEligibleLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+      const mdEligibleImageLink = within(planSection).getByRole('link', {
+        name: '[Image: Eligible HTML Image]',
+      });
+      expect(mdEligibleImageLink).toHaveAttribute('href', expectedHtmlHref);
+      expect(mdEligibleImageLink).toHaveAttribute('target', '_blank');
+      expect(mdEligibleImageLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+      scrollIntoViewMock.mockClear();
+      const mdIneligibleLink = within(planSection).getByRole('link', { name: 'Oversized HTML' });
+      expect(mdIneligibleLink).toHaveAttribute('href', oversizedHtmlUrl);
+      expect(mdIneligibleLink).not.toHaveAttribute('target');
+      await user.click(mdIneligibleLink);
+      expect(scrollIntoViewMock).toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });
