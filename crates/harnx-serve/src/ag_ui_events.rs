@@ -61,6 +61,7 @@ pub(crate) fn live_subscription_events(
                         reasoning: info.history_reasoning,
                         tool_coalesce: info.history_tool_coalesce,
                         compaction: info.compaction,
+                        ..HistorySnapshot::default()
                     }
                     .events_for(features)
                 }

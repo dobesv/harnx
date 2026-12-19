@@ -58,6 +58,7 @@ impl Projection {
                     messages: vec![marker.message()],
                     reasoning: None,
                     tool_coalesce: Vec::new(),
+                    runtime_note: None,
                     marker: true,
                 },
             );
@@ -120,6 +121,9 @@ impl Projection {
                         .iter()
                         .map(|(id, key)| id.len() + key.len())
                         .sum::<usize>()
+                    + group.runtime_note.as_ref().map_or(0, |note| {
+                        serde_json::to_vec(note).map_or(0, |bytes| bytes.len())
+                    })
                     + std::mem::size_of::<Group>()
             })
             .sum();

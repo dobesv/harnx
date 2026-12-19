@@ -84,7 +84,12 @@ impl SnapshotSource {
         let mut reader = self.projection.reader();
         for (index, group) in self.projection.groups().iter().enumerate() {
             let group = self.projection.read_group(*group, &mut reader).await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             drop(group);
             companions.collect(features, index, &projected);
             for row in projected.rows {
@@ -142,7 +147,12 @@ impl SnapshotSource {
                 .projection
                 .read_group(self.projection.groups()[index], &mut reader)
                 .await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             let (_, thoughts) = projected.reasoning.context("Missing fixed-cut reasoning")?;
             if ordinal > 0 {
                 writer.raw(b",").await?;
@@ -186,7 +196,12 @@ impl SnapshotSource {
         }
         for (index, group) in self.projection.groups().iter().enumerate() {
             let group = self.projection.read_group(*group, &mut reader).await?;
-            let projected = project_message_with_ids(&group.message, index, Some(&group.generated));
+            let projected = project_message_with_ids(
+                &group.message,
+                index,
+                Some(&group.generated),
+                group.is_runtime_note,
+            );
             drop(group);
             for row in projected.rows {
                 self.write_row_attachment(writer, row.id(), &last, &mut reader)

@@ -62,6 +62,10 @@ mod tests {
             .into_message(7);
         assert!(message.id.as_deref().is_some_and(is_reserved_message_id));
         assert_eq!(
+            harnx_core::runtime_note::known_summary(&message.content.to_text()),
+            harnx_core::runtime_note::compact_display(&message.content.to_text()),
+        );
+        assert_eq!(
             harnx_core::runtime_note::compact_display(&message.content.to_text()).as_deref(),
             Some("Sub-agent 'pantheon/plato' started (session child-direct)")
         );
@@ -79,6 +83,10 @@ mod tests {
             .expect("cancel entry synthesizes a note")
             .into_message(9);
         assert!(message.id.as_deref().is_some_and(is_reserved_message_id));
+        assert_eq!(
+            harnx_core::runtime_note::known_summary(&message.content.to_text()),
+            harnx_core::runtime_note::compact_display(&message.content.to_text()),
+        );
         assert_eq!(
             harnx_core::runtime_note::compact_display(&message.content.to_text()).as_deref(),
             Some("Turn interrupted; incomplete tool calls cancelled")
@@ -105,6 +113,10 @@ mod tests {
             .iter()
             .find(|m| m.content.to_text().starts_with(RUNTIME_NOTE_PREFIX))
             .expect("summary note row");
+        assert_eq!(
+            harnx_core::runtime_note::known_summary(&summary_row.content.to_text()),
+            harnx_core::runtime_note::compact_display(&summary_row.content.to_text()),
+        );
         assert_eq!(
             harnx_core::runtime_note::compact_display(&summary_row.content.to_text()).as_deref(),
             Some("Earlier conversation summary")

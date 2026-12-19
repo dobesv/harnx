@@ -1,6 +1,8 @@
 //! AG-UI projection of the shared default transcript view.
 
-use crate::history_projection::{project_message, HistoryReasoning, HistoryToolCoalesce};
+use crate::history_projection::{
+    project_message, HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce,
+};
 use ag_ui_core::{
     event::{BaseEvent, CustomEvent, Event},
     types::message::Message as AgUiMessage,
@@ -72,6 +74,7 @@ pub(crate) struct HistorySnapshot {
     pub messages: Vec<AgUiMessage>,
     pub reasoning: HistoryReasoning,
     pub tool_coalesce: HistoryToolCoalesce,
+    pub runtime_notes: HistoryRuntimeNotes,
     pub compaction: Option<SessionCompaction>,
 }
 
@@ -92,6 +95,7 @@ impl HistorySnapshot {
             snapshot.messages.extend(projected.rows);
             snapshot.reasoning.extend(projected.reasoning);
             snapshot.tool_coalesce.extend(projected.tool_coalesce);
+            snapshot.runtime_notes.extend(projected.runtime_note);
         }
         snapshot
     }

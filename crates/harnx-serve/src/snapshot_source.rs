@@ -271,6 +271,7 @@ impl SnapshotSource {
                     &group.message,
                     index,
                     Some(&group.generated),
+                    group.is_runtime_note,
                 )
                 .rows
                 .iter()

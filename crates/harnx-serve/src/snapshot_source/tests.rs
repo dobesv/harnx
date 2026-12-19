@@ -4,6 +4,7 @@ mod failures;
 mod fixture;
 mod interactions;
 mod parity;
+mod runtime_notes;
 mod shutdown;
 
 use super::*;

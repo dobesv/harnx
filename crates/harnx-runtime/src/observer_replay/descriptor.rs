@@ -147,6 +147,21 @@ impl ViewEntry for EntryDescriptor {
 }
 
 impl EntryDescriptor {
+    /// Web-only presentation provenance, independent of generated message IDs
+    /// and the broader `is_context` admission/ordering classification.
+    pub(super) fn is_display_runtime_note(
+        &self,
+        content: &harnx_core::message::MessageContent,
+    ) -> bool {
+        match &self.kind {
+            EntryKind::Message { id, role, .. } => {
+                harnx_core::runtime_note::is_display_runtime_note(id.as_deref(), role, content)
+            }
+            EntryKind::Cancel | EntryKind::SubAgentStarted => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn classify(source: EntrySource, entry: &SessionLogEntry, seed: &[u8]) -> Self {
         let kind = classify_kind(entry);
         let result_count = match &kind {
