@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harnx #3557 — Supplemental implementation reference</title>
+<style>
+:root{
+  --surface:#fff;
+  --bg:#fff;
+  --muted:#f4f4f4;
+  --border:#e5e4e7;
+  --text:#6b6375;
+  --text-h:#08060d;
+  --accent:#9020e0;
+  --accent-bg:rgba(170,59,255,.1);
+  --accent-border:rgba(170,59,255,.5);
+  --sans:system-ui,'Segoe UI',Roboto,sans-serif;
+  --mono:ui-monospace,Consolas,monospace;
+  color-scheme:light dark;
+  font:18px/145% var(--sans);
+  color:var(--text);
+  background:var(--bg);
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --surface:#1e1e1e;
+    --bg:#16171d;
+    --muted:#2a2a2a;
+    --border:#2e303a;
+    --text:#9ca3af;
+    --text-h:#f3f4f6;
+    --accent:#c084fc;
+    --accent-bg:rgba(192,132,252,.15);
+    --accent-border:rgba(192,132,252,.5);
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text)}
+main{max-width:1200px;margin:auto;padding:24px}
+h1,h2,h3{color:var(--text-h);line-height:1.25}
+h1{font-size:1.5rem}
+h2{font-size:1.15rem}
+p{overflow-wrap:anywhere}
+a{color:var(--accent)}
+header,section{margin-bottom:24px}
+.panel{padding:20px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.meta{font-size:.82rem}
+.user{margin-left:auto;max-width:34rem;padding:12px 20px;background:var(--accent-bg);border-radius:16px 16px 4px 16px;color:var(--text-h);overflow-wrap:anywhere}
+.answer{color:var(--text-h)}
+.note{font-size:.82rem;margin:16px 0;background:var(--muted);border:1px solid var(--border);border-radius:8px}
+.note summary{min-height:32px;padding:6px 12px;cursor:pointer;overflow-wrap:anywhere;list-style-position:inside;border-radius:8px;color:var(--text);font-weight:600}
+.note summary:hover{color:var(--text-h)}
+.note summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.note[open]>summary{border-bottom:1px solid var(--border);border-radius:8px 8px 0 0}
+.note pre{margin:0;padding:10px 12px;color:var(--text-h);background:var(--surface);border-radius:0 0 7px 7px;font:inherit;font-family:var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.archive{background:var(--muted);padding:16px;border-radius:8px;border:1px solid var(--border)}
+.archive .panel{background:var(--surface)}
+.tag{display:inline-block;padding:2px 8px;border:1px solid var(--border);border-radius:8px;font-size:.75rem;color:var(--text)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.light{--surface:#fff;--bg:#fff;--muted:#f4f4f4;--border:#e5e4e7;--text:#6b6375;--text-h:#08060d;--accent:#9020e0;--accent-bg:rgba(170,59,255,.1);--accent-border:rgba(170,59,255,.5);color:var(--text);background:var(--surface)}
+.dark{--surface:#1e1e1e;--bg:#16171d;--muted:#2a2a2a;--border:#2e303a;--text:#9ca3af;--text-h:#f3f4f6;--accent:#c084fc;--accent-bg:rgba(192,132,252,.15);--accent-border:rgba(192,132,252,.5);color:var(--text);background:var(--surface)}
+.flow-svg{display:block;width:100%;height:auto}
+.flow-svg text{font-family:var(--sans);font-size:16px;fill:var(--text-h)}
+.flow-svg .edge-label{font-weight:600;fill:var(--text-h)}
+.flow-svg .box{fill:var(--muted);stroke:var(--text);stroke-width:1.5}
+.flow-svg .box-guard{fill:var(--surface);stroke:var(--accent);stroke-width:1.5;stroke-dasharray:6 4}
+.flow-svg .route{stroke:var(--text);stroke-width:2;fill:none;marker-end:url(#arrow)}
+.flow-svg #arrow path{fill:var(--text)}
+.flow-list{display:none;list-style:none;margin:0;padding:0;flex-direction:column;gap:12px}
+.flow-step{padding:12px;background:var(--muted);border:1px solid var(--border);border-radius:8px;color:var(--text-h);font-size:.88rem}
+.flow-step-guard{background:var(--surface);border:1.5px dashed var(--accent)}
+.flow-step-num{display:inline-block;font-family:var(--mono);font-size:.75rem;font-weight:600;color:var(--accent);margin-bottom:4px}
+.flow-step p,.flow-step ul{margin:4px 0 0;color:var(--text-h)}
+.flow-step ul{padding-left:18px}
+.warning{border-left:4px solid var(--accent);padding-left:12px}
+@media(max-width:1024px){:root{font-size:16px}}
+@media(max-width:820px){.flow-svg{display:none}.flow-list{display:flex}}
+@media(max-width:700px){main{padding:12px}.cols{grid-template-columns:1fr}.panel{padding:12px}}
+@media(pointer:coarse){.note summary{min-height:44px;padding:10px 12px}}
+@media(forced-colors:active){
+  .note,.archive,.panel,.user{border:1px solid CanvasText}
+  .note[open]>summary{border-bottom:1px solid CanvasText}
+  .note summary:focus-visible,a:focus-visible{outline:2px solid Highlight}
+}
+</style>
+<main>
+  <header>
+    <h1>Compact runtime notes · Implementation reference</h1>
+    <p>Harnx #3557. Supplemental static implementation reference — not production output and not a replacement for the approved Iris mockup. Native disclosures work without scripts, build tools or network.</p>
+    <nav aria-label="Reference sections"><a href="#main">Main transcript</a> · <a href="#archive">Archived history</a> · <a href="#flow">Data and recovery flow</a></nav>
+    <p class="meta">Illustrative fixture text only. Existing approved Iris mockup remains visual authority. This static reference explains implementation boundaries; it does not simulate streaming, modal focus trapping, or session switching.</p>
+  </header>
+
+  <section id="main">
+    <h2>Main transcript · Follows system Light/Dark</h2>
+    <div class="panel">
+      <div class="user">Show me the implementation summary.</div>
+      <p class="answer">Runtime bookkeeping stays in chronological position, outside user bubbles. Open a note to inspect its original literal text.</p>
+      <details class="note">
+        <summary>Runtime note · Elapsed 5m · 23h 55m remaining</summary>
+        <pre>[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-19T01:58:24Z"}
+This is an automated timing note from the harness, not a user message; no reply or new work is expected.</pre>
+      </details>
+      <details class="note">
+        <summary>Runtime note</summary>
+        <pre>[Runtime note] Unknown future producer payload.
+&lt;script&gt;not executable&lt;/script&gt;
+![not an image](https://example.invalid/image.png)
+Unbroken diagnostic token (237 chars): https://logs.example.invalid/v1/sessions/f36e423c-c5be-4783-a1ba-230a592a6604/diagnostics/unbroken_token_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_reflow
+Full original text stays literal and available here.</pre>
+      </details>
+      <p class="answer">Known summaries come from Rust. Unknown or malformed reserved notes get only “Runtime note”.</p>
+      <div class="user">[Runtime note] This is ordinary user text with an ordinary UUID. It must remain a user bubble.</div>
+    </div>
+  </section>
+
+  <section id="archive" class="archive">
+    <h2>Archived history · Main/Archive share disclosure</h2>
+    <p class="meta">Static illustrative panels only — not a functioning modal. Production dialog keeps Close, pagination, native summaries, and opener restoration in its existing focus trap.</p>
+    <div class="cols">
+      <div class="panel light">
+        <h3>Light · Closed by default</h3>
+        <span class="tag">Session history</span>
+        <details class="note">
+          <summary>Runtime note · Subagent started</summary>
+          <pre>Illustrative reserved-ID runtime note. Complete producer text appears here unchanged.</pre>
+        </details>
+        <details class="note">
+          <summary>Runtime note</summary>
+          <pre>Illustrative malformed reserved note. Generic label, complete literal text.</pre>
+        </details>
+      </div>
+      <div class="panel dark">
+        <h3>Dark · Inspection state</h3>
+        <details class="note" open>
+          <summary>Runtime note · Subagent started</summary>
+          <pre>Illustrative reserved-ID runtime note.
+Newlines and raw payload text are preserved.
+No Markdown, links or images are generated.</pre>
+        </details>
+        <p class="meta">Open state shown for reference only. Newly mounted production notes start closed.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="flow">
+    <h2>Data, hydration and failure flow</h2>
+    <p>Only user-role rows are eligible. Server classifies before original optional IDs are normalized. Wire IDs and raw messages remain unchanged. Note: eventual core implementation architecture may carry a client-only metadata marker, while the coherent presentation publication contract below remains accurate.</p>
+    <div class="panel">
+      <svg class="flow-svg" viewBox="0 0 1080 1200" role="img" aria-labelledby="flowTitle flowDesc">
+        <title id="flowTitle">Runtime note projection and atomic hydration</title>
+        <desc id="flowDesc">Original user provenance selects reserved notes or validated originally ID-less timing rows. Other messages stay ordinary. Classified rows get bounded known summaries or generic fallback. Opted-in SSE stages until final runtime map, then publishes messages and classifications coherently. Timeout or disconnect discards staged rows and reconnects. RPC and archive page commit rows and map together. Old servers retain bounded legacy behavior and fall back to ordinary rendering. Global guards apply across all paths.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+            <path d="M0 0 L8 4 L0 8"/>
+          </marker>
+        </defs>
+        <rect class="box" x="270" y="12" width="540" height="68" rx="8"/>
+        <text x="540" y="38" text-anchor="middle">1. Trigger: project transcript row</text>
+        <text x="540" y="64" text-anchor="middle">Retain original optional ID and user role</text>
+        <path class="route" d="M540 80V116"/>
+
+        <rect class="box" x="230" y="116" width="620" height="78" rx="8"/>
+        <text x="540" y="144" text-anchor="middle">2. Reserved runtime/timing original ID, OR originally ID-less</text>
+        <text x="540" y="172" text-anchor="middle">USER row accepted by validated legacy timing predicate?</text>
+
+        <path class="route" d="M850 155H958V238"/>
+        <text class="edge-label" x="898" y="144" text-anchor="middle">No</text>
+        <rect class="box" x="848" y="238" width="222" height="82" rx="8"/>
+        <text x="959" y="268" text-anchor="middle">3a. Ordinary rendering</text>
+        <text x="959" y="296" text-anchor="middle">No classification map entry</text>
+
+        <path class="route" d="M540 194V236"/>
+        <text class="edge-label" x="554" y="222">Yes</text>
+        <rect class="box" x="290" y="236" width="540" height="94" rx="8"/>
+        <text x="560" y="263" text-anchor="middle">3b. Shared Rust known-kind summary; unknown → generic</text>
+        <text x="560" y="289" text-anchor="middle">Web cap: 120 Unicode scalars (119 + …)</text>
+        <text x="560" y="315" text-anchor="middle">Map wire ID → label; retain full original row</text>
+        <path class="route" d="M560 330V365"/>
+
+        <rect class="box" x="300" y="365" width="520" height="68" rx="8"/>
+        <text x="560" y="392" text-anchor="middle">4. Delivery path</text>
+        <text x="560" y="418" text-anchor="middle">Additive map; same authorization/cache boundaries</text>
+
+        <path class="route" d="M300 399H145V470"/>
+        <path class="route" d="M560 433V470"/>
+        <path class="route" d="M820 399H910V470"/>
+
+        <rect class="box" x="10" y="470" width="270" height="106" rx="8"/>
+        <text x="145" y="496" text-anchor="middle">5a. session/get or archive page</text>
+        <text x="145" y="524" text-anchor="middle">Rows + map in one response</text>
+        <text x="145" y="552" text-anchor="middle">Session/request generation gate</text>
+
+        <rect class="box" x="315" y="470" width="490" height="106" rx="8"/>
+        <text x="560" y="496" text-anchor="middle">5b. Opted-in SSE snapshot</text>
+        <text x="560" y="524" text-anchor="middle">start → snapshot → other companions</text>
+        <text x="560" y="552" text-anchor="middle">→ runtime map LAST (including empty map)</text>
+
+        <rect class="box" x="825" y="470" width="245" height="106" rx="8"/>
+        <text x="947" y="496" text-anchor="middle">5c. Old server: no prelude</text>
+        <text x="947" y="524" text-anchor="middle">Existing bounded flush</text>
+        <text x="947" y="552" text-anchor="middle">No map → ordinary row</text>
+
+        <path class="route" d="M1010 470V320"/>
+        <text class="edge-label" x="1002" y="404" text-anchor="end">No map</text>
+
+        <path class="route" d="M560 576V615"/>
+        <rect class="box" x="315" y="615" width="490" height="94" rx="8"/>
+        <text x="560" y="643" text-anchor="middle">6. Stage without publishing partial state</text>
+        <text x="560" y="670" text-anchor="middle">Ignore reasoning/50ms legacy flush</text>
+        <text x="560" y="696" text-anchor="middle">Final map completes current connection batch</text>
+
+        <path class="route" d="M805 661H945V740"/>
+        <text class="edge-label" x="838" y="649">Stall/end</text>
+        <rect class="box" x="820" y="740" width="250" height="122" rx="8"/>
+        <text x="945" y="767" text-anchor="middle">7a. 10s watchdog / disconnect</text>
+        <text x="945" y="793" text-anchor="middle">Discard staged batch</text>
+        <text x="945" y="819" text-anchor="middle">Keep last committed view</text>
+        <text x="945" y="845" text-anchor="middle">Abort + existing resync/error</text>
+
+        <path class="route" d="M560 709V754"/>
+        <text class="edge-label" x="572" y="737">Complete</text>
+        <path class="route" d="M145 576V800H300"/>
+        <rect class="box" x="300" y="754" width="490" height="96" rx="8"/>
+        <text x="545" y="781" text-anchor="middle">7b. Coherent presentation publication</text>
+        <text x="545" y="809" text-anchor="middle">Messages + classifications correspond</text>
+        <text x="545" y="835" text-anchor="middle">No transient user bubble / Markdown mount</text>
+
+        <path class="route" d="M545 850V896"/>
+        <rect class="box" x="260" y="896" width="570" height="94" rx="8"/>
+        <text x="545" y="924" text-anchor="middle">8. Main / archive shared native details disclosure</text>
+        <text x="545" y="951" text-anchor="middle">New notes closed; mounted stable IDs keep state</text>
+        <text x="545" y="977" text-anchor="middle">Literal full body; no forced focus, scrolling or alert</text>
+
+        <rect class="box-guard" x="90" y="1032" width="900" height="128" rx="8"/>
+        <text x="540" y="1060" text-anchor="middle">Global invariants / guards (unconnected — apply across all paths)</text>
+        <text x="540" y="1088" text-anchor="middle">New start aborts incomplete batch; duplicate final companion ignored</text>
+        <text x="540" y="1116" text-anchor="middle">Stale connection/session/page callbacks cannot overwrite current view</text>
+        <text x="540" y="1144" text-anchor="middle">Missing/non-string metadata never hides a message; no text-prefix classification</text>
+      </svg>
+
+      <ol class="flow-list" aria-label="Ordered decision flow">
+        <li class="flow-step">
+          <span class="flow-step-num">1 · Trigger</span>
+          <p><strong>Trigger: project transcript row</strong> — Retain original optional ID and user role.</p>
+        </li>
+        <li class="flow-step">
+          <span class="flow-step-num">2 · Provenance check</span>
+          <p><strong>Reserved runtime/timing original ID, OR originally ID-less USER row accepted by validated legacy timing predicate?</strong></p>
+          <ul>
+            <li><strong>No → Step 3a: Ordinary rendering</strong> — No classification map entry.</li>
+            <li><strong>Yes → Step 3b: Summary classification</strong> — Shared Rust known-kind summary; unknown → generic. Web cap: 120 Unicode scalars (119 + …). Map wire ID → label; retain full original row.</li>
+          </ul>
+        </li>
+        <li class="flow-step">
+          <span class="flow-step-num">4 · Delivery path</span>
+          <p><strong>Delivery path</strong> — Additive map; same authorization/cache boundaries:</p>
+          <ul>
+            <li><strong>5a. session/get or archive page</strong> → Rows + map in one response; session/request generation gate → <strong>Step 7b</strong>.</li>
+            <li><strong>5b. Opted-in SSE snapshot</strong> → start → snapshot → other companions → runtime map LAST (including empty map) → <strong>Step 6</strong>.</li>
+            <li><strong>5c. Old server: no prelude</strong> → Existing bounded flush; <em>No map</em> → <strong>Step 3a (Ordinary rendering)</strong>.</li>
+          </ul>
+        </li>
+        <li class="flow-step">
+          <span class="flow-step-num">6 · Staging (SSE)</span>
+          <p><strong>Stage without publishing partial state</strong> — Ignore reasoning/50ms legacy flush. Final map completes current connection batch:</p>
+          <ul>
+            <li><strong>Stall/end → Step 7a: 10s watchdog / disconnect</strong> — Discard staged batch, keep last committed view, abort + existing resync/error.</li>
+            <li><strong>Complete → Step 7b: Coherent presentation publication</strong> — Messages + classifications correspond; no transient user bubble / Markdown mount.</li>
+          </ul>
+        </li>
+        <li class="flow-step">
+          <span class="flow-step-num">8 · Disclosure UI</span>
+          <p><strong>Main / archive shared native details disclosure</strong> — New notes closed; mounted stable IDs keep state. Literal full body; no forced focus, scrolling or alert.</p>
+        </li>
+        <li class="flow-step flow-step-guard">
+          <span class="flow-step-num">Global invariants / guards (unconnected — apply across all paths)</span>
+          <ul>
+            <li>New start aborts incomplete batch; duplicate final companion ignored.</li>
+            <li>Stale connection/session/page callbacks cannot overwrite current view.</li>
+            <li>Missing/non-string metadata never hides a message; no text-prefix classification.</li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section>
+    <h2>Design sources and evidence limits</h2>
+    <p class="meta">Tokens: web/src/index.css (surface/bg/text/text-h/border/accent/accent-bg/accent-border, radii, system fonts, base 18px/145%, 16px below 1024px, prefers-color-scheme: dark). Patterns: web/src/chat.css .aui-user-message (accent-bg, 16px 16px 4px 16px), .aui-system-message-*, .aui-thinking-* (0.82rem) and .archived-history-*; web/src/App.tsx system native disclosure.</p>
+    <p class="warning">Static illustrative reference only — not production proof or full production accessibility claim. Production release still requires transport/provenance regression tests, browser focus-trap and security checks, manual NVDA/Chrome and VoiceOver/Safari verification, real touch/zoom/forced-colors checks, and performance traces.</p>
+  </section>
+</main>
+</html>

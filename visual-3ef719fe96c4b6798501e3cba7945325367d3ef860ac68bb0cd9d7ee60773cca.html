@@ -1,0 +1,2120 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harnx #3557 — Runtime Note Disclosure Design Mockup</title>
+  <style>
+    /* ========================================================================
+       1. HARNX DESIGN TOKENS (reused verbatim from web/src/index.css & chat.css)
+       ======================================================================== */
+    :root {
+      --surface: #fff;
+      --muted: #f4f4f4;
+      --transcript-max-width: 1200px;
+
+      --text: #6b6375;
+      --text-h: #08060d;
+      --bg: #fff;
+      --border: #e5e4e7;
+      --code-bg: #f4f3ec;
+      --accent: #9020e0;
+      --accent-contrast: #fff;
+      --accent-bg: rgba(170, 59, 255, 0.1);
+      --accent-border: rgba(170, 59, 255, 0.5);
+      --social-bg: rgba(244, 243, 236, 0.5);
+      --danger: #dc3545;
+      --danger-hover: #c82333;
+      --danger-bg: rgba(207, 19, 34, 0.1);
+      --danger-border: rgba(207, 19, 34, 0.25);
+      --success: #15803d;
+      --success-bg: rgba(34, 197, 94, 0.12);
+      --success-border: rgba(34, 197, 94, 0.3);
+      --shadow:
+        rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+      --radius-md: 8px;
+      --radius-lg: 16px;
+      --radius-full: 9999px;
+      --surface-hover: color-mix(in srgb, var(--surface), var(--text) 5%);
+      --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+
+      --status-running: #3b82f6;
+      --status-complete: #22c55e;
+      --status-action: #f59e0b;
+      --status-error: #ef4444;
+
+      --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+      --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+      --mono: ui-monospace, Consolas, monospace;
+
+      font: 18px/145% var(--sans);
+      letter-spacing: 0.18px;
+      color-scheme: light dark;
+      color: var(--text);
+      background: var(--bg);
+      text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (max-width: 1024px) {
+      :root {
+        font-size: 16px;
+      }
+    }
+
+    :root[data-theme="dark"],
+    :root:not(.js-enabled):has(#ctrl-theme-dark:checked),
+    :root:not(.js-enabled) #ctrl-theme-dark:checked ~ .app-container {
+      --surface: #1e1e1e;
+      --muted: #2a2a2a;
+      --text: #9ca3af;
+      --text-h: #f3f4f6;
+      --bg: #16171d;
+      --border: #2e303a;
+      --code-bg: #1f2028;
+      --accent: #c084fc;
+      --accent-contrast: #121212;
+      --accent-bg: rgba(192, 132, 252, 0.15);
+      --accent-border: rgba(192, 132, 252, 0.5);
+      --social-bg: rgba(47, 48, 58, 0.5);
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --danger-bg: rgba(239, 68, 68, 0.15);
+      --danger-border: rgba(239, 68, 68, 0.35);
+      --success: #4ade80;
+      --success-bg: rgba(74, 222, 128, 0.15);
+      --success-border: rgba(74, 222, 128, 0.3);
+      --shadow:
+        rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+    }
+
+    :root:not(.js-enabled) #ctrl-theme-dark:checked ~ .app-container .design-harness-badge {
+      color: #f3e8ff;
+    }
+
+    .state-radio {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .js-enabled .nojs-only,
+    .js-enabled .state-radio {
+      display: none !important;
+    }
+
+    :root:not(.js-enabled) .js-only {
+      display: none !important;
+    }
+
+    :root:not(.js-enabled) .js-requires-local {
+      opacity: 0.55;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    :root:not(.js-enabled) #view-main,
+    :root:not(.js-enabled) #view-archive,
+    :root:not(.js-enabled) #view-flow {
+      display: none;
+    }
+
+    :root:not(.js-enabled) #ctrl-view-main:checked ~ .app-container #view-main {
+      display: flex;
+    }
+
+    :root:not(.js-enabled) #ctrl-view-archive:checked ~ .app-container #view-archive {
+      display: flex;
+    }
+
+    :root:not(.js-enabled) #ctrl-view-flow:checked ~ .app-container #view-flow {
+      display: block;
+    }
+
+    :root:not(.js-enabled) #ctrl-view-main:checked ~ .app-container label[for="ctrl-view-main"],
+    :root:not(.js-enabled) #ctrl-view-archive:checked ~ .app-container label[for="ctrl-view-archive"],
+    :root:not(.js-enabled) #ctrl-view-flow:checked ~ .app-container label[for="ctrl-view-flow"],
+    :root:not(.js-enabled) #ctrl-theme-light:checked ~ .app-container label[for="ctrl-theme-light"],
+    :root:not(.js-enabled) #ctrl-theme-dark:checked ~ .app-container label[for="ctrl-theme-dark"] {
+      background: var(--accent);
+      color: var(--accent-contrast);
+      font-weight: 600;
+    }
+
+    .nojs-notice {
+      width: 100%;
+      padding: 0.35rem 1rem;
+      background: var(--accent-bg);
+      border-bottom: 1px solid var(--accent-border);
+      color: var(--text-h);
+      font-size: 0.74rem;
+      line-height: 1.35;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.85em;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--code-bg);
+      color: var(--text-h);
+    }
+
+    /* ========================================================================
+       2. DESIGN HARNESS SHELL (Review Controls — clearly separated from product UI)
+       ======================================================================== */
+    .design-harness-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 0.85rem;
+      padding: 0.55rem 1rem;
+      background: var(--muted);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.78rem;
+      line-height: 1.3;
+      z-index: 50;
+    }
+
+    .design-harness-title {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--text-h);
+      font-weight: 600;
+      min-width: 0;
+    }
+
+    .design-harness-heading {
+      margin: 0;
+      font-size: inherit;
+      font-weight: 600;
+    }
+
+    .design-harness-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.15rem 0.45rem;
+      border-radius: var(--radius-full);
+      background: var(--accent-bg);
+      border: 1px solid var(--accent-border);
+      color: #6b21a8;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    [data-theme="dark"] .design-harness-badge {
+      color: #f3e8ff;
+    }
+
+    .design-harness-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .design-harness-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.15rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .design-harness-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 28px;
+      padding: 0.2rem 0.55rem;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 0.75rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .design-harness-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text-h);
+    }
+
+    .design-harness-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-contrast);
+      font-weight: 600;
+    }
+
+    .design-harness-btn:focus-visible,
+    .design-harness-select:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .design-harness-select {
+      min-height: 28px;
+      padding: 0.15rem 0.45rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text-h);
+      font-family: var(--mono);
+      font-size: 0.72rem;
+    }
+
+    /* ========================================================================
+       3. EXISTING HARNX APPLICATION LAYOUT & TRANSCRIPT TOKENS (web/src/chat.css)
+       ======================================================================== */
+    .app-container {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    .chat-layout {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      background: var(--surface);
+    }
+
+    .chat-main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .aui-thread {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      width: 100%;
+      min-height: 0;
+    }
+
+    .aui-thread-viewport {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 1rem 1.5rem;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .aui-thread-bottom {
+      display: flex;
+      flex-direction: column;
+      flex: 0 0 auto;
+      background: var(--bg);
+      z-index: 10;
+    }
+
+    .aui-composer-container {
+      position: relative;
+      width: 100%;
+      padding: 0.75rem 1.5rem 1rem;
+      background: var(--bg);
+    }
+
+    .aui-message {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      max-width: var(--transcript-max-width);
+      margin-left: auto;
+      margin-right: auto;
+      padding: 0.75rem 1rem;
+      color: var(--text-h);
+    }
+
+    .aui-message + .aui-message {
+      margin-top: 1.25rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+    }
+
+    .aui-message + .aui-user-message,
+    .aui-user-message + .aui-message,
+    .aui-message + .aui-system-message,
+    .aui-system-message + .aui-message,
+    .aui-message + .aui-runtime-note-message,
+    .aui-runtime-note-message + .aui-message {
+      border-top: none;
+      padding-top: 0.75rem;
+      margin-top: 0.65rem;
+    }
+
+    .aui-user-message {
+      align-self: flex-end;
+      background: var(--accent-bg);
+      border-radius: 16px 16px 4px 16px;
+      max-width: min(780px, var(--transcript-max-width));
+      width: auto;
+      margin-right: max(0px, calc((100% - var(--transcript-max-width)) / 2));
+      margin-left: auto;
+    }
+
+    .aui-assistant-message {
+      align-self: flex-start;
+      background: transparent;
+      border-radius: 16px 16px 16px 4px;
+    }
+
+    .aui-system-message {
+      align-self: stretch;
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .aui-system-message-details {
+      width: 100%;
+    }
+
+    .aui-system-message-summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+      color: var(--text-muted, var(--text));
+      list-style: none;
+      min-height: 28px;
+      display: flex;
+      align-items: center;
+    }
+
+    .aui-system-message-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .aui-system-message-summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .aui-system-message-details[open] .aui-system-message-summary {
+      margin-bottom: 0.65rem;
+    }
+
+    .aui-system-message-summary::after {
+      content: "▸";
+      margin-left: 0.35rem;
+      opacity: 0.75;
+    }
+
+    .aui-system-message-details[open] > .aui-system-message-summary::after {
+      content: "▾";
+    }
+
+    .aui-message-content {
+      line-height: 1.5;
+      color: var(--text-h);
+      font-size: 0.92rem;
+      overflow-wrap: anywhere;
+    }
+
+    .aui-message-content p {
+      margin: 0 0 0.75rem 0;
+    }
+
+    .aui-message-content p:last-child {
+      margin-bottom: 0;
+    }
+
+    .aui-plain-text-block {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    /* Existing ThinkingBlock (.aui-thinking-*) */
+    .aui-thinking-block {
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      margin-top: 0.35rem;
+      margin-bottom: 0.65rem;
+    }
+
+    .aui-thinking-summary {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.6rem;
+      background: var(--surface);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-muted, var(--text));
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      border-radius: var(--radius-md);
+    }
+
+    .aui-thinking-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .aui-thinking-summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
+    .aui-thinking-block[open] .aui-thinking-summary {
+      border-bottom: 1px solid var(--border);
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
+    }
+
+    .aui-thinking-marker {
+      margin-left: auto;
+      font-size: 0.85rem;
+      line-height: 1;
+      opacity: 0.75;
+    }
+
+    .aui-thinking-marker::before {
+      content: "▸";
+    }
+
+    .aui-thinking-block[open] > .aui-thinking-summary .aui-thinking-marker::before {
+      content: "▾";
+    }
+
+    .aui-thinking-content {
+      padding: 0.6rem 0.75rem;
+      font-size: 0.82rem;
+      line-height: 1.5;
+      color: var(--text);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    /* Existing ToolCallCard (.aui-tool-call*) */
+    .aui-tool-call {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      margin-top: 0.5rem;
+      margin-bottom: 0.5rem;
+      background: var(--surface);
+    }
+
+    .aui-tool-call-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.4rem 0.65rem;
+      font-size: 0.8rem;
+      gap: 0.5rem;
+    }
+
+    .aui-tool-call-label {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--text-h);
+      overflow-wrap: anywhere;
+    }
+
+    .aui-tool-call-status {
+      font-size: 0.75rem;
+      color: var(--success);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    /* Existing CompactionMarker (.aui-compaction-*) */
+    .aui-compaction-marker {
+      align-self: stretch;
+      width: 100%;
+      max-width: var(--transcript-max-width);
+      margin: 1.25rem auto;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .aui-compaction-divider {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      width: 100%;
+    }
+
+    .aui-compaction-divider-line {
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+
+    .aui-compaction-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.25rem 0.65rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--text-muted, var(--text));
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-full);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .aui-compaction-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--radius-md);
+      padding: 0.85rem 1.1rem;
+      box-shadow: var(--shadow);
+    }
+
+    .aui-compaction-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.5rem;
+    }
+
+    .aui-compaction-title {
+      margin: 0;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-h);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .aui-compaction-action-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.25rem 0.6rem;
+      min-height: 28px;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--accent);
+      background: var(--accent-bg);
+      border: 1px solid var(--accent-border);
+      border-radius: var(--radius-md);
+      cursor: pointer;
+    }
+
+    .aui-compaction-action-btn:hover {
+      background: var(--accent);
+      color: var(--accent-contrast);
+    }
+
+    .aui-compaction-action-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .aui-compaction-summary {
+      font-size: 0.88rem;
+      line-height: 1.5;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    /* StatusBar + Composer */
+    .aui-status-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      max-width: var(--transcript-max-width);
+      width: 100%;
+      margin: 0 auto;
+      padding: 0.35rem 1.5rem 0;
+      font-size: 0.75rem;
+      color: var(--text);
+    }
+
+    .aui-status-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .aui-idle-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background-color: var(--text);
+      opacity: 0.6;
+    }
+
+    .aui-status-usage {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+    }
+
+    .aui-composer {
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 0.5rem 1rem 0.75rem;
+      margin: 0 auto;
+      width: 100%;
+      max-width: var(--transcript-max-width);
+    }
+
+    .aui-composer-input {
+      width: 100%;
+      min-height: 2.25rem;
+      border: none;
+      background: transparent;
+      padding: 0.35rem 0;
+      font-family: var(--sans);
+      font-size: 0.9rem;
+      color: var(--text-h);
+      outline: none;
+      resize: none;
+      line-height: 1.4;
+    }
+
+    .aui-composer-input::placeholder {
+      color: var(--text);
+    }
+
+    .aui-composer-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem 0.5rem;
+      margin-top: 0.35rem;
+    }
+
+    .aui-composer-menu-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.3rem 0.55rem;
+      border-radius: var(--radius-md);
+      font-size: 0.78rem;
+      color: var(--text);
+      background: transparent;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+
+    .aui-composer-spacer {
+      margin-right: auto;
+    }
+
+    .aui-composer-send {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0.45rem 0.75rem;
+      border-radius: var(--radius-md);
+      border: none;
+      background: var(--accent);
+      color: var(--accent-contrast);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .aui-composer-send:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* ========================================================================
+       4. PROPOSED SHARED COMPONENT: RuntimeNoteBlock (.aui-runtime-note*)
+          - Native <details> + first-child text-only <summary>
+          - No nested fixed-height scrollport
+          - No animation, no copy/settings/grouping controls
+          - Minimum 32px desktop / 44px touch & coarse-pointer summary hit height
+       ======================================================================== */
+    .aui-runtime-note-message {
+      align-self: stretch;
+      padding-top: 0.25rem;
+      padding-bottom: 0.25rem;
+      background: transparent;
+    }
+
+    .archived-history-runtime-note {
+      width: 100%;
+      align-self: stretch;
+    }
+
+    .aui-runtime-note {
+      width: 100%;
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .aui-runtime-note-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      min-height: 32px;
+      padding: 0.4rem 0.75rem;
+      font-size: 0.8rem;
+      line-height: 1.4;
+      color: var(--text-muted, var(--text));
+      cursor: pointer;
+      list-style: none;
+      border-radius: var(--radius-md);
+    }
+
+    @media (pointer: coarse), (max-width: 768px) {
+      .aui-runtime-note-summary {
+        min-height: 44px;
+        padding: 0.55rem 0.75rem;
+      }
+    }
+
+    .aui-runtime-note-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .aui-runtime-note-summary::marker {
+      content: "";
+    }
+
+    .aui-runtime-note-summary:hover {
+      background: var(--surface-hover);
+      color: var(--text-h);
+    }
+
+    .aui-runtime-note-summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .aui-runtime-note[open] > .aui-runtime-note-summary {
+      border-bottom: 1px solid var(--border);
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
+    }
+
+    .aui-runtime-note-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .aui-runtime-note-prefix {
+      font-weight: 600;
+    }
+
+    .aui-runtime-note-chevron {
+      flex: 0 0 auto;
+      font-size: 0.85rem;
+      line-height: 1;
+      color: var(--text-muted, var(--text));
+    }
+
+    .aui-runtime-note-chevron::before {
+      content: "▸";
+    }
+
+    .aui-runtime-note[open] > .aui-runtime-note-summary .aui-runtime-note-chevron::before {
+      content: "▾";
+    }
+
+    .aui-runtime-note-body {
+      padding: 0.65rem 0.75rem;
+      background: var(--surface);
+      border-radius: 0 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.5;
+      color: var(--text-h);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: normal;
+      /* Explicitly NO max-height or nested overflow-y scrollport per AC10 / plan */
+    }
+
+    @media (forced-colors: active) {
+      .aui-runtime-note {
+        border: 1px solid CanvasText;
+      }
+      .aui-runtime-note[open] > .aui-runtime-note-summary {
+        border-bottom: 1px solid CanvasText;
+      }
+      .aui-runtime-note-summary:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+    }
+
+    /* ========================================================================
+       5. ARCHIVED HISTORY MODAL VIEW (reused from ArchivedHistoryViewer & chat.css)
+       ======================================================================== */
+    .archived-history-backdrop {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      background: rgba(8, 6, 13, 0.55);
+      overflow-y: auto;
+    }
+
+    .archived-history-dialog {
+      display: flex;
+      flex-direction: column;
+      width: min(920px, 100%);
+      max-height: min(85vh, 900px);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+
+    .archived-history-header {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.9rem 1.25rem;
+      background: var(--muted);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .archived-history-heading {
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .archived-history-heading h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+      color: var(--text-h);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .archived-history-meta {
+      font-size: 0.75rem;
+      color: var(--text-muted, var(--text));
+      overflow-wrap: anywhere;
+    }
+
+    .archived-history-back,
+    .archived-history-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 2rem;
+      height: 2rem;
+      padding: 0;
+      font-size: 1.15rem;
+      line-height: 1;
+      color: var(--text);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-md);
+      cursor: pointer;
+    }
+
+    .archived-history-back:hover:not(:disabled),
+    .archived-history-close:hover {
+      background: var(--surface-hover);
+      color: var(--text-h);
+      border-color: var(--border);
+    }
+
+    .archived-history-back:disabled {
+      opacity: 0.35;
+      cursor: not-allowed;
+    }
+
+    .archived-history-back:focus-visible,
+    .archived-history-close:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .archived-history-content {
+      display: flex;
+      flex-direction: column;
+      min-height: 12rem;
+      overflow-y: auto;
+      padding: 1.25rem 1.5rem;
+      gap: 1rem;
+    }
+
+    .archived-history-messages {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+
+    .archived-history-message {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      padding: 0.75rem 1rem;
+      border-radius: var(--radius-md);
+      max-width: 90%;
+    }
+
+    .archived-history-message.user {
+      align-self: flex-end;
+      background: var(--accent-bg);
+      border: 1px solid var(--accent-border);
+    }
+
+    .archived-history-message.assistant {
+      align-self: flex-start;
+      background: var(--muted);
+      border: 1px solid var(--border);
+    }
+
+    .archived-history-message.tool {
+      align-self: flex-start;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+
+    .archived-history-message-role {
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted, var(--text));
+    }
+
+    .archived-history-message-body {
+      font-size: 0.88rem;
+      line-height: 1.5;
+      color: var(--text-h);
+      overflow-wrap: anywhere;
+    }
+
+    .archived-history-pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.75rem 0 0.25rem;
+      border-top: 1px solid var(--border);
+      margin-top: 0.5rem;
+    }
+
+    .archived-history-page-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 0.35rem 0.75rem;
+      min-height: 32px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--text-h);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      cursor: pointer;
+    }
+
+    .archived-history-page-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* ========================================================================
+       6. WIRE PROVENANCE & LOOKUP FLOW DIAGRAM VIEW
+       ======================================================================== */
+    .flow-panel {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 1.5rem;
+      background: var(--surface);
+    }
+
+    .flow-container {
+      max-width: var(--transcript-max-width);
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    .flow-header h2 {
+      margin: 0 0 0.35rem 0;
+      font-size: 1.25rem;
+      color: var(--text-h);
+    }
+
+    .flow-header p {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--text);
+    }
+
+    .flow-diagram-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.85rem;
+      align-items: stretch;
+    }
+
+    .flow-step {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      padding: 0.9rem;
+      background: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .flow-step-num {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .flow-step h3 {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--text-h);
+    }
+
+    .flow-step p,
+    .flow-step ul {
+      margin: 0;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      color: var(--text);
+    }
+
+    .flow-step ul {
+      padding-left: 1.1rem;
+    }
+
+    .flow-branch-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.85rem;
+    }
+
+    .flow-outcome {
+      padding: 0.9rem;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .flow-outcome-note {
+      border-left: 3px solid var(--accent);
+    }
+
+    .flow-outcome-user {
+      border-left: 3px solid var(--status-action);
+    }
+
+    .flow-outcome h3 {
+      margin: 0 0 0.35rem 0;
+      font-size: 0.88rem;
+      color: var(--text-h);
+    }
+
+    .flow-outcome p {
+      margin: 0;
+      font-size: 0.8rem;
+      color: var(--text);
+    }
+
+    .flow-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .flow-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+      text-align: left;
+    }
+
+    .flow-table th,
+    .flow-table td {
+      padding: 0.55rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+
+    .flow-table th {
+      background: var(--muted);
+      color: var(--text-h);
+      font-weight: 600;
+    }
+
+    .flow-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Responsive adjustments matching Harnx mobile breakpoints */
+    @media (max-width: 900px) {
+      .flow-diagram-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .aui-thread-viewport {
+        padding: 0.75rem 0.65rem;
+      }
+      .aui-composer-container {
+        padding: 0.5rem 0.65rem 0.75rem;
+      }
+      .aui-status-bar {
+        padding: 0.35rem 0.65rem 0;
+      }
+      .aui-message {
+        padding: 0.6rem 0.65rem;
+      }
+      .aui-user-message {
+        max-width: 92%;
+      }
+      .archived-history-backdrop {
+        padding: 0;
+      }
+      .archived-history-dialog {
+        width: 100%;
+        height: 100%;
+        max-height: none;
+        border: none;
+        border-radius: 0;
+      }
+      .archived-history-content {
+        padding: 0.85rem;
+      }
+      .flow-diagram-grid,
+      .flow-branch-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <input class="state-radio" type="radio" name="design-view" id="ctrl-view-main" value="main" checked />
+  <input class="state-radio" type="radio" name="design-view" id="ctrl-view-archive" value="archive" />
+  <input class="state-radio" type="radio" name="design-view" id="ctrl-view-flow" value="flow" />
+  <input class="state-radio" type="radio" name="design-theme" id="ctrl-theme-light" value="light" checked />
+  <input class="state-radio" type="radio" name="design-theme" id="ctrl-theme-dark" value="dark" />
+  <div class="app-container">
+    <!-- Design Review Controls (Not part of Harnx production UI) -->
+    <div class="design-harness-bar" role="region" aria-label="Design mockup controls">
+      <div class="design-harness-title">
+        <span class="design-harness-badge">#3557 DESIGN</span>
+        <h1 class="design-harness-heading">Runtime Note Disclosure Mockup</h1>
+      </div>
+      <div class="design-harness-controls">
+        <div class="design-harness-group" role="group" aria-label="View mode">
+          <button type="button" class="design-harness-btn js-only" data-view-btn="main" aria-pressed="true">Main transcript</button>
+          <button type="button" class="design-harness-btn js-only" data-view-btn="archive" aria-pressed="false">Archived history</button>
+          <button type="button" class="design-harness-btn js-only" data-view-btn="flow" aria-pressed="false">Provenance flow</button>
+          <label for="ctrl-view-main" class="design-harness-btn nojs-only">Main transcript</label>
+          <label for="ctrl-view-archive" class="design-harness-btn nojs-only">Archived history</label>
+          <label for="ctrl-view-flow" class="design-harness-btn nojs-only">Provenance flow</label>
+        </div>
+        <select id="session-select" class="design-harness-select js-requires-local" aria-label="Active session fixture" title="Session switching requires opening downloaded HTML locally (JS blocked in attachment preview sandbox)">
+          <option value="session-main">pantheon/techne · session-main</option>
+          <option value="session-alt">pantheon/iris · session-alt</option>
+        </select>
+        <button type="button" id="simulate-stream-btn" class="design-harness-btn js-requires-local" style="border: 1px solid var(--border); background: var(--surface);" title="+ Stream tick requires opening downloaded HTML locally (JS blocked in attachment preview sandbox)">+ Stream tick</button>
+        <div class="design-harness-group" role="group" aria-label="Color theme">
+          <button type="button" class="design-harness-btn js-only" data-theme-btn="light" aria-pressed="true">Light</button>
+          <button type="button" class="design-harness-btn js-only" data-theme-btn="dark" aria-pressed="false">Dark</button>
+          <label for="ctrl-theme-light" class="design-harness-btn nojs-only">Light</label>
+          <label for="ctrl-theme-dark" class="design-harness-btn nojs-only">Dark</label>
+        </div>
+      </div>
+    </div>
+    <div class="nojs-notice nojs-only" role="note">
+      <strong>Preview sandbox (JS blocked by server CSP):</strong> Tabs, Light/Dark theme, and native <code>&lt;details&gt;</code> note disclosures work via HTML/CSS. Download and open locally in a browser for <strong>+ Stream tick</strong> and <strong>Session switcher</strong>.
+    </div>
+
+    <!-- ======================================================================
+         VIEW 1: MAIN TRANSCRIPT (mirrors web/src/App.tsx MyThread + ChatMessage)
+         ====================================================================== -->
+    <main id="view-main" class="chat-layout" aria-label="Main chat transcript">
+      <div class="chat-main">
+        <div class="aui-thread">
+          <div id="main-viewport" class="aui-thread-viewport" tabindex="-1">
+            <div class="aui-message aui-system-message"><details class="aui-system-message-details"><summary class="aui-system-message-summary">System prompt</summary><div class="aui-message-content aui-plain-text-block">You are Techne, Lead Design &amp; Architecture specialist. Verify existing code before proposing changes.</div></details></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-timing-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-timing-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · ⏱ 526m 40s elapsed · 913m 19s left of 1440m · 75% threshold passed</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T23:19:12.172Z","invocation_id":"f36e423c-c5be-4783-a1ba-230a592a6604","coverage":7,"highest_elapsed_bucket":35} | start: 2026-12-18T23:19:12Z, current: 2026-12-19T08:05:52Z, elapsed: 526m 40s, deadline: 2026-12-19T23:19:12Z, remaining: 913m 19s, budget: 1440m | This is an automated timing note from the harness, not a user message; no reply or new work is expected. The JSON object above is harness bookkeeping for recovery; the labeled fields carry the timing data.</div></details></div><div class="aui-message aui-user-message" data-wire-id="wire-user-real-1"><div class="aui-message-content"><p class="aui-plain-text-block">Inspect the web transcript formatting and verify why user lookalike messages must stay normal bubbles.</p></div></div><div class="aui-message aui-assistant-message" data-wire-id="wire-asst-1"><div class="aui-message-content"><details class="aui-thinking-block"><summary class="aui-thinking-summary"><span>Thinking</span><span class="aui-thinking-marker" aria-hidden="true"></span></summary><div class="aui-thinking-content">Checking crates/harnx-serve/src/ag_ui_sync.rs::wire_message_id and history_projection.rs. Reserved IDs hash to UUIDv5 on the wire, so web needs an explicit wire-ID companion map.</div></details><div class="aui-tool-call"><div class="aui-tool-call-header"><span class="aui-tool-call-label">fs_read · crates/harnx-serve/src/history_projection.rs (settled · 42ms)</span><span class="aui-tool-call-status">✓ Done</span></div></div><p class="aui-plain-text-block">Reserved runtime IDs (`runtime-note-v1-*`, `timing-v1-*`) are hashed via `wire_message_id()` before reaching the browser. Projecting a `history_runtime_notes` companion map preserves provenance without altering AG-UI message rows.</p></div></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-subagent-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-subagent-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · Sub-agent 'pantheon/pytheas' started (session ses_94f2)</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] Started sub-agent 'pantheon/pytheas' in session ses_94f2.</div></details></div><div class="aui-compaction-marker" data-testid="compaction-marker"><div class="aui-compaction-divider" role="separator" aria-label="Compacted history divider"><div class="aui-compaction-divider-line"></div><span class="aui-compaction-badge">Compaction</span><div class="aui-compaction-divider-line"></div></div><div class="aui-compaction-card"><div class="aui-compaction-card-header"><h2 class="aui-compaction-title">Summary of earlier conversation</h2><button type="button" class="aui-compaction-action-btn js-only">Show earlier history</button><label for="ctrl-view-archive" class="aui-compaction-action-btn nojs-only">Show earlier history</label></div><div class="aui-compaction-summary">Earlier context summarized before compaction 3: verified `web/src/App.tsx`, `ThinkingBlock.tsx`, `ArchivedHistoryMessages.tsx`, and `chat.css` design tokens.</div></div></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-context-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-context-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · Context ~190,000 tokens · 1× notice threshold</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] Context size: about 190,000 tokens in use, past 1× the 180,000-token notice threshold.
+Thresholds: notice at 1× (180,000), auto-compact at 2× (360,000).</div></details></div><div class="aui-message aui-user-message" data-wire-id="wire-user-lookalike-1"><div class="aui-message-content"><p class="aui-plain-text-block">[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T23:00:00Z","invocation_id":"user-copy","coverage":1,"highest_elapsed_bucket":0} | User-authored prompt starting with [Runtime note]: please confirm this ordinary UUID stays a user bubble.</p></div></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-cancel-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-cancel-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · Turn interrupted; incomplete tool calls cancelled</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] The user interrupted this turn. Incomplete tool calls above were cancelled.</div></details></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-longsum-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-longsum-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · Sub-agent 'pantheon/aporia-long-specialist-agent-name' started (session ses_01948f2a-7c3b-4d11-a822-91029384756a)</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] Started sub-agent 'pantheon/aporia-long-specialist-agent-name' in session ses_01948f2a-7c3b-4d11-a822-91029384756a.</div></details></div><div class="aui-message aui-runtime-note-message" data-testid="runtime-note-row" data-wire-id="wire-rn-unknown-1"><details class="aui-runtime-note" data-state-key="session-main::wire-rn-unknown-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span></span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] Future unparsed harness diagnostic payload &amp; safe-text test:
+Literal HTML/XSS attempt: &lt;script&gt;alert("xss")&lt;/script&gt; &lt;img src="https://evil.example/track.png" onerror="fetch('/steal')"&gt;
+Literal Markdown attempt: ![pixel](https://evil.example/pixel.gif) [Click here](https://evil.example)
+240+ char unbroken token (reflow test at 320px/375px): https://logs.internal.example/v1/sessions/f36e423c-c5be-4783-a1ba-230a592a6604/diagnostics/unbroken_segment_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_end_of_unbroken_token_for_reflow_check
+Multi-line inline body (no nested fixed-height scrollport):
+Line 05: worker_lease=active seq=1042 epoch=3
+Line 06: replay_projection=wire_message_id(UUIDv5)
+Line 07: admission_check=reserved_prefix_preserved
+Line 08: security_sink=textContent_only_no_markdown
+Line 09: reflow_policy=pre_wrap_overflow_wrap_anywhere
+Line 10: end of long diagnostic payload.</div></details></div>
+          </div>
+
+          <div class="aui-thread-bottom">
+            <div role="status" aria-live="polite" aria-atomic="true">
+              <div class="aui-status-bar">
+                <div class="aui-status-left">
+                  <span class="aui-idle-dot" aria-hidden="true"></span>
+                  <span id="status-bar-text" class="aui-status-text">Idle · history_runtime_notes active</span>
+                </div>
+                <div class="aui-status-usage">
+                  <span>↘ 18,420</span>
+                  <span>↗ 2,190</span>
+                  <span>◔ 192,400 (71%)</span>
+                </div>
+              </div>
+            </div>
+            <div class="aui-composer-container">
+              <form class="aui-composer" onsubmit="event.preventDefault();">
+                <textarea class="aui-composer-input" rows="1" placeholder="Type a message..." aria-label="Message composer"></textarea>
+                <div class="aui-composer-controls">
+                  <span class="aui-composer-menu-pill">📎 Attach</span>
+                  <span id="composer-agent-pill" class="aui-composer-menu-pill">Agent: pantheon/techne ▾</span>
+                  <span id="composer-session-pill" class="aui-composer-menu-pill">Session: session-main ▾</span>
+                  <span class="aui-composer-spacer"></span>
+                  <button type="submit" class="aui-composer-send">Send</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- ======================================================================
+         VIEW 2: ARCHIVED HISTORY VIEWER (mirrors ArchivedHistoryViewer + MessagesList)
+         ====================================================================== -->
+    <main id="view-archive" class="archived-history-backdrop" aria-label="Archived history viewer">
+      <section class="archived-history-dialog" role="dialog" aria-modal="true" aria-labelledby="archived-history-title">
+        <header class="archived-history-header">
+          <button type="button" class="archived-history-back" disabled aria-label="Back to more recent archived history" title="Back">←</button>
+          <div class="archived-history-heading">
+            <h2 id="archived-history-title">History before compaction 3</h2>
+            <span id="archived-history-meta" class="archived-history-meta">Archived read-only transcript • pantheon/techne/session-main</span>
+          </div>
+          <button type="button" id="archive-close-btn" class="archived-history-close js-only" aria-label="Close archived history viewer" title="Close">×</button>
+          <label for="ctrl-view-main" class="archived-history-close nojs-only" aria-label="Close archived history viewer" title="Close">×</label>
+        </header>
+
+        <div id="archive-viewport" class="archived-history-content" tabindex="-1" aria-label="Archived transcript content">
+          <div id="archive-messages" class="archived-history-messages">
+            <div class="archived-history-runtime-note" data-testid="runtime-note-row" data-wire-id="arch-rn-timing-0"><details class="aui-runtime-note" data-state-key="session-main::arch-rn-timing-0"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span> · ⏱ 15m 02s elapsed · 1424m 58s left of 1440m</span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T22:45:00Z","invocation_id":"arch-0001","coverage":1,"highest_elapsed_bucket":1} | start: 2026-12-18T22:45:00Z, current: 2026-12-18T23:00:02Z, elapsed: 15m 02s, deadline: 2026-12-19T22:45:00Z, remaining: 1424m 58s, budget: 1440m | Timing context at the start of this run.</div></details></div><article class="archived-history-message user" data-testid="archived-msg-user"><span class="archived-history-message-role">user</span><div class="archived-history-message-body"><div class="aui-plain-text-block">[Runtime note] Lookalike prompt inside archived history (ordinary UUID — must keep USER bubble &amp; attribution).</div></div></article><article class="archived-history-message assistant" data-testid="archived-msg-assistant"><span class="archived-history-message-role">assistant</span><div class="archived-history-message-body"><details class="aui-thinking-block"><summary class="aui-thinking-summary"><span>Thinking</span><span class="aui-thinking-marker" aria-hidden="true"></span></summary><div class="aui-thinking-content">Archived assistant message continues to render ThinkingBlock from history_reasoning.</div></details><div class="aui-plain-text-block">Confirmed: `ArchivedHistoryMessages.tsx` `MessageRow` checks `history_runtime_notes` before the ordinary `msg.role !== "assistant"` user-bubble branch.</div></div></article><article class="archived-history-message tool" data-testid="archived-msg-tool"><span class="archived-history-message-role">tool</span><div class="archived-history-message-body"><div class="aui-plain-text-block">tool_result(fs_read): web/src/ArchivedHistoryMessages.tsx (207 lines)</div></div></article><div class="archived-history-runtime-note" data-testid="runtime-note-row" data-wire-id="arch-rn-fallback-1"><details class="aui-runtime-note" data-state-key="session-main::arch-rn-fallback-1"><summary class="aui-runtime-note-summary"><span class="aui-runtime-note-label"><span class="aui-runtime-note-prefix">Runtime note</span></span><span class="aui-runtime-note-chevron" aria-hidden="true"></span></summary><div class="aui-runtime-note-body">[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T22:00:00Z","invocation_id":"legacy-01","coverage":1,"highest_elapsed_bucket":0}</div></details></div>
+          </div>
+          <footer class="archived-history-pagination" aria-label="Pagination">
+            <button type="button" class="archived-history-page-btn" disabled>← Previous page</button>
+            <button type="button" class="archived-history-page-btn">Next page →</button>
+          </footer>
+        </div>
+      </section>
+    </main>
+
+    <!-- ======================================================================
+         VIEW 3: WIRE PROVENANCE & LOOKUP FLOW DIAGRAM
+         ====================================================================== -->
+    <main id="view-flow" class="flow-panel" aria-label="Server to client provenance flow">
+      <div class="flow-container">
+        <div class="flow-header">
+          <h2 style="margin:0 0 0.35rem;font-size:1.15rem;color:var(--text-h);">Provenance &amp; Wire ID Lookup Flow (Harnx #3557)</h2>
+          <p>Why client text-prefix matching is forbidden, and how <code>history_runtime_notes</code> preserves provenance across UUIDv5 wire projection without mutating AG-UI rows.</p>
+        </div>
+
+        <div class="flow-diagram-grid" role="list" aria-label="Pipeline steps">
+          <div class="flow-step" role="listitem">
+            <span class="flow-step-num">1 · Durable Log</span>
+            <h3>Original ID Exists</h3>
+            <p>Worker-authored rows carry reserved prefixes; user prompts carry ordinary UUIDs.</p>
+            <ul>
+              <li><code>runtime-note-v1-*</code></li>
+              <li><code>timing-v1-*</code></li>
+              <li><code>hook-context-v1-*</code> (excluded)</li>
+              <li><code>&lt;user-uuid&gt;</code> (ordinary)</li>
+            </ul>
+          </div>
+
+          <div class="flow-step" role="listitem">
+            <span class="flow-step-num">2 · Server Projection</span>
+            <h3><code>history_projection.rs</code></h3>
+            <p>Classifies before hashing via <code>wire_message_id()</code> (UUIDv5). Computes compact label using <code>compact_display()</code>.</p>
+            <ul>
+              <li>Reserved ID → emit entry</li>
+              <li>No ID → legacy <code>is_timing_notice</code> only</li>
+              <li>Ordinary ID → skipped (stays user)</li>
+            </ul>
+          </div>
+
+          <div class="flow-step" role="listitem">
+            <span class="flow-step-num">3 · Wire Companion</span>
+            <h3><code>history_runtime_notes</code></h3>
+            <p>Opt-in SSE snapshot feature <code>runtime-notes</code> + <code>session/get</code> + <code>session/history</code>.</p>
+            <ul>
+              <li>AG-UI rows &amp; roles unchanged</li>
+              <li>Map: <code>Record&lt;wireId, compactLabel&gt;</code></li>
+              <li>Empty / unparseable → <code>"Runtime note"</code></li>
+            </ul>
+          </div>
+
+          <div class="flow-step" role="listitem">
+            <span class="flow-step-num">4 · Client Lookup</span>
+            <h3>Wire ID Binding</h3>
+            <p>Keyed by <code>(sessionId, wireId)</code> in same UI commit as snapshot/page; cleared on session switch.</p>
+            <ul>
+              <li>Found in map → <code>RuntimeNoteBlock</code></li>
+              <li>Absent / older server → normal bubble</li>
+              <li>Open state preserved by <code>(sessionId, wireId)</code></li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="flow-branch-grid">
+          <div class="flow-outcome flow-outcome-note">
+            <h3>Matched in <code>history_runtime_notes[wireId]</code></h3>
+            <p>Renders shared <code>RuntimeNoteBlock</code>: native collapsed <code>&lt;details&gt;</code> with <code>Runtime note · {compactLabel}</code>, no user bubble chrome or <code>USER</code> attribution, full escaped plain text on expand.</p>
+          </div>
+          <div class="flow-outcome flow-outcome-user">
+            <h3>Absent from <code>history_runtime_notes</code></h3>
+            <p>Renders ordinary <code>.aui-user-message</code> (Main) or <code>.archived-history-message.user</code> (Archive), even if message text begins with <code>[Runtime note] ⏱ v1 ...</code>. Safe mixed-version fallback.</p>
+          </div>
+        </div>
+
+        <div class="flow-table-wrap" tabindex="0" role="region" aria-label="Fixture classification matrix">
+          <table class="flow-table">
+            <thead>
+              <tr>
+                <th>Fixture</th>
+                <th>Original ID</th>
+                <th>Wire ID (UUIDv5 / UUID)</th>
+                <th>Companion Map Value</th>
+                <th>Rendered Row</th>
+              </tr>
+            </thead>
+            <tbody id="flow-matrix-body"><tr><td>[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18…</td><td><code>timing-v1-f36e423c</code></td><td><code>wire-rn-timing-1</code></td><td>"⏱ 526m 40s elapsed · 913m 19s left of 1440m · 75% threshold passed"</td><td>RuntimeNoteBlock ("Runtime note · ⏱ 526m 40s elapsed · 913m 19s left of 1440m · 75% threshold passed")</td></tr><tr><td>Inspect the web transcript formatting and verify why use…</td><td><code>6b8a2f10-3c91-4d2b-9f1a-0e4a11223344</code></td><td><code>wire-user-real-1</code></td><td>— (omitted)</td><td>Ordinary user bubble (.aui-user-message)</td></tr><tr><td>[Runtime note] Started sub-agent 'pantheon/pytheas' in s…</td><td><code>runtime-note-v1-7a91c2e4</code></td><td><code>wire-rn-subagent-1</code></td><td>"Sub-agent 'pantheon/pytheas' started (session ses_94f2)"</td><td>RuntimeNoteBlock ("Runtime note · Sub-agent 'pantheon/pytheas' started (session ses_94f2)")</td></tr><tr><td>[Runtime note] Context size: about 190,000 tokens in use…</td><td><code>runtime-note-v1-context-size-0123abcd-1</code></td><td><code>wire-rn-context-1</code></td><td>"Context ~190,000 tokens · 1× notice threshold"</td><td>RuntimeNoteBlock ("Runtime note · Context ~190,000 tokens · 1× notice threshold")</td></tr><tr><td>[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18…</td><td><code>a91b4c2d-8e7f-4123-9abc-0123456789ef</code></td><td><code>wire-user-lookalike-1</code></td><td>— (omitted)</td><td>Ordinary user bubble (.aui-user-message)</td></tr><tr><td>[Runtime note] The user interrupted this turn. Incomplet…</td><td><code>runtime-note-v1-3c88b01d</code></td><td><code>wire-rn-cancel-1</code></td><td>"Turn interrupted; incomplete tool calls cancelled"</td><td>RuntimeNoteBlock ("Runtime note · Turn interrupted; incomplete tool calls cancelled")</td></tr><tr><td>[Runtime note] Started sub-agent 'pantheon/aporia-long-s…</td><td><code>runtime-note-v1-longsum-88a1</code></td><td><code>wire-rn-longsum-1</code></td><td>"Sub-agent 'pantheon/aporia-long-specialist-agent-name' started (session ses_01948f2a-7c3b-4d11-a822-91029384756a)"</td><td>RuntimeNoteBlock ("Runtime note · Sub-agent 'pantheon/aporia-long-specialist-agent-name' started (session ses_01948f2a-7c3b-4d11-a822-91029384756a)")</td></tr><tr><td>[Runtime note] Future unparsed harness diagnostic payloa…</td><td><code>runtime-note-v1-future-99d1</code></td><td><code>wire-rn-unknown-1</code></td><td>""</td><td>RuntimeNoteBlock ("Runtime note")</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    document.documentElement.classList.add('js-enabled');
+
+    // =========================================================================
+    // REPRODUCIBLE FIXTURES & STATE MODEL (matches Harnx #3557 specification)
+    // =========================================================================
+    const SESSIONS = {
+      'session-main': {
+        agent: 'pantheon/techne',
+        sessionId: 'session-main',
+        companionNotes: {
+          'wire-rn-timing-1': '⏱ 526m 40s elapsed · 913m 19s left of 1440m · 75% threshold passed',
+          'wire-rn-subagent-1': "Sub-agent 'pantheon/pytheas' started (session ses_94f2)",
+          'wire-rn-context-1': 'Context ~190,000 tokens · 1× notice threshold',
+          'wire-rn-cancel-1': 'Turn interrupted; incomplete tool calls cancelled',
+          'wire-rn-unknown-1': '', // empty/unparseable reserved fallback -> "Runtime note"
+          'wire-rn-longsum-1': "Sub-agent 'pantheon/aporia-long-specialist-agent-name' started (session ses_01948f2a-7c3b-4d11-a822-91029384756a)",
+        },
+        messages: [
+          {
+            id: 'wire-sys-1',
+            originalId: 'system-prompt',
+            role: 'system',
+            content: 'You are Techne, Lead Design & Architecture specialist. Verify existing code before proposing changes.'
+          },
+          {
+            id: 'wire-rn-timing-1',
+            originalId: 'timing-v1-f36e423c',
+            role: 'user',
+            content: '[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T23:19:12.172Z","invocation_id":"f36e423c-c5be-4783-a1ba-230a592a6604","coverage":7,"highest_elapsed_bucket":35} | start: 2026-12-18T23:19:12Z, current: 2026-12-19T08:05:52Z, elapsed: 526m 40s, deadline: 2026-12-19T23:19:12Z, remaining: 913m 19s, budget: 1440m | This is an automated timing note from the harness, not a user message; no reply or new work is expected. The JSON object above is harness bookkeeping for recovery; the labeled fields carry the timing data.'
+          },
+          {
+            id: 'wire-user-real-1',
+            originalId: '6b8a2f10-3c91-4d2b-9f1a-0e4a11223344',
+            role: 'user',
+            content: 'Inspect the web transcript formatting and verify why user lookalike messages must stay normal bubbles.'
+          },
+          {
+            id: 'wire-asst-1',
+            originalId: 'asst-1',
+            role: 'assistant',
+            thinking: 'Checking crates/harnx-serve/src/ag_ui_sync.rs::wire_message_id and history_projection.rs. Reserved IDs hash to UUIDv5 on the wire, so web needs an explicit wire-ID companion map.',
+            toolCall: 'fs_read · crates/harnx-serve/src/history_projection.rs (settled · 42ms)',
+            content: 'Reserved runtime IDs (`runtime-note-v1-*`, `timing-v1-*`) are hashed via `wire_message_id()` before reaching the browser. Projecting a `history_runtime_notes` companion map preserves provenance without altering AG-UI message rows.'
+          },
+          {
+            id: 'wire-rn-subagent-1',
+            originalId: 'runtime-note-v1-7a91c2e4',
+            role: 'user',
+            content: "[Runtime note] Started sub-agent 'pantheon/pytheas' in session ses_94f2."
+          },
+          {
+            id: 'wire-compaction-1',
+            originalId: 'compaction-seq-3',
+            role: 'compaction',
+            compactionSeq: 3,
+            content: 'Earlier context summarized before compaction 3: verified `web/src/App.tsx`, `ThinkingBlock.tsx`, `ArchivedHistoryMessages.tsx`, and `chat.css` design tokens.'
+          },
+          {
+            id: 'wire-rn-context-1',
+            originalId: 'runtime-note-v1-context-size-0123abcd-1',
+            role: 'user',
+            content: '[Runtime note] Context size: about 190,000 tokens in use, past 1× the 180,000-token notice threshold.\nThresholds: notice at 1× (180,000), auto-compact at 2× (360,000).'
+          },
+          {
+            id: 'wire-user-lookalike-1',
+            originalId: 'a91b4c2d-8e7f-4123-9abc-0123456789ef',
+            role: 'user',
+            content: '[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T23:00:00Z","invocation_id":"user-copy","coverage":1,"highest_elapsed_bucket":0} | User-authored prompt starting with [Runtime note]: please confirm this ordinary UUID stays a user bubble.'
+          },
+          {
+            id: 'wire-rn-cancel-1',
+            originalId: 'runtime-note-v1-3c88b01d',
+            role: 'user',
+            content: '[Runtime note] The user interrupted this turn. Incomplete tool calls above were cancelled.'
+          },
+          {
+            id: 'wire-rn-longsum-1',
+            originalId: 'runtime-note-v1-longsum-88a1',
+            role: 'user',
+            content: "[Runtime note] Started sub-agent 'pantheon/aporia-long-specialist-agent-name' in session ses_01948f2a-7c3b-4d11-a822-91029384756a."
+          },
+          {
+            id: 'wire-rn-unknown-1',
+            originalId: 'runtime-note-v1-future-99d1',
+            role: 'user',
+            content:
+              '[Runtime note] Future unparsed harness diagnostic payload & safe-text test:\n' +
+              'Literal HTML/XSS attempt: <script>alert("xss")<\/script> <img src="https://evil.example/track.png" onerror="fetch(\'/steal\')">\n' +
+              'Literal Markdown attempt: ![pixel](https://evil.example/pixel.gif) [Click here](https://evil.example)\n' +
+              '240+ char unbroken token (reflow test at 320px/375px): https://logs.internal.example/v1/sessions/f36e423c-c5be-4783-a1ba-230a592a6604/diagnostics/unbroken_segment_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_end_of_unbroken_token_for_reflow_check\n' +
+              'Multi-line inline body (no nested fixed-height scrollport):\n' +
+              'Line 05: worker_lease=active seq=1042 epoch=3\n' +
+              'Line 06: replay_projection=wire_message_id(UUIDv5)\n' +
+              'Line 07: admission_check=reserved_prefix_preserved\n' +
+              'Line 08: security_sink=textContent_only_no_markdown\n' +
+              'Line 09: reflow_policy=pre_wrap_overflow_wrap_anywhere\n' +
+              'Line 10: end of long diagnostic payload.'
+          }
+        ],
+        archivedMessages: [
+          {
+            id: 'arch-rn-timing-0',
+            originalId: 'timing-v1-arch-0',
+            role: 'user',
+            compactLabel: '⏱ 15m 02s elapsed · 1424m 58s left of 1440m',
+            content: '[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T22:45:00Z","invocation_id":"arch-0001","coverage":1,"highest_elapsed_bucket":1} | start: 2026-12-18T22:45:00Z, current: 2026-12-18T23:00:02Z, elapsed: 15m 02s, deadline: 2026-12-19T22:45:00Z, remaining: 1424m 58s, budget: 1440m | Timing context at the start of this run.'
+          },
+          {
+            id: 'arch-user-1',
+            originalId: 'e1234567-89ab-4cde-8123-456789abcdef',
+            role: 'user',
+            content: '[Runtime note] Lookalike prompt inside archived history (ordinary UUID — must keep USER bubble & attribution).'
+          },
+          {
+            id: 'arch-asst-1',
+            originalId: 'arch-asst-1',
+            role: 'assistant',
+            thinking: 'Archived assistant message continues to render ThinkingBlock from history_reasoning.',
+            content: 'Confirmed: `ArchivedHistoryMessages.tsx` `MessageRow` checks `history_runtime_notes` before the ordinary `msg.role !== "assistant"` user-bubble branch.'
+          },
+          {
+            id: 'arch-tool-1',
+            originalId: 'arch-tool-1',
+            role: 'tool',
+            content: 'tool_result(fs_read): web/src/ArchivedHistoryMessages.tsx (207 lines)'
+          },
+          {
+            id: 'arch-rn-fallback-1',
+            originalId: 'runtime-note-v1-arch-unknown',
+            role: 'user',
+            compactLabel: 'Runtime note',
+            content: '[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T22:00:00Z","invocation_id":"legacy-01","coverage":1,"highest_elapsed_bucket":0}'
+          }
+        ]
+      },
+      'session-alt': {
+        agent: 'pantheon/iris',
+        sessionId: 'session-alt',
+        companionNotes: {
+          'wire-alt-rn-1': '⏱ 4m 12s elapsed · 235m 48s left of 240m',
+          'wire-alt-rn-2': 'Runtime note'
+        },
+        messages: [
+          {
+            id: 'wire-alt-rn-1',
+            originalId: 'timing-v1-alt-01',
+            role: 'user',
+            content: '[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-19T01:00:00Z","invocation_id":"alt-run-1","coverage":1,"highest_elapsed_bucket":0} | start: 2026-12-19T01:00:00Z, current: 2026-12-19T01:04:12Z, elapsed: 4m 12s, deadline: 2026-12-19T05:00:00Z, remaining: 235m 48s, budget: 240m'
+          },
+          {
+            id: 'wire-alt-user-1',
+            originalId: '99112233-4455-4667-8899-aabbccddeeff',
+            role: 'user',
+            content: 'Check session-isolated disclosure state: expanding notes in session-main must not affect session-alt.'
+          },
+          {
+            id: 'wire-alt-asst-1',
+            originalId: 'alt-asst-1',
+            role: 'assistant',
+            content: 'Session switch cleared session-local metadata and keyed open state under `(session-alt, wireId)`. Old session wire IDs never classify rows here.'
+          },
+          {
+            id: 'wire-alt-rn-2',
+            originalId: 'runtime-note-v1-alt-unknown',
+            role: 'user',
+            content: '[Runtime note] Custom reserved note whose server compact fallback already starts with "Runtime note" (no duplicate prefix).'
+          }
+        ],
+        archivedMessages: [
+          {
+            id: 'arch-alt-rn-1',
+            originalId: 'runtime-note-v1-alt-arch',
+            role: 'user',
+            compactLabel: 'Context ~96,000 tokens · 1× notice threshold',
+            content: '[Runtime note] Context size: about 96,000 tokens in use, past 1× the 90,000-token notice threshold.'
+          }
+        ]
+      }
+    };
+
+    // =========================================================================
+    // STATE (per-(sessionId, wireId) open state preserved across updates)
+    // =========================================================================
+    const state = {
+      view: 'main', // 'main' | 'archive' | 'flow'
+      theme: 'light',
+      sessionId: 'session-main',
+      streamCounter: 0,
+      openMainNotes: new Map(),    // key: `${sessionId}::${wireId}` -> boolean
+      openArchiveNotes: new Map(), // key: `${sessionId}::${wireId}` -> boolean
+      openSystemRows: new Set(),
+      openThinkingRows: new Set(),
+      archiveOpener: null,
+    };
+
+    // =========================================================================
+    // SHARED LABEL FORMATTER & COMPONENT BUILDERS
+    // =========================================================================
+    function formatRuntimeNoteLabel(compactLabel) {
+      const raw = typeof compactLabel === 'string' ? compactLabel.trim() : '';
+      if (!raw || raw === 'Runtime note') {
+        return { prefix: 'Runtime note', suffix: '' };
+      }
+      // Avoid duplicating "Runtime note" if server fallback already starts with it.
+      if (raw.startsWith('Runtime note')) {
+        const rest = raw.slice('Runtime note'.length).replace(/^\s*[·:]\s*/, '').trim();
+        return { prefix: 'Runtime note', suffix: rest };
+      }
+      return { prefix: 'Runtime note', suffix: raw };
+    }
+
+    /**
+     * Shared RuntimeNoteBlock builder (used by both Main and Archived History).
+     * - Native <details> + first-child text-only <summary>
+     * - Native click/Enter/Space activation ONLY (no manual keyDown or preventDefault)
+     * - Safe plain-text sinks (textContent only, never innerHTML)
+     */
+    function createRuntimeNoteElement({ sessionId, wireId, compactLabel, rawContent, openMap, wrapperClass }) {
+      const key = `${sessionId}::${wireId}`;
+      const wrapper = document.createElement('div');
+      wrapper.className = wrapperClass;
+      wrapper.dataset.testid = 'runtime-note-row';
+      wrapper.dataset.wireId = wireId;
+
+      const details = document.createElement('details');
+      details.className = 'aui-runtime-note';
+      details.dataset.stateKey = key;
+      if (openMap.get(key) === true) {
+        details.open = true;
+      }
+
+      details.addEventListener('toggle', () => {
+        if (!details.isConnected) return;
+        openMap.set(key, details.open);
+      });
+
+      const summary = document.createElement('summary');
+      summary.className = 'aui-runtime-note-summary';
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'aui-runtime-note-label';
+
+      const { prefix, suffix } = formatRuntimeNoteLabel(compactLabel);
+      const prefixSpan = document.createElement('span');
+      prefixSpan.className = 'aui-runtime-note-prefix';
+      prefixSpan.textContent = prefix;
+      labelSpan.appendChild(prefixSpan);
+
+      if (suffix) {
+        labelSpan.appendChild(document.createTextNode(` · ${suffix}`));
+      }
+
+      const chevron = document.createElement('span');
+      chevron.className = 'aui-runtime-note-chevron';
+      chevron.setAttribute('aria-hidden', 'true');
+
+      summary.appendChild(labelSpan);
+      summary.appendChild(chevron);
+
+      const body = document.createElement('div');
+      body.className = 'aui-runtime-note-body';
+      body.textContent = rawContent;
+
+      details.appendChild(summary);
+      details.appendChild(body);
+      wrapper.appendChild(details);
+      return wrapper;
+    }
+
+    function createThinkingBlock(id, text) {
+      const details = document.createElement('details');
+      details.className = 'aui-thinking-block';
+      if (state.openThinkingRows.has(id)) details.open = true;
+      details.addEventListener('toggle', () => {
+        if (details.open) state.openThinkingRows.add(id);
+        else state.openThinkingRows.delete(id);
+      });
+
+      const summary = document.createElement('summary');
+      summary.className = 'aui-thinking-summary';
+      const title = document.createElement('span');
+      title.textContent = 'Thinking';
+      const marker = document.createElement('span');
+      marker.className = 'aui-thinking-marker';
+      marker.setAttribute('aria-hidden', 'true');
+      summary.appendChild(title);
+      summary.appendChild(marker);
+
+      const content = document.createElement('div');
+      content.className = 'aui-thinking-content';
+      content.textContent = text;
+
+      details.appendChild(summary);
+      details.appendChild(content);
+      return details;
+    }
+
+    // =========================================================================
+    // RENDER MAIN TRANSCRIPT
+    // =========================================================================
+    function renderMainTranscript() {
+      const session = SESSIONS[state.sessionId];
+      const viewport = document.getElementById('main-viewport');
+      for (const el of viewport.querySelectorAll('.aui-runtime-note[data-state-key]')) {
+        state.openMainNotes.set(el.dataset.stateKey, el.open);
+      }
+      const prevScrollTop = viewport.scrollTop;
+      const wasNearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
+
+      viewport.innerHTML = '';
+
+      for (const msg of session.messages) {
+        if (msg.role === 'compaction') {
+          const marker = document.createElement('div');
+          marker.className = 'aui-compaction-marker';
+          marker.dataset.testid = 'compaction-marker';
+
+          const divider = document.createElement('div');
+          divider.className = 'aui-compaction-divider';
+          divider.setAttribute('role', 'separator');
+          divider.setAttribute('aria-label', 'Compacted history divider');
+          divider.innerHTML = '<div class="aui-compaction-divider-line"></div><span class="aui-compaction-badge">Compaction</span><div class="aui-compaction-divider-line"></div>';
+
+          const card = document.createElement('div');
+          card.className = 'aui-compaction-card';
+
+          const header = document.createElement('div');
+          header.className = 'aui-compaction-card-header';
+          const h2 = document.createElement('h2');
+          h2.className = 'aui-compaction-title';
+          h2.textContent = 'Summary of earlier conversation';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'aui-compaction-action-btn';
+          btn.textContent = 'Show earlier history';
+          btn.addEventListener('click', () => setView('archive'));
+          header.appendChild(h2);
+          header.appendChild(btn);
+
+          const sum = document.createElement('div');
+          sum.className = 'aui-compaction-summary';
+          sum.textContent = msg.content;
+
+          card.appendChild(header);
+          card.appendChild(sum);
+          marker.appendChild(divider);
+          marker.appendChild(card);
+          viewport.appendChild(marker);
+          continue;
+        }
+
+        if (msg.role === 'system') {
+          const root = document.createElement('div');
+          root.className = 'aui-message aui-system-message';
+          const details = document.createElement('details');
+          details.className = 'aui-system-message-details';
+          if (state.openSystemRows.has(msg.id)) details.open = true;
+
+          const summary = document.createElement('summary');
+          summary.className = 'aui-system-message-summary';
+          summary.textContent = 'System prompt';
+          details.addEventListener('toggle', () => {
+            if (details.open) state.openSystemRows.add(msg.id);
+            else state.openSystemRows.delete(msg.id);
+          });
+
+          const body = document.createElement('div');
+          body.className = 'aui-message-content aui-plain-text-block';
+          body.textContent = msg.content;
+
+          details.appendChild(summary);
+          details.appendChild(body);
+          root.appendChild(details);
+          viewport.appendChild(root);
+          continue;
+        }
+
+        // Runtime-note lookup by wire message ID ONLY (never by text prefix)
+        if (msg.role === 'user' && Object.hasOwn(session.companionNotes, msg.id)) {
+          const row = createRuntimeNoteElement({
+            sessionId: session.sessionId,
+            wireId: msg.id,
+            compactLabel: session.companionNotes[msg.id],
+            rawContent: msg.content,
+            openMap: state.openMainNotes,
+            wrapperClass: 'aui-message aui-runtime-note-message',
+          });
+          viewport.appendChild(row);
+          continue;
+        }
+
+        // Ordinary user bubble or assistant message
+        const root = document.createElement('div');
+        root.className = `aui-message ${msg.role === 'user' ? 'aui-user-message' : 'aui-assistant-message'}`;
+        root.dataset.wireId = msg.id;
+
+        const contentDiv = document.createElement('div');
+        contentDiv.className = 'aui-message-content';
+
+        if (msg.thinking) {
+          contentDiv.appendChild(createThinkingBlock(msg.id, msg.thinking));
+        }
+        if (msg.toolCall) {
+          const tc = document.createElement('div');
+          tc.className = 'aui-tool-call';
+          const tcHeader = document.createElement('div');
+          tcHeader.className = 'aui-tool-call-header';
+          const tcLabel = document.createElement('span');
+          tcLabel.className = 'aui-tool-call-label';
+          tcLabel.textContent = msg.toolCall;
+          const tcStatus = document.createElement('span');
+          tcStatus.className = 'aui-tool-call-status';
+          tcStatus.textContent = '✓ Done';
+          tcHeader.appendChild(tcLabel);
+          tcHeader.appendChild(tcStatus);
+          tc.appendChild(tcHeader);
+          contentDiv.appendChild(tc);
+        }
+
+        const p = document.createElement('p');
+        p.className = 'aui-plain-text-block';
+        p.textContent = msg.content;
+        contentDiv.appendChild(p);
+
+        root.appendChild(contentDiv);
+        viewport.appendChild(root);
+      }
+
+      document.getElementById('composer-agent-pill').textContent = `Agent: ${session.agent} ▾`;
+      document.getElementById('composer-session-pill').textContent = `Session: ${session.sessionId} ▾`;
+
+      // Respect existing scroll position when reader is away from bottom (AC11)
+      if (!wasNearBottom) {
+        viewport.scrollTop = prevScrollTop;
+      }
+    }
+
+    // =========================================================================
+    // RENDER ARCHIVED HISTORY (mirrors ArchivedHistoryMessages.tsx MessageRow)
+    // =========================================================================
+    function renderArchiveMessages() {
+      const session = SESSIONS[state.sessionId];
+      document.getElementById('archived-history-meta').textContent =
+        `Archived read-only transcript • ${session.agent}/${session.sessionId}`;
+
+      const list = document.getElementById('archive-messages');
+      list.innerHTML = '';
+
+      for (const msg of session.archivedMessages) {
+        // Runtime-note branch runs BEFORE ordinary msg.role !== 'assistant' user-bubble branch
+        if (msg.role === 'user' && typeof msg.compactLabel === 'string') {
+          const row = createRuntimeNoteElement({
+            sessionId: session.sessionId,
+            wireId: msg.id,
+            compactLabel: msg.compactLabel,
+            rawContent: msg.content,
+            openMap: state.openArchiveNotes,
+            wrapperClass: 'archived-history-runtime-note',
+          });
+          list.appendChild(row);
+          continue;
+        }
+
+        const article = document.createElement('article');
+        article.className = `archived-history-message ${msg.role}`;
+        article.dataset.testid = `archived-msg-${msg.role}`;
+
+        const roleSpan = document.createElement('span');
+        roleSpan.className = 'archived-history-message-role';
+        roleSpan.textContent = msg.role;
+
+        const bodyDiv = document.createElement('div');
+        bodyDiv.className = 'archived-history-message-body';
+
+        if (msg.thinking) {
+          bodyDiv.appendChild(createThinkingBlock(`arch:${msg.id}`, msg.thinking));
+        }
+
+        const textDiv = document.createElement('div');
+        textDiv.className = 'aui-plain-text-block';
+        textDiv.textContent = msg.content;
+        bodyDiv.appendChild(textDiv);
+
+        article.appendChild(roleSpan);
+        article.appendChild(bodyDiv);
+        list.appendChild(article);
+      }
+    }
+
+    // =========================================================================
+    // RENDER PROVENANCE MATRIX
+    // =========================================================================
+    function renderFlowMatrix() {
+      const session = SESSIONS[state.sessionId];
+      const tbody = document.getElementById('flow-matrix-body');
+      tbody.innerHTML = '';
+
+      for (const msg of session.messages) {
+        if (msg.role === 'compaction' || msg.role === 'system' || msg.role === 'assistant') continue;
+        const hasCompanion = Object.hasOwn(session.companionNotes, msg.id);
+        const tr = document.createElement('tr');
+
+        const tdFix = document.createElement('td');
+        tdFix.textContent = msg.content.slice(0, 56) + (msg.content.length > 56 ? '…' : '');
+
+        const tdOrig = document.createElement('td');
+        const c1 = document.createElement('code');
+        c1.textContent = msg.originalId;
+        tdOrig.appendChild(c1);
+
+        const tdWire = document.createElement('td');
+        const c2 = document.createElement('code');
+        c2.textContent = msg.id;
+        tdWire.appendChild(c2);
+
+        const tdMap = document.createElement('td');
+        tdMap.textContent = hasCompanion
+          ? JSON.stringify(session.companionNotes[msg.id])
+          : '— (omitted)';
+
+        const tdOut = document.createElement('td');
+        tdOut.textContent = hasCompanion
+          ? `RuntimeNoteBlock ("${formatRuntimeNoteLabel(session.companionNotes[msg.id]).prefix}${formatRuntimeNoteLabel(session.companionNotes[msg.id]).suffix ? ' · ' + formatRuntimeNoteLabel(session.companionNotes[msg.id]).suffix : ''}")`
+          : 'Ordinary user bubble (.aui-user-message)';
+
+        tr.append(tdFix, tdOrig, tdWire, tdMap, tdOut);
+        tbody.appendChild(tr);
+      }
+    }
+
+    // =========================================================================
+    // VIEW / THEME / STREAM SIMULATION CONTROLS
+    // =========================================================================
+    const ARCHIVE_FOCUSABLE_SELECTOR =
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), details > summary:first-child, [tabindex]:not([tabindex="-1"])';
+
+    function getArchiveFocusables() {
+      const dialog = document.querySelector('#view-archive .archived-history-dialog');
+      if (!dialog) return [];
+      return Array.from(dialog.querySelectorAll(ARCHIVE_FOCUSABLE_SELECTOR)).filter(
+        (el) => !el.closest('[hidden], [inert]') && el.getClientRects().length > 0
+      );
+    }
+
+    function setView(nextView, options = {}) {
+      const prevView = state.view;
+      if (nextView === 'archive' && prevView !== 'archive') {
+        state.archiveOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+
+      state.view = nextView;
+      document.getElementById('view-main').hidden = nextView !== 'main';
+      document.getElementById('view-archive').hidden = nextView !== 'archive';
+      document.getElementById('view-flow').hidden = nextView !== 'flow';
+      const radio = document.getElementById(`ctrl-view-${nextView}`);
+      if (radio) radio.checked = true;
+
+      for (const btn of document.querySelectorAll('[data-view-btn]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.viewBtn === nextView));
+      }
+
+      if (nextView === 'archive') {
+        renderArchiveMessages();
+        document.getElementById('archive-close-btn').focus();
+      } else {
+        if (nextView === 'flow') renderFlowMatrix();
+        if (prevView === 'archive' && options.restoreFocus && state.archiveOpener && state.archiveOpener.isConnected) {
+          state.archiveOpener.focus();
+        }
+        if (prevView === 'archive') {
+          state.archiveOpener = null;
+        }
+      }
+    }
+
+    function setTheme(nextTheme) {
+      state.theme = nextTheme;
+      document.documentElement.setAttribute('data-theme', nextTheme);
+      const radio = document.getElementById(`ctrl-theme-${nextTheme}`);
+      if (radio) radio.checked = true;
+      for (const btn of document.querySelectorAll('[data-theme-btn]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.themeBtn === nextTheme));
+      }
+    }
+
+    // Initialize theme from prefers-color-scheme if dark
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      setTheme('dark');
+    }
+
+    for (const btn of document.querySelectorAll('[data-view-btn]')) {
+      btn.addEventListener('click', () => setView(btn.dataset.viewBtn));
+    }
+    for (const btn of document.querySelectorAll('[data-theme-btn]')) {
+      btn.addEventListener('click', () => setTheme(btn.dataset.themeBtn));
+    }
+
+    document.getElementById('archive-close-btn').addEventListener('click', () => setView('main', { restoreFocus: true }));
+    document.addEventListener('keydown', (e) => {
+      if (state.view !== 'archive') return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setView('main', { restoreFocus: true });
+        return;
+      }
+      if (e.key === 'Tab') {
+        const dialog = document.querySelector('#view-archive .archived-history-dialog');
+        const focusables = getArchiveFocusables();
+        if (!dialog || focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = document.activeElement;
+        if (e.shiftKey && (current === first || !dialog.contains(current))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (current === last || !dialog.contains(current))) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    });
+
+    document.getElementById('session-select').addEventListener('change', (e) => {
+      state.sessionId = e.target.value;
+      renderMainTranscript();
+      if (state.view === 'archive') renderArchiveMessages();
+      if (state.view === 'flow') renderFlowMatrix();
+    });
+
+    document.getElementById('simulate-stream-btn').addEventListener('click', () => {
+      state.streamCounter += 1;
+      const session = SESSIONS[state.sessionId];
+      const n = state.streamCounter;
+      const newWireId = `wire-rn-stream-${n}`;
+      const elapsedSec = 530 + n * 15;
+      session.companionNotes[newWireId] = `⏱ ${elapsedSec}m 00s elapsed · ${1440 - elapsedSec}m left of 1440m`;
+      session.messages.push({
+        id: newWireId,
+        originalId: `timing-v1-stream-${n}`,
+        role: 'user',
+        content: `[Runtime note] ⏱ v1 {"version":"v1","origin":"2026-12-18T23:19:12Z","invocation_id":"stream-${n}","coverage":1,"highest_elapsed_bucket":${35 + n}} | elapsed: ${elapsedSec}m 00s, remaining: ${1440 - elapsedSec}m, budget: 1440m | Stream update #${n} arrived closed without disturbing already-expanded notes or stealing focus.`
+      });
+      document.getElementById('status-bar-text').textContent = `Updated · streamed note #${n} (existing open state preserved)`;
+      renderMainTranscript();
+      if (state.view === 'flow') renderFlowMatrix();
+    });
+
+    // Initial render
+    renderMainTranscript();
+    renderArchiveMessages();
+    renderFlowMatrix();
+    setView('main');
+  </script>
+</body>
+</html>
