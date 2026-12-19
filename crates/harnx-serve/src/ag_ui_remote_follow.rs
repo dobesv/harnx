@@ -235,8 +235,17 @@ async fn prepare(params: &EventStreamParams<'_>) -> Result<Option<Prepared>> {
     let metadata = metadata.metadata;
     let observer =
         SessionObserver::attach(js.clone(), &storage_key, store, metadata.created_at).await?;
-    let initial =
-        Arc::new(LocalObserver::load_cut(params.config, params.key, observer.cut().clone()).await?);
+    // The subscription's observer already covers the log through its cut;
+    // only the entries appended since need reading.
+    let initial = Arc::new(
+        LocalObserver::load_cut(
+            params.subscription.observer.as_deref(),
+            params.config,
+            params.key,
+            observer.cut().clone(),
+        )
+        .await?,
+    );
     crate::ag_ui_local::same_incarnation(params.subscription.observer.as_deref(), &initial)?;
     if let Ok(source) = initial.source() {
         source.preflight().await?;

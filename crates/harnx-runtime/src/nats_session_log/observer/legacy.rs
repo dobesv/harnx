@@ -2,7 +2,7 @@
 //! physical sequences and pinned to its creation time.
 
 use super::{DurableObserver, ObservedLog, ObserverBounds, ObserverCut, ObserverIdentityLost};
-use crate::nats_session_log::{is_stream_not_found, READ_TIMEOUT};
+use crate::nats_session_log::{is_stream_not_found, window, READ_TIMEOUT};
 use anyhow::{ensure, Context, Result};
 use async_nats::jetstream::stream::{Info, Stream};
 use harnx_core::session::SessionLogEntry;
@@ -29,18 +29,20 @@ impl DurableObserver {
         let log = info.as_ref().map(|info| ObservedLog::Legacy {
             stream_created_at: info.created,
         });
-        let (upper_sequence, retained_tail) = match info {
+        let (upper_sequence, retained_tail, retained_entries) = match info {
             Some(info) => {
                 let upper = info.state.last_sequence.min(through_seq);
-                (upper, retained_tail(&info, upper)?)
+                let tail = retained_tail(&info, upper)?;
+                (upper, tail, retained_entries(&info, upper))
             }
-            None => (0, 0),
+            None => (0, 0, 0),
         };
         Ok((
             log,
             ObserverBounds {
                 upper_sequence,
                 retained_tail,
+                retained_entries,
             },
         ))
     }
@@ -81,30 +83,32 @@ impl DurableObserver {
 }
 
 impl ObserverCut {
-    pub(super) async fn read_legacy_entry(
-        &self,
-        stream: Option<Box<Stream>>,
-        sequence: u64,
-    ) -> Result<SessionLogEntry> {
-        let stream = stream.context("Observer stream missing")?;
-        let entry = crate::nats_session_log::window::fetch_scan_entry(
-            &stream,
-            sequence,
-            self.observer.log.storage_key(),
+    /// The stream is looked up by name without its info, and its creation
+    /// time is checked after the read: a name is not a generation, and only
+    /// a check after the read says the entry came from the pinned one.
+    pub(super) async fn read_legacy_entry(&self, sequence: u64) -> Result<SessionLogEntry> {
+        let log = &self.observer.log;
+        let stream = timeout(
+            READ_TIMEOUT,
+            log.jetstream.get_stream_no_info(&log.stream_name),
         )
-        .await?;
-        Ok(match entry {
-            crate::nats_session_log::window::ScanFetch::Missing => {
+        .await
+        .context("Timed out opening observer stream")?
+        .context("Failed to open observer stream")?;
+        let fetched = window::fetch_scan_entry(&stream, sequence, log.storage_key()).await;
+        let current = self.observer.open_stream().await?;
+        self.observer
+            .check_stream(current.as_ref().map(Stream::cached_info))?;
+        match fetched? {
+            // A legacy stream has holes of its own; a deleted entry under the
+            // pinned generation is not a changed log.
+            window::ScanFetch::Missing => {
                 anyhow::bail!("Observer referenced entry {sequence} missing")
             }
-            crate::nats_session_log::window::ScanFetch::Entry { sequence, payload } => {
-                crate::nats_session_log::window::window_entry(
-                    &payload,
-                    sequence,
-                    self.observer.log.storage_key(),
-                )?
+            window::ScanFetch::Entry { sequence, payload } => {
+                window::window_entry(&payload, sequence, log.storage_key())
             }
-        })
+        }
     }
 }
 
@@ -134,4 +138,20 @@ fn retained_tail(info: &Info, upper_sequence: u64) -> Result<u64> {
         "Invalid observer retained tail"
     );
     Ok(tail)
+}
+
+/// Records the stream holds at or below `upper_sequence`: the sequences from
+/// its first through `upper_sequence`, less the deleted ones among them.
+/// [`retained_tail`] has already checked that the deletion list is complete.
+fn retained_entries(info: &Info, upper_sequence: u64) -> u64 {
+    let first = info.state.first_sequence;
+    if info.state.messages == 0 || upper_sequence < first {
+        return 0;
+    }
+    let deleted = info.state.deleted.as_deref().unwrap_or_default();
+    let holes = deleted
+        .iter()
+        .filter(|sequence| (first..=upper_sequence).contains(*sequence))
+        .count() as u64;
+    (upper_sequence - first + 1).saturating_sub(holes)
 }

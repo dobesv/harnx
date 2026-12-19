@@ -13,7 +13,8 @@ use harnx_core::session::SessionLogEntry;
 use std::ops::ControlFlow;
 use tokio::time::timeout;
 
-/// A single page examines at most this many physical sequences, including holes.
+/// A single page holds at most this many entries. A page that looks stream
+/// sequences up one at a time also counts the holes it examines.
 pub const SCAN_RECORD_LIMIT: usize = 1_000;
 
 /// A single page reads at most this many raw payload bytes. A single entry
@@ -74,6 +75,22 @@ impl LogWindow {
     ) -> Result<ControlFlow<()>> {
         let payload_len = entry.payload.len();
         let (number, entry) = cohort::decode(loc, entry)?;
+        Ok(if self.take_entry(number, payload_len, entry, range_end) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// Record an entry read in number order and say whether either cap now
+    /// stops the page while the range continues past it.
+    pub(super) fn take_entry(
+        &mut self,
+        number: u64,
+        payload_len: usize,
+        entry: SessionLogEntry,
+        range_end: u64,
+    ) -> bool {
         self.push(
             ScannedEntry {
                 sequence: number,
@@ -85,11 +102,7 @@ impl LogWindow {
         if self.entries.len() >= SCAN_RECORD_LIMIT && number < range_end {
             self.capped = true;
         }
-        Ok(if self.capped {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
+        self.capped
     }
 }
 
@@ -186,7 +199,7 @@ impl NatsSessionLog {
 
     /// Walk the inclusive range under the scan caps. Purged sequences are
     /// confirmed gaps, not errors, and still advance scan progress.
-    pub(super) async fn scan_window(
+    async fn scan_window(
         &self,
         stream: &jetstream::stream::Stream,
         range: ScanRange,
@@ -246,30 +259,15 @@ pub(super) async fn cohort_window_through(
     index_min: Option<u64>,
     index_max: Option<u64>,
 ) -> Result<Option<LogWindow>> {
-    let range = ScanRange {
-        start: index_min.unwrap_or(1),
-        end: index_max.unwrap_or(u64::MAX).min(tail),
-    };
-    cohort_window_admitting(js, loc, range, |_| Ok(())).await
-}
-
-/// [`cohort_window_through`] over `range` (entry numbers, `end` at most the
-/// tail), refusing the page when `admit` rejects any entry it would take.
-/// Observers use it to fail on an entry written under another incarnation
-/// instead of returning it.
-pub(super) async fn cohort_window_admitting(
-    js: &jetstream::Context,
-    loc: &CohortLocation,
-    range: ScanRange,
-    admit: impl Fn(&CohortEntry) -> Result<()>,
-) -> Result<Option<LogWindow>> {
-    let (start, end) = (range.start.max(1), range.end);
+    let (start, end) = (
+        index_min.unwrap_or(1).max(1),
+        index_max.unwrap_or(u64::MAX).min(tail),
+    );
     if end < start {
         return Ok(Some(LogWindow::default()));
     }
     let mut window = LogWindow::default();
     let walked = cohort::walk(js, loc, start, end, |entry| {
-        admit(&entry)?;
         window.take_cohort_entry(loc, entry, end)
     })
     .await?;
@@ -299,8 +297,8 @@ pub(super) enum ScanFetch {
     Missing,
 }
 
-pub(super) async fn fetch_scan_entry(
-    stream: &jetstream::stream::Stream,
+pub(super) async fn fetch_scan_entry<I>(
+    stream: &jetstream::stream::Stream<I>,
     seq: u64,
     session_id: &str,
 ) -> Result<ScanFetch> {

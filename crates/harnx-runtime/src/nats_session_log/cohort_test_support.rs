@@ -12,6 +12,7 @@ use crate::session_log_layout::{CohortLocation, SessionLogLayout};
 use async_nats::header::{HeaderMap, NATS_MESSAGE_ID};
 use async_nats::jetstream::Context;
 use harnx_core::agent_config::AgentVariables;
+use std::future::Future;
 
 pub(crate) const AGENT: &str = "agent/a";
 
@@ -368,4 +369,83 @@ pub(crate) async fn listed_then_emptied(
     assert_eq!(listed.state.messages, 1);
     stream.purge().await.unwrap();
     listed
+}
+
+/// How many consumers `stream` has.
+// qual:test_helper
+pub(crate) async fn consumers_on(js: &Context, stream: &str) -> usize {
+    js.get_stream(stream)
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .state
+        .consumer_count
+}
+
+/// Wait until `stream` has no consumer left: reads delete theirs in the
+/// background.
+// qual:test_helper
+pub(crate) async fn consumers_gone(js: &Context, stream: &str, why: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while consumers_on(js, stream).await > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "{why}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Everything the broker routes, seen from one subscription held for the
+/// whole test, so no request can fall between two measurements.
+pub(crate) struct ApiTap {
+    messages: async_nats::Subscriber,
+    /// The connection the measured calls go out on.
+    calls: async_nats::Client,
+}
+
+const MEASURED: &str = "harnx.test.measured";
+
+impl ApiTap {
+    pub async fn start(url: &str, calls: async_nats::Client) -> Self {
+        let tap = async_nats::connect(url).await.unwrap();
+        // The echo the helper waits for is seen by this subscription too;
+        // `routed_by` passes over it as it does any other message.
+        let messages = subscribe_registered(&tap, ">").await;
+        Self { messages, calls }
+    }
+
+    /// `$JS.API.` requests `call` made, prefix stripped, in order.
+    pub async fn requests_of<T>(&mut self, call: impl Future<Output = Result<T>>) -> Vec<String> {
+        self.routed_by(call)
+            .await
+            .iter()
+            .filter_map(|message| message.subject.as_str().strip_prefix("$JS.API."))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every message the broker routed while `call` ran, in order, the
+    /// call's requests among them. A marker sent on the calls' connection
+    /// after the call ends the list: the broker delivers one connection's
+    /// messages in the order it sent them.
+    pub async fn routed_by<T>(
+        &mut self,
+        call: impl Future<Output = Result<T>>,
+    ) -> Vec<async_nats::Message> {
+        use futures_util::StreamExt;
+        call.await.unwrap();
+        self.calls.publish(MEASURED, "".into()).await.unwrap();
+        self.calls.flush().await.unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let message = tokio::time::timeout(READ_TIMEOUT, self.messages.next())
+                .await
+                .expect("the marker arrives")
+                .expect("the subscription stays open");
+            if message.subject.as_str() == MEASURED {
+                return seen;
+            }
+            seen.push(message);
+        }
+    }
 }

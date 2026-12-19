@@ -389,6 +389,26 @@ fn cohort_entry(loc: &CohortLocation, raw: StreamMessage) -> Result<CohortEntry>
     })
 }
 
+/// The entry a consumer delivered as `message`, stored at stream sequence
+/// `stream_seq` at `stored_at`, as its reply subject says.
+pub(super) fn delivered_entry(
+    loc: &CohortLocation,
+    message: async_nats::Message,
+    stream_seq: u64,
+    stored_at: OffsetDateTime,
+) -> Result<CohortEntry> {
+    cohort_entry(
+        loc,
+        StreamMessage {
+            subject: message.subject,
+            sequence: stream_seq,
+            headers: message.headers.unwrap_or_default(),
+            payload: message.payload,
+            time: stored_at,
+        },
+    )
+}
+
 pub(super) fn decode(loc: &CohortLocation, entry: CohortEntry) -> Result<(u64, SessionLogEntry)> {
     let decoded = deserialize_entry(&entry.payload).with_context(|| {
         format!(

@@ -6,7 +6,8 @@ mod state;
 use crate::{session_actor_types::SessionKey, snapshot_source::SnapshotSource, Config};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use harnx_runtime::observer_replay::ReplayPlan;
+use harnx_runtime::nats_session_log::{ObserverCut, ObserverIdentityLost};
+use harnx_runtime::observer_replay::{advanced, log_advance_fallback, ReplayPlan};
 use std::sync::Arc;
 
 pub(crate) struct LocalObserver {
@@ -34,16 +35,44 @@ impl LocalObserver {
         read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
     }
 
+    /// The same incarnation read again through a newer cut, scanning only
+    /// entries after `previous`'s cut, or from the start when `previous`'s
+    /// plan can't be advanced. `previous` is left as it was, so a failed
+    /// advance never leaves a half-advanced plan behind. The cut is captured
+    /// once; a failure to capture it, or to finish the observer, is the
+    /// refresh's failure, and a cut of another incarnation is refused
+    /// without reading it.
+    pub(crate) async fn advance(
+        previous: &LocalObserver,
+        config: &Config,
+        key: &SessionKey,
+        authorized: Option<DateTime<Utc>>,
+    ) -> Result<Self> {
+        let (read, cut) = load::LocalRead::capture(config, key, None, authorized).await?;
+        anyhow::ensure!(
+            previous.replay.cut().identity().admits(cut.identity()),
+            ObserverIdentityLost::SessionChanged
+        );
+        read.finish(replay_through(Some(previous), cut).await?)
+            .await
+    }
+
     /// `created_at` of the metadata incarnation this observer reads.
     pub(crate) fn incarnation(&self) -> DateTime<Utc> {
         self.replay.cut().identity().metadata_created_at
     }
 
     /// Subscribe-before-read callers supply the immutable attachment cut.
+    /// When `previous` is an observer of the same session through an
+    /// earlier cut, only the entries after that cut are read. The plan is
+    /// the one a read from the start would make: it is reseeded for the new
+    /// cut. Any failure to advance falls back to reading the cut from the
+    /// start.
     pub(crate) async fn load_cut(
+        previous: Option<&LocalObserver>,
         config: &Config,
         key: &SessionKey,
-        cut: harnx_runtime::nats_session_log::ObserverCut,
+        cut: ObserverCut,
     ) -> Result<Self> {
         let (read, current) =
             load::LocalRead::capture(config, key, Some(cut.upper_sequence()), None).await?;
@@ -51,7 +80,7 @@ impl LocalObserver {
         let new = current.identity();
         anyhow::ensure!(old.admits(new), "Observer incarnation changed");
         cut.validate().await?;
-        read.finish(Box::pin(ReplayPlan::scan(cut)).await?).await
+        read.finish(replay_through(previous, cut).await?).await
     }
 
     pub(crate) async fn from_replay(
@@ -90,6 +119,19 @@ impl LocalObserver {
             pending_prompt_seq,
         })
     }
+}
+
+/// `previous`'s plan advanced to `cut`, or a scan of `cut` from the start.
+/// The advanced plan is reseeded, so a cold actor loading the same cut hands
+/// out the same message IDs.
+async fn replay_through(previous: Option<&LocalObserver>, cut: ObserverCut) -> Result<ReplayPlan> {
+    if let Some(previous) = previous {
+        match advanced(&previous.replay, cut.clone()).await {
+            Ok(replay) => return Ok(replay),
+            Err(error) => log_advance_fallback("observer load", &error),
+        }
+    }
+    Box::pin(ReplayPlan::scan(cut)).await
 }
 
 impl LocalObserver {

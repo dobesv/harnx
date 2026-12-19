@@ -5,14 +5,30 @@ use harnx_core::{
     session::SessionLogEntry,
 };
 use harnx_runtime::{
-    nats_session_log::{stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCut},
+    nats_session_log::{
+        stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCut, FORWARD_BATCH_BYTES,
+        FORWARD_BATCH_MESSAGES,
+    },
     nats_session_metadata::{
         session_log_location, SessionInitializer, SessionMetadata, SessionMetadataStore,
         SESSION_LOG_NAMESPACE,
     },
-    observer_replay::ReplayPlan,
+    observer_replay::{ReplayPlan, SourceReader},
     session_log_layout::{CohortLocation, SessionLogLayout},
 };
+
+/// `reader` holds the one decoded record it just read, and no more than one
+/// read-ahead batch besides.
+pub(super) fn assert_holds_one_record(reader: &SourceReader) {
+    let held = reader.cached_record_count();
+    let batch = FORWARD_BATCH_MESSAGES.unsigned_abs() as usize;
+    assert!((1..=1 + batch).contains(&held), "{held} records held");
+    let bytes = reader.read_ahead_bytes();
+    assert!(
+        bytes <= FORWARD_BATCH_BYTES,
+        "the read-ahead holds {bytes} bytes"
+    );
+}
 
 pub(super) struct Fixture {
     pub _server: NatsServerHandle,
@@ -116,7 +132,7 @@ impl Fixture {
     }
 }
 
-fn log_stream(metadata: &SessionMetadata) -> Result<String> {
+pub(super) fn log_stream(metadata: &SessionMetadata) -> Result<String> {
     Ok(match session_log_location(metadata)? {
         Some(location) => location.stream,
         None => stream_name_for_session(&metadata.storage_key()),

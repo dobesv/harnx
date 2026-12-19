@@ -16,18 +16,37 @@ use std::sync::{Arc, Mutex};
 /// Forwards every intercepted `MSG.GET` to the broker and records which of
 /// the session's rows it read: a legacy read's `seq`, or the entry number a
 /// cohort read returned. A cohort tail probe, which every append and cut
-/// makes, and a neighbour session's reads are not recorded.
+/// makes, and a neighbour session's reads are not recorded. It also records
+/// each row a consumer delivers from the session's log, which a second
+/// subscription sees as the reader does.
 struct ReadLog {
-    seqs: Arc<Mutex<Vec<u64>>>,
+    seqs: Arc<Mutex<Vec<RowRead>>>,
     forwarded: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
+    client: async_nats::Client,
+    /// Each marker [`Self::take`] sends, once the delivery tap has seen it.
+    markers: tokio::sync::mpsc::UnboundedReceiver<()>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl Drop for ReadLog {
     fn drop(&mut self) {
-        self.task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
+
+/// One read of a row of the session, in the order the reads happened.
+#[derive(Clone, Copy, PartialEq)]
+enum RowRead {
+    /// A `MSG.GET` returned the row.
+    Got(u64),
+    /// A consumer delivered the row.
+    Delivered(u64),
+}
+
+/// The subject [`ReadLog::take`] marks the end of the reads so far on.
+const MARKER: &str = "replay.reads.marker";
 
 /// Which row of the session a forwarded read asked for or returned.
 fn row_read(
@@ -45,37 +64,80 @@ fn row_read(
     location.entry_number(reply["message"]["subject"].as_str()?)
 }
 
+/// Which row of the session a consumer delivered: a legacy row's stream
+/// sequence, or a cohort entry's number, from its subject.
+fn row_delivered(
+    location: Option<&CohortLocation>,
+    stream: &str,
+    message: async_nats::Message,
+    js: &async_nats::jetstream::Context,
+) -> Option<u64> {
+    let message = async_nats::jetstream::Message {
+        message,
+        context: js.clone(),
+    };
+    let info = message.info().ok()?;
+    if info.stream != stream {
+        return None;
+    }
+    match location {
+        Some(location) => location.entry_number(message.subject.as_str()),
+        None => Some(info.stream_sequence),
+    }
+}
+
 impl ReadLog {
     async fn start(fixture: &Fixture) -> Result<Self> {
         let location = session_log_location(&fixture.metadata)?;
         let client = fixture.js.client();
         let mut requests = client.subscribe("replay.get").await?;
+        let mut deliveries = client.subscribe(">").await?;
         client.flush().await?;
         let seqs = Arc::new(Mutex::new(Vec::new()));
         let forwarded = Arc::new(AtomicUsize::new(0));
         let (recorded, counted) = (seqs.clone(), forwarded.clone());
-        let task = tokio::spawn(async move {
-            while let Some(request) = requests.next().await {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let args: serde_json::Value =
-                    serde_json::from_slice(&request.payload).unwrap_or_default();
-                let answer = client
-                    .request("replay.passthrough", request.payload)
-                    .await
-                    .expect("passthrough read");
-                if let Some(row) = row_read(location.as_ref(), &args, &answer.payload) {
-                    recorded.lock().unwrap().push(row);
+        let forwarder = {
+            let (client, location) = (client.clone(), location.clone());
+            tokio::spawn(async move {
+                while let Some(request) = requests.next().await {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let args: serde_json::Value =
+                        serde_json::from_slice(&request.payload).unwrap_or_default();
+                    let answer = client
+                        .request("replay.passthrough", request.payload)
+                        .await
+                        .expect("passthrough read");
+                    if let Some(row) = row_read(location.as_ref(), &args, &answer.payload) {
+                        recorded.lock().unwrap().push(RowRead::Got(row));
+                    }
+                    client
+                        .publish(request.reply.expect("raw read reply"), answer.payload)
+                        .await
+                        .expect("forward raw read");
                 }
-                client
-                    .publish(request.reply.expect("raw read reply"), answer.payload)
-                    .await
-                    .expect("forward raw read");
+            })
+        };
+        let (marked, markers) = tokio::sync::mpsc::unbounded_channel();
+        let (recorded, stream, js) = (
+            seqs.clone(),
+            log_stream(&fixture.metadata)?,
+            fixture.js.clone(),
+        );
+        let tap = tokio::spawn(async move {
+            while let Some(message) = deliveries.next().await {
+                if message.subject.as_str() == MARKER {
+                    let _ = marked.send(());
+                } else if let Some(row) = row_delivered(location.as_ref(), &stream, message, &js) {
+                    recorded.lock().unwrap().push(RowRead::Delivered(row));
+                }
             }
         });
         Ok(Self {
             seqs,
             forwarded,
-            task,
+            client,
+            markers,
+            tasks: [forwarder, tap],
         })
     }
 
@@ -84,8 +146,34 @@ impl ReadLog {
         self.forwarded.load(Ordering::SeqCst)
     }
 
-    fn take(&self) -> Vec<u64> {
-        std::mem::take(&mut *self.seqs.lock().unwrap())
+    /// The rows read since the last call, sorted, once per read. A cohort
+    /// forward read gets its first entry by subject and its consumer then
+    /// delivers that entry first, so a delivery straight after a get of the
+    /// same row is that one read; any other repeat is a row read again. The
+    /// get is recorded before the reader receives it, so before it opens
+    /// the consumer. A marker sent on the readers' connection after their
+    /// reads reaches the tap after every delivery they received.
+    async fn take(&mut self) -> Vec<u64> {
+        self.client.publish(MARKER, "".into()).await.unwrap();
+        self.client.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.markers.recv())
+            .await
+            .expect("the marker arrives")
+            .expect("the tap runs");
+        let reads = std::mem::take(&mut *self.seqs.lock().unwrap());
+        let mut rows: Vec<u64> = reads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, read)| match *read {
+                RowRead::Got(row) => Some(row),
+                RowRead::Delivered(row) => {
+                    let first_of_page = index > 0 && reads[index - 1] == RowRead::Got(row);
+                    (!first_of_page).then_some(row)
+                }
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
     }
 }
 
@@ -145,18 +233,20 @@ async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Resu
     let neighbour = neighbour.as_ref();
     // A cohort append reads the tail through the gate, so forward from the
     // start and count only the reads after the appends.
-    let reads = ReadLog::start(&fixture).await?;
+    let mut reads = ReadLog::start(&fixture).await?;
     append_interleaved(
         &fixture,
         neighbour,
         &[user("one"), user("two"), compress("first"), user("three")],
     )
     .await?;
-    reads.take();
+    reads.take().await;
     let mut plan = fixture.plan().await?;
-    let mut discovery = reads.take();
-    discovery.sort_unstable();
-    assert_eq!(discovery, [1, 2, 3, 4], "discovery reads each row once");
+    assert_eq!(
+        reads.take().await,
+        [1, 2, 3, 4],
+        "discovery reads each row once"
+    );
     assert_eq!(
         plan.metadata().compaction.as_ref().unwrap().compaction_seq,
         3
@@ -166,7 +256,7 @@ async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Resu
     for _ in 0..5 {
         advance(&fixture, &mut plan).await?;
     }
-    assert_eq!(reads.take(), Vec::<u64>::new());
+    assert_eq!(reads.take().await, Vec::<u64>::new());
     let marker = plan.metadata().compaction.clone().unwrap();
     assert_eq!((marker.from_seq, marker.to_seq), (1, 2));
 
@@ -174,9 +264,9 @@ async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Resu
     // bounds still produce the layout a fresh discovery would.
     append_interleaved(&fixture, neighbour, &[turn_end(4)]).await?;
     advance(&fixture, &mut plan).await?;
-    assert_eq!(reads.take(), [5]);
+    assert_eq!(reads.take().await, [5]);
     let fresh = fixture.plan().await?;
-    reads.take();
+    reads.take().await;
     assert_eq!(layout(&plan), layout(&fresh));
 
     // A new compaction moves the boundary. Its bounds come from the rows
@@ -188,7 +278,7 @@ async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Resu
     )
     .await?;
     advance(&fixture, &mut plan).await?;
-    assert_eq!(reads.take(), [6, 7, 8]);
+    assert_eq!(reads.take().await, [6, 7, 8]);
     let marker = plan.metadata().compaction.clone().unwrap();
     assert_eq!(
         (
@@ -199,13 +289,13 @@ async fn polling_never_rereads_the_archive(log_layout: SessionLogLayout) -> Resu
         (7, 4, Some(3))
     );
     let fresh = fixture.plan().await?;
-    reads.take();
+    reads.take().await;
     assert_eq!(layout(&plan), layout(&fresh));
 
     // Editing out the newer marker makes the older one the boundary again.
     append_interleaved(&fixture, neighbour, &[edit(7, 7, &[])]).await?;
     advance(&fixture, &mut plan).await?;
-    assert_eq!(reads.take(), [9]);
+    assert_eq!(reads.take().await, [9]);
     assert_eq!(
         plan.metadata().compaction.as_ref().unwrap().compaction_seq,
         3

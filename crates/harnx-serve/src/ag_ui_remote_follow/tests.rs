@@ -103,9 +103,14 @@ impl Fixture {
     ) {
         let observer = self.observer().await;
         let initial = Arc::new(
-            LocalObserver::load_cut(&self.run.config, &self.run.key, observer.cut().clone())
-                .await
-                .unwrap(),
+            LocalObserver::load_cut(
+                None,
+                &self.run.config,
+                &self.run.key,
+                observer.cut().clone(),
+            )
+            .await
+            .unwrap(),
         );
         let live = observer.live_state().clone();
         let delivery = Arc::new(Mutex::new(Delivery::default()));
@@ -663,6 +668,7 @@ async fn remote_completion_invalid_projection_fails_actual_body_without_empty_su
     let observer = fixture.observer().await;
     let initial = Arc::new(
         LocalObserver::load_cut(
+            None,
             &fixture.run.config,
             &fixture.run.key,
             observer.cut().clone(),
@@ -817,5 +823,6 @@ async fn remote_attach_does_not_adopt_subscriptions_prompt_from_recreated_stream
     assert!(error.contains("incarnation"), "{error}");
 }
 
+mod attach_reads;
 mod coverage;
 mod terminal_fallback;

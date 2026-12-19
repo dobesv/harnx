@@ -587,15 +587,27 @@ Implementation details in [Session unread state](../nats/unread.md#session-unrea
 
 `harnx-serve` attach/follow uses `SessionObserver`, an immutable incarnation-bound
 cut and payload-light `ReplayPlan`, not `SessionEventStream::history()`.
-Subscription precedes discovery. For a cohort cut, an uncapped page walk that
-stops short of its bound, a walk that finds an entry number missing in its
-range, and a missing referenced entry all fail with
-`ObserverIdentityLost::StreamChanged`. Before reporting that, the observer
-rechecks the record, so a record identity change takes precedence. The walk
-catches a same-incarnation purge and rewrite only when it meets the rewrite
-mid-way; a prefix purged and rewritten in full before the walk starts, or an
-entry replaced before it is refetched, looks like the original. See
+Subscription precedes discovery. Each page of a cut is read forward from one
+consumer. For a cohort cut, a page whose read runs out before its bound, a
+page that finds an entry number missing in its range, and a missing referenced
+entry all fail with `ObserverIdentityLost::StreamChanged`. Before reporting
+that, the observer rechecks the record, so a record identity change takes
+precedence. The read catches a same-incarnation purge and rewrite only when it
+meets the rewrite mid-way; a prefix purged and rewritten in full before the
+read starts, or an entry replaced before it is refetched, looks like the
+original. See `nats_session_log/observer/forward.rs`,
 `nats_session_log/observer/cohort_log.rs` and `tests/it/nats_observer/cohort.rs`.
+
+An attach reads the log from entry 1 once. A path that already holds a plan,
+such as the actor's cached history, the subscription's plan in remote follow, a
+pending prompt's admission plan, or recovery's pinned plan, builds its cut's plan
+with `observer_replay::advanced`. It reads only the new entries and falls back to
+a full scan on an identity change, a frontier that moved back, or a legacy stream
+that lost records below the cached cut. `advanced` reseeds generated IDs, because
+the Web UI merges `MESSAGES_SNAPSHOT` by ID and an advanced plan must name the
+same rows as a cold load. A new attach path that calls `ReplayPlan::discover` or
+`LocalObserver::load` instead pays a second full read; `replay_full_scan_count()`
+in `session_actor/tests/attach_scans.rs` pins the count.
 
 Bounded polling runs independently of HTTP output until a watched outcome wins;
 discovery progress isn't delivery authority.
