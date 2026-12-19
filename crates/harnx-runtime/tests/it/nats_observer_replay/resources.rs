@@ -77,7 +77,7 @@ async fn nats_observer_replay_cache_single_record_eviction_and_stable_ids() -> R
         for (descriptor, copied) in plan.effective().iter().zip(copy.effective()) {
             assert_eq!(descriptor.generated, copied.generated);
             reader.read_descriptor(descriptor).await?;
-            assert_eq!(reader.cached_record_count(), 1);
+            assert_holds_one_record(&reader);
         }
     }
     assert_ne!(

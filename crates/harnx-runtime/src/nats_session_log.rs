@@ -21,8 +21,8 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// record/byte caps, purged-range-safe progress, and continuation lookup.
 mod observer;
 pub use observer::{
-    DurableObserver, ObservedLog, ObserverCursor, ObserverCut, ObserverIdentity,
-    ObserverIdentityLost,
+    DurableObserver, ForwardEntry, ForwardRead, ObservedLog, ObserverCursor, ObserverCut,
+    ObserverIdentity, ObserverIdentityLost, FORWARD_BATCH_BYTES, FORWARD_BATCH_MESSAGES,
 };
 mod window;
 
@@ -892,3 +892,7 @@ mod required_read_tests;
 #[cfg(test)]
 #[path = "nats_session_log/deleted_session_tests.rs"]
 mod deleted_session_tests;
+
+#[cfg(test)]
+#[path = "nats_session_log/forward_read_tests.rs"]
+mod forward_read_tests;

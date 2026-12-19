@@ -150,6 +150,31 @@ impl Drop for TailGate {
     }
 }
 
+/// Forward a consumer's pull straight to the broker with the puller's own
+/// reply subject, which the broker delivers the pulled messages to, one
+/// message each under its stored subject. A proxy that answered a pull as
+/// one request would hand back only the first, under the proxy's subject.
+/// `false` for any other request, which the proxy answers itself.
+pub(crate) async fn forwarded_pull(
+    client: &async_nats::Client,
+    api_suffix: &str,
+    request: &async_nats::Message,
+) -> bool {
+    if !api_suffix.starts_with("CONSUMER.MSG.NEXT.") {
+        return false;
+    }
+    let reply = request.reply.clone().expect("a pull names its inbox");
+    client
+        .publish_with_reply(
+            format!("$JS.API.{api_suffix}"),
+            reply,
+            request.payload.clone(),
+        )
+        .await
+        .unwrap();
+    true
+}
+
 /// The subject of the message a MSG.GET reply carries, if any.
 fn returned_subject(payload: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(payload)
@@ -270,6 +295,9 @@ impl TailGate {
                     .strip_prefix(PREFIX)
                     .and_then(|rest| rest.strip_prefix('.'))
                     .unwrap();
+                if forwarded_pull(&client, suffix, &request).await {
+                    continue;
+                }
                 let read = reads.classify(suffix, &request.payload);
                 if read.misfired {
                     misses.fetch_add(1, SeqCst);

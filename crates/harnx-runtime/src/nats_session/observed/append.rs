@@ -3,7 +3,7 @@ const OBSERVER_CAS_ATTEMPTS: usize = 16;
 use crate::nats_session::{AppendedPrompt, NatsSession};
 use crate::nats_session_log::NatsSessionLog;
 use crate::nats_session_metadata::AdmissionView;
-use crate::observer_replay::{EntryKind, ReplayPlan};
+use crate::observer_replay::{advanced, log_advance_fallback, EntryKind, ReplayPlan};
 use anyhow::{Context, Result};
 use harnx_core::session::SessionLogEntry;
 
@@ -40,6 +40,27 @@ impl NatsSession {
             .capture_cut()
             .await?;
         ReplayPlan::discover(cut).await
+    }
+
+    /// [`Self::observer_plan`] through a cut captured now, read from
+    /// `previous` on where it can be advanced: only the entries after its
+    /// cut, unless the log no longer matches it.
+    pub(in crate::nats_session) async fn observer_plan_after(
+        &self,
+        previous: &ReplayPlan,
+    ) -> Result<ReplayPlan> {
+        let observer = self
+            .observer_admission
+            .as_ref()
+            .context("observer reads not enabled")?;
+        let cut = observer.lock().await.capture_cut().await?;
+        match advanced(previous, cut.clone()).await {
+            Ok(plan) => Ok(plan),
+            Err(error) => {
+                log_advance_fallback("activation recovery", &error);
+                Box::pin(ReplayPlan::discover(cut)).await
+            }
+        }
     }
 
     pub(in crate::nats_session) async fn advance_observer_plan(

@@ -69,7 +69,7 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender};
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
-mod actor_calls;
+pub(crate) mod actor_calls;
 use actor_calls::{attach_for_run, prompt};
 
 #[derive(serde::Deserialize)]

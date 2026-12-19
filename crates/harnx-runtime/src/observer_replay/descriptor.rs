@@ -154,20 +154,33 @@ impl EntryDescriptor {
             EntryKind::ToolResults { result_ids, .. } => result_ids.len(),
             _ => 0,
         };
-        let message = generated_id(seed, source, 0);
         Self {
             source,
             kind,
             timestamp: entry.timestamp(),
             worker_written: entry.fence_token().is_some_and(|fence| fence > 0)
                 || matches!(entry, SessionLogEntry::ToolResults { .. }),
-            generated: GeneratedIds {
-                runtime_note: format!("runtime-note-v1-{message}"),
-                message,
-                tool_results: (0..result_count)
-                    .map(|index| generated_id(seed, source, index + 1))
-                    .collect(),
-            },
+            generated: GeneratedIds::mint(seed, source, result_count),
+        }
+    }
+
+    /// The identities `classify` would mint under `seed`. Classification
+    /// doesn't depend on the seed, so nothing needs to be read again.
+    pub(super) fn reseed(&mut self, seed: &[u8]) {
+        let result_count = self.generated.tool_results.len();
+        self.generated = GeneratedIds::mint(seed, self.source, result_count);
+    }
+}
+
+impl GeneratedIds {
+    fn mint(seed: &[u8], source: EntrySource, result_count: usize) -> Self {
+        let message = generated_id(seed, source, 0);
+        Self {
+            runtime_note: format!("runtime-note-v1-{message}"),
+            message,
+            tool_results: (0..result_count)
+                .map(|index| generated_id(seed, source, index + 1))
+                .collect(),
         }
     }
 }

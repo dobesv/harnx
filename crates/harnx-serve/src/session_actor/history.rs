@@ -25,11 +25,12 @@ impl SessionActor {
         reply: tokio::sync::oneshot::Sender<SubscribeResult>,
         events: crate::local_events::LocalEventReceiver,
         reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+        refreshed: Refreshed,
     ) {
         match self.identity_lost {
             true => self.answer_retired_subscription(reply).await,
             false => {
-                self.answer_current_subscription(reply, events, reap_sleep)
+                self.answer_current_subscription(reply, events, reap_sleep, refreshed)
                     .await
             }
         }
@@ -49,8 +50,9 @@ impl SessionActor {
         reply: tokio::sync::oneshot::Sender<SubscribeResult>,
         events: crate::local_events::LocalEventReceiver,
         reap_sleep: &mut std::pin::Pin<&mut Sleep>,
+        refreshed: Refreshed,
     ) {
-        self.republish_pending_activation().await;
+        self.republish_pending_activation(refreshed.current).await;
         let observer_error = Box::pin(self.follow_external_work(reap_sleep))
             .await
             .err()
@@ -103,8 +105,16 @@ impl SessionActor {
     /// Subscribe. Dropping a guarded reply here gives the route a retryable
     /// failure without acquiring a subscription.
     pub(super) async fn refresh_for_request(&mut self, authorized: Option<DateTime<Utc>>) -> bool {
+        self.refresh(authorized).await.answer
+    }
+
+    pub(super) async fn refresh(&mut self, authorized: Option<DateTime<Utc>>) -> Refreshed {
+        let stale = Refreshed {
+            answer: authorized.is_none(),
+            current: false,
+        };
         if self.identity_lost {
-            return authorized.is_none();
+            return stale;
         }
         match self.load_history_snapshot(authorized).await {
             Ok(loaded) => self.apply_loaded_history(loaded),
@@ -113,13 +123,16 @@ impl SessionActor {
                 if authorized.is_none() || error.is::<ObserverIdentityLost>() {
                     self.handle_history_refresh_error(error);
                 }
-                return authorized.is_none();
+                return stale;
             }
         }
-        crate::session_access::AuthorizedIncarnation::admits(
-            authorized,
-            self.attached_incarnation(),
-        )
+        Refreshed {
+            answer: crate::session_access::AuthorizedIncarnation::admits(
+                authorized,
+                self.attached_incarnation(),
+            ),
+            current: true,
+        }
     }
 
     fn apply_loaded_history(&mut self, loaded: LoadedHistorySnapshot) {
@@ -264,15 +277,7 @@ impl SessionActor {
         authorized: Option<DateTime<Utc>>,
     ) -> anyhow::Result<LoadedHistorySnapshot> {
         self.validate_cached_history().await?;
-        let observer = Arc::new(
-            LocalObserver::load_authorized(
-                &self.actor_config.base_config,
-                &self.key,
-                None,
-                authorized,
-            )
-            .await?,
-        );
+        let observer = Arc::new(Box::pin(self.read_observer(authorized)).await?);
         self.validate_cached_history().await?;
         crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
         let state = observer.state(self.lease_acquisition_timeout()).await?;
@@ -285,12 +290,37 @@ impl SessionActor {
         })
     }
 
+    /// A warm actor reads only what was appended since its cached cut,
+    /// falling back to the whole log when its plan can't be advanced. A cut
+    /// of another incarnation fails the refresh as identity loss, as
+    /// `load_observed_history`'s checks would after a full read.
+    async fn read_observer(
+        &self,
+        authorized: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<LocalObserver> {
+        let config = &self.actor_config.base_config;
+        match &self.observer {
+            Some(previous) => LocalObserver::advance(previous, config, &self.key, authorized).await,
+            None => LocalObserver::load_authorized(config, &self.key, None, authorized).await,
+        }
+    }
+
     async fn validate_cached_history(&self) -> anyhow::Result<()> {
         match &self.observer {
             Some(previous) => previous.replay.cut().validate().await,
             None => Ok(()),
         }
     }
+}
+
+/// What refreshing the actor's observer for one request found.
+#[derive(Clone, Copy)]
+pub(super) struct Refreshed {
+    /// The request may be answered.
+    pub answer: bool,
+    /// The actor's observer was read for this request. When the read fails,
+    /// an unguarded request is still answered from the cached observer.
+    pub current: bool,
 }
 
 /// An inconclusive identity check leaves cached state that may belong to a
@@ -309,3 +339,6 @@ mod tests;
 
 #[cfg(test)]
 mod incarnation_tests;
+
+#[cfg(test)]
+mod republish_tests;

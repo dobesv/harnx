@@ -6,6 +6,7 @@
 //! and identity bytes), plus a bounded read window and the largest record/edit;
 //! this is not a constant-memory index or a replacement for worker Session replay.
 
+mod advance;
 mod controls;
 mod descriptor;
 mod projection;
@@ -14,11 +15,12 @@ pub(crate) use projection::mutation_pass;
 mod queries;
 mod reader;
 pub mod resources;
+pub use advance::{advanced, log_advance_fallback, FrontierMovedBack, RetainedEntriesChanged};
 pub use descriptor::{EntryDescriptor, EntryKind, EntrySource, GeneratedIds};
 pub use projection::{MessageGroup, ProjectedGroup, ProjectionPlan};
 pub use reader::SourceReader;
 
-use crate::nats_session_log::{ObservedLog, ObserverCursor, ObserverCut};
+use crate::nats_session_log::{ObservedLog, ObserverCursor, ObserverCut, ObserverIdentityLost};
 use anyhow::{ensure, Context, Result};
 use harnx_core::{
     session::{ContextTokens, SessionLogEntry},
@@ -29,6 +31,29 @@ use harnx_core::{
     },
 };
 use serde::Serialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SCANS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many replay scans this process has started, full or incremental.
+/// Tests take the difference across one operation to count the log passes it
+/// made; the count is process-wide, so concurrent work in the same process
+/// shows up too.
+// qual:test_helper
+#[doc(hidden)]
+pub fn replay_scan_count() -> usize {
+    SCANS.load(Ordering::Relaxed)
+}
+
+static FULL_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of [`replay_scan_count`]'s scans read the log from its start;
+/// an advance past an earlier cut isn't one.
+// qual:test_helper
+#[doc(hidden)]
+pub fn replay_full_scan_count() -> usize {
+    FULL_SCANS.load(Ordering::Relaxed)
+}
 
 /// All retained plan data, excluding the payload-free broker/cut handle.
 /// Serialization makes the resource boundary inspectable without exposing an
@@ -88,28 +113,52 @@ impl ReplayPlan {
     /// earlier scans are reused, so polling a compacted session never rereads
     /// its archive. Failed reads leave the prior plan and scan frontier untouched.
     pub async fn advance(&mut self, cut: ObserverCut) -> Result<()> {
+        self.metadata = Box::pin(self.advanced_metadata(&cut)).await?;
+        self.cut = cut;
+        Ok(())
+    }
+
+    /// This plan's metadata carried through `cut`, reading only the rows
+    /// after this plan's cut. Copies the metadata once, after the checks
+    /// that can refuse the advance without reading the log.
+    async fn advanced_metadata(&self, cut: &ObserverCut) -> Result<ReplayMetadata> {
         self.cut.validate().await?;
         let old = self.cut.identity();
         let new = cut.identity();
-        ensure!(
-            old.admits(new),
-            "Observer incarnation changed during advance"
-        );
+        ensure!(old.admits(new), ObserverIdentityLost::SessionChanged);
         ensure!(
             cut.upper_sequence() >= self.cut.upper_sequence(),
-            "Observer durable frontier moved backwards"
+            FrontierMovedBack
         );
         let mut metadata = scan_from(
-            &cut,
+            cut,
             cut.upper_sequence(),
             &self.seed,
             self.metadata.clone(),
             ObserverCursor::after_cut(&self.cut),
         )
         .await?;
-        resolve_layout(&cut, &mut metadata).await?;
-        self.cut = cut;
-        self.metadata = metadata;
+        resolve_layout(cut, &mut metadata).await?;
+        Ok(metadata)
+    }
+
+    /// Mint generated IDs from the current cut, as a full scan of it would.
+    /// `advance` keeps the first cut's IDs so a follower's stay stable; a
+    /// caller whose output must match a fresh load of the same cut reseeds.
+    /// Reads nothing.
+    pub fn reseed(&mut self) -> Result<()> {
+        let seed = id_seed(&self.cut)?;
+        if seed != self.seed {
+            for descriptor in self
+                .metadata
+                .raw
+                .iter_mut()
+                .chain(self.metadata.effective.iter_mut())
+            {
+                descriptor.reseed(&seed);
+            }
+            self.seed = seed;
+        }
         Ok(())
     }
 
@@ -144,6 +193,7 @@ impl ReplayPlan {
 }
 
 async fn scan(cut: &ObserverCut, end: u64, seed: &[u8]) -> Result<ReplayMetadata> {
+    FULL_SCANS.fetch_add(1, Ordering::Relaxed);
     let metadata = ReplayMetadata {
         raw: Vec::new(),
         effective: Vec::new(),
@@ -164,6 +214,7 @@ async fn scan_from(
     mut metadata: ReplayMetadata,
     mut cursor: ObserverCursor,
 ) -> Result<ReplayMetadata> {
+    SCANS.fetch_add(1, Ordering::Relaxed);
     let mut effective: Vec<(usize, EntryDescriptor)> = std::mem::take(&mut metadata.effective)
         .into_iter()
         .map(|descriptor| (descriptor.source.sequence() as usize, descriptor))

@@ -1,18 +1,21 @@
 use super::ObservedPrompt;
 use crate::nats_session::{requested_seq_status_metadata, NatsSession, RequestedSeqStatus};
-use crate::observer_replay::{EntryKind, ReplayPlan};
+use crate::observer_replay::{advanced, log_advance_fallback, EntryKind, ReplayPlan};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 
 impl NatsSession {
     /// Observe already-admitted work after reconnect, without appending a prompt.
     /// Subscription precedes the cut used for initial hydration and live fencing.
+    /// `previous` is the caller's plan of the session; only the entries after
+    /// its cut are read, unless it can't be advanced.
     // qual:allow(iosp) — Subscribe-before-read recovery validates prompt identity before constructing its single-use receipt.
     pub async fn observe_existing_prompt_pinned(
         &self,
-        expected: &crate::nats_session_log::ObserverCut,
+        previous: &ReplayPlan,
         sequence: u64,
     ) -> Result<Option<ObservedPrompt>> {
+        let expected = previous.cut();
         expected.validate().await?;
         anyhow::ensure!(
             expected.identity().storage_key == self.storage_key,
@@ -32,7 +35,13 @@ impl NatsSession {
             old.admits(new),
             "Observer incarnation changed during reconnect"
         );
-        let plan = Box::pin(ReplayPlan::discover(observer.cut().clone())).await?;
+        let plan = match advanced(previous, observer.cut().clone()).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                log_advance_fallback("prompt reconnect", &error);
+                Box::pin(ReplayPlan::discover(observer.cut().clone())).await?
+            }
+        };
         if requested_seq_status_metadata(plan.raw(), plan.effective(), sequence)
             == RequestedSeqStatus::Covered
         {
@@ -56,6 +65,7 @@ impl NatsSession {
             user_msg_seq: sequence,
             execution_id: None,
             initial_cut: observer.cut().clone(),
+            initial_plan: Arc::new(tokio::sync::Mutex::new(Some(plan))),
             reader: observer.durable_reader(),
             observer: Arc::new(tokio::sync::Mutex::new(Some(observer))),
         }))
@@ -140,6 +150,7 @@ impl NatsSession {
             execution_id: prompt.execution_id,
             reader,
             initial_cut,
+            initial_plan: Arc::default(),
             observer: Arc::new(tokio::sync::Mutex::new(Some(observer))),
         })
     }

@@ -6,6 +6,9 @@ and mallinfo2 remain separate measurements in measure.py.
 """
 import re
 
+READ_AHEAD_FIELDS = ('read_ahead_records', 'read_ahead_bytes', 'read_ahead_record_limit',
+                     'read_ahead_byte_limit')
+
 
 def summarize(path, required=False):
     peaks = {}
@@ -28,6 +31,13 @@ def summarize(path, required=False):
             assert values['local_retained_count'] <= 64, values
         if 'cache_records' in values:
             assert values['cache_records'] <= 1, values
+            if required:
+                # A forward-reading build logs the read-ahead beside every refetch.
+                assert all(key in values for key in READ_AHEAD_FIELDS), values
+        if 'read_ahead_bytes' in values:
+            # One pull's leftovers: never more than the pull's caps.
+            assert values['read_ahead_records'] <= values['read_ahead_record_limit'], values
+            assert values['read_ahead_bytes'] <= values['read_ahead_byte_limit'], values
         if 'window_records' in values:
             assert values['window_records'] <= values['window_record_limit'], values
             # Fixture broker's unchanged max_payload is 1 MiB. Window stops
@@ -36,5 +46,6 @@ def summarize(path, required=False):
     if required:
         assert samples, f'no observer diagnostics in {path}'
         assert 'window_records' in peaks, f'bounded read path not observed: {path}'
+        assert 'read_ahead_bytes' in peaks, f'forward read-ahead not observed: {path}'
     return {'samples': samples, 'peaks': peaks,
             'structural_assertions': 'passed' if samples else 'unavailable in pinned baseline'}

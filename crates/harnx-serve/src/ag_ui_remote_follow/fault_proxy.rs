@@ -5,6 +5,9 @@
 //! the request payload, in which case the caller gets a JetStream error. Its
 //! code, 10999, is one no session log reader retries: a cohort log's reads
 //! retry the transient 10008 for many seconds, which would hide the fault.
+//! A consumer's pull is never failed: it goes on to the broker with the
+//! puller's own reply subject, where the broker delivers the pulled
+//! messages one by one under their stored subjects.
 
 use harnx_runtime::nats_event_sink::JetstreamContext;
 use std::sync::Arc;
@@ -41,6 +44,17 @@ impl FaultProxy {
                     .strip_prefix(&prefix)
                     .unwrap()
                     .to_owned();
+                if suffix.starts_with(".CONSUMER.MSG.NEXT.") {
+                    client
+                        .publish_with_reply(
+                            format!("$JS.API{suffix}"),
+                            request.reply.unwrap(),
+                            request.payload,
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 // Decide in arrival order; only the broker round trip runs concurrently.
                 let injected = fail(suffix.trim_start_matches('.'), &request.payload);
                 tokio::spawn(async move {

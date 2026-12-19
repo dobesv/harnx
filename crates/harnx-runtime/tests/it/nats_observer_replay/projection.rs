@@ -48,7 +48,7 @@ async fn check(fixture: &Fixture, pending: bool, ignore_system: bool) -> Result<
     let mut messages = Vec::new();
     for group in plan.groups() {
         let actual = plan.read_group(*group, &mut reader).await?;
-        assert_eq!(reader.cached_record_count(), 1);
+        assert_holds_one_record(&reader);
         messages.push(without_generated_id(actual.message));
     }
     assert_eq!(
@@ -197,7 +197,7 @@ async fn nats_observer_projection_pending_queue_retains_only_references_independ
         for group in plan.groups() {
             let message = plan.read_group(*group, &mut reader).await?;
             drop(message);
-            assert_eq!(reader.cached_record_count(), 1);
+            assert_holds_one_record(&reader);
         }
         reader.clear();
         assert_eq!(reader.cached_record_count(), 0);

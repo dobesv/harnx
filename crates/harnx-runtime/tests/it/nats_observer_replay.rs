@@ -29,7 +29,7 @@ async fn assert_parity(fixture: &Fixture) -> Result<ReplayPlan> {
             descriptor.sequence(),
             reader.read_descriptor(descriptor).await?,
         ));
-        assert_eq!(reader.cached_record_count(), 1);
+        assert_holds_one_record(&reader);
     }
     assert_eq!(actual, expected);
     assert_eq!(&actual[plan.metadata().default_view_start..], view.entries);

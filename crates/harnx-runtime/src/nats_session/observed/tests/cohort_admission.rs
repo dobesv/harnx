@@ -205,7 +205,9 @@ async fn cohort_reconnect_refuses_a_cut_from_an_earlier_incarnation() {
         .admit_observed_input(&input("first"), None)
         .await
         .unwrap();
-    let cut = receipt.initial_cut().clone();
+    let cut = crate::observer_replay::ReplayPlan::discover(receipt.initial_cut().clone())
+        .await
+        .unwrap();
     let new = re_create(&session).await;
     log.append_event_async(&message("new", MessageRole::User, "new incarnation"))
         .await

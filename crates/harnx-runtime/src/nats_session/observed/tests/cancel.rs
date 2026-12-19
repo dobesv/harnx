@@ -1,11 +1,12 @@
 use super::*;
+use crate::nats_session::cohort_layout_support::forwarded_pull;
 use crate::nats_session::interrupt::InterruptOutcome;
 use crate::nats_session_log::{DurableObserver, ObserverCut};
 use crate::session_log_layout::CohortLocation;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 
@@ -13,18 +14,29 @@ use std::sync::{
 /// below the gate's tail, forwarding everything else; when asked to, it
 /// lets reads below the tail through until the tail has been read. On a stream of the
 /// session's own, the reads it gates are `STREAM.MSG.GET`s by stream
-/// sequence, which is the entry number; on a cohort log, they are gets of
-/// an entry's subject or of the next message under the session's prefix,
-/// and the get of the newest message under the prefix, which finds the
-/// tail as stream info does on the other layout, passes uncounted (see
-/// [`EntryNumbers`]). When the tail entry's read is answered, the gate
-/// appends the injection before replying, so the stop's first append
-/// deterministically loses its compare-and-set on the log's tail, on
+/// sequence, which is the entry number, and forward reads, each counted
+/// once by the sequence its consumer starts at; on a cohort log, they are
+/// gets of an entry's subject or of the next message under the session's
+/// prefix, and the get of the newest message under the prefix, which finds
+/// the tail as stream info does on the other layout, passes uncounted (see
+/// [`EntryNumbers`]). A cohort forward read gets its first entry by subject
+/// before it opens its consumer, and is counted by that get. When the tail
+/// entry's read is answered, or a forward read that will reach it is
+/// about to open, the gate appends the injection first, so the stop's first
+/// append deterministically loses its compare-and-set on the log's tail, on
 /// either layout.
 struct ReadGate {
     task: tokio::task::JoinHandle<()>,
-    reads: Arc<Mutex<Vec<u64>>>,
-    injected: Arc<AtomicBool>,
+    seen: Arc<GateRecord>,
+}
+
+/// What a [`ReadGate`] has counted and done, shared with its proxy task.
+#[derive(Default)]
+struct GateRecord {
+    reads: Mutex<Vec<u64>>,
+    injected: AtomicBool,
+    /// How many reads had been counted when the injection landed.
+    reads_before_injection: AtomicUsize,
 }
 
 impl Drop for ReadGate {
@@ -88,6 +100,27 @@ impl EntryNumbers {
         )
     }
 
+    /// The entry a forward read of the session's entries starts at, from
+    /// its `CONSUMER.CREATE` request, and whether the read is still to be
+    /// counted. On a stream of the session's own the consumer starts at the
+    /// entry number. A cohort consumer starts at a shared stream's sequence;
+    /// its read got its first entry, `last_entry`, by subject just before,
+    /// which counted it.
+    fn consumer_start(
+        &self,
+        query: &serde_json::Value,
+        last_entry: Option<u64>,
+    ) -> Option<(u64, bool)> {
+        let config = &query["config"];
+        match &self.0 {
+            None => config["opt_start_seq"].as_u64().map(|start| (start, true)),
+            Some(location) => {
+                let filter = config["filter_subject"].as_str()?;
+                (filter == location.entries_filter()).then_some((last_entry?, false))
+            }
+        }
+    }
+
     /// The entry a `STREAM.MSG.GET` answer holds, if it holds one.
     fn answered(&self, payload: &[u8]) -> Option<u64> {
         let body: serde_json::Value = serde_json::from_slice(payload).ok()?;
@@ -116,8 +149,9 @@ struct GateState {
     tail: u64,
     injection: Vec<SessionLogEntry>,
     initial: bool,
-    reads: Arc<Mutex<Vec<u64>>>,
-    injected: Arc<AtomicBool>,
+    seen: Arc<GateRecord>,
+    /// The entry the last answered get returned.
+    last_entry: Option<u64>,
 }
 
 impl GateState {
@@ -129,6 +163,12 @@ impl GateState {
                 .unwrap()
                 .payload
         };
+        if suffix.starts_with("CONSUMER.CREATE.") {
+            if let Some(refusal) = self.open_consumer(&request).await {
+                return refusal;
+            }
+            return forward(request).await;
+        }
         if !suffix.starts_with("STREAM.MSG.GET.") {
             return forward(request).await;
         }
@@ -136,7 +176,7 @@ impl GateState {
         let number = match self.numbers.read(&query) {
             RawRead::Tail => return forward(request).await,
             RawRead::Entry(number) if self.refused(number) => {
-                self.reads.lock().unwrap().push(number);
+                self.seen.reads.lock().unwrap().push(number);
                 return self.numbers.refusal_payload();
             }
             RawRead::Entry(number) => Some(number),
@@ -146,17 +186,48 @@ impl GateState {
         let Some(number) = number.or_else(|| self.numbers.answered(&payload)) else {
             return payload;
         };
-        self.reads.lock().unwrap().push(number);
+        self.seen.reads.lock().unwrap().push(number);
         if self.refused(number) {
             return self.numbers.refusal_payload();
         }
-        if number == self.tail && !self.injected.swap(true, Ordering::SeqCst) {
-            for entry in &self.injection {
-                self.log.append_event_async(entry).await.unwrap();
-            }
-            self.initial = false;
+        self.last_entry = Some(number);
+        if number == self.tail {
+            self.inject().await;
         }
         payload
+    }
+
+    /// Count a forward read that is about to open its consumer, refuse it
+    /// as a get of its first entry would be, and make the injection first
+    /// when the read will reach the tail. `Some` is the refusal.
+    async fn open_consumer(&mut self, request: &[u8]) -> Option<Bytes> {
+        let query: serde_json::Value = serde_json::from_slice(request).unwrap();
+        let (start, uncounted) = self.numbers.consumer_start(&query, self.last_entry)?;
+        if uncounted {
+            self.seen.reads.lock().unwrap().push(start);
+            if self.refused(start) {
+                return Some(self.numbers.refusal_payload());
+            }
+        }
+        if start <= self.tail {
+            self.inject().await;
+        }
+        None
+    }
+
+    /// Append the injection, once.
+    async fn inject(&mut self) {
+        if self.seen.injected.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let counted = self.seen.reads.lock().unwrap().len();
+        self.seen
+            .reads_before_injection
+            .store(counted, Ordering::SeqCst);
+        for entry in &self.injection {
+            self.log.append_event_async(entry).await.unwrap();
+        }
+        self.initial = false;
     }
 
     fn refused(&self, number: u64) -> bool {
@@ -175,16 +246,15 @@ impl ReadGate {
         let client = session.client.clone();
         let mut requests = client.subscribe("CANCEL_TEST.>").await.unwrap();
         client.flush().await.unwrap();
-        let reads = Arc::new(Mutex::new(Vec::new()));
-        let injected = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(GateRecord::default());
         let mut state = GateState {
             numbers: EntryNumbers::of(session).await,
             log,
             tail,
             injection,
             initial: allow_initial_prefix,
-            reads: reads.clone(),
-            injected: injected.clone(),
+            seen: seen.clone(),
+            last_entry: None,
         };
         let task = tokio::spawn(async move {
             while let Some(request) = requests.next().await {
@@ -193,6 +263,9 @@ impl ReadGate {
                     .as_str()
                     .strip_prefix("CANCEL_TEST.")
                     .unwrap();
+                if forwarded_pull(&client, suffix, &request).await {
+                    continue;
+                }
                 let payload = state.answer(&client, suffix, request.payload).await;
                 client
                     .publish(request.reply.unwrap(), payload)
@@ -202,15 +275,21 @@ impl ReadGate {
         });
         session.jetstream =
             async_nats::jetstream::with_prefix(session.client.clone(), "CANCEL_TEST");
-        Self {
-            task,
-            reads,
-            injected,
-        }
+        Self { task, seen }
     }
 
     fn sequences(&self) -> Vec<u64> {
-        self.reads.lock().unwrap().clone()
+        self.seen.reads.lock().unwrap().clone()
+    }
+
+    /// The reads counted after the injection landed.
+    fn sequences_after_injection(&self) -> Vec<u64> {
+        assert!(
+            self.seen.injected.load(Ordering::SeqCst),
+            "the injection landed"
+        );
+        let reads = self.sequences();
+        reads[self.seen.reads_before_injection.load(Ordering::SeqCst)..].to_vec()
     }
 }
 
@@ -357,7 +436,7 @@ async fn observed_session_cancel_conflict_reads_only_newer_suffix_and_reuses_id(
         result.unwrap(),
         InterruptOutcome::Accepted { cancel_seq: 2_002 }
     );
-    assert!(gate.injected.load(Ordering::SeqCst));
+    assert!(gate.seen.injected.load(Ordering::SeqCst));
     assert_eq!(gate.sequences(), vec![2_000, 2_001]);
     let mut ids = Vec::new();
     for _ in 0..3 {
@@ -406,7 +485,11 @@ async fn observed_session_cancel_conflict_terminal_with_nonuser_suffix_is_idle()
     )
     .await;
     assert_eq!(result.unwrap(), InterruptOutcome::Idle);
-    assert_eq!(gate.sequences(), vec![2_000, 2_001, 2_002]);
+    assert_eq!(
+        gate.sequences(),
+        vec![2_000, 2_001],
+        "the tail, then one forward read of the suffix"
+    );
     assert_eq!(log.last_entry_async().await.unwrap().unwrap().0, 2_002);
 }
 
@@ -433,10 +516,9 @@ async fn observed_prompt_cancel_uncompacted_conflict_advances_suffix_and_recogni
         result.unwrap(),
         InterruptOutcome::Accepted { cancel_seq: 65 }
     );
-    let reads = gate.sequences();
-    let first_tail = reads.iter().position(|seq| *seq == 64).unwrap();
+    let reads = gate.sequences_after_injection();
     assert!(
-        reads[first_tail + 1..].iter().all(|seq| *seq > 64),
+        reads.iter().all(|seq| *seq > 64),
         "old prefix refetched after CAS: {reads:?}"
     );
     assert_eq!(log.last_entry_async().await.unwrap().unwrap().0, 65);
@@ -464,7 +546,11 @@ async fn observed_session_cancel_conflict_folds_terminal_across_bounded_windows(
         result.unwrap(),
         InterruptOutcome::AlreadyInterrupted { cancel_seq: 2_001 }
     );
-    assert_eq!(gate.sequences(), (2_000..=3_002).collect::<Vec<_>>());
+    assert_eq!(
+        gate.sequences(),
+        vec![2_000, 2_001, 3_001],
+        "the tail, then the suffix in two bounded pages"
+    );
     assert_eq!(log.last_entry_async().await.unwrap().unwrap().0, 3_002);
 }
 
@@ -514,16 +600,18 @@ async fn cohort_session_stop_conflict_reads_nothing_below_the_tail_across_bounde
     folded.dedup();
     assert_eq!(
         folded,
-        (2_000..=3_002).collect::<Vec<_>>(),
-        "every suffix entry, in order"
+        [2_000, 2_001, 3_001, 3_002],
+        "the tail, then the suffix in two bounded pages"
     );
-    // Past the starting tail, each suffix entry is read once by the conflict
-    // windows, plus one read the cohort append makes before it gives up on
-    // its fence: entry 2,001, to tell a write of its own whose acknowledgement
-    // was lost from another writer's. One more is allowed as slack, so the
-    // bound states the cost without pinning the append's exact requests.
+    // Past the starting tail, the first conflict page gets its first entry by
+    // subject and reads the rest from a consumer; the second, two entries
+    // long, reads each by number. The cohort append reads entry 2,001 before
+    // it gives up on its fence, to tell a write of its own whose
+    // acknowledgement was lost from another writer's. One more is allowed as
+    // slack, so the bound states the cost without pinning the append's exact
+    // requests.
     assert!(
-        reads.len() - 1 <= suffix_len + 2,
+        reads.len() - 1 <= 4,
         "{} entry reads for a {suffix_len}-entry suffix",
         reads.len() - 1
     );

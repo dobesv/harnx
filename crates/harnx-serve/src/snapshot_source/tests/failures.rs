@@ -13,6 +13,10 @@ async fn mid_array_source_loss_aborts_body_without_snapshot_or_success_terminal(
     ];
     let mut fixture = Fixture::legacy(&entries).await?;
     let source = fixture.source(false).await?;
+    // Lost after discovery, before the body reads it. A loss after the body
+    // has started can go unseen: the reader reads ahead, and an entry it
+    // already holds is still the cut's.
+    fixture.delete(2).await?;
     let output = source.stream(
         SnapshotFeatures::WITH_HISTORY_REASONING,
         Some(Arc::new(std::sync::Mutex::new(
@@ -46,7 +50,6 @@ async fn mid_array_source_loss_aborts_body_without_snapshot_or_success_terminal(
                 .unwrap(),
         );
     }
-    fixture.delete(2).await?;
     let mut failed = false;
     while let Some(frame) = response.body_mut().frame().await {
         match frame {

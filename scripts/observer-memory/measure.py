@@ -113,15 +113,36 @@ class Seed:
 
     async def prepare(self, sid):
         self.key = hashlib.sha256(encode(['allowed', sid])).hexdigest()
-        self.stream = 'SESSION_' + hashlib.sha256(self.key.encode()).hexdigest()
-        self.subject = f'sessions.{self.key}.log'
+        # Current servers create the session record, naming its cohort log location,
+        # when the session is created: seed into exactly that stream and subject
+        # prefix. A record without that extension, or no record, is a legacy session
+        # (the pinned #3251 baseline): its log is the session's own stream.
+        record = await self.nats.rpc('$JS.API.STREAM.MSG.GET.KV_harnx_sessions', encode(
+            {'last_by_subj': f'$KV.harnx_sessions.sessions/{self.key}/meta'}))
+        loc = None
+        if 'message' in record:
+            meta = json.loads(base64.b64decode(record['message']['data']))
+            loc = (meta.get('extensions') or {}).get('dev.harnx.session_log')
+        if loc:
+            self.stream, self.prefix, self.incarnation = loc['stream'], loc['prefix'], loc['incarnation']
+            self.subject = None
+            subjects = ['.'.join(self.prefix.split('.')[:3]) + '.*.*.*']
+            # The positive control reads entry 1 by subject, as the observer does.
+            self.control = {'last_by_subj': f'{self.prefix}.1'}
+        else:
+            self.stream = 'SESSION_' + hashlib.sha256(self.key.encode()).hexdigest()
+            self.subject = f'sessions.{self.key}.log'
+            self.prefix = self.incarnation = None
+            subjects = [self.subject]
+            self.control = {'seq': 1}
         self.advisory = f'sessions.{self.key}.events'
         self.read_invalidation = f'harnx.session.{self.key}.read.invalidated'
         self.raw_get = f'$JS.API.STREAM.MSG.GET.{self.stream}'
-        await self.nats.rpc(f'$JS.API.STREAM.CREATE.{self.stream}', encode({
-            'name': self.stream, 'subjects': [self.subject], 'storage': 'file',
-            'retention': 'limits', 'num_replicas': 1, 'duplicate_window': 120_000_000_000,
-        }))
+        config = {'name': self.stream, 'subjects': subjects, 'storage': 'file',
+                  'retention': 'limits', 'num_replicas': 1, 'duplicate_window': 120_000_000_000}
+        if self.prefix:
+            config['deny_delete'] = True
+        await self.nats.rpc(f'$JS.API.STREAM.CREATE.{self.stream}', encode(config))
         for t in range(self.turns):
             tag = f'{t:05d}'
             prompt = await self.message('user', f'user-{tag}', f'prompt-{tag}')
@@ -131,7 +152,10 @@ class Seed:
             await self.append({'type': 'tool_results', 'results': [{'name': 'bench_echo',
                                'id': f'call-{tag}', 'output': self.payload('tool', t)}]})
             await self.message('assistant', f'assistant-{tag}', self.payload('reply', t), fence_token=1)
-            await self.append({'type': 'turn_end', 'through_seq': prompt, 'fence_token': 1})
+            # Real turn ends carry the turn's token usage; the usage controls read each one.
+            await self.append({'type': 'turn_end', 'through_seq': prompt, 'fence_token': 1,
+                               'usage': {'input_tokens': 1000 + t, 'output_tokens': 100,
+                                         'cached_tokens': 500}})
         # Valid single-row edit of first assistant response. Valid rewind of a later
         # test-only assistant record; target precedes that record, remains in effective log.
         replacement = self.row('assistant', 'edit-replacement', 'edit-replacement-' + self.payload('edit', 0), fence_token=1)
@@ -157,10 +181,16 @@ class Seed:
     async def append(self, row):
         # JSON flow syntax is valid YAML; the production reader uses serde_yaml.
         wire = encode(row)
-        ack = await self.nats.rpc(self.subject, wire, {'Nats-Expected-Last-Sequence': self.seq,
-                                                      'Nats-Msg-Id': f'seed-{self.seq+1}'})
-        self.seq += 1
-        check(ack['stream'] == self.stream and ack['seq'] == self.seq, ack)
+        n = self.seq + 1
+        if self.prefix:
+            ack = await self.nats.rpc(f'{self.prefix}.{n}', wire,
+                                      {'Nats-Msg-Id': f'{self.key}:{self.incarnation}:seed-{n}'})
+            check(ack['stream'] == self.stream, ack)
+        else:
+            ack = await self.nats.rpc(self.subject, wire, {'Nats-Expected-Last-Sequence': self.seq,
+                                                          'Nats-Msg-Id': f'seed-{n}'})
+            check(ack['stream'] == self.stream and ack['seq'] == n, ack)
+        self.seq = n
         self.digest.update(wire + b'\n')
         self.bytes += len(wire)
         return self.seq
@@ -471,6 +501,88 @@ def build_config(root, cluster_port, mock_port):
                 NO_PROXY='127.0.0.1,localhost', no_proxy='127.0.0.1,localhost')
 
 
+def classify(subject, query, log_get):
+    """Name one captured JetStream API request. `log_get` is the session log's GET subject."""
+    if subject.startswith('$JS.API.STREAM.MSG.GET.'):
+        if subject.endswith('.KV_harnx_sessions'):
+            return 'kv_meta_get'
+        if subject == log_get:
+            if 'next_by_subj' in query:
+                return 'log_walk'
+            # A cohort session's newest entry, read once per attach to bound its cut.
+            if query.get('last_by_subj', '').endswith('.*'):
+                return 'log_tail'
+            if 'last_by_subj' in query or 'seq' in query:
+                return 'log_point'
+        if subject.startswith('$JS.API.STREAM.MSG.GET.KV_'):
+            return 'kv_other_get'
+    elif subject.startswith('$JS.API.CONSUMER.CREATE.'):
+        return 'consumer_create'
+    elif subject.startswith('$JS.API.CONSUMER.MSG.NEXT.'):
+        return 'consumer_next'
+    return 'other'
+
+
+async def latency_proxy(target_port, one_way_s):
+    """TCP proxy that delays each chunk by one_way_s in each direction, preserving order."""
+
+    async def pump(reader, writer):
+        # Bounded, so a slow destination holds the source back as a direct
+        # connection would.
+        q = A.Queue(maxsize=64)
+
+        async def sender():
+            try:
+                while True:
+                    due, data = await q.get()
+                    if data is None:
+                        return
+                    delay = (due - now()) / 1e9
+                    if delay > 0:
+                        await A.sleep(delay)
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        t = A.create_task(sender())
+        try:
+            while not t.done() and (data := await reader.read(65536)):
+                put = A.ensure_future(q.put((now() + int(one_way_s * 1e9), data)))
+                await A.wait({put, t}, return_when=A.FIRST_COMPLETED)
+                if not put.done():
+                    put.cancel()
+                    break
+        finally:
+            if not t.done():
+                try:
+                    q.put_nowait((now(), None))
+                except A.QueueFull:
+                    t.cancel()
+            with contextlib.suppress(A.CancelledError):
+                await t
+
+    async def handle(cr, cw):
+        try:
+            sr, sw = await A.open_connection('127.0.0.1', target_port)
+        except OSError:
+            cw.close()
+            return
+        pumps = [A.create_task(pump(cr, sw)), A.create_task(pump(sr, cw))]
+        try:
+            # Either direction ending or failing ends the connection.
+            await A.wait(pumps, return_when=A.FIRST_COMPLETED)
+        finally:
+            for w in (sw, cw):
+                w.close()
+            for p in pumps:
+                p.cancel()
+            await A.gather(*pumps, return_exceptions=True)
+
+    server = await A.start_server(handle, '127.0.0.1', 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
 async def scenario(args):
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -495,11 +607,19 @@ async def scenario(args):
 
     async def reads_phase(name, start, end):
         await tap.flush()
-        captured = [(t, seq) for t, seq in requests if start <= t <= end]
+        captured = [(t, q) for t, q in requests if start <= t <= end]
+        by_type = {}
+        for _, q in captured:
+            by_type[q['_class']] = by_type.get(q['_class'], 0) + 1
+        walk_and_point = by_type.get('log_walk', 0) + by_type.get('log_point', 0)
+        log_gets = [q for _, q in captured if q['_subject'] == seed.raw_get]
         p = {'name': name, 'start_ns': start, 'end_ns': end, 'ms': (end-start)/1e6,
-             'raw_get_requests': len(captured), 'raw_get_explicit_seq': sum(q.get('seq') is not None for _, q in captured),
-             'raw_get_unique_seqs': len({q['seq'] for _, q in captured if q.get('seq') is not None}),
-             'first_to_last_raw_get_ms': (captured[-1][0]-captured[0][0])/1e6 if captured else None}
+             'api_requests': len(captured), 'by_type': by_type,
+             'raw_get_requests': walk_and_point, 'raw_get_explicit_seq': sum(q.get('seq') is not None for q in log_gets),
+             'raw_get_unique_seqs': len({q['seq'] for q in log_gets if q.get('seq') is not None}),
+             'first_to_last_raw_get_ms': (lambda g: (g[-1][0]-g[0][0])/1e6 if g else None)(
+                 [(t, q) for t, q in captured if q['_class'] in ('log_walk', 'log_point')]),
+             'first_to_last_api_request_ms': (captured[-1][0]-captured[0][0])/1e6 if captured else None}
         p.update(sampler.stats(start, end))
         phases.append(p)
         return p
@@ -567,6 +687,21 @@ async def scenario(args):
                 check(not c.task.done() and not c.has('RUN_FINISHED') and not c.has('RUN_ERROR'), c.records)
                 if args.mode == 'wake':
                     check(c.updated == [attached_seq], c.updated)
+        if args.mode == 'idle':
+            # An idle attach's output ends with RUN_FINISHED; the controls replayed
+            # after the snapshot count toward the attach even when they finish after
+            # the phase above ends.
+            finished = max(next(x['ns'] for x in c.records if x['tag'] == 'RUN_FINISHED') for c in batch)
+            output = [q for t, q in requests if begin <= t <= finished + 100_000_000]
+            p['initial_output_api_requests'] = len(output)
+            p['initial_output_by_type'] = {}
+            for q in output:
+                p['initial_output_by_type'][q['_class']] = p['initial_output_by_type'].get(q['_class'], 0) + 1
+        if args.max_api_requests and label == 'attach':
+            counted = p.get('initial_output_api_requests', p['api_requests'])
+            check(counted <= args.max_api_requests,
+                  f"attach issued {counted} API requests, ceiling {args.max_api_requests}: "
+                  f"{p.get('initial_output_by_type', p['by_type'])}")
         p = await reads_phase(label+'-retained', r0, r1)
         p['sse_connections_alive'] = sum(not c.task.done() for c in batch)
         return batch
@@ -588,6 +723,7 @@ async def scenario(args):
         await reads_phase(label+'-post-reap', begin, now())
 
     try:
+        proxy = None
         proc = start('nats', [str(args.nats), '-js', '-a', '127.0.0.1', '-p', '-1', '-sd', str(root/'store'),
                               '--ports_file_dir', str(root/'ports')], {'PATH': os.getenv('PATH', '/usr/bin:/bin')})
         nats_pid = proc.pid
@@ -600,7 +736,22 @@ async def scenario(args):
         mock = Mock()
         mock_server = await A.start_server(mock.handler, '127.0.0.1', 0)
         mock_port = mock_server.sockets[0].getsockname()[1]
-        env = build_config(root, cluster_port, mock_port)
+        server_port = cluster_port
+        if args.one_way_delay_ms > 0:
+            proxy, server_port = await latency_proxy(cluster_port, args.one_way_delay_ms / 1000)
+            proxy_client = await Nats.connect(server_port, 'rtt')
+            try:
+                rtts = []
+                for _ in range(5):
+                    t0 = now()
+                    await proxy_client.rpc('$JS.API.INFO', b'')
+                    rtts.append((now() - t0) / 1e6)
+                summary['proxy_rtt_ms'] = statistics.median(rtts)
+            finally:
+                # Left open, it would keep the proxy's connection, and its
+                # wait_closed() at cleanup, waiting.
+                await proxy_client.close()
+        env = build_config(root, server_port, mock_port)
         if args.refresh == 'worker-compact':
             check(args.mode == 'local', 'worker-compact requires local mode')
             (root/'config/agents/allowed.md').write_text(
@@ -626,16 +777,23 @@ async def scenario(args):
                        seed_rows=seed.seq, seed_payload_bytes=seed.bytes, path=path)
 
         def observed(subject, body):
-            check(subject == seed.raw_get, subject)
-            requests.append((now(), json.loads(body)))
+            try:
+                query = json.loads(body) if body else {}
+            except ValueError:
+                query = {}
+            if not isinstance(query, dict):
+                query = {}
+            query['_class'] = classify(subject, query, seed.raw_get)
+            query['_subject'] = subject
+            requests.append((now(), query))
 
         tap = await Nats.connect(cluster_port, 'tap', observed)
         nt.append(tap)
-        await tap.sub(seed.raw_get)
-        result = await nats.rpc(seed.raw_get, encode({'seq': 1}))
+        await tap.sub('$JS.API.>')
+        result = await nats.rpc(seed.raw_get, encode(seed.control))
         check(result['message']['seq'] == 1, 'positive control GET failed')
         await tap.flush()
-        check(len(requests) == 1 and requests[0][1].get('seq') == 1, f'positive control tap failed: {requests}')
+        check(len(requests) == 1 and requests[0][1]['_class'] == 'log_point', f'positive control tap failed: {requests}')
         requests.clear()
         summary['positive_control_reads'] = 1
         sampler = Sample(root, proc.pid, port, clients)
@@ -769,18 +927,29 @@ async def scenario(args):
             await tap.flush()
             check(len(seqs) == 1, ('durable compaction marker', seqs))
             summary['worker_durable_compaction_seq'] = seqs[0]
-            summary['postmeasurement_audit_raw_gets'] = len(requests)-audit_start
+            summary['postmeasurement_audit_raw_gets'] = sum(
+                q['_subject'] == seed.raw_get and q.get('seq') is not None for _, q in requests[audit_start:])
         for c in all_clients:
             c.validate_snapshots()
         from resources import summarize
         summary['observer_resources'] = summarize(root/'http.log', args.require_resources and args.mode != 'wake')
         if args.require_resources and args.mode == 'wake':
+            # The tail lookup bounding each attach's cut is allowed; reading
+            # entries, by number or through a consumer on the log, is not.
+            log_consumer = (f'$JS.API.CONSUMER.CREATE.{seed.stream}', f'$JS.API.CONSUMER.MSG.NEXT.{seed.stream}.')
             check(all(p['raw_get_requests'] == 0 for p in phases),
                   'wake observer fetched transcript payloads')
+            check(not any(q['_subject'].startswith(log_consumer) for _, q in requests),
+                  'wake observer read the log through a consumer')
+            tails = {p['name']: p['by_type'].get('log_tail', 0) for p in phases}
+            check(all(n == 0 or name in ('attach', 'reconnect') for name, n in tails.items()),
+                  f'wake observer read the log tail outside an attach: {tails}')
         summary['status'] = 'passed'
     finally:
         if sampler:
             await sampler.close()
+        if proxy:
+            proxy.close()
         if mock_server:
             mock.release.set()
             mock.compaction_release.set()
@@ -795,6 +964,9 @@ async def scenario(args):
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 await A.to_thread(child.wait)
+        if proxy:
+            with contextlib.suppress(Exception):
+                await A.wait_for(proxy.wait_closed(), 5)
         # Persist evidence on both pass and failure.
         summary['sse'] = [c.records for c in all_clients]
         (root/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
@@ -831,13 +1003,17 @@ def main():
     ap.add_argument('--reconnect', action='store_true')
     ap.add_argument('--refresh', choices=['none', 'compact', 'complete', 'worker-compact'], default='none')
     ap.add_argument('--keep-store', action='store_true')
+    ap.add_argument('--one-way-delay-ms', type=float, default=0.0,
+                    help="delay each direction of the server's and worker's NATS connections by this many ms")
+    ap.add_argument('--max-api-requests', type=int, default=0,
+                    help='fail when the attach phase issues more JetStream API requests (0 = off)')
     args = ap.parse_args()
     check(args.turns >= 1 and 1 <= args.width <= 300000 and args.clients >= 1, 'invalid fixture sizes')
     for name in ('server', 'worker', 'nats', 'heap'):
         setattr(args, name, getattr(args, name).resolve())
     result = A.run(scenario(args))
     for phase in result['phases']:
-        print('{name:25} {ms:8.1f} ms reads={raw_get_requests:5} rss_peak={rss_peak_bytes:12} '
+        print('{name:25} {ms:8.1f} ms api={api_requests:5} {by_type} reads={raw_get_requests:5} rss_peak={rss_peak_bytes:12} '
               'rss_med={rss_median_bytes:12} heap_peak={heap_peak_bytes:12} heap_med={heap_median_bytes:12}'.format(**phase))
     print(args.out / 'summary.json')
 

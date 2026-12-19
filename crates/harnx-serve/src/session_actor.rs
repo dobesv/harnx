@@ -585,12 +585,14 @@ impl SessionActor {
         // Subscribe before discovery. Mapped advisories retain their sequence
         // stamp so each writer can fence them against its delivered cut.
         let events = self.broadcast_tx.subscribe();
-        if !self.refresh_for_request(authorized).await {
+        let refreshed = self.refresh(authorized).await;
+        if !refreshed.answer {
             return;
         }
         self.subscribers += 1;
         self.cancel_reap(reap_sleep);
-        self.reply_to_subscription(reply, events, reap_sleep).await;
+        self.reply_to_subscription(reply, events, reap_sleep, refreshed)
+            .await;
     }
 
     async fn answer_guarded(
@@ -841,17 +843,19 @@ impl SessionActor {
             return Ok(());
         };
         let Some(receipt) = session
-            .observe_existing_prompt_pinned(previous.replay.cut(), prompt_seq)
+            .observe_existing_prompt_pinned(&previous.replay, prompt_seq)
             .await?
         else {
             self.refresh_history_snapshot().await;
             return Ok(());
         };
-        // Hydrate exactly the subscriber cut, not an earlier actor discovery.
-        let read = LocalObserver::load(
+        // Hydrate exactly the subscriber cut, not an earlier actor discovery,
+        // reading only what was appended after the actor's refreshed cut.
+        let read = LocalObserver::load_cut(
+            Some(previous),
             &self.actor_config.base_config,
             &self.key,
-            Some(receipt.initial_cut().upper_sequence()),
+            receipt.initial_cut().clone(),
         )
         .await?;
         receipt.initial_cut().validate().await?;

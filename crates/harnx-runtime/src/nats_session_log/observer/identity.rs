@@ -71,6 +71,23 @@ impl ObservedLog {
         )
     }
 
+    /// The cohort location this pins, `None` for a legacy stream.
+    pub(super) fn cohort_location(&self) -> Option<CohortLocation> {
+        match self {
+            Self::Cohort {
+                stream,
+                prefix,
+                incarnation,
+            } => Some(CohortLocation {
+                stream: stream.clone(),
+                prefix: prefix.clone(),
+                incarnation: incarnation.clone(),
+                closed: false,
+            }),
+            Self::Legacy { .. } => None,
+        }
+    }
+
     /// Stable text naming this generation, for derived identifiers. A legacy
     /// stream keeps the creation time's own text.
     pub fn seed(&self) -> String {

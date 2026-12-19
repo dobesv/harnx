@@ -1,8 +1,10 @@
 //! Payload-free, incarnation-pinned cuts for read-only observers.
 //!
-//! A stream handle addresses a name, not a generation. Every bounded read is
-//! staged between fresh metadata and broker identity checks before returning
-//! any payload. Dropping a read future cancels it; no producer task is spawned.
+//! A stream handle addresses a name, not a generation. Metadata checks bracket
+//! a cut's capture and each page of up to 1,000 entries, not each record; a
+//! session deleted and recreated mid-read may fail that read or show stale
+//! content, but appends stay fenced. Dropping a read future cancels it; no
+//! producer task is spawned.
 //!
 //! The session's metadata record says which layout its log uses. A legacy
 //! cut is bounded by its own `SESSION_<hash>` stream's sequences and pinned to
@@ -21,12 +23,14 @@
 //! how far that holds for each layout.
 
 mod cohort_log;
+mod forward;
 mod identity;
 mod legacy;
 mod pinned_append;
 #[cfg(test)]
 mod pinned_append_tests;
 
+pub use forward::{ForwardEntry, ForwardRead, FORWARD_BATCH_BYTES, FORWARD_BATCH_MESSAGES};
 pub use identity::{ObservedLog, ObserverIdentity, ObserverIdentityLost};
 
 use super::{LogWindow, NatsSessionLog};
@@ -35,7 +39,16 @@ use crate::session_log_layout::CohortLocation;
 use anyhow::{ensure, Result};
 use async_nats::jetstream::stream::Stream;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use harnx_core::session::SessionLogEntry;
+
+/// A cohort window of this many entries or fewer is read by number. Each
+/// costs one request; a consumer costs four (the first entry's lookup,
+/// creation, a pull and deletion), so live follow and interrupt polls,
+/// which mostly find one or two new entries, don't open one per poll. A
+/// legacy window always uses a consumer: a legacy point read costs two
+/// requests and fails on a hole.
+const WINDOW_BY_NUMBER: u64 = 3;
 
 /// Captures successive cuts without ever rebinding a known stream generation.
 /// An initially absent stream can be adopted only by a later, revalidated cut
@@ -58,6 +71,8 @@ pub struct ObserverCut {
 struct ObserverBounds {
     upper_sequence: u64,
     retained_tail: u64,
+    /// How many entries the log held through `upper_sequence` at capture.
+    retained_entries: u64,
 }
 
 /// Discovery progress, not delivery authority. Polling must never advance the
@@ -215,6 +230,14 @@ impl ObserverCut {
         self.bounds.retained_tail
     }
 
+    /// How many entries the log held through [`Self::upper_sequence`] when
+    /// this cut was captured. A cohort log holds every number through it; a
+    /// legacy stream fewer when records were deleted. A plan of this cut
+    /// with more entries holds some that are gone.
+    pub fn retained_entries(&self) -> u64 {
+        self.bounds.retained_entries
+    }
+
     pub async fn validate(&self) -> Result<()> {
         self.observer.validate().await
     }
@@ -228,58 +251,80 @@ impl ObserverCut {
             .await
     }
 
-    /// One bounded page through immutable H. In a legacy stream, confirmed
-    /// holes in the stream sequence advance scanned_through. A cohort log
-    /// numbers its entries without gaps, so a missing entry number fails the
-    /// page with [`ObserverIdentityLost`] instead, after a record recheck.
+    /// One bounded page through immutable H, read forward from one
+    /// consumer between two identity checks. In a legacy stream, holes in
+    /// the stream sequence advance scanned_through. A cohort log numbers its
+    /// entries without gaps, so a missing entry number fails the page with
+    /// [`ObserverIdentityLost`] instead, after a record recheck.
     /// Transport/decode/identity failures expose no partial page.
     pub async fn read_window(&self, after_sequence: u64) -> Result<LogWindow> {
-        let current = self.observer.validated_log().await?;
+        self.observer.validate().await?;
         let window = if after_sequence >= self.bounds.upper_sequence {
             LogWindow::default()
         } else {
-            match current {
-                CurrentLog::Legacy(Some(stream)) => {
-                    self.observer
-                        .log
-                        .scan_window(
-                            &stream,
-                            super::window::ScanRange {
-                                start: after_sequence.saturating_add(1),
-                                end: self.bounds.upper_sequence,
-                            },
-                        )
-                        .await?
-                }
-                // A nonempty legacy cut always has a pinned stream, whose
-                // absence failed validated_log above. Initially absent cuts
-                // have H = 0.
-                CurrentLog::Legacy(None) => LogWindow::default(),
-                CurrentLog::Cohort(location) => {
-                    Box::pin(self.read_cohort_window(&location, after_sequence)).await?
-                }
-            }
+            self.forward_window(after_sequence).await?
         };
         self.observer.validate().await?;
         log::debug!(target: "harnx_observer_resources", "observer_resource window_records={} window_raw_bytes={} window_record_limit={} window_byte_limit={}", window.entries.len(), window.scanned_bytes(), super::window::SCAN_RECORD_LIMIT, super::window::SCAN_BYTE_LIMIT);
         Ok(window)
     }
 
+    /// The entries after `after` until either cap stops the page or the read
+    /// passes H. A page stopped by a cap drops its read, whose consumer is
+    /// then deleted in the background. Type-erased: auto-trait checks through
+    /// the consumer's concrete future overflow rustc's recursion limit in
+    /// crates that call this one.
+    fn forward_window(&self, after: u64) -> BoxFuture<'_, Result<LogWindow>> {
+        Box::pin(async move {
+            let end = self.bounds.upper_sequence;
+            let location = self
+                .identity()
+                .log
+                .as_ref()
+                .and_then(ObservedLog::cohort_location);
+            if let Some(location) = location.filter(|_| end - after <= WINDOW_BY_NUMBER) {
+                return self.cohort_window_by_number(&location, after, end).await;
+            }
+            let mut read = self.read_forward(after).await?;
+            let mut window = LogWindow::default();
+            while let Some(next) = read.next().await? {
+                if window.take_entry(next.number, next.payload_bytes, next.entry, end) {
+                    break;
+                }
+            }
+            window.scanned_through = Some(read.scanned_through());
+            Ok(window)
+        })
+    }
+
     /// Refetch a descriptor target. Unlike discovery, a missing referenced row
     /// invalidates the cut; callers must not silently omit it from projection.
     pub async fn read_entry(&self, sequence: u64) -> Result<SessionLogEntry> {
+        self.observer.validate().await?;
+        let entry = self.read_pinned_entry(sequence).await?;
+        self.observer.validate().await?;
+        Ok(entry)
+    }
+
+    /// One entry by number from the pinned log, with no metadata-record read.
+    /// It checks only what the log itself shows: a cohort entry's
+    /// incarnation, or a legacy stream's creation time. A session deleted
+    /// and created again may therefore answer from the log this cut pinned;
+    /// [`Self::read_entry`] adds the record checks around it.
+    pub async fn read_pinned_entry(&self, sequence: u64) -> Result<SessionLogEntry> {
         ensure!(
             sequence > 0 && sequence <= self.bounds.upper_sequence,
             "Entry outside observer cut"
         );
-        let entry = match self.observer.validated_log().await? {
-            CurrentLog::Legacy(stream) => self.read_legacy_entry(stream, sequence).await?,
-            CurrentLog::Cohort(location) => {
-                Box::pin(self.read_cohort_entry(&location, sequence)).await?
-            }
+        let Some(log) = &self.identity().log else {
+            anyhow::bail!("A cut over entries has no pinned log");
         };
-        self.observer.validate().await?;
-        Ok(entry)
+        match log.cohort_location() {
+            Some(location) => Ok(Box::pin(self.read_cohort_entry(&location, sequence))
+                .await?
+                .1),
+            None => Box::pin(self.read_legacy_entry(sequence)).await,
+        }
     }
 }
 

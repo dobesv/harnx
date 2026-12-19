@@ -144,7 +144,7 @@ inside `leader_reads::retry_transient` so a leader election isn't a failure.
 
 ### Following a session's log
 
-Open a consumer on one session's log only through
+Open a long-lived consumer on one session's log only through
 `NatsSessionLog::follow_after` (`nats_session_log/follow.rs`), never by
 stream name. It is an ordered push consumer. For a legacy session it sits on
 the `SESSION_<hash>` stream, filtered to `sessions.<storage key>.log`, and an
@@ -209,6 +209,57 @@ session's lease, and the watcher is stopped with the turn's other tasks.
 An ordered push consumer still needs a deliver subject of its own: one built
 from `OrderedConfig::default()` has none, and the server refuses it for
 carrying an idle heartbeat.
+
+The rule above covers long-lived consumers. The other sanctioned path, for
+bounded reads, is `ObserverCut::read_forward`
+(`nats_session_log/observer/forward.rs`): a short-lived ephemeral pull
+consumer, with no acknowledgements and one in-memory replica, that reads a
+session's log forward to a cut. It is not an ordered consumer: async-nats
+sends an ordered consumer's pulls with no byte limit and offers no way to set
+one, and a lost ordered consumer is recreated where this read should fail.
+
+The read pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (64)
+messages and `FORWARD_BATCH_BYTES` (1 MiB), and asks for the next only once
+it has handed out the last. So the client never holds more than one batch:
+1 MiB, or one larger entry. Each pull doesn't wait (`no_wait`), so the broker
+answers at once. NATS 2.15.3 answers a byte-capped pull in four ways:
+
+- `409 Message Size Exceeds MaxBytes` once the next message doesn't fit what
+  is left of the cap. That message stays for the next pull.
+- The same `409`, with nothing delivered, when the next message alone is
+  larger than the cap. Every capped pull is refused the same way, so the read
+  then asks for that message alone with no byte cap.
+- `409 Batch Completed` after a pull that delivered all it asked for. It can
+  arrive after the read has moved on, so each pull is answered on its own
+  inbox subject and a status for an earlier pull is ignored.
+- `404 No Messages` when nothing more is there. Before the cut's bound, that
+  means entries went away after the consumer was opened: a legacy read steps
+  over them as holes and ends at the bound, and a cohort read fails with
+  `ObserverIdentityLost`, as for any purged prefix.
+
+`503` (no responders) means the consumer is gone. The read fails then, as it
+does when the broker doesn't answer within the read timeout; it never
+recreates the consumer.
+
+A pull in flight belongs to the read, not to the `next()` call that sent it,
+so a cancelled `next()` leaves it for the next call to finish before another
+pull goes out.
+
+The read deletes its consumer in the background when it reaches the cut,
+fails, or is dropped, so the last entry is handed out without waiting for the
+delete. The read names its consumer and holds the handle that deletes it
+before asking the broker to create it, so one cancelled while it opens leaves
+none behind either. The broker may handle that delete before the create it
+followed, so a delete that fails for a consumer whose create was never
+answered is tried again after 100 ms, 500 ms and 2 s. That needs a Tokio
+runtime; a read dropped outside one leaves its consumer for the server to
+remove after five minutes without a pull. The threshold is that long so a pass
+held up by a slow client keeps its consumer.
+
+A cohort window of three entries or fewer, which is what a live-follow or
+interrupt poll mostly finds, is read by number instead
+(`ObserverCut::read_window`): three lookups cost less than a consumer's four
+requests.
 
 ### Changing a JetStream consumer's configuration
 

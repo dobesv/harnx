@@ -192,7 +192,9 @@ async fn reconnect_does_not_switch_watched_prompt_or_follow_covered_work() {
         .admit_observed_input(&input("first"), None)
         .await
         .unwrap();
-    let cut = first.initial_cut().clone();
+    let cut = crate::observer_replay::ReplayPlan::discover(first.initial_cut().clone())
+        .await
+        .unwrap();
     let second = super::super::test_support::append_admitted_user(&log, "second", "second")
         .await
         .unwrap();
@@ -261,7 +263,7 @@ async fn repeated_activation_recovery_does_not_duplicate_or_resurrect_prompt() {
         .unwrap();
     for _ in 0..2 {
         assert!(session
-            .republish_observed_activation(receipt.initial_cut())
+            .republish_observed_activation(&current_plan(receipt.initial_cut()).await)
             .await
             .unwrap());
     }
@@ -274,8 +276,19 @@ async fn repeated_activation_recovery_does_not_duplicate_or_resurrect_prompt() {
     .await
     .unwrap();
     assert!(!session
-        .republish_observed_activation(receipt.initial_cut())
+        .republish_observed_activation(&current_plan(receipt.initial_cut()).await)
         .await
         .unwrap());
     assert_eq!(log.load_events_latest_async().await.unwrap().len(), 2);
+}
+
+/// The plan an attaching frontend holds: the same incarnation, read through
+/// the log's current tail.
+async fn current_plan(
+    pinned: &crate::nats_session_log::ObserverCut,
+) -> crate::observer_replay::ReplayPlan {
+    let cut = pinned.durable_observer().capture_cut().await.unwrap();
+    crate::observer_replay::ReplayPlan::discover(cut)
+        .await
+        .unwrap()
 }

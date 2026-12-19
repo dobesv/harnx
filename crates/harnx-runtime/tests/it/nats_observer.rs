@@ -45,14 +45,17 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// With `intercept`, a read's request to open its consumer on the
+    /// session's stream goes to `observer.read.>` instead of the broker, and
+    /// [`Self::forward`] passes it on.
     async fn new(intercept: bool) -> Result<Self> {
         let metadata = Self::metadata();
         let api = format!(
-            "$JS.API.STREAM.MSG.GET.{}",
+            "$JS.API.CONSUMER.CREATE.{}",
             stream_name_for_session(&metadata.storage_key())
         );
         let config = format!(
-            "mappings: {{ \"{api}\": \"observer.get\", \"observer.passthrough\": \"{api}\" }}"
+            "mappings: {{ \"{api}.>\": \"observer.read.>\", \"observer.passthrough.>\": \"{api}.>\" }}"
         );
         Self::configured(intercept.then_some(config)).await
     }
@@ -118,16 +121,20 @@ impl Fixture {
     }
 
     async fn intercepted(&self) -> Result<async_nats::Subscriber> {
-        let sub = self.client.subscribe("observer.get").await?;
+        let sub = self.client.subscribe("observer.read.>").await?;
         self.client.flush().await?;
         self.js.query_account().await?;
         Ok(sub)
     }
 
     async fn forward(&self, message: async_nats::Message) -> Result<()> {
+        let consumer = message
+            .subject
+            .strip_prefix("observer.read.")
+            .context("an intercepted read")?;
         let reply = self
             .client
-            .request("observer.passthrough", message.payload)
+            .request(format!("observer.passthrough.{consumer}"), message.payload)
             .await?;
         self.client
             .publish(
@@ -230,8 +237,10 @@ async fn nats_observer_holes_purge_and_distinct_scanned_record_positions() -> Re
     Ok(())
 }
 
+/// A page reads entries, not sequences, so holes cost it nothing: one page
+/// steps over more holes than a page holds entries.
 #[tokio::test]
-async fn nats_observer_caps_physical_work_even_for_all_holes() -> Result<()> {
+async fn nats_observer_steps_over_all_holes_in_one_page() -> Result<()> {
     let fixture = Fixture::new(false).await?;
     for _ in 0..=SCAN_RECORD_LIMIT {
         fixture.append("will expire").await?;
@@ -241,9 +250,6 @@ async fn nats_observer_caps_physical_work_even_for_all_holes() -> Result<()> {
     let mut cursor = ObserverCursor::default();
     let page = cursor.read_next(&cut).await?;
     assert!(page.entries.is_empty());
-    assert!(page.capped);
-    assert_eq!(cursor.scanned_through(), SCAN_RECORD_LIMIT as u64);
-    let page = cursor.read_next(&cut).await?;
     assert!(!page.capped);
     assert_eq!(cursor.scanned_through(), SCAN_RECORD_LIMIT as u64 + 1);
     Ok(())

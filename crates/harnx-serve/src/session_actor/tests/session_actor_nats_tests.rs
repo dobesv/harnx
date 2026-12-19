@@ -3,6 +3,8 @@ use ag_ui_core::types::message::Message as AgUiMessage;
 use futures_util::StreamExt;
 use harnx_runtime::config::LOCAL_CLUSTER_KEY;
 
+#[path = "attach_scans.rs"]
+mod attach_scans;
 #[path = "local_reconnect.rs"]
 mod reconnect;
 #[path = "reconnect_dedup.rs"]
