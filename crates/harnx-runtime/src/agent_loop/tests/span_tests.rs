@@ -198,6 +198,9 @@ fn tool_round_continuation_exports_invoke_agent_as_parent_of_its_children() {
         let _guard = TestStateGuard::new(Some(mock)).await;
         let mut input = crate::config::input::from_str(&ctx.config, "prompt", None);
         input.agent_mut().set_model(model.clone());
+        input.agent_mut().set_use_tools(Some(vec![
+            crate::session_meta_tool::READ_TOOL_NAME.to_string()
+        ]));
         let round = PendingToolRound {
             seq: 2,
             output: "calling tool".to_string(),

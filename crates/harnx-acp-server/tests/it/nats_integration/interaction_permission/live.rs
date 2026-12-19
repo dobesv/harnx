@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use agent_client_protocol::v1::schema::{CancelNotification, StopReason};
+use agent_client_protocol::v1::schema::{
+    CancelNotification, RequestPermissionOutcome, RequestPermissionRequest, SessionId, StopReason,
+};
 use anyhow::{Context, Result};
 use harnx_core::{instance::ServerScope, session::SessionLogEntry, tool::ToolCall};
 use harnx_runtime::{config::GlobalConfig, nats_session_log::NatsSessionLog, AgentCallFn};
@@ -117,47 +119,92 @@ async fn start_counter(
     Ok(task)
 }
 
-async fn round_trip(
-    reply: PermissionReply,
-    expected_calls: usize,
-    cancel_turn: bool,
-) -> Result<()> {
-    harnx_core::require_nextest();
-    let Some(server) = spawn_nats_server().await? else {
-        return Ok(());
-    };
-    let config = test_config(&server.url);
-    {
-        let mut cfg = config.write();
-        cfg.data.use_tools = Some(vec!["counter_run".into()]);
-        cfg.data.middleware = serde_json::from_value(json!([{
-            "name":"approval", "match":"^counter_run$",
-            "bash":"if confirm --id gate 'Run counted tool?'; then next; else deny 'Denied by user'; fi"
-        }]))?;
-    }
-    let scope = ServerScope::new();
-    let _env = TestEnv::set(&scope, &server.url);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let _tool = start_counter(&config, scope, server.url.clone(), calls.clone()).await?;
-    let _worker = AbortOnDropHandle::new(
-        spawn_worker_with_config(
-            config.clone(),
-            model(),
-            harnx_runtime::nats_worker::WorkerDaemonConfig::new(CLUSTER, "acp-confirm-worker"),
-        )
-        .await?,
-    );
-    let agent = new_agent(&config);
-    let mut client = attach_test_client(agent.clone(), PermissionReply::Manual).await?;
-    let session_id = initialize_and_create_session(&agent).await?;
-    let task = {
-        let agent = agent.clone();
-        let session = session_id.clone();
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            agent.prompt(text_prompt(session, "Run tool")).await
+struct LiveHarness {
+    config: GlobalConfig,
+    agent: Arc<harnx_acp_server::HarnxAgent>,
+    client: TestClient,
+    session_id: SessionId,
+    calls: Arc<AtomicUsize>,
+    _worker: AbortOnDropHandle<Result<()>>,
+    _tool: AbortOnDropHandle<Result<()>>,
+    _env: TestEnv,
+    _server: NatsServerHandle,
+}
+
+impl LiveHarness {
+    async fn spawn() -> Result<Option<Self>> {
+        let Some(server) = spawn_nats_server().await? else {
+            return Ok(None);
+        };
+        let config = test_config(&server.url);
+        {
+            let mut cfg = config.write();
+            cfg.data.middleware = serde_json::from_value(json!([{
+                "name":"approval", "match":"^counter_run$",
+                "bash":"if confirm --id gate 'Run counted tool?'; then next; else deny 'Denied by user'; fi"
+            }]))?;
+        }
+        let scope = ServerScope::new();
+        let env = TestEnv::set(&scope, &server.url);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = start_counter(&config, scope, server.url.clone(), calls.clone()).await?;
+        let worker = AbortOnDropHandle::new(
+            spawn_worker_with_config(
+                config.clone(),
+                model(),
+                harnx_runtime::nats_worker::WorkerDaemonConfig::new(CLUSTER, "acp-confirm-worker"),
+            )
+            .await?,
+        );
+        // The inline initializer owns the session's selection; worker-global
+        // use_tools doesn't advertise tools for this session.
+        let agent = Arc::new(harnx_acp_server::HarnxAgent::with_nats_config(
+            AGENT_NAME.to_string(),
+            harnx_acp_server::NatsAgentConfig {
+                runtime_config: config.clone(),
+                cluster: CLUSTER.to_string(),
+                activation_route: harnx_runtime::SessionActivationRoute::ClusterShared,
+                session_initializer: harnx_runtime::SessionInitializer::inline(
+                    "ACP integration test agent",
+                    Default::default(),
+                    harnx_runtime::SessionOverrides {
+                        use_tools: Some(vec!["counter_run".into()]),
+                        ..Default::default()
+                    },
+                ),
+            },
+        ));
+        let client = attach_test_client(agent.clone(), PermissionReply::Manual).await?;
+        let session_id = initialize_and_create_session(&agent).await?;
+        Ok(Some(Self {
+            config,
+            agent,
+            client,
+            session_id,
+            calls,
+            _worker: worker,
+            _tool: tool,
+            _env: env,
+            _server: server,
         }))
-    };
-    let request = tokio::time::timeout(TEST_TIMEOUT, client.permissions.recv())
+    }
+}
+
+fn permission_outcome(reply: PermissionReply) -> RequestPermissionOutcome {
+    match reply {
+        PermissionReply::Allow => super::harness::selected("allow"),
+        PermissionReply::Reject => super::harness::selected("reject"),
+        PermissionReply::Cancelled => RequestPermissionOutcome::Cancelled,
+        _ => unreachable!(),
+    }
+}
+
+async fn respond_to_permission(
+    harness: &mut LiveHarness,
+    reply: PermissionReply,
+    cancel_turn: bool,
+) -> Result<RequestPermissionRequest> {
+    let request = tokio::time::timeout(TEST_TIMEOUT, harness.client.permissions.recv())
         .await?
         .context("permission stream closed")?;
     assert_eq!(
@@ -166,42 +213,35 @@ async fn round_trip(
     );
     assert_eq!(request.tool_call.tool_call_id.0.as_ref(), "counted-call");
     assert_eq!(
-        calls.load(Ordering::SeqCst),
+        harness.calls.load(Ordering::SeqCst),
         0,
         "tool can't run before answer"
     );
     if cancel_turn {
-        agent
-            .cancel(CancelNotification::new(session_id.clone()))
+        harness
+            .agent
+            .cancel(CancelNotification::new(harness.session_id.clone()))
             .await?;
-        client
+        harness
+            .client
             .permission_responses
             .send(super::harness::selected("allow"))?;
     } else {
-        let outcome = match reply {
-            PermissionReply::Allow => super::harness::selected("allow"),
-            PermissionReply::Reject => super::harness::selected("reject"),
-            PermissionReply::Cancelled => {
-                agent_client_protocol::v1::schema::RequestPermissionOutcome::Cancelled
-            }
-            _ => unreachable!(),
-        };
-        client.permission_responses.send(outcome)?;
+        harness
+            .client
+            .permission_responses
+            .send(permission_outcome(reply))?;
     }
-    let response = tokio::time::timeout(TEST_TIMEOUT, task).await???;
-    assert!(
-        client.permissions.try_recv().is_err(),
-        "middleware must not also open a legacy dialog"
-    );
-    assert_eq!(
-        response.stop_reason,
-        if cancel_turn {
-            StopReason::Cancelled
-        } else {
-            StopReason::EndTurn
-        }
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    Ok(request)
+}
+
+async fn assert_session_decision(
+    config: &GlobalConfig,
+    session_id: &SessionId,
+    request: &RequestPermissionRequest,
+    expected_calls: usize,
+    cancel_turn: bool,
+) -> Result<()> {
     let snapshot = config.read().clone();
     let js = snapshot.nats_jetstream(CLUSTER).await?;
     let key = harnx_core::session_identity::session_key(None, session_id.0.as_ref());
@@ -224,22 +264,63 @@ async fn round_trip(
             decisions.is_empty(),
             "late allow after session/cancel must not apply"
         );
-    } else {
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(
-            decisions[0].2.action,
-            if expected_calls == 1 {
-                "approve"
-            } else {
-                "deny"
-            }
-        );
-        assert!(decisions[0].2.note.is_none());
-        let value = serde_json::to_value(request)?;
-        assert_eq!(value["_meta"]["harnx:interaction_id"], *decisions[0].0);
-        assert_eq!(value["_meta"]["harnx:request_seq"], *decisions[0].1);
+        return Ok(());
     }
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(
+        decisions[0].2.action,
+        if expected_calls == 1 {
+            "approve"
+        } else {
+            "deny"
+        }
+    );
+    assert!(decisions[0].2.note.is_none());
+    let value = serde_json::to_value(request)?;
+    assert_eq!(value["_meta"]["harnx:interaction_id"], *decisions[0].0);
+    assert_eq!(value["_meta"]["harnx:request_seq"], *decisions[0].1);
     Ok(())
+}
+
+async fn round_trip(
+    reply: PermissionReply,
+    expected_calls: usize,
+    cancel_turn: bool,
+) -> Result<()> {
+    harnx_core::require_nextest();
+    let Some(mut harness) = LiveHarness::spawn().await? else {
+        return Ok(());
+    };
+    let task = {
+        let agent = harness.agent.clone();
+        let session = harness.session_id.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            agent.prompt(text_prompt(session, "Run tool")).await
+        }))
+    };
+    let request = respond_to_permission(&mut harness, reply, cancel_turn).await?;
+    let response = tokio::time::timeout(TEST_TIMEOUT, task).await???;
+    assert!(
+        harness.client.permissions.try_recv().is_err(),
+        "middleware must not also open a legacy dialog"
+    );
+    assert_eq!(
+        response.stop_reason,
+        if cancel_turn {
+            StopReason::Cancelled
+        } else {
+            StopReason::EndTurn
+        }
+    );
+    assert_eq!(harness.calls.load(Ordering::SeqCst), expected_calls);
+    assert_session_decision(
+        &harness.config,
+        &harness.session_id,
+        &request,
+        expected_calls,
+        cancel_turn,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

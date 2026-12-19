@@ -106,6 +106,10 @@ pub type ToolMiddlewareFuture =
 /// Each invocation executes a fresh dispatch with these effective arguments.
 /// Valid only while the middleware callback is running. No terminal result event
 /// or handoff activation occurs inside this continuation.
+///
+/// `ToolCallNext` accepts only rewritten arguments (`Value`) and cannot change
+/// the admitted `ToolCall::name` (`NextDispatch` keeps `self.call.name` fixed),
+/// so one initial allowlist gate in `prepare_tool_call` suffices for `Model` calls.
 pub type ToolCallNext = dyn Fn(Value) -> ToolMiddlewareFuture + Send + Sync;
 
 /// Runtime supplies the chain runner; the engine has no script dependency.

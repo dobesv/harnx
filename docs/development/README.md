@@ -18,7 +18,7 @@ Read the topic needed for the code you are changing. Start with [required verifi
 | Add native or MCP tools, map errors, and preserve result limits | [Tool server implementation](tool-servers.md) |
 | Add providers and preserve reasoning signatures, TLS, and schemas | [Provider implementation and schemas](providers.md) |
 | Declare script schemas, structured output, and usage traces | [Script tool result contracts](script-tools.md) |
-| Change loop guards, invocation deadlines, interruption, compaction, or CLI flags | [Runtime execution and cancellation](runtime.md) |
+| Change tool admission, loop guards, invocation deadlines, interruption, compaction, or CLI flags | [Runtime execution and cancellation](runtime.md) |
 | Manage child processes and avoid stack overflows or config-lock deadlocks | [Processes, stacks, futures, and locks](processes-and-locks.md) |
 | Classify broker errors, read leaders, and update consumers or routing | [NATS implementation pitfalls](nats.md) |
 | Extend durable entries, metadata, and follow-mode readers safely | [Durable sessions and transcript protocol](sessions.md) |

@@ -54,7 +54,7 @@ When a session is created, Harnx snapshots the creator's resolved caller princip
   - Legacy sessions: Existing sessions without a stored snapshot fall back to `user_id`-only principals (or anonymous).
 - **Inheritance**: Sub-agent and handoff sessions inherit the parent session's `user_principals` property verbatim.
 - **Fixed for session life**: Principals are captured once at session creation. If another caller prompts the session, the session keeps the creator's tailoring. Group membership updates apply to new sessions only.
-- **Customization, not access control**: `user_principals` customizes prompts and tools. It is not an authorization boundary: tool dispatch does not yet reject calls outside the completion's declared tools ([issue #2770](https://github.com/dobesv/harnx/issues/2770)). Authorization checks (`access.yaml` and A2A owner binding) continue to use live request memberships.
+- **Customization, not access control**: `user_principals` customizes prompts and tools. Model tool dispatch rejects names outside the completion's declared tools before middleware or providers run, but `user_principals` and `patches` do not replace resource-level authorization (see [Agent patches caveats](../agents/patches.md#caveats-and-boundaries) and [Agent tools](../agents/tools.md#tools)). Authorization checks (`access.yaml` and A2A owner binding) continue to use live request memberships.
 
 Example `config.yaml`:
 

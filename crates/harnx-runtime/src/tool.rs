@@ -301,6 +301,7 @@ async fn build_round_eval_context(
         config: params.config,
         instance_id: params.instance_id,
         agent_use_tools: agent_use_tools.as_deref(),
+        model_input: Some(params.input),
         current_agent_package,
         working_dir: params.working_dir,
         prepare_handoff_fn: params.prepare_handoff_fn.clone(),
@@ -621,14 +622,90 @@ async fn build_tool_eval_context_inner(
         params.current_agent_package.as_deref(),
         script_tools_enabled,
     );
-    assemble_tool_eval_context(params, snapshot, provider)
+    let model_tools = model_tool_selection(&params, &config, provider.as_deref());
+    assemble_tool_eval_context(params, snapshot, provider, &model_tools)
+}
+
+fn model_tool_selection<'a>(
+    params: &BuildToolEvalContextParams<'a>,
+    config: &Config,
+    provider: Option<&NatsToolProvider>,
+) -> std::borrow::Cow<'a, [ToolDeclaration]> {
+    // Exact completion names win even when empty or discovery/config changed.
+    // Provider routes and the rendering catalog include undeclared aliases.
+    params
+        .model_input
+        .and_then(|input| input.resolved_tools.as_ref())
+        .map(|tools| std::borrow::Cow::Borrowed(tools.as_slice()))
+        .unwrap_or_else(|| fallback_model_tool_selection(params, config, provider).into())
+}
+
+// HITL resume and orphan reruns may start before completion preparation.
+fn fallback_model_tool_selection(
+    params: &BuildToolEvalContextParams<'_>,
+    config: &Config,
+    provider: Option<&NatsToolProvider>,
+) -> Vec<ToolDeclaration> {
+    let selection = model_tool_selection_catalog(config, provider);
+    let agent = model_tool_selection_agent(params, &selection);
+    selection
+        .select_tools(&agent)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            params
+                .command_bash
+                .as_ref()
+                .map(|inputs| inputs.bash_declaration()),
+        )
+        .collect()
+}
+
+fn model_tool_selection_catalog(config: &Config, provider: Option<&NatsToolProvider>) -> Config {
+    // Isolate this discovery snapshot from the live catalog. Provider routes
+    // exclude colliding local tools but do not authorize undeclared aliases.
+    provider.map_or_else(
+        || config.clone(),
+        |provider| {
+            let mut selection = config.clone();
+            let mut declarations = config.nats_tool_declarations_snapshot();
+            declarations.extend(provider.declarations_for_use_tools(Some("*")));
+            selection.nats_tool_declarations = Arc::new(parking_lot::RwLock::new(declarations));
+            let mut served = config.nats_served_tool_names.read().clone();
+            served.extend(provider.route_names());
+            selection.nats_served_tool_names = Arc::new(parking_lot::RwLock::new(served));
+            selection
+        },
+    )
+}
+
+fn model_tool_selection_agent(
+    params: &BuildToolEvalContextParams<'_>,
+    selection: &Config,
+) -> harnx_core::agent_config::AgentConfig {
+    let mut agent = params
+        .model_input
+        .map(|input| input.agent().clone())
+        .unwrap_or_else(|| selection.tool_selection_agent().into_config());
+    // Explicit round selectors apply only when no model input owns the agent.
+    if let (None, Some(selectors)) = (params.model_input, params.agent_use_tools) {
+        agent.set_use_tools(Some(
+            harnx_core::agent_config::split_tool_selectors(selectors)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ));
+    }
+    agent
 }
 
 fn assemble_tool_eval_context(
     params: BuildToolEvalContextParams<'_>,
     snapshot: ToolRoundSnapshot,
     provider: Option<Arc<NatsToolProvider>>,
+    model_tools: &[ToolDeclaration],
 ) -> ToolEvalContext {
+    let allowed_tool_names = model_tools.iter().map(|tool| tool.name.clone()).collect();
     let decl_map = Arc::new(build_context_decl_map(
         snapshot.declarations,
         &snapshot.provider_declarations,
@@ -649,12 +726,21 @@ fn assemble_tool_eval_context(
             decl_map: Arc::clone(&decl_map),
             started_coalesce_keys,
         }),
-        allowed_tool_names: decl_map.keys().cloned().collect(),
+        allowed_tool_names,
         providers: build_tool_providers(BuildToolProvidersParams {
             config: params.config,
             nats_provider: provider,
             bash_context_slot: params.bash_context_slot,
             command_bash: params.command_bash,
+            model_bash: crate::config::synthesized_bash_inner_tools(model_tools).map(
+                |inner_declarations| crate::bash_provider::CommandBashInputs {
+                    inner_declarations: reconcile_captured_bash_helpers(
+                        &snapshot.config,
+                        &snapshot.script_tools,
+                        inner_declarations,
+                    ),
+                },
+            ),
             extra_base_providers: params.extra_base_providers,
             script_tools: snapshot.script_tools,
             nats_declarations: snapshot.nats_declarations,
@@ -820,6 +906,9 @@ struct BuildToolProvidersParams<'a> {
     nats_provider: Option<Arc<crate::nats_tool_provider::NatsToolProvider>>,
     bash_context_slot: Option<Arc<crate::bash_provider::BashEvalContextSlot>>,
     command_bash: Option<crate::bash_provider::CommandBashInputs>,
+    /// Captured with model admission, including discovered-only helpers on
+    /// cold resume. Some(empty) still reserves synthetic dispatch.
+    model_bash: Option<crate::bash_provider::CommandBashInputs>,
     extra_base_providers: Vec<Arc<dyn ToolProvider>>,
     script_tools: Vec<Arc<crate::config::script_tools::ResolvedScriptTool>>,
     nats_declarations: Vec<ToolDeclaration>,
@@ -831,12 +920,13 @@ fn build_tool_providers(params: BuildToolProvidersParams<'_>) -> Vec<Arc<dyn Too
         nats_provider,
         bash_context_slot,
         command_bash,
+        model_bash,
         extra_base_providers,
         script_tools,
         nats_declarations,
     } = params;
     let operator_command = command_bash.is_some();
-    let (bash_active, bash_inner_declarations) = match command_bash {
+    let (bash_active, bash_inner_declarations) = match command_bash.or(model_bash) {
         Some(inputs) => (true, inputs.inner_declarations),
         None => {
             let guard = config.read();
@@ -1042,6 +1132,50 @@ pub(crate) fn session_json_output(
         result["structuredContent"] = payload;
     }
     result.into()
+}
+
+/// Captured local helpers must still have a dispatchable script implementation.
+/// Match the local declaration, not just its name: a base tool that already
+/// disabled a colliding local script at preparation remains a valid helper.
+fn reconcile_captured_bash_helpers(
+    config: &Config,
+    script_tools: &[Arc<crate::config::script_tools::ResolvedScriptTool>],
+    declarations: Vec<ToolDeclaration>,
+) -> Vec<ToolDeclaration> {
+    declarations
+        .into_iter()
+        .filter(|declaration| {
+            let Some(local) = config.script_tool_catalog().get(&declaration.name) else {
+                return true;
+            };
+            script_tools
+                .iter()
+                .any(|tool| tool.definition().name == declaration.name)
+                || !matches_local_script_declaration(declaration, local.definition())
+        })
+        .collect()
+}
+
+fn matches_local_script_declaration(
+    declaration: &ToolDeclaration,
+    definition: &harnx_core::script_tool::ScriptToolDefinition,
+) -> bool {
+    declaration.description == definition.description
+        && declaration.parameters.as_value() == definition.parameters.as_value()
+        && declaration.call_template == definition.call_template
+        && declaration.result_template == definition.result_template
+        && matches!(
+            (
+                &declaration.prompt,
+                &declaration.mcp_tool_name,
+                &declaration.mcp_server_name,
+                declaration.idempotent_hint,
+                declaration.read_only_hint,
+                &declaration.kind,
+                &declaration.coalesce,
+            ),
+            (None, None, None, Some(false), Some(false), None, None)
+        )
 }
 
 /// Drop declarations whose names belong to script tools, for contexts whose
@@ -1374,6 +1508,7 @@ fn default_confirm_tool_use(
 
 #[cfg(test)]
 mod tests {
+    mod model_permissions;
     use super::*;
     use crate::config::Config;
     use crate::config::ConfigLock;
@@ -1423,6 +1558,7 @@ mod tests {
             nats_provider: None,
             bash_context_slot: None,
             command_bash: None,
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),
@@ -1436,6 +1572,7 @@ mod tests {
             nats_provider: None,
             bash_context_slot: None,
             command_bash: None,
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),
@@ -1460,6 +1597,7 @@ mod tests {
             command_bash: Some(crate::bash_provider::CommandBashInputs {
                 inner_declarations: Vec::new(),
             }),
+            model_bash: None,
             extra_base_providers: Vec::new(),
             script_tools: Vec::new(),
             nats_declarations: Vec::new(),

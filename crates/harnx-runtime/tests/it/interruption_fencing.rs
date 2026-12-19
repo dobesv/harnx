@@ -421,6 +421,7 @@ async fn cancel_during_middleware_prevents_queued_dispatch() -> Result<()> {
         harnx_runtime::tool::BuildToolEvalContextParams::new(&config, &scope),
     )
     .await;
+    eval.allowed_tool_names.insert("never_dispatch".into());
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     eval.middleware_fn = Some({

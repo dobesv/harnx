@@ -161,7 +161,9 @@ pub fn prepare_completion_data(
     client: &dyn Client,
 ) -> Result<ChatCompletionsData> {
     let functions = config.read().select_tools(input.agent());
-    input.resolved_tools = functions.clone();
+    // Preserve an explicitly empty completion catalog: None means this input
+    // hasn't prepared a completion yet (for example after HITL resume).
+    input.resolved_tools = Some(functions.clone().unwrap_or_default());
     let functions = functions.map(|tools| harnx_core::tool_prompt::model_tools(&tools));
     let mut messages = build_messages(input, config)?;
     compatibility::guard_images(model, &messages)?;
@@ -255,7 +257,7 @@ fn strip_user_surfaces(messages: &mut [Message]) {
 
 pub fn echo_messages(input: &mut Input, config: &GlobalConfig) -> anyhow::Result<String> {
     let functions = config.read().select_tools(input.agent());
-    input.resolved_tools = functions;
+    input.resolved_tools = Some(functions.unwrap_or_default());
     if let Some(session) = session_of(input, &config.read().session) {
         Ok(crate::config::session::echo_messages(session, input))
     } else {
@@ -555,6 +557,27 @@ mod tests {
              round and triggers 'continue replayed all Edits' narrations \
              from the model. messages: {messages:#?}",
         );
+    }
+
+    #[test]
+    fn echo_messages_records_empty_resolved_tools_when_no_tools_are_selected() {
+        let mut agent = harnx_core::agent_config::AgentConfig::from_prompt("Prompt");
+        agent.set_use_tools(Some(vec!["allowed_tool".into()]));
+        let config: GlobalConfig = Arc::new(ConfigLock::new(Config {
+            tools: harnx_core::tool::Tools::init_from_mcp(Some(vec![serde_json::from_value(
+                json!({"name": "other_tool", "description": "", "parameters": {"type": "object"}}),
+            )
+            .unwrap()])),
+            agent: Some(Agent::new(agent)),
+            ..Config::default()
+        }));
+        let mut input = from_str(&config, "hello", None);
+        assert!(input.resolved_tools.is_none());
+
+        let echoed = echo_messages(&mut input, &config).unwrap();
+
+        assert!(input.resolved_tools.as_ref().is_some_and(Vec::is_empty));
+        assert!(echoed.contains("hello"), "{echoed}");
     }
 }
 

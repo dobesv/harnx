@@ -54,6 +54,10 @@ async fn run(package: &str, tool: &str, reply: Value, env: Value) -> (Value, Vec
         base_dir: root,
     });
     let config = Config {
+        data: harnx_core::config_data::ConfigData {
+            use_tools: Some(vec!["bash_exec".into(), "bash_spawn".into()]),
+            ..Default::default()
+        },
         tool_servers: vec![server],
         ..Default::default()
     };

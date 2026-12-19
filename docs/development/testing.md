@@ -359,13 +359,17 @@ a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
   will execute the stale binary in `target/debug`.
 - **Populate `input.resolved_tools` in `AgentCallFn` prompt-capture stubs.** In
   production, `prepare_completion_data` (`crates/harnx-runtime/src/config/input.rs`)
-  populates `input.resolved_tools` from `config.read().select_tools(input.agent())`
-  before calling `build_messages`. A test `AgentCallFn` (`agent_loop.rs`)
-  replaces `call_with_retry_and_fallback` and skips `prepare_completion_data`, so
-  calling `build_messages(input, config)` directly (like
-  `prompt_capturing_call_fn`) leaves `input.resolved_tools` as `None` and
-  renders tool-conditional prompts with `tools = []`. Set
-  `input.resolved_tools = config.read().select_tools(input.agent())` before
+  populates `input.resolved_tools` with
+  `Some(config.read().select_tools(input.agent()).unwrap_or_default())` before
+  calling `build_messages` (`Some(vec![])` marks an empty completion catalog,
+  whereas `None` triggers fallback reselection at tool dispatch; see
+  [Model tool admission](runtime.md#model-tool-admission-and-round-snapshots)). A
+  test `AgentCallFn` (`agent_loop.rs`) replaces `call_with_retry_and_fallback` and
+  skips `prepare_completion_data`, so calling `build_messages(input, config)`
+  directly (like `prompt_capturing_call_fn`) leaves `input.resolved_tools` as
+  `None` and renders tool-conditional prompts with `tools = []`. Set
+  `input.resolved_tools` from `config.read().select_tools(input.agent())` (wrapped
+  with `Some(...unwrap_or_default())` if the stub also drives tool rounds) before
   calling `build_messages` when testing rendered prompts with resolved tools
   (`prompt_and_tools_capturing_call_fn` in
   `crates/harnx-runtime/tests/it/nats_agent_variables_e2e.rs`).
