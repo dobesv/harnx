@@ -412,7 +412,7 @@ Read view:
 - `items` lists the index first, then tasks, then notes. `content` is the stored record (front
   matter plus Markdown body); comment line numbers are 1-based over it. Render the body with
   the front matter stripped.
-- `attachments[].preview` is `html` (sandboxed iframe), `image` (`<img>`, JPEG/PNG/GIF/WebP
+- `attachments[].preview` is `html` (eligible HTML attachment opened directly in a new tab via `/attachment`), `image` (`<img>`, JPEG/PNG/GIF/WebP
   only, no SVG) or `none` (metadata only). `eligible` says whether the preview route serves the
   bytes; otherwise `reason` is `missing` (object gone), `unavailable` (the attachments store
   couldn't be read; retry later), `too_large` (over `max_attachment_bytes`, 8 MiB) or
@@ -439,18 +439,25 @@ fields rejected):
   from the plan (400 otherwise). Omitting `lines` on an item makes a whole-item comment.
 - Items of another plan, or malformed URLs, are 400.
 
-Attachment preview: 404 `attachment_not_referenced` when the plan doesn't link the URL, 404
+Attachment serving: 404 `attachment_not_referenced` when the plan doesn't link the URL, 404
 `attachment_missing` when the object is gone, 503 `attachment_unavailable` when its metadata
 can't be read right now, 413 over 8 MiB and 415 `attachment_no_preview`
-for other types. A served preview is `Content-Disposition: inline` with the `harnx-serve`
-`cid.rs` preview CSP plus `frame-ancestors 'self'`:
+for other types. Both HTML and raster images are served with `Content-Disposition: inline`,
+`Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`:
 
-- HTML: `default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox; frame-ancestors 'self'`
-- Images: `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'`
+- HTML (`text/html`): returns the original attachment bytes and MIME type without an injected
+  `Content-Security-Policy` header and with `X-Frame-Options: DENY`. Because HTML opens directly on
+  the review origin without CSP or sandboxing, any script in an opened HTML attachment (including
+  agent-produced HTML) executes with the logged-in user's same-origin read and write authority
+  (including access to `/api/auth/session` CSRF tokens and local service-token mutations);
+  `rel="noopener noreferrer"` and `X-Frame-Options: DENY` do not isolate the serving origin.
+- Images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`): served with the `harnx-serve`
+  `cid.rs` preview CSP plus `frame-ancestors 'self'`
+  (`default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'`)
+  and `X-Frame-Options: SAMEORIGIN`.
 
-It is the only local response sent with `X-Frame-Options: SAMEORIGIN`; every other response
-keeps `DENY`. Frame it with `<iframe sandbox>` and neither `allow-scripts` nor
-`allow-same-origin`.
+Image previews are the only local responses sent with `X-Frame-Options: SAMEORIGIN`; every other
+response (including HTML attachments and refusals) keeps `DENY`.
 
 Errors use the usual body (`{"error": "<code>", "message": "..."}`). Besides the codes above:
 404 `plan_review_missing` (plan not linked), 404 `plan_not_found` (linked but gone from the

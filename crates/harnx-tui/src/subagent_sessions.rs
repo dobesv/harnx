@@ -536,19 +536,7 @@ impl Tui {
     pub(super) async fn load_cid_url(&self, url: &str) -> Result<CidOpenResult> {
         let resolved = self.resolve_cid_blob(url).await?;
         let path = if base_mime_type(&resolved.mime_type).eq_ignore_ascii_case("text/html") {
-            // Keep attachment markup in an opaque, script-free frame even for file:// viewers.
-            let html = String::from_utf8(resolved.bytes).context("HTML attachment is not UTF-8")?;
-            let srcdoc = html
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;");
-            let preview = format!(
-                r#"<!doctype html><meta charset="utf-8"><title>Attachment preview</title>
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src about:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
-<style>html,body,iframe{{width:100%;height:100%;border:0;margin:0;display:block}}</style>
-<iframe sandbox title="Attachment preview" srcdoc="{srcdoc}"></iframe>"#
-            );
-            write_open_temp_file(preview.as_bytes(), "text/html")?
+            write_open_temp_file(&resolved.bytes, &resolved.mime_type)?
         } else if is_text_mime(&resolved.mime_type) {
             let text =
                 String::from_utf8(resolved.bytes).context("resolved document is not UTF-8")?;

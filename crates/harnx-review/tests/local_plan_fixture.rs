@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const TOKEN: &str = "fixture-service-token";
-const HTML_ATTACHMENT: &[u8] = b"<!doctype html><html><head><title>Plan Mockup</title></head><body><h1>Plan HTML Mockup</h1><p id=\"mockup-text\">Sandboxed HTML preview content</p><script>document.body.dataset.scriptRan='1';try{window.parent.__injected=true;}catch(_){}</script></body></html>\n";
+const HTML_ATTACHMENT: &[u8] = b"<!doctype html><html><head><title>Plan Mockup</title></head><body><h1>Plan HTML Mockup</h1><p id=\"mockup-text\">Interactive HTML mockup content</p><button id=\"mockup-action\" type=\"button\">Run mockup action</button><p id=\"mockup-status\">idle</p><script>document.getElementById('mockup-action').addEventListener('click',function(){document.getElementById('mockup-status').textContent='clicked';});</script></body></html>\n";
 const WORKER_ID: &str = "local-e2e";
 const SESSION_ID: &str = "ayLHiQ";
 const AGENT_NAME: &str = "pantheon/daedalus";
@@ -114,7 +114,7 @@ async fn seed_plan(js: &async_nats::jetstream::Context) -> anyhow::Result<Seeded
             ..Default::default()
         },
         body: format!(
-            "# Local Plan E2E\n\nOverview line one.\nOverview line two.\n\nMockup: {html_url}\n"
+            "# Local Plan E2E\n\nOverview line one.\nOverview line two.\n\nMockup: [Plan HTML Mockup]({html_url})\n"
         ),
     })?;
     plans::create_document(&kv, &index, &index_doc).await?;

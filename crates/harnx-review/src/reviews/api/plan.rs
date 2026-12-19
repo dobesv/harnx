@@ -58,7 +58,7 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b')');
 
 /// Marker a handler puts in its response extensions to have the local security middleware send
-/// `X-Frame-Options: SAMEORIGIN` instead of `DENY`. Only the attachment preview sets it.
+/// `X-Frame-Options: SAMEORIGIN` instead of `DENY`. Only image attachment previews set it.
 #[derive(Clone, Copy, Debug)]
 pub struct SameOriginFraming;
 

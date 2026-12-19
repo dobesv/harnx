@@ -23,7 +23,7 @@ interface ReplyResponse {
   version: number;
 }
 
-test('local-mode plan review opens linked URL, comments on item/lines/attachment, edits/deletes, previews sandboxed HTML iframe, submits, and refreshes agent reply/resolution/stale state', async ({
+test('local-mode plan review opens linked URL, opens HTML attachments directly via sidebar and rendered Markdown, comments on item/lines/attachment, edits/deletes, submits, and refreshes agent reply/resolution/stale state', async ({
   browser,
 }) => {
   const fixture = await startCargoFixture<PlanFixtureReady>('local_plan_fixture');
@@ -61,23 +61,89 @@ test('local-mode plan review opens linked URL, comments on item/lines/attachment
       await expect(sidebar.getByRole('heading', { name: 'Notes' })).toBeVisible();
       await expect(sidebar.getByRole('heading', { name: 'Attachments' })).toBeVisible();
 
-      // Sandboxed HTML attachment iframe renders fixture content without executing scripts
-      const iframe = page.locator('iframe.rv-attachment-iframe');
-      await expect(iframe).toBeVisible();
-      await expect(iframe).toHaveAttribute('sandbox', '');
-      const frame = page.frameLocator('iframe.rv-attachment-iframe');
-      await expect(frame.locator('#mockup-text')).toHaveText('Sandboxed HTML preview content');
-      await expect(frame.locator('body')).not.toHaveAttribute('data-script-ran', '1');
-      const injected = await page.evaluate(
-        () => (window as unknown as { __injected?: boolean }).__injected,
-      );
-      expect(injected).toBeUndefined();
+      // HTML attachment is NOT embedded in an iframe; no extra tab opens automatically on load
+      await expect(page.locator('iframe.rv-attachment-iframe')).toHaveCount(0);
+      expect(context.pages()).toHaveLength(1);
+      const attachmentCard = page.getByRole('region', { name: /Attachment /i });
+      await expect(attachmentCard.getByText('opens in new tab')).toBeVisible();
+      await expect(attachmentCard.getByText(/Preview not available/i)).toHaveCount(0);
 
-      // Toggle Rendered / Source on Plan card
+      // Default source mode: sidebar HTML link opens original HTML in a new tab with working JS
+      const sidebarHtmlLink = sidebar.locator('section', { hasText: 'Attachments' }).getByRole('link');
+      await expect(sidebarHtmlLink).toHaveAttribute('target', '_blank');
+      await expect(sidebarHtmlLink).toHaveAttribute('rel', 'noopener noreferrer');
+      const [sidebarTab] = await Promise.all([
+        context.waitForEvent('page'),
+        sidebarHtmlLink.click(),
+      ]);
+      sidebarTab.on('pageerror', (err) => pageErrors.push(String(err)));
+      await sidebarTab.waitForLoadState();
+      await expect(sidebarTab.locator('#mockup-text')).toHaveText('Interactive HTML mockup content');
+      await expect(sidebarTab.locator('#mockup-status')).toHaveText('idle');
+      await sidebarTab.locator('#mockup-action').click();
+      await expect(sidebarTab.locator('#mockup-status')).toHaveText('clicked');
+      await sidebarTab.close();
+      await expect(sidebarHtmlLink).toBeFocused();
+
+      // Mobile viewport: activating HTML sidebar link opens new tab, closes drawer, and restores focus to Items button;
+      // activating a sidebar item button retains card-focus path
+      await page.setViewportSize({ width: 375, height: 812 });
+      const itemsButton = page.getByRole('button', { name: /Show plan items sidebar/i });
+      await itemsButton.click();
+      await expect(page.locator('#rv-plan-sidebar')).toHaveClass(/is-open/);
+      const [mobileClickTab] = await Promise.all([
+        context.waitForEvent('page'),
+        sidebarHtmlLink.click(),
+      ]);
+      mobileClickTab.on('pageerror', (err) => pageErrors.push(String(err)));
+      await mobileClickTab.waitForLoadState();
+      await expect(mobileClickTab.locator('#mockup-status')).toHaveText('idle');
+      await mobileClickTab.locator('#mockup-action').click();
+      await expect(mobileClickTab.locator('#mockup-status')).toHaveText('clicked');
+      await expect(page.locator('#rv-plan-sidebar')).not.toHaveClass(/is-open/);
+      await expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+      await expect(itemsButton).toBeFocused();
+      await mobileClickTab.close();
+      await expect(itemsButton).toBeFocused();
+
+      await itemsButton.click();
+      await expect(page.locator('#rv-plan-sidebar')).toHaveClass(/is-open/);
+      await sidebarHtmlLink.focus();
+      const [mobileKeyTab] = await Promise.all([
+        context.waitForEvent('page'),
+        page.keyboard.press('Enter'),
+      ]);
+      mobileKeyTab.on('pageerror', (err) => pageErrors.push(String(err)));
+      await mobileKeyTab.waitForLoadState();
+      await mobileKeyTab.close();
+      await expect(page.locator('#rv-plan-sidebar')).not.toHaveClass(/is-open/);
+      await expect(itemsButton).toHaveAttribute('aria-expanded', 'false');
+      await expect(itemsButton).toBeFocused();
+
+      await itemsButton.click();
+      await sidebar.getByRole('button', { name: /Build UI component/i }).click();
+      await expect(page.locator('#rv-plan-sidebar')).not.toHaveClass(/is-open/);
+      await expect(page.getByRole('region', { name: /Task: Build UI component/i })).toBeFocused();
+      await page.setViewportSize({ width: 1280, height: 720 });
+
+      // Toggle Rendered / Source on Plan card and open HTML attachment via rendered Markdown CID link
       const planCard = page.getByRole('region', { name: /Plan: Local Plan E2E/i });
       await planCard.getByRole('button', { name: 'Rendered' }).click();
       await expect(planCard.getByRole('heading', { name: 'Local Plan E2E' })).toBeVisible();
       await expect(planCard.getByText(/created_at:/)).toHaveCount(0);
+      const markdownHtmlLink = planCard.getByRole('link', { name: 'Plan HTML Mockup' });
+      await expect(markdownHtmlLink).toHaveAttribute('target', '_blank');
+      await expect(markdownHtmlLink).toHaveAttribute('rel', 'noopener noreferrer');
+      const [markdownTab] = await Promise.all([
+        context.waitForEvent('page'),
+        markdownHtmlLink.click(),
+      ]);
+      markdownTab.on('pageerror', (err) => pageErrors.push(String(err)));
+      await markdownTab.waitForLoadState();
+      await expect(markdownTab.locator('#mockup-status')).toHaveText('idle');
+      await markdownTab.locator('#mockup-action').click();
+      await expect(markdownTab.locator('#mockup-status')).toHaveText('clicked');
+      await markdownTab.close();
       await planCard.getByRole('button', { name: 'Source' }).click();
 
       // 1. Whole-item comment on Note card
@@ -101,8 +167,7 @@ test('local-mode plan review opens linked URL, comments on item/lines/attachment
       await taskCard.getByRole('button', { name: 'Save comment' }).click();
       await expect(taskCard.getByText('Task lines 1-2 feedback')).toBeVisible();
 
-      // 3. Attachment comment on HTML attachment card
-      const attachmentCard = page.getByRole('region', { name: /Attachment /i });
+      // 3. Attachment comment on HTML attachment card (remains usable without embedded HTML frame)
       await attachmentCard.getByRole('button', { name: 'Comment on attachment' }).click();
       await attachmentCard.getByLabel(/Attachment comment on/i).fill('Attachment mockup feedback');
       await attachmentCard.getByRole('button', { name: 'Save comment' }).click();
@@ -142,7 +207,10 @@ test('local-mode plan review opens linked URL, comments on item/lines/attachment
       });
 
       // Click Refresh and verify agent reply, resolution, and detached stale quote are displayed
+      // without mounting any HTML iframe or opening tabs automatically
       await page.getByRole('button', { name: 'Refresh' }).click();
+      await expect(page.locator('iframe.rv-attachment-iframe')).toHaveCount(0);
+      expect(context.pages()).toHaveLength(1);
       await expect(taskCard.getByText('Agent addressed lines 1-2.')).toBeVisible();
       await expect(taskThread.getByText('Completed')).toBeVisible();
       await expect(taskThread.getByText('Item changed since comment')).toBeVisible();

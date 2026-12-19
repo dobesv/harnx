@@ -12722,7 +12722,15 @@ async fn cid_document_back_resolve_failure_discards_history_and_can_close() {
 }
 
 #[tokio::test]
-async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
+async fn cid_html_link_in_plan_opens_original_html_in_system_browser() {
+    const HTML: &[u8] = b"<!doctype html>\r\n\
+<meta charset=\"windows-1252\">\r\n\
+<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\">\r\n\
+<title>Mockup caf\xe9</title>\r\n\
+<button id=\"mockup-action\" onclick=\"document.getElementById('mockup-status').textContent = 'clicked'\">Run mockup</button>\r\n\
+<p id=\"mockup-status\">ready</p>\r\n\
+<iframe title=\"Original frame\" srcdoc=\"Original &amp; unchanged\"></iframe>\r\n";
+
     let mut tui = Tui::init(&test_config()).await.unwrap();
     let plan = "cid:plan:_/session1/plan";
     let text = "[Review mockup](cid:media:_/session1/fixture)".to_string();
@@ -12733,13 +12741,9 @@ async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
         text,
         focused_link: Some(0),
     });
+    tui.app.doc_history = vec![("cid:plan:_/session1/index".into(), Some(2))];
     tui.cid_resolve_override = Some(Arc::new(|_| {
-        Box::pin(async {
-            Ok(resolved_blob(
-                "Text/HTML; charset=UTF-8",
-                b"<h1>Review</h1>".to_vec(),
-            ))
-        })
+        Box::pin(async { Ok(resolved_blob("Text/HTML; charset=UTF-8", HTML.to_vec())) })
     }));
     let (opened, received) = std::sync::mpsc::channel();
     tui.detached_open_override = Some(Arc::new(move |path| {
@@ -12753,12 +12757,21 @@ async fn cid_html_link_in_plan_opens_sandboxed_system_preview() {
         .try_recv()
         .expect("HTML file passed to system viewer");
     assert_eq!(path.extension().unwrap(), "html");
-    let html = std::fs::read_to_string(&path).unwrap();
-    assert!(html
-        .contains(r#"<iframe sandbox title="Attachment preview" srcdoc="&lt;h1>Review&lt;/h1>""#));
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(tui.app.doc_view.as_ref().unwrap().url, plan);
-    assert!(tui.app.doc_history.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), HTML);
+    // Export the actual opener artifact before cleanup for an opt-in browser check.
+    if let Some(output) = std::env::var_os("CARGO_HARNX_TUI_HTML_OUT") {
+        std::fs::copy(&path, output).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
+    assert!(tui.app.detail_view_open);
+    let view = tui.app.doc_view.as_ref().unwrap();
+    assert_eq!(view.url, plan);
+    assert_eq!(view.focused_link, Some(0));
+    assert_eq!(
+        tui.app.doc_history,
+        vec![("cid:plan:_/session1/index".into(), Some(2))]
+    );
 }
 
 #[tokio::test]

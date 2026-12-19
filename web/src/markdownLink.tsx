@@ -85,7 +85,7 @@ function resolvedLinkHref(
   if (!href) return href;
   if (!isCidMedia) return href;
   if (isCidDocument) return href;
-  return `${getCidUrl(href)}?preview`;
+  return `${getCidUrl(href)}?preview=2`;
 }
 
 function computeLinkBehavior(input: LinkBehaviorInput): LinkBehavior {
