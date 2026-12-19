@@ -63,6 +63,7 @@ use_tools:
 - aporia_session_send
 - aporia_session_wait
 - aporia_session_load
+- daedalus_session_handoff
 - sisyphus_session_handoff
 - harnx_agent_session_history_read
 - harnx_read_session_meta

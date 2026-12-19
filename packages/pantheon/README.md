@@ -24,8 +24,13 @@ to Pytheas and Librarian, and brief review to Elenchus. Five Chorus personas
 simulate feedback from a teacher, administrator, student, curriculum lead, and
 IT administrator. If you accept the handoff, Techne turns the validated problem into a
 feature specification with acceptance criteria and designs from Iris for Aporia to review.
-Techne interviews you about unresolved design choices and asks you to review the saved spec
-before handoff to Sisyphus.
+Techne interviews you about unresolved design choices and asks you to review the saved spec.
+It uses repository research to check feasibility and leaves implementation choices open.
+Once you confirm the spec or waive review, you can choose either path.
+
+- Ask **Daedalus** for a separate implementation plan. A planning-only request ends with the
+  reviewed plan. If you also ask for execution, Daedalus requests approval to hand it to **Atlas**.
+- Ask **Sisyphus** to plan and implement the feature directly.
 
 To iterate from a checkout, run these commands from the repository root with the
 workspace binaries on `PATH` and a configured model provider. Harnx starts its
