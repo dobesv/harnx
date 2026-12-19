@@ -1414,7 +1414,7 @@ async fn nested_subagent_prompt() {
     std::fs::create_dir_all(&agents_dir).expect("create agents directory");
     std::fs::write(
         agents_dir.join("metis.md"),
-        "---\nmodel: test:test-model\n---\nConfigured metis agent\n",
+        "---\nmodel: test:test-model\nuse_tools: [metis_session_prompt]\n---\nConfigured metis agent\n",
     )
     .expect("write metis agent");
     let parent_session_id = crate::nats_worker::new_remote_session_id();

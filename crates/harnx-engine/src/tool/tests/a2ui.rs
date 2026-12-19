@@ -96,7 +96,7 @@ fn assert_safe_model_result(result: ToolResult) {
 async fn invalid_a2ui_sibling_never_reaches_final_model_request() {
     for invalid_first in [false, true] {
         for malformed_json in [false, true] {
-            let ctx = test_context_with_emitters(
+            let mut ctx = test_context_with_emitters(
                 vec![Arc::new(MockToolProvider::ok(
                     "surface_tool",
                     Duration::ZERO,
@@ -107,6 +107,7 @@ async fn invalid_a2ui_sibling_never_reaches_final_model_request() {
                 |_, _| {},
                 |_, _| {},
             );
+            ctx.allowed_tool_names.insert("surface_tool".into());
             let mut results = eval_tool_calls(
                 &ctx,
                 vec![test_call("surface_tool")],
@@ -163,11 +164,14 @@ async fn invalid_a2ui_sibling_cannot_hide_in_malformed_image_diagnostic() {
         output["content"].as_array_mut().unwrap().push(json!({
             "type": "resource_link", "uri": "cid:media:invalid", "mimeType": "image/png"
         }));
-        let ctx = test_context(vec![Arc::new(MockToolProvider::ok(
+        let mut ctx = test_context(vec![Arc::new(MockToolProvider::ok(
             "replay_only",
             Duration::ZERO,
             output,
         ))]);
+        if !replay {
+            ctx.allowed_tool_names.insert("replay_only".into());
+        }
         let call = test_call("replay_only");
         let result = if replay {
             replay_tool_call(

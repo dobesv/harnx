@@ -276,6 +276,7 @@ pub(super) async fn dispatch(
     let names = [tool, "proxy_auth_environment"];
     let mut agent = AgentConfig::from_prompt("GitHub attribution test");
     agent.set_name(identity.agent);
+    agent.set_use_tools(Some(vec![tool.to_string()]));
     if let Some(model) = identity.model {
         agent.set_model(Model::new("test", model));
     }

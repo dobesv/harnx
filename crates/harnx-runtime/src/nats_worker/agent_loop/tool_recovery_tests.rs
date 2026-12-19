@@ -26,6 +26,128 @@ async fn orphan_tool_context_preserves_lazy_handoff_preparation() {
     ));
 }
 
+#[derive(Default)]
+struct SelectiveRerunProvider {
+    dispatched: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for SelectiveRerunProvider {
+    fn name(&self) -> &str {
+        "selective-rerun"
+    }
+    fn has_tool(&self, name: &str) -> bool {
+        matches!(name, "allowed_read" | "unselected_read")
+    }
+    async fn call_tool(
+        &self,
+        name: &str,
+        _: serde_json::Value,
+        _: &AbortSignal,
+    ) -> Result<ToolProviderOutput, ToolError> {
+        self.dispatched.lock().unwrap().push(name.to_string());
+        Ok(ToolProviderOutput::new(json!({"ok": name})))
+    }
+}
+
+#[tokio::test]
+async fn orphan_tool_context_denies_unselected_safe_reruns() -> Result<()> {
+    let mut allowed_decl: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
+        "name": "allowed_read", "description": "", "parameters": {"type": "object", "properties": {}}
+    }))?;
+    allowed_decl.idempotent_hint = Some(true);
+    let mut unselected_decl: harnx_core::tool::ToolDeclaration = serde_json::from_value(json!({
+        "name": "unselected_read", "description": "", "parameters": {"type": "object", "properties": {}}
+    }))?;
+    unselected_decl.idempotent_hint = Some(true);
+
+    let mut agent = harnx_core::agent_config::AgentConfig::from_prompt("Orphan repair");
+    agent.set_use_tools(Some(vec!["allowed_read".into()]));
+    let config: GlobalConfig = Arc::new(crate::config::ConfigLock::new(crate::config::Config {
+        tools: harnx_core::tool::Tools::init_from_mcp(Some(vec![allowed_decl, unselected_decl])),
+        agent: Some(crate::config::agent::Agent::new(agent)),
+        ..crate::config::Config::default()
+    }));
+    let repair = build_tool_repair_context(&config);
+    assert_eq!(repair.agent_use_tools.as_deref(), Some("allowed_read"));
+    assert!(repair.decl_map.contains_key("allowed_read"));
+    assert!(repair.decl_map.contains_key("unselected_read"));
+    // The repair selectors, not the wider current config, own this rerun.
+    // Omitting agent_use_tools at the orphan-builder seam must fail this test.
+    config
+        .write()
+        .agent
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec!["*".into()]));
+
+    let (_server, log) = recovery_fixture().await?;
+    let scope = harnx_core::instance::ServerScope::new();
+    let abort = crate::utils::create_abort_signal();
+    let mut eval = build_orphan_tool_eval_context(&config, &scope, &repair, None).await;
+    assert!(eval.allowed_tool_names.contains("allowed_read"));
+    assert!(!eval.allowed_tool_names.contains("unselected_read"));
+    assert!(eval
+        .render
+        .as_ref()
+        .is_some_and(|render| render.decl_map.contains_key("unselected_read")));
+
+    let provider = Arc::new(SelectiveRerunProvider::default());
+    eval.providers.push(provider.clone());
+
+    let calls = vec![
+        ToolCall::new(
+            "unselected_read".into(),
+            json!({}),
+            Some("u-1".into()),
+            None,
+        ),
+        ToolCall::new("allowed_read".into(), json!({}), Some("a-2".into()), None),
+    ];
+    let seq = log
+        .append_event_async(&SessionLogEntry::ToolCalls {
+            text: String::new(),
+            thought: None,
+            calls: calls.clone(),
+            timestamp: None,
+            fence_token: Some(1),
+        })
+        .await?;
+    let orphan = PendingToolCalls {
+        seq,
+        text: String::new(),
+        thought: None,
+        calls,
+        timestamp: None,
+    };
+    let args = RepairOrphanToolCallsArgs {
+        prepare_handoff_fn: None,
+        config: config.clone(),
+        instance_id: &scope,
+        fence_token: None,
+        worker_id: None,
+        session_id: "parent",
+        abort_signal: &abort,
+        lease: None,
+    };
+
+    let results = repair_single_orphan(&orphan, &args, &repair, &mut eval).await?;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].name, "unselected_read");
+    assert_eq!(results[0].output["is_error"], true);
+    assert!(results[0].output["error"]
+        .as_str()
+        .is_some_and(|err| err.contains("not allowed")));
+    assert_eq!(results[1].name, "allowed_read");
+    assert_eq!(results[1].output, json!({"ok": "allowed_read"}));
+    assert_eq!(
+        *provider.dispatched.lock().unwrap(),
+        vec!["allowed_read".to_string()]
+    );
+    Ok(())
+}
+
 struct MixedRecovery;
 
 #[async_trait::async_trait]
@@ -64,7 +186,7 @@ fn mixed_context(scope: harnx_core::instance::ServerScope) -> crate::tool::ToolE
         tool_round: None,
         render: None,
         providers: vec![Arc::new(MixedRecovery)],
-        allowed_tool_names: Default::default(),
+        allowed_tool_names: ["rerun".to_string()].into_iter().collect(),
         current_agent_package: None,
         handoff_targets: Default::default(),
         emit_tool_call_fn: Arc::new(|_, _| {}),

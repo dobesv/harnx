@@ -527,7 +527,11 @@ async fn tool_input_required_round_cap_gives_up_after_ten_challenges() -> Result
 /// arguments — only the latest challenge's, on repeated rounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_input_required_mcp_bridged_tool_suspends_and_resumes_over_d6() -> Result<()> {
-    let model = single_call_model("ask_mcp", json!({"value": "bridged"}), "call-mcp-bridge");
+    let model = single_call_model(
+        "mcp-input-test_ask_mcp",
+        json!({"value": "bridged"}),
+        "call-mcp-bridge",
+    );
     let harness = Harness::required_start("", model).await?;
     let bridge = BridgedMrtrServer::start(&harness).await?;
 

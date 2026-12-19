@@ -66,6 +66,7 @@ async fn wait_for_handoff_body(harness: &mut TuiTestHarness) -> ToolCallBody {
 #[tokio::test(flavor = "multi_thread")]
 async fn specialist_handoff_tool_appears_in_transcript() {
     let config = test_config_with_mock_client_and_agent("coordinator", Some("delegation-test"));
+    super::declare_model_tool(&config, "specialist_session_handoff");
     let mock_client = handoff_mock_client(&config);
     let _guard = TestStateGuard::new(Some(mock_client.clone())).await;
 

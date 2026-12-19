@@ -161,9 +161,18 @@ pub struct ToolEvalContext {
     pub render: Option<ToolEvalRenderContext>,
     /// Ordered tool providers to search when dispatching a call.
     pub providers: Vec<Arc<dyn ToolProvider>>,
-    /// Allow-list of synthetic tool names that do not come from a real
-    /// provider but are handled directly in `dispatch_tool_call`
-    /// (currently `_session_handoff`).
+    /// Exact allow-list of tool names permitted for this evaluation:
+    /// - `Model` calls (`eval_tool_calls` / `eval_tool_round`): exact declared
+    ///   completion names enforced in `prepare_tool_call` before work-boundary,
+    ///   emission, middleware, or provider dispatch (aliases and undeclared
+    ///   names are denied with a recoverable `ToolError`).
+    /// - `Operator` calls (`eval_operator_tool_call`): permitted operator tool
+    ///   names enforced at entry.
+    /// - Synthetic `*_session_handoff` dispatches: permitted handoff names
+    ///   checked in `dispatch_session_handoff`.
+    ///
+    /// `Inner` script/hook calls enforce their own inner allowlists before
+    /// `eval_inner_tool_call` and are exempt from this set.
     pub allowed_tool_names: HashSet<String>,
     /// Package of the currently active agent (e.g. `Some("pantheon")` for
     /// `pantheon/daedalus`, `None` for a top-level agent). Used to resolve
@@ -453,9 +462,26 @@ async fn eval_tool_calls_inner(
 
 async fn prepare_tool_call(
     ctx: &ToolEvalContext,
+    origin: ToolMiddlewareOrigin,
     call: ToolCall,
     abort_signal: &AbortSignal,
 ) -> Result<ToolAdmission> {
+    // Enforce exact model tool membership before work_boundary, UI emission,
+    // middleware, or provider dispatch. `ToolCallNext(Value)` only rewrites
+    // arguments and cannot change `call.name` (and `normalize_outer_result`
+    // restores the admitted `call`), so one initial gate suffices for `Model`
+    // calls. `Operator` checks `allowed_tool_names` in `eval_operator_tool_call`,
+    // and `Inner` callers enforce their own inner allowlists beforehand.
+    if origin == ToolMiddlewareOrigin::Model && !ctx.allowed_tool_names.contains(&call.name) {
+        let result = json!({
+            "is_error": true,
+            "error": format!("Tool '{}' is not allowed in this context", call.name),
+        });
+        return Ok(ToolAdmission::Immediate(
+            Box::new(ToolResult::new(call, result)),
+            InnerToolCallStatus::ToolError,
+        ));
+    }
     work_boundary(ctx, &call, abort_signal, WorkBoundary::Accept).await?;
     let json_data = match parse_call_arguments(&call) {
         Ok(json_data) => json_data,
@@ -1001,6 +1027,7 @@ mod tests {
     mod interaction;
     mod malformed_image;
     mod middleware;
+    mod model_allowlist;
     mod operator_url;
     mod span;
 
@@ -1311,6 +1338,7 @@ mod tests {
         let provider = Arc::new(UpdatingToolProvider::default());
         let origins = Arc::clone(&provider.origins);
         let mut ctx = test_context(vec![provider]);
+        ctx.allowed_tool_names.insert("updating_tool".into());
         ctx.tool_round = Some(12);
         let call = ToolCall::new(
             "updating_tool".to_string(),
@@ -1347,6 +1375,7 @@ mod tests {
         let middleware_capture = Arc::clone(&middleware_responses);
         let provider = Arc::new(PrivateContextProvider { observation });
         let mut ctx = test_context(vec![provider]);
+        ctx.allowed_tool_names.insert("context_tool".into());
         ctx.middleware_fn = Some(Arc::new(move |prep, _origin, next| {
             let capture = Arc::clone(&middleware_capture);
             Box::pin(async move {
@@ -1477,7 +1506,7 @@ mod tests {
         let started = Arc::clone(&events);
         let completed = Arc::clone(&events);
         let updated = Arc::clone(&events);
-        let ctx = test_context_with_emitters(
+        let mut ctx = test_context_with_emitters(
             vec![provider],
             move |call, _| {
                 started.lock().unwrap().push(RecordedToolEvent::Started(
@@ -1497,6 +1526,7 @@ mod tests {
                     .push(RecordedToolEvent::Updated(id.to_string(), patch.clone()));
             },
         );
+        ctx.allowed_tool_names.insert("updating_tool".into());
 
         let results = eval_tool_calls(
             &ctx,
@@ -1604,10 +1634,13 @@ mod tests {
         delay_b: Duration,
         result_b: Value,
     ) -> ToolEvalContext {
-        test_context(vec![
+        let mut ctx = test_context(vec![
             Arc::new(MockToolProvider::ok(name_a, delay_a, result_a)),
             Arc::new(MockToolProvider::ok(name_b, delay_b, result_b)),
-        ])
+        ]);
+        ctx.allowed_tool_names
+            .extend([name_a.to_string(), name_b.to_string()]);
+        ctx
     }
 
     fn test_call(name: &str) -> ToolCall {
@@ -1666,11 +1699,12 @@ mod tests {
 
     #[tokio::test]
     async fn fatal_error_propagates() {
-        let ctx = test_context(vec![Arc::new(MockToolProvider::err(
+        let mut ctx = test_context(vec![Arc::new(MockToolProvider::err(
             "tool_a",
             Duration::ZERO,
             ToolError::Fatal(anyhow!("boom")),
         ))]);
+        ctx.allowed_tool_names.insert("tool_a".into());
         let abort_signal = create_abort_signal();
 
         let err = eval_tool_calls(&ctx, vec![test_call("tool_a")], &abort_signal)
@@ -1686,7 +1720,7 @@ mod tests {
         let result_emit_count_clone = Arc::clone(&result_emit_count);
         let emitted_result = Arc::new(std::sync::Mutex::new(None));
         let emitted_result_clone = Arc::clone(&emitted_result);
-        let ctx = test_context_with_emitters(
+        let mut ctx = test_context_with_emitters(
             vec![Arc::new(MockToolProvider::err(
                 "tool_a",
                 Duration::ZERO,
@@ -1700,6 +1734,7 @@ mod tests {
             |_, _| {},
             |_, _| {},
         );
+        ctx.allowed_tool_names.insert("tool_a".into());
         let abort_signal = create_abort_signal();
 
         let result = eval_tool_calls(&ctx, vec![test_call("tool_a")], &abort_signal)
@@ -1724,11 +1759,12 @@ mod tests {
             anyhow!("child failed"),
             json!({"session_id": "child-1"}),
         );
-        let ctx = test_context(vec![Arc::new(MockToolProvider::err(
+        let mut ctx = test_context(vec![Arc::new(MockToolProvider::err(
             "tool_a",
             Duration::ZERO,
             ToolError::Recoverable(error),
         ))]);
+        ctx.allowed_tool_names.insert("tool_a".into());
 
         let result = eval_tool_calls(&ctx, vec![test_call("tool_a")], &create_abort_signal())
             .await
@@ -1746,7 +1782,8 @@ mod tests {
 
     #[tokio::test]
     async fn missing_provider_returns_recoverable_error() {
-        let ctx = test_context(Vec::new());
+        let mut ctx = test_context(Vec::new());
+        ctx.allowed_tool_names.insert("unknown_tool".into());
         let abort_signal = create_abort_signal();
         let result = eval_tool_calls(&ctx, vec![test_call("unknown_tool")], &abort_signal)
             .await
@@ -1773,7 +1810,7 @@ mod tests {
         let image_data = "Zm9v";
         let emitted_results = Arc::new(std::sync::Mutex::new(Vec::new()));
         let emitted_results_clone = Arc::clone(&emitted_results);
-        let ctx = test_context_with_emitters(
+        let mut ctx = test_context_with_emitters(
             vec![Arc::new(MockToolProvider::ok(
                 "tool_a",
                 Duration::ZERO,
@@ -1801,6 +1838,7 @@ mod tests {
             |_, _| {},
             |_, _| {},
         );
+        ctx.allowed_tool_names.insert("tool_a".into());
         let abort_signal = create_abort_signal();
 
         let result = eval_tool_calls(&ctx, vec![test_call("tool_a")], &abort_signal)

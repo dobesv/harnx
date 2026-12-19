@@ -331,9 +331,9 @@ models:
     )?;
 
     let use_tools = if handoff_targets {
-        "[probe_run, probe_aux, probe_challenge, ask_mcp, target_agent_session_handoff, other_agent_session_handoff]"
+        "[probe_run, probe_aux, probe_challenge, mcp-input-test_ask_mcp, target_agent_session_handoff, other_agent_session_handoff]"
     } else {
-        "[probe_run, probe_aux, probe_challenge, ask_mcp]"
+        "[probe_run, probe_aux, probe_challenge, mcp-input-test_ask_mcp]"
     };
     let agent_content = format!(
         "---

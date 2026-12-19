@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) · [Contributor guide](README.md)
 
-Change loop guards, invocation deadlines, interruption, or compaction.
+Change tool admission, loop guards, invocation deadlines, interruption, or compaction.
 
 ### Session transcript and middleware argument mutation
 
@@ -12,6 +12,58 @@ already gone (see [Tool parameter schemas](providers.md#tool-parameter-schemas))
 (`crates/harnx-runtime/src/tool.rs`) appends calls before middleware modifies
 arguments before `next`. To assert middleware-injected env or args, read `ToolResults`
 or process output instead.
+
+### Model tool admission and round snapshots
+
+See [Agent tools](../agents/tools.md#tools) for user-facing `use_tools` and `bash_tools` behavior. At runtime, enforcement splits admission, snapshot capture, and inner/operator paths:
+
+- **Exact model admission.** `prepare_tool_call` (`crates/harnx-engine/src/tool.rs`)
+  checks `ctx.allowed_tool_names.contains(&call.name)` when
+  `origin == ToolMiddlewareOrigin::Model` before `work_boundary`, argument
+  parsing, UI emission, middleware, or provider dispatch, returning a recoverable
+  `ToolAdmission::Immediate` error. `ToolCallNext(Value)` rewrites arguments only
+  and `normalize_outer_result` restores the admitted `call`, so one initial gate
+  holds across middleware. `ToolEvalRenderContext::decl_map` keeps broader
+  rendering/provider declarations and is not the admission authority.
+- **Completion snapshots vs. `None` fallback.** `prepare_completion_data`
+  (`crates/harnx-runtime/src/config/input.rs`) stores
+  `Some(select_tools(...).unwrap_or_default())` in `input.resolved_tools`.
+  `model_tool_selection` (`crates/harnx-runtime/src/tool.rs`) takes `Some(...)`
+  verbatim—including `Some(vec![])`, which yields an empty
+  `allowed_tool_names` even if config or NATS discovery changed. Only `None`
+  (HITL resume, orphan repair, or contexts without `model_input`) falls back to
+  `fallback_model_tool_selection`, which reselects against
+  `model_tool_selection_agent` over an isolated `model_tool_selection_catalog`
+  snapshot (provider route names exclude colliding local tools there without
+  authorizing undeclared raw aliases).
+- **Independent `Inner`, `Operator`, and replay paths.** `Inner` calls
+  (`eval_inner_tool_call`) bypass the `Model` gate in `prepare_tool_call`
+  because their callers enforce their own inner allowlists first. `Operator`
+  calls (`eval_operator_tool_call`) enforce `ctx.allowed_tool_names` at entry.
+  In `interaction::evaluate_round` (`crates/harnx-engine/src/tool/interaction.rs`),
+  supplied `completed` results skip `prepare_tool_call`. Journal replay is a
+  separate recovery path: `repair_single_orphan`
+  (`crates/harnx-runtime/src/nats_worker/agent_loop/tool_recovery.rs`) calls
+  `replay_tool_call` directly, outside `evaluate_round`. Unjournaled orphan
+  reruns go through model admission.
+- **Synthetic `bash` slot reservation.** When `model_tools` includes the
+  synthesized `bash` declaration (`synthesized_bash_inner_tools` in
+  `crates/harnx-runtime/src/config/bash_declaration.rs`),
+  `assemble_tool_eval_context` populates `model_bash` so `build_tool_providers`
+  places `BashProvider` active and first ahead of NATS, including on cold
+  resume before live helper discovery. Contexts without a `BashEvalContextSlot`
+  (such as orphan repair) still keep that reservation and fail closed in
+  `BashProvider::context_slot` instead of falling through to a raw `bash` alias.
+- **Captured local Bash helpers fail closed on discovery drift.**
+  `reconcile_captured_bash_helpers` (`crates/harnx-runtime/src/tool.rs`)
+  matches captured helpers against local script declarations and the round's
+  accepted `script_tools` view, without removing distinct base tools whose
+  names already collided with disabled local scripts at preparation. If
+  discovery displaces a local helper with a same-name NATS route, that helper
+  is removed from Bash's inner catalog, so
+  it cannot pass inner admission and silently invoke the replacement alias.
+  Surviving local helpers stay callable. The reconciled catalog remains
+  `Some(...)` even when empty, so synthetic outer `bash` stays reserved.
 
 ### Loop protection
 

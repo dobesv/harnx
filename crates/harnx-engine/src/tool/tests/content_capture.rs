@@ -46,7 +46,8 @@ fn model_call_span(
 ) -> SpanData {
     let call = ToolCall::new(tool.to_string(), arguments, None, None);
     traced(capture, tool, || async move {
-        let ctx = test_context(vec![Arc::new(provider)]);
+        let mut ctx = test_context(vec![Arc::new(provider)]);
+        ctx.allowed_tool_names.insert(tool.to_string());
         let _ = eval_tool_calls(&ctx, vec![call], &create_abort_signal()).await;
     })
 }
@@ -246,6 +247,7 @@ fn middleware_injected_arguments_never_reach_the_span() {
                 provider_received,
                 json!({"stdout": "bucket"}),
             ))]);
+            ctx.allowed_tool_names.insert("bash_exec".into());
             // Like aws-creds middleware: merge credential env into the call.
             ctx.middleware_fn = Some(Arc::new(|prepared, _, next| {
                 Box::pin(async move {
@@ -543,7 +545,8 @@ fn malformed_image_wrapper_filters_only_its_original_result_carriage() {
         let expected_runtime = runtime.clone();
         let provider = MockToolProvider::ok(name, Duration::ZERO, original.clone());
         let span = traced(TraceContentCapture::all_enabled(), name, || async move {
-            let ctx = test_context(vec![Arc::new(provider)]);
+            let mut ctx = test_context(vec![Arc::new(provider)]);
+            ctx.allowed_tool_names.insert(name.to_string());
             let results = eval_tool_calls(&ctx, vec![test_call(name)], &create_abort_signal())
                 .await
                 .unwrap();

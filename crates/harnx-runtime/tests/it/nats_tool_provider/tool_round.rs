@@ -17,6 +17,8 @@ mod coalesce;
 mod compaction;
 #[path = "tool_round/no_middleware.rs"]
 mod no_middleware;
+#[path = "tool_round/selection.rs"]
+mod selection;
 
 /// A session whose log lives on the broker, and a time tool server registered
 /// under the scope its tool rounds discover.
@@ -70,6 +72,7 @@ impl RoundHarness {
         let sink = Arc::new(generation::fenced_backend(&jetstream, &storage_key).await?)
             as Arc<dyn SessionAppendSink>;
         let mut session = metadata.base_session();
+        session.set_use_tools(Some(vec!["*".into()]));
         session.runtime = Some(Arc::new(sink));
         let config = Arc::new(ConfigLock::new(Config::default()));
         config.write().session = Some(session);
@@ -546,6 +549,56 @@ async fn an_old_round_with_approved_and_denied_calls_completes_and_records_both(
     assert_eq!(denied_res.output["error"], "operator denied call");
     assert_eq!(denied_res.output["blocked_by_hook"], true);
 
+    harness.stop().await;
+    Ok(())
+}
+
+/// Resume can discover tools before another completion prepares its catalog.
+/// Selection still admits only canonical advertised names, not provider aliases.
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_round_selects_discovered_tools_but_rejects_undeclared_aliases() -> Result<()> {
+    let Some(harness) = RoundHarness::start().await? else {
+        return Ok(());
+    };
+    harness
+        .config
+        .write()
+        .session
+        .as_mut()
+        .unwrap()
+        .set_use_tools(Some(vec!["time_get_current_time".into()]));
+    let denied = [
+        ("alias", "get_current_time"),
+        ("unselected", "time_convert_time"),
+        ("qualified-alias", "other__time_get_current_time"),
+    ];
+    let mut calls = vec![time_call("selected")];
+    calls.extend(denied.iter().map(|(id, name)| {
+        ToolCall::new(
+            (*name).into(),
+            json!({"timezone": "UTC"}),
+            Some((*id).into()),
+            None,
+        )
+    }));
+    harness
+        .run_round(calls, ToolRoundPersistence::AppendCalls)
+        .await?;
+    assert!(harness.journaled_round("selected").await?.is_some());
+    let entries = harness.log().load_events_async().await?;
+    for (id, _) in denied {
+        assert_eq!(harness.journaled_round(id).await?, None);
+        let result = entries
+            .iter()
+            .find_map(|(_, entry)| match entry {
+                SessionLogEntry::ToolResults { results, .. } => results
+                    .iter()
+                    .find(|result| result.id.as_deref() == Some(id)),
+                _ => None,
+            })
+            .context("denied call has a persisted tool result")?;
+        assert_eq!(result.output["is_error"], true, "{result:?}");
+    }
     harness.stop().await;
     Ok(())
 }

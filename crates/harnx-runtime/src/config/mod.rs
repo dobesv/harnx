@@ -38,7 +38,9 @@ mod tool_selection;
 pub(crate) use tool_selection::{is_bash_inner_tool_allowed, selector_matcher};
 mod tool_servers_split;
 
-pub(crate) use self::bash_declaration::{synthesize_bash_declaration, BASH_TOOL_NAME};
+pub(crate) use self::bash_declaration::{
+    synthesize_bash_declaration, synthesized_bash_inner_tools, BASH_TOOL_NAME,
+};
 pub(crate) use self::compaction::is_turn_prompt;
 pub use self::env_split::load_env_file;
 pub use self::event_hooks::{ResolvedEventHook, ResolvedEventHooks};

@@ -1502,6 +1502,7 @@ async fn build_orphan_tool_eval_context(
         instance_id,
         prepare_handoff_fn,
         agent_use_tools: repair.agent_use_tools.as_deref(),
+        model_input: None,
         current_agent_package: repair.current_agent_package.clone(),
         working_dir: None,
 
