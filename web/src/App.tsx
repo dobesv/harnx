@@ -17,9 +17,14 @@ import {
 import { isMessageFullyFolded, type FoldPart } from './toolCoalescing';
 import { ReasoningPartAdapter } from './components/ReasoningPartAdapter';
 import { MessageTextPart } from './components/MessageTextPart';
+import { RuntimeNoteBlock } from './components/RuntimeNoteBlock';
 import { useAgUiDisplayExtras, useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
 import { agUiMessageId } from './agUiMessageId';
-import type { HarnxDisplaySidecar } from './runtimeNoteDisplay';
+import {
+  extractLiteralMessageText,
+  getMessageRuntimeNoteLabel,
+  type HarnxDisplaySidecar,
+} from './runtimeNoteDisplay';
 import { ChatProvider, attachmentToMessageParts } from './ChatProvider';
 import type { PendingInteraction } from './harnxCustomEvents';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
@@ -67,12 +72,14 @@ function formatTokenCount(value: number | undefined) {
   return value.toLocaleString();
 }
 
+const MESSAGE_CONTENT_COMPONENTS = {
+  Text: MessageTextPart,
+  Reasoning: ReasoningPartAdapter,
+  tools: { Fallback: FoldableToolCallCard },
+};
+
 export const MessageContent = () => (
-  <MessagePrimitive.Content components={{
-    Text: (props: any) => <MessageTextPart {...props} />,
-    Reasoning: (props: any) => <ReasoningPartAdapter {...props} />,
-    tools: { Fallback: FoldableToolCallCard }
-  }} />
+  <MessagePrimitive.Content components={MESSAGE_CONTENT_COMPONENTS} />
 );
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -112,6 +119,7 @@ export const ThreadMessages = () => {
 const ChatMessage = () => {
   const role = useAuiState((s) => s.message.role);
   const messageId = useAuiState((s) => agUiMessageId(s.message));
+  const runtimeNoteLabel = useAuiState((s) => getMessageRuntimeNoteLabel(s.message));
 
   // An assistant message with no parts still gets .aui-message padding, so it
   // shows up as a blank gap in the transcript. The promptless subscribe that
@@ -140,6 +148,23 @@ const ChatMessage = () => {
     isMessageFullyFolded({ id: messageId, role, content: content ?? [] }, fold);
 
   if ((isEmpty || fullyFolded) && messageNotes.length === 0) return null;
+
+  if (runtimeNoteLabel !== null) {
+    return (
+      <MessagePrimitive.Root
+        className="aui-message aui-runtime-note-message"
+        data-testid="runtime-note-row"
+        data-wire-id={messageId}
+      >
+        <RuntimeNoteBlock
+          key={messageId}
+          label={runtimeNoteLabel}
+          content={extractLiteralMessageText(content)}
+          wireId={messageId}
+        />
+      </MessagePrimitive.Root>
+    );
+  }
 
   if (role === 'system') {
     return (
@@ -1220,7 +1245,7 @@ const MyThread = ({
       </div>
 
       {(!isEmpty || reconciled.prompts.length > 0 || unattachedSurfaces.length > 0) && (
-        <ThreadPrimitive.Viewport className="aui-thread-viewport">
+        <ThreadPrimitive.Viewport className="aui-thread-viewport" scrollToBottomOnRunStart={false}>
           <ThreadMessages />
           {unattachedSurfaces.map((surface) => (
             <A2uiSurfaceCard

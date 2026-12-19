@@ -17,6 +17,7 @@ dist-ssr
 /test-results/
 /blob-report/
 /playwright/.cache/
+/.perf-artifacts/
 
 # Editor directories and files
 .vscode/*

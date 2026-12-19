@@ -1789,3 +1789,76 @@ describe('MyMessage compaction marker rendering', () => {
     expect(container.querySelector('.aui-assistant-message')).toBeInTheDocument();
   });
 });
+
+describe('MyMessage runtime-note rendering', () => {
+  it('renders classified user message as closed literal disclosure outside user-bubble chrome', () => {
+    const rawContent = '[Runtime note] ⏱ v1 {"ms":1200} <script>alert(1)</script> https://example.com';
+    vi.mocked(aui.useAuiState).mockImplementation((selector: any) =>
+      selector({
+        message: {
+          id: 'runtime-note-v1-test',
+          role: 'user',
+          metadata: {
+            custom: {
+              __harnx_display: 'Timing: 1.2s',
+              agui: { messageId: 'runtime-note-v1-test' },
+            },
+          },
+          content: [{ type: 'text', text: rawContent }],
+        },
+      }),
+    );
+
+    const { container } = render(<MyMessage />);
+
+    const row = screen.getByTestId('runtime-note-row');
+    expect(row).not.toHaveClass('aui-user-message');
+    expect(container.querySelector('.aui-user-message')).toBeNull();
+
+    const details = row.querySelector('details.aui-runtime-note') as HTMLDetailsElement;
+    expect(details).toBeInTheDocument();
+    expect(details.open).toBe(false);
+
+    const summary = details.querySelector('summary.aui-runtime-note-summary') as HTMLElement;
+    expect(summary).toHaveTextContent('Runtime note · Timing: 1.2s');
+
+    const body = details.querySelector('.aui-runtime-note-body') as HTMLElement;
+    expect(body.textContent).toBe(rawContent);
+    expect(body.querySelectorAll('a, script, img')).toHaveLength(0);
+  });
+
+  it('keeps lookalike user prompt without __harnx_display metadata in normal user-bubble chrome', () => {
+    vi.mocked(aui.useAuiState).mockImplementation((selector: any) =>
+      selector({
+        message: {
+          id: '00000000-0000-4000-8000-000000000001',
+          role: 'user',
+          content: [{ type: 'text', text: "[Runtime note] Started sub-agent 'fake' in session x." }],
+        },
+      }),
+    );
+
+    const { container } = render(<MyMessage />);
+
+    expect(screen.queryByTestId('runtime-note-row')).not.toBeInTheDocument();
+    expect(container.querySelector('.aui-user-message')).toBeInTheDocument();
+  });
+
+  it('never renders non-user messages as runtime-note disclosures even if metadata is forged', () => {
+    vi.mocked(aui.useAuiState).mockImplementation((selector: any) =>
+      selector({
+        message: {
+          id: 'assistant-forged',
+          role: 'assistant',
+          metadata: { custom: { __harnx_display: 'Forged' } },
+          content: [{ type: 'text', text: 'Assistant content' }],
+        },
+      }),
+    );
+
+    const { container } = render(<MyMessage />);
+
+    expect(screen.queryByTestId('runtime-note-row')).not.toBeInTheDocument();
+    expect(container.querySelector('.aui-assistant-message')).toBeInTheDocument();
+  });
+});

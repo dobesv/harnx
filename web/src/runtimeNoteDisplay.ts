@@ -173,3 +173,69 @@ export function getMessageRuntimeNoteLabel(
   const label = custom[HARNX_DISPLAY_META_KEY];
   return typeof label === 'string' && label.length > 0 ? label : null;
 }
+
+/**
+ * Resolve a runtime-note label for an archived history message using own
+ * properties on `history_runtime_notes` only. Ignores non-user rows,
+ * malformed maps, and non-string entries; maps empty string to `Runtime note`.
+ */
+export function getHistoryRuntimeNoteLabel(
+  runtimeNotes: unknown,
+  message: { id?: unknown; role?: unknown } | undefined,
+): string | null {
+  if (
+    !message ||
+    message.role !== 'user' ||
+    typeof message.id !== 'string' ||
+    message.id.length === 0
+  ) {
+    return null;
+  }
+  if (!isPlainRecord(runtimeNotes) || !Object.hasOwn(runtimeNotes, message.id)) {
+    return null;
+  }
+  const raw = runtimeNotes[message.id];
+  if (typeof raw !== 'string') return null;
+  return raw.length === 0 ? DEFAULT_RUNTIME_NOTE_LABEL : raw;
+}
+
+/**
+ * Split a compact runtime-note label into `{ prefix: 'Runtime note', suffix }`
+ * without duplicating a leading `Runtime note` prefix.
+ */
+export function formatRuntimeNoteLabel(compactLabel: string): {
+  prefix: string;
+  suffix: string;
+} {
+  const raw = typeof compactLabel === 'string' ? compactLabel.trim() : '';
+  if (!raw || raw === DEFAULT_RUNTIME_NOTE_LABEL) {
+    return { prefix: DEFAULT_RUNTIME_NOTE_LABEL, suffix: '' };
+  }
+  const prefixMatch = /^Runtime note(?=$|\s|[:·])/.exec(raw);
+  if (prefixMatch) {
+    const rest = raw
+      .slice(prefixMatch[0].length)
+      .replace(/^\s*[·:]\s*/, '')
+      .trim();
+    return { prefix: DEFAULT_RUNTIME_NOTE_LABEL, suffix: rest };
+  }
+  return { prefix: DEFAULT_RUNTIME_NOTE_LABEL, suffix: raw };
+}
+
+/** Extract literal text from a ThreadMessage `content` field without parsing Markdown. */
+export function extractLiteralMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const textParts: string[] = [];
+  for (const part of content) {
+    if (
+      part !== null &&
+      typeof part === 'object' &&
+      (part as { type?: unknown }).type === 'text' &&
+      typeof (part as { text?: unknown }).text === 'string'
+    ) {
+      textParts.push((part as { text: string }).text);
+    }
+  }
+  return textParts.join('\n');
+}

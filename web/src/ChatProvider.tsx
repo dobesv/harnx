@@ -1108,6 +1108,10 @@ export class HarnxHttpAgent extends HttpAgent {
         completedUnit.historyCoalesceResultIds,
       );
     }
+    this.onSubAgentEvent({
+      type: 'MESSAGES_SNAPSHOT',
+      messages: cleanedRawMessages,
+    });
     this.setMessages(cleanedRawMessages);
   }
 
@@ -1719,6 +1723,21 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     };
   }, [agentName, sessionId, surfacesState]);
 
+  const pendingContextValue = useMemo(() => ({
+    statusText, setStatusText, errorText, setErrorText,
+    statusMessage, setStatusMessage,
+    hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
+    pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch
+  }), [
+    statusText, errorText, statusMessage,
+    hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
+    pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch,
+  ]);
+
+  const usageContextValue = useMemo(() => ({
+    usage, toolSummaries, toolUpdates: toolUpdatesState, coalesceKeys,
+  }), [usage, toolSummaries, toolUpdatesState, coalesceKeys]);
+
   return (
     <HistoryReasoningSupportContext.Provider value={hasHistoryReasoning}>
     <CancellationContext.Provider value={cancellation}>
@@ -1728,13 +1747,8 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
     <SubAgentNotesContext.Provider value={subAgentContext}>
     <MessageAttachmentsContext.Provider value={messageAttachmentsContext}>
     <A2uiSurfacesContext.Provider value={a2uiSurfacesContextValue}>
-      <PendingContext.Provider value={{ 
-        statusText, setStatusText, errorText, setErrorText,
-        statusMessage, setStatusMessage,
-        hydratedApprovals, addHydratedApproval, clearHydratedApprovals, removeHydratedApproval,
-        pendingInteraction, setPendingInteraction, clearPendingInteraction, clearPendingInteractionIfMatch
-      }}>
-        <UsageContext.Provider value={{ usage, toolSummaries, toolUpdates: toolUpdatesState, coalesceKeys }}>
+      <PendingContext.Provider value={pendingContextValue}>
+        <UsageContext.Provider value={usageContextValue}>
           <AssistantRuntimeProvider key={`${agentName}:${sessionId}`} runtime={runtime}>
             {/* Passive listener for existing sessions: when !isFreshSession, we follow the
                 session-updated stream and hydrate without re-executing. The first message

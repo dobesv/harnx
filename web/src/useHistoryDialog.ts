@@ -1,7 +1,51 @@
 import { useEffect, type RefObject } from 'react';
 
 export const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), details > summary:first-child:not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+
+function isVisibleAndActiveFocusable(
+  el: HTMLElement,
+  dialog: HTMLElement,
+  hasLayout: boolean,
+): boolean {
+  if (el.hasAttribute('disabled') || el.matches(':disabled') || el.getAttribute('tabindex') === '-1') {
+    return false;
+  }
+  if (globalThis.getComputedStyle(el).visibility === 'hidden') {
+    return false;
+  }
+
+  let cur: HTMLElement | null = el;
+  while (cur && dialog.contains(cur)) {
+    if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) {
+      return false;
+    }
+    if (globalThis.getComputedStyle(cur).display === 'none') {
+      return false;
+    }
+    if (cur !== el && cur.tagName === 'DETAILS' && !cur.hasAttribute('open')) {
+      const firstSummary = Array.from(cur.children).find((child) => child.tagName === 'SUMMARY');
+      if (el.tagName !== 'SUMMARY' || el.parentElement !== cur || firstSummary !== el) {
+        return false;
+      }
+    }
+    if (cur === dialog) break;
+    cur = cur.parentElement;
+  }
+
+  if (hasLayout && el.getClientRects().length === 0) {
+    return false;
+  }
+
+  return true;
+}
+
+export function getDialogFocusables(dialog: HTMLElement): HTMLElement[] {
+  const hasLayout = dialog.getClientRects().length > 0;
+  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isVisibleAndActiveFocusable(el, dialog, hasLayout),
+  );
+}
 
 function shouldWrapToLast(current: Element | null, first: HTMLElement, dialog: HTMLElement): boolean {
   return current === first || !dialog.contains(current);
@@ -31,7 +75,7 @@ function trapFocusDirection(
 
 function handleDialogTab(event: KeyboardEvent, dialog: HTMLElement | null): void {
   if (!dialog) return;
-  const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  const focusables = getDialogFocusables(dialog);
   if (focusables.length === 0) {
     event.preventDefault();
     return;

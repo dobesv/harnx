@@ -18,7 +18,8 @@ cd web
 pnpm exec tsc -b                                    # Typecheck (NOT tsc --noEmit — root tsconfig has files: [] so it always exits 0)
 pnpm exec oxlint                                    # Lint
 pnpm exec vitest run                                # Unit tests
-pnpm test:e2e                                       # Playwright end-to-end tests
+pnpm test:e2e                                       # Playwright end-to-end tests (Vite on port 5180)
+pnpm exec playwright test -c playwright.perf.config.ts  # R5 runtime-note compositor-correlated perf & production contrast suite (`pnpm build` + `pnpm preview`)
 ```
 
 **Use `tsc -b`, not `tsc --noEmit`.** Both `web/tsconfig.json` and `review-web/tsconfig.json`
@@ -96,8 +97,11 @@ Archived history browse-back (`ArchivedHistoryViewer`) and other modal overlays 
 invariants:
 
 1. **Focus trap** — `useHistoryDialog` traps Tab/Shift+Tab within the dialog using
-   `FOCUSABLE_SELECTOR` (`web/src/useHistoryDialog.ts`). Focus moves to the close button
-   on mount and restores the previously-focused element on unmount (ESC or close button).
+   `FOCUSABLE_SELECTOR` (`web/src/useHistoryDialog.ts`), including visible,
+   non-hidden/non-inert native `details > summary:first-child` disclosures while
+   excluding descendants of collapsed `<details>`, `hidden`/`inert` subtrees, and
+   disabled controls. Focus moves to the close button on mount and restores the
+   previously-focused element on unmount (ESC or close button).
 
 2. **Background inert** — The opening effect sets `inert` and `aria-hidden="true"` on
    `.app-container` and `overflow: hidden` on `document.body`. The cleanup effect removes both
@@ -109,13 +113,24 @@ invariants:
    before applying. The abort signal is passed to `getSessionHistory`.
 
 4. **Read-only transcript** — Archived history rendering uses the same markdown components as the
-   main transcript (`MarkdownCode` with `SyntaxHighlighter`, accessible table wrapper). No
-   composer, execution actions, or context injection.
+   main transcript (`MarkdownCode` with `SyntaxHighlighter`, accessible table wrapper) and the
+   same shared literal native disclosure (`web/src/components/RuntimeNoteBlock.tsx`) for
+   classified runtime notes in `history_runtime_notes`. No composer, execution actions, or
+   context injection.
 
 See `web/src/ArchivedHistoryViewer.tsx`, `web/src/ArchivedHistoryMessages.tsx`,
+`web/src/components/RuntimeNoteBlock.tsx`, `web/src/runtimeNoteDisplay.ts`,
 `web/src/useHistoryDialog.ts`, `web/src/useHistoryNavigation.ts`,
-`web/src/useHistoryPageLoader.ts`, and `web/src/__tests__/archivedHistory.spec.tsx` for
-implementation and test coverage.
+`web/src/useHistoryPageLoader.ts`, `web/src/__tests__/archivedHistory.spec.tsx`,
+`web/src/__tests__/RuntimeNoteBlock.test.tsx`,
+`web/src/__tests__/RuntimeNoteMountedFlow.test.tsx`,
+`web/src/__tests__/RuntimeNoteProfiler.test.tsx`,
+`web/tests/e2e/runtime-notes.spec.ts`, and
+`web/tests/e2e/perf-runtime-notes.spec.ts` for implementation, isolation
+profiling, compositor-correlated performance, and production contrast coverage.
+Manual AT (`NVDA`+Chrome, `VoiceOver`+Safari), physical touch, `400%` zoom, and
+OS `forced-colors` verification remain manual release gates outside Playwright
+emulation.
 
 Runtime-note transport negotiation and atomic snapshot ordering are defined in
 [`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions).

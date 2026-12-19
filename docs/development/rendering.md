@@ -189,6 +189,27 @@ summary test in `config/session.rs`, and the context-size note test in
 `config/context_size_notice_tests.rs`). Without the contract test, producer wording
 drift silently degrades the note to the truncated-first-line fallback.
 
+In the Web UI (`web/`), opted-in servers emit `history_runtime_notes` (bounded to
+120 Unicode scalars with `Runtime note` generic fallback for unknown or
+receipt-only legacy notices via `crates/harnx-serve/src/history_projection.rs`
+and `harnx-core::runtime_note::known_summary`). `ChatProvider.tsx` commits those
+labels atomically with `MESSAGES_SNAPSHOT` via `harnxDisplay` user-row metadata,
+and `App.tsx::ChatMessage` and `ArchivedHistoryMessages.tsx::MessageRow` branch
+classified rows before user-bubble/Markdown rendering into the shared native
+disclosure `web/src/components/RuntimeNoteBlock.tsx`. Disclosures start closed,
+preserve open state across unrelated updates for stable `(sessionKey, wireId)`
+identities, render complete literal text without Markdown/link/asset evaluation
+or live-region announcements, isolate disclosure row layout via `.aui-runtime-note-message`
+`contain: layout style` without altering ordinary `.aui-message` rows, preserve
+component identities (`MESSAGE_CONTENT_COMPONENTS` in `App.tsx`, unchanged empty
+snapshots in `subAgentNotes.ts`, memoized `PendingContext`/`UsageContext` in
+`ChatProvider.tsx`) so post-snapshot state commits do not remount ordinary Markdown
+rows, and keep `ThreadPrimitive.Viewport` `scrollToBottomOnRunStart={false}` so background
+snapshot refreshes do not pull scrolled-up readers to the bottom. Explicit
+`runtime-notes` snapshot commits in `applyCommittedExplicitUnit` also forward
+`MESSAGES_SNAPSHOT` to `onSubAgentEvent` so sub-agent tool-call parent mappings
+stay populated.
+
 ### TUI browse actions never silently no-op
 
 Transcript browse actions (`e`/`d`/`r`/`c`/`i` on a focused row, `crates/harnx-tui/src/input.rs`)

@@ -556,10 +556,20 @@ function completeFromToolResult(
 }
 
 function restoreSnapshot(
-  _state: SubAgentNotesState,
+  state: SubAgentNotesState,
   event: EventRecord,
 ): SubAgentNotesState {
   const { notes, parentByToolCall } = notesFromSnapshot(event.messages);
+  if (
+    notes.length === 0 &&
+    state.notes.length === 0 &&
+    parentByToolCall.size === 0 &&
+    state.parentByToolCall.size === 0 &&
+    state.latestParentMessageId === null &&
+    (state.toolCallOrder?.size ?? 0) === 0
+  ) {
+    return state;
+  }
   return {
     notes,
     latestParentMessageId: null,

@@ -815,4 +815,229 @@ describe('CompactionMarker action integration with ArchivedHistoryProvider', () 
       'Literal <think>example</think> in answer',
     );
   });
+
+  it('renders archived runtime notes outside user-bubble chrome, handles malformed maps safely, and preserves lookalike user rows', async () => {
+    mockGetSessionHistory.mockResolvedValueOnce({
+      history_snapshot: [
+        {
+          role: 'user',
+          id: 'arch-rn-1',
+          content: '[Runtime note] Context size: about 190,000 tokens in use\n<script>bad()</script>',
+        },
+        {
+          role: 'user',
+          id: 'arch-rn-empty',
+          content: '[Runtime note] Generic note content',
+        },
+        {
+          role: 'user',
+          id: 'arch-lookalike',
+          content: '[Runtime note] User typed lookalike',
+        },
+        {
+          role: 'assistant',
+          id: 'arch-assistant-ignored',
+          content: 'Assistant text',
+        },
+        {
+          role: 'user',
+          id: 'toString',
+          content: 'User row matching prototype key',
+        },
+      ],
+      history_runtime_notes: {
+        'arch-rn-1': 'Runtime note · Context ~190,000 tokens · 1× notice threshold',
+        'arch-rn-empty': '',
+        'arch-assistant-ignored': 'Should be ignored for non-user',
+        'arch-bad-type': 123 as unknown as string,
+      },
+      next_cursor: null,
+      prev_cursor: null,
+      earlier_compaction: null,
+    });
+
+    const { container } = render(
+      <ArchivedHistoryViewer
+        initialTarget={{
+          agent: 'test-agent',
+          session: 'test-session',
+          beforeCompaction: 15,
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('archived-runtime-note')).toHaveLength(2);
+    });
+
+    const noteRows = screen.getAllByTestId('archived-runtime-note');
+    expect(noteRows[0]).not.toHaveClass('user');
+    expect(noteRows[0].querySelector('.archived-history-message-role')).toBeNull();
+    const summary0 = noteRows[0].querySelector('summary') as HTMLElement;
+    expect(summary0).toHaveTextContent('Runtime note · Context ~190,000 tokens · 1× notice threshold');
+    expect(summary0.textContent).not.toContain('Runtime note · Runtime note');
+    const body0 = noteRows[0].querySelector('.aui-runtime-note-body') as HTMLElement;
+    expect(body0.textContent).toBe('[Runtime note] Context size: about 190,000 tokens in use\n<script>bad()</script>');
+    expect(body0.querySelectorAll('script, a, img')).toHaveLength(0);
+
+    const summary1 = noteRows[1].querySelector('summary') as HTMLElement;
+    expect(summary1.textContent?.trim()).toBe('Runtime note');
+
+    // Lookalike and prototype-key user rows remain ordinary user bubbles.
+    const userRows = screen.getAllByTestId('archived-msg-user');
+    expect(userRows).toHaveLength(2);
+    expect(userRows[0]).toHaveTextContent('[Runtime note] User typed lookalike');
+    expect(userRows[1]).toHaveTextContent('User row matching prototype key');
+
+    // Assistant row ignored even though its ID was in history_runtime_notes.
+    expect(screen.getByTestId('archived-msg-assistant')).toHaveTextContent('Assistant text');
+    expect(container.querySelectorAll('details.aui-runtime-note')).toHaveLength(2);
+  });
+
+  it('traps Tab and Shift+Tab across visible runtime-note summaries in a notes-only archive with disabled Back', async () => {
+    mockGetSessionHistory.mockResolvedValueOnce({
+      history_snapshot: [
+        {
+          role: 'user',
+          id: 'notes-only-1',
+          content: '[Runtime note] First note',
+        },
+        {
+          role: 'user',
+          id: 'notes-only-2',
+          content: '[Runtime note] Second note',
+        },
+      ],
+      history_runtime_notes: {
+        'notes-only-1': 'Timing: 0.4s',
+        'notes-only-2': 'Timing: 0.8s',
+      },
+      next_cursor: null,
+      prev_cursor: null,
+      earlier_compaction: null,
+    });
+
+    const opener = document.createElement('button');
+    opener.textContent = 'Open Archive';
+    document.body.appendChild(opener);
+    opener.focus();
+
+    const onClose = vi.fn();
+    render(
+      <ArchivedHistoryViewer
+        initialTarget={{
+          agent: 'test-agent',
+          session: 'notes-only',
+          beforeCompaction: 10,
+        }}
+        onClose={onClose}
+      />,
+    );
+
+    const closeBtn = await screen.findByRole('button', { name: 'Close archived history viewer' });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('archived-runtime-note')).toHaveLength(2);
+    });
+
+    const backBtn = screen.getByRole('button', { name: 'Back to more recent archived history' });
+    expect(backBtn).toBeDisabled();
+    expect(document.activeElement).toBe(closeBtn);
+
+    const noteSummaries = screen
+      .getAllByTestId('archived-runtime-note')
+      .map((el) => el.querySelector('summary') as HTMLElement);
+    expect(noteSummaries).toHaveLength(2);
+
+    // Shift+Tab from Close wraps to the last runtime-note summary when no pagination exists.
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(noteSummaries[1]);
+
+    // Tab from last runtime-note summary wraps back to Close.
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Escape invokes onClose.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    document.body.removeChild(opener);
+  });
+
+  it('excludes collapsed details descendants, hidden, inert, and display:none controls while keeping enabled pagination in logical order', async () => {
+    mockGetSessionHistory.mockResolvedValueOnce({
+      history_snapshot: [
+        {
+          role: 'user',
+          id: 'notes-paginated-1',
+          content: '[Runtime note] Paginated note',
+        },
+      ],
+      history_runtime_notes: {
+        'notes-paginated-1': 'Timing: 0.4s',
+      },
+      next_cursor: 'page-2',
+      prev_cursor: null,
+      earlier_compaction: null,
+    });
+
+    render(
+      <ArchivedHistoryViewer
+        initialTarget={{
+          agent: 'test-agent',
+          session: 'paginated-notes',
+          beforeCompaction: 10,
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const closeBtn = await screen.findByRole('button', { name: 'Close archived history viewer' });
+    await waitFor(() => {
+      expect(screen.getByTestId('archived-runtime-note')).toBeInTheDocument();
+    });
+
+    const dialog = screen.getByRole('dialog');
+    const hiddenBtn = document.createElement('button');
+    hiddenBtn.textContent = 'Hidden';
+    hiddenBtn.setAttribute('hidden', '');
+
+    const inertWrap = document.createElement('div');
+    inertWrap.setAttribute('inert', '');
+    const inertBtn = document.createElement('button');
+    inertBtn.textContent = 'Inert';
+    inertWrap.appendChild(inertBtn);
+
+    const displayNoneWrap = document.createElement('div');
+    displayNoneWrap.style.display = 'none';
+    const displayNoneBtn = document.createElement('button');
+    displayNoneBtn.textContent = 'Display None';
+    displayNoneWrap.appendChild(displayNoneBtn);
+
+    const collapsedDetails = document.createElement('details');
+    const collapsedSummary = document.createElement('summary');
+    collapsedSummary.textContent = 'Outer summary';
+    const collapsedInnerBtn = document.createElement('button');
+    collapsedInnerBtn.textContent = 'Collapsed inner button';
+    collapsedDetails.append(collapsedSummary, collapsedInnerBtn);
+
+    // Append inside dialog after pagination so Next page stays before collapsedSummary,
+    // while collapsedInnerBtn, hiddenBtn, inertBtn, displayNoneBtn must be excluded.
+    dialog.append(hiddenBtn, inertWrap, displayNoneWrap, collapsedDetails);
+
+    // Shift+Tab from Close wraps to collapsedSummary (NOT collapsedInnerBtn/inert/hidden/display:none).
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(collapsedSummary);
+
+    // Removing the extra test details makes Next page the last focusable element.
+    dialog.removeChild(collapsedDetails);
+    const nextBtn = screen.getByRole('button', { name: 'Next page' });
+    expect(nextBtn).toBeEnabled();
+    closeBtn.focus();
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(nextBtn);
+
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+  });
 });

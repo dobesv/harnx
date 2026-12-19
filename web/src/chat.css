@@ -1667,6 +1667,13 @@ body {
   padding-top: 0.75rem;
 }
 
+.aui-message + .aui-runtime-note-message,
+.aui-runtime-note-message + .aui-message {
+  border-top: none;
+  padding-top: 0.75rem;
+  margin-top: 0.65rem;
+}
+
 .overflow-x-auto {
   overflow-x: auto;
   max-width: 100%;
@@ -2547,4 +2554,127 @@ body {
   width: 100%;
   min-height: 65vh;
   border: none;
+}
+
+/* Runtime Note Disclosure (shared by main transcript & archived history) */
+.aui-runtime-note-message {
+  align-self: stretch;
+  min-width: 0;
+  max-width: 100%;
+  contain: layout style;
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
+  background: transparent;
+}
+
+.archived-history-runtime-note {
+  width: 100%;
+  min-width: 0;
+  align-self: stretch;
+}
+
+.aui-runtime-note {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.aui-runtime-note-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  min-height: 32px;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--text);
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-md);
+}
+
+@media (pointer: coarse), (max-width: 768px) {
+  .aui-runtime-note-summary {
+    min-height: 44px;
+    padding: 0.55rem 0.75rem;
+  }
+}
+
+.aui-runtime-note-summary::-webkit-details-marker {
+  display: none;
+}
+
+.aui-runtime-note-summary::marker {
+  content: "";
+}
+
+.aui-runtime-note-summary:hover {
+  background: var(--surface-hover);
+  color: var(--text-h);
+}
+
+.aui-runtime-note-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.aui-runtime-note[open] > .aui-runtime-note-summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+
+.aui-runtime-note-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.aui-runtime-note-prefix {
+  font-weight: 600;
+}
+
+.aui-runtime-note-chevron {
+  flex: 0 0 auto;
+  font-size: 0.85rem;
+  line-height: 1;
+  color: var(--text);
+}
+
+.aui-runtime-note-chevron::before {
+  content: "▸";
+}
+
+.aui-runtime-note[open] > .aui-runtime-note-summary .aui-runtime-note-chevron::before {
+  content: "▾";
+}
+
+.aui-runtime-note-body {
+  min-width: 0;
+  padding: 0.65rem 0.75rem;
+  background: var(--surface);
+  border-radius: 0 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-h);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+@media (forced-colors: active) {
+  .aui-runtime-note {
+    border: 1px solid CanvasText;
+  }
+  .aui-runtime-note[open] > .aui-runtime-note-summary {
+    border-bottom: 1px solid CanvasText;
+  }
+  .aui-runtime-note-summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

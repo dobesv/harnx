@@ -9,7 +9,7 @@ cd web
 pnpm test:e2e
 ```
 
-Playwright automatically starts a dev server on port 5174 with MSW enabled (see below).
+Playwright automatically starts a dev server on port 5180 with MSW enabled (see below).
 No manual server startup required.
 
 ## First-Time Setup
@@ -89,8 +89,46 @@ See `web/src/mocks/handlers.ts` for handler implementations.
 
 ## Dev Server Port
 
-Playwright runs the dev server on port **5174** (configured in `playwright.config.ts`).
-The normal `pnpm dev` uses port 5173; e2e uses 5174 to avoid conflicts.
+Playwright runs the dev server on port **5180** (configured in `playwright.config.ts`).
+The normal `pnpm dev` uses port 5173; e2e uses 5180 to avoid conflicts.
+
+## Runtime-Note Performance & Production Contrast (R5)
+
+`web/tests/e2e/perf-runtime-notes.spec.ts` (using `web/tests/e2e/perfRuntimeNotesFixture.ts`
+and `web/playwright.perf.config.ts`) runs separately from `pnpm test:e2e` against a
+production build (`pnpm build` + `pnpm preview` on port 4181) at 1440×900 with 4× CDP
+CPU throttling and controlled browser-routed SSE fixtures (1,000 rows, 100 runtime
+notes, one 100 KiB note; 1 warmup + 5 measured warm runs):
+
+```bash
+cd web
+# 1. Baseline comparison from an unmodified worktree build (required before candidate verification):
+PERF_MODE=baseline PERF_TARGET_DIR=/path/to/baseline/web pnpm exec playwright test -c playwright.perf.config.ts
+# 2. Candidate build & verification (compares initial median against baseline +10% threshold):
+pnpm build
+PERF_MODE=candidate PERF_TARGET_DIR=. pnpm exec playwright test -c playwright.perf.config.ts
+```
+
+- **Retained artifacts (gitignored):** written to `web/.perf-artifacts/perf-runtime-notes/{baseline,candidate}/`
+  (outside Playwright's `test-results/` and `playwright-report/` directories so `pnpm test:e2e`
+  does not delete them): `summary.json`, `contrast-report.json` (candidate), raw Chromium trace JSON
+  (`run-*-trace.json`), V8 toggle CPU profiles (`run-*-ordinary.cpuprofile`, `run-*-large.cpuprofile`),
+  and pre/presented JPEG screenshots.
+- **Compositor correlation & thresholds:** earlier `Screenshot`/`DrawFrame` proxy timing runs do
+  not count as a verified presentation gate. `perf-runtime-notes.spec.ts` verifies presentation by
+  matching the interaction's compositor `Commit` (`commitSeqId`) through `PipelineReporter`
+  `STATE_PRESENTED_ALL` (with zero missing/checkerboarded content) and confirming non-zero pixel diff
+  against the pre-action screenshot. Candidate mode also reads `PERF_BASELINE_SUMMARY` (defaulting to
+  `../baseline/summary.json` relative to `PERF_ARTIFACT_DIR`) and checks that initial correlated
+  presentation median is within `+10%` of baseline. Missing/unverified baseline or uncorrelated frames
+  mark `gateStatus: "UNVERIFIED"` and fail; initial regression `> +10%` or toggle durations `>= 100ms`
+  mark `gateStatus: "VERIFIED_FAIL"` and fail.
+- **Isolation & contrast companions:** `web/src/__tests__/RuntimeNoteProfiler.test.tsx` provides
+  test-only `React.Profiler` and Markdown-parser call-count assertions proving zero unrelated note
+  renders or Markdown reparses on toggle. The second test in `perf-runtime-notes.spec.ts` verifies
+  actual computed light/dark WCAG contrast ratios in the production build (`summary/body >= 4.5:1`,
+  `chevron/focus-outline >= 3.0:1`). Manual `NVDA`+Chrome, `VoiceOver`+Safari, physical touch,
+  `400%` zoom, and OS `forced-colors` checks remain manual release gates.
 
 ## Interactive UI Mode
 
