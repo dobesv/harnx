@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 export interface PerfWireMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -10,6 +12,7 @@ export interface PerfManifest {
   ordinaryNoteId: string;
   largeNoteId: string;
   largeNoteBytes: number;
+  rowManifestSha256: string;
   messages: PerfWireMessage[];
   historyRuntimeNotes: Record<string, string>;
 }
@@ -83,15 +86,54 @@ export function buildPerfManifest(): PerfManifest {
     }
   }
 
+  const largeNoteBytes = Buffer.byteLength(largeBody, 'utf8');
+  const rowManifestSha256 = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        totalRows: messages.length,
+        runtimeNoteCount,
+        ordinaryNoteId,
+        largeNoteId,
+        largeNoteBytes,
+        messages,
+      }),
+    )
+    .digest('hex');
+
   return {
     totalRows: messages.length,
     runtimeNoteCount,
     ordinaryNoteId,
     largeNoteId,
-    largeNoteBytes: Buffer.byteLength(largeBody, 'utf8'),
+    largeNoteBytes,
+    rowManifestSha256,
     messages,
     historyRuntimeNotes,
   };
+}
+
+export function getPerfSnapshotUnitOrder(mode: 'baseline' | 'candidate'): string[] {
+  if (mode === 'baseline') {
+    // Matches base 0fbba17d6 crates/harnx-serve/src/transcript_snapshot.rs:
+    // session_compaction precedes MESSAGES_SNAPSHOT, followed by reasoning & tool_coalesce.
+    return [
+      'CUSTOM:session_compaction',
+      'MESSAGES_SNAPSHOT',
+      'CUSTOM:history_reasoning',
+      'CUSTOM:history_tool_coalesce',
+      'RUN_FINISHED',
+    ];
+  }
+  return [
+    'CUSTOM:history_snapshot_start',
+    'MESSAGES_SNAPSHOT',
+    'CUSTOM:session_compaction',
+    'CUSTOM:history_reasoning',
+    'CUSTOM:history_tool_coalesce',
+    'CUSTOM:history_runtime_notes',
+    'RUN_FINISHED',
+  ];
 }
 
 export function buildPerfSnapshotUnitSse(
@@ -102,7 +144,27 @@ export function buildPerfSnapshotUnitSse(
 ): string {
   const events: Array<Record<string, unknown>> = [];
 
-  if (mode === 'candidate') {
+  if (mode === 'baseline') {
+    events.push({
+      type: 'CUSTOM',
+      name: 'session_compaction',
+      value: { compaction: null },
+    });
+    events.push({
+      type: 'MESSAGES_SNAPSHOT',
+      messages: manifest.messages,
+    });
+    events.push({
+      type: 'CUSTOM',
+      name: 'history_reasoning',
+      value: {},
+    });
+    events.push({
+      type: 'CUSTOM',
+      name: 'history_tool_coalesce',
+      value: {},
+    });
+  } else {
     events.push({
       type: 'CUSTOM',
       name: 'history_snapshot_start',
@@ -115,30 +177,25 @@ export function buildPerfSnapshotUnitSse(
         ],
       },
     });
-  }
-
-  events.push({
-    type: 'MESSAGES_SNAPSHOT',
-    messages: manifest.messages,
-  });
-
-  events.push({
-    type: 'CUSTOM',
-    name: 'session_compaction',
-    value: { compaction: null },
-  });
-  events.push({
-    type: 'CUSTOM',
-    name: 'history_reasoning',
-    value: {},
-  });
-  events.push({
-    type: 'CUSTOM',
-    name: 'history_tool_coalesce',
-    value: {},
-  });
-
-  if (mode === 'candidate') {
+    events.push({
+      type: 'MESSAGES_SNAPSHOT',
+      messages: manifest.messages,
+    });
+    events.push({
+      type: 'CUSTOM',
+      name: 'session_compaction',
+      value: { compaction: null },
+    });
+    events.push({
+      type: 'CUSTOM',
+      name: 'history_reasoning',
+      value: {},
+    });
+    events.push({
+      type: 'CUSTOM',
+      name: 'history_tool_coalesce',
+      value: {},
+    });
     events.push({
       type: 'CUSTOM',
       name: 'history_runtime_notes',

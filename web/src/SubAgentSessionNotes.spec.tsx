@@ -31,6 +31,8 @@ vi.mock('./ChatProvider', async (importOriginal) => {
     HarnxHttpAgent: vi.fn().mockImplementation(function(this: any, options: any) {
       this.options = options;
       this.runAgent = vi.fn();
+      this.isSyncBlocked = vi.fn(() => false);
+      this.abortActiveRuns = vi.fn();
       this.simulateEvent = (event: any) => {
         options.onSubAgentEvent(event);
         dispatchSimulatedCustomEvent(options, event);

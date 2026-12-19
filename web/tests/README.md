@@ -101,34 +101,51 @@ CPU throttling and controlled browser-routed SSE fixtures (1,000 rows, 100 runti
 notes, one 100 KiB note; 1 warmup + 5 measured warm runs):
 
 ```bash
+# 1. Build the unmodified baseline worktree first (`playwright.perf.config.ts` launches `pnpm preview` in PERF_TARGET_DIR):
+(cd /path/to/baseline/web && pnpm build)
+# 2. Baseline comparison from that baseline build (required before candidate verification):
 cd web
-# 1. Baseline comparison from an unmodified worktree build (required before candidate verification):
 PERF_MODE=baseline PERF_TARGET_DIR=/path/to/baseline/web pnpm exec playwright test -c playwright.perf.config.ts
-# 2. Candidate build & verification (compares initial median against baseline +10% threshold):
+# 3. Candidate build & verification (compares initial median against baseline +10% threshold):
 pnpm build
 PERF_MODE=candidate PERF_TARGET_DIR=. pnpm exec playwright test -c playwright.perf.config.ts
 ```
 
-- **Retained artifacts (gitignored):** written to `web/.perf-artifacts/perf-runtime-notes/{baseline,candidate}/`
-  (outside Playwright's `test-results/` and `playwright-report/` directories so `pnpm test:e2e`
-  does not delete them): `summary.json`, `contrast-report.json` (candidate), raw Chromium trace JSON
-  (`run-*-trace.json`), V8 toggle CPU profiles (`run-*-ordinary.cpuprofile`, `run-*-large.cpuprofile`),
-  and pre/presented JPEG screenshots.
-- **Compositor correlation & thresholds:** earlier `Screenshot`/`DrawFrame` proxy timing runs do
-  not count as a verified presentation gate. `perf-runtime-notes.spec.ts` verifies presentation by
-  matching the interaction's compositor `Commit` (`commitSeqId`) through `PipelineReporter`
-  `STATE_PRESENTED_ALL` (with zero missing/checkerboarded content) and confirming non-zero pixel diff
-  against the pre-action screenshot. Candidate mode also reads `PERF_BASELINE_SUMMARY` (defaulting to
-  `../baseline/summary.json` relative to `PERF_ARTIFACT_DIR`) and checks that initial correlated
-  presentation median is within `+10%` of baseline. Missing/unverified baseline or uncorrelated frames
-  mark `gateStatus: "UNVERIFIED"` and fail; initial regression `> +10%` or toggle durations `>= 100ms`
-  mark `gateStatus: "VERIFIED_FAIL"` and fail.
+- **Retained artifacts (gitignored):** written by default to
+  `web/.perf-artifacts/perf-runtime-notes/{baseline-prod-order,candidate-prod-order}/` (or an
+  explicit `PERF_ARTIFACT_DIR`, preserving archived `baseline/`, `candidate/`, `atlas-candidate/`,
+  and `candidate-failed-20261219/` directories outside Playwright's `test-results/` and
+  `playwright-report/` directories so `pnpm test:e2e` does not delete them): `summary.json`,
+  `contrast-report.json` (candidate), raw Chromium trace JSON (`run-*-trace.json`), V8 toggle CPU
+  profiles (`run-*-ordinary.cpuprofile`, `run-*-large.cpuprofile`), and pre/presented JPEG
+  screenshots.
+- **Compositor correlation & baseline parity:** earlier `Screenshot`/`DrawFrame` proxy timing runs
+  and pre-F1 baseline runs (`MESSAGES_SNAPSHOT` before `session_compaction`) do not count as a
+  verified presentation gate. Baseline mode reproduces base `0fbba17d6` wire order
+  (`CUSTOM:session_compaction` before `MESSAGES_SNAPSHOT`), while candidate mode uses the guarded
+  production snapshot unit (`history_snapshot_start` -> `MESSAGES_SNAPSHOT` -> `session_compaction`
+  -> companions -> `history_runtime_notes`). `perf-runtime-notes.spec.ts` binds `Commit`,
+  `ProxyMain::BeginMainFrame`, `MainFrame.Draw`, `AnimationFrame::Presentation`, and
+  `PipelineReporter` spans to the marked renderer `pid`, `layerTreeId`, and full
+  `{source_id, sequence_number}` (confirming `STATE_PRESENTED_ALL` with zero missing/checkerboarded
+  content), verifies full-frame and target-region JPEG pixel changes, monitors all page requests
+  during toggle activation, and requires non-empty V8 CPU profiles. Candidate mode reads
+  `PERF_BASELINE_SUMMARY` (defaulting to `../baseline-prod-order/summary.json` relative to
+  `PERF_ARTIFACT_DIR`) and checks baseline `gitHead` (`0fbba17d68723973564b10044b2bd44d86c2d52a`),
+  clean worktree status, matching browser/CPU/viewport/throttle, identical mode-independent
+  `rowManifestSha256`, baseline `snapshotUnitOrder`, and initial median within `+10%` of baseline.
+  Missing/mismatched baseline or uncorrelated frames mark `gateStatus: "UNVERIFIED"` and fail;
+  initial regression `> +10%` or toggle durations `>= 100ms` mark `gateStatus: "VERIFIED_FAIL"` and
+  fail.
 - **Isolation & contrast companions:** `web/src/__tests__/RuntimeNoteProfiler.test.tsx` provides
-  test-only `React.Profiler` and Markdown-parser call-count assertions proving zero unrelated note
-  renders or Markdown reparses on toggle. The second test in `perf-runtime-notes.spec.ts` verifies
-  actual computed light/dark WCAG contrast ratios in the production build (`summary/body >= 4.5:1`,
-  `chevron/focus-outline >= 3.0:1`). Manual `NVDA`+Chrome, `VoiceOver`+Safari, physical touch,
-  `400%` zoom, and OS `forced-colors` checks remain manual release gates.
+  strict `React.Profiler` render-count and Markdown-parser call-count assertions proving zero
+  unrelated note renders or Markdown reparses on toggle; `perf-runtime-notes.spec.ts` complements
+  that in the production build with sampled V8 CPU profile observation, zero all-page network
+  requests, and strict `details[open]` attribute-only DOM mutations. The second test in
+  `perf-runtime-notes.spec.ts` verifies actual computed light/dark WCAG contrast ratios in the
+  production build (`summary/body >= 4.5:1`, `chevron/focus-outline >= 3.0:1`). Manual `NVDA`+Chrome,
+  `VoiceOver`+Safari, physical touch, `400%` zoom, and OS `forced-colors` checks remain manual
+  release gates.
 
 ## Interactive UI Mode
 

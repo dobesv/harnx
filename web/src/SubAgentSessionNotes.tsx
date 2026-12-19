@@ -151,12 +151,17 @@ function ChildMetricsSubscriber({ note, dispatch }: { note: SubAgentNote; dispat
     },
   }), [note.agent, note.sessionId]);
 
+  useEffect(() => () => {
+    agent.abortActiveRuns?.();
+  }, [agent]);
+
   const runtime = useAgUiRuntime({ agent });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <RuntimeSessionSubscriber
         enabled={true}
         eventsUrl={`/v1/agents/${encodeURIComponent(note.agent)}/sessions/${encodeURIComponent(note.sessionId)}/events`}
+        isSyncBlocked={() => agent.isSyncBlocked()}
       />
     </AssistantRuntimeProvider>
   );

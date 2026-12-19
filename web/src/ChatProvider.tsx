@@ -602,10 +602,26 @@ export class HarnxHttpAgent extends HttpAgent {
       const nextMessages = Array.isArray(nextPayload?.event?.messages)
         ? nextPayload.event.messages
         : undefined;
+      if (isRecovery && nextMessages !== undefined) {
+        registerAgUiSnapshotExtras(nextMessages, {});
+      }
       try {
-        await subscriber?.onMessagesSnapshotEvent?.(nextPayload);
+        const res = await raceWithInvalidation(
+          subscriber?.onMessagesSnapshotEvent?.(nextPayload),
+        );
+        if (res.stale || isStale()) {
+          return undefined;
+        }
       } catch (err) {
+        if (isRecovery) {
+          onTriggerFailure('Snapshot publication failed', err);
+          return undefined;
+        }
         console.error('[HarnxHttpAgent] Failed to deliver snapshot event:', err);
+      } finally {
+        if (nextMessages !== undefined) {
+          unregisterAgUiSnapshotExtras(nextMessages);
+        }
       }
       return nextMessages;
     };
@@ -621,7 +637,7 @@ export class HarnxHttpAgent extends HttpAgent {
       snapshotReasoning = {};
       lastFlushedIdleSnapshot = keepForLateReasoning ? payload : null;
       const flushed = await dispatchSnapshot(payload, reasoning);
-      if (flushed !== undefined) {
+      if (flushed !== undefined && !isStale()) {
         onLegacySnapshotCommitted?.(
           Array.isArray(payload?.event?.messages) ? payload.event.messages : flushed,
         );
@@ -756,8 +772,12 @@ export class HarnxHttpAgent extends HttpAgent {
       } catch (err) {
         abortCommit();
         onTriggerFailure(
-          err instanceof Error ? err.message : 'Snapshot publication failed',
-          err,
+          isRecovery
+            ? 'Snapshot publication failed'
+            : err instanceof Error
+              ? err.message
+              : 'Snapshot publication failed',
+          isRecovery ? undefined : err,
         );
         return { stopPropagation: true };
       } finally {
@@ -919,10 +939,7 @@ export class HarnxHttpAgent extends HttpAgent {
               }
             } else if (expectedName === 'history_runtime_notes') {
               const parsedNotes = parseHistoryRuntimeNotes(event.value);
-              if (parsedNotes === undefined) {
-                return failUnitProtocol('Malformed history_runtime_notes companion');
-              }
-              unit.runtimeNotes = parsedNotes;
+              unit.runtimeNotes = parsedNotes ?? {};
             }
 
             unit.nextCompanionIndex += 1;
@@ -942,14 +959,10 @@ export class HarnxHttpAgent extends HttpAgent {
             return { stopPropagation: true };
           }
 
-          // Inside observe-only recovery before any snapshot commits, suppress
-          // server RUN_ERROR mutation so last committed tuple stays intact.
+          // Inside observe-only recovery, suppress server RUN_ERROR mutation so
+          // the last committed tuple stays intact and trigger bounded failure.
           if (isRecovery && event?.type === 'RUN_ERROR') {
-            const msg =
-              typeof event.message === 'string' && event.message
-                ? event.message
-                : 'Snapshot recovery failed';
-            onTriggerFailure(msg, new Error(msg));
+            onTriggerFailure('Snapshot recovery failed');
             return { stopPropagation: true };
           }
 
@@ -962,7 +975,9 @@ export class HarnxHttpAgent extends HttpAgent {
             flushedMessages = await consumeFlushedMessages();
             if (isStale()) return { stopPropagation: true };
           }
-          this.handleAgentEvent(event);
+          if (!(isRecovery && event?.type === 'MESSAGES_SNAPSHOT')) {
+            this.handleAgentEvent(event);
+          }
           const result = await subscriber?.onEvent?.(payload);
           return withFlushedMessages(result, flushedMessages);
         },
@@ -1023,7 +1038,7 @@ export class HarnxHttpAgent extends HttpAgent {
               lastFlushedIdleSnapshot = null;
               if (Object.keys(parsed).length > 0) {
                 const nextMessages = await dispatchSnapshot(idlePayload, parsed);
-                if (nextMessages !== undefined) {
+                if (nextMessages !== undefined && !isStale()) {
                   onLegacySnapshotCommitted?.(
                     Array.isArray(idlePayload?.event?.messages)
                       ? idlePayload.event.messages
@@ -1065,8 +1080,10 @@ export class HarnxHttpAgent extends HttpAgent {
           if (unit !== null || committingUnit !== null) {
             clearUnit();
             onTriggerFailure(
-              payload.error?.message || 'Snapshot connection failed',
-              payload.error,
+              isRecovery
+                ? 'Snapshot connection failed'
+                : payload.error?.message || 'Snapshot connection failed',
+              isRecovery ? undefined : payload.error,
             );
             return undefined;
           }
@@ -1123,10 +1140,12 @@ export class HarnxHttpAgent extends HttpAgent {
     initialCause?: unknown;
     onRunFailedAlreadyReported: () => void;
   }): Promise<any> {
-    const { outerSignal, threadId, subscriber, initialReason } = opts;
+    const { outerSignal, threadId, subscriber } = opts;
     const recoveryAbortController = new AbortController();
     let recoveryTimedOut = false;
     let recoveryError: Error | null = null;
+    let recoveryHttpStatus: number | undefined;
+    let recoveryTransportError = false;
     let committedSnapshotInRecovery = false;
 
     const onOuterAbort = () => {
@@ -1139,7 +1158,7 @@ export class HarnxHttpAgent extends HttpAgent {
     outerSignal.addEventListener('abort', onOuterAbort, { once: true });
 
     let coordinator!: ReturnType<HarnxHttpAgent['createSnapshotCoordinator']>;
-    const deadlineTimer = setTimeout(() => {
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
       recoveryTimedOut = true;
       coordinator?.invalidate();
       recoveryAbortController.abort(
@@ -1147,10 +1166,45 @@ export class HarnxHttpAgent extends HttpAgent {
       );
     }, SNAPSHOT_UNIT_TIMEOUT_MS);
 
+    const disarmInitialDeadline = () => {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+    };
+
+    const recoveryFetch: typeof fetch = async (input, init) => {
+      let response: Response;
+      try {
+        response = await observedFetch(input, init);
+      } catch (err) {
+        if (
+          isAbortError(err) ||
+          recoveryAbortController.signal.aborted ||
+          outerSignal.aborted
+        ) {
+          throw err;
+        }
+        if (err instanceof TypeError) {
+          recoveryTransportError = true;
+        }
+        throw new Error('Failed to recover session snapshot');
+      }
+      if (!response.ok) {
+        recoveryHttpStatus = response.status;
+        void response.body?.cancel().catch(() => {});
+        return new Response(null, {
+          status: response.status,
+          statusText: 'Recovery failed',
+        });
+      }
+      return response;
+    };
+
     const recoveryAgent = new HttpAgent({
       url: this.agentUrl,
       headers: { ...this.agentHeaders },
-      fetch: observedFetch,
+      fetch: recoveryFetch,
       threadId: threadId ?? this.threadId,
       initialMessages: [],
       initialState: EMPTY_STATE,
@@ -1162,31 +1216,57 @@ export class HarnxHttpAgent extends HttpAgent {
       outerSignal,
       abortSignal: recoveryAbortController.signal,
       onTriggerFailure: (reason, cause) => {
+        if (isTransportFailure(cause, reason)) {
+          recoveryTransportError = true;
+        }
         if (!recoveryError) {
-          recoveryError = cause instanceof Error ? cause : new Error(reason);
+          recoveryError = new Error(reason || 'Failed to recover session snapshot');
         }
         coordinator.invalidate();
         recoveryAbortController.abort(
-          new DOMException(reason, 'AbortError'),
+          new DOMException('Snapshot recovery aborted', 'AbortError'),
         );
       },
       onCommitExplicitUnit: (completedUnit, cleanedRawMessages) => {
         committedSnapshotInRecovery = true;
+        disarmInitialDeadline();
         this.applyCommittedExplicitUnit(completedUnit, cleanedRawMessages);
       },
       onLegacySnapshotCommitted: (messages) => {
         committedSnapshotInRecovery = true;
+        disarmInitialDeadline();
         this.recoveryExhausted = false;
         if (messages !== undefined) {
-          this.setMessages(stripHarnxDisplayFromMessages(messages));
+          const cleanedMessages = stripHarnxDisplayFromMessages(messages);
+          this.snapshotResultIds = snapshotToolResultIds(cleanedMessages);
+          this.onSubAgentEvent({
+            type: 'MESSAGES_SNAPSHOT',
+            messages: cleanedMessages,
+          });
+          this.setMessages(cleanedMessages);
         }
       },
       onSyncAgentMessages: (messages) => {
         this.setMessages(stripHarnxDisplayFromMessages(messages));
       },
       onRecoveryRunFailed: (error) => {
+        if (isTransportFailure(error, error?.message ?? '')) {
+          recoveryTransportError = true;
+        }
+        const status =
+          typeof (error as unknown as { status?: unknown })?.status === 'number'
+            ? (error as unknown as { status: number }).status
+            : undefined;
+        if (status !== undefined && recoveryHttpStatus === undefined) {
+          recoveryHttpStatus = status;
+        }
+        const effectiveStatus = recoveryHttpStatus ?? status;
         if (!recoveryError) {
-          recoveryError = error;
+          recoveryError = new Error(
+            typeof effectiveStatus === 'number' && effectiveStatus >= 400
+              ? `Failed to recover session snapshot (HTTP ${effectiveStatus})`
+              : 'Failed to recover session snapshot',
+          );
         }
       },
     });
@@ -1207,13 +1287,21 @@ export class HarnxHttpAgent extends HttpAgent {
       if (outerSignal.aborted) {
         return undefined;
       }
-      if (!committedSnapshotInRecovery) {
+      const pendingRecoveryError = recoveryError as Error | null;
+      if (
+        pendingRecoveryError !== null ||
+        recoveryTimedOut ||
+        !committedSnapshotInRecovery ||
+        coordinator.hasOpenUnit()
+      ) {
         throw (
-          recoveryError ??
+          pendingRecoveryError ??
           new Error(
             recoveryTimedOut
               ? 'Timed out recovering session snapshot'
-              : initialReason || 'Failed to recover session snapshot',
+              : typeof recoveryHttpStatus === 'number' && recoveryHttpStatus >= 400
+                ? `Failed to recover session snapshot (HTTP ${recoveryHttpStatus})`
+                : 'Failed to recover session snapshot',
           )
         );
       }
@@ -1222,27 +1310,33 @@ export class HarnxHttpAgent extends HttpAgent {
       if (outerSignal.aborted) {
         return undefined;
       }
-      const rawFailure =
-        recoveryError ??
-        (recoveryTimedOut
-          ? new Error('Timed out recovering session snapshot')
-          : err instanceof Error
-            ? err
-            : new Error(String(err || initialReason)));
-      const fallbackMessage =
-        initialReason && !isAbortError(initialReason)
-          ? initialReason
-          : 'Failed to recover session snapshot';
-      const failureMessage =
-        rawFailure.message && !isAbortError(rawFailure.message)
-          ? rawFailure.message
-          : fallbackMessage;
-      const failure = isBenignRunAbort(rawFailure, rawFailure.message)
-        ? new Error(failureMessage)
-        : rawFailure;
-      this.recoveryExhausted = !committedSnapshotInRecovery;
+      if (
+        isTransportFailure(
+          err,
+          err instanceof Error ? err.message : String(err ?? ''),
+        )
+      ) {
+        recoveryTransportError = true;
+      }
+      const errStatus =
+        typeof (err as unknown as { status?: unknown })?.status === 'number'
+          ? (err as unknown as { status: number }).status
+          : undefined;
+      const effectiveStatus = recoveryHttpStatus ?? errStatus;
+      const recordedRecoveryError = recoveryError as Error | null;
+      const failureMessage = recoveryTimedOut
+        ? 'Timed out recovering session snapshot'
+        : typeof effectiveStatus === 'number' && effectiveStatus >= 400
+          ? `Failed to recover session snapshot (HTTP ${effectiveStatus})`
+          : recordedRecoveryError && !isAbortError(recordedRecoveryError.message)
+            ? recordedRecoveryError.message
+            : 'Failed to recover session snapshot';
+      const failure = recoveryTransportError
+        ? new TypeError(failureMessage)
+        : new Error(failureMessage);
+      this.recoveryExhausted = true;
       opts.onRunFailedAlreadyReported();
-      this.handleRunFailure(failure.message || 'Failed to recover session snapshot', failure);
+      this.handleRunFailure(failure.message, failure);
       await subscriber?.onRunFailed?.({
         error: failure,
         messages: this.messages,
@@ -1260,7 +1354,7 @@ export class HarnxHttpAgent extends HttpAgent {
       });
       throw failure;
     } finally {
-      clearTimeout(deadlineTimer);
+      disarmInitialDeadline();
       outerSignal.removeEventListener('abort', onOuterAbort);
       coordinator.invalidate();
       coordinator.cleanup();

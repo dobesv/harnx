@@ -54,15 +54,22 @@ display.
   and `session_history/{groups,projection}.rs` (`session/history` and HTTP
   history pages). The `ModelEvent::Final` fallback
   `ag_ui.rs::emit_final_content` calls `split_history_reasoning` directly
-  (thoughts re-emitted only when none were streamed as THINKING events). Stripped reasoning is returned as a
-  `history_reasoning` map keyed by the emitted assistant row ID: a sibling of
-  `history_snapshot` in RPC/HTTP responses, and — only when an SSE request
-  opts in via `x-harnx-snapshot-features: history-reasoning` — a
-  `CUSTOM history_reasoning` event immediately after each MESSAGES_SNAPSHOT
-  (`transcript_snapshot.rs::SnapshotFeatures`). The web client consumes the
-  structured map (`ChatProvider.tsx` injects synthetic `role: "reasoning"`
-  rows; `historyReasoningSupport.ts` flags support), so `thinkBlocks.ts`
-  inline splitting is an assistant-only legacy fallback for older servers.
+  (thoughts re-emitted only when none were streamed as THINKING events). Stripped
+  reasoning is returned as a `history_reasoning` map keyed by the emitted
+  assistant row ID: a sibling of `history_snapshot` in RPC/HTTP responses, and —
+  when an SSE request opts in via `x-harnx-snapshot-features`
+  (`history-reasoning`) — a `CUSTOM history_reasoning` companion event
+  (`transcript_snapshot.rs::SnapshotFeatures`). Without `runtime-notes`,
+  `history_reasoning` follows each `MESSAGES_SNAPSHOT` immediately; when
+  `runtime-notes` is also negotiated, `session_compaction` precedes
+  `history_reasoning` inside the explicit snapshot unit (see
+  [`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions)).
+  The web client consumes the structured map (`ChatProvider.tsx` injects
+  synthetic `role: "reasoning"` rows and exposes committed snapshot state via
+  `useAgUiDisplayExtras().hasHistoryReasoning`, falling back to
+  `historyReasoningSupport.ts` only when the sidecar is absent —
+  `MessageTextPart.tsx`), so `thinkBlocks.ts` inline splitting is an
+  assistant-only legacy fallback for older servers.
 - CLI raw/non-TTY output keeps literal tags byte-for-byte — scripts may parse it
   (`raw_and_non_tty_output_remain_byte_identical` in `cli_thought_tests.rs`).
   TTY output instead prints a dim `Thinking` label plus DarkGray DIM+ITALIC
@@ -181,19 +188,35 @@ for TUI and CLI, and the TUI classifies id-first (`push_user_role_item`,
 prefix still renders as `UserText`; id-less callers (live `UserEvent::Message`
 carries only content) fall back to content matching.
 
-Adding a runtime-note kind requires two changes: a `compact_display` arm in
-`harnx-core/src/runtime_note.rs` and a producer contract test in `harnx-runtime`
-that runs the producer's exact output through `compact_display` (see
-`config/session/replay/runtime_note.rs`, `timing_notice.rs`, the compaction
-summary test in `config/session.rs`, and the context-size note test in
-`config/context_size_notice_tests.rs`). Without the contract test, producer wording
-drift silently degrades the note to the truncated-first-line fallback.
+Adding a runtime-note kind requires updating both TUI/CLI and Web formatting
+and tests:
 
-In the Web UI (`web/`), opted-in servers emit `history_runtime_notes` (bounded to
-120 Unicode scalars with `Runtime note` generic fallback for unknown or
-receipt-only legacy notices via `crates/harnx-serve/src/history_projection.rs`
-and `harnx-core::runtime_note::known_summary`). `ChatProvider.tsx` commits those
-labels atomically with `MESSAGES_SNAPSHOT` via `harnxDisplay` user-row metadata,
+1. Add a `compact_display` arm in `crates/harnx-core/src/runtime_note.rs` (for
+   TUI/CLI) **and** a `known_summary` arm (`compact_known_prose` plus any format
+   validation in `crates/harnx-core/src/runtime_note.rs`, or
+   `known_timing_display` in `timing_identity.rs` for timing notices) for Web.
+   Without `known_summary`, Web degrades to the generic `"Runtime note"`
+   fallback instead of `compact_display`'s truncated-first-line fallback.
+2. Add producer contract tests in `harnx-runtime` that run the producer's exact
+   output through both `compact_display` and `known_summary` (see
+   `config/session/replay/runtime_note.rs`, `timing_notice.rs`, and
+   `config/context_size_notice_tests.rs`, plus the compaction summary check in
+   `config/session.rs`), along with Web label tests in
+   `crates/harnx-core/src/runtime_note/web_tests.rs` (and
+   `crates/harnx-serve/src/snapshot_source/tests/runtime_notes.rs` / `web/` if
+   Web rendering or snapshot transport changes). Without contract tests,
+   producer wording drift silently degrades the note to fallback labels.
+
+In the Web UI (`web/`), when the client opts in via
+`x-harnx-snapshot-features: runtime-notes` (and on `session/get`,
+`session/history`, and `GET .../history`), the server emits
+`history_runtime_notes` (bounded to 120 Unicode scalars with `"Runtime note"`
+generic fallback for unknown, malformed, or receipt-only legacy notices via
+`crates/harnx-serve/src/history_projection.rs` and
+`harnx-core::runtime_note::known_summary`). `ChatProvider.tsx` commits those
+labels atomically with `MESSAGES_SNAPSHOT` via `__harnx_display` user-row metadata
+(stripped before SDK assignment and outbound serialization in
+`web/src/runtimeNoteDisplay.ts` / `toAgUiMessages`),
 and `App.tsx::ChatMessage` and `ArchivedHistoryMessages.tsx::MessageRow` branch
 classified rows before user-bubble/Markdown rendering into the shared native
 disclosure `web/src/components/RuntimeNoteBlock.tsx`. Disclosures start closed,

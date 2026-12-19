@@ -66,34 +66,46 @@ The proxy is configured to be **SSE-safe**. It disables buffering for `text/even
     blocks (`web/src/components/ThinkingBlock.tsx`), open while streaming and
     collapsed when done or on reload. Two hydration wire formats are supported:
     - **Structured `history_reasoning` (current)**: `ChatProvider.tsx` sends
-      `x-harnx-snapshot-features: history-reasoning` on same-origin requests
-      (omitted on cross-origin URLs to avoid CORS preflight failures against
-      older servers) so SSE streams emit a companion `CUSTOM` event
-      (`name: "history_reasoning"`, `value: Record<string, string[]>`)
-      immediately after each `MESSAGES_SNAPSHOT`. `HarnxHttpAgent` consumes this
-      control metadata and injects synthetic `role: "reasoning"` messages
-      (`id: "<ownerId>:reasoning-<index>"`) immediately before each owning
-      assistant message so `@assistant-ui/react-ag-ui` hydrates reasoning parts
-      without exposing the raw custom event. Each `history_reasoning` map
-      replaces the previous map (including `{}`). RPC/HTTP history responses
-      (`session/get`, `session/history`, `GET .../history`) include the same
-      sibling `history_reasoning` map for `ArchivedHistoryMessages.tsx`.
+      `x-harnx-snapshot-features: history-reasoning, tool-coalesce, runtime-notes`
+      on same-origin requests (omitted on cross-origin URLs to avoid CORS
+      preflight failures against older servers) so SSE streams emit explicit
+      snapshot units: `[lifecycle closes if needed]`, `history_snapshot_start`,
+      `MESSAGES_SNAPSHOT`, `session_compaction` (always present, including
+      `null`), enabled `history_reasoning` (`name: "history_reasoning"`,
+      `value: Record<string, string[]>`), enabled `history_tool_coalesce`, and
+      `history_runtime_notes` last (legacy servers without `runtime-notes` emit
+      `session_compaction`, lifecycle closes, `MESSAGES_SNAPSHOT`, and then
+      `history_reasoning` / `history_tool_coalesce`; see
+      [`harnx-serve` history docs](../crates/harnx-serve/docs/history.md#runtime-note-display-companions)).
+      `HarnxHttpAgent` consumes this control metadata and injects synthetic
+      `role: "reasoning"` messages (`id: "<ownerId>:reasoning-<index>"`)
+      immediately before each owning assistant message so
+      `@assistant-ui/react-ag-ui` hydrates reasoning parts without exposing the
+      raw custom event. Each `history_reasoning` map replaces the previous map
+      (including `{}`). RPC/HTTP history responses (`session/get`,
+      `session/history`, `GET .../history`) include the same sibling
+      `history_reasoning` map for `ArchivedHistoryMessages.tsx`.
     - **Legacy inline `<think>`/`<thinking>` tags (fallback)**: older servers
       without `history_reasoning` emit inline tags inside assistant message
-      content. Both `MessageTextPart.tsx` and `ArchivedHistoryMessages.tsx`
-      parse inline tags only for `assistant` messages and only when
-      `history_reasoning` has not been received on the session or history
-      response, so literal `<think>`/`<thinking>` tags in user/system rows or
-      modern assistant answers render verbatim in both views.
+      content. `MessageTextPart.tsx` reads
+      `useAgUiDisplayExtras<HarnxDisplaySidecar>()?.hasHistoryReasoning` when the
+      sidecar is present and falls back to `useHistoryReasoningSupport()` only
+      when the sidecar is absent; `ArchivedHistoryMessages.tsx` checks whether
+      `history_reasoning` is present on the RPC/HTTP history response. Both
+      parse inline tags only for `assistant` messages and only when structured
+      `history_reasoning` is absent, so literal `<think>`/`<thinking>` tags in
+      user/system rows or modern assistant answers render verbatim in both views.
     - **Upgrade / cross-origin note**: servers strip inline `<think>` tags from
       assistant snapshot text unconditionally and deliver reasoning via
-      `history_reasoning` only when requested by `x-harnx-snapshot-features:
-      history-reasoning`. Because that header is sent only on same-origin
-      requests, cross-origin web deployments do not receive structured
-      reasoning in the main transcript (archived history still displays it via
-      RPC/HTTP). Old web builds paired with a new server also lose thinking in
-      hydrated reloads because they do not send the opt-in header; deploy
-      matching web assets alongside the server (server-first for cross-origin).
+      `history_reasoning` only when requested by `x-harnx-snapshot-features`
+      (`history-reasoning, tool-coalesce, runtime-notes`). Because that header
+      is sent only on same-origin requests, cross-origin web deployments do not
+      receive structured `history_reasoning`, `history_tool_coalesce`, or
+      `history_runtime_notes` in the main transcript (archived history still
+      displays them via RPC/HTTP). Old web builds paired with a new server also
+      lose thinking in hydrated reloads because they do not send the opt-in
+      header; deploy matching web assets alongside the server (server-first for
+      cross-origin).
 - **Out of Scope** (Deferred to `harnx-webui-parity` backlog):
   - General transcript message editing and history rewinding.
   - Model switching.

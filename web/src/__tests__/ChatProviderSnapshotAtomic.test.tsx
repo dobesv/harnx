@@ -2250,4 +2250,825 @@ describe('T3: Atomic runtime snapshot publication & bounded recovery', () => {
     expect(callCount).toBe(2);
     expect(screen.getByRole('alert')).toBeInTheDocument();
   });
+
+  it('disarms initial 10s recovery deadline after first coherent publication so long-running attach delta + terminal succeed past 10s, while retaining per-unit 10s watchdog for later units', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u0', role: 'user', content: 'stale' }],
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary failed mid-unit' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'u1', role: 'user', content: 'hello' },
+            { id: 'rn1', role: 'user', content: '[Runtime note] info' },
+          ],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(4, 'a0', 'Compacted 4') },
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: { rn1: 'Runtime note · info' },
+        });
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    // Trigger refresh -> primary fails -> recovery commits coherent unit 1 before 10s
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=Runtime note · info');
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('4');
+
+    // Keep recovery stream open past 10s (15s) -> initial deadline MUST be cleared (no abort, no alert, no 3rd POST)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(controllers[1].signal?.aborted).toBe(false);
+    expect(requests.length).toBe(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Deliver live streaming delta + terminal past 10s on healthy recovery attach!
+    await act(async () => {
+      controllers[1].send({ type: 'TEXT_MESSAGE_START', messageId: 'a_live', role: 'assistant' });
+      controllers[1].send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'a_live', delta: 'post-10s delta' });
+      controllers[1].send({ type: 'TEXT_MESSAGE_END', messageId: 'a_live' });
+      controllers[1].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r-rec' });
+      controllers[1].close();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('messages-json').textContent).toContain(':assistant:note=:r=0:t=post-10s delta');
+    expect(probeRef.current?.isRunning).toBe(false);
+  });
+
+  it('retains per-unit 10s watchdog for later snapshot units on a post-10s recovery stream and latches exhaustion when that later unit stalls', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u1', role: 'user', content: 'committed-first' }],
+        });
+        ctrl.send({ type: 'CUSTOM', name: 'session_compaction', value: { compaction: null } });
+        ctrl.send({ type: 'CUSTOM', name: 'history_runtime_notes', value: {} });
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getByTestId('messages-json').textContent).toContain('u1:user');
+
+    // Past initial 10s (12s) -> still healthy
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(controllers[1].signal?.aborted).toBe(false);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Now a 2nd explicit unit arrives on the recovery stream and stalls mid-unit!
+    await act(async () => {
+      controllers[1].send({
+        type: 'CUSTOM',
+        name: 'history_snapshot_start',
+        value: { companions: ['session_compaction', 'history_runtime_notes'] },
+      });
+      controllers[1].send({
+        type: 'MESSAGES_SNAPSHOT',
+        messages: [{ id: 'u2_stalled', role: 'user', content: 'must-not-commit' }],
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(controllers[1].signal?.aborted).toBe(false);
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('u2_stalled');
+
+    // Advance past the 2nd unit's 10s per-unit watchdog -> aborts, retains 1st tuple, shows alert, latches zero 3rd POST!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_200);
+    });
+    expect(controllers[1].signal?.aborted).toBe(true);
+    expect(requests.length).toBe(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByTestId('messages-json').textContent).toContain('u1:user');
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('u2_stalled');
+
+    // Queued session-updated wakeups and extra timer ticks cannot trigger a 3rd POST
+    await act(async () => {
+      ControllableMockEventSource.instances.at(-1)?.emit('session-updated', '{}');
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(requests.length).toBe(2);
+  });
+
+  it('retains last committed tuple, reports finite failure once, and latches exhaustion across wakeups/timers when post-publication RUN_ERROR occurs during recovery, clearing only on deliberate user action', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'u1', role: 'user', content: 'committed-before-err' },
+            { id: 'rn1', role: 'user', content: '[Runtime note] preserved' },
+          ],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(9, 'a0', 'Summary 9') },
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: { rn1: 'Preserved note' },
+        });
+      } else if (idx === 2) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-user' });
+        ctrl.send({ type: 'TEXT_MESSAGE_START', messageId: 'a_user', role: 'assistant' });
+        ctrl.send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'a_user', delta: 'user-recovered' });
+        ctrl.send({ type: 'TEXT_MESSAGE_END', messageId: 'a_user' });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r-user' });
+        ctrl.close();
+      } else if (idx === 3) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-after-user' });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r-after-user' });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    // Primary fails -> recovery commits tuple 1
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('9');
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=Preserved note');
+
+    // Recovery now fails with post-first-publication RUN_ERROR (and closes cleanly as SDK swallows AbortError)
+    await act(async () => {
+      controllers[1].send({ type: 'RUN_ERROR', message: 'post-commit stream failure' });
+      controllers[1].close();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // Must retain committed tuple, show finite alert ONCE, release running state, and NEVER issue 3rd POST!
+    expect(requests.length).toBe(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('9');
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=Preserved note');
+    expect(probeRef.current?.isRunning).toBe(false);
+
+    // Timers + queued session-updated wakeups + late callback after close must NOT trigger a 3rd POST or duplicate alert
+    await act(async () => {
+      controllers[1].send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'late', delta: 'late' });
+      ControllableMockEventSource.instances.at(-1)?.emit('session-updated', '{}');
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+
+    // Deliberate user action clears exhaustion and completes cleanly, unblocking subsequent session-updated refreshes
+    await act(async () => {
+      void probeRef.current!.aui.thread().startRun({ parentId: null });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(requests.length).toBe(3);
+    expect(probeRef.current?.isRunning).toBe(false);
+    expect(screen.getByTestId('messages-json').textContent).toContain(':assistant:note=:r=0:t=user-recovered');
+
+    await act(async () => {
+      ControllableMockEventSource.instances.at(-1)?.emit('session-updated', '{}');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(4);
+  });
+
+  it('retains last committed tuple, reports finite failure once, and latches exhaustion when post-first-publication subsequent unit closes incomplete during recovery', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u1', role: 'user', content: 'first-committed' }],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(7, 'a0', 'Summary 7') },
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: {},
+        });
+        // Subsequent unit starts then stream ends before completion (RUN_FINISHED/close without final companion)
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u_incomplete', role: 'user', content: 'incomplete-second' }],
+        });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r-rec' });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('7');
+    expect(screen.getByTestId('messages-json').textContent).toContain('u1:user');
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('u_incomplete');
+    expect(probeRef.current?.isRunning).toBe(false);
+
+    // Queued wakeups and timers cannot trigger a 3rd POST
+    await act(async () => {
+      ControllableMockEventSource.instances.at(-1)?.emit('session-updated', '{}');
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+  });
+
+  it('commits arrived malformed optional history_runtime_notes as empty replacement labels without aborting complete unit, and ignores stray final map', async () => {
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'u1', role: 'user', content: 'hello' },
+            { id: 'rn1', role: 'user', content: '[Runtime note] stale label' },
+          ],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(1, 'a0', 'Compaction 1') },
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: { rn1: 'Initial label' },
+        });
+        // Stray final companion when NO unit is open must be ignored cleanly
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: { u1: 'Should never attach' },
+        });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r0' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'u1', role: 'user', content: 'hello' },
+            { id: 'rn1', role: 'user', content: '[Runtime note] cleared label' },
+          ],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(2, 'a0', 'Compaction 2') },
+        });
+        // Arrived malformed optional history_runtime_notes -> MUST commit empty replacement labels (clearing stale rn1 label) without recovery!
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: ['malformed-array'],
+        });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('compaction-seq').textContent).toBe('1'));
+    expect(requests.length).toBe(1);
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=Initial label');
+    expect(screen.getByTestId('messages-json').textContent).toContain('u1:user:note=:');
+
+    // Trigger next run whose complete unit delivers malformed history_runtime_notes
+    await act(async () => {
+      void probeRef.current!.aui.thread().startRun({ parentId: null });
+    });
+    await waitFor(() => expect(screen.getByTestId('compaction-seq').textContent).toBe('2'));
+    await waitFor(() => expect(probeRef.current?.isRunning).toBe(false));
+
+    // Committed cleanly with empty replacement labels and ZERO recovery POST!
+    expect(requests.length).toBe(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn1:user:note=:');
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('Initial label');
+  });
+
+  it.each([
+    {
+      name: 'duplicate history_snapshot_start',
+      emitInvalid: (ctrl: SseController) => {
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'bad_dup', role: 'user', content: 'bad_dup' }],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+      },
+    },
+    {
+      name: 'malformed history_snapshot_start',
+      emitInvalid: (ctrl: SseController) => {
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['unknown_companion'] },
+        });
+      },
+    },
+    {
+      name: 'malformed session_compaction',
+      emitInvalid: (ctrl: SseController) => {
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'bad_comp', role: 'user', content: 'bad_comp' }],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: 'not-an-object' },
+        });
+      },
+    },
+  ])('triggers finite recovery and blocks bad publication on $name', async ({ emitInvalid }) => {
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        emitInvalid(ctrl);
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'good_rec', role: 'user', content: 'recovered' }],
+        });
+        ctrl.send({ type: 'CUSTOM', name: 'session_compaction', value: { compaction: null } });
+        ctrl.send({ type: 'CUSTOM', name: 'history_runtime_notes', value: {} });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('messages-json').textContent).toContain('good_rec:user'));
+    await waitFor(() => expect(probeRef.current?.isRunning).toBe(false));
+    expect(requests.length).toBe(2);
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('bad_dup');
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('bad_comp');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('acks legacy no-prelude recovery commit, disarms 10s deadline past 10s, and rolls back full controller state if legacy recovery import fails', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        // Baseline explicit commit
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [
+            { id: 'u_base', role: 'user', content: 'base' },
+            { id: 'rn_base', role: 'user', content: '[Runtime note] base' },
+          ],
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'session_compaction',
+          value: { compaction: makeCompaction(3, 'a0', 'Summary 3') },
+        });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_runtime_notes',
+          value: { rn_base: 'Base note' },
+        });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r0' });
+        ctrl.close();
+      } else if (idx === 1) {
+        // Next run fails mid-unit to trigger recovery
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 2) {
+        // Legacy recovery (no history_snapshot_start) emits MESSAGES_SNAPSHOT
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r2' });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u_legacy_fail', role: 'user', content: 'must-roll-back' }],
+        });
+        ctrl.send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r2' });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requests.length).toBe(1);
+    expect(screen.getByTestId('compaction-seq').textContent).toBe('3');
+    expect(screen.getByTestId('messages-json').textContent).toContain('rn_base:user:note=Base note');
+
+    // Inject controller import failure AFTER applyExternalMessages mutates session during legacy recovery
+    const origApply = AgUiThreadController.prototype.applyExternalMessages;
+    vi.spyOn(AgUiThreadController.prototype, 'applyExternalMessages').mockImplementationOnce(function (
+      this: unknown,
+      msgs: Parameters<typeof origApply>[0],
+    ) {
+      origApply.call(this, msgs);
+      throw new Error('Legacy import boom');
+    });
+
+    await act(async () => {
+      void Promise.resolve(probeRef.current!.aui.thread().startRun({ parentId: null })).catch(() => {});
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    // Legacy recovery failed import -> MUST roll back full controller state, report finite failure ONCE, and NOT issue 4th POST!
+    expect(requests.length).toBe(3);
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    const mountedController = getMountedController();
+    const nonOptimisticIds = mountedController.session
+      .export()
+      .messages.filter((item: { message: { metadata?: { isOptimistic?: boolean } } }) => !item.message.metadata?.isOptimistic)
+      .map((item: { message: { id: string } }) => item.message.id);
+    expect(nonOptimisticIds).toEqual(['u_base', 'rn_base']);
+    expect(mountedController.displayExtras).toMatchObject({
+      compactionMetadata: expect.objectContaining({ compaction_seq: 3 }),
+      runtimeNotes: { rn_base: 'Base note' },
+    });
+    expect(screen.getByTestId('messages-json').textContent).not.toContain('u_legacy_fail');
+  });
+
+  it('disarms initial 10s recovery deadline after legacy no-prelude snapshot publication so live delta + terminal succeed past 10s', async () => {
+    vi.useFakeTimers();
+    const controllers: SseController[] = [];
+    const { fetchMock, requests } = createSseMockFetch((idx, ctrl) => {
+      controllers[idx] = ctrl;
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 1) {
+        // Legacy no-prelude recovery: sends MESSAGES_SNAPSHOT and stays open past 10s before live delta + RUN_FINISHED
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({
+          type: 'MESSAGES_SNAPSHOT',
+          messages: [{ id: 'u_legacy', role: 'user', content: 'legacy committed' }],
+        });
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    // Wait for legacy 50ms snapshot flush + recovery commit
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.getByTestId('messages-json').textContent).toContain('u_legacy:user');
+
+    // Advance past 10s initial deadline -> must NOT abort!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(controllers[1].signal?.aborted).toBe(false);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      controllers[1].send({ type: 'TEXT_MESSAGE_START', messageId: 'a_legacy', role: 'assistant' });
+      controllers[1].send({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'a_legacy', delta: 'legacy-live' });
+      controllers[1].send({ type: 'TEXT_MESSAGE_END', messageId: 'a_legacy' });
+      controllers[1].send({ type: 'RUN_FINISHED', threadId: 't1', runId: 'r-rec' });
+      controllers[1].close();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(requests.length).toBe(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByTestId('messages-json').textContent).toContain(':assistant:note=:r=0:t=legacy-live');
+  });
+
+  it('bounds recovery error diagnostics so HTTP error bodies and RUN_ERROR payloads never leak to alert UI or console', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // Case 1: HTTP 500 with sensitive response body during recovery
+    const httpBodySentinel = 'SECRET_HTTP_BODY_SENTINEL_XYZ';
+    const encoder = new TextEncoder();
+    let callIdx = 0;
+    globalThis.fetch = vi.fn(async () => {
+      const idx = callIdx++;
+      if (idx === 0) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const send = (ev: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+            send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+            send({
+              type: 'CUSTOM',
+              name: 'history_snapshot_start',
+              value: { companions: ['session_compaction', 'history_runtime_notes'] },
+            });
+            send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      return new Response(httpBodySentinel, { status: 500, statusText: 'Internal Server Error' });
+    }) as any;
+
+    const probeRef = React.createRef<ProbeState | null>() as React.MutableRefObject<ProbeState | null>;
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s1"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+    expect(screen.getByRole('alert').textContent).not.toContain(httpBodySentinel);
+    expect(JSON.stringify(consoleErrorSpy.mock.calls)).not.toContain(httpBodySentinel);
+    expect(JSON.stringify(consoleWarnSpy.mock.calls)).not.toContain(httpBodySentinel);
+
+    cleanup();
+    consoleErrorSpy.mockClear();
+    consoleWarnSpy.mockClear();
+
+    // Case 2: RUN_ERROR payload message during recovery
+    const runErrorSentinel = 'SECRET_RUN_ERROR_SENTINEL_ABC';
+    const { fetchMock } = createSseMockFetch((idx, ctrl) => {
+      if (idx === 0) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r0' });
+        ctrl.send({
+          type: 'CUSTOM',
+          name: 'history_snapshot_start',
+          value: { companions: ['session_compaction', 'history_runtime_notes'] },
+        });
+        ctrl.send({ type: 'RUN_ERROR', message: 'primary unit failed' });
+        ctrl.close();
+      } else if (idx === 1) {
+        ctrl.send({ type: 'RUN_STARTED', threadId: 't1', runId: 'r-rec' });
+        ctrl.send({ type: 'RUN_ERROR', message: runErrorSentinel });
+        ctrl.close();
+      }
+    });
+    globalThis.fetch = fetchMock as any;
+
+    render(
+      <ChatProvider
+        agentName="alpha"
+        sessionId="s2"
+        isFreshSession={false}
+        onOpenSubAgent={vi.fn()}
+      >
+        <HarnessProbe probeRef={probeRef} />
+      </ChatProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+    expect(screen.getByRole('alert').textContent).not.toContain(runErrorSentinel);
+    expect(JSON.stringify(consoleErrorSpy.mock.calls)).not.toContain(runErrorSentinel);
+    expect(JSON.stringify(consoleWarnSpy.mock.calls)).not.toContain(runErrorSentinel);
+  });
 });

@@ -8,10 +8,13 @@ import path from 'node:path';
 import {
   buildPerfManifest,
   buildPerfSnapshotUnitSse,
+  getPerfSnapshotUnitOrder,
   type PerfManifest,
 } from './perfRuntimeNotesFixture';
 
 type PerfMode = 'baseline' | 'candidate';
+
+const EXPECTED_BASELINE_GIT_HEAD = '0fbba17d68723973564b10044b2bd44d86c2d52a';
 
 interface TraceEvent {
   cat?: string;
@@ -19,7 +22,10 @@ interface TraceEvent {
   ph?: string;
   ts?: number;
   dur?: number;
+  pid?: number;
+  tid?: number;
   id?: string;
+  id2?: { local?: string; global?: string };
   args?: Record<string, unknown>;
 }
 
@@ -51,9 +57,20 @@ interface ControlledSseServer {
   close: () => Promise<void>;
 }
 
+interface TargetVisualRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
 interface CorrelationResult {
   correlated: boolean;
   unverifiedReason: string | null;
+  rendererPid: number | null;
+  layerTreeId: number | null;
   startTs: number;
   settledTs: number;
   domSettledMs: number;
@@ -63,11 +80,13 @@ interface CorrelationResult {
   commitSeqId: number | null;
   mainFrameId: string | null;
   presentedSeq: number | null;
+  presentedSourceId: number | null;
   pipelineState: string | null;
   pipelineHasMissingContent: boolean | null;
   pipelineCheckerboardedRaster: boolean | null;
   pipelineCheckerboardedRecord: boolean | null;
   pixelDiff: { changedPixels: number; totalPixels: number } | null;
+  targetPixelDiff: { changedPixels: number; totalPixels: number } | null;
   presentedScreenshotB64: string | null;
   layoutCount: number;
   layoutDurMs: number;
@@ -320,9 +339,13 @@ async function computeJpegPixelDiff(
   diffPage: Page,
   beforeB64: string,
   afterB64: string,
-): Promise<{ changedPixels: number; totalPixels: number }> {
+  targetRegion?: TargetVisualRegion | null,
+): Promise<{
+  full: { changedPixels: number; totalPixels: number };
+  target: { changedPixels: number; totalPixels: number } | null;
+}> {
   return diffPage.evaluate(
-    async ({ b64A, b64B }) => {
+    async ({ b64A, b64B, region }) => {
       const decode = (b64: string) =>
         new Promise<HTMLImageElement>((resolve, reject) => {
           const img = new Image();
@@ -354,9 +377,45 @@ async function computeJpegPixelDiff(
           changedPixels += 1;
         }
       }
-      return { changedPixels, totalPixels };
+
+      let target: { changedPixels: number; totalPixels: number } | null = null;
+      if (region && region.viewportWidth > 0 && region.viewportHeight > 0) {
+        const scaleX = width / region.viewportWidth;
+        const scaleY = height / region.viewportHeight;
+        const x0 = Math.max(0, Math.min(width - 1, Math.floor(region.x * scaleX)));
+        const y0 = Math.max(0, Math.min(height - 1, Math.floor(region.y * scaleY)));
+        const x1 = Math.max(
+          x0 + 1,
+          Math.min(width, Math.ceil((region.x + region.width) * scaleX)),
+        );
+        const y1 = Math.max(
+          y0 + 1,
+          Math.min(height, Math.ceil((region.y + region.height) * scaleY)),
+        );
+        let targetChanged = 0;
+        let targetTotal = 0;
+        for (let py = y0; py < y1; py += 1) {
+          for (let px = x0; px < x1; px += 1) {
+            const idx = (py * width + px) * 4;
+            const diff =
+              Math.abs(dataA[idx] - dataB[idx]) +
+              Math.abs(dataA[idx + 1] - dataB[idx + 1]) +
+              Math.abs(dataA[idx + 2] - dataB[idx + 2]);
+            targetTotal += 1;
+            if (diff > 18) {
+              targetChanged += 1;
+            }
+          }
+        }
+        target = { changedPixels: targetChanged, totalPixels: targetTotal };
+      }
+
+      return {
+        full: { changedPixels, totalPixels },
+        target,
+      };
     },
-    { b64A: beforeB64, b64B: afterB64 },
+    { b64A: beforeB64, b64B: afterB64, region: targetRegion ?? null },
   );
 }
 
@@ -367,6 +426,7 @@ async function correlatePresentedFrame(
   raf2MarkName: string | null,
   preScreenshotB64: string,
   diffPage: Page,
+  targetRegion?: TargetVisualRegion | null,
 ): Promise<CorrelationResult> {
   const marks = events.filter(
     (e) =>
@@ -381,161 +441,250 @@ async function correlatePresentedFrame(
     throw new Error(`Missing trace marks: start=${Boolean(startEv)} settled=${Boolean(settledEv)}`);
   }
 
+  const rendererPid = typeof startEv.pid === 'number' ? startEv.pid : null;
   const startTs = startEv.ts;
   const settledTs = settledEv.ts;
   const domSettledMs = (settledTs - startTs) / 1000;
   const raf2Ms = raf2Ev?.ts ? (raf2Ev.ts - startTs) / 1000 : null;
 
-  // Step 1: Earliest Commit after DOM settled.
-  const commitsAfter = events
-    .filter((e) => e.ph === 'X' && e.name === 'Commit' && typeof e.ts === 'number' && e.ts >= settledTs)
-    .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+  // Step 1: Earliest Commit on the marked renderer process after DOM settled.
+  const commitsAfter =
+    rendererPid !== null
+      ? events
+          .filter(
+            (e) =>
+              e.ph === 'X' &&
+              e.name === 'Commit' &&
+              e.pid === rendererPid &&
+              typeof e.ts === 'number' &&
+              e.ts >= settledTs,
+          )
+          .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))
+      : [];
   const commitEv = commitsAfter[0];
+  const commitArgs = commitEv?.args as
+    | { frameSeqId?: unknown; layerTreeId?: unknown }
+    | undefined;
   const commitSeqId =
-    typeof (commitEv?.args as { frameSeqId?: unknown } | undefined)?.frameSeqId === 'number'
-      ? ((commitEv!.args as { frameSeqId: number }).frameSeqId as number)
-      : null;
+    typeof commitArgs?.frameSeqId === 'number' ? commitArgs.frameSeqId : null;
+  const layerTreeId =
+    typeof commitArgs?.layerTreeId === 'number' ? commitArgs.layerTreeId : null;
 
-  // Step 2: Matching ProxyMain::BeginMainFrame -> main_frame_id.
+  // Step 2: Matching ProxyMain::BeginMainFrame on the same renderer process -> main_frame_id.
+  const beginMainFrameCandidates =
+    commitEv && commitSeqId !== null && rendererPid !== null
+      ? events
+          .filter(
+            (e) =>
+              e.ph === 'X' &&
+              e.name === 'ProxyMain::BeginMainFrame' &&
+              e.pid === rendererPid &&
+              typeof e.ts === 'number' &&
+              e.ts <= commitEv.ts! &&
+              (e.args as { begin_frame_id?: number } | undefined)?.begin_frame_id === commitSeqId,
+          )
+          .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))
+      : [];
   const beginMainFrameEv =
-    commitEv && commitSeqId !== null
-      ? events.find(
-          (e) =>
-            e.ph === 'X' &&
-            e.name === 'ProxyMain::BeginMainFrame' &&
-            typeof e.ts === 'number' &&
-            e.ts <= commitEv.ts! &&
-            (e.args as { begin_frame_id?: number } | undefined)?.begin_frame_id === commitSeqId,
-        )
+    beginMainFrameCandidates.length > 0
+      ? beginMainFrameCandidates[beginMainFrameCandidates.length - 1]
       : undefined;
   const mainFrameIdRaw = (
     beginMainFrameEv?.args as { main_frame_pipeline?: { main_frame_id?: unknown } } | undefined
   )?.main_frame_pipeline?.main_frame_id;
   const mainFrameId = mainFrameIdRaw !== undefined ? String(mainFrameIdRaw) : null;
 
-  // Step 3: Earliest MainFrame.Draw for that main_frame_id carrying first-draw sequence number.
+  // Step 3: Earliest MainFrame.Draw on the same renderer process for that main_frame_id
+  // carrying both sequence_number and source_id of first draw.
   const drawEv =
-    commitEv && mainFrameId !== null
+    commitEv && mainFrameId !== null && rendererPid !== null
       ? events
           .filter((e) => {
-            if (e.ph !== 'X' || e.name !== 'MainFrame.Draw' || typeof e.ts !== 'number') return false;
+            if (
+              e.ph !== 'X' ||
+              e.name !== 'MainFrame.Draw' ||
+              e.pid !== rendererPid ||
+              typeof e.ts !== 'number'
+            ) {
+              return false;
+            }
             if (e.ts < commitEv.ts!) return false;
             const pipeline = (
               e.args as
                 | {
                     main_frame_pipeline?: {
                       main_frame_id?: unknown;
-                      last_begin_frame_id_during_first_draw?: { sequence_number?: number };
+                      last_begin_frame_id_during_first_draw?: {
+                        sequence_number?: number;
+                        source_id?: number;
+                      };
                     };
                   }
                 | undefined
             )?.main_frame_pipeline;
             if (!pipeline || String(pipeline.main_frame_id) !== mainFrameId) return false;
-            const seq = pipeline.last_begin_frame_id_during_first_draw?.sequence_number;
-            return typeof seq === 'number' && seq > 0;
+            const lbf = pipeline.last_begin_frame_id_during_first_draw;
+            return (
+              typeof lbf?.sequence_number === 'number' &&
+              lbf.sequence_number > 0 &&
+              typeof lbf?.source_id === 'number'
+            );
           })
           .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))[0]
       : undefined;
-  const presentedSeq =
-    (
-      drawEv?.args as
-        | {
-            main_frame_pipeline?: {
-              last_begin_frame_id_during_first_draw?: { sequence_number?: number };
+  const firstDrawId = (
+    drawEv?.args as
+      | {
+          main_frame_pipeline?: {
+            last_begin_frame_id_during_first_draw?: {
+              sequence_number?: number;
+              source_id?: number;
             };
-          }
-        | undefined
-    )?.main_frame_pipeline?.last_begin_frame_id_during_first_draw?.sequence_number ?? null;
+          };
+        }
+      | undefined
+  )?.main_frame_pipeline?.last_begin_frame_id_during_first_draw;
+  const presentedSeq =
+    typeof firstDrawId?.sequence_number === 'number' ? firstDrawId.sequence_number : null;
+  const presentedSourceId =
+    typeof firstDrawId?.source_id === 'number' ? firstDrawId.source_id : null;
 
-  // Step 4: AnimationFrame::Presentation matching presentedSeq.
+  // Step 4: AnimationFrame::Presentation matching full {source_id, sequence_number} on renderer.
   const presentationEv =
-    drawEv && presentedSeq !== null
+    drawEv && presentedSeq !== null && presentedSourceId !== null && rendererPid !== null
       ? events
           .filter((e) => {
-            if (e.name !== 'AnimationFrame::Presentation' || typeof e.ts !== 'number') return false;
+            if (
+              e.name !== 'AnimationFrame::Presentation' ||
+              e.pid !== rendererPid ||
+              typeof e.ts !== 'number'
+            ) {
+              return false;
+            }
             if (e.ts < drawEv.ts!) return false;
-            const seq = (e.args as { begin_frame_id?: { sequence_number?: number } } | undefined)
-              ?.begin_frame_id?.sequence_number;
-            return seq === presentedSeq;
+            const bfi = (
+              e.args as
+                | { begin_frame_id?: { sequence_number?: number; source_id?: number } }
+                | undefined
+            )?.begin_frame_id;
+            return bfi?.sequence_number === presentedSeq && bfi?.source_id === presentedSourceId;
           })
           .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))[0]
       : undefined;
 
-  // Step 5: PipelineReporter matching presentedSeq (or commitSeqId for high-latency main frames)
-  // confirming complete non-checkerboarded presentation.
-  const pipelineEvents =
-    presentedSeq !== null || commitSeqId !== null
-      ? events.filter((e) => {
-          if (e.name !== 'PipelineReporter') return false;
-          const fr = (e.args as { frame_reporter?: { frame_sequence?: number } } | undefined)
+  // Step 5: Pair PipelineReporter b/e spans by (pid, id2.local) in chronological order, then
+  // match frame_source + layer_tree_host_id + presentation timestamp (allowing commitSeqId
+  // high-latency fallback ONLY when that span closes at the matched presentation timestamp).
+  interface PipelineFrameReporter {
+    frame_sequence?: number;
+    frame_source?: number;
+    layer_tree_host_id?: number;
+    state?: string;
+    has_missing_content?: boolean;
+    checkerboarded_needs_raster?: boolean;
+    checkerboarded_needs_record?: boolean;
+  }
+  const closedSpans: Array<{ beginTs: number; endTs: number; fr: PipelineFrameReporter }> = [];
+  if (rendererPid !== null) {
+    const openSpans = new Map<string, TraceEvent>();
+    const reporterEvents = events
+      .filter(
+        (e) =>
+          e.name === 'PipelineReporter' &&
+          e.pid === rendererPid &&
+          typeof e.ts === 'number' &&
+          (e.ph === 'b' || e.ph === 'e'),
+      )
+      .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+    for (const ev of reporterEvents) {
+      const spanId = ev.id2?.local ?? ev.id2?.global ?? ev.id ?? '';
+      const key = `${ev.pid}:${spanId}`;
+      if (ev.ph === 'b') {
+        openSpans.set(key, ev);
+      } else if (ev.ph === 'e') {
+        const beginEv = openSpans.get(key);
+        if (beginEv && typeof beginEv.ts === 'number') {
+          openSpans.delete(key);
+          const fr = (beginEv.args as { frame_reporter?: PipelineFrameReporter } | undefined)
             ?.frame_reporter;
-          return fr?.frame_sequence === presentedSeq || fr?.frame_sequence === commitSeqId;
+          if (fr) {
+            closedSpans.push({ beginTs: beginEv.ts, endTs: ev.ts!, fr });
+          }
+        }
+      }
+    }
+  }
+
+  const matchingSpans =
+    presentedSeq !== null && presentedSourceId !== null && presentationEv?.ts !== undefined
+      ? closedSpans.filter((span) => {
+          if (span.fr.frame_source !== presentedSourceId) return false;
+          if (layerTreeId !== null && span.fr.layer_tree_host_id !== layerTreeId) return false;
+          if (Math.abs(span.endTs - presentationEv.ts!) > 1000) return false;
+          return (
+            span.fr.frame_sequence === presentedSeq || span.fr.frame_sequence === commitSeqId
+          );
         })
       : [];
-  const presentedPipeline =
-    pipelineEvents.find((e) => {
-      const fr = (e.args as { frame_reporter?: { frame_sequence?: number; state?: string } } | undefined)
-        ?.frame_reporter;
-      return fr?.frame_sequence === presentedSeq && fr?.state === 'STATE_PRESENTED_ALL';
-    }) ??
-    pipelineEvents.find((e) => {
-      const fr = (e.args as { frame_reporter?: { frame_sequence?: number; state?: string } } | undefined)
-        ?.frame_reporter;
-      return fr?.frame_sequence === commitSeqId && fr?.state === 'STATE_PRESENTED_ALL';
-    });
-  const pipelineReporter =
-    (presentedPipeline?.args as
-      | {
-          frame_reporter?: {
-            state?: string;
-            has_missing_content?: boolean;
-            checkerboarded_needs_raster?: boolean;
-            checkerboarded_needs_record?: boolean;
-          };
-        }
-      | undefined)?.frame_reporter ??
-    (pipelineEvents[0]?.args as
-      | {
-          frame_reporter?: {
-            state?: string;
-            has_missing_content?: boolean;
-            checkerboarded_needs_raster?: boolean;
-            checkerboarded_needs_record?: boolean;
-          };
-        }
-      | undefined)?.frame_reporter;
+  const presentedSpan =
+    matchingSpans.find(
+      (s) => s.fr.frame_sequence === presentedSeq && s.fr.state === 'STATE_PRESENTED_ALL',
+    ) ??
+    matchingSpans.find(
+      (s) => s.fr.frame_sequence === commitSeqId && s.fr.state === 'STATE_PRESENTED_ALL',
+    ) ??
+    matchingSpans[0];
+  const pipelineReporter = presentedSpan?.fr;
 
-  // Step 6: Screenshot event matching presentedSeq.
+  // Step 6: Screenshot event matching full {source_id, frame_sequence}.
   const screenshotEv =
-    presentedSeq !== null
-      ? events.find(
-          (e) =>
-            e.name === 'Screenshot' &&
-            typeof e.ts === 'number' &&
-            (e.args as { frame_sequence?: number } | undefined)?.frame_sequence === presentedSeq &&
-            typeof (e.args as { snapshot?: unknown } | undefined)?.snapshot === 'string',
-        )
+    drawEv && presentedSeq !== null && presentedSourceId !== null
+      ? events
+          .filter((e) => {
+            if (e.name !== 'Screenshot' || typeof e.ts !== 'number' || e.ts < drawEv.ts!) {
+              return false;
+            }
+            const args = e.args as
+              | { frame_sequence?: number; source_id?: number; snapshot?: unknown }
+              | undefined;
+            return (
+              args?.frame_sequence === presentedSeq &&
+              args?.source_id === presentedSourceId &&
+              typeof args?.snapshot === 'string'
+            );
+          })
+          .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0))[0]
       : undefined;
   const presentedScreenshotB64 =
     typeof (screenshotEv?.args as { snapshot?: unknown } | undefined)?.snapshot === 'string'
       ? ((screenshotEv!.args as { snapshot: string }).snapshot as string)
       : null;
 
-  // Step 7: Visual pixel change check against pre-action screenshot.
+  // Step 7: Visual pixel change check against pre-action screenshot (full frame + target region).
   let pixelDiff: { changedPixels: number; totalPixels: number } | null = null;
+  let targetPixelDiff: { changedPixels: number; totalPixels: number } | null = null;
   if (presentedScreenshotB64) {
-    pixelDiff = await computeJpegPixelDiff(diffPage, preScreenshotB64, presentedScreenshotB64);
+    const diffRes = await computeJpegPixelDiff(
+      diffPage,
+      preScreenshotB64,
+      presentedScreenshotB64,
+      targetRegion,
+    );
+    pixelDiff = diffRes.full;
+    targetPixelDiff = diffRes.target;
   }
 
   let unverifiedReason: string | null = null;
-  if (!commitEv || commitSeqId === null) {
-    unverifiedReason = `No Commit event after ${settledMarkName}`;
+  if (rendererPid === null) {
+    unverifiedReason = `Missing renderer pid on ${startMarkName}`;
+  } else if (!commitEv || commitSeqId === null) {
+    unverifiedReason = `No Commit event on pid=${rendererPid} after ${settledMarkName}`;
   } else if (!beginMainFrameEv || mainFrameId === null) {
-    unverifiedReason = `No ProxyMain::BeginMainFrame matching Commit frameSeqId=${commitSeqId}`;
-  } else if (!drawEv || presentedSeq === null) {
-    unverifiedReason = `No MainFrame.Draw with first-draw sequence for main_frame_id=${mainFrameId}`;
+    unverifiedReason = `No ProxyMain::BeginMainFrame matching Commit frameSeqId=${commitSeqId} on pid=${rendererPid}`;
+  } else if (!drawEv || presentedSeq === null || presentedSourceId === null) {
+    unverifiedReason = `No MainFrame.Draw with first-draw sequence/source for main_frame_id=${mainFrameId}`;
   } else if (!presentationEv?.ts) {
-    unverifiedReason = `No AnimationFrame::Presentation for sequence=${presentedSeq}`;
+    unverifiedReason = `No AnimationFrame::Presentation for source_id=${presentedSourceId} sequence=${presentedSeq}`;
   } else if (
     !pipelineReporter ||
     pipelineReporter.state !== 'STATE_PRESENTED_ALL' ||
@@ -543,11 +692,13 @@ async function correlatePresentedFrame(
     pipelineReporter.checkerboarded_needs_raster !== false ||
     pipelineReporter.checkerboarded_needs_record !== false
   ) {
-    unverifiedReason = `PipelineReporter incomplete for sequence=${presentedSeq}: ${JSON.stringify(pipelineReporter ?? null)}`;
+    unverifiedReason = `PipelineReporter incomplete for source_id=${presentedSourceId} layerTreeId=${layerTreeId} sequence=${presentedSeq}: ${JSON.stringify(pipelineReporter ?? null)}`;
   } else if (!screenshotEv?.ts || !presentedScreenshotB64) {
-    unverifiedReason = `No Screenshot event matching sequence=${presentedSeq}`;
+    unverifiedReason = `No Screenshot event matching source_id=${presentedSourceId} sequence=${presentedSeq}`;
   } else if (!pixelDiff || pixelDiff.changedPixels <= 0) {
-    unverifiedReason = `Screenshot sequence=${presentedSeq} showed 0 changed pixels vs pre-action frame`;
+    unverifiedReason = `Screenshot source_id=${presentedSourceId} sequence=${presentedSeq} showed 0 changed pixels vs pre-action frame`;
+  } else if (targetRegion && (!targetPixelDiff || targetPixelDiff.changedPixels <= 0)) {
+    unverifiedReason = `Screenshot source_id=${presentedSourceId} sequence=${presentedSeq} showed 0 changed pixels in target region ${JSON.stringify(targetRegion)}`;
   }
 
   const correlated = unverifiedReason === null;
@@ -555,38 +706,20 @@ async function correlatePresentedFrame(
     ? Math.max(presentationEv!.ts!, screenshotEv!.ts!)
     : settledTs;
 
-  const windowLayouts = events.filter(
-    (e) =>
-      e.ph === 'X' &&
-      e.name === 'Layout' &&
-      typeof e.ts === 'number' &&
-      e.ts >= startTs &&
-      e.ts <= windowEndTs,
+  const isRendererWindowEvent = (e: TraceEvent, name: string) =>
+    e.ph === 'X' &&
+    e.name === name &&
+    (rendererPid === null || e.pid === rendererPid) &&
+    typeof e.ts === 'number' &&
+    e.ts >= startTs &&
+    e.ts <= windowEndTs;
+
+  const windowLayouts = events.filter((e) => isRendererWindowEvent(e, 'Layout'));
+  const windowUpdateLayoutTrees = events.filter((e) =>
+    isRendererWindowEvent(e, 'UpdateLayoutTree'),
   );
-  const windowUpdateLayoutTrees = events.filter(
-    (e) =>
-      e.ph === 'X' &&
-      e.name === 'UpdateLayoutTree' &&
-      typeof e.ts === 'number' &&
-      e.ts >= startTs &&
-      e.ts <= windowEndTs,
-  );
-  const windowPaints = events.filter(
-    (e) =>
-      e.ph === 'X' &&
-      e.name === 'Paint' &&
-      typeof e.ts === 'number' &&
-      e.ts >= startTs &&
-      e.ts <= windowEndTs,
-  );
-  const windowJs = events.filter(
-    (e) =>
-      e.ph === 'X' &&
-      e.name === 'FunctionCall' &&
-      typeof e.ts === 'number' &&
-      e.ts >= startTs &&
-      e.ts <= windowEndTs,
-  );
+  const windowPaints = events.filter((e) => isRendererWindowEvent(e, 'Paint'));
+  const windowJs = events.filter((e) => isRendererWindowEvent(e, 'FunctionCall'));
   const topJs = [...windowJs]
     .sort((a, b) => (b.dur ?? 0) - (a.dur ?? 0))
     .slice(0, 5)
@@ -598,6 +731,8 @@ async function correlatePresentedFrame(
   return {
     correlated,
     unverifiedReason,
+    rendererPid,
+    layerTreeId,
     startTs,
     settledTs,
     domSettledMs,
@@ -607,11 +742,13 @@ async function correlatePresentedFrame(
     commitSeqId,
     mainFrameId,
     presentedSeq,
+    presentedSourceId,
     pipelineState: pipelineReporter?.state ?? null,
     pipelineHasMissingContent: pipelineReporter?.has_missing_content ?? null,
     pipelineCheckerboardedRaster: pipelineReporter?.checkerboarded_needs_raster ?? null,
     pipelineCheckerboardedRecord: pipelineReporter?.checkerboarded_needs_record ?? null,
     pixelDiff,
+    targetPixelDiff,
     presentedScreenshotB64,
     layoutCount: windowLayouts.length,
     layoutDurMs: windowLayouts.reduce((sum, e) => sum + (e.dur ?? 0) / 1000, 0),
@@ -633,7 +770,10 @@ async function correlatePresentedFrame(
 function summarizeCpuProfile(profile: CpuProfile | null) {
   if (!profile) {
     return {
+      observationScope:
+        'sampled_v8_cpu_profile_only_not_strict_profiler_render_assertion' as const,
       totalSamples: 0,
+      activeSamples: 0,
       topFunctions: [] as Array<{ fn: string; url: string; hits: number }>,
       markdownOrReactHits: [] as Array<{ fn: string; url: string; hits: number }>,
     };
@@ -643,11 +783,13 @@ function summarizeCpuProfile(profile: CpuProfile | null) {
     nodeMap.set(node.id, node);
   }
   const counts = new Map<string, { fn: string; url: string; hits: number }>();
+  let activeSamples = 0;
   for (const id of profile.samples ?? []) {
     const node = nodeMap.get(id);
     const fn = node?.callFrame?.functionName || '(anonymous)';
     const url = node?.callFrame?.url || '';
     if (fn === '(idle)' || fn === '(program)' || fn === '(root)') continue;
+    activeSamples += 1;
     const key = `${fn}@${url}`;
     const prev = counts.get(key);
     if (prev) prev.hits += 1;
@@ -656,7 +798,10 @@ function summarizeCpuProfile(profile: CpuProfile | null) {
   const sorted = [...counts.values()].sort((a, b) => b.hits - a.hits);
   const reparsePattern = /marked|remark|micromark|mdast|dompurify|markdown|RuntimeNoteBlock|MessageTextPart/i;
   return {
+    observationScope:
+      'sampled_v8_cpu_profile_only_not_strict_profiler_render_assertion' as const,
     totalSamples: (profile.samples ?? []).length,
+    activeSamples,
     topFunctions: sorted.slice(0, 10),
     markdownOrReactHits: sorted.filter((entry) => reparsePattern.test(entry.fn) || reparsePattern.test(entry.url)),
   };
@@ -696,11 +841,14 @@ async function openShellAndWaitStream(
   onNetworkDuringToggle: () => boolean,
   toggleNetworkRequests: string[],
 ) {
+  page.on('request', (request) => {
+    if (onNetworkDuringToggle()) {
+      toggleNetworkRequests.push(`${request.method()} ${request.url()}`);
+    }
+  });
+
   await page.route('**/v1/**', async (route) => {
     const reqUrl = new URL(route.request().url());
-    if (onNetworkDuringToggle()) {
-      toggleNetworkRequests.push(`${route.request().method()} ${reqUrl.pathname}`);
-    }
     await route.continue({
       url: `${sseServer.origin}${reqUrl.pathname}${reqUrl.search}`,
     });
@@ -715,6 +863,38 @@ async function openShellAndWaitStream(
   await streamReady;
 }
 
+function getDefaultArtifactDir(mode: PerfMode): string {
+  return path.resolve(
+    process.env.PERF_ARTIFACT_DIR ||
+      path.join(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', `${mode}-prod-order`),
+  );
+}
+
+function clipRegionToViewport(
+  boxes: Array<{ x: number; y: number; width: number; height: number } | null>,
+  viewportWidth = 1440,
+  viewportHeight = 900,
+): TargetVisualRegion | null {
+  const valid = boxes.filter(
+    (b): b is { x: number; y: number; width: number; height: number } =>
+      b !== null && b.width > 0 && b.height > 0,
+  );
+  if (valid.length === 0) return null;
+  const minX = Math.max(0, Math.min(...valid.map((b) => b.x)));
+  const minY = Math.max(0, Math.min(...valid.map((b) => b.y)));
+  const maxX = Math.min(viewportWidth, Math.max(...valid.map((b) => b.x + b.width)));
+  const maxY = Math.min(viewportHeight, Math.max(...valid.map((b) => b.y + b.height)));
+  if (maxX <= minX || maxY <= minY) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX,
+    height: maxY - minY,
+    viewportWidth,
+    viewportHeight,
+  };
+}
+
 test('R5 runtime-notes performance benchmark with retained traces, compositor correlation, and toggle profiling', async ({
   browser,
 }) => {
@@ -722,19 +902,41 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
   expect(['baseline', 'candidate']).toContain(mode);
 
   const targetDir = path.resolve(process.env.PERF_TARGET_DIR || '.');
-  const artifactDir = path.resolve(
-    process.env.PERF_ARTIFACT_DIR ||
-      path.join(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', mode),
-  );
+  const artifactDir = getDefaultArtifactDir(mode);
+  const archivedDirs = new Set([
+    path.resolve(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', 'baseline'),
+    path.resolve(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', 'candidate'),
+    path.resolve(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', 'atlas-candidate'),
+    path.resolve(
+      process.cwd(),
+      '.perf-artifacts',
+      'perf-runtime-notes',
+      'candidate-failed-20261219',
+    ),
+  ]);
+  if (archivedDirs.has(artifactDir)) {
+    throw new Error(
+      `Refusing to overwrite preserved artifact directory ${artifactDir}; use *-prod-order or a fresh PERF_ARTIFACT_DIR`,
+    );
+  }
   fs.rmSync(artifactDir, { recursive: true, force: true });
   fs.mkdirSync(artifactDir, { recursive: true });
 
   const buildIdentity = getBuildIdentity(targetDir);
+  const environment = {
+    browserVersion: browser.version(),
+    nodeVersion: process.version,
+    cpuModel: os.cpus()[0]?.model ?? 'unknown',
+    cpuCount: os.cpus().length,
+    viewport: '1440x900',
+    cpuThrottle: '4x',
+  };
   const manifest: PerfManifest = buildPerfManifest();
   expect(manifest.totalRows).toBe(1000);
   expect(manifest.runtimeNoteCount).toBe(100);
   expect(manifest.largeNoteBytes).toBeGreaterThanOrEqual(102_400);
 
+  const snapshotUnitOrder = getPerfSnapshotUnitOrder(mode);
   const ssePayload = buildPerfSnapshotUnitSse(mode, manifest);
   const ssePayloadSha256 = crypto.createHash('sha256').update(ssePayload).digest('hex');
   const sseServer = await startControlledSseServer();
@@ -747,6 +949,19 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
   const largeCorrelatedMs: number[] = [];
   const unverifiedReasons: string[] = [];
   const runDetails: Array<Record<string, unknown>> = [];
+
+  if (mode === 'baseline') {
+    if (buildIdentity.gitHead !== EXPECTED_BASELINE_GIT_HEAD) {
+      unverifiedReasons.push(
+        `baseline buildIdentity.gitHead=${buildIdentity.gitHead} does not match expected ${EXPECTED_BASELINE_GIT_HEAD}`,
+      );
+    }
+    if (buildIdentity.gitDirtyLines.length > 0) {
+      unverifiedReasons.push(
+        `baseline worktree is dirty: ${buildIdentity.gitDirtyLines.join(', ')}`,
+      );
+    }
+  }
 
   try {
     const totalIterations = 6; // 1 warmup + 5 measured warm runs
@@ -833,6 +1048,9 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
         JSON.stringify(initialEvents),
       );
 
+      const initialTargetBox = await page.locator('.aui-thread-viewport').first().boundingBox();
+      const initialTargetRegion = clipRegionToViewport([initialTargetBox]);
+
       const initialCorrelation = await correlatePresentedFrame(
         initialEvents,
         'perf:release-start',
@@ -840,6 +1058,7 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
         'perf:raf2',
         preInitB64,
         diffPage,
+        initialTargetRegion,
       );
       if (initialCorrelation.presentedScreenshotB64) {
         fs.writeFileSync(
@@ -867,6 +1086,7 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
               ),
           );
 
+          const preToggleRowBox = await row.boundingBox();
           const preToggleBuf = await page.screenshot({ type: 'jpeg', quality: 80 });
           const preToggleB64 = preToggleBuf.toString('base64');
           fs.writeFileSync(path.join(artifactDir, `run-${runIdx}-${label}-pre.jpg`), preToggleBuf);
@@ -973,9 +1193,15 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
           );
           expect(mutationList).toEqual([{ type: 'attributes', attr: 'open', tag: 'DETAILS' }]);
 
+          const postToggleRowBox = await row.boundingBox();
           const bodyBox = await row.locator('.aui-runtime-note-body').boundingBox();
           expect(bodyBox).not.toBeNull();
           expect(bodyBox!.height).toBeGreaterThanOrEqual(expectedMinHeight);
+          const toggleTargetRegion = clipRegionToViewport([
+            preToggleRowBox,
+            postToggleRowBox,
+            bodyBox,
+          ]);
 
           const toggleCorrelation = await correlatePresentedFrame(
             toggleEvents,
@@ -984,6 +1210,7 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
             'perf:toggle-raf2',
             preToggleB64,
             diffPage,
+            toggleTargetRegion,
           );
           if (toggleCorrelation.presentedScreenshotB64) {
             fs.writeFileSync(
@@ -992,12 +1219,16 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
             );
           }
           const cpuSummary = summarizeCpuProfile(cpuProfile);
+          expect(cpuProfile).not.toBeNull();
+          expect(cpuSummary.totalSamples).toBeGreaterThan(0);
           expect(cpuSummary.markdownOrReactHits).toEqual([]);
 
           return {
             wireId,
             correlated: toggleCorrelation.correlated,
             unverifiedReason: toggleCorrelation.unverifiedReason,
+            rendererPid: toggleCorrelation.rendererPid,
+            layerTreeId: toggleCorrelation.layerTreeId,
             correlatedPresentationMs: toggleCorrelation.correlatedPresentationMs
               ? Number(toggleCorrelation.correlatedPresentationMs.toFixed(2))
               : null,
@@ -1009,8 +1240,10 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
             commitSeqId: toggleCorrelation.commitSeqId,
             mainFrameId: toggleCorrelation.mainFrameId,
             presentedSeq: toggleCorrelation.presentedSeq,
+            presentedSourceId: toggleCorrelation.presentedSourceId,
             pipelineState: toggleCorrelation.pipelineState,
             pixelDiff: toggleCorrelation.pixelDiff,
+            targetPixelDiff: toggleCorrelation.targetPixelDiff,
             layoutCount: toggleCorrelation.layoutCount,
             layoutDurMs: Number(toggleCorrelation.layoutDurMs.toFixed(2)),
             layoutDirtyObjects: toggleCorrelation.layoutDirtyObjects,
@@ -1037,6 +1270,8 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
         initial: {
           correlated: initialCorrelation.correlated,
           unverifiedReason: initialCorrelation.unverifiedReason,
+          rendererPid: initialCorrelation.rendererPid,
+          layerTreeId: initialCorrelation.layerTreeId,
           correlatedPresentationMs: initialCorrelation.correlatedPresentationMs
             ? Number(initialCorrelation.correlatedPresentationMs.toFixed(2))
             : null,
@@ -1048,8 +1283,10 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
           commitSeqId: initialCorrelation.commitSeqId,
           mainFrameId: initialCorrelation.mainFrameId,
           presentedSeq: initialCorrelation.presentedSeq,
+          presentedSourceId: initialCorrelation.presentedSourceId,
           pipelineState: initialCorrelation.pipelineState,
           pixelDiff: initialCorrelation.pixelDiff,
+          targetPixelDiff: initialCorrelation.targetPixelDiff,
           layoutCount: initialCorrelation.layoutCount,
           layoutDurMs: Number(initialCorrelation.layoutDurMs.toFixed(2)),
           layoutDirtyObjects: initialCorrelation.layoutDirtyObjects,
@@ -1110,15 +1347,18 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
     const INITIAL_REGRESSION_MAX_RATIO = 1.1; // Canonical +10% provisional threshold
     const baselineSummaryPath = path.resolve(
       process.env.PERF_BASELINE_SUMMARY ||
-        path.join(path.dirname(artifactDir), 'baseline', 'summary.json'),
+        path.join(path.dirname(artifactDir), 'baseline-prod-order', 'summary.json'),
     );
 
     let baselineComparison: {
       baselineSummaryPath: string;
+      baselineValidated: boolean;
       baselineTimestampUtc: string | null;
       baselineGitHead: string | null;
+      baselineRowManifestSha256: string | null;
+      baselineSnapshotUnitOrder: string[] | null;
       baselineInitialMedianMs: number | null;
-      candidateInitialMedianMs: number;
+      candidateInitialMedianMs: number | null;
       initialDeltaMs: number | null;
       initialDeltaPct: number | null;
       initialThresholdMaxPct: number;
@@ -1129,9 +1369,13 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
     } | null = null;
 
     if (mode === 'candidate') {
+      let baselineValidated = false;
       let baselineInitialMedianMs: number | null = null;
       let baselineTimestampUtc: string | null = null;
       let baselineGitHead: string | null = null;
+      let baselineRowManifestSha256: string | null = null;
+      let baselineSnapshotUnitOrder: string[] | null = null;
+
       if (!fs.existsSync(baselineSummaryPath)) {
         unverifiedReasons.push(
           `baseline summary missing at ${baselineSummaryPath}; cannot verify initial <= +10% threshold`,
@@ -1139,29 +1383,106 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
       } else {
         try {
           const parsedBaseline = JSON.parse(fs.readFileSync(baselineSummaryPath, 'utf8')) as {
+            mode?: unknown;
             gateStatus?: unknown;
             timestampUtc?: unknown;
-            buildIdentity?: { gitHead?: unknown };
+            buildIdentity?: { gitHead?: unknown; gitDirtyLines?: unknown };
+            environment?: {
+              browserVersion?: unknown;
+              cpuModel?: unknown;
+              cpuCount?: unknown;
+              viewport?: unknown;
+              cpuThrottle?: unknown;
+            };
+            fixture?: {
+              totalRows?: unknown;
+              runtimeNoteCount?: unknown;
+              largeNoteBytes?: unknown;
+              rowManifestSha256?: unknown;
+              snapshotUnitOrder?: unknown;
+            };
             initialRenderCorrelatedPresentationMs?: { median?: unknown };
           };
           const medianVal = parsedBaseline.initialRenderCorrelatedPresentationMs?.median;
+          const expectedBaselineOrder = getPerfSnapshotUnitOrder('baseline');
+          const baselineErrors: string[] = [];
+
+          if (parsedBaseline.mode !== 'baseline') {
+            baselineErrors.push(`baseline mode=${String(parsedBaseline.mode)} !== baseline`);
+          }
           if (
             parsedBaseline.gateStatus !== 'VERIFIED_BASELINE' ||
             typeof medianVal !== 'number' ||
             !Number.isFinite(medianVal) ||
             medianVal <= 0
           ) {
+            baselineErrors.push(
+              `baseline gateStatus=${String(parsedBaseline.gateStatus)} or invalid median=${String(medianVal)}`,
+            );
+          }
+          if (parsedBaseline.buildIdentity?.gitHead !== EXPECTED_BASELINE_GIT_HEAD) {
+            baselineErrors.push(
+              `baseline gitHead=${String(parsedBaseline.buildIdentity?.gitHead)} !== ${EXPECTED_BASELINE_GIT_HEAD}`,
+            );
+          }
+          if (
+            !Array.isArray(parsedBaseline.buildIdentity?.gitDirtyLines) ||
+            parsedBaseline.buildIdentity.gitDirtyLines.length > 0
+          ) {
+            baselineErrors.push('baseline buildIdentity.gitDirtyLines is non-empty or missing');
+          }
+          if (
+            parsedBaseline.environment?.browserVersion !== environment.browserVersion ||
+            parsedBaseline.environment?.cpuModel !== environment.cpuModel ||
+            parsedBaseline.environment?.cpuCount !== environment.cpuCount ||
+            parsedBaseline.environment?.viewport !== environment.viewport ||
+            parsedBaseline.environment?.cpuThrottle !== environment.cpuThrottle
+          ) {
+            baselineErrors.push(
+              `baseline environment mismatch: ${JSON.stringify(parsedBaseline.environment ?? null)} vs ${JSON.stringify(environment)}`,
+            );
+          }
+          if (
+            parsedBaseline.fixture?.rowManifestSha256 !== manifest.rowManifestSha256 ||
+            parsedBaseline.fixture?.totalRows !== manifest.totalRows ||
+            parsedBaseline.fixture?.runtimeNoteCount !== manifest.runtimeNoteCount ||
+            parsedBaseline.fixture?.largeNoteBytes !== manifest.largeNoteBytes
+          ) {
+            baselineErrors.push(
+              `baseline rowManifestSha256/fixture mismatch: ${String(parsedBaseline.fixture?.rowManifestSha256 ?? null)} vs ${manifest.rowManifestSha256}`,
+            );
+          }
+          if (
+            !Array.isArray(parsedBaseline.fixture?.snapshotUnitOrder) ||
+            JSON.stringify(parsedBaseline.fixture.snapshotUnitOrder) !==
+              JSON.stringify(expectedBaselineOrder)
+          ) {
+            baselineErrors.push(
+              `baseline snapshotUnitOrder=${JSON.stringify(parsedBaseline.fixture?.snapshotUnitOrder ?? null)} !== ${JSON.stringify(expectedBaselineOrder)}`,
+            );
+          }
+
+          baselineTimestampUtc =
+            typeof parsedBaseline.timestampUtc === 'string' ? parsedBaseline.timestampUtc : null;
+          baselineGitHead =
+            typeof parsedBaseline.buildIdentity?.gitHead === 'string'
+              ? parsedBaseline.buildIdentity.gitHead
+              : null;
+          baselineRowManifestSha256 =
+            typeof parsedBaseline.fixture?.rowManifestSha256 === 'string'
+              ? parsedBaseline.fixture.rowManifestSha256
+              : null;
+          baselineSnapshotUnitOrder = Array.isArray(parsedBaseline.fixture?.snapshotUnitOrder)
+            ? parsedBaseline.fixture.snapshotUnitOrder.map((v) => String(v))
+            : null;
+
+          if (baselineErrors.length > 0) {
             unverifiedReasons.push(
-              `baseline summary at ${baselineSummaryPath} is not VERIFIED_BASELINE with positive median`,
+              `baseline summary at ${baselineSummaryPath} failed compatibility checks: ${baselineErrors.join('; ')}`,
             );
           } else {
-            baselineInitialMedianMs = medianVal;
-            baselineTimestampUtc =
-              typeof parsedBaseline.timestampUtc === 'string' ? parsedBaseline.timestampUtc : null;
-            baselineGitHead =
-              typeof parsedBaseline.buildIdentity?.gitHead === 'string'
-                ? parsedBaseline.buildIdentity.gitHead
-                : null;
+            baselineValidated = true;
+            baselineInitialMedianMs = medianVal as number;
           }
         } catch (err) {
           unverifiedReasons.push(
@@ -1171,15 +1492,21 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
       }
 
       const initialThresholdMaxMs =
-        baselineInitialMedianMs !== null
+        baselineValidated && baselineInitialMedianMs !== null
           ? Number((baselineInitialMedianMs * INITIAL_REGRESSION_MAX_RATIO).toFixed(2))
           : null;
       const initialDeltaMs =
-        baselineInitialMedianMs !== null && initialCorrelatedMs.length === expectedWarmRuns
+        baselineValidated &&
+        baselineInitialMedianMs !== null &&
+        initialStats.median !== null &&
+        initialCorrelatedMs.length === expectedWarmRuns
           ? Number((initialStats.median - baselineInitialMedianMs).toFixed(2))
           : null;
       const initialDeltaPct =
-        baselineInitialMedianMs !== null && initialCorrelatedMs.length === expectedWarmRuns
+        baselineValidated &&
+        baselineInitialMedianMs !== null &&
+        initialStats.median !== null &&
+        initialCorrelatedMs.length === expectedWarmRuns
           ? Number(
               (
                 ((initialStats.median - baselineInitialMedianMs) / baselineInitialMedianMs) *
@@ -1188,7 +1515,9 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
             )
           : null;
       const initialThresholdPassed =
+        baselineValidated &&
         baselineInitialMedianMs !== null &&
+        initialStats.median !== null &&
         initialCorrelatedMs.length === expectedWarmRuns &&
         initialStats.median <= baselineInitialMedianMs * INITIAL_REGRESSION_MAX_RATIO;
       const toggleThresholdPassed =
@@ -1199,8 +1528,11 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
 
       baselineComparison = {
         baselineSummaryPath,
+        baselineValidated,
         baselineTimestampUtc,
         baselineGitHead,
+        baselineRowManifestSha256,
+        baselineSnapshotUnitOrder,
         baselineInitialMedianMs,
         candidateInitialMedianMs: initialStats.median,
         initialDeltaMs,
@@ -1232,22 +1564,21 @@ test('R5 runtime-notes performance benchmark with retained traces, compositor co
       timestampUtc: new Date().toISOString(),
       artifactDir,
       buildIdentity,
-      environment: {
-        browserVersion: browser.version(),
-        nodeVersion: process.version,
-        cpuModel: os.cpus()[0]?.model ?? 'unknown',
-        cpuCount: os.cpus().length,
-        viewport: '1440x900',
-        cpuThrottle: '4x',
-      },
+      environment,
       fixture: {
         totalRows: manifest.totalRows,
         runtimeNoteCount: manifest.runtimeNoteCount,
         ordinaryNoteId: manifest.ordinaryNoteId,
         largeNoteId: manifest.largeNoteId,
         largeNoteBytes: manifest.largeNoteBytes,
+        rowManifestSha256: manifest.rowManifestSha256,
+        snapshotUnitOrder,
         ssePayloadBytes: Buffer.byteLength(ssePayload, 'utf8'),
         ssePayloadSha256,
+      },
+      isolationClaims: {
+        zeroUnrelatedNoteRendersSource: 'web/src/__tests__/RuntimeNoteProfiler.test.tsx (React.Profiler + Markdown parser counts)',
+        productionToggleObservation: 'sampled V8 CPU profile (non-empty sample count), zero all-page network requests, and strict DOM attribute-only mutation check on details[open]',
       },
       gateStatus,
       unverifiedReasons,
@@ -1292,10 +1623,7 @@ test('R5 production light/dark contrast verification (main transcript & archived
   test.skip(mode === 'baseline', 'Contrast test targets candidate runtime-note disclosures only');
 
   const targetDir = path.resolve(process.env.PERF_TARGET_DIR || '.');
-  const artifactDir = path.resolve(
-    process.env.PERF_ARTIFACT_DIR ||
-      path.join(process.cwd(), '.perf-artifacts', 'perf-runtime-notes', mode),
-  );
+  const artifactDir = getDefaultArtifactDir(mode);
   fs.mkdirSync(artifactDir, { recursive: true });
 
   const compaction = {
