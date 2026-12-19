@@ -4,8 +4,9 @@ import type { ToolCallUpdatePatch } from './toolUpdates';
 import { parseToolUpdateEvent } from './toolUpdates';
 import { parseCompactionMetadata, type CompactionMetadata } from './compactionMetadata';
 export { parseCompactionMetadata } from './compactionMetadata';
-import type { HistoryReasoningMap } from './types';
-export type { HistoryReasoningMap } from './types';
+import type { HistoryReasoningMap, HistoryRuntimeNotesMap } from './types';
+export type { HistoryReasoningMap, HistoryRuntimeNotesMap } from './types';
+import { DEFAULT_RUNTIME_NOTE_LABEL } from './runtimeNoteDisplay';
 import type { A2uiSurfaceEvent, A2uiSurfaceResolution } from './a2ui/surfaceState';
 export type { A2uiSurfaceEvent, A2uiSurfaceResolution } from './a2ui/surfaceState';
 
@@ -333,6 +334,93 @@ export function parseHistoryToolCoalesce(value: unknown): Map<string, string> | 
       continue;
     }
     parsed.set(callId, key);
+  }
+  return parsed;
+}
+
+export interface HistorySnapshotStart {
+  companions: string[];
+}
+
+const ALLOWED_SNAPSHOT_COMPANIONS = new Set([
+  'session_compaction',
+  'history_reasoning',
+  'history_tool_coalesce',
+  'history_runtime_notes',
+]);
+
+export function parseHistorySnapshotStart(value: unknown): HistorySnapshotStart | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const rawCompanions = (value as Record<string, unknown>).companions;
+  if (!Array.isArray(rawCompanions) || rawCompanions.length < 2) {
+    return undefined;
+  }
+  const companions: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawCompanions) {
+    if (
+      typeof item !== 'string' ||
+      item.trim().length === 0 ||
+      !ALLOWED_SNAPSHOT_COMPANIONS.has(item) ||
+      seen.has(item)
+    ) {
+      return undefined;
+    }
+    seen.add(item);
+    companions.push(item);
+  }
+  if (
+    companions[0] !== 'session_compaction' ||
+    companions[companions.length - 1] !== 'history_runtime_notes'
+  ) {
+    return undefined;
+  }
+  const reasoningIdx = companions.indexOf('history_reasoning');
+  const coalesceIdx = companions.indexOf('history_tool_coalesce');
+  if (reasoningIdx !== -1 && coalesceIdx !== -1 && reasoningIdx > coalesceIdx) {
+    return undefined;
+  }
+  return { companions };
+}
+
+export function parseSessionCompactionValue(
+  value: unknown,
+): { valid: true; compaction: CompactionMetadata | null } | { valid: false } {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { valid: false };
+  }
+  const rec = value as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(rec, 'compaction')) {
+    return { valid: false };
+  }
+  if (rec.compaction === null) {
+    return { valid: true, compaction: null };
+  }
+  const parsed = parseCompactionMetadata(rec.compaction);
+  if (parsed === null) {
+    return { valid: false };
+  }
+  return { valid: true, compaction: parsed };
+}
+
+export function parseHistoryRuntimeNotes(value: unknown): HistoryRuntimeNotesMap | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const parsed: HistoryRuntimeNotesMap = {};
+  for (const [messageId, rawLabel] of Object.entries(value as Record<string, unknown>)) {
+    if (messageId.trim().length === 0 || typeof rawLabel !== 'string') {
+      continue;
+    }
+    const label = rawLabel.length === 0 ? DEFAULT_RUNTIME_NOTE_LABEL : rawLabel;
+    Object.defineProperty(parsed, messageId, {
+      value: label,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   }
   return parsed;
 }

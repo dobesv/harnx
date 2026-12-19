@@ -17,8 +17,9 @@ import {
 import { isMessageFullyFolded, type FoldPart } from './toolCoalescing';
 import { ReasoningPartAdapter } from './components/ReasoningPartAdapter';
 import { MessageTextPart } from './components/MessageTextPart';
-import { useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
+import { useAgUiDisplayExtras, useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
 import { agUiMessageId } from './agUiMessageId';
+import type { HarnxDisplaySidecar } from './runtimeNoteDisplay';
 import { ChatProvider, attachmentToMessageParts } from './ChatProvider';
 import type { PendingInteraction } from './harnxCustomEvents';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
@@ -77,8 +78,12 @@ export const MessageContent = () => (
 // eslint-disable-next-line react-refresh/only-export-components
 export const MyMessage = () => {
   const messageId = useAuiState((s) => agUiMessageId(s.message));
+  const displayExtras = useAgUiDisplayExtras<HarnxDisplaySidecar>();
   const compactionContext = useCompactionMetadata();
-  const compactionMetadata = compactionContext?.metadata ?? null;
+  const compactionMetadata =
+    displayExtras !== undefined
+      ? displayExtras.compactionMetadata
+      : (compactionContext?.metadata ?? null);
   if (compactionMetadata && compactionMetadata.message_id === messageId) {
     return <CompactionMarker metadata={compactionMetadata} />;
   }

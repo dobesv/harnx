@@ -13,6 +13,7 @@ vi.mock('@assistant-ui/react-ag-ui', () => ({
     capturedAgent = agent;
     return {};
   },
+  useAgUiDisplayExtras: () => undefined,
 }));
 
 vi.mock('@assistant-ui/react', async (importOriginal) => {

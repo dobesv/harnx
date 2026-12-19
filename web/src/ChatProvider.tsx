@@ -6,7 +6,7 @@ import type { CompactionMetadata } from './compactionMetadata';
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { AssistantRuntimeProvider } from '@assistant-ui/react';
 import type { AttachmentAdapter } from '@assistant-ui/react';
-import { useAgUiRuntime } from '@assistant-ui/react-ag-ui';
+import { useAgUiRuntime, registerAgUiSnapshotExtras, unregisterAgUiSnapshotExtras, markAgUiRunObserveOnly } from '@assistant-ui/react-ag-ui';
 import { HttpAgent } from '@ag-ui/client';
 import type { AgentStateMutation, AgentSubscriber, Message } from '@ag-ui/client';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
@@ -14,7 +14,26 @@ import { UsageContext, type UsageData } from './UsageContext';
 import { EMPTY_TOOL_COALESCE_KEYS, withHistoryCoalesce, withLiveCoalesceKey, type ToolCoalesceKeys } from './toolCoalescing';
 import { uploadAttachment } from './api';
 import { RuntimeSessionSubscriber } from './RuntimeSessionSubscriber';
-import { handleHarnxCustomEvent, NAVIGATION_CONTROL_EVENTS, parseHistoryReasoning, type HistoryReasoningMap, type MessageAttachmentMeta, type CompactionOutcome, type PendingInteraction } from './harnxCustomEvents';
+import {
+  handleHarnxCustomEvent,
+  NAVIGATION_CONTROL_EVENTS,
+  parseHistoryReasoning,
+  parseHistoryRuntimeNotes,
+  parseHistorySnapshotStart,
+  parseHistoryToolCoalesce,
+  parseSessionCompactionValue,
+  type HistoryReasoningMap,
+  type HistoryRuntimeNotesMap,
+  type MessageAttachmentMeta,
+  type CompactionOutcome,
+  type PendingInteraction,
+} from './harnxCustomEvents';
+import {
+  decorateSnapshotMessagesWithDisplay,
+  filterRuntimeNotesForSnapshotMessages,
+  stripHarnxDisplayFromMessages,
+  type HarnxDisplaySidecar,
+} from './runtimeNoteDisplay';
 import { SubAgentNotesContext } from './SubAgentNotesContext';
 import { INITIAL_SUB_AGENT_NOTES_STATE, reduceSubAgentNotes } from './subAgentNotes';
 import { SessionNavigationContext } from './SessionNavigationContext';
@@ -86,7 +105,7 @@ export function attachmentToMessageParts(attachment: Attachment): MessagePart[] 
 // flatten multi-part content — that would drop attachments and rich content.
 // eslint-disable-next-line react-refresh/only-export-components
 export function toAgUiMessages(messages: readonly Message[]): Message[] {
-  return messages
+  return stripHarnxDisplayFromMessages(messages)
     .filter((message) => message.role !== 'activity')
     .map((message) => {
       if (message.role !== 'user') return message;
@@ -224,6 +243,7 @@ function isTransportFailure(error: unknown, message: string): boolean {
 }
 
 const SNAPSHOT_REASONING_FLUSH_MS = 50;
+const SNAPSHOT_UNIT_TIMEOUT_MS = 10_000;
 
 function snapshotToolResultIds(messages: unknown): Set<string> {
   const ids = new Set<string>();
@@ -237,8 +257,27 @@ function snapshotToolResultIds(messages: unknown): Set<string> {
   return ids;
 }
 
+type ExplicitSnapshotUnit = {
+  companions: string[];
+  nextCompanionIndex: number;
+  snapshotOnEventPayload: any | null;
+  snapshotPayload: AgUiSnapshotPayload | null;
+  snapshotResultIds: Set<string>;
+  hasValidSessionCompaction: boolean;
+  compactionMetadata: CompactionMetadata | null;
+  hasValidHistoryReasoning: boolean;
+  reasoningMap: HistoryReasoningMap;
+  hasValidHistoryCoalesce: boolean;
+  historyCoalesceKeys: Map<string, string>;
+  historyCoalesceResultIds: Set<string>;
+  runtimeNotes: HistoryRuntimeNotesMap;
+  watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+};
+
 // eslint-disable-next-line react-refresh/only-export-components
 export class HarnxHttpAgent extends HttpAgent {
+  private readonly agentUrl: string;
+  private readonly agentHeaders: Record<string, string>;
   private readonly onStatus: (text: string | null) => void;
   private readonly onRunFailedCb: (message: string) => void;
   private readonly onUsageCb: (usage: UsageData) => void;
@@ -264,19 +303,28 @@ export class HarnxHttpAgent extends HttpAgent {
   private readonly onTurnInterruptedCb?: () => void;
   private readonly isForeground: boolean;
   private handoffBoundarySeq?: number;
+  private explicitTransactionCount = 0;
+  private recovering = false;
+  private recoveryExhausted = false;
+  private activeRunAbortController: AbortController | null = null;
+  private committedCompactionMetadata: CompactionMetadata | null = null;
+  private committedHasHistoryReasoning = false;
+  private committedHistoryCoalesceKeys = new Map<string, string>();
+  private committedHistoryCoalesceResultIds = new Set<string>();
 
   constructor(options: HarnxHttpAgentOptions) {
+    const headers: Record<string, string> = isSameOriginUrl(options.url)
+      ? {
+          'x-harnx-snapshot-features': 'history-reasoning, tool-coalesce, runtime-notes',
+        }
+      : {};
     super({
       url: options.url,
       fetch: observedFetch,
-      ...(isSameOriginUrl(options.url)
-        ? {
-            headers: {
-              'x-harnx-snapshot-features': 'history-reasoning, tool-coalesce',
-            },
-          }
-        : {}),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
     });
+    this.agentUrl = options.url;
+    this.agentHeaders = headers;
     this.onStatus = options.onStatus;
     this.onRunFailedCb = options.onRunFailed;
     this.onUsageCb = options.onUsage;
@@ -298,6 +346,19 @@ export class HarnxHttpAgent extends HttpAgent {
     this.onRunTerminalCb = options.onRunTerminal;
     this.onTurnInterruptedCb = options.onTurnInterrupted;
     this.isForeground = options.isForeground !== false;
+  }
+
+  public isSyncBlocked(): boolean {
+    return this.explicitTransactionCount > 0 || this.recovering || this.recoveryExhausted;
+  }
+
+  public abortActiveRuns(): void {
+    this.activeRunAbortController?.abort();
+  }
+
+  override abortRun(): void {
+    this.activeRunAbortController?.abort();
+    super.abortRun();
   }
 
   private handleCustomEvent(name: string, value: unknown) {
@@ -322,12 +383,21 @@ export class HarnxHttpAgent extends HttpAgent {
       onCompactingStarted: this.onCompactingStarted,
       onCompactingCompleted: this.onCompactingCompleted,
       onCompactingFailed: this.onCompactingFailed,
-      onSessionCompaction: this.onSessionCompaction,
+      onSessionCompaction: (metadata) => {
+        this.committedCompactionMetadata = metadata;
+        this.onSessionCompaction?.(metadata);
+      },
       onToolUpdate: this.onToolUpdate,
-      onHistoryReasoning: this.onHistoryReasoning,
+      onHistoryReasoning: (reasoning) => {
+        this.committedHasHistoryReasoning = true;
+        this.onHistoryReasoning?.(reasoning);
+      },
       onToolCoalesceKey: this.onToolCoalesceKey,
       onHistoryToolCoalesce: (keys) => {
-        this.onHistoryToolCoalesceCb?.(keys, this.snapshotResultIds);
+        const resultIds = new Set(this.snapshotResultIds);
+        this.committedHistoryCoalesceKeys = keys;
+        this.committedHistoryCoalesceResultIds = resultIds;
+        this.onHistoryToolCoalesceCb?.(keys, resultIds);
       },
       onTurnInterrupted: () => {
         this.onTurnInterruptedCb?.();
@@ -380,16 +450,83 @@ export class HarnxHttpAgent extends HttpAgent {
     );
   }
 
-  private wrapSubscriber(subscriber?: AgentSubscriber): {
+  private createSnapshotCoordinator(options: {
+    subscriber?: AgentSubscriber;
+    isRecovery: boolean;
+    outerSignal?: AbortSignal;
+    abortSignal?: AbortSignal;
+    onTriggerFailure: (reason: string, cause?: unknown) => void;
+    onCommitExplicitUnit: (unit: ExplicitSnapshotUnit, rawMessages: Message[]) => void;
+    onLegacySnapshotCommitted?: (messages: Message[] | undefined) => void;
+    onSyncAgentMessages: (messages: Message[]) => void;
+    onPrimaryRunFailed?: (error: Error) => void;
+    onRecoveryRunFailed?: (error: Error) => void;
+  }): {
     subscriber: AgentSubscriber;
     cleanup: () => void;
+    invalidate: () => void;
+    hasOpenUnit: () => boolean;
   } {
+    const {
+      subscriber,
+      isRecovery,
+      outerSignal,
+      abortSignal,
+      onTriggerFailure,
+      onCommitExplicitUnit,
+      onLegacySnapshotCommitted,
+      onSyncAgentMessages,
+      onPrimaryRunFailed,
+      onRecoveryRunFailed,
+    } = options;
+
+    let invalidated = false;
+    let unit: ExplicitSnapshotUnit | null = null;
+    let committingUnit: ExplicitSnapshotUnit | null = null;
+    let stagedDecoratedMessages: unknown[] | null = null;
+    let explicitTxCounted = false;
+    const consumedEvents = new WeakSet<object>();
+    const invalidationListeners = new Set<() => void>();
+
     let pendingSnapshotPayload: AgUiSnapshotPayload | null = null;
     let lastFlushedIdleSnapshot: AgUiSnapshotPayload | null = null;
     let pendingIdleMessagesSync: Message[] | undefined;
     let snapshotReasoning: HistoryReasoningMap = {};
     let fallbackFlushTimer: ReturnType<typeof setTimeout> | undefined;
     let runEnded = false;
+
+    const notifyInvalidated = () => {
+      for (const listener of invalidationListeners) {
+        listener();
+      }
+      invalidationListeners.clear();
+    };
+
+    const setExplicitTransactionActive = (active: boolean) => {
+      if (active && !explicitTxCounted) {
+        explicitTxCounted = true;
+        this.explicitTransactionCount += 1;
+      } else if (!active && explicitTxCounted) {
+        explicitTxCounted = false;
+        this.explicitTransactionCount = Math.max(0, this.explicitTransactionCount - 1);
+      }
+    };
+
+    const clearUnit = () => {
+      if (unit?.watchdogTimer !== undefined) {
+        clearTimeout(unit.watchdogTimer);
+      }
+      if (committingUnit?.watchdogTimer !== undefined) {
+        clearTimeout(committingUnit.watchdogTimer);
+      }
+      unit = null;
+      committingUnit = null;
+      if (stagedDecoratedMessages !== null) {
+        unregisterAgUiSnapshotExtras(stagedDecoratedMessages);
+        stagedDecoratedMessages = null;
+      }
+      setExplicitTransactionActive(false);
+    };
 
     const clearFallbackTimer = () => {
       if (fallbackFlushTimer !== undefined) {
@@ -398,10 +535,63 @@ export class HarnxHttpAgent extends HttpAgent {
       }
     };
 
-    const syncAgentMessages = (messages: Message[] | undefined) => {
-      if (messages !== undefined) {
-        this.setMessages(messages);
+    const invalidate = () => {
+      if (invalidated) return;
+      invalidated = true;
+      runEnded = true;
+      clearUnit();
+      clearFallbackTimer();
+      pendingSnapshotPayload = null;
+      lastFlushedIdleSnapshot = null;
+      pendingIdleMessagesSync = undefined;
+      snapshotReasoning = {};
+      notifyInvalidated();
+    };
+
+    const onAbortSignal = () => {
+      invalidate();
+    };
+    outerSignal?.addEventListener('abort', onAbortSignal, { once: true });
+    abortSignal?.addEventListener('abort', onAbortSignal, { once: true });
+
+    const isStale = () =>
+      invalidated || Boolean(outerSignal?.aborted) || Boolean(abortSignal?.aborted);
+
+    const raceWithInvalidation = <T,>(
+      promiseOrValue: Promise<T> | T | undefined,
+    ): Promise<{ stale: true } | { stale: false; value: T | undefined }> => {
+      if (isStale()) return Promise.resolve({ stale: true });
+      if (!promiseOrValue || typeof (promiseOrValue as Promise<T>).then !== 'function') {
+        return Promise.resolve({ stale: false, value: promiseOrValue as T | undefined });
       }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const onInvalidated = () => {
+          if (settled) return;
+          settled = true;
+          invalidationListeners.delete(onInvalidated);
+          resolve({ stale: true });
+        };
+        invalidationListeners.add(onInvalidated);
+        if (isStale()) {
+          onInvalidated();
+          return;
+        }
+        Promise.resolve(promiseOrValue).then(
+          (value) => {
+            invalidationListeners.delete(onInvalidated);
+            if (settled) return;
+            settled = true;
+            resolve({ stale: false, value });
+          },
+          (err) => {
+            invalidationListeners.delete(onInvalidated);
+            if (settled) return;
+            settled = true;
+            reject(err);
+          },
+        );
+      });
     };
 
     const dispatchSnapshot = async (
@@ -430,7 +620,13 @@ export class HarnxHttpAgent extends HttpAgent {
       const reasoning = snapshotReasoning;
       snapshotReasoning = {};
       lastFlushedIdleSnapshot = keepForLateReasoning ? payload : null;
-      return await dispatchSnapshot(payload, reasoning);
+      const flushed = await dispatchSnapshot(payload, reasoning);
+      if (flushed !== undefined) {
+        onLegacySnapshotCommitted?.(
+          Array.isArray(payload?.event?.messages) ? payload.event.messages : flushed,
+        );
+      }
+      return flushed;
     };
 
     const consumeFlushedMessages = async (): Promise<Message[] | undefined> => {
@@ -458,42 +654,329 @@ export class HarnxHttpAgent extends HttpAgent {
         : { messages: flushedMessages };
     };
 
-    const finishRun = async <TPayload, TResult extends AgentStateMutation | void>(
+    const finishRun = async <TPayload, TResult extends Omit<AgentStateMutation, 'stopPropagation'> | void>(
       downstream?: (payload: TPayload) => TResult | Promise<TResult>,
       payload?: TPayload,
-    ): Promise<TResult | { messages: Message[] }> => {
+      allowStopPropagation = true,
+    ): Promise<TResult | { messages: Message[] } | { stopPropagation: true } | void> => {
+      if (isStale()) return allowStopPropagation ? { stopPropagation: true } : undefined;
+      if (unit !== null || committingUnit !== null) {
+        clearUnit();
+        onTriggerFailure('Snapshot unit incomplete at run end');
+        return allowStopPropagation ? { stopPropagation: true } : undefined;
+      }
       runEnded = true;
       const flushedMessages = await consumeFlushedMessages();
+      if (isStale()) return allowStopPropagation ? { stopPropagation: true } : undefined;
       const result = payload !== undefined ? await downstream?.(payload) : undefined;
       return withFlushedMessages(result as TResult, flushedMessages);
     };
 
+    const commitExplicitUnit = async (
+      completedUnit: ExplicitSnapshotUnit,
+    ): Promise<AgentStateMutation> => {
+      const rawMessages = Array.isArray(completedUnit.snapshotPayload?.event?.messages)
+        ? (completedUnit.snapshotPayload.event.messages as Message[])
+        : [];
+      const cleanedRawMessages = stripHarnxDisplayFromMessages(rawMessages);
+      const filteredNotes = filterRuntimeNotesForSnapshotMessages(
+        completedUnit.runtimeNotes,
+        cleanedRawMessages as unknown as Array<{ id?: unknown; role?: unknown }>,
+      );
+      const effectiveCompactionMetadata = completedUnit.hasValidSessionCompaction
+        ? completedUnit.compactionMetadata
+        : this.committedCompactionMetadata;
+      const effectiveHasHistoryReasoning = completedUnit.hasValidHistoryReasoning
+        ? true
+        : this.committedHasHistoryReasoning;
+      const effectiveCoalesceKeys = completedUnit.hasValidHistoryCoalesce
+        ? completedUnit.historyCoalesceKeys
+        : this.committedHistoryCoalesceKeys;
+      const effectiveCoalesceResultIds = completedUnit.hasValidHistoryCoalesce
+        ? completedUnit.historyCoalesceResultIds
+        : this.committedHistoryCoalesceResultIds;
+      const withReasoning = completedUnit.hasValidHistoryReasoning
+        ? augmentSnapshotMessagesWithReasoning(cleanedRawMessages, completedUnit.reasoningMap)
+        : [...cleanedRawMessages];
+      const decoratedMessages = decorateSnapshotMessagesWithDisplay(
+        withReasoning as Array<{ id?: unknown; role?: unknown; metadata?: unknown }>,
+        filteredNotes,
+      );
+      const displayExtras: HarnxDisplaySidecar = {
+        compactionMetadata: effectiveCompactionMetadata,
+        hasHistoryReasoning: effectiveHasHistoryReasoning,
+        historyCoalesceKeys: effectiveCoalesceKeys,
+        historyCoalesceResultIds: effectiveCoalesceResultIds,
+        runtimeNotes: filteredNotes,
+      };
+
+      stagedDecoratedMessages = decoratedMessages;
+      registerAgUiSnapshotExtras(decoratedMessages, {
+        displayExtras,
+        hasReasoningCompanion: completedUnit.hasValidHistoryReasoning,
+      });
+
+      const commitSnapshotPayload: AgUiSnapshotPayload = {
+        ...completedUnit.snapshotPayload!,
+        event: {
+          ...completedUnit.snapshotPayload!.event,
+          messages: decoratedMessages as unknown as Message[],
+        },
+      };
+      const commitOnEventPayload = {
+        ...completedUnit.snapshotOnEventPayload,
+        event: commitSnapshotPayload.event,
+      };
+
+      const abortCommit = (): AgentStateMutation => {
+        unregisterAgUiSnapshotExtras(decoratedMessages);
+        if (stagedDecoratedMessages === decoratedMessages) {
+          stagedDecoratedMessages = null;
+        }
+        setExplicitTransactionActive(false);
+        return { stopPropagation: true };
+      };
+
+      try {
+        if (isStale()) {
+          return abortCommit();
+        }
+        const onEventRes = await raceWithInvalidation(
+          subscriber?.onEvent?.(commitOnEventPayload),
+        );
+        if (onEventRes.stale || isStale()) {
+          return abortCommit();
+        }
+        const onSnapshotRes = await raceWithInvalidation(
+          subscriber?.onMessagesSnapshotEvent?.(commitSnapshotPayload),
+        );
+        if (onSnapshotRes.stale || isStale()) {
+          return abortCommit();
+        }
+      } catch (err) {
+        abortCommit();
+        onTriggerFailure(
+          err instanceof Error ? err.message : 'Snapshot publication failed',
+          err,
+        );
+        return { stopPropagation: true };
+      } finally {
+        if (completedUnit.watchdogTimer !== undefined) {
+          clearTimeout(completedUnit.watchdogTimer);
+        }
+        if (committingUnit === completedUnit) {
+          committingUnit = null;
+        }
+        if (stagedDecoratedMessages === decoratedMessages) {
+          stagedDecoratedMessages = null;
+        }
+      }
+
+      if (isStale()) {
+        return abortCommit();
+      }
+
+      setExplicitTransactionActive(false);
+      onCommitExplicitUnit(completedUnit, cleanedRawMessages);
+      return {
+        messages: cleanedRawMessages,
+        stopPropagation: true,
+      };
+    };
+
+    const failUnitProtocol = (diagnostic: string): { stopPropagation: true } => {
+      console.warn(`[HarnxHttpAgent] ${diagnostic}`);
+      clearUnit();
+      onTriggerFailure(diagnostic);
+      return { stopPropagation: true };
+    };
+
+    const guardedSubscriber: Record<string, unknown> = {};
+    if (subscriber) {
+      for (const [key, value] of Object.entries(subscriber)) {
+        if (typeof value === 'function') {
+          guardedSubscriber[key] = async (...args: unknown[]) => {
+            if (isStale() || unit !== null || committingUnit !== null) return;
+            return await (value as (...a: unknown[]) => unknown)(...args);
+          };
+        } else {
+          guardedSubscriber[key] = value;
+        }
+      }
+    }
+
     return {
       cleanup: () => {
         runEnded = true;
+        clearUnit();
         clearFallbackTimer();
         pendingIdleMessagesSync = undefined;
+        outerSignal?.removeEventListener('abort', onAbortSignal);
+        abortSignal?.removeEventListener('abort', onAbortSignal);
+        notifyInvalidated();
       },
+      invalidate,
+      hasOpenUnit: () => unit !== null || committingUnit !== null,
       subscriber: {
-        ...subscriber,
+        ...guardedSubscriber,
         onEvent: async (payload) => {
-          const event = payload?.event as { type?: unknown; name?: unknown } | undefined;
-          // Snapshot companions must not flush the pending snapshot or the
-          // idle-sync state that history_reasoning relies on.
+          if (isStale()) return { stopPropagation: true };
+          if (committingUnit !== null) {
+            return failUnitProtocol('Unexpected event while snapshot unit is committing');
+          }
+          const event = payload?.event as { type?: unknown; name?: unknown; value?: unknown; messages?: unknown; message?: unknown } | undefined;
+
+          if (event?.type === 'CUSTOM' && event?.name === 'history_snapshot_start') {
+            consumedEvents.add(event as object);
+            if (unit !== null) {
+              return failUnitProtocol('Unexpected history_snapshot_start while prior snapshot unit is still open');
+            }
+            const parsedStart = parseHistorySnapshotStart(event.value);
+            if (!parsedStart) {
+              return failUnitProtocol('Malformed history_snapshot_start companion list');
+            }
+            if (pendingSnapshotPayload !== null) {
+              await consumeFlushedMessages();
+              if (isStale()) return { stopPropagation: true };
+            }
+            const nextUnit: ExplicitSnapshotUnit = {
+              companions: parsedStart.companions,
+              nextCompanionIndex: 0,
+              snapshotOnEventPayload: null,
+              snapshotPayload: null,
+              snapshotResultIds: new Set(),
+              hasValidSessionCompaction: false,
+              compactionMetadata: null,
+              hasValidHistoryReasoning: false,
+              reasoningMap: {},
+              hasValidHistoryCoalesce: false,
+              historyCoalesceKeys: new Map(),
+              historyCoalesceResultIds: new Set(),
+              runtimeNotes: {},
+              watchdogTimer: setTimeout(() => {
+                if (isStale() || (unit !== nextUnit && committingUnit !== nextUnit)) return;
+                clearUnit();
+                onTriggerFailure('Timed out waiting for snapshot transaction completion');
+              }, SNAPSHOT_UNIT_TIMEOUT_MS),
+            };
+            unit = nextUnit;
+            setExplicitTransactionActive(true);
+            return { stopPropagation: true };
+          }
+
+          if (unit !== null) {
+            if (unit.snapshotPayload === null) {
+              if (event?.type !== 'MESSAGES_SNAPSHOT' || !Array.isArray(event.messages)) {
+                return failUnitProtocol('Expected MESSAGES_SNAPSHOT immediately after history_snapshot_start');
+              }
+              consumedEvents.add(event as object);
+              unit.snapshotOnEventPayload = payload;
+              unit.snapshotPayload = payload as unknown as AgUiSnapshotPayload;
+              unit.snapshotResultIds = snapshotToolResultIds(event.messages);
+              if (unit.companions.length === 0) {
+                const completedUnit = unit;
+                unit = null;
+                committingUnit = completedUnit;
+                return await commitExplicitUnit(completedUnit);
+              }
+              return { stopPropagation: true };
+            }
+
+            if (
+              event?.type === 'RUN_FINISHED' ||
+              event?.type === 'RUN_ERROR' ||
+              event?.type === 'RUN_CANCELLED' ||
+              event?.type === 'MESSAGES_SNAPSHOT'
+            ) {
+              return failUnitProtocol(`Snapshot unit interrupted by ${String(event.type)} before completion`);
+            }
+
+            const expectedName = unit.companions[unit.nextCompanionIndex];
+            if (event?.type !== 'CUSTOM' || event?.name !== expectedName) {
+              return failUnitProtocol(`Expected snapshot companion ${expectedName}`);
+            }
+
+            consumedEvents.add(event as object);
+            if (expectedName === 'session_compaction') {
+              const parsedCompaction = parseSessionCompactionValue(event.value);
+              if (!parsedCompaction.valid) {
+                return failUnitProtocol('Malformed session_compaction companion');
+              }
+              unit.hasValidSessionCompaction = true;
+              unit.compactionMetadata = parsedCompaction.compaction;
+            } else if (expectedName === 'history_reasoning') {
+              const parsedReasoning = parseHistoryReasoning(event.value);
+              if (parsedReasoning !== undefined) {
+                unit.hasValidHistoryReasoning = true;
+                unit.reasoningMap = parsedReasoning;
+              }
+            } else if (expectedName === 'history_tool_coalesce') {
+              const parsedCoalesce = parseHistoryToolCoalesce(event.value);
+              if (parsedCoalesce !== undefined) {
+                unit.hasValidHistoryCoalesce = true;
+                unit.historyCoalesceKeys = parsedCoalesce;
+                unit.historyCoalesceResultIds = new Set(unit.snapshotResultIds);
+              }
+            } else if (expectedName === 'history_runtime_notes') {
+              const parsedNotes = parseHistoryRuntimeNotes(event.value);
+              if (parsedNotes === undefined) {
+                return failUnitProtocol('Malformed history_runtime_notes companion');
+              }
+              unit.runtimeNotes = parsedNotes;
+            }
+
+            unit.nextCompanionIndex += 1;
+            if (unit.nextCompanionIndex < unit.companions.length) {
+              return { stopPropagation: true };
+            }
+
+            const completedUnit = unit;
+            unit = null;
+            committingUnit = completedUnit;
+            return await commitExplicitUnit(completedUnit);
+          }
+
+          // Duplicate or stray final companion without an open unit is ignored.
+          if (event?.type === 'CUSTOM' && event?.name === 'history_runtime_notes') {
+            consumedEvents.add(event as object);
+            return { stopPropagation: true };
+          }
+
+          // Inside observe-only recovery before any snapshot commits, suppress
+          // server RUN_ERROR mutation so last committed tuple stays intact.
+          if (isRecovery && event?.type === 'RUN_ERROR') {
+            const msg =
+              typeof event.message === 'string' && event.message
+                ? event.message
+                : 'Snapshot recovery failed';
+            onTriggerFailure(msg, new Error(msg));
+            return { stopPropagation: true };
+          }
+
+          // Legacy path (no history_snapshot_start prelude).
           const isSnapshotCompanion =
             event?.type === 'CUSTOM' &&
             (event?.name === 'history_reasoning' || event?.name === 'history_tool_coalesce');
           let flushedMessages: Message[] | undefined;
           if (event?.type !== 'MESSAGES_SNAPSHOT' && !isSnapshotCompanion) {
             flushedMessages = await consumeFlushedMessages();
+            if (isStale()) return { stopPropagation: true };
           }
           this.handleAgentEvent(event);
           const result = await subscriber?.onEvent?.(payload);
           return withFlushedMessages(result, flushedMessages);
         },
         onMessagesSnapshotEvent: async (payload) => {
+          if (isStale()) return { stopPropagation: true };
+          if (payload?.event && consumedEvents.has(payload.event as object)) {
+            return { stopPropagation: true };
+          }
+          if (unit !== null || committingUnit !== null) {
+            return failUnitProtocol('Unexpected uncoordinated MESSAGES_SNAPSHOT while explicit unit is open');
+          }
           pendingIdleMessagesSync = undefined;
           await consumeFlushedMessages();
+          if (isStale()) return { stopPropagation: true };
           snapshotReasoning = {};
           pendingSnapshotPayload = payload;
           if (runEnded) {
@@ -502,11 +985,14 @@ export class HarnxHttpAgent extends HttpAgent {
           }
           fallbackFlushTimer = setTimeout(() => {
             fallbackFlushTimer = undefined;
-            if (!runEnded && pendingSnapshotPayload) {
+            if (!isStale() && !runEnded && pendingSnapshotPayload) {
               void flushPendingSnapshot(true)
                 .then((flushedMessages) => {
+                  if (isStale()) return;
                   pendingIdleMessagesSync = flushedMessages;
-                  syncAgentMessages(flushedMessages);
+                  if (flushedMessages !== undefined) {
+                    onSyncAgentMessages(flushedMessages);
+                  }
                 })
                 .catch((err) => {
                   console.error('[HarnxHttpAgent] Failed in fallback snapshot flush:', err);
@@ -515,7 +1001,14 @@ export class HarnxHttpAgent extends HttpAgent {
           }, SNAPSHOT_REASONING_FLUSH_MS);
         },
         onCustomEvent: async (payload) => {
+          if (isStale()) return { stopPropagation: true };
           const event = payload?.event as { name?: unknown; value?: unknown } | undefined;
+          if (event && consumedEvents.has(event as object)) {
+            return { stopPropagation: true };
+          }
+          if (unit !== null || committingUnit !== null) {
+            return { stopPropagation: true };
+          }
           if (event?.name === 'history_reasoning') {
             const parsed = parseHistoryReasoning(event?.value) ?? {};
             const idleSync = pendingIdleMessagesSync;
@@ -530,52 +1023,376 @@ export class HarnxHttpAgent extends HttpAgent {
               lastFlushedIdleSnapshot = null;
               if (Object.keys(parsed).length > 0) {
                 const nextMessages = await dispatchSnapshot(idlePayload, parsed);
+                if (nextMessages !== undefined) {
+                  onLegacySnapshotCommitted?.(
+                    Array.isArray(idlePayload?.event?.messages)
+                      ? idlePayload.event.messages
+                      : nextMessages,
+                  );
+                }
                 return withFlushedMessages(undefined, nextMessages);
               }
               return withFlushedMessages(undefined, idleSync);
             }
             return;
           }
-          // Handled in onEvent. Never delays snapshot hydration and never
-          // reaches assistant-ui.
           if (event?.name === 'history_tool_coalesce') return;
           const flushedMessages = await consumeFlushedMessages();
+          if (isStale()) return { stopPropagation: true };
           if (!this.forwardsCustomEvent(event?.name)) {
             return withFlushedMessages(undefined, flushedMessages);
           }
           const result = await subscriber?.onCustomEvent?.(payload);
           return withFlushedMessages(result, flushedMessages);
         },
+        onRunStartedEvent: async (payload) => {
+          if (isStale() || unit !== null || committingUnit !== null) return { stopPropagation: true };
+          return await subscriber?.onRunStartedEvent?.(payload);
+        },
         onRunFinishedEvent: async (payload) => finishRun(subscriber?.onRunFinishedEvent, payload),
         onRunErrorEvent: async (payload) => finishRun(subscriber?.onRunErrorEvent, payload),
-        onRunFinalized: async (payload) => finishRun(subscriber?.onRunFinalized, payload),
+        onRunFinalized: async (payload) => {
+          const res = await finishRun(subscriber?.onRunFinalized, payload, false);
+          if (res && typeof res === 'object' && 'stopPropagation' in res) {
+            return undefined;
+          }
+          return res;
+        },
         onRunFailed: async (payload) => {
+          if (isStale()) {
+            return undefined;
+          }
+          if (unit !== null || committingUnit !== null) {
+            clearUnit();
+            onTriggerFailure(
+              payload.error?.message || 'Snapshot connection failed',
+              payload.error,
+            );
+            return undefined;
+          }
+          if (isRecovery) {
+            onRecoveryRunFailed?.(payload.error);
+            return undefined;
+          }
           runEnded = true;
           const flushedMessages = await consumeFlushedMessages();
-          syncAgentMessages(flushedMessages);
-          this.handleRunFailure(payload.error.message, payload.error);
+          if (flushedMessages !== undefined) {
+            onSyncAgentMessages(flushedMessages);
+          }
+          onPrimaryRunFailed?.(payload.error);
           return subscriber?.onRunFailed?.(payload);
         },
       },
     };
   }
 
-  override async runAgent(params: any, subscriber?: AgentSubscriber) {
-    const { subscriber: wrappedSubscriber, cleanup } = this.wrapSubscriber(subscriber);
+  private applyCommittedExplicitUnit(
+    completedUnit: ExplicitSnapshotUnit,
+    cleanedRawMessages: Message[],
+  ): void {
+    this.recoveryExhausted = false;
+    this.snapshotResultIds = new Set(completedUnit.snapshotResultIds);
+    if (completedUnit.hasValidSessionCompaction) {
+      this.committedCompactionMetadata = completedUnit.compactionMetadata;
+      this.onSessionCompaction?.(completedUnit.compactionMetadata);
+    }
+    if (completedUnit.hasValidHistoryReasoning) {
+      this.committedHasHistoryReasoning = true;
+      this.onHistoryReasoning?.(completedUnit.reasoningMap);
+    }
+    if (completedUnit.hasValidHistoryCoalesce) {
+      this.committedHistoryCoalesceKeys = completedUnit.historyCoalesceKeys;
+      this.committedHistoryCoalesceResultIds = completedUnit.historyCoalesceResultIds;
+      this.onHistoryToolCoalesceCb?.(
+        completedUnit.historyCoalesceKeys,
+        completedUnit.historyCoalesceResultIds,
+      );
+    }
+    this.setMessages(cleanedRawMessages);
+  }
+
+  private async recoverTranscriptOnce(opts: {
+    outerSignal: AbortSignal;
+    threadId?: string;
+    subscriber?: AgentSubscriber;
+    initialReason: string;
+    initialCause?: unknown;
+    onRunFailedAlreadyReported: () => void;
+  }): Promise<any> {
+    const { outerSignal, threadId, subscriber, initialReason } = opts;
+    const recoveryAbortController = new AbortController();
+    let recoveryTimedOut = false;
+    let recoveryError: Error | null = null;
+    let committedSnapshotInRecovery = false;
+
+    const onOuterAbort = () => {
+      recoveryAbortController.abort(outerSignal.reason);
+    };
+    if (outerSignal.aborted) {
+      this.recovering = false;
+      return undefined;
+    }
+    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+
+    let coordinator!: ReturnType<HarnxHttpAgent['createSnapshotCoordinator']>;
+    const deadlineTimer = setTimeout(() => {
+      recoveryTimedOut = true;
+      coordinator?.invalidate();
+      recoveryAbortController.abort(
+        new DOMException('Snapshot recovery timed out', 'AbortError'),
+      );
+    }, SNAPSHOT_UNIT_TIMEOUT_MS);
+
+    const recoveryAgent = new HttpAgent({
+      url: this.agentUrl,
+      headers: { ...this.agentHeaders },
+      fetch: observedFetch,
+      threadId: threadId ?? this.threadId,
+      initialMessages: [],
+      initialState: EMPTY_STATE,
+    });
+
+    coordinator = this.createSnapshotCoordinator({
+      subscriber,
+      isRecovery: true,
+      outerSignal,
+      abortSignal: recoveryAbortController.signal,
+      onTriggerFailure: (reason, cause) => {
+        if (!recoveryError) {
+          recoveryError = cause instanceof Error ? cause : new Error(reason);
+        }
+        coordinator.invalidate();
+        recoveryAbortController.abort(
+          new DOMException(reason, 'AbortError'),
+        );
+      },
+      onCommitExplicitUnit: (completedUnit, cleanedRawMessages) => {
+        committedSnapshotInRecovery = true;
+        this.applyCommittedExplicitUnit(completedUnit, cleanedRawMessages);
+      },
+      onLegacySnapshotCommitted: (messages) => {
+        committedSnapshotInRecovery = true;
+        this.recoveryExhausted = false;
+        if (messages !== undefined) {
+          this.setMessages(stripHarnxDisplayFromMessages(messages));
+        }
+      },
+      onSyncAgentMessages: (messages) => {
+        this.setMessages(stripHarnxDisplayFromMessages(messages));
+      },
+      onRecoveryRunFailed: (error) => {
+        if (!recoveryError) {
+          recoveryError = error;
+        }
+      },
+    });
+
+    try {
+      const recoveryRunId = crypto.randomUUID();
+      const result = await recoveryAgent.runAgent(
+        {
+          runId: recoveryRunId,
+          tools: [],
+          context: [],
+          forwardedProps: {},
+          abortController: recoveryAbortController,
+        } as any,
+        coordinator.subscriber,
+      );
+
+      if (outerSignal.aborted) {
+        return undefined;
+      }
+      if (!committedSnapshotInRecovery) {
+        throw (
+          recoveryError ??
+          new Error(
+            recoveryTimedOut
+              ? 'Timed out recovering session snapshot'
+              : initialReason || 'Failed to recover session snapshot',
+          )
+        );
+      }
+      return result;
+    } catch (err: any) {
+      if (outerSignal.aborted) {
+        return undefined;
+      }
+      const rawFailure =
+        recoveryError ??
+        (recoveryTimedOut
+          ? new Error('Timed out recovering session snapshot')
+          : err instanceof Error
+            ? err
+            : new Error(String(err || initialReason)));
+      const fallbackMessage =
+        initialReason && !isAbortError(initialReason)
+          ? initialReason
+          : 'Failed to recover session snapshot';
+      const failureMessage =
+        rawFailure.message && !isAbortError(rawFailure.message)
+          ? rawFailure.message
+          : fallbackMessage;
+      const failure = isBenignRunAbort(rawFailure, rawFailure.message)
+        ? new Error(failureMessage)
+        : rawFailure;
+      this.recoveryExhausted = !committedSnapshotInRecovery;
+      opts.onRunFailedAlreadyReported();
+      this.handleRunFailure(failure.message || 'Failed to recover session snapshot', failure);
+      await subscriber?.onRunFailed?.({
+        error: failure,
+        messages: this.messages,
+        state: this.state,
+        agent: this,
+        input: {
+          threadId: threadId ?? this.threadId,
+          runId: '',
+          tools: [],
+          context: [],
+          forwardedProps: {},
+          state: this.state,
+          messages: this.messages,
+        },
+      });
+      throw failure;
+    } finally {
+      clearTimeout(deadlineTimer);
+      outerSignal.removeEventListener('abort', onOuterAbort);
+      coordinator.invalidate();
+      coordinator.cleanup();
+      this.recovering = false;
+    }
+  }
+
+  override async runAgent(
+    params: any,
+    subscriber?: AgentSubscriber,
+    options?: { signal?: AbortSignal },
+  ) {
+    const outerAbortController = new AbortController();
+    const outerSignal = outerAbortController.signal;
+    const callerSignal: AbortSignal | undefined =
+      options?.signal ?? params?.abortController?.signal;
+    const onCallerAbort = () => {
+      outerAbortController.abort(callerSignal?.reason);
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        outerAbortController.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+
+    const prevRunAbort = this.activeRunAbortController;
+    this.activeRunAbortController = outerAbortController;
+    this.recoveryExhausted = false;
+
+    const primaryAbortController = new AbortController();
+    const onOuterAbortForPrimary = () => {
+      primaryAbortController.abort(outerSignal.reason);
+    };
+    if (outerSignal.aborted) {
+      primaryAbortController.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbortForPrimary, { once: true });
+    }
+
+    let recoveryClaimed = false;
+    let recoveryReason: string | null = null;
+    let recoveryCause: unknown = undefined;
+    let primaryFailureReported = false;
+    let coordinator!: ReturnType<HarnxHttpAgent['createSnapshotCoordinator']>;
+
+    const claimRecovery = (reason: string, cause?: unknown): boolean => {
+      if (recoveryClaimed || outerSignal.aborted) return false;
+      recoveryClaimed = true;
+      recoveryReason = reason;
+      recoveryCause = cause;
+      this.recovering = true;
+      coordinator.invalidate();
+      markAgUiRunObserveOnly(subscriber);
+      primaryAbortController.abort(
+        new DOMException('Snapshot recovery claimed', 'AbortError'),
+      );
+      return true;
+    };
+
+    coordinator = this.createSnapshotCoordinator({
+      subscriber,
+      isRecovery: false,
+      outerSignal,
+      abortSignal: primaryAbortController.signal,
+      onTriggerFailure: (reason, cause) => {
+        claimRecovery(reason, cause);
+      },
+      onCommitExplicitUnit: (completedUnit, cleanedRawMessages) => {
+        this.applyCommittedExplicitUnit(completedUnit, cleanedRawMessages);
+      },
+      onSyncAgentMessages: (messages) => {
+        this.setMessages(stripHarnxDisplayFromMessages(messages));
+      },
+      onPrimaryRunFailed: (error) => {
+        if (!primaryFailureReported) {
+          primaryFailureReported = true;
+          this.handleRunFailure(error.message, error);
+        }
+      },
+    });
 
     const nextParams = {
       ...params,
       state: params?.state ?? EMPTY_STATE,
       messages: toAgUiMessages(params?.messages ?? []),
+      abortController: primaryAbortController,
     };
 
     try {
-      return await super.runAgent(nextParams, wrappedSubscriber);
-    } catch (err: any) {
-      this.handleRunFailure(err.message, err);
-      throw err;
+      try {
+        const result = await super.runAgent(nextParams, coordinator.subscriber);
+        if (!recoveryClaimed && coordinator.hasOpenUnit() && !outerSignal.aborted) {
+          claimRecovery('Snapshot stream ended before unit completion');
+        }
+        if (!recoveryClaimed) {
+          return result;
+        }
+      } catch (err: any) {
+        if (!recoveryClaimed && coordinator.hasOpenUnit() && !outerSignal.aborted) {
+          claimRecovery(err?.message || 'Snapshot connection interrupted', err);
+        }
+        if (!recoveryClaimed) {
+          if (!primaryFailureReported) {
+            primaryFailureReported = true;
+            this.handleRunFailure(err.message, err);
+          }
+          throw err;
+        }
+      } finally {
+        coordinator.cleanup();
+      }
+
+      if (outerSignal.aborted) {
+        this.recovering = false;
+        return undefined as any;
+      }
+
+      return await this.recoverTranscriptOnce({
+        outerSignal,
+        threadId: params?.threadId,
+        subscriber,
+        initialReason: recoveryReason ?? 'Snapshot recovery failed',
+        initialCause: recoveryCause,
+        onRunFailedAlreadyReported: () => {
+          primaryFailureReported = true;
+        },
+      });
     } finally {
-      cleanup();
+      outerSignal.removeEventListener('abort', onOuterAbortForPrimary);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+      if (this.activeRunAbortController === outerAbortController) {
+        this.activeRunAbortController = prevRunAbort;
+      }
+      this.recovering = false;
     }
   }
 }
@@ -714,12 +1531,26 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
   const agent = useMemo(() => {
     const boundAgentName = agentName;
     const boundSessionId = sessionId;
+    const isCurrentAgent = () =>
+      currentAgentRef.current === agentInstance &&
+      currentSessionRef.current.agentName === boundAgentName &&
+      currentSessionRef.current.sessionId === boundSessionId;
     const agentInstance: HarnxHttpAgent = new HarnxHttpAgent({
       url: `/v1/agents/${encodeURIComponent(agentName)}/sessions/${encodeURIComponent(sessionId)}`,
-      onStatus: (text) => setStatusText(text),
-      onRunFailed: (message) => setErrorText(message),
-      onUsage: (newUsage) => setUsage(newUsage),
+      onStatus: (text) => {
+        if (!isCurrentAgent()) return;
+        setStatusText(text);
+      },
+      onRunFailed: (message) => {
+        if (!isCurrentAgent()) return;
+        setErrorText(message);
+      },
+      onUsage: (newUsage) => {
+        if (!isCurrentAgent()) return;
+        setUsage(newUsage);
+      },
       onToolSummary: (id, summary) => {
+        if (!isCurrentAgent()) return;
         if (id && summary) {
           setToolSummaries((prev) => {
             const next = new Map(prev);
@@ -728,94 +1559,80 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
           });
         }
       },
-      onHandoff,
+      onHandoff: onHandoff
+        ? (nextAgent, nextSessionId) => {
+            if (!isCurrentAgent()) return;
+            onHandoff(nextAgent, nextSessionId);
+          }
+        : undefined,
       isForeground: true,
       onHitlPendingApproval: (toolCallId, summary) => {
+        if (!isCurrentAgent()) return;
         cancellationRef.current?.reset?.();
         addHydratedApproval({ toolCallId, summary });
       },
       onPendingInteraction: (interaction) => {
-        if (
-          currentAgentRef.current !== agentInstance ||
-          currentSessionRef.current.agentName !== boundAgentName ||
-          currentSessionRef.current.sessionId !== boundSessionId
-        ) {
-          return;
-        }
+        if (!isCurrentAgent()) return;
         cancellationRef.current?.reset?.();
         setPendingInteraction(interaction);
       },
       onA2uiSurface: (surface) => {
-        if (
-          currentAgentRef.current !== agentInstance ||
-          currentSessionRef.current.agentName !== boundAgentName ||
-          currentSessionRef.current.sessionId !== boundSessionId
-        ) {
-          return;
-        }
+        if (!isCurrentAgent()) return;
         dispatchSurfaces({ type: 'SURFACE_EVENT', event: surface });
       },
       onRunTerminal: () => {
+        if (!isCurrentAgent()) return;
         cancellationRef.current?.reset?.();
         setCompactionPhase(compactionAfterRunTerminal);
       },
       onMessageAttachments: (messageId, attachments) => {
+        if (!isCurrentAgent()) return;
         dispatchAttachments({
           type: 'SET_ATTACHMENTS',
-          agent: agentName,
-          session: sessionId,
+          agent: boundAgentName,
+          session: boundSessionId,
           messageId,
           attachments,
         });
       },
-      onSubAgentEvent: (event: any) => dispatchSubAgentEvent(event),
+      onSubAgentEvent: (event: any) => {
+        if (!isCurrentAgent()) return;
+        dispatchSubAgentEvent(event);
+      },
       onCompactingStarted: (compactionId) => {
+        if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'compacting', compactionId });
       },
       onCompactingCompleted: (outcome, _compactionId) => {
+        if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'idle' });
         if (outcome.status === 'unchanged') {
           setStatusMessage(formatUnchangedReason(outcome.detail));
         }
       },
       onCompactingFailed: (error, _compactionId) => {
+        if (!isCurrentAgent()) return;
         setCompactionPhase({ phase: 'failed' });
         setErrorText(error);
       },
       onSessionCompaction: (metadata) => {
+        if (!isCurrentAgent()) return;
         setCompactionMetadata(metadata);
       },
       onToolUpdate: (patch: ToolCallUpdatePatch) => {
+        if (!isCurrentAgent()) return;
         dispatchToolUpdate({ type: 'TOOL_UPDATE', patch });
       },
       onHistoryReasoning: () => {
-        if (
-          currentAgentRef.current !== agentInstance ||
-          currentSessionRef.current.agentName !== boundAgentName ||
-          currentSessionRef.current.sessionId !== boundSessionId
-        ) {
-          return;
-        }
+        if (!isCurrentAgent()) return;
         setHasHistoryReasoning(true);
       },
       onToolCoalesceKey: (toolCallId, key) => {
-        if (
-          currentAgentRef.current !== agentInstance ||
-          currentSessionRef.current.agentName !== boundAgentName ||
-          currentSessionRef.current.sessionId !== boundSessionId
-        ) {
-          return;
-        }
+        if (!isCurrentAgent()) return;
         setCoalesceKeys((prev) => withLiveCoalesceKey(prev, toolCallId, key));
       },
       onHistoryToolCoalesce: (keys, resultIds) => {
-        if (
-          currentAgentRef.current !== agentInstance ||
-          currentSessionRef.current.agentName !== boundAgentName ||
-          currentSessionRef.current.sessionId !== boundSessionId
-        ) {
-          return;
-        }
+        if (!isCurrentAgent()) return;
         setCoalesceKeys((prev) => withHistoryCoalesce(prev, keys, resultIds));
       },
     });
@@ -829,6 +1646,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
       if (currentAgentRef.current === agent) {
         currentAgentRef.current = null;
       }
+      agent.abortActiveRuns();
     };
   }, [agent]);
 
@@ -925,6 +1743,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({
               enabled={!isFreshSession}
               eventsUrl={`/v1/agents/${encodeURIComponent(agentName)}/sessions/${encodeURIComponent(sessionId)}/events`}
               onReadUpdated={onReadUpdated}
+              isSyncBlocked={() => agent.isSyncBlocked()}
             />
             {children}
           </AssistantRuntimeProvider>

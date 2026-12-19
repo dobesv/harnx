@@ -452,9 +452,10 @@ describe('toAgUiMessages', () => {
       expect(noteSpy).toHaveBeenCalledTimes(1);
       expect(onRunFailed).toHaveBeenCalledWith('net::ERR_CONNECTION_REFUSED');
 
-      // 4. onRunFailed subscriber callback with application error
+      // 4. onRunFailed subscriber callback with application error (fresh run)
       noteSpy.mockClear();
       onRunFailed.mockClear();
+      await agent.runAgent({});
       await subscriber.onRunFailed({ error: new Error('Rate limit exceeded: 429') });
       expect(noteSpy).not.toHaveBeenCalled();
       expect(onRunFailed).toHaveBeenCalledWith('Rate limit exceeded: 429');
@@ -640,9 +641,13 @@ describe('toAgUiMessages', () => {
         onSubAgentEvent: vi.fn(),
       });
 
-      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe('history-reasoning, tool-coalesce');
+      expect(sameOriginAgent.headers['x-harnx-snapshot-features']).toBe(
+        'history-reasoning, tool-coalesce, runtime-notes',
+      );
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_snapshot_start')).toBe(false);
       expect((sameOriginAgent as any).forwardsCustomEvent('history_reasoning')).toBe(false);
       expect((sameOriginAgent as any).forwardsCustomEvent('history_tool_coalesce')).toBe(false);
+      expect((sameOriginAgent as any).forwardsCustomEvent('history_runtime_notes')).toBe(false);
 
       const crossOriginAgent = new HarnxHttpAgent({
         url: 'https://cross-origin.example/v1/agents/a/sessions/s',
