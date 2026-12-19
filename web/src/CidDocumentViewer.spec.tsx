@@ -59,7 +59,7 @@ describe('CID links and document viewer', () => {
     render(<MarkdownLink href={MEDIA}>diagram.png</MarkdownLink>);
 
     const link = screen.getByRole('link', { name: 'diagram.png' });
-    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview`);
+    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview=2`);
     expect(link).toHaveAttribute('target', '_blank');
     expect(link).toHaveAttribute('rel', 'noopener noreferrer');
   });
@@ -71,8 +71,24 @@ describe('CID links and document viewer', () => {
     });
     render(<CidDocumentViewer cid={PLAN} title="Review plan" onClose={vi.fn()} />);
     const link = await screen.findByRole('link', { name: 'Review queue.html' });
-    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview`);
+    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview=2`);
     expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('keeps parameterized HTML out of the text viewer', () => {
+    const openDocument = vi.fn();
+    render(
+      <MarkdownLink href={MEDIA} mimeType="Text/HTML; charset=utf-8" onOpenCid={openDocument}>
+        mockup
+      </MarkdownLink>,
+    );
+    const link = screen.getByRole('link', { name: 'mockup' });
+    expect(link).toHaveAttribute('href', `/v1/cid/${encodeURIComponent(MEDIA)}?preview=2`);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    fireEvent.click(link);
+    expect(openDocument).not.toHaveBeenCalled();
   });
 
   it('navigates to plan items inside the viewer and goes back', async () => {

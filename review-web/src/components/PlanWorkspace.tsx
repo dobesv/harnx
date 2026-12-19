@@ -1847,6 +1847,17 @@ export function PlanWorkspace({
     };
   }, [visiblePlanView]);
 
+  const htmlAttachmentUrls = useMemo(() => {
+    const urls = new Map<string, string>();
+    if (!visiblePlanView) return urls;
+    for (const attachment of visiblePlanView.attachments) {
+      if (attachment.eligible && attachment.preview === 'html') {
+        urls.set(attachment.url, client.planAttachmentUrl(planUrl, attachment.url));
+      }
+    }
+    return urls;
+  }, [visiblePlanView, client, planUrl]);
+
   const emptyClassification = useMemo(
     () => ({ sameContext: true, outdated: false, matchingFile: null }),
     [],
@@ -1989,6 +2000,7 @@ export function PlanWorkspace({
       <PlanSidebar
         items={visiblePlanView.items}
         attachments={visiblePlanView.attachments}
+        htmlAttachmentUrls={htmlAttachmentUrls}
         commentCounts={commentCounts}
         selectedUrl={selectedUrl}
         sidebarOpen={sidebarOpen}
@@ -2372,6 +2384,7 @@ export function PlanWorkspace({
                         <PlanMarkdown
                           content={item.content}
                           onSelectCidUrl={handleSelectSidebarTarget}
+                          htmlAttachmentUrls={htmlAttachmentUrls}
                         />
                       ) : (
                         <div
@@ -2519,98 +2532,93 @@ export function PlanWorkspace({
                       </div>
                     </header>
 
-                    <div className="rv-file-body">
-                      {attachment.eligible && attachment.preview === 'html' ? (
-                        <div className="rv-attachment-frame-wrap">
-                          <iframe
-                            key={refreshNonce}
-                            className="rv-attachment-iframe"
-                            sandbox=""
-                            title={`HTML preview for ${label}`}
-                            src={client.planAttachmentUrl(planUrl, attachment.url)}
-                          />
-                        </div>
-                      ) : attachment.eligible && attachment.preview === 'image' ? (
-                        <div className="rv-attachment-image-wrap">
-                          <img
-                            key={refreshNonce}
-                            className="rv-attachment-image"
-                            src={client.planAttachmentUrl(planUrl, attachment.url)}
-                            alt={`Attachment preview for ${label}`}
-                          />
-                        </div>
-                      ) : (
-                        <div className="rv-placeholder-box">
-                          <strong>{attachmentUnavailableTitle(attachment)}</strong>
-                          <p>
-                            {attachmentUnavailableMessage(
-                              attachment,
-                              visiblePlanView.max_attachment_bytes,
-                            )}
-                          </p>
-                          <p className="rv-section-subtitle">
-                            <code>{attachment.url}</code>
-                            {attachment.referenced_by.length > 0 && (
-                              <>
-                                {' '}
-                                · Referenced by{' '}
-                                {attachment.referenced_by
-                                  .map((refUrl) => titleByUrl.get(refUrl) ?? shortCidLabel(refUrl))
-                                  .join(', ')}
-                              </>
-                            )}
-                          </p>
-                        </div>
-                      )}
+                    {(attachment.preview !== 'html' ||
+                      !attachment.eligible ||
+                      composerOpen ||
+                      attComments.length > 0) && (
+                      <div className="rv-file-body">
+                        {attachment.eligible && attachment.preview === 'image' ? (
+                          <div className="rv-attachment-image-wrap">
+                            <img
+                              key={refreshNonce}
+                              className="rv-attachment-image"
+                              src={client.planAttachmentUrl(planUrl, attachment.url)}
+                              alt={`Attachment preview for ${label}`}
+                            />
+                          </div>
+                        ) : !(attachment.eligible && attachment.preview === 'html') ? (
+                          <div className="rv-placeholder-box">
+                            <strong>{attachmentUnavailableTitle(attachment)}</strong>
+                            <p>
+                              {attachmentUnavailableMessage(
+                                attachment,
+                                visiblePlanView.max_attachment_bytes,
+                              )}
+                            </p>
+                            <p className="rv-section-subtitle">
+                              <code>{attachment.url}</code>
+                              {attachment.referenced_by.length > 0 && (
+                                <>
+                                  {' '}
+                                  · Referenced by{' '}
+                                  {attachment.referenced_by
+                                    .map((refUrl) => titleByUrl.get(refUrl) ?? shortCidLabel(refUrl))
+                                    .join(', ')}
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        ) : null}
 
-                      {composerOpen && (
-                        <div className="rv-file-composer-wrap">
-                          <PlanCommentForm
-                            title={`Attachment comment on ${label}`}
-                            draftKey={aDraftKey}
-                            value={drafts[aDraftKey] ?? ''}
-                            error={createErrors[aDraftKey] ?? null}
-                            busy={Boolean(createBusyKeys[aDraftKey])}
-                            rateLimitActive={rateLimitActive}
-                            onChange={(val) => handleChangeDraft(aDraftKey, val)}
-                            onSubmit={() =>
-                              handleCreatePlanComment({
-                                itemUrl: attachment.url,
-                                draftKey: aDraftKey,
-                                closeOnSuccess: () =>
-                                  setOpenAttachmentComposers((prev) => ({
-                                    ...prev,
-                                    [attachment.url]: false,
-                                  })),
-                              })
-                            }
-                            onCancel={() => {
-                              setOpenAttachmentComposers((prev) => ({
-                                ...prev,
-                                [attachment.url]: false,
-                              }));
-                              if (planScopeKey) {
-                                clearDraftKey(planScopeKey, aDraftKey);
-                                clearCreateError(planScopeKey, aDraftKey);
+                        {composerOpen && (
+                          <div className="rv-file-composer-wrap">
+                            <PlanCommentForm
+                              title={`Attachment comment on ${label}`}
+                              draftKey={aDraftKey}
+                              value={drafts[aDraftKey] ?? ''}
+                              error={createErrors[aDraftKey] ?? null}
+                              busy={Boolean(createBusyKeys[aDraftKey])}
+                              rateLimitActive={rateLimitActive}
+                              onChange={(val) => handleChangeDraft(aDraftKey, val)}
+                              onSubmit={() =>
+                                handleCreatePlanComment({
+                                  itemUrl: attachment.url,
+                                  draftKey: aDraftKey,
+                                  closeOnSuccess: () =>
+                                    setOpenAttachmentComposers((prev) => ({
+                                      ...prev,
+                                      [attachment.url]: false,
+                                    })),
+                                })
                               }
-                            }}
-                          />
-                        </div>
-                      )}
+                              onCancel={() => {
+                                setOpenAttachmentComposers((prev) => ({
+                                  ...prev,
+                                  [attachment.url]: false,
+                                }));
+                                if (planScopeKey) {
+                                  clearDraftKey(planScopeKey, aDraftKey);
+                                  clearCreateError(planScopeKey, aDraftKey);
+                                }
+                              }}
+                            />
+                          </div>
+                        )}
 
-                      {attComments.length > 0 && (
-                        <div className="rv-file-annotations">
-                          {attComments.map((comment) =>
-                            renderComment(
-                              comment,
-                              true,
-                              visiblePlanView.stale_comments[comment.id] ?? null,
-                              label,
-                            ),
-                          )}
-                        </div>
-                      )}
-                    </div>
+                        {attComments.length > 0 && (
+                          <div className="rv-file-annotations">
+                            {attComments.map((comment) =>
+                              renderComment(
+                                comment,
+                                true,
+                                visiblePlanView.stale_comments[comment.id] ?? null,
+                                label,
+                              ),
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </section>
                 );
               })}
@@ -2854,7 +2862,7 @@ function itemKindLabel(kind: PlanItemKind): string {
 }
 
 function attachmentBadgeLabel(att: AttachmentView): string {
-  if (att.eligible && att.preview === 'html') return 'sandboxed preview';
+  if (att.eligible && att.preview === 'html') return 'opens in new tab';
   if (att.eligible && att.preview === 'image') return 'image preview';
   if (att.reason === 'unavailable') return 'unavailable';
   return 'metadata only';
@@ -2884,6 +2892,6 @@ function attachmentUnavailableMessage(att: AttachmentView, maxBytes: number): st
       return `Size ${formatByteSize(att.size)} exceeds the ${formatByteSize(maxBytes)} preview limit.`;
     case 'no_preview':
     default:
-      return `MIME type "${att.mime_type ?? 'unknown'}" is shown as metadata only; only text/html (sandboxed) and raster images (PNG, JPEG, GIF, WebP) are previewed.`;
+      return `MIME type "${att.mime_type ?? 'unknown'}" is shown as metadata only; only text/html (opens in new tab) and raster images (PNG, JPEG, GIF, WebP) are supported.`;
   }
 }

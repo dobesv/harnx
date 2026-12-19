@@ -571,6 +571,11 @@ textarea {
   text-align: left;
 }
 
+a.rv-file-item {
+  color: inherit;
+  text-decoration: none;
+}
+
 .rv-file-item:hover {
   background: var(--rv-surface-muted);
 }
@@ -834,7 +839,8 @@ textarea {
   border-bottom: 1px solid var(--rv-border);
 }
 
-.rv-file-card.is-collapsed .rv-file-header {
+.rv-file-card.is-collapsed .rv-file-header,
+.rv-file-header:last-child {
   border-bottom: 0;
 }
 
@@ -1289,21 +1295,6 @@ textarea {
 
 .rv-plan-markdown a {
   color: var(--rv-accent);
-}
-
-.rv-attachment-frame-wrap {
-  padding: 12px;
-  background: var(--rv-bg);
-  border-bottom: 1px solid var(--rv-border);
-}
-
-.rv-attachment-iframe {
-  width: 100%;
-  min-height: 360px;
-  border: 1px solid var(--rv-border);
-  border-radius: 6px;
-  background: #ffffff;
-  display: block;
 }
 
 .rv-attachment-image-wrap {
