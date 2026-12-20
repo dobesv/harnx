@@ -204,6 +204,13 @@ async fn legacy_session(js: &Context, entries: u64) -> (SessionMetadata, NatsSes
     (metadata, log)
 }
 
+/// [`legacy_session`] and a cut over all of it.
+async fn legacy_cut(js: &Context, entries: u64) -> (NatsSessionLog, ObserverCut) {
+    let (metadata, log) = legacy_session(js, entries).await;
+    let cut = cut_of(js, &log, &metadata).await;
+    (log, cut)
+}
+
 async fn delete_sequences(js: &Context, log: &NatsSessionLog, sequences: &[u64]) {
     let stream = js
         .get_stream(stream_name_for_session(log.storage_key()))
@@ -518,8 +525,7 @@ async fn legacy_records_deleted_under_an_open_read_end_it_at_the_cut() {
     let Some((_server, js)) = broker().await else {
         return;
     };
-    let (metadata, log) = legacy_session(&js, 20).await;
-    let cut = cut_of(&js, &log, &metadata).await;
+    let (log, cut) = legacy_cut(&js, 20).await;
     let read = cut.read_forward(16).await.unwrap();
     delete_sequences(&js, &log, &[17, 18, 19, 20]).await;
 
@@ -529,6 +535,45 @@ async fn legacy_records_deleted_under_an_open_read_end_it_at_the_cut() {
     assert_eq!(scanned, 20);
     let stream = stream_name_for_session(log.storage_key());
     consumers_gone(&js, &stream, "the ended read cleaned up").await;
+}
+
+/// A legacy stream replaced under a cut is reported as changed after one
+/// look at the stream and the record alone: a second lookup of the stream
+/// could only time out and hide the loss already seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_legacy_stream_is_reported_from_the_first_lookup() {
+    let Some((server, js)) = broker().await else {
+        return;
+    };
+    let (log, cut) = legacy_cut(&js, 3).await;
+    let stream = stream_name_for_session(log.storage_key());
+    js.delete_stream(&stream).await.unwrap();
+    log.append_event_async(&user("another stream"))
+        .await
+        .unwrap();
+    let mut tap = ApiTap::start(server.url(), js.client()).await;
+
+    let mut error = None;
+    let requests = tap
+        .requests_of(async {
+            error = cut.read_forward(0).await.err();
+            anyhow::Ok(())
+        })
+        .await;
+
+    let error = error.expect("the pinned stream is gone");
+    assert!(
+        matches!(
+            error.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::StreamChanged)
+        ),
+        "{error:#}"
+    );
+    let lookups = requests
+        .iter()
+        .filter(|request| **request == format!("STREAM.INFO.{stream}"))
+        .count();
+    assert_eq!(lookups, 1, "{requests:?}");
 }
 
 /// A cohort prefix purged under an open read fails it as a lost prefix,

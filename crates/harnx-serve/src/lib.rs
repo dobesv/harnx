@@ -341,6 +341,8 @@ pub async fn run_with_shutdown_config(
         drain_timeout,
         stream_drain,
     } = shutdown;
+    // One attach resolves the same cluster many times; share the client.
+    harnx_runtime::config::share_nats_clients();
     log_startup_environment_diagnostics();
 
     let addr = match addr {

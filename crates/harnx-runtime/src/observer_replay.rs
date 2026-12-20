@@ -86,7 +86,7 @@ impl ReplayPlan {
     /// Call `validate_canonical` before projecting canonical NATS output.
     pub async fn discover(cut: ObserverCut) -> Result<Self> {
         let mut plan = Box::pin(Self::scan(cut)).await?;
-        Box::pin(plan.resolve_layout()).await?;
+        plan.resolve_layout()?;
         Ok(plan)
     }
 
@@ -96,7 +96,11 @@ impl ReplayPlan {
         let seed = id_seed(&cut)?;
         let metadata = scan(&cut, cut.upper_sequence(), &seed).await?;
         validate_sequences(&metadata.raw)?;
-        cut.validate().await?;
+        // Each page was checked after it was read. A cut with no entries
+        // has no page, so it is checked here.
+        if cut.upper_sequence() == 0 {
+            cut.validate().await?;
+        }
         Ok(Self {
             cut,
             metadata,
@@ -104,8 +108,10 @@ impl ReplayPlan {
         })
     }
 
-    pub async fn resolve_layout(&mut self) -> Result<()> {
-        resolve_layout(&self.cut, &mut self.metadata).await
+    /// Lay out the default view from what the scan recorded. Reads nothing,
+    /// so it adds no identity check to the scan's.
+    pub fn resolve_layout(&mut self) -> Result<()> {
+        resolve_compaction(&mut self.metadata)
     }
 
     /// Advance an observer through bounded durable windows, retaining metadata
@@ -138,7 +144,13 @@ impl ReplayPlan {
             ObserverCursor::after_cut(&self.cut),
         )
         .await?;
-        resolve_layout(cut, &mut metadata).await?;
+        // Each page scanned was checked after it was read, and the check of
+        // this plan's cut covers a log it already pinned. A log first pinned
+        // by `cut` with no page to read has had neither.
+        if cut.upper_sequence() == self.cut.upper_sequence() && old.log != new.log {
+            cut.validate().await?;
+        }
+        resolve_compaction(&mut metadata)?;
         Ok(metadata)
     }
 
@@ -312,11 +324,6 @@ fn id_seed(cut: &ObserverCut) -> Result<Vec<u8>> {
         cut.upper_sequence(),
     ))?;
     Ok(Sha256::digest(coordinates).to_vec())
-}
-
-async fn resolve_layout(cut: &ObserverCut, metadata: &mut ReplayMetadata) -> Result<()> {
-    resolve_compaction(metadata)?;
-    cut.validate().await
 }
 
 /// In-memory only: the boundary's archive bounds were recorded during scan.

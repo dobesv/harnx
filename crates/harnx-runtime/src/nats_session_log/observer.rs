@@ -1,10 +1,11 @@
 //! Payload-free, incarnation-pinned cuts for read-only observers.
 //!
-//! A stream handle addresses a name, not a generation. Metadata checks bracket
-//! a cut's capture and each page of up to 1,000 entries, not each record; a
-//! session deleted and recreated mid-read may fail that read or show stale
-//! content, but appends stay fenced. Dropping a read future cancels it; no
-//! producer task is spawned.
+//! A stream handle addresses a name, not a generation. Metadata checks
+//! bracket a cut's capture and each `read_window` page of up to 1,000
+//! entries, not each record; a cursor's pages are checked only after they
+//! are read. A session deleted and recreated mid-read may fail that read or
+//! show stale content, but appends stay fenced. Dropping a read future
+//! cancels it; no producer task is spawned.
 //!
 //! The session's metadata record says which layout its log uses. A legacy
 //! cut is bounded by its own `SESSION_<hash>` stream's sequences and pinned to
@@ -34,7 +35,7 @@ pub use forward::{ForwardEntry, ForwardRead, FORWARD_BATCH_BYTES, FORWARD_BATCH_
 pub use identity::{ObservedLog, ObserverIdentity, ObserverIdentityLost};
 
 use super::{LogWindow, NatsSessionLog};
-use crate::nats_session_metadata::{session_log_location, SessionMetadataStore};
+use crate::nats_session_metadata::{session_log_location, SessionMetadata, SessionMetadataStore};
 use crate::session_log_layout::CohortLocation;
 use anyhow::{ensure, Result};
 use async_nats::jetstream::stream::Stream;
@@ -121,6 +122,27 @@ impl DurableObserver {
     /// Freeze a receipt's prefix even when the log has advanced.
     pub async fn capture_cut_through(&mut self, through_seq: u64) -> Result<ObserverCut> {
         let location = self.read_metadata().await?;
+        self.capture_located(location, through_seq).await
+    }
+
+    /// [`Self::capture_cut_through`] starting from `metadata`, a record the
+    /// caller has just read, in place of reading it again. The record is
+    /// still read after the capture.
+    pub async fn capture_cut_through_with(
+        &mut self,
+        metadata: &SessionMetadata,
+        through_seq: u64,
+    ) -> Result<ObserverCut> {
+        metadata.validate_storage_key(self.log.storage_key())?;
+        let location = self.check_metadata(metadata)?;
+        self.capture_located(location, through_seq).await
+    }
+
+    async fn capture_located(
+        &mut self,
+        location: Option<CohortLocation>,
+        through_seq: u64,
+    ) -> Result<ObserverCut> {
         let (log, bounds) = match &location {
             None => self.capture_legacy(through_seq).await?,
             Some(location) => Box::pin(self.capture_cohort(location, through_seq)).await?,
@@ -152,11 +174,17 @@ impl DurableObserver {
             .get(self.log.storage_key())
             .await?
             .ok_or(ObserverIdentityLost::SessionMissing)?;
+        self.check_metadata(&record.metadata)
+    }
+
+    /// Check a record is the authorized incarnation and names the pinned
+    /// layout, and return its cohort location.
+    fn check_metadata(&self, metadata: &SessionMetadata) -> Result<Option<CohortLocation>> {
         ensure!(
-            record.metadata.created_at == self.identity.metadata_created_at,
+            metadata.created_at == self.identity.metadata_created_at,
             ObserverIdentityLost::SessionChanged
         );
-        let location = session_log_location(&record.metadata)?;
+        let location = session_log_location(metadata)?;
         let same_log = match (&self.identity.log, &location) {
             (None, _) | (Some(ObservedLog::Legacy { .. }), None) => true,
             (Some(pinned @ ObservedLog::Cohort { .. }), Some(location)) => pinned.pins(location),
@@ -220,6 +248,11 @@ impl ObserverCut {
         &self.observer.identity
     }
 
+    /// The metadata store this cut's incarnation was pinned against.
+    pub(crate) fn metadata_store(&self) -> &SessionMetadataStore {
+        &self.observer.store
+    }
+
     /// Highest entry number this cut covers (a legacy stream sequence).
     pub fn upper_sequence(&self) -> u64 {
         self.bounds.upper_sequence
@@ -259,6 +292,14 @@ impl ObserverCut {
     /// Transport/decode/identity failures expose no partial page.
     pub async fn read_window(&self, after_sequence: u64) -> Result<LogWindow> {
         self.observer.validate().await?;
+        self.read_checked_window(after_sequence).await
+    }
+
+    /// [`Self::read_window`] without the identity check before the read,
+    /// for a reader that checked this cut after its last read. The check
+    /// after the read is the one that clears the page: the forward read
+    /// itself refuses a stream or prefix other than the pinned one.
+    async fn read_checked_window(&self, after_sequence: u64) -> Result<LogWindow> {
         let window = if after_sequence >= self.bounds.upper_sequence {
             LogWindow::default()
         } else {
@@ -350,6 +391,10 @@ impl ObserverCursor {
 
     /// Advances atomically after a completely validated page. Dropped/failed
     /// reads leave both positions unchanged. Payload ownership passes to caller.
+    ///
+    /// Each page is checked after it is read, not before: that check is
+    /// what clears the page, and one before it would repeat the check that
+    /// captured the cut or closed the previous page.
     pub async fn read_next(&mut self, cut: &ObserverCut) -> Result<LogWindow> {
         if let Some(identity) = &self.identity {
             ensure!(
@@ -357,7 +402,7 @@ impl ObserverCursor {
                 "Observer cursor incarnation changed"
             );
         }
-        let window = cut.read_window(self.scanned_through).await?;
+        let window = cut.read_checked_window(self.scanned_through).await?;
         self.identity = Some(cut.identity().clone());
         if let Some(sequence) = window.scanned_through {
             self.scanned_through = sequence;

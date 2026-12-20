@@ -230,3 +230,94 @@ async fn streamed_usage_matches_provider_counts_model_mismatch_and_raw_rewrite_r
     }
     Ok(())
 }
+
+/// Number of `CONSUMER.CREATE` requests the broker routes while the traffic
+/// stays quiet for a moment. It can only undercount, never overcount.
+async fn consumer_creates_when_quiet(tap: &mut async_nats::Subscriber) -> usize {
+    let mut creates = 0;
+    while let Ok(Some(message)) =
+        tokio::time::timeout(std::time::Duration::from_millis(400), tap.next()).await
+    {
+        if message.subject.as_str().contains("CONSUMER.CREATE") {
+            creates += 1;
+        }
+    }
+    creates
+}
+
+/// Waits for the next `CONSUMER.CREATE`, however slow a loaded machine is.
+async fn next_consumer_create(tap: &mut async_nats::Subscriber) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(message) = tap.next().await {
+            if message.subject.as_str().contains("CONSUMER.CREATE") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn the_snapshot_is_written_before_context_tokens_are_counted() -> Result<()> {
+    let entries = vec![
+        message(Some("prompt"), MessageRole::User, "prompt"),
+        message(
+            Some("answer"),
+            MessageRole::Assistant,
+            &"answer ".repeat(200),
+        ),
+    ];
+    let mut fixture = Fixture::new(&entries).await?;
+    let source = fixture.source(false).await?;
+    let features = SnapshotFeatures::default();
+    let model = harnx_core::model::Model::default();
+
+    // Reference: the same hydration with the figure computed up front.
+    let tokens = source.context_usage(&model).await?;
+    let mut expected = events(source.hydration_stream(
+        features,
+        Some(tokens),
+        Some("session".into()),
+        OutputBudget::default(),
+    ))
+    .await?;
+
+    let tap_client = async_nats::connect(fixture._server.url()).await?;
+    let mut tap = tap_client.subscribe(">").await?;
+    tap_client.flush().await?;
+    // One-byte chunks and one queue slot hold the producer inside the
+    // snapshot event for as long as nothing reads the stream.
+    let mut stream = sse_output::produce(
+        OutputBudget {
+            chunk_bytes: 1,
+            queue_slots: 1,
+        },
+        {
+            let source = source.clone();
+            let model = model.clone();
+            move |writer| async move {
+                source
+                    .write_hydration_for_model(&writer, features, &model, Some("session".into()))
+                    .await
+            }
+        },
+    );
+    let while_snapshot_is_unread = consumer_creates_when_quiet(&mut tap).await;
+    let mut parser = SnapshotParser::default();
+    while let Some(chunk) = stream.next().await {
+        parser.push(&chunk?.bytes);
+    }
+    let token_pass_ran = next_consumer_create(&mut tap).await;
+    assert_eq!(
+        while_snapshot_is_unread, 0,
+        "the token pass ran before the snapshot was read"
+    );
+    assert!(token_pass_ran, "the token pass never ran");
+    let mut actual = parser.events;
+    normalize_ids(&mut actual);
+    normalize_ids(&mut expected);
+    assert_eq!(actual, expected);
+    Ok(())
+}

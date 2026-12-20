@@ -185,11 +185,13 @@ impl SourceReader {
     /// a transcript leaving out turn ends, reads through them. A record past
     /// a long gap is most likely an edit record that a pass in effective
     /// order reaches before the records it edits around, so the first one is
-    /// read alone. A second long gap in a row says the pass really skipped
-    /// part of the log, and the read-ahead starts over there. An edit record
-    /// only a short gap ahead is read through instead; the pass then goes
-    /// back for the records after the edit and reads forward from there as
-    /// above.
+    /// read alone, even from inside the batch the read-ahead holds: reading
+    /// through to it would throw away the records the pass comes back for.
+    /// A second long gap in a row says the pass really skipped part of the
+    /// log. It reads through records the read-ahead already holds, and past
+    /// them the read-ahead starts over there. An edit record only a short gap
+    /// ahead is read through instead; the pass then goes back for the records
+    /// after the edit and reads forward from there as above.
     fn plan(&self, seq: u64) -> Fetch {
         let forward = self
             .last_point
@@ -208,7 +210,7 @@ impl SourceReader {
             } else {
                 Fetch::Point
             }
-        } else if short_step(scanned, seq) {
+        } else if short_step(scanned, seq) || (self.skipped_ahead && seq <= held_through(ahead)) {
             Fetch::Ahead
         } else if !self.skipped_ahead {
             Fetch::Point
@@ -240,9 +242,21 @@ impl SourceReader {
     }
 }
 
-/// `to` is past `from` by no more than one batch of the read-ahead.
+/// How far ahead of the read-ahead a pass may skip and still read through the
+/// records in between. It is deliberately not the batch size: reading through
+/// costs every skipped entry's bytes, so a wider batch must not widen it.
+const READ_THROUGH_GAP: u64 = 64;
+
+/// The read-ahead holds every record numbered after its last one through at
+/// least this. Entries are numbered without gaps in a cohort log; a legacy
+/// stream's holes only push the held records further on.
+fn held_through(ahead: &ForwardRead) -> u64 {
+    ahead.scanned_through() + ahead.held().0 as u64
+}
+
+/// `to` is past `from` by no more than [`READ_THROUGH_GAP`].
 fn short_step(from: u64, to: u64) -> bool {
-    to > from && to - from <= FORWARD_BATCH_MESSAGES.unsigned_abs()
+    to > from && to - from <= READ_THROUGH_GAP
 }
 
 fn replacement(entry: &SessionLogEntry, ordinal: usize) -> Result<SessionLogEntry> {

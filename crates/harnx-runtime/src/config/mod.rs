@@ -34,6 +34,7 @@ pub(crate) mod session_persistence;
 pub(crate) mod session_timing;
 pub(crate) mod session_tool_results;
 mod settings_split;
+mod shared_nats_clients;
 mod tool_selection;
 pub(crate) use tool_selection::{is_bash_inner_tool_allowed, selector_matcher};
 mod tool_servers_split;
@@ -49,6 +50,7 @@ pub use self::nats_split::{
     nats_routing_from_env, resolve_local_nats_server_config, NatsRouting, NatsServerConfig,
 };
 pub use self::paths_split::SessionAttachmentPath;
+pub use self::shared_nats_clients::share_nats_clients;
 pub use self::tool_servers_split::{ToolServerConfig, ToolServerLinger};
 
 // Re-export for test access to classify_compaction_error

@@ -35,12 +35,15 @@ impl DurableObserver {
 }
 
 impl ObserverCut {
-    /// Entries this cut promised are gone under the pinned prefix. A changed
-    /// or deleted record says more about why, so it is reported first.
+    /// Entries this cut promised are gone from the pinned log: a cohort
+    /// prefix, or a legacy stream. A changed or deleted record says more
+    /// about why, so it is reported first. Only the record is reread: the
+    /// loss is already seen, and a failure to read the log again would only
+    /// hide it behind a transport error.
     pub(super) async fn lost_entries(&self) -> anyhow::Error {
-        match self.observer.validate().await {
-            Ok(()) => ObserverIdentityLost::StreamChanged.into(),
-            Err(error) => error,
+        match self.observer.read_metadata().await {
+            Err(error) if error.is::<ObserverIdentityLost>() => error,
+            _ => ObserverIdentityLost::StreamChanged.into(),
         }
     }
 

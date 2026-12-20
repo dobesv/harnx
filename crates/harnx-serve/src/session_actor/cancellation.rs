@@ -214,15 +214,22 @@ impl SessionActor {
 
     // qual:allow(iosp) — Activation selection keeps cancellation wind-up ahead of resumable prompt work.
     async fn publish_pending_activation(&self) -> anyhow::Result<bool> {
+        let Some(observer) = &self.observer else {
+            return Ok(false);
+        };
+        // Most attaches find an idle session. Deciding that from the plan the
+        // refresh just read spares them the control session recovery needs.
+        if !harnx_runtime::nats_session::observed_activation_may_be_pending(&observer.replay)
+            .await?
+        {
+            return Ok(false);
+        }
         match self.control_session().await? {
-            Some(session) => match &self.observer {
-                Some(observer) => {
-                    session
-                        .republish_observed_activation(&observer.replay)
-                        .await
-                }
-                None => Ok(false),
-            },
+            Some(session) => {
+                session
+                    .republish_observed_activation(&observer.replay)
+                    .await
+            }
             None => Ok(false),
         }
     }

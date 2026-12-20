@@ -11,6 +11,7 @@ mod append;
 mod approval;
 mod recovery;
 pub(super) use append::steered_rows_outstanding_metadata;
+pub use recovery::observed_activation_may_be_pending;
 mod follow;
 mod hitl;
 mod interaction;

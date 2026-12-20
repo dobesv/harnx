@@ -332,7 +332,10 @@ impl Config {
     /// recursion limit (E0275). Erasing the type cuts that chain for every
     /// caller. `Client` is owned, so no borrow escapes the box.
     ///
-    /// Every call opens a fresh connection — there is no pool. Fine for
+    /// Every call opens a fresh connection unless the process called
+    /// [`share_nats_clients`](super::share_nats_clients) (only `harnx serve`
+    /// does), which shares one client per distinct named-cluster server.
+    /// Managed-local connections are never shared. Fine for
     /// one-shot startup connects; hot paths (per-lookup freshness probes,
     /// per-dispatch, per-completion checks) must reuse an existing client
     /// (`jetstream::Context` or provider snapshot) instead. A connect costs
@@ -375,7 +378,16 @@ impl Config {
             // Named clusters and explicit worker handoffs keep their original
             // connection behavior, including on resume after a turn abort.
             let server = self.resolve_nats_server(cluster_key).await?;
-            let client = Self::connect_nats_server(&server).await.with_context(|| {
+            let client = if super::shared_nats_clients::nats_clients_shared() {
+                super::shared_nats_clients::shared_nats_client(&server, || {
+                    let owned = server.clone().into_owned();
+                    async move { Self::connect_nats_server(&owned).await }
+                })
+                .await
+            } else {
+                Self::connect_nats_server(&server).await
+            }
+            .with_context(|| {
                 format!(
                     "Failed to connect to NATS cluster '{}' at '{}'",
                     cluster_key, server.url

@@ -59,6 +59,8 @@ tls_cert: "/etc/harnx/client-cert.pem"
 tls_key: "/etc/harnx/client-key.pem"
 # Note: tls_ca + client cert is NOT supported; use trusted certs or drop tls_ca.
 ```
+Restart `harnx-serve` after replacing the TLS files in place: serve keeps one NATS client per cluster and builds its TLS config once. A changed `url` or token takes effect at the next connect, but the old connection stays open until serve restarts.
+
 *Note: Environment variable expansion `${ENV_VAR}` is supported in all fields.*
 
 ### Session User Identity

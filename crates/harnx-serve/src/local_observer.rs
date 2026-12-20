@@ -135,6 +135,17 @@ async fn replay_through(previous: Option<&LocalObserver>, cut: ObserverCut) -> R
 }
 
 impl LocalObserver {
+    /// A projection that failed may have failed on a session deleted after
+    /// the scan, and only a warning records it. Check the cut then, so a
+    /// caller about to cache this observer drops it instead. A projection
+    /// that succeeded checked the cut itself.
+    pub async fn check_failed_projection(&self) -> Result<()> {
+        if self.source.is_none() {
+            self.replay.cut().validate().await?;
+        }
+        Ok(())
+    }
+
     pub fn source(&self) -> Result<&SnapshotSource> {
         self.source.as_ref().with_context(|| {
             self.projection_error
