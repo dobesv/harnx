@@ -667,8 +667,8 @@ Limits and requirements:
   written by a newer one. Upgrade every binary sharing a NATS account together.
 - **Upgrading from untokened plan reviews.** Plan reviews opened by a release before plan
   tokens have no token, so after the upgrade their old links and every `/api/plans/...` call
-  for them answer 404, and their attachments aren't listed with a URL. Call
-  `reviews_link_plan` again for each plan still under review: it adds a token to the existing
+  for them return 404. The plan view and its attachment URLs also return 404 until
+  `reviews_link_plan` is re-run for each plan still under review: it adds a token to the existing
   document, keeping its generation, comments and session links, and returns the new tokenized
   link. Share that link with the reviewers in place of the old one.
 
