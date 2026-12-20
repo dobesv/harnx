@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{call, headers, mutation_headers, AuthFixture};
+use super::fixture::{call, headers, mutation_headers, AuthExt, AuthFixture};
 use axum::http::{header, Method, StatusCode};
 use chrono::Utc;
 use futures_util::TryStreamExt;
 use harnx_credentials::{envelope, Keyring};
 use harnx_nats_common::leader_reads;
-use harnx_review::{auth::config::OAuthProvider, http::AccessControl};
+use harnx_review::auth::config::OAuthProvider;
 use serde_json::{json, Value};
 use std::{
     sync::{atomic::Ordering, Arc},

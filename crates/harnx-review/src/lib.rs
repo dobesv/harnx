@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+pub mod access;
 pub mod auth;
 pub mod cache;
 pub mod config;
@@ -9,11 +10,13 @@ pub mod error;
 pub mod git;
 pub mod github;
 pub mod http;
+pub mod listener;
 pub mod local;
 pub mod model;
 pub mod nats;
 pub mod plan_source;
 pub mod reviews;
+pub mod runtime;
 pub mod tools;
 
 use std::sync::Arc;
@@ -34,30 +37,15 @@ pub struct Service {
 }
 
 impl Service {
-    /// Hosted mode: this process owns the cache root alone.
+    /// Opens the clone cache at `config.cache_root`. Processes may share a root: repositories
+    /// are coordinated by the per-repository locks in `cache/locks.rs`.
     pub async fn new(config: ServiceConfig, github: Arc<Github>) -> anyhow::Result<Arc<Self>> {
-        Self::open(config, github, cache::Ownership::Exclusive).await
-    }
-
-    /// Local mode: the cache root is shared with this user's other local-mode processes.
-    pub async fn new_shared(
-        config: ServiceConfig,
-        github: Arc<Github>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::open(config, github, cache::Ownership::Shared).await
-    }
-
-    pub async fn open(
-        config: ServiceConfig,
-        github: Arc<Github>,
-        ownership: cache::Ownership,
-    ) -> anyhow::Result<Arc<Self>> {
         let git = Git::new(
             config.limits.clone(),
             config.askpass.clone(),
             github.is_fixture(),
         );
-        let cache = Cache::open(config, github.clone(), git.clone(), ownership).await?;
+        let cache = Cache::open(config, github.clone(), git.clone()).await?;
         Ok(Self::assemble(github, git, cache))
     }
 

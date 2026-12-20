@@ -27,8 +27,10 @@ use harnx_nats_common::connect::NatsEndpoint;
 use harnx_review::{
     config::{Limits, ServiceConfig, SourceMode},
     github::Endpoints,
-    local::{CacheLocation, Identity, LocalRuntime, LocalSettings},
+    listener::Bounds,
+    local::Identity,
     reviews::ReviewPolicy,
+    runtime::{ModeSettings, Runtime, RuntimeSettings},
     tools::{ReviewTools, ToolDeps},
 };
 use harnx_runtime::{
@@ -53,7 +55,7 @@ const PLAN_SLUG: &str = "plan-review-e2e";
 
 #[derive(Clone)]
 struct ControlState {
-    runtime: Arc<LocalRuntime>,
+    runtime: Arc<Runtime>,
     tools: Arc<ReviewTools>,
     kv: async_nats::jetstream::kv::Store,
     plan_url: String,
@@ -234,26 +236,32 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     tokio::fs::write(&token_file, TOKEN).await?;
 
     let cache_base = root.path().join("cache");
-    let settings = LocalSettings {
+    let settings = RuntimeSettings {
         addr: "127.0.0.1:0".parse()?,
-        token_file: Some(token_file),
+        public_base: None,
         service: local_service_config(&cache_base, web_assets)?,
-        cache: CacheLocation::Root(cache_base),
         nats: NatsEndpoint {
             url: nats_url,
             ..Default::default()
         },
         policy: ReviewPolicy::default(),
-        probe_timeout: Duration::from_secs(10),
+        bounds: Bounds::default(),
         endpoints: Some(Endpoints::loopback_fixture(
             mock_origin.clone(),
             mock_origin,
         )?),
+        mode: ModeSettings::Local {
+            token_file: Some(token_file),
+            probe_timeout: Duration::from_secs(10),
+        },
     };
 
-    let (runtime, review_listener) = LocalRuntime::start(settings).await?;
+    let (runtime, review_listener) = Runtime::start(settings).await?;
     anyhow::ensure!(
-        matches!(runtime.access.settled().await, Identity::Ready(_)),
+        matches!(
+            runtime.access.local().expect("local mode").settled().await,
+            Identity::Ready(_)
+        ),
         "local identity probe did not settle Ready"
     );
 
@@ -272,7 +280,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         nats: runtime.nats.clone(),
         replicas: 1,
         retention: Duration::from_secs(30 * 86400),
-        local: Some(runtime.access.clone()),
+        access: runtime.access.clone(),
         session_cluster: None,
         plans: Some(runtime.plans.clone()),
     })

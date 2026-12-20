@@ -1,15 +1,15 @@
 # Review state API
 
 Stores shared saved feedback and each reviewer's current readiness in NATS. Use browser
-routes for all saved feedback, machine routes for currently submitted feedback. Reads don't
+routes for all saved feedback; agents read currently submitted feedback through the
+`reviews_feedback` tool. Reads don't
 consume feedback, create a review round, or imply an agent received it.
 
 All paths below are relative to `public_base` (for example `/review/`). Browser requests
 require the OAuth cookie. Every browser POST/PATCH/PUT/DELETE also requires exact `Origin`
-and `X-CSRF-Token` from `GET api/auth/session`, including read-only POSTs. Machine routes
-reject browser cookies and require their own scoped Bearer key. Repository Contents access
-is checked under both browser and service credentials; machine routes check the service
-credential plus the configured immutable repository-id grant. Positive grant cache TTL is zero.
+and `X-CSRF-Token` from `GET api/auth/session`, including read-only POSTs. Repository
+Contents access is checked under both browser and service credentials. Positive grant cache
+TTL is zero.
 
 ## Open and read
 
@@ -46,12 +46,12 @@ viewed state and events):
 
 | `target.kind` | Review route query | Who can read submitted feedback |
 | --- | --- | --- |
-| `commit` (GitHub source) | No source parameters | Authorized browsers and scoped machines |
+| `commit` (GitHub source) | No source parameters | Authorized browsers and linked agent sessions |
 | `local_commit` (configured checkout) | `source=local` | Authorized browsers only |
 | `worktree` | `mapping` and `fingerprint` from the target | Authorized browsers only |
 
 Local routes require configured-local mode and the configured repository id. A browser
-can submit a local review without publishing its feedback or approval to machines.
+can submit a local review without publishing its feedback or approval to hosted agents.
 Equal head SHAs do not join the three targets. Pushing a previously local commit does
 not copy its generation, viewed state, comments or readiness into the pushed review.
 
@@ -133,7 +133,7 @@ changing it. Don't silently retry with a new revision.
 Editing/deleting any selected comment clears that author's **entire** readiness. Creating
 feedback clears their readiness too. An edit after empty approval clears that approval.
 Other authors are unaffected. Replies and completion neither create nor invalidate
-readiness. Machine output contains only currently ready authors' selected versions and
+readiness. Agent feedback contains only currently ready authors' selected versions and
 explicit empty approvals. Repeated polls may return the same feedback; later edits can
 replace readiness. No historical reconstruction or exactly-once delivery guarantee exists.
 
@@ -233,27 +233,16 @@ redundant browser GETs, not watch churn. Authorization remains uncached and inde
 rechecked; matching tuples do not extend grants or change the 30-second bound. Stream limits
 bound resources per replica, not aggregate GitHub quota across replicas/tabs.
 
-## Machine operations
+## Agent feedback
 
-| Route | Scope | Body/result |
-| --- | --- | --- |
-| POST `api/machine/url` | `reviews:read` | `CompareRequest` -> `{repo: Repository, head_sha, url, generation}` |
-| GET `api/machine/reviews/{repo_id}/{head_sha}` | `reviews:read` | Current submitted projection below |
-| POST `.../comments/{id}/replies` | `reviews:reply` | `{generation, version, body}` -> `{ok: true}` |
-| PUT `.../comments/{id}/completed` | `reviews:resolve` | `{generation, version, completed}` -> `{ok: true}` |
+Agents don't use HTTP. The `reviews` tools (`reviews_feedback`, `reviews_reply`,
+`reviews_resolve`) run in the agent's runtime against the same NATS review store, so a reply
+or resolution written by an agent shows up in every replica's browser projection and SSE.
+The machine HTTP API was removed; auth configs that still contain
+`machines` fail at startup. Replies and resolutions are authored as
+`{kind: 'machine', principal}`, where the principal is the agent session.
 
-Machine replies accept the same optional `Idempotency-Key` header as browser replies,
-scoped to the machine principal, and return `{ok: true}` for a replay. A replay reports the
-reply that already committed, so it succeeds even if the comment has since been unsubmitted;
-a reply under a new key still needs a submitted comment.
-
-URL operation accepts `{repo: {owner, name}, base?, head}` and optional T1 pins/branch
-labels. It resolves name, checks the canonical immutable-id grant, and returns an encoded
-public URL under configured subpath. No raw code/diff data is returned. Local sources,
-WORKTREE targets and cross-repository comparisons aren't supported by machine operations.
-Feedback GET accepts `source=github` as equivalent to omitting `source`, including with
-pagination fields. Local sources, worktree selectors (`mapping`/`fingerprint`) and unknown
-query fields are rejected.
+`reviews_feedback` returns the submitted projection:
 
 ```typescript
 type SubmittedReview = {
@@ -268,23 +257,20 @@ type SubmittedReview = {
 };
 ```
 
-No document returns HTTP 200 with `review_exists: false`, `ready: false`, empty reviewers
-and comments, and null generation, **after** machine/repository authorization. Reads don't
-create reviews. Comment ordering is deterministic by reviewer/normalized selection, not
+Feedback is only read for a review that exists: `reviews_feedback` answers
+`session_not_linked` when the calling session didn't link the target or its document has
+expired, and the local plan feedback route answers `404 plan_review_missing`. A returned
+projection therefore always has `review_exists: true`. Reads don't create reviews. Comment ordering is deterministic by reviewer/normalized selection, not
 necessarily browser save order. Reply/resolve require a currently submitted comment and
-check that predicate in the same CAS. Draft ids return `404 comment_not_submitted`, except
-for a keyed replay of a reply that already committed (see Machine operations).
+check that predicate in the same CAS. Draft ids return `comment_not_submitted`.
 Success never returns a shared document containing other reviewers' unsubmitted text.
-Scopes are independent; reply-only keys don't implicitly acquire read scope.
 
 ### Feedback pagination
 
-GET `api/machine/reviews/{repo_id}/{head_sha}` and local-only GET
-`api/plans/{encoded_plan_url}/feedback` share the submitted-feedback reader with
-`reviews_feedback`. The plan route uses existing local
+Local-only GET `api/plans/{encoded_plan_url}/feedback` shares the submitted-feedback
+reader with `reviews_feedback`. The plan route uses existing local
 host/origin checks and the local token owner's identity; hosted mode never mounts it.
-The machine diff route still requires `reviews:read` and repository access on every page.
-Native tools additionally require a current linked session, generation and session incarnation.
+Native tools require a current linked session, generation and session incarnation.
 Feedback reads use stored review state without preparing a Git cache, resolving moving refs
 or loading current plan items. A cold replica can serve pinned pages while its clone is still
 running; preparation failures don't become empty feedback or invalidate otherwise current pins.
@@ -297,13 +283,8 @@ plus `revision`; a small plan result substitutes `plan_url` for `repo`/`head_sha
 `comment_id` restricts comments to one currently submitted thread; draft/unknown ids return
 404 `comment_not_submitted`. Reviewer selections remain in the result. Reads don't consume.
 
-Machine diff HTTP reads without `byte_offset` preserve the legacy full-result shape up to
-64 KiB, including results between 32 and 64 KiB. Larger results return HTTP 413
-`review_output_too_large` with the review URL, not a page an older client can't interpret.
-HTTP callers opt into bounded pages with `byte_offset=0`; arbitrary oversized
-or non-JSON transport responses are still errors. Native tools and local plan HTTP reads
-page automatically above 32 KiB. Explicit `byte_offset=0` requests this bounded envelope
-on every feedback route:
+Native tools and local plan HTTP reads page automatically above 32 KiB. Explicit
+`byte_offset=0` requests this bounded envelope on every feedback route:
 
 ```typescript
 type FeedbackPage = {
@@ -329,8 +310,7 @@ Continue with the **same target, generation, revision and comment_id**, passing 
 `next_byte_offset` as `byte_offset`. Nonzero offsets without generation and revision are
 400 `invalid_request`. Generation/revision mismatch returns 409 `feedback_changed`
 with no feedback text: discard collected pages and restart without revision or byte_offset.
-Expired diff HTTP reads with pins also return `feedback_changed`; native tools and local plan
-HTTP reads can instead reject an expired or replaced link before reading feedback. Re-link
+Native tools and local plan HTTP reads can also reject an expired or replaced link before reading feedback. Re-link
 an expired review and use its new generation; never combine pages across these errors.
 No history is retained, and `revision` is the review document's raw KV revision rather than
 a submitted-only version: any KV write to the document—including another reviewer's private
@@ -341,16 +321,20 @@ current item lookups, so a review revision is byte-identical across replicas. Re
 item to check whether its quote is stale. Offsets beyond the end or inside a UTF-8 character
 are rejected.
 
-Other machine JSON retains the 64 KiB defensive cap; malformed/oversized upstream responses
-remain errors, never false no-feedback. Callers must treat non-JSON/error responses as errors.
+Malformed or oversized responses remain errors, never false no-feedback. Callers must treat
+non-JSON/error responses as errors.
 
 
 ## Plan reviews (local mode only)
 
-`harnx-review --local-mode` also reviews harnx plans (`cid:plan:<agent>/<session>/<slug>`).
-Only `LocalRuntime::router` mounts these routes. Hosted routers don't: a GET to any path
-below returns 404 from the asset fallback, and other methods are rejected with 405 or an
-auth/CSRF error before routing. A plan is served only after its review document exists (linked through
+harnx-review in local mode (no `--auth-config`) also reviews harnx plans (`cid:plan:<agent>/<session>/<slug>`).
+Only local mode mounts these routes (`Runtime::router` passes a plan source to
+`runtime::router` there). Hosted routers don't, but the hosted auth layer still runs first:
+an unauthenticated `/api/plans/...` request gets `401 authentication_required`, and a
+signed-in one gets 404 from the asset fallback. The page route `GET /plans/{plan}` is outside
+`/api/`, so the auth layer doesn't gate it and the asset fallback answers 404 whether or not
+the caller is signed in. Other methods are rejected with 405 or an auth/CSRF error before
+routing. A plan is served only after its review document exists (linked through
 `reviews_link_plan`), and an attachment only when a `cid:media:` link in the plan's index, tasks
 or notes names it. Plan reviews have no viewed state and no `events` stream: reload after each
 mutation and offer an explicit Refresh.
@@ -489,8 +473,7 @@ Content-Type: application/json
 ```
 
 This covers compare (GET and POST), snapshot reopen, `POST /api/reviews/open`, file and
-diff reads, comment creation (which needs the quoted code) and `POST /api/machine/url`,
-after authorization. The server waits up to 3 seconds before answering; the clone or
+diff reads, comment creation (which needs the quoted code), after authorization. The server waits up to 3 seconds before answering; the clone or
 fetch keeps running in the background, and retrying the same request after
 `retry_after_seconds` succeeds once it lands. Nothing was written, so retrying is always
 safe. The server doesn't retry comment creation itself. Writer admission saturation,
@@ -510,8 +493,10 @@ policy; incompatible startup fails rather than silently changing live policy.
 
 `--review-stream-limit` / `HARNX_REVIEW_STREAM_LIMIT` defaults to 128 per replica.
 Reconciliation/auth intervals are fixed in production, configurable only through Rust
-`ReviewPolicy` for tests. No submission journal, sequence, cursor, consumption file,
-runtime/session integration or native tool registration is involved.
+`ReviewPolicy` for tests. The browser state routes keep no submission journal, sequence, cursor or consumption file;
+agents reach the same documents through the natively registered `reviews` toolset, and
+submit delivery prompts the linked session (see the deployment guide's
+[Agent tools](../../../docs/deployment/review.md#agent-tools-reviews-toolset)).
 
 ## Upgrade from mixed-source committed keys
 
@@ -521,7 +506,7 @@ source of those submissions. New pushed keys use `r.<id>.pushed.<digest>`; servi
 not read or migrate old `r.<id>.<commit-digest>` rows. Reopen the comparison and submit
 in the intended source. Old generations and their viewed state cannot attach to the new
 document. WORKTREE keys and generations are unchanged. Legacy rows are left to normal
-retention, not deleted at startup. Stop old replicas before enabling machine traffic;
+retention, not deleted at startup. Stop old replicas before enabling agent traffic;
 a mixed-version fleet still includes servers that can return the old rows.
 
 ## Offline fixtures
@@ -529,8 +514,10 @@ a mixed-version fleet still includes servers that can return the old rows.
 `tests/it/nats_reviews/fixture.rs::ReviewFixture` reuses the OAuth/GitHub mock in
 `nats_auth::fixture::AuthFixture`, a real pinned NATS broker and authenticated Git smart
 HTTP fixture. It runs two HTTP replicas with separate cache roots and NATS connections,
-two user-7 device sessions, user 8 and a scoped machine key. `Replica` exposes HTTP URL,
-router, service, store and JetStream context for explicit consumer/ack-floor barriers and
-fault injection. Tests assert final browser and machine projections, not only write acks.
+two user-7 device sessions and user 8. `ReviewFixture::agent()` starts a linked agent session
+(`tests/support/review_agent.rs`) that calls the `reviews` tools against its own NATS
+connection. `Replica` exposes HTTP URL, router, service, store and JetStream context for
+explicit consumer/ack-floor barriers and fault injection. Tests assert final browser and
+agent projections, not only write acks.
 The fixture is suitable for extending packaged browser smoke; actual Pierre/Chromium UI
 and proxy/mTLS deployment tests belong to frontend/client packaging work.

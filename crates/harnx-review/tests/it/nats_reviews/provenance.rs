@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{
-    machine_headers, selection, submit_body, viewed_file, Replica, ReviewFixture,
-};
+use super::fixture::{selection, submit_body, viewed_file, Replica, ReviewFixture};
 use crate::fixtures::git;
 use crate::nats_auth::fixture::hash;
 use axum::http::{Method, StatusCode};
@@ -89,39 +87,12 @@ async fn unpublished_committed_quote_is_browser_only_even_after_the_commit_is_pu
         StatusCode::BAD_REQUEST
     );
 
-    let machine = format!("/review/api/machine/reviews/42/{sha}");
-    let before = f
-        .json(&local, Method::GET, &machine, machine_headers(), None)
-        .await;
+    // An agent only ever sees pushed reviews; the local review stays invisible to it.
+    let before = f.feedback_at(&sha).await;
     assert_eq!(before["review_exists"], false);
     assert_eq!(before["comments"], json!([]));
     assert_eq!(before["ready"], false);
     let generation = &ready["review"]["generation"];
-    let id = ready["review"]["comments"][0]["id"].as_str().unwrap();
-    for (method, suffix, body) in [
-        (Method::GET, String::new(), None),
-        (
-            Method::POST,
-            format!("/comments/{id}/replies"),
-            Some(json!({"generation":generation,"version":1,"body":"reply"})),
-        ),
-        (
-            Method::PUT,
-            format!("/comments/{id}/completed"),
-            Some(json!({"generation":generation,"version":1,"completed":true})),
-        ),
-    ] {
-        let response = f
-            .request(
-                &local,
-                method,
-                &format!("{machine}{suffix}?source=local"),
-                machine_headers(),
-                body,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
 
     // Publication doesn't retroactively make a local review (or its approval) pushed.
     f.auth.git.push().await;
@@ -131,9 +102,7 @@ async fn unpublished_committed_quote_is_browser_only_even_after_the_commit_is_pu
         json!({"kind":"commit","repo_id":42,"head_sha":sha})
     );
     assert_ne!(pushed["review"]["review"]["generation"], *generation);
-    let after = f
-        .json(&f.b, Method::GET, &machine, machine_headers(), None)
-        .await;
+    let after = f.feedback_at(&sha).await;
     assert_eq!(after["review_exists"], true);
     assert_eq!(after["ready"], false);
     assert_eq!(after["comments"], json!([]));
@@ -167,35 +136,22 @@ async fn same_sha_source_keeps_pushed_thread_mutations_and_viewed_generation_sep
         selection(saved["review"]["comments"].as_array().unwrap()),
     )
     .await;
-    let submitted = f.machine().await;
+    let submitted = f.feedback().await;
     assert_eq!(submitted["comments"], saved["review"]["comments"]);
     let id = submitted["comments"][0]["id"].as_str().unwrap();
-    let thread = format!("{}/comments/{id}", f.machine_path());
-    for (method, suffix, body) in [
+    for (tool, args) in [
         (
-            Method::POST,
-            "replies",
-            json!({"generation":generation,"version":1,"body":"pushed reply"}),
+            "reply",
+            json!({"generation":generation,"comment_id":id,"version":1,"body":"pushed reply"}),
         ),
         (
-            Method::PUT,
-            "completed",
-            json!({"generation":generation,"version":2,"completed":true}),
+            "resolve",
+            json!({"generation":generation,"comment_id":id,"version":2,"completed":true}),
         ),
     ] {
-        assert_eq!(
-            f.json(
-                &local,
-                method,
-                &format!("{thread}/{suffix}"),
-                machine_headers(),
-                Some(body)
-            )
-            .await,
-            json!({"ok":true})
-        );
+        assert_eq!(f.agent_call(tool, args).await.unwrap()["ok"], true);
     }
-    assert_eq!(f.machine().await["comments"][0]["completed"], true);
+    assert_eq!(f.feedback().await["comments"][0]["completed"], true);
     let local_gen = local_ready["review"]["generation"].as_str().unwrap();
     let put = json!({"generation":local_gen,"expected_revision":0,"file":viewed_file(&comparison)});
     f.json(
@@ -248,13 +204,13 @@ async fn old_unqualified_commit_rows_are_not_promoted_to_pushed_reviews() {
     kv.create(&old_key, serde_json::to_vec(&doc).unwrap().into())
         .await
         .unwrap();
-    let machine = f.machine().await;
+    let machine = f.feedback().await;
     assert_eq!(machine["review_exists"], false);
     assert_eq!(machine["comments"], json!([]));
     let (pushed, generation) = f.opened().await;
     assert_ne!(generation, doc["generation"]);
     assert_eq!(pushed["review"]["review"]["comments"], json!([]));
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -298,25 +254,14 @@ async fn retained_routes_require_both_contents_proofs_to_match_the_authorized_re
                     .any(|(path, _)| path.ends_with("/commits/main")),
                 missing
             );
-            let machine = f
-                .request(
-                    &f.a,
-                    Method::GET,
-                    &f.machine_path(),
-                    machine_headers(),
-                    None,
-                )
+            let agent = f
+                .agent()
+                .await
+                .feedback(42, &f.auth.git.feature, json!({}))
                 .await;
-            assert_eq!(
-                machine.status(),
-                if service == 0 {
-                    StatusCode::OK
-                } else {
-                    StatusCode::FORBIDDEN
-                }
-            );
+            assert_eq!(agent.is_ok(), service == 0, "{agent:?}");
         }
     }
     f.auth.state.service_contents_id.store(0, SeqCst);
-    assert_eq!(f.machine().await["comments"], saved["review"]["comments"]);
+    assert_eq!(f.feedback().await["comments"], saved["review"]["comments"]);
 }

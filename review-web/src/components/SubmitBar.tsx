@@ -91,9 +91,9 @@ export function SubmitBar({
     target?.kind === 'plan'
       ? 'Submit saves your ready selection (or empty approval) and attempts background delivery to the linked agent session; Ready shows saved readiness, not confirmed receipt.'
       : target?.kind === 'worktree'
-        ? 'Browser-only local WORKTREE review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+        ? 'Browser-only local WORKTREE review. Isolated from pushed-commit reviews and hidden from agent feedback tools.'
         : target?.kind === 'local_commit'
-          ? 'Browser-only local commit review. Isolated from pushed-commit reviews and excluded from machine agent polling.'
+          ? 'Browser-only local commit review. Isolated from pushed-commit reviews and hidden from agent feedback tools.'
           : 'Submit marks your selected saved comments (or empty approval) ready for agent polling. Repeat agent reads do not consume feedback.';
 
   return (

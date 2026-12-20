@@ -3,15 +3,9 @@
 use super::model::{ReviewAuthor, ReviewComment, ReviewVersion, ReviewerReady, SubmittedReview};
 use super::ReviewStore;
 use crate::{
-    error::{Error, Result},
+    error::Result,
     model::{Repository, ReviewTarget},
 };
-use axum::{
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
-};
-use serde::Serialize;
 
 pub(crate) const MACHINE_BYTES: usize = 64 * 1024;
 impl ReviewStore {
@@ -108,11 +102,4 @@ fn same_author(left: &ReviewAuthor, right: &ReviewAuthor) -> bool {
         ) => left == right,
         _ => false,
     }
-}
-pub(super) fn machine_json(value: &impl Serialize, url: &str) -> Result<Response> {
-    let bytes = serde_json::to_vec(value).map_err(|_| Error::internal())?;
-    if bytes.len() > MACHINE_BYTES {
-        return Ok((StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error":"review_output_too_large", "message":"response exceeds 64 KiB; request feedback pages with byte_offset=0; no feedback was consumed", "url":url}))).into_response());
-    }
-    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }

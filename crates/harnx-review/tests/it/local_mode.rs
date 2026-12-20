@@ -5,6 +5,7 @@ mod link;
 mod plan_api;
 mod plan_source;
 pub(crate) mod process;
+mod security;
 mod tools;
 
 use crate::{
@@ -17,10 +18,13 @@ use axum::{
 };
 use harnx_nats_common::connect::NatsEndpoint;
 use harnx_review::{
+    access::AccessMode,
     auth::config::OAuthProvider,
     github::{Endpoints, RepoContext},
-    local::{CacheLocation, Identity, LocalRuntime, LocalSettings},
-    reviews::{api::ReviewApi, ReviewPolicy, ReviewStore},
+    listener::Bounds,
+    local::{Identity, LocalAccess},
+    reviews::{ReviewPolicy, ReviewStore},
+    runtime::{self, ModeSettings, Runtime, RuntimeSettings},
     Service,
 };
 use serde_json::{json, Value};
@@ -29,39 +33,45 @@ use std::{path::PathBuf, sync::atomic::Ordering, sync::Arc, time::Duration};
 const COMPARE: &str = "/api/compare?owner=owner&repo=repo&base=main&head=feature%2Fname";
 
 struct Local {
-    runtime: Arc<LocalRuntime>,
+    runtime: Arc<Runtime>,
     app: Router,
     _listener: tokio::net::TcpListener,
 }
 
 impl Local {
-    async fn start(f: &AuthFixture, cache: CacheLocation, token: Option<PathBuf>) -> Self {
-        Self::start_with(f, cache, token, Duration::from_secs(10)).await
+    async fn start(f: &AuthFixture, cache_root: PathBuf, token: Option<PathBuf>) -> Self {
+        Self::start_with(f, cache_root, token, Duration::from_secs(10)).await
     }
     async fn start_with(
         f: &AuthFixture,
-        cache: CacheLocation,
+        cache_root: PathBuf,
         token_file: Option<PathBuf>,
         probe_timeout: Duration,
     ) -> Self {
-        let settings = settings(f, cache, token_file, probe_timeout);
-        let (runtime, listener) = LocalRuntime::start(settings).await.unwrap();
-        let app = runtime.router();
-        Self {
-            runtime,
-            app,
-            _listener: listener,
-        }
+        Self::from_settings(settings(f, cache_root, token_file, probe_timeout))
+            .await
+            .unwrap()
     }
-    async fn try_start(f: &AuthFixture, cache: CacheLocation) -> anyhow::Result<Self> {
-        let settings = settings(f, cache, token_file(f), Duration::from_secs(10));
-        let (runtime, listener) = LocalRuntime::start(settings).await?;
+    async fn from_settings(settings: RuntimeSettings) -> anyhow::Result<Self> {
+        let (runtime, listener) = Runtime::start(settings).await?;
         let app = runtime.router();
         Ok(Self {
             runtime,
             app,
             _listener: listener,
         })
+    }
+    async fn try_start(f: &AuthFixture, cache_root: PathBuf) -> anyhow::Result<Self> {
+        Self::from_settings(settings(
+            f,
+            cache_root,
+            token_file(f),
+            Duration::from_secs(10),
+        ))
+        .await
+    }
+    fn access(&self) -> &LocalAccess {
+        self.runtime.access.local().expect("local mode")
     }
 
     fn host(&self) -> String {
@@ -83,7 +93,7 @@ impl Local {
         );
         headers.insert(
             "x-csrf-token",
-            self.runtime.access.guard.csrf_token().parse().unwrap(),
+            self.access().guard.csrf_token().parse().unwrap(),
         );
         headers
     }
@@ -104,10 +114,7 @@ impl Local {
         (status, body(response).await)
     }
     async fn ready(&self) {
-        assert!(matches!(
-            self.runtime.access.settled().await,
-            Identity::Ready(_)
-        ));
+        assert!(matches!(self.access().settled().await, Identity::Ready(_)));
     }
     /// Opens the comparison and adds one file comment, returning the comparison.
     async fn comment(&self, text: &str) -> Value {
@@ -143,31 +150,47 @@ fn review_path(comparison: &Value, suffix: &str) -> String {
 
 fn settings(
     f: &AuthFixture,
-    cache: CacheLocation,
+    cache_root: PathBuf,
     token_file: Option<PathBuf>,
     probe_timeout: Duration,
-) -> LocalSettings {
-    LocalSettings {
+) -> RuntimeSettings {
+    RuntimeSettings {
         addr: "127.0.0.1:0".parse().unwrap(),
-        token_file,
-        service: f.git.config("unused"),
-        cache,
+        public_base: None,
+        service: {
+            let mut config = f.git.config("unused");
+            config.cache_root = cache_root;
+            config
+        },
         nats: NatsEndpoint {
             url: f.nats_url(),
             ..Default::default()
         },
         policy: ReviewPolicy::default(),
-        probe_timeout,
+        bounds: Bounds::default(),
         endpoints: Some(Endpoints::loopback_fixture(f.origin.clone(), f.git.url.clone()).unwrap()),
+        mode: ModeSettings::Local {
+            token_file,
+            probe_timeout,
+        },
     }
+}
+
+/// The router an OAuth replica serves over `store`.
+async fn hosted_router(f: &AuthFixture, store: Arc<ReviewStore>) -> Router {
+    let mut config = f.git.config("hosted");
+    config.public_base = f.base.clone();
+    let service = Service::new(config, f.github().await).await.unwrap();
+    let access = AccessMode::OAuth(f.auth().await);
+    runtime::router(service, store, access, None, &Bounds::default())
 }
 
 fn token_file(f: &AuthFixture) -> Option<PathBuf> {
     Some(f.git.root.path().join("token"))
 }
 
-fn instances(f: &AuthFixture) -> CacheLocation {
-    CacheLocation::Shared(f.git.root.path().join("cache"))
+fn instances(f: &AuthFixture) -> PathBuf {
+    f.git.root.path().join("cache")
 }
 
 #[tokio::test]
@@ -198,10 +221,7 @@ async fn session_and_config_report_token_owner_and_bound_port() {
         session["actor"],
         json!({"github_user_id": SERVICE_USER_ID, "login": "service-owner"})
     );
-    assert_eq!(
-        session["csrf_token"],
-        local.runtime.access.guard.csrf_token()
-    );
+    assert_eq!(session["csrf_token"], local.access().guard.csrf_token());
     assert!(session["expires_at"].is_string());
 }
 
@@ -230,10 +250,7 @@ async fn stalled_identity_probe_serves_http_then_reports_config_error() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert_eq!(error["error"], "initializing", "{path}");
     }
-    assert!(matches!(
-        local.runtime.access.settled().await,
-        Identity::Rejected
-    ));
+    assert!(matches!(local.access().settled().await, Identity::Rejected));
     for path in ["/api/auth/session", COMPARE] {
         let (status, error) = local.get(path).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
@@ -251,7 +268,7 @@ async fn missing_token_file_starts_and_names_the_variable() {
     let missing = Some(f.git.root.path().join("no-such-token"));
     let local = Local::start(&f, instances(&f), missing).await;
     assert!(matches!(
-        local.runtime.access.settled().await,
+        local.access().settled().await,
         Identity::TokenUnavailable
     ));
     for path in ["/api/auth/session", COMPARE] {
@@ -377,7 +394,7 @@ async fn api_reads_from_other_sites_are_rejected_before_opening_a_review() {
 }
 
 #[tokio::test]
-async fn oauth_and_machine_routes_are_not_mounted() {
+async fn oauth_routes_are_not_mounted() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let local = Local::start(&f, instances(&f), token_file(&f)).await;
     local.ready().await;
@@ -385,12 +402,6 @@ async fn oauth_and_machine_routes_are_not_mounted() {
         (Method::GET, "/auth/login"),
         (Method::GET, "/auth/callback?code=x&state=y"),
         (Method::POST, "/auth/logout"),
-        (Method::POST, "/api/machine/url"),
-        (Method::GET, "/api/machine/reviews/42/abc"),
-        (
-            Method::POST,
-            "/api/machine/reviews/42/abc/comments/c/replies",
-        ),
     ] {
         let response = call(
             &local.app,
@@ -420,8 +431,8 @@ async fn oauth_and_machine_routes_are_not_mounted() {
 #[tokio::test]
 async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let shared = CacheLocation::shared_root(&f.git.root.path().join("cache"));
-    // Two instances start concurrently on one base and share its single root.
+    let shared = instances(&f);
+    // Two instances start concurrently on one root and share it.
     let (a, b) = tokio::join!(
         Local::start(&f, instances(&f), token_file(&f)),
         Local::start(&f, instances(&f), token_file(&f)),
@@ -449,7 +460,7 @@ async fn instances_share_reviews_and_rebase_urls_to_the_current_port() {
     let c = Local::start(&f, instances(&f), token_file(&f)).await;
     c.ready().await;
     // The shared root outlives the instances that used it.
-    assert!(a_root.join(".owner.lock").is_file());
+    assert!(a_root.is_dir());
     let (status, review) = c.get(&review_path(&comparison, "")).await;
     assert_eq!(status, StatusCode::OK, "{review}");
     let doc = &review["review"];
@@ -479,16 +490,7 @@ async fn hosted_replica_rebases_urls_saved_by_a_local_instance() {
     let store = ReviewStore::open(&f.js, 1, ReviewPolicy::default())
         .await
         .unwrap();
-    let mut config = f.git.config("hosted");
-    config.public_base = f.base.clone();
-    let service = Service::new(config, f.github().await).await.unwrap();
-    let auth = f.auth().await;
-    let app = ReviewApi {
-        service,
-        auth,
-        store,
-    }
-    .protected_router();
+    let app = hosted_router(&f, store).await;
     let cookie = f.login(&app, 7).await;
     let path = format!("/review{}", review_path(&comparison, ""));
     let response = call(&app, Method::GET, &path, &headers(&cookie), None).await;
@@ -522,49 +524,22 @@ async fn hosted_replica_rebases_urls_saved_by_a_local_instance() {
     assert!(!doc.to_string().contains(&local_base), "{doc}");
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn default_cache_works_in_a_group_writable_user_cache_dir() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    // Like ~/.cache under umask 002. Nothing checks the base's mode or group.
-    let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let local = Local::try_start(&f, CacheLocation::Shared(base.path().to_owned()))
-        .await
-        .unwrap();
-    local.ready().await;
-    let root = local.runtime.service.cache.config().cache_root.clone();
-    let shared = CacheLocation::shared_root(&std::fs::canonicalize(base.path()).unwrap());
-    assert_eq!(root, shared);
-    // The base is left alone; what the cache creates below it starts private.
-    let base_mode = std::fs::metadata(base.path()).unwrap();
-    assert_eq!(base_mode.mode() & 0o777, 0o775);
-    let app = std::fs::metadata(base.path().join("harnx-review")).unwrap();
-    assert_eq!(app.mode() & 0o777, 0o700);
-}
-
 #[tokio::test]
 async fn cache_root_option_shares_that_root_between_local_instances() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("review-cache");
-    let local = Local::try_start(&f, CacheLocation::Root(root.clone()))
-        .await
-        .unwrap();
+    let local = Local::try_start(&f, root.clone()).await.unwrap();
     local.ready().await;
     assert_eq!(
         local.runtime.service.cache.config().cache_root,
         std::fs::canonicalize(&root).unwrap(),
         "an explicit root is used as given"
     );
-    assert!(root.join(".owner.lock").is_file());
     let (status, _) = local.get(COMPARE).await;
     assert_eq!(status, StatusCode::OK);
     // A second local instance on the same root shares it.
-    let second = Local::try_start(&f, CacheLocation::Root(root.clone()))
-        .await
-        .unwrap();
+    let second = Local::try_start(&f, root.clone()).await.unwrap();
     second.ready().await;
     let (status, _) = second.get(COMPARE).await;
     assert_eq!(status, StatusCode::OK);
@@ -573,13 +548,18 @@ async fn cache_root_option_shares_that_root_between_local_instances() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cache_root_option_accepts_a_group_writable_ancestor() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    // Like ~/.cache under umask 002. Nothing checks the ancestor's mode or group.
     let base = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
-    let local = Local::try_start(&f, CacheLocation::Root(base.path().join("cache")))
+    let local = Local::try_start(&f, base.path().join("harnx-review"))
         .await
         .unwrap();
     local.ready().await;
-    assert!(base.path().join("cache/.owner.lock").is_file());
+    // The ancestor is left alone; the root the cache creates starts private.
+    let base_mode = std::fs::metadata(base.path()).unwrap();
+    assert_eq!(base_mode.mode() & 0o777, 0o775);
+    let root = std::fs::metadata(base.path().join("harnx-review")).unwrap();
+    assert_eq!(root.mode() & 0o777, 0o700);
 }

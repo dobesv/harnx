@@ -10,18 +10,12 @@ mod token_broker;
 use crate::fixtures::{file, request};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use fixture::{
-    body, call, cookie, headers, mutation_headers, AuthFixture, ACCESS_TOKEN, CLIENT_SECRET,
-    MACHINE_KEY, REFRESH_TOKEN,
+    body, call, cookie, headers, mutation_headers, AuthExt, AuthFixture, ACCESS_TOKEN,
+    CLIENT_SECRET, REFRESH_TOKEN,
 };
 use harnx_credentials::{envelope, Keyring};
 use harnx_nats_common::leader_reads;
-use harnx_review::{
-    auth::{
-        config::{AuthPolicy, OAuthProvider},
-        machine::MachineScope,
-    },
-    http::AccessControl,
-};
+use harnx_review::auth::config::{AuthPolicy, OAuthProvider};
 use serde_json::Value;
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -106,7 +100,7 @@ async fn app_user_with_app_backend_contents_and_immutable_actor() {
     assert_eq!(grant.actor.github_user_id, 7);
     assert_eq!(grant.repository.id, 42);
     assert_eq!(
-        harnx_review::auth::Auth::stream_recheck_interval(),
+        harnx_review::reviews::ReviewPolicy::MAX_AUTH_INTERVAL,
         Duration::from_secs(30)
     );
     assert_eq!(f.state.installation_calls.load(Ordering::SeqCst), 1);
@@ -294,84 +288,5 @@ async fn retained_ref_fallback_and_empty_repo_require_contents_probe() {
             .unwrap_err()
             .code,
         "empty_repository"
-    );
-}
-
-#[tokio::test]
-async fn machine_grants_are_hashed_scoped_and_not_browser_or_actor_identity() {
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let auth = f.auth().await;
-    let a = f.app("a", auth.clone()).await;
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {MACHINE_KEY}").parse().unwrap(),
-    );
-    h.insert("x-user", "impersonate-human".parse().unwrap());
-    let (actor, repo) = auth
-        .machine_repository(
-            &h,
-            &f.git.repo(),
-            42,
-            Some("feature/name"),
-            MachineScope::Read,
-        )
-        .await
-        .unwrap();
-    assert_eq!(actor.principal, "review-bot");
-    assert_eq!(repo.id, 42);
-    assert!(auth
-        .machine_repository(&h, &f.git.repo(), 42, None, MachineScope::Reply)
-        .await
-        .is_ok());
-    for (id, scope) in [(43, MachineScope::Read), (42, MachineScope::Resolve)] {
-        assert_eq!(
-            auth.machine_repository(&h, &f.git.repo(), id, None, scope)
-                .await
-                .unwrap_err()
-                .status,
-            StatusCode::FORBIDDEN
-        );
-    }
-    for path in [
-        "/review/api/compare?owner=owner&repo=repo&head=main",
-        "/review/api/file?locator=%7B%7D",
-        "/review/api/auth/session",
-    ] {
-        let response = call(&a, Method::GET, path, &h, None).await;
-        assert!(!response.status().is_success());
-        assert!(!response.status().is_redirection());
-    }
-    assert_eq!(
-        auth.browser_repository(&h, &f.git.repo(), None)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    let c = f.login(&a, 7).await;
-    assert_eq!(
-        auth.machine_repository(&headers(&c), &f.git.repo(), 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    h.insert(header::COOKIE, c.parse().unwrap());
-    assert_eq!(
-        auth.machine_repository(&h, &f.git.repo(), 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::UNAUTHORIZED
-    );
-    h.remove(header::COOKIE);
-    f.state.service_denied.store(true, Ordering::SeqCst);
-    assert_eq!(
-        auth.machine_repository(&h, &f.git.repo(), 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::FORBIDDEN
     );
 }

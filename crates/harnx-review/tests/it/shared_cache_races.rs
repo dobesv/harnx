@@ -255,7 +255,7 @@ async fn shared_cache_transport_error_after_oversize_install_condemns_the_clone(
     let root = f.root.path().join("shared");
     let mut config = bounded(&root);
     config.limits.fetch_interval = Duration::ZERO;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     service.compare(request(), 42).await.unwrap();
     super::cache_quota::push_growth(&f).await;
     f.state.truncate_fetch.store(true, Ordering::SeqCst);
@@ -269,7 +269,7 @@ fn limited(f: &Fixture, root: &Path) -> impl std::future::Future<Output = std::s
     let mut config = super::fixtures::fixture_config(root.to_path_buf());
     config.limits.max_repositories = 2;
     let github = f.github();
-    async move { Service::new_shared(config, github).await.unwrap() }
+    async move { Service::new(config, github).await.unwrap() }
 }
 
 fn other(id: u64) -> harnx_review::model::Repository {

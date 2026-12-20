@@ -28,7 +28,7 @@ fn pages_bound_escaped_unicode_text_and_variable_metadata_and_recover_every_byte
     let mut query = FeedbackQuery::default();
     let mut recovered = String::new();
     loop {
-        let page = feedback_page(&review.review.target, Some("g"), Some(9), &query, &text).unwrap();
+        let page = feedback_page(&review.review.target, "g", 9, &query, &text).unwrap();
         assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES);
         recovered.push_str(page["text"].as_str().unwrap());
         match page["next_byte_offset"].as_u64() {
@@ -42,7 +42,7 @@ fn pages_bound_escaped_unicode_text_and_variable_metadata_and_recover_every_byte
     assert_eq!(recovered, text);
     for offset in [usize::MAX, 1] {
         query.byte_offset = Some(offset);
-        assert!(feedback_page(&review.review.target, Some("g"), Some(9), &query, "é").is_err());
+        assert!(feedback_page(&review.review.target, "g", 9, &query, "é").is_err());
     }
 }
 
@@ -55,36 +55,24 @@ fn continuation_requires_pins_and_rejects_changed_or_expired_feedback() {
         ..Default::default()
     };
     assert_eq!(
-        read_feedback(target, Some(&review), Value::Null, &query)
-            .unwrap_err()
-            .code,
+        read_feedback(target, &review, &query).unwrap_err().code,
         "invalid_request"
     );
     query.generation = Some("g".into());
     query.revision = Some(8);
     assert_eq!(
-        read_feedback(target, Some(&review), Value::Null, &query)
-            .unwrap_err()
-            .code,
+        read_feedback(target, &review, &query).unwrap_err().code,
         "feedback_changed"
     );
     query.revision = Some(9);
     query.generation = Some("old".into());
     assert_eq!(
-        read_feedback(target, Some(&review), Value::Null, &query)
-            .unwrap_err()
-            .code,
+        read_feedback(target, &review, &query).unwrap_err().code,
         "feedback_changed"
     );
     query.generation = Some("g".into());
-    assert_eq!(
-        read_feedback(target, None, Value::Null, &query)
-            .unwrap_err()
-            .code,
-        "feedback_changed"
-    );
     query.byte_offset = Some(0);
-    let first = read_feedback(target, Some(&review), Value::Null, &query).unwrap();
+    let first = read_feedback(target, &review, &query).unwrap();
     assert_eq!(first["ready"], false);
     assert_eq!(first["generation"], "g");
     assert_eq!(first["revision"], 9);
@@ -95,12 +83,5 @@ fn metadata_itself_cannot_overflow_a_page() {
     let target = ReviewTarget::Plan {
         plan_url: "p".repeat(PAGE_BYTES),
     };
-    assert!(feedback_page(
-        &target,
-        Some("g"),
-        Some(1),
-        &FeedbackQuery::default(),
-        "body"
-    )
-    .is_err());
+    assert!(feedback_page(&target, "g", 1, &FeedbackQuery::default(), "body").is_err());
 }

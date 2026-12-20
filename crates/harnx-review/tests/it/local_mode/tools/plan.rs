@@ -11,6 +11,7 @@ use crate::{
 use axum::http::{Method, StatusCode};
 use harnx_core::cid_url::{CidUrl, PlanItem};
 use harnx_review::{
+    access::AccessMode,
     auth::config::OAuthProvider,
     model::ReviewTarget,
     plan_source::PlanUrl,
@@ -537,7 +538,7 @@ async fn hosted_tools_refuse_plan_reviews() {
         nats: client.clone(),
         replicas: 1,
         retention: super::RETENTION,
-        local: None,
+        access: AccessMode::OAuth(f.auth().await),
         session_cluster: None,
         plans: None,
     })

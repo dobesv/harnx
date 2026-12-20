@@ -6,6 +6,9 @@ pub(super) const RETENTION_SECONDS: u64 = 30 * 86400;
 pub(super) const MAX_RETENTION_SECONDS: u64 = 365 * 86400;
 pub(super) const RECONCILE_SECONDS: u64 = 15;
 pub(super) const RECHECK_SECONDS: u64 = 30;
+/// Upper bound for [`ReviewPolicy::auth_interval`]: an open event stream reauthorizes its viewer
+/// at least this often, and before grant or token expiry.
+pub(super) const AUTH_RECHECK_SECONDS: u64 = 30;
 pub(super) const STREAM_LIMIT: usize = 128;
 pub(super) const MAX_STREAM_LIMIT: usize = 1024;
 pub(super) const CAS_ATTEMPTS: usize = 16;
@@ -48,13 +51,15 @@ impl Default for ReviewPolicy {
     }
 }
 impl ReviewPolicy {
+    /// Event streams must reauthorize no later than this interval, in either access mode.
+    pub const MAX_AUTH_INTERVAL: Duration = Duration::from_secs(AUTH_RECHECK_SECONDS);
     pub(super) fn validate(&self) -> anyhow::Result<()> {
         let valid_retention = !self.retention.is_zero()
             && self.retention <= Duration::from_secs(MAX_RETENTION_SECONDS);
         let valid_reconcile = !self.reconcile_interval.is_zero()
             && self.reconcile_interval <= Duration::from_secs(RECHECK_SECONDS);
-        let valid_auth = !self.auth_interval.is_zero()
-            && self.auth_interval <= crate::auth::Auth::stream_recheck_interval();
+        let valid_auth =
+            !self.auth_interval.is_zero() && self.auth_interval <= Self::MAX_AUTH_INTERVAL;
         let valid_streams = (1..=MAX_STREAM_LIMIT).contains(&self.max_streams);
         anyhow::ensure!(valid_retention, "invalid review retention");
         anyhow::ensure!(valid_reconcile, "invalid review reconcile interval");

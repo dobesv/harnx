@@ -1,25 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::policy;
-use std::{
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::sync::{atomic::Ordering, Arc};
 
 use async_trait::async_trait;
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    middleware::{self, Next},
+    http::header,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 
 use crate::{
-    auth::{AuthorizedRepository, RepoAccess},
+    auth::{AuthorizedRepository, RepoAccess, VerifiedBrowser},
     error::{Error, Result},
     model::{FileRequest, RepoName},
     Service,
@@ -30,31 +25,16 @@ mod comparison;
 use assets::{asset, compare_page, index, runtime_config};
 use comparison::{compare_get, compare_post, snapshot_post};
 
-/// T2 supplies browser OAuth authorization here. Machine credentials must not authorize these raw-content routes.
-/// Returns canonical immutable repository id only after the user's Contents-read probe succeeds.
+/// Authorizes the raw-content routes for the browser the auth layer verified (`None` when the
+/// route ran without one). Machine credentials never authorize these routes.
 #[async_trait]
 pub trait AccessControl: Send + Sync {
-    async fn browser_repository(
-        &self,
-        headers: &HeaderMap,
-        repo: &RepoName,
-        requested_ref: Option<&str>,
-    ) -> Result<u64>;
-
-    /// Same authorization as `browser_repository`, but also hands the service the gate's
-    /// backend-side proof when the implementation has one. The default carries only the id,
-    /// so the service authorizes the backend side itself as before; no path skips it.
     async fn browser_access(
         &self,
-        headers: &HeaderMap,
+        browser: Option<&VerifiedBrowser>,
         repo: &RepoName,
         requested_ref: Option<&str>,
-    ) -> Result<BrowserAccess> {
-        Ok(BrowserAccess::Checked(
-            self.browser_repository(headers, repo, requested_ref)
-                .await?,
-        ))
-    }
+    ) -> Result<BrowserAccess>;
 }
 
 /// Result of a browser gate: the request-scoped backend proof, or only an authorized id.
@@ -71,23 +51,6 @@ impl BrowserAccess {
     }
 }
 
-pub struct DenyAccess;
-#[async_trait]
-impl AccessControl for DenyAccess {
-    async fn browser_repository(
-        &self,
-        _: &HeaderMap,
-        _: &RepoName,
-        _: Option<&str>,
-    ) -> Result<u64> {
-        Err(Error::new(
-            StatusCode::UNAUTHORIZED,
-            "authentication_required",
-            "GitHub browser authentication required",
-        ))
-    }
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<Service>,
@@ -95,11 +58,11 @@ pub struct AppState {
     pub reviews: Option<Arc<crate::reviews::ReviewStore>>,
     /// Local mode: no browser login (the web app hides sign-in).
     pub local: bool,
-    requests: Arc<Semaphore>,
 }
 impl AppState {
-    pub fn local(mut self) -> Self {
-        self.local = true;
+    /// Marks the state as local mode when `local` holds.
+    pub fn local_if(mut self, local: bool) -> Self {
+        self.local = local;
         self
     }
     pub fn with_reviews(mut self, reviews: Arc<crate::reviews::ReviewStore>) -> Self {
@@ -112,7 +75,6 @@ impl AppState {
             access,
             reviews: None,
             local: false,
-            requests: Arc::new(Semaphore::new(policy::HTTP_REQUESTS)),
         }
     }
 }
@@ -131,7 +93,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .fallback(get(asset));
     if state.local {
-        // Plan review is local mode only; hosted mode has no plan routes at all.
+        // Plan review is local mode only; OAuth mode has no plan routes at all.
         inner = inner.route("/plans/{plan}", get(assets::plan_page));
     }
     let mounted = if prefix.is_empty() {
@@ -143,54 +105,11 @@ pub fn router(state: AppState) -> Router {
     };
     mounted
         .layer(DefaultBodyLimit::max(policy::HTTP_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), bounds))
         .with_state(state)
 }
 
-async fn bounds(
-    State(state): State<AppState>,
-    request: axum::extract::Request,
-    next: Next,
-) -> Response {
-    let Ok(_permit) = state.requests.clone().try_acquire_owned() else {
-        return Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "busy",
-            "request concurrency limit exceeded",
-        )
-        .into_response();
-    };
-    if request.uri().to_string().len() > policy::HTTP_URL_BYTES {
-        return Error::limit("request URL exceeds 64 KiB").into_response();
-    }
-    let mut response = match tokio::time::timeout(
-        Duration::from_secs(policy::HTTP_DEADLINE_SECONDS),
-        next.run(request),
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(_) => Error::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "request_timeout",
-            "request deadline exceeded",
-        )
-        .into_response(),
-    };
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
-    response.headers_mut().insert(
-        header::REFERRER_POLICY,
-        header::HeaderValue::from_static("same-origin"),
-    );
-    response
-}
+/// The verified browser the auth layer inserted, if the route ran behind one.
+pub(crate) type Browser = Option<Extension<VerifiedBrowser>>;
 
 #[derive(Deserialize)]
 struct FileQuery {
@@ -198,26 +117,26 @@ struct FileQuery {
 }
 async fn file_get(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    browser: Browser,
     Query(query): Query<FileQuery>,
 ) -> Result<Response> {
     let request = serde_json::from_str(&query.locator)
         .map_err(|_| Error::invalid("invalid file locator JSON"))?;
-    file(state, headers, request).await
+    file(state, browser, request).await
 }
 async fn file_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    browser: Browser,
     Json(request): Json<FileRequest>,
 ) -> Result<Response> {
-    file(state, headers, request).await
+    file(state, browser, request).await
 }
-async fn file(state: AppState, headers: HeaderMap, request: FileRequest) -> Result<Response> {
+async fn file(state: AppState, browser: Browser, request: FileRequest) -> Result<Response> {
     request.snapshot.validate_locator()?;
     let access = state
         .access
         .browser_access(
-            &headers,
+            browser.as_deref(),
             &request.snapshot.repo.name,
             Some(&request.snapshot.head_sha),
         )
@@ -276,6 +195,7 @@ async fn metrics(State(state): State<AppState>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
 
     #[test]
     fn bounded_json_stops_at_the_limit() {

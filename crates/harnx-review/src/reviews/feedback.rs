@@ -38,38 +38,13 @@ pub(crate) const STALE: Error = Error::new(
 /// All variable-sized metadata (including reviewer selections) lives in the pageable JSON.
 pub(crate) fn read_feedback(
     target: &ReviewTarget,
-    stored: Option<&ReviewVersion>,
-    fallback: Value,
+    stored: &ReviewVersion,
     query: &FeedbackQuery,
 ) -> Result<Value> {
-    read_with_inline_limit(target, stored, fallback, query, Some(PAGE_BYTES))
-}
-
-/// Machine readers without an offset predate pagination and accept full responses up to
-/// machine_json's 64 KiB cap. Only an explicit offset negotiates a different response shape.
-pub(crate) fn read_machine_feedback(
-    target: &ReviewTarget,
-    stored: Option<&ReviewVersion>,
-    fallback: Value,
-    query: &FeedbackQuery,
-) -> Result<Value> {
-    read_with_inline_limit(target, stored, fallback, query, None)
-}
-
-fn read_with_inline_limit(
-    target: &ReviewTarget,
-    stored: Option<&ReviewVersion>,
-    fallback: Value,
-    query: &FeedbackQuery,
-    inline_limit: Option<usize>,
-) -> Result<Value> {
-    let generation = stored.map(|v| v.review.generation.as_str());
-    let revision = stored.map(|v| v.revision);
-    if query
-        .generation
-        .as_deref()
-        .is_some_and(|g| Some(g) != generation)
-        || query.revision.is_some_and(|r| Some(r) != revision)
+    let generation = stored.review.generation.as_str();
+    let revision = stored.revision;
+    if query.generation.as_deref().is_some_and(|g| g != generation)
+        || query.revision.is_some_and(|r| r != revision)
     {
         return Err(STALE);
     }
@@ -79,10 +54,7 @@ fn read_with_inline_limit(
             "continuation requires generation and revision from the previous page",
         ));
     }
-    let mut value = match stored {
-        Some(version) => submitted_value(target, version)?,
-        None => fallback,
-    };
+    let mut value = submitted_value(target, stored)?;
     if let Some(id) = &query.comment_id {
         let comments = value["comments"]
             .as_array_mut()
@@ -98,7 +70,7 @@ fn read_with_inline_limit(
     }
     value["revision"] = json!(revision);
     let text = serde_json::to_string(&value).map_err(|_| Error::internal())?;
-    if query.byte_offset.is_none() && inline_limit.is_none_or(|limit| text.len() <= limit) {
+    if query.byte_offset.is_none() && text.len() <= PAGE_BYTES {
         return Ok(value);
     }
     let mut page = feedback_page(target, generation, revision, query, &text)?;
@@ -137,8 +109,8 @@ fn submitted_value(target: &ReviewTarget, version: &ReviewVersion) -> Result<Val
 
 fn feedback_page(
     target: &ReviewTarget,
-    generation: Option<&str>,
-    revision: Option<u64>,
+    generation: &str,
+    revision: u64,
     query: &FeedbackQuery,
     text: &str,
 ) -> Result<Value> {
@@ -153,7 +125,8 @@ fn feedback_page(
         "generation": generation,
         "revision": revision,
         "comment_id": query.comment_id,
-        "review_exists": generation.is_some(),
+        // Always true now that unlinked targets are refused; kept for existing readers.
+        "review_exists": true,
         "byte_offset": offset,
         "total_bytes": text.len(),
         "next_byte_offset": null,

@@ -8,20 +8,21 @@ use std::{
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
-    http::{HeaderMap, Request, StatusCode},
+    http::{Request, StatusCode},
 };
 use harnx_review::{
+    auth::VerifiedBrowser,
     config::{LocalRepo, SourceMode},
     error::Result,
     github::{Endpoints, RepoContext, Secret},
-    http::{self, AccessControl, AppState, DenyAccess},
+    http::{self, AccessControl, AppState, BrowserAccess},
     model::*,
     Service,
 };
 use serde_json::Value;
 use tower::ServiceExt;
 
-use super::fixtures::{file, git, request, set_last_used, Fixture, TOKEN};
+use super::fixtures::{file, git, request, set_last_used, DenyFixture, Fixture, TOKEN};
 
 #[tokio::test]
 async fn diverged_slash_default_sha_and_file_kinds() {
@@ -528,13 +529,13 @@ async fn local_symlinks_never_expose_target_bytes() {
 struct AllowFixture;
 #[async_trait]
 impl AccessControl for AllowFixture {
-    async fn browser_repository(
+    async fn browser_access(
         &self,
-        _: &HeaderMap,
+        _: Option<&VerifiedBrowser>,
         _: &RepoName,
         _: Option<&str>,
-    ) -> Result<u64> {
-        Ok(42)
+    ) -> Result<BrowserAccess> {
+        Ok(BrowserAccess::Checked(42))
     }
 }
 
@@ -542,7 +543,7 @@ impl AccessControl for AllowFixture {
 async fn subpath_http_gate_compare_file_and_assets() {
     let fixture = Fixture::new().await;
     let service = fixture.service("cache-a").await;
-    let deny = http::router(AppState::new(service.clone(), Arc::new(DenyAccess)));
+    let deny = http::router(AppState::new(service.clone(), Arc::new(DenyFixture)));
     assert_eq!(
         deny.clone()
             .oneshot(
@@ -643,7 +644,7 @@ async fn actual_git_credentials_never_persist_in_remote_config_or_errors() {
 }
 
 #[tokio::test]
-async fn bounded_files_git_output_cache_ownership_and_active_eviction() {
+async fn bounded_files_git_output_shared_cache_root_and_active_eviction() {
     let fixture = Fixture::new().await;
     let mut config = fixture.config("cache-bounds");
     config.limits.max_files = 2;
@@ -656,12 +657,10 @@ async fn bounded_files_git_output_cache_ownership_and_active_eviction() {
             .status,
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    assert!(
-        Service::new(fixture.config("cache-bounds"), fixture.github())
-            .await
-            .is_err(),
-        "one owner per cache root"
-    );
+    // A second service opens the same root; per-repository locks coordinate them.
+    Service::new(fixture.config("cache-bounds"), fixture.github())
+        .await
+        .unwrap();
     let mut config = fixture.config("cache-output");
     config.limits.git_output_bytes = 32;
     let bounded = Service::new(config, fixture.github()).await.unwrap();
@@ -959,7 +958,7 @@ async fn configured_assets_have_runtime_base_at_nested_compare_path() {
     let mut config = fixture.config("cache-assets");
     config.web_assets = Some(assets);
     let service = Service::new(config, fixture.github()).await.unwrap();
-    let app = http::router(AppState::new(service, Arc::new(DenyAccess)));
+    let app = http::router(AppState::new(service, Arc::new(DenyFixture)));
     let page = app
         .clone()
         .oneshot(

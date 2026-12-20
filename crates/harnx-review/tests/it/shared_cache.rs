@@ -46,7 +46,7 @@ fn worker_entry() {
             PathBuf::from(text("token").unwrap()),
             url::Url::parse(&text("url").unwrap()).unwrap(),
         );
-        let service = Service::new_shared(config, github).await.unwrap();
+        let service = Service::new(config, github).await.unwrap();
         let mut compare = request();
         if let Some(head) = text("head") {
             compare.head = head;
@@ -263,7 +263,7 @@ impl Gate {
 }
 
 pub(super) async fn shared(f: &Fixture, root: &Path) -> Arc<Service> {
-    Service::new_shared(fixture_config(root.to_path_buf()), f.github())
+    Service::new(fixture_config(root.to_path_buf()), f.github())
         .await
         .unwrap()
 }
@@ -436,7 +436,7 @@ async fn shared_cache_shorter_idle_ttl_reclaims_sooner() {
     let root = f.root.path().join("shared");
     let mut config = fixture_config(root.clone());
     config.limits.cache_idle_ttl = Duration::from_secs(86_400);
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     service.compare(request(), 42).await.unwrap();
     writer_gone(&service, Duration::from_secs(30)).await;
     set_last_used(
@@ -524,41 +524,24 @@ async fn shared_cache_readers_join_an_interrupted_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_cache_hosted_root_stays_exclusive() {
+async fn shared_cache_any_number_of_services_open_the_same_root() {
     let f = Fixture::new().await;
-    let root = f.root.path().join("hosted");
-    let _hosted = Service::new(fixture_config(root.clone()), f.github())
+    let root = f.root.path().join("shared");
+    let first = Service::new(fixture_config(root.clone()), f.github())
         .await
         .unwrap();
-    let error = Service::new(fixture_config(root.clone()), f.github())
+    let second = Service::new(fixture_config(root.clone()), f.github())
         .await
-        .err()
         .unwrap();
-    assert!(format!("{error:#}").contains("cache root already owned by another replica"));
-    let error = Service::new_shared(fixture_config(root), f.github())
+    let third = Service::new(fixture_config(root), f.github())
         .await
-        .err()
         .unwrap();
-    assert!(
-        format!("{error:#}").contains("owned by a hosted replica"),
-        "{error:#}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn shared_cache_hosted_replica_cannot_join_a_local_root() {
-    let f = Fixture::new().await;
-    let root = f.root.path().join("local");
-    let _first = shared(&f, &root).await;
-    let _second = shared(&f, &root).await;
-    let error = Service::new(fixture_config(root), f.github())
-        .await
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("cache root already owned by another replica"),
-        "{error:#}"
-    );
+    first.compare(request(), 42).await.unwrap();
+    // The others reuse the clone the first one published instead of fetching again.
+    second.compare(request(), 42).await.unwrap();
+    third.compare(request(), 42).await.unwrap();
+    assert_eq!(second.git.metrics.fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(third.git.metrics.fetches.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(unix)]
@@ -573,7 +556,7 @@ async fn shared_cache_rejects_linked_lock_and_failure_directories() {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join(name)).unwrap();
-        let error = Service::new_shared(fixture_config(root), f.github())
+        let error = Service::new(fixture_config(root), f.github())
             .await
             .err()
             .unwrap();
@@ -653,9 +636,7 @@ pub(super) fn bounded(root: &Path) -> harnx_review::config::ServiceConfig {
 async fn shared_cache_recovery_condemns_a_pack_a_killed_writer_installed() {
     let f = Fixture::new().await;
     let root = f.root.path().join("shared");
-    let service = Service::new_shared(bounded(&root), f.github())
-        .await
-        .unwrap();
+    let service = Service::new(bounded(&root), f.github()).await.unwrap();
     service.compare(request(), 42).await.unwrap();
     // A writer killed right after its pack landed never measured the clone.
     std::fs::write(
@@ -678,7 +659,7 @@ async fn shared_cache_reader_missing_pin_oversize_writer_and_queued_writer_all_f
     let root = f.root.path().join("shared");
     let mut config = bounded(&root);
     config.limits.fetch_interval = Duration::ZERO;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     let old = service.compare(request(), 42).await.unwrap();
     let repository = old.snapshot.repo.clone();
     let mut reader = service
@@ -719,7 +700,7 @@ async fn shared_cache_reader_missing_pin_oversize_writer_and_queued_writer_all_f
     // A separate fixture authorizes repository 43, unlike the reader's id-42 API.
     let other_fixture = Fixture::new().await;
     other_fixture.state.id.store(43, Ordering::SeqCst);
-    let other_service = Service::new_shared(bounded(&root), other_fixture.github())
+    let other_service = Service::new(bounded(&root), other_fixture.github())
         .await
         .unwrap();
     let queued = {
@@ -820,7 +801,7 @@ async fn shared_cache_timeout_and_cancellation_reap_git_before_releasing_locks()
     let root = f.root.path().join("shared");
     let mut config = fixture_config(root.clone());
     config.limits.fetch_timeout = Duration::from_secs(2);
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     f.state.hold_git.store(true, Ordering::SeqCst);
     let entered = f.state.entered_git.notified();
     let error = service.compare(request(), 42).await.unwrap_err();

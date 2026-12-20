@@ -6,7 +6,7 @@ use super::ReviewTools;
 use crate::reviews::ReviewStore;
 use harnx_core::instance::{ServerScope, HARNX_SERVER_SCOPE, SHARED_SCOPE};
 use harnx_nats_common::connect::NatsConnection;
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// `HARNX_SERVER_SCOPE` when the worker set one, else the shared scope a standalone deployment
@@ -21,47 +21,115 @@ pub fn scope_from_env() -> ServerScope {
         )
 }
 
-/// Serves HTTP, and a tool server when one is given, until `shutdown` resolves or the tool
-/// server stops. HTTP shuts down gracefully, then the tool server is cancelled and joined, so
-/// tools deregister while NATS is still connected. A tool server failure stops HTTP too and is
-/// returned.
+/// One HTTP listener and the router it serves.
+pub type HttpListener = (tokio::net::TcpListener, axum::Router);
+
+type Unit = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
+
+/// Serves every HTTP listener, and a tool server when one is given, until `shutdown` resolves
+/// or any of them stops. Listeners shut down gracefully together, then the tool server is
+/// cancelled and joined, so tools deregister while NATS is still connected. A listener that
+/// fails or stops on its own stops the others and fails the process, as does a tool server
+/// failure.
 pub async fn serve_with_http<T, F>(
-    listener: tokio::net::TcpListener,
-    router: axum::Router,
+    listeners: Vec<HttpListener>,
     reviews: Option<Arc<ReviewStore>>,
     tool_server: Option<T>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()>
 where
     T: FnOnce(CancellationToken) -> F,
-    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let units = listeners.into_iter().map(http_unit).collect();
+    supervise(units, reviews, tool_server, shutdown).await
+}
+
+type Starter = Box<dyn FnOnce(CancellationToken) -> Unit + Send>;
+
+fn http_unit((listener, router): HttpListener) -> Starter {
+    Box::new(move |stop: CancellationToken| -> Unit {
+        Box::pin(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    })
+}
+
+async fn supervise<T, F>(
+    units: Vec<Starter>,
+    reviews: Option<Arc<ReviewStore>>,
+    tool_server: Option<T>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()>
+where
+    T: FnOnce(CancellationToken) -> F,
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     let stop = CancellationToken::new();
     let tool_server = tool_server.map(|start| {
         let future = start(stop.clone());
-        let stop = stop.clone();
+        // The guard also cancels when the task panics, so the listeners still stop.
+        let guard = stop.clone().drop_guard();
         tokio::spawn(async move {
-            let result = future.await;
-            stop.cancel();
-            result
+            let _guard = guard;
+            future.await
         })
     });
-    let signal = stop.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
+    let watcher = {
+        let stop = stop.clone();
+        tokio::spawn(async move {
             tokio::select! {
-                _ = shutdown => signal.cancel(),
-                _ = signal.cancelled() => {}
+                _ = shutdown => stop.cancel(),
+                _ = stop.cancelled() => {}
             }
+            // Event streams never end on their own; end them so graceful shutdown can finish.
             if let Some(store) = reviews {
                 store.events.stop();
             }
         })
-        .await?;
+    };
+    let mut fronts = tokio::task::JoinSet::new();
+    for unit in units {
+        let stop = stop.clone();
+        fronts.spawn(async move {
+            // Cancels the siblings even when this listener panics.
+            let _guard = stop.clone().drop_guard();
+            let result = unit(stop.clone()).await;
+            match result {
+                Ok(()) if stop.is_cancelled() => Ok(()),
+                Ok(()) => Err(anyhow::anyhow!("review listener stopped unexpectedly")),
+                Err(error) => Err(error.context("review listener failed")),
+            }
+        });
+    }
+    let mut first_error = None;
+    while let Some(joined) = fronts.join_next().await {
+        let result = joined
+            .map_err(|error| anyhow::Error::from(error).context("review listener panicked"))
+            .and_then(|result| result);
+        keep_first(&mut first_error, result);
+    }
     stop.cancel();
-    match tool_server {
-        Some(task) => anyhow::Context::context(task.await?, "reviews tool server failed"),
-        None => Ok(()),
+    let _ = watcher.await;
+    if let Some(task) = tool_server {
+        let result = match task.await {
+            Ok(result) => anyhow::Context::context(result, "reviews tool server failed"),
+            Err(error) => Err(anyhow::Error::from(error).context("reviews tool server panicked")),
+        };
+        keep_first(&mut first_error, result);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Keeps the first failure as the process error and logs any later ones.
+fn keep_first(first: &mut Option<anyhow::Error>, result: anyhow::Result<()>) {
+    match (result, first.is_some()) {
+        (Ok(()), _) => {}
+        (Err(error), false) => *first = Some(error),
+        (Err(error), true) => eprintln!("harnx-review: another unit also failed: {error:#}"),
     }
 }
 
@@ -79,4 +147,173 @@ pub async fn serve(
         harnx_toolset_server::ServeLifecycle::new(shutdown, None),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::net::{TcpListener, TcpStream};
+
+    type NoTools = fn(CancellationToken) -> std::future::Ready<anyhow::Result<()>>;
+
+    async fn listener() -> (HttpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        ((listener, router), addr)
+    }
+
+    async fn closed(addr: SocketAddr) -> bool {
+        TcpStream::connect(addr).await.is_err()
+    }
+
+    fn failing(after: std::time::Duration) -> Starter {
+        Box::new(move |_stop| -> Unit {
+            Box::pin(async move {
+                tokio::time::sleep(after).await;
+                Err(anyhow::anyhow!("listener broke"))
+            })
+        })
+    }
+
+    fn http(listener: HttpListener) -> Starter {
+        http_unit(listener)
+    }
+
+    fn panicking() -> Starter {
+        Box::new(|_stop| -> Unit {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                panic!("listener panicked on purpose")
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_every_listener() {
+        let (first, first_addr) = listener().await;
+        let (second, second_addr) = listener().await;
+        let (signal, wait) = tokio::sync::oneshot::channel::<()>();
+        let served = tokio::spawn(serve_with_http(
+            vec![first, second],
+            None,
+            None::<NoTools>,
+            async move {
+                let _ = wait.await;
+            },
+        ));
+        assert!(!closed(first_addr).await && !closed(second_addr).await);
+        signal.send(()).unwrap();
+        served.await.unwrap().unwrap();
+        assert!(closed(first_addr).await && closed(second_addr).await);
+    }
+
+    #[tokio::test]
+    async fn either_listener_failing_stops_both_and_fails() {
+        for failing_first in [true, false] {
+            let (healthy, addr) = listener().await;
+            let broken = failing(std::time::Duration::from_millis(50));
+            let units = if failing_first {
+                vec![broken, http(healthy)]
+            } else {
+                vec![http(healthy), broken]
+            };
+            let error = supervise(units, None, None::<NoTools>, std::future::pending())
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("listener broke"), "{error:#}");
+            assert!(closed(addr).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_ending_on_its_own_is_a_failure() {
+        let (healthy, addr) = listener().await;
+        let ended: Starter = Box::new(|_stop| -> Unit { Box::pin(async { Ok(()) }) });
+        let error = supervise(
+            vec![http(healthy), ended],
+            None,
+            None::<NoTools>,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("stopped unexpectedly"),
+            "{error:#}"
+        );
+        assert!(closed(addr).await);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_listener_stops_the_others_and_fails() {
+        let (healthy, addr) = listener().await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            supervise(
+                vec![http(healthy), panicking()],
+                None,
+                None::<NoTools>,
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("a panicking listener must not leave its siblings running")
+        .unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error:#}");
+        assert!(closed(addr).await);
+    }
+
+    #[tokio::test]
+    async fn the_first_failure_is_the_one_returned() {
+        let (healthy, addr) = listener().await;
+        // The listener fails first; the tool server fails once it sees the stop signal.
+        let tools = |stop: CancellationToken| async move {
+            stop.cancelled().await;
+            Err(anyhow::anyhow!("tool server broke"))
+        };
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            supervise(
+                vec![http(healthy), failing(std::time::Duration::from_millis(50))],
+                None,
+                Some(tools),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("a failing listener must stop the tool server")
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("listener broke"), "{message}");
+        assert!(!message.contains("tool server broke"), "{message}");
+        assert!(closed(addr).await);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_server_stops_the_listeners_and_fails() {
+        let (healthy, addr) = listener().await;
+        let tools = |_stop: CancellationToken| async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            panic!("tool server panicked on purpose")
+        };
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            supervise(
+                vec![http(healthy)],
+                None,
+                Some(tools),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("a panicking tool server must stop the listeners")
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("tool server panicked"),
+            "{error:#}"
+        );
+        assert!(closed(addr).await);
+    }
 }

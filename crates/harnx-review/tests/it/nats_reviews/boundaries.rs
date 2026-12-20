@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{machine_headers, ReviewFixture};
+use super::fixture::ReviewFixture;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 
 #[tokio::test]
-async fn browser_origin_csrf_and_machine_scope_boundaries_apply_to_all_review_routes() {
+async fn browser_origin_csrf_and_size_boundaries_apply_to_review_routes() {
     let f = ReviewFixture::new().await;
     let comparison = f.compare(&f.a, &f.alice).await;
     let generation = &comparison["review"]["review"]["generation"];
@@ -16,44 +16,10 @@ async fn browser_origin_csrf_and_machine_scope_boundaries_apply_to_all_review_ro
             Method::POST,
             &f.endpoint("/submit"),
             f.alice.read(),
-            Some(submit.clone()),
-        )
-        .await;
-    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
-    let machine_submit = f
-        .request(
-            &f.a,
-            Method::POST,
-            &f.endpoint("/submit"),
-            machine_headers(),
             Some(submit),
         )
         .await;
-    assert_eq!(machine_submit.status(), StatusCode::FORBIDDEN);
-    let machine_raw = f
-        .request(
-            &f.b,
-            Method::GET,
-            "/review/api/compare?owner=owner&repo=repo&head=main",
-            machine_headers(),
-            None,
-        )
-        .await;
-    assert_eq!(machine_raw.status(), StatusCode::UNAUTHORIZED);
-    let cookie_poll = f
-        .request(&f.b, Method::GET, &f.machine_path(), f.alice_b.read(), None)
-        .await;
-    assert_eq!(cookie_poll.status(), StatusCode::UNAUTHORIZED);
-    let cross_repo = f
-        .request(
-            &f.b,
-            Method::GET,
-            &f.machine_path().replace("/42/", "/43/"),
-            machine_headers(),
-            None,
-        )
-        .await;
-    assert_eq!(cross_repo.status(), StatusCode::FORBIDDEN);
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
     let oversized = f.request(&f.a,Method::POST,&f.endpoint("/comments"),f.alice.write(),Some(json!({"generation":generation,"body":"x".repeat(16*1024+1),"locator":{"snapshot":comparison["snapshot"],"file":comparison["files"][0]},"lines":null}))).await;
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
@@ -100,7 +66,7 @@ async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and
         "changed\n"
     );
     assert_eq!(
-        f.machine().await["comments"][0]["anchor"]["quote"]["text"],
+        f.feedback().await["comments"][0]["anchor"]["quote"]["text"],
         "changed\n"
     );
     for replica in [&f.a, &f.b] {
@@ -125,7 +91,7 @@ async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and
         edited["review"]["comments"][0]["anchor"],
         retained["review"]["comments"][0]["anchor"]
     );
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
     f.auth.state.user_denied.store(true, Ordering::SeqCst);
     let denied = f
         .request(&f.a, Method::GET, &f.path(), f.alice.read(), None)
@@ -134,7 +100,7 @@ async fn cold_replica_derives_exact_quotes_retained_reads_survive_force_push_and
 }
 
 #[tokio::test]
-async fn oversized_machine_output_is_paged_and_review_quota_rejection_is_atomic() {
+async fn oversized_agent_feedback_is_paged_and_review_quota_rejection_is_atomic() {
     let f = ReviewFixture::new().await;
     let comparison = f.compare(&f.a, &f.alice).await;
     let mut saved = comparison["review"].clone();
@@ -145,17 +111,10 @@ async fn oversized_machine_output_is_paged_and_review_quota_rejection_is_atomic(
     }
     let selected = super::fixture::selection(saved["review"]["comments"].as_array().unwrap());
     f.submit(&f.a, &f.alice, &saved, selected).await;
-    let response = f
-        .request(
-            &f.b,
-            Method::GET,
-            &format!("{}?byte_offset=0", f.machine_path()),
-            machine_headers(),
-            None,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let value: serde_json::Value = response.json().await.unwrap();
+    let value = f
+        .agent_call("feedback", json!({"byte_offset": 0}))
+        .await
+        .unwrap();
     assert_eq!(value["format"], "submitted_review_json");
     assert_eq!(value["ready"], true);
     assert!(value["next_byte_offset"].as_u64().is_some());

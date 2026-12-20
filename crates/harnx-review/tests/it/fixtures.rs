@@ -28,6 +28,24 @@ use serde_json::json;
 use tokio::{io::AsyncWriteExt, process::Command};
 use url::Url;
 
+/// Browser gate that refuses every request, for router tests that need no signed-in user.
+pub struct DenyFixture;
+#[async_trait::async_trait]
+impl harnx_review::http::AccessControl for DenyFixture {
+    async fn browser_access(
+        &self,
+        _: Option<&harnx_review::auth::VerifiedBrowser>,
+        _: &RepoName,
+        _: Option<&str>,
+    ) -> harnx_review::error::Result<harnx_review::http::BrowserAccess> {
+        Err(harnx_review::error::Error::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+            "GitHub browser authentication required",
+        ))
+    }
+}
+
 pub const TOKEN: &str = "fixture-backend-secret-do-not-log";
 pub const ROTATED_PAT: &str = "fixture-rotated-pat";
 

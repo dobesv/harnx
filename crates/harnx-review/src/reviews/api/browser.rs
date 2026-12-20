@@ -2,7 +2,7 @@
 
 use super::{ReviewRoute, ReviewState};
 use crate::{
-    auth::RepoAccess,
+    auth::{RepoAccess, VerifiedBrowser},
     error::{Error, Result},
     http::bounded_json,
     reviews::idempotency::{self, Idempotency},
@@ -22,9 +22,9 @@ use axum::{
 pub(super) async fn read(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
 ) -> Result<Response> {
-    crate::reviews::api::browser_gate(&api, &headers, &route, false).await?;
+    crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     let review = api.store.read(&route.target).await?.ok_or_else(|| {
         Error::new(
             StatusCode::NOT_FOUND,
@@ -37,6 +37,7 @@ pub(super) async fn read(
 pub(super) async fn create(
     State(api): State<ReviewState>,
     route: ReviewRoute,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
     Json(request): Json<CreateComment>,
 ) -> Result<Response> {
@@ -46,7 +47,7 @@ pub(super) async fn create(
     }
     super::super::validation::body_text(&request.body)?;
     let key = idempotency::header(&headers)?;
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     let idempotency = key
         .map(|key| {
             Idempotency::create(
@@ -115,10 +116,10 @@ async fn comment_anchor(
 pub(super) async fn edit(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<EditComment>,
 ) -> Result<Response> {
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     api.respond(
         api.store
             .edit_comment(&route.target, &grant.actor, route.comment()?, &request)
@@ -128,10 +129,10 @@ pub(super) async fn edit(
 pub(super) async fn delete(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<DeleteComment>,
 ) -> Result<Response> {
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     api.respond(
         api.store
             .delete_comment(&route.target, &grant.actor, route.comment()?, &request)
@@ -141,10 +142,10 @@ pub(super) async fn delete(
 pub(super) async fn submit(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<SubmitReview>,
 ) -> Result<Response> {
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     api.respond(
         api.store
             .submit(&route.target, &grant.actor, &request)
@@ -154,11 +155,12 @@ pub(super) async fn submit(
 pub(super) async fn reply(
     State(api): State<ReviewState>,
     route: ReviewRoute,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
     Json(request): Json<AddReply>,
 ) -> Result<Response> {
     let key = idempotency::header(&headers)?;
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     let actor = (&grant.actor).into();
     let comment = route.comment()?;
     let idempotency = key
@@ -179,10 +181,10 @@ pub(super) async fn reply(
 pub(super) async fn complete(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
-    crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     api.respond(
         api.store
             .complete(&route.target, route.comment()?, &request)
@@ -192,9 +194,9 @@ pub(super) async fn complete(
 pub(super) async fn viewed(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
 ) -> Result<Response> {
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, false).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     bounded_json(
         &api.store
             .read_viewed(
@@ -208,10 +210,10 @@ pub(super) async fn viewed(
 pub(super) async fn put_viewed(
     State(api): State<ReviewState>,
     route: ReviewRoute,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<PutViewed>,
 ) -> Result<Response> {
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, true).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     bounded_json(
         &api.store
             .put_viewed(&route.target, grant.actor.github_user_id, &request)

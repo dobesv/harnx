@@ -64,7 +64,7 @@ impl Harness {
             nats: client.clone(),
             replicas: 1,
             retention: RETENTION,
-            local: Some(Arc::clone(&local.runtime.access)),
+            access: local.runtime.access.clone(),
             session_cluster: session_cluster.map(str::to_owned),
             plans: Some(local.runtime.plans.clone()),
         };
@@ -416,7 +416,7 @@ async fn missing_token_reports_the_configuration_error() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let missing = Some(f.git.root.path().join("absent-token"));
     let local = Local::start(&f, instances(&f), missing).await;
-    local.runtime.access.settled().await;
+    local.access().settled().await;
     let h = Harness::with_local(&f, local, None).await;
     h.lease(KEY, "local-1").await;
     let error = message(h.link(KEY).await);
@@ -542,15 +542,18 @@ fn list_tools_reads_the_flags_config_check_passes() {
     use harnx_review::tools::{render_listing, requested_listing};
     use harnx_toolset::listing::ListingFormat;
     let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
-    assert!(requested_listing(&args(&["harnx-review", "--local-mode"]))
-        .unwrap()
-        .is_none());
+    assert!(
+        requested_listing(&args(&["harnx-review", "--cache-root", "/x"]))
+            .unwrap()
+            .is_none()
+    );
     let format = requested_listing(&args(&[
         "harnx-review",
         "--list-tools",
         "--format",
         "json",
-        "--local-mode",
+        "--auth-config",
+        "auth.json",
         "--addr",
         "127.0.0.1:0",
     ]))
@@ -691,8 +694,7 @@ async fn a_tool_server_failure_stops_http_and_is_returned() {
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         tools::serve_with_http(
-            listener,
-            ok_router(),
+            vec![(listener, ok_router())],
             None,
             Some(failing),
             std::future::pending(),
@@ -719,8 +721,7 @@ async fn shutdown_stops_http_then_joins_the_tool_server() {
         Ok(())
     };
     let server = tokio::spawn(tools::serve_with_http(
-        listener,
-        ok_router(),
+        vec![(listener, ok_router())],
         None,
         Some(tool_server),
         async {

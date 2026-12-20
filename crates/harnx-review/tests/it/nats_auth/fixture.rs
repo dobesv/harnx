@@ -13,19 +13,22 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use harnx_credentials::Keyring;
 use harnx_review::{
+    access::AccessMode,
     auth::{
         config::{AuthConfig, AuthPolicy, OAuthEndpoints, OAuthProvider},
-        machine::{MachineGrant, MachineScope},
-        Auth, AuthOptions,
+        Auth, AuthOptions, BrowserGrant,
     },
+    error::Result as ReviewResult,
     github::{Backend, Endpoints, Github},
     http::{self, AppState},
+    listener::Bounds,
+    model::RepoName,
     Service,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -37,7 +40,91 @@ use url::Url;
 pub mod failure;
 pub mod recording;
 
-pub const MACHINE_KEY: &str = "test-machine-key-with-at-least-32-random-bytes";
+/// Header-driven repository checks: verify the browser from `headers`, then authorize the repo.
+#[async_trait::async_trait]
+pub trait AuthExt {
+    async fn browser_repository_actor(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant>;
+    async fn browser_mutation_actor(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant>;
+    async fn browser_repository_id(
+        &self,
+        headers: &HeaderMap,
+        repo_id: u64,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant>;
+    async fn browser_mutation_id(
+        &self,
+        headers: &HeaderMap,
+        repo_id: u64,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant>;
+    async fn browser_repository(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        reference: Option<&str>,
+    ) -> ReviewResult<u64> {
+        Ok(self
+            .browser_repository_actor(headers, repo, reference)
+            .await?
+            .repository
+            .id)
+    }
+}
+#[async_trait::async_trait]
+impl AuthExt for Auth {
+    async fn browser_repository_actor(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant> {
+        let browser = self.verify(headers, false).await?;
+        self.repository(&browser, repo, reference).await
+    }
+    async fn browser_mutation_actor(
+        &self,
+        headers: &HeaderMap,
+        repo: &RepoName,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant> {
+        let browser = self.verify(headers, true).await?;
+        self.repository(&browser, repo, reference).await
+    }
+    async fn browser_repository_id(
+        &self,
+        headers: &HeaderMap,
+        repo_id: u64,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant> {
+        let browser = self.verify(headers, false).await?;
+        self.repository_id(&browser, repo_id, reference).await
+    }
+    async fn browser_mutation_id(
+        &self,
+        headers: &HeaderMap,
+        repo_id: u64,
+        reference: Option<&str>,
+    ) -> ReviewResult<BrowserGrant> {
+        let browser = self.verify(headers, true).await?;
+        self.repository_id(&browser, repo_id, reference).await
+    }
+}
+
+/// The production OAuth stack around `app`: browser authentication inside the outer bounds.
+pub fn protect(auth: Arc<Auth>, prefix: &str, app: Router) -> Router {
+    Bounds::default().wrap(AccessMode::OAuth(auth).protect(prefix, app))
+}
+
 pub const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
 pub const REFRESH_TOKEN: &str = "rotating-refresh-secret-marker";
 pub const ACCESS_TOKEN: &str = "user-access-secret-marker";
@@ -134,19 +221,29 @@ impl AuthFixture {
     pub fn nats_url(&self) -> String {
         self._broker.url().to_owned()
     }
+    /// Writes [`Self::config`] as an `--auth-config` file under the fixture root.
+    #[cfg(unix)]
+    pub async fn write_auth_config(&self) -> std::path::PathBuf {
+        let config = self.config();
+        let path = self.git.root.path().join("auth.json");
+        tokio::fs::write(
+            &path,
+            json!({
+                "keyring_file": config.keyring_file, "provider": "oauth-app",
+                "client_id": config.client_id, "client_secret_file": config.client_secret_file
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        path
+    }
     pub fn config(&self) -> AuthConfig {
         AuthConfig {
             keyring_file: self.git.root.path().join("keyring"),
             client_secret_file: self.git.root.path().join("oauth-secret"),
             provider: self.provider,
             client_id: "test-client-id".into(),
-            machines: vec![MachineGrant {
-                principal: "review-bot".into(),
-                token_sha256: hash(MACHINE_KEY),
-                repo_ids: BTreeSet::from([42]),
-                scopes: BTreeSet::from([MachineScope::Read, MachineScope::Reply]),
-                expires_at: Utc::now() + chrono::Duration::hours(1),
-            }],
         }
     }
     pub async fn github(&self) -> Arc<Github> {
@@ -190,8 +287,14 @@ impl AuthFixture {
     pub async fn app(&self, replica: &str, auth: Arc<Auth>) -> Router {
         let mut config = self.git.config(replica);
         config.public_base = self.base.clone();
+        let prefix = config.prefix().to_owned();
         let service = Service::new(config, self.github().await).await.unwrap();
-        auth.protect(http::router(AppState::new(service, auth.clone())))
+        let access = AccessMode::OAuth(auth.clone());
+        protect(
+            auth,
+            &prefix,
+            http::router(AppState::new(service, Arc::new(access))),
+        )
     }
     pub async fn signed_in_app(&self, replica: &str, auth: Arc<Auth>) -> (Router, String, String) {
         let app = self.app(replica, auth).await;

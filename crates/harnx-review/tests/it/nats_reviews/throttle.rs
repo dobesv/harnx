@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{machine_headers, selection, submit_body, ReviewFixture};
+use super::fixture::{selection, submit_body, ReviewFixture};
 use crate::nats_auth::fixture::failure::Failure;
 use axum::http::{header, Method, StatusCode};
 use harnx_review::reviews::ReviewPolicy;
@@ -29,21 +29,17 @@ async fn throttled_background_reads_and_writes_never_expose_warm_content_or_repl
         assert_protected_reads(&f, &generation).await;
         assert_protected_writes(&f, &comparison, &saved, &generation).await;
         if service {
-            assert_limited(
-                f.request(
-                    &f.b,
-                    Method::GET,
-                    &f.machine_path(),
-                    machine_headers(),
-                    None,
-                )
-                .await,
-                89,
-            )
-            .await;
+            // A throttled backend credential refuses the agent too, without stale content.
+            let refused = f
+                .agent()
+                .await
+                .feedback(42, &f.auth.git.feature, json!({}))
+                .await
+                .unwrap_err();
+            assert!(refused.starts_with("github_rate_limited"), "{refused}");
         } else {
-            // Browser-user throttling cannot substitute the backend credential or affect a machine principal.
-            assert_eq!(f.machine().await["ready"], false);
+            // Browser-user throttling cannot substitute the backend credential or affect an agent.
+            assert_eq!(f.feedback().await["ready"], false);
         }
         *f.auth.state.failure.current.lock().unwrap() = None;
         assert_eq!(
@@ -51,7 +47,7 @@ async fn throttled_background_reads_and_writes_never_expose_warm_content_or_repl
             saved,
             "a rejected write changed durable state"
         );
-        assert_eq!(f.machine().await["ready"], false);
+        assert_eq!(f.feedback().await["ready"], false);
     }
     assert_explicit_submit_and_true_denial(&f, &saved).await;
 }
@@ -137,7 +133,7 @@ async fn assert_explicit_submit_and_true_denial(f: &ReviewFixture, saved: &Value
         )
         .await;
     assert_eq!(
-        f.machine().await["comments"],
+        f.feedback().await["comments"],
         submitted["review"]["comments"],
         "explicit retry failed"
     );

@@ -528,7 +528,7 @@ async fn worker_renders_package_tools_on_first_turn() -> Result<()> {
     std::fs::create_dir_all(package.join("tool_servers"))?;
     std::fs::write(
         package.join("tool_servers/reviews.yaml"),
-        "command: harnx-review\nargs: [--local-mode, --addr, '127.0.0.1:0']\n",
+        "command: harnx-review\n",
     )?;
     std::fs::write(package.join("agents/shared/intro.md"), "Review fixture")?;
     let agents = [
@@ -561,7 +561,7 @@ variables:
         EnvVarGuard::set_os("HARNX_NATS_TOKEN", "unused".into()),
         // Keep the review server's clone cache inside the test's temp dir.
         EnvVarGuard::set_path(
-            "HARNX_REVIEW_LOCAL_CACHE_BASE",
+            "HARNX_REVIEW_CACHE_ROOT",
             &env._root.path().join("review-cache"),
         ),
     ];

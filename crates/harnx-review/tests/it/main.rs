@@ -17,7 +17,10 @@ mod local_mode;
 mod permissive_paths;
 mod preparing;
 mod request_budget;
+#[path = "../support/review_agent.rs"]
+mod review_agent;
 mod review_proof;
+mod security_headers;
 mod service;
 #[cfg(unix)]
 mod shared_cache;

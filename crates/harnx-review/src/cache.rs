@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The clone cache. One root may be shared by every local-mode process of an OS user on a
-//! host; hosted mode owns its root alone. See `locks.rs` for the cross-process protocol and
+//! The clone cache. One root may be shared by every harnx-review process of an OS user on a
+//! host, in either mode. See `locks.rs` for the cross-process protocol and
 //! `writer.rs` for the writer side (`WriteLease`).
 
 use std::sync::atomic::AtomicU64;
@@ -53,8 +53,6 @@ struct Entry {
     last_fetch: AtomicU64,
 }
 
-pub use privacy::Ownership;
-
 pub struct Cache {
     config: ServiceConfig,
     github: Arc<Github>,
@@ -64,8 +62,6 @@ pub struct Cache {
     jobs: jobs::Jobs,
     /// Writer jobs are spawned tasks that own an `Arc` of the cache.
     me: std::sync::Weak<Cache>,
-    // OS lock releases on crashes. Exclusive in hosted mode, shared by local processes.
-    _ownership: std::fs::File,
 }
 
 /// Access to one repository for the length of a request.
@@ -95,28 +91,17 @@ pub enum RepoState {
 }
 
 impl Cache {
-    /// Hosted mode: the root belongs to this process alone.
-    pub async fn new(
-        config: ServiceConfig,
-        github: Arc<Github>,
-        git: Arc<Git>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::open(config, github, git, Ownership::Exclusive).await
-    }
-
     pub async fn open(
         mut config: ServiceConfig,
         github: Arc<Github>,
         git: Arc<Git>,
-        ownership: Ownership,
     ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
         let root = config.cache_root.clone();
-        let (root, ownership, locks) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (root, locks) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let root = privacy::prepare_root(&root)?;
-            let ownership = privacy::lock_root(&root, ownership)?;
             let locks = locks::Locks::new(&root)?;
-            Ok((root, ownership, locks))
+            Ok((root, locks))
         })
         .await??;
         config.cache_root = root;
@@ -129,7 +114,6 @@ impl Cache {
             locks,
             jobs,
             me: me.clone(),
-            _ownership: ownership,
         });
         cache.sweep().await?;
         Ok(cache)

@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{body, call, cookie, headers, mutation_headers, AuthFixture, MACHINE_KEY};
+use super::fixture::{body, call, cookie, headers, mutation_headers, AuthExt, AuthFixture};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use chrono::Utc;
-use harnx_review::{
-    auth::{
-        config::{AuthConfig, AuthPolicy, OAuthEndpoints, OAuthProvider},
-        machine::MachineScope,
-        Auth, AuthOptions,
-    },
-    http::AccessControl,
+use harnx_review::auth::{
+    config::{AuthConfig, AuthPolicy, OAuthEndpoints, OAuthProvider},
+    Auth, AuthOptions,
 };
 use serde_json::json;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -284,54 +280,6 @@ async fn revocation_and_nats_outage_do_not_reuse_previously_valid_authorization(
 }
 
 #[tokio::test]
-async fn machine_expiry_scope_config_and_immutable_name_reuse_are_denied() {
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let mut config = f.config();
-    config.machines[0].expires_at = Utc::now() - chrono::Duration::seconds(1);
-    let auth = Auth::open(
-        config,
-        &f.js,
-        f.github().await,
-        f.base.clone(),
-        AuthOptions::default(),
-    )
-    .await
-    .unwrap();
-    let mut h = HeaderMap::new();
-    h.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {MACHINE_KEY}").parse().unwrap(),
-    );
-    assert_eq!(
-        auth.machine_repository(&h, &f.git.repo(), 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::FORBIDDEN
-    );
-    let auth = f.auth().await;
-    f.state.repo_id.store(43, Ordering::SeqCst);
-    assert_eq!(
-        auth.machine_repository(&h, &f.git.repo(), 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
-            .status,
-        StatusCode::FORBIDDEN
-    );
-    let mut config = f.config();
-    config.machines[0].token_sha256 = MACHINE_KEY.into();
-    assert!(config.validate().is_err());
-    let mut config = f.config();
-    config.machines[0].repo_ids.clear();
-    assert!(config.validate().is_err());
-    let mut config = f.config();
-    config.machines[0].scopes.clear();
-    assert!(config.validate().is_err());
-    assert!(serde_json::from_value::<MachineScope>(json!("reviews:submit")).is_err());
-    assert!(serde_json::from_value::<MachineScope>(json!("reviews:edit")).is_err());
-}
-
-#[tokio::test]
 async fn startup_policy_mismatch_missing_secrets_and_invalid_config_fail() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let path = f.git.root.path().join("auth-config.json");
@@ -423,31 +371,12 @@ async fn immutable_id_gates_survive_rename_transfer_and_old_name_reuse() {
             .id,
         42
     );
-    let mut machine = HeaderMap::new();
-    machine.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {MACHINE_KEY}").parse().unwrap(),
-    );
-    let (actor, repo) = auth
-        .machine_repository_id(&machine, 42, None, MachineScope::Read)
-        .await
-        .unwrap();
-    assert_eq!(actor.principal, "review-bot");
-    assert_eq!(repo.id, 42);
     f.state.user_denied.store(true, Ordering::SeqCst);
     assert_eq!(
         auth.browser_repository_id(&h, 42, None)
             .await
             .err()
             .unwrap()
-            .status,
-        StatusCode::FORBIDDEN
-    );
-    f.state.service_denied.store(true, Ordering::SeqCst);
-    assert_eq!(
-        auth.machine_repository_id(&machine, 42, None, MachineScope::Read)
-            .await
-            .unwrap_err()
             .status,
         StatusCode::FORBIDDEN
     );

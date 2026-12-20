@@ -419,9 +419,7 @@ async fn oversized_pin_backoff_does_not_block_rebuilding_current_heads() {
     let mut config = bounded_config(&f);
     config.limits.failure_backoff = Duration::from_secs(600);
     let root = config.cache_root.clone();
-    let service = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
+    let service = Service::new(config.clone(), f.github()).await.unwrap();
     let old = service.compare(request(&f), 42).await.unwrap();
     let oid = push_growth(&f).await;
     git(&f.remote, &["update-ref", "refs/tags/historical", &oid]).await;
@@ -439,7 +437,7 @@ async fn oversized_pin_backoff_does_not_block_rebuilding_current_heads() {
     assert_eq!(error.message, "repository disk limit exceeded");
     assert!(!root.join("42").exists());
     assert!(!root.join(".failures/42.json").exists());
-    let peer = Service::new_shared(config, f.github()).await.unwrap();
+    let peer = Service::new(config, f.github()).await.unwrap();
     assert_eq!(
         peer.compare(request(&f), 42)
             .await
@@ -478,9 +476,7 @@ async fn full_cache_reader_contention_retries_without_failure_backoff() {
     config.limits.max_repositories = 1;
     config.limits.failure_backoff = Duration::from_secs(600);
     let root = config.cache_root.clone();
-    let owner = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
+    let owner = Service::new(config.clone(), f.github()).await.unwrap();
     let old = owner.compare(request(&f), 42).await.unwrap();
     let reader = owner
         .cache
@@ -488,10 +484,8 @@ async fn full_cache_reader_contention_retries_without_failure_backoff() {
         .await
         .unwrap();
     f.state.id.store(43, SeqCst);
-    let contender = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
-    let peer = Service::new_shared(config, f.github()).await.unwrap();
+    let contender = Service::new(config.clone(), f.github()).await.unwrap();
+    let peer = Service::new(config, f.github()).await.unwrap();
     for service in [&contender, &peer] {
         let error = service.compare(request(&f), 43).await.unwrap_err();
         assert_eq!(error.code, "preparing", "{error:?}");
@@ -508,7 +502,7 @@ async fn full_cache_reader_contention_retries_without_failure_backoff() {
 #[tokio::test]
 async fn cold_clone_metadata_must_fit_before_publication() {
     let f = Fixture::new().await;
-    let reference = Service::new_shared(f.config("metadata-reference"), f.github())
+    let reference = Service::new(f.config("metadata-reference"), f.github())
         .await
         .unwrap();
     reference.compare(request(&f), 42).await.unwrap();
@@ -516,7 +510,7 @@ async fn cold_clone_metadata_must_fit_before_publication() {
     let mut config = f.config("metadata-rejected");
     config.limits.max_repo_bytes = complete - 1;
     let root = config.cache_root.clone();
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     let error = service.compare(request(&f), 42).await.unwrap_err();
     assert_eq!(error.message, "repository disk limit exceeded");
     assert!(
@@ -540,7 +534,7 @@ async fn warm_refresh_metadata_must_fit_before_publication() {
     std::fs::write(&binding, serde_json::to_vec(&value).unwrap()).unwrap();
     let mut config = config;
     config.limits.max_repo_bytes = root_bytes(&live).await;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     git(
         &f.remote,
         &["update-ref", "refs/heads/metadata-only", &f.feature],
@@ -595,7 +589,7 @@ async fn warm_pin_metadata_must_fit_before_publication() {
         .unwrap());
     let mut config = config;
     config.limits.max_repo_bytes = root_bytes(&live).await;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     let reader = service
         .cache
         .acquire(&old.snapshot.repo, Source::Github)
@@ -648,9 +642,7 @@ async fn wait_for_condemnation(live: &Path) {
 async fn metadata_only_pin_fits_without_evicting_busy_peer() {
     let f = Fixture::new().await;
     let config = f.config("pin-delta");
-    let reference = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
+    let reference = Service::new(config.clone(), f.github()).await.unwrap();
     let old = reference.compare(request(&f), 42).await.unwrap();
     f.state.id.store(43, SeqCst);
     let peer_repo = reference
@@ -667,7 +659,7 @@ async fn metadata_only_pin_fits_without_evicting_busy_peer() {
     let mut config = config;
     config.limits.max_cache_bytes = current + peer_bytes + 41;
     config.limits.max_repo_bytes = config.limits.max_cache_bytes;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     let reader = service
         .cache
         .acquire(&peer_repo, Source::Github)
@@ -709,9 +701,7 @@ async fn populate_shared(
     f: &Fixture,
     config: &ServiceConfig,
 ) -> (std::sync::Arc<Service>, harnx_review::model::Comparison) {
-    let service = Service::new_shared(config.clone(), f.github())
-        .await
-        .unwrap();
+    let service = Service::new(config.clone(), f.github()).await.unwrap();
     let comparison = service.compare(request(f), 42).await.unwrap();
     (service, comparison)
 }
@@ -737,7 +727,7 @@ async fn warm_reflog_growth_must_fit_before_publication() {
     // Four existing refs can each acquire a 41-byte loose replacement. The log's
     // append is the only remaining growth that can push publication over this cap.
     config.limits.max_repo_bytes = before + 4 * 41;
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     let reader = service
         .cache
         .acquire(&old.snapshot.repo, Source::Github)

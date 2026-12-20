@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{machine_headers, selection, ReviewFixture};
+use super::fixture::{selection, ReviewFixture};
 use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{json, Value};
 
@@ -135,7 +135,7 @@ async fn keyed_create_repeat_does_not_clear_readiness_set_after_the_original() {
         )
         .await;
     assert_eq!(repeat, ready);
-    assert_eq!(f.machine().await["ready"], true);
+    assert_eq!(f.feedback().await["ready"], true);
 }
 
 #[tokio::test]
@@ -228,112 +228,6 @@ async fn keyed_reply_repeats_return_the_original_reply_even_with_a_stale_version
         )
         .await;
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
-}
-
-#[tokio::test]
-async fn keyed_machine_reply_repeats_post_once_and_do_not_collide_with_browser_keys() {
-    let f = ReviewFixture::new().await;
-    let (saved, id, generation) = f.saved_thread("submitted thread").await;
-    f.submit(&f.a, &f.alice, &saved, selection(comments(&saved)))
-        .await;
-    let path = format!("{}/comments/{id}/replies", f.machine_path());
-    let body = |version: u64| json!({"generation": generation, "version": version, "body": "bot"});
-    for version in [1, 1, 2] {
-        let result = f
-            .json(
-                &f.b,
-                Method::POST,
-                &path,
-                keyed(machine_headers(), "bot-1"),
-                Some(body(version)),
-            )
-            .await;
-        assert_eq!(result, json!({"ok": true}));
-    }
-    let browser = f
-        .json(
-            &f.a,
-            Method::POST,
-            &f.reply_path(&id),
-            keyed(f.alice.write(), "bot-1"),
-            Some(body(2)),
-        )
-        .await;
-    let replies = comments(&browser)[0]["replies"].as_array().unwrap();
-    assert_eq!(replies.len(), 2);
-    assert_eq!(replies[0]["author"]["kind"], "machine");
-    assert_eq!(replies[1]["author"]["kind"], "github");
-
-    let mismatch = f
-        .request(
-            &f.b,
-            Method::POST,
-            &path,
-            keyed(machine_headers(), "bot-1"),
-            Some(json!({"generation": generation, "version": 3, "body": "other"})),
-        )
-        .await;
-    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
-}
-
-#[tokio::test]
-async fn keyed_machine_reply_replay_succeeds_after_the_comment_is_unsubmitted() {
-    let f = ReviewFixture::new().await;
-    let (comparison, generation) = f.opened().await;
-    let saved = f
-        .comment(&f.a, &f.alice, &comparison, "submitted thread")
-        .await;
-    let id = comments(&saved)[0]["id"].as_str().unwrap().to_owned();
-    f.submit(&f.a, &f.alice, &saved, selection(comments(&saved)))
-        .await;
-    let path = format!("{}/comments/{id}/replies", f.machine_path());
-    let body = json!({"generation": generation, "version": 1, "body": "bot"});
-    let first = f
-        .json(
-            &f.b,
-            Method::POST,
-            &path,
-            keyed(machine_headers(), "bot-1"),
-            Some(body.clone()),
-        )
-        .await;
-    assert_eq!(first, json!({"ok": true}));
-
-    // A new comment clears alice's readiness, so the thread is no longer submitted.
-    f.comment(&f.a, &f.alice, &comparison, "new draft").await;
-    assert_eq!(f.machine().await["ready"], false);
-
-    // The committed reply still answers its retry with success, without posting again.
-    let replay = f
-        .json(
-            &f.a,
-            Method::POST,
-            &path,
-            keyed(machine_headers(), "bot-1"),
-            Some(body.clone()),
-        )
-        .await;
-    assert_eq!(replay, json!({"ok": true}));
-    let review = f.read(&f.a, &f.alice).await;
-    let thread = comments(&review)
-        .iter()
-        .find(|c| c["id"] == id.as_str())
-        .unwrap();
-    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
-
-    // A new reply still needs a submitted comment.
-    let fresh = f
-        .request(
-            &f.a,
-            Method::POST,
-            &path,
-            keyed(machine_headers(), "bot-2"),
-            Some(json!({"generation": generation, "version": 2, "body": "bot"})),
-        )
-        .await;
-    assert_eq!(fresh.status(), StatusCode::NOT_FOUND);
-    let error: Value = fresh.json().await.unwrap();
-    assert_eq!(error["error"], "comment_not_submitted");
 }
 
 #[tokio::test]

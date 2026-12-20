@@ -238,10 +238,11 @@ Tests inherit `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars from the test runn
 
 Never reserve a port by binding `TcpListener::bind("127.0.0.1:0")`, dropping the
 listener, and passing that port to a child process: another parallel test can
-claim the port in the gap. Pass `--addr 127.0.0.1:0` (or equivalent) so the
-child binds its own port, and parse the bound address from its stderr listening
-line when the test needs to connect (`listening_base` and
-`hosted_listening_base` in `crates/harnx-review/tests/it/local_mode/process.rs`).
+claim the port in the gap. Let the child bind its own port (harnx-review local
+mode always does; OAuth-mode tests pass `--addr 127.0.0.1:0` with
+`--auth-config`), and parse the bound address from its stderr listening line when
+the test needs to connect (`listening_base` and `hosted_listening_base` in
+`crates/harnx-review/tests/it/local_mode/process.rs`).
 
 ### NATS/GC tests: CI coverage and isolation
 
@@ -348,8 +349,8 @@ a test broker configured in `nats_servers/local.yaml` (such as `TestEnv` in
   alone fails `resolve_local_nats_server_config`). When a test launches another
   workspace binary such as `harnx-review`, ensure it is built via
   `workspace_binary` (`crates/harnx-runtime/tests/it/common/mod.rs`) and point
-  any local cache env (e.g. `HARNX_REVIEW_LOCAL_CACHE_BASE`) into the test temp
-  dir.
+  its cache root (`HARNX_REVIEW_CACHE_ROOT`) into the test temp dir; without it
+  the process uses the shared `<user cache dir>/harnx-review`.
 - **Rebuild spawned tool-server and sibling binaries explicitly.** `nextest`
   builds only the crates it tests, and `workspace_binary` looks in
   `target/debug` next to the test executable and runs `cargo build -p <pkg>`

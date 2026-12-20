@@ -5,6 +5,7 @@
 
 use super::{linked, plan_page_url, PlanReviewState, SameOriginFraming, PLAN_ATTACHMENT_BYTES};
 use crate::{
+    auth::VerifiedBrowser,
     error::{Error, Result},
     plan_source::{AttachmentBytes, PlanContent, PlanSource, PlanSourceError},
     reviews::model::ReviewVersion,
@@ -176,6 +177,7 @@ fn stale_comments<'a>(
 }
 
 pub(super) async fn read(
+    _browser: VerifiedBrowser,
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
 ) -> Result<Response> {
@@ -215,6 +217,7 @@ pub(super) struct AttachmentQuery {
 }
 
 pub(super) async fn attachment(
+    _browser: VerifiedBrowser,
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
     Query(query): Query<AttachmentQuery>,

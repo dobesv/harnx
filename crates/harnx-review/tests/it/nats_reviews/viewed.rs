@@ -51,7 +51,7 @@ async fn concurrent_same_user_viewed_version_fences_loser_other_user_is_independ
         .await;
     assert_eq!(updated["viewed"]["files"].as_object().unwrap().len(), 1);
     assert_ne!(updated["viewed"]["files"], a["viewed"]["files"]);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -110,5 +110,5 @@ async fn viewed_quota_rejection_is_atomic_and_clear_entries_recovers_capacity() 
         removed["viewed"]["files"].as_object().unwrap().len(),
         count - 1
     );
-    assert_eq!(f.machine().await["review_exists"], true);
+    assert_eq!(f.feedback().await["review_exists"], true);
 }

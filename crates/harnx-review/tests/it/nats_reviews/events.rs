@@ -93,7 +93,7 @@ async fn watched_same_user_viewed_key_independent_users_and_cross_replica_final_
         )
         .await;
     assert_eq!(
-        f.machine().await["comments"],
+        f.feedback().await["comments"],
         submitted["review"]["comments"]
     );
     let mut reset = viewed_file;
@@ -153,7 +153,7 @@ async fn periodic_authoritative_reconciliation_invalidates_without_writes() {
     .unwrap();
     let final_review: Value = f.read(&f.a, &f.alice).await;
     assert_eq!(final_review["revision"], comparison["review"]["revision"]);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn watch_error_reopens_before_resync_and_connection_reconnect_keeps_final_
     event(&mut stream).await;
     assert_eq!(f.read(&f.b, &f.alice_b).await, submitted);
     assert_eq!(
-        f.machine().await["comments"],
+        f.feedback().await["comments"],
         submitted["review"]["comments"]
     );
     drop(stream);
@@ -271,7 +271,7 @@ async fn bounded_notification_overflow_forces_authoritative_reread_and_stream_li
         .unwrap();
     assert!(std::str::from_utf8(&overflow).unwrap().contains("overflow"));
     assert_eq!(f.read(&f.b, &f.alice_b).await, saved);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
     drop(body);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -312,7 +312,7 @@ async fn short_session_expiry_closes_stream_before_thirty_second_recheck() {
         .request(&f.b, Method::GET, &path, f.alice_b.read(), None)
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(f.machine().await["review_exists"], true);
+    assert_eq!(f.feedback().await["review_exists"], true);
 }
 
 async fn wait_closed(
@@ -365,7 +365,7 @@ async fn coincident_auth_and_reconcile_deadlines_keep_recovering_and_writes_rema
         )
         .await;
     super::fixture::assert_comments_equal(
-        &f.machine().await["comments"],
+        &f.feedback().await["comments"],
         &ready["review"]["comments"],
     );
 }
@@ -411,5 +411,5 @@ async fn both_exact_key_watches_activate_before_authoritative_initial_reads() {
         .await;
     assert!(event(&mut stream).await.contains("review"));
     assert_eq!(f.read(&f.b, &f.alice_b).await, saved);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }

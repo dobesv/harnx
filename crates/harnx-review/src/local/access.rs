@@ -5,14 +5,12 @@
 //! loopback host, and mutations need its origin and per-process CSRF token.
 
 use crate::{
-    auth::{BrowserActor, BrowserGrant},
+    auth::{AuthorizedRepository, BrowserActor, BrowserGrant, VerifiedBrowser},
     error::{Error, Result},
     github::{Github, Secret},
-    http::AccessControl,
-    model::RepoName,
-    reviews::api::ReviewAccess,
+    listener::{single_header_is, HostCheck},
+    model::{RepoName, Repository},
 };
-use async_trait::async_trait;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use chrono::Utc;
 use std::{sync::Arc, time::Duration};
@@ -41,8 +39,7 @@ pub struct LocalAccess {
 
 /// Request checks that tie the browser to this loopback listener.
 pub struct RequestGuard {
-    host: String,
-    origin: String,
+    host: HostCheck,
     csrf: String,
 }
 
@@ -100,18 +97,55 @@ impl LocalAccess {
         }
     }
 
-    async fn grant(&self, repo_id: u64, reference: Option<&str>) -> Result<BrowserGrant> {
+    /// The local auth layer's check for one request, run once before routing: the
+    /// [`RequestGuard`] for every request, then the token owner for `protected` routes.
+    pub(crate) fn check_request(
+        &self,
+        method: &Method,
+        api: bool,
+        protected: bool,
+        headers: &HeaderMap,
+    ) -> Result<Option<VerifiedBrowser>> {
+        self.guard.check(method, api, headers)?;
+        if !protected {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedBrowser::local(self.actor()?)))
+    }
+
+    /// The token owner reads `name`: the backend probe is the user's own, so its result is
+    /// the request's proof and the service doesn't repeat it.
+    pub(crate) async fn repository(
+        &self,
+        name: &RepoName,
+        reference: Option<&str>,
+    ) -> Result<BrowserGrant> {
+        let actor = self.actor()?;
+        let repository = self.github.authorize(name, reference).await?;
+        Ok(grant(actor, repository, reference))
+    }
+
+    /// [`Self::repository`] by immutable id, for retained reviews and event streams.
+    pub(crate) async fn repository_id(
+        &self,
+        repo_id: u64,
+        reference: Option<&str>,
+    ) -> Result<BrowserGrant> {
         let actor = self.actor()?;
         let repository = self
             .github
             .authorize_id_with_token(repo_id, reference, None)
             .await?;
-        Ok(BrowserGrant {
-            actor,
-            repository,
-            expires_at: Utc::now() + chrono::Duration::seconds(GRANT_SECONDS),
-            authorized: None,
-        })
+        Ok(grant(actor, repository, reference))
+    }
+}
+
+fn grant(actor: BrowserActor, repository: Repository, reference: Option<&str>) -> BrowserGrant {
+    BrowserGrant {
+        actor,
+        authorized: Some(AuthorizedRepository::new(repository.clone(), reference)),
+        repository,
+        expires_at: Utc::now() + chrono::Duration::seconds(GRANT_SECONDS),
     }
 }
 
@@ -136,15 +170,11 @@ fn current_with(identity: &watch::Receiver<Identity>, between: impl FnOnce()) ->
 }
 
 impl RequestGuard {
-    /// Expected values follow the serialized origin, as browsers send it: port 80 is the
-    /// default for `http` and is left out of `Host` and `Origin`.
     fn new(addr: std::net::SocketAddr, csrf: String) -> Self {
-        let origin = match url::Url::parse(&format!("http://{addr}")) {
-            Ok(url) => url.origin().ascii_serialization(),
-            Err(_) => format!("http://{addr}"),
-        };
-        let host = origin.trim_start_matches("http://").to_owned();
-        Self { host, origin, csrf }
+        Self {
+            host: HostCheck::new(addr),
+            csrf,
+        }
     }
 
     pub fn csrf_token(&self) -> &str {
@@ -159,9 +189,7 @@ impl RequestGuard {
         if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
             return self.check_write(headers);
         }
-        if !single_header_is(headers, header::HOST, &self.host) {
-            return Err(host_rejected());
-        }
+        self.host.check(headers)?;
         if api && !fetched_by_this_origin(headers) {
             return Err(Error::new(
                 StatusCode::FORBIDDEN,
@@ -174,15 +202,17 @@ impl RequestGuard {
 
     /// Host, the exact loopback `Origin` and the session CSRF token, which keeps other local web
     /// pages from writing through this port.
-    pub fn check_write(&self, headers: &HeaderMap) -> Result<()> {
-        if !single_header_is(headers, header::HOST, &self.host) {
-            return Err(host_rejected());
-        }
-        let token_ok = headers
-            .get("x-csrf-token")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|token| constant_eq(token, &self.csrf));
-        if single_header_is(headers, header::ORIGIN, &self.origin) && token_ok {
+    fn check_write(&self, headers: &HeaderMap) -> Result<()> {
+        self.host.check(headers)?;
+        // Exactly one token header, as OAuth mode requires.
+        let mut tokens = headers.get_all("x-csrf-token").iter();
+        let token_ok = match (tokens.next(), tokens.next()) {
+            (Some(token), None) => token
+                .to_str()
+                .is_ok_and(|token| constant_eq(token, &self.csrf)),
+            _ => false,
+        };
+        if single_header_is(headers, header::ORIGIN, self.host.origin()) && token_ok {
             Ok(())
         } else {
             Err(Error::new(
@@ -204,22 +234,6 @@ fn fetched_by_this_origin(headers: &HeaderMap) -> bool {
         (Some(value), None) => matches!(value.as_bytes(), b"same-origin" | b"none"),
         (Some(_), Some(_)) => false,
     }
-}
-
-fn single_header_is(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
-    let mut values = headers.get_all(name).iter();
-    matches!(
-        (values.next(), values.next()),
-        (Some(value), None) if value.as_bytes() == expected.as_bytes()
-    )
-}
-
-fn host_rejected() -> Error {
-    Error::new(
-        StatusCode::FORBIDDEN,
-        "host_rejected",
-        "request host does not match this local review instance",
-    )
 }
 
 pub(super) fn token_unavailable() -> Error {
@@ -262,60 +276,28 @@ fn constant_eq(actual: &str, expected: &str) -> bool {
     hmac::verify(&key, actual.as_bytes(), tag.as_ref()).is_ok()
 }
 
-#[async_trait]
-impl AccessControl for LocalAccess {
-    async fn browser_repository(
-        &self,
-        _: &HeaderMap,
-        repo: &RepoName,
-        requested_ref: Option<&str>,
-    ) -> Result<u64> {
-        self.actor()?;
-        Ok(self.github.authorize(repo, requested_ref).await?.id)
-    }
-}
-
-#[async_trait]
-impl ReviewAccess for LocalAccess {
-    async fn browser_repository_id(
-        &self,
-        _: &HeaderMap,
-        repo_id: u64,
-        reference: Option<&str>,
-    ) -> Result<BrowserGrant> {
-        self.grant(repo_id, reference).await
-    }
-    async fn browser_mutation_id(
-        &self,
-        headers: &HeaderMap,
-        repo_id: u64,
-        reference: Option<&str>,
-    ) -> Result<BrowserGrant> {
-        self.guard.check_write(headers)?;
-        self.grant(repo_id, reference).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn default_port_is_left_out_of_the_expected_host_and_origin() {
-        let guard = RequestGuard::new("127.0.0.1:80".parse().unwrap(), "t".into());
-        assert_eq!(
-            (guard.host.as_str(), guard.origin.as_str()),
-            ("127.0.0.1", "http://127.0.0.1")
-        );
-        let guard = RequestGuard::new("[::1]:80".parse().unwrap(), "t".into());
-        assert_eq!(
-            (guard.host.as_str(), guard.origin.as_str()),
-            ("[::1]", "http://[::1]")
-        );
+    fn writes_need_this_origin_and_the_csrf_token() {
         let guard = RequestGuard::new("[::1]:8080".parse().unwrap(), "t".into());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "[::1]:8080".parse().unwrap());
+        assert!(guard.check(&Method::GET, true, &headers).is_ok());
         assert_eq!(
-            (guard.host.as_str(), guard.origin.as_str()),
-            ("[::1]:8080", "http://[::1]:8080")
+            guard.check(&Method::POST, true, &headers).unwrap_err().code,
+            "csrf_rejected"
+        );
+        headers.insert(header::ORIGIN, "http://[::1]:8080".parse().unwrap());
+        headers.insert("x-csrf-token", "t".parse().unwrap());
+        assert!(guard.check(&Method::POST, true, &headers).is_ok());
+        // A second token header is refused even when one of them is right.
+        headers.append("x-csrf-token", "t".parse().unwrap());
+        assert_eq!(
+            guard.check(&Method::POST, true, &headers).unwrap_err().code,
+            "csrf_rejected"
         );
     }
 

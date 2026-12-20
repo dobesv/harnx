@@ -8,13 +8,14 @@
 
 use crate::{
     fixtures::{git, request},
-    nats_auth::fixture::{body, call},
+    nats_auth::fixture::{body, call, protect},
     nats_reviews::fixture::{Replica, ReviewFixture},
 };
 use async_trait::async_trait;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use harnx_review::{
-    auth::Auth,
+    access::AccessMode,
+    auth::{Auth, VerifiedBrowser},
     error::Result,
     http::{AccessControl, AppState, BrowserAccess},
     model::RepoName,
@@ -200,25 +201,14 @@ struct WrongRefGate {
 }
 #[async_trait]
 impl AccessControl for WrongRefGate {
-    async fn browser_repository(
-        &self,
-        headers: &HeaderMap,
-        repo: &RepoName,
-        requested_ref: Option<&str>,
-    ) -> Result<u64> {
-        self.auth
-            .browser_repository(headers, repo, requested_ref)
-            .await
-    }
     async fn browser_access(
         &self,
-        headers: &HeaderMap,
+        browser: Option<&VerifiedBrowser>,
         repo: &RepoName,
         requested_ref: Option<&str>,
     ) -> Result<BrowserAccess> {
-        let access = self
-            .auth
-            .browser_access(headers, repo, Some(&self.reference))
+        let access = AccessMode::OAuth(self.auth.clone())
+            .browser_access(browser, repo, Some(&self.reference))
             .await?;
         let BrowserAccess::Proven(proof) = &access else {
             panic!("Auth returned no proof");
@@ -251,10 +241,11 @@ async fn proof_for_another_ref_is_refused_at_the_http_boundary() {
         reference: base.clone(),
         seen: Mutex::default(),
     });
-    let app = f.a.auth.protect(harnx_review::http::router(AppState::new(
-        f.a.service.clone(),
-        gate.clone(),
-    )));
+    let app = protect(
+        f.a.auth.clone(),
+        "/review",
+        harnx_review::http::router(AppState::new(f.a.service.clone(), gate.clone())),
+    );
     let commands = git_commands(&f.a);
     let fetches = git_fetches(&f.a);
     let logged = f.auth.state.log.lock().unwrap().len();
@@ -345,7 +336,7 @@ async fn open_rejects_an_old_name_that_now_resolves_to_another_repository() {
     );
     f.auth.state.reused_name.store(false, Ordering::SeqCst);
     *f.auth.state.canonical.lock().unwrap() = "owner/repo".into();
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
 }
 
 // Local file requests always rerun merge-base and the file listing; managed ones served from

@@ -16,6 +16,10 @@ use std::sync::{
 pub struct Failures {
     pub current: Mutex<Option<Failure>>,
     pub calls: AtomicU64,
+    /// Requests whose path contains this never get an answer.
+    pub hold: Mutex<Option<&'static str>>,
+    /// Signalled each time a request is held.
+    pub held: tokio::sync::Notify,
 }
 pub struct Failure {
     pub service: bool,
@@ -44,6 +48,11 @@ pub async fn inject(
     request: Request,
     next: Next,
 ) -> Response {
+    let hold = *state.failure.hold.lock().unwrap();
+    if hold.is_some_and(|path| request.uri().path().contains(path)) {
+        state.failure.held.notify_one();
+        std::future::pending::<()>().await;
+    }
     let failure = state
         .failure
         .current
