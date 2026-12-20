@@ -207,7 +207,7 @@ fn random_hex() -> crate::error::Result<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::user_temp_dir;
 
     #[cfg(unix)]
     #[test]
