@@ -231,7 +231,7 @@ async fn replica(
     limits: impl FnOnce(&mut harnx_review::config::Limits),
 ) -> Replica {
     let mut auth_config = f.config();
-    let js = async_nats::jetstream::new(async_nats::connect(&auth_config.nats_url).await.unwrap());
+    let js = async_nats::jetstream::new(async_nats::connect(f.nats_url()).await.unwrap());
     auth_config.machines[0].scopes.insert(MachineScope::Resolve);
     let auth = Auth::open(
         auth_config,
@@ -244,6 +244,7 @@ async fn replica(
                 f.origin.clone(),
             )
             .unwrap(),
+            ..Default::default()
         },
     )
     .await

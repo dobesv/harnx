@@ -335,12 +335,17 @@ async fn machine_expiry_scope_config_and_immutable_name_reuse_are_denied() {
 async fn startup_policy_mismatch_missing_secrets_and_invalid_config_fail() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let path = f.git.root.path().join("auth-config.json");
-    tokio::fs::write(&path, json!({"nats_url": f.config().nats_url, "keyring_file":f.config().keyring_file, "provider":"oauth-app", "client_id":"test-client-id", "client_secret_file":f.config().client_secret_file}).to_string()).await.unwrap();
+    tokio::fs::write(&path, json!({"keyring_file":f.config().keyring_file, "provider":"oauth-app", "client_id":"test-client-id", "client_secret_file":f.config().client_secret_file}).to_string()).await.unwrap();
     let config = AuthConfig::load(&path).await.unwrap();
-    assert_eq!(config.nats_replicas, 1);
-    let auth = Auth::configured(config, f.base.clone(), f.github().await)
-        .await
-        .unwrap();
+    let auth = Auth::open(
+        config,
+        &f.js,
+        f.github().await,
+        f.base.clone(),
+        AuthOptions::default(),
+    )
+    .await
+    .unwrap();
     let app = f.app("a", auth).await;
     let response = call(
         &app,
@@ -486,4 +491,44 @@ async fn oauth_app_non_expiring_token_and_callback_errors_are_bounded_and_saniti
         .to_str()
         .unwrap()
         .contains("Max-Age=0"));
+}
+
+#[tokio::test]
+async fn legacy_nats_keys_in_the_auth_config_fail_with_a_targeted_error() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let path = f.git.root.path().join("auth-config.json");
+    let config = f.config();
+    for (key, value) in [
+        ("nats_url", json!(f.nats_url())),
+        ("nats_credentials_file", json!("/run/secrets/nats.creds")),
+        ("nats_replicas", json!(3)),
+    ] {
+        let mut file = json!({
+            "keyring_file": config.keyring_file, "provider": "oauth-app",
+            "client_id": "test-client-id", "client_secret_file": config.client_secret_file,
+        });
+        file[key] = value;
+        tokio::fs::write(&path, file.to_string()).await.unwrap();
+        let error = match AuthConfig::load(&path).await {
+            Ok(_) => panic!("{key} was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(
+            error,
+            "NATS settings moved to HARNX_NATS_* environment variables; remove nats_* from the auth config",
+            "{key}"
+        );
+    }
+    // Other unknown keys keep the generic error.
+    tokio::fs::write(&path, json!({"nats": true}).to_string())
+        .await
+        .unwrap();
+    let error = match AuthConfig::load(&path).await {
+        Ok(_) => panic!("unknown key was accepted"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.starts_with("invalid review auth configuration"),
+        "{error}"
+    );
 }

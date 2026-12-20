@@ -10,7 +10,7 @@ description = "Standalone GitHub diff review service"
 anyhow.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
-async-nats = { workspace = true, features = ["nkeys"] }
+async-nats.workspace = true
 base64.workspace = true
 ring.workspace = true
 harnx-blob-store = { path = "../harnx-blob-store" }
@@ -47,7 +47,6 @@ windows.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-nkeys.workspace = true
 harnx-test-bins = { path = "../harnx-test-bins" }
 http-body-util.workspace = true
 tower = { workspace = true, features = ["util"] }

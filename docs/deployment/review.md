@@ -37,7 +37,7 @@ Runtime prerequisites:
 
 - `git` on `PATH` (integration fixtures also require `git-http-backend`).
 - Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
-- NATS Server 2.11+ with JetStream enabled (`nats_replicas` of `1`, `3`, or `5` matching your broker cluster).
+- NATS Server 2.11+ with JetStream enabled (`HARNX_NATS_REPLICAS` matching your broker cluster).
 - One writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas). Keep the cache root and its ancestors away from other users yourself; harnx-review doesn't check the mode, owner, or symlinks of existing paths, including defaults and fallbacks. See [cache filesystem permissions](#cache-filesystem-permissions).
 - A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
 
@@ -103,14 +103,6 @@ Packaging and asset resolution:
 
 ```json
 {
-  "nats_url": "tls://nats.internal:4222",
-  "nats_credentials_file": "/run/secrets/harnx-review/nats.creds",
-  "nats_tls": true,
-  "nats_ignore_discovered_servers": false,
-  "nats_tls_ca": "/run/secrets/harnx-review/nats-ca.pem",
-  "nats_tls_cert": "/run/secrets/harnx-review/nats-client.pem",
-  "nats_tls_key": "/run/secrets/harnx-review/nats-client.key",
-  "nats_replicas": 3,
   "keyring_file": "/run/secrets/harnx-review/keyring.json",
   "provider": "github-app",
   "client_id": "Iv1.0123456789abcdef",
@@ -129,18 +121,40 @@ Packaging and asset resolution:
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `nats_url` | Yes | NATS server URL (`nats://`, `tls://`, `ws://`, or `wss://`). |
-| `nats_credentials_file` | No | Path to NATS JWT/nkey `.creds` file. |
-| `nats_tls` | No | Force TLS (`tls://` already enables TLS without a custom CA). |
-| `nats_ignore_discovered_servers` | No | Ignore broker-advertised cluster peers (useful behind load balancers). |
-| `nats_tls_ca` | No | Path to CA certificate PEM for NATS TLS. |
-| `nats_tls_cert`, `nats_tls_key` | No | Client cert/key PEM paths for NATS mTLS; provide both together. |
-| `nats_replicas` | No | JetStream bucket replicas: `1`, `3`, or `5` (default `1`). |
 | `keyring_file` | Yes | Path to shared `harnx-credentials-keygen` JSON keyring. |
 | `provider` | Yes | `"github-app"` or `"oauth-app"`. |
 | `client_id` | Yes | GitHub App or OAuth App client ID (1–256 bytes). |
 | `client_secret_file` | Yes | Path to OAuth client secret file. |
 | `machines` | No | Array of `{principal, token_sha256, repo_ids, scopes, expires_at}` (default `[]`). |
+
+The auth configuration holds no NATS settings. A config that still contains one of the
+removed keys (`nats_url`, `nats_credentials_file`, `nats_tls`, `nats_tls_ca`, `nats_tls_cert`,
+`nats_tls_key`, `nats_replicas`, `nats_ignore_discovered_servers`) fails startup with "NATS
+settings moved to HARNX_NATS_* environment variables; remove nats_* from the auth config".
+Any other unknown key fails with the generic unknown-field error.
+
+### NATS connection (`HARNX_NATS_*`)
+
+Hosted mode connects to NATS the same way local mode and every other harnx NATS client
+does, from these environment variables:
+
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `HARNX_NATS_URL` | Yes | NATS server URL (`nats://`, `tls://`, `ws://`, or `wss://`). |
+| `HARNX_NATS_TOKEN` | No | Broker auth token. |
+| `HARNX_NATS_TLS` | No | `true` forces TLS (`tls://` and `wss://` already imply it). |
+| `HARNX_NATS_TLS_CA` | No | Path to CA certificate PEM for NATS TLS. |
+| `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY` | No | Client cert/key PEM paths for NATS mTLS; provide both together. |
+| `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` | No | Ignore broker-advertised cluster peers (defaults to on for WebSocket URLs, off for TCP). |
+| `HARNX_NATS_REPLICAS` | No | JetStream bucket replicas (default `1`); match your broker cluster. |
+
+If the connection fails, startup exits with a fixed message that doesn't include the URL,
+token or underlying error. A `HARNX_NATS_*` variable that isn't valid unicode is rejected by
+name, without its value.
+
+Every replica needs the same `HARNX_NATS_*` settings in its own environment; the process
+reads only what you set, so a variable you leave out is unset, not inherited from the old
+auth config.
 
 ### CLI flags and environment variables
 
@@ -175,7 +189,15 @@ Packaging and asset resolution:
 
 ## Two-replica deployment behind private ingress
 
-Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `nats_replicas: 3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica its own `--cache-root`:
+Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica its own `--cache-root`:
+
+Each replica needs its NATS settings in its environment (here a token-protected 3-node cluster):
+
+```sh
+export HARNX_NATS_URL=nats://nats.internal:4222
+export HARNX_NATS_TOKEN="$(cat /run/secrets/harnx-review/nats-token)"
+export HARNX_NATS_REPLICAS=3
+```
 
 ```sh
 # Replica A
@@ -198,6 +220,8 @@ harnx-review \
   --github-private-key-file /run/secrets/harnx-review/app-key.pem \
   --auth-config /run/secrets/harnx-review/auth.json
 ```
+
+Upgrading from a release that read NATS settings from `auth.json`: a new binary rejects the old file (the `nats_*` keys) and an old binary rejects a file without them, so replicas on different versions can't share one `auth.json`. Give each version its own copy while you roll, and remove the `nats_*` keys once every replica runs the new binary.
 
 Place both replicas behind a private reverse proxy that terminates TLS, enforces client mTLS (or an authenticated edge proxy with a separate private mTLS route for unattended machine clients), preserves the `/review/` prefix, forwards `Host` and `X-Forwarded-Proto`, and disables SSE buffering:
 
@@ -299,7 +323,7 @@ only affects entries created after it is set.
 | Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 14 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
 | SSE streams (`.../events`) | `--review-stream-limit` (default 128/replica) | Exact-key header-only NATS watches (`docs` + user `viewed`), 1-slot queue, 15 s reconcile, `<=30 s` / expiry auth recheck, no `Last-Event-ID` replay. |
 
-All replicas must share the same `nats_replicas` and `--review-retention-seconds`; incompatible JetStream bucket settings fail startup fast. Reads and SSE heartbeats do not extend review retention. Corrupt or unbound numeric cache directories count toward Git cache quotas and require stopping that replica and removing the directory manually.
+All replicas must share the same `HARNX_NATS_REPLICAS` and `--review-retention-seconds`; incompatible JetStream bucket settings fail startup fast. Reads and SSE heartbeats do not extend review retention. Corrupt or unbound numeric cache directories count toward Git cache quotas and require stopping that replica and removing the directory manually.
 
 ### Rolling back to an older binary
 
@@ -600,6 +624,12 @@ mkdir -p "$tmp/nats"
 nats-server -js -sd "$tmp/nats" -a 127.0.0.1 -p 14222 >"$tmp/nats.log" 2>&1 &
 nats_pid=$!
 
+# The replicas read their NATS settings only from HARNX_NATS_*; clear anything inherited.
+unset HARNX_NATS_TOKEN HARNX_NATS_TLS HARNX_NATS_TLS_CERT HARNX_NATS_TLS_KEY HARNX_NATS_TLS_CA \
+  HARNX_NATS_IGNORE_DISCOVERED_SERVERS
+export HARNX_NATS_URL=nats://127.0.0.1:14222
+export HARNX_NATS_REPLICAS=1
+
 umask 077
 ./target/debug/harnx-credentials-keygen >"$tmp/keyring.json"
 printf 'fixture-oauth-secret\n' >"$tmp/oauth-secret"
@@ -608,8 +638,6 @@ machine_hash="$(printf 'fixture-machine-key-at-least-32-bytes' | sha256sum | awk
 
 cat >"$tmp/auth.json" <<EOF
 {
-  "nats_url": "nats://127.0.0.1:14222",
-  "nats_replicas": 1,
   "keyring_file": "$tmp/keyring.json",
   "provider": "oauth-app",
   "client_id": "test-client-id",
@@ -666,4 +694,4 @@ curl --fail -sS http://127.0.0.1:18086/review/owner/repo/compare/main...feature/
 What this isolated recipe verifies and what it leaves out:
 
 - **Verified by the recipe:** Two `harnx-review` replicas connecting to shared NATS JetStream buckets with consistent `--public-base`, `--review-retention-seconds`, and `keyring_file`; fail-closed `401` responses on anonymous session and machine routes; OAuth redirect generation with `Path=/review/`; and prefixed static shell rendering with `<base href="http://127.0.0.1:18086/review/">`.
-- **Not verified by the recipe:** Live GitHub OAuth token exchange, live GitHub API/Git transport, private reverse-proxy TLS/mTLS termination, browser interactions, or live production rollout. For mocked end-to-end OAuth, Git smart-HTTP, and two-replica Playwright coverage, see `crates/harnx-review/tests/it/nats_auth/process.rs::configured_standalone_process_starts_with_nats_and_never_serves_anonymous_repo_data` and `crates/harnx-review/tests/packaged_smoke_fixture.rs`.
+- **Not verified by the recipe:** Live GitHub OAuth token exchange, live GitHub API/Git transport, private reverse-proxy TLS/mTLS termination, browser interactions, or live production rollout. For mocked end-to-end OAuth, Git smart-HTTP, and two-replica Playwright coverage, see `crates/harnx-review/tests/it/nats_auth/process.rs::oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous_repo_data` and `crates/harnx-review/tests/packaged_smoke_fixture.rs`.

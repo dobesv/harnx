@@ -132,11 +132,7 @@ impl LocalRuntime {
         let mut config = settings.service;
         config.public_base = format!("http://{addr}/").parse()?;
         let service = open_service(config, settings.cache, github.clone()).await?;
-        let nats = settings
-            .nats
-            .connect()
-            .await
-            .map_err(|_| nats_connect_error())?;
+        let nats = crate::nats::connect(&settings.nats).await?;
         let js = async_nats::jetstream::new(nats.clone());
         let store =
             ReviewStore::open(&js, settings.nats.resolved_replicas(), settings.policy).await?;
@@ -200,15 +196,6 @@ async fn open_service(
     Service::new_shared(config, github).await
 }
 
-/// `main` prints startup errors, and both the shared connect error and the client's own error
-/// text can repeat `HARNX_NATS_URL`, whose userinfo may hold credentials. So the printed error
-/// is fixed text naming the variables to check, never the URL or the underlying cause.
-fn nats_connect_error() -> anyhow::Error {
-    anyhow::anyhow!(
-        "could not connect to NATS from HARNX_NATS_URL; check HARNX_NATS_URL, HARNX_NATS_TOKEN and HARNX_NATS_TLS_* and that the server is reachable"
-    )
-}
-
 fn random_hex() -> crate::error::Result<String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 32];
@@ -235,12 +222,5 @@ mod tests {
             dir.file_name().unwrap(),
             format!("harnx-review-{uid}").as_str()
         );
-    }
-
-    #[test]
-    fn nats_connect_errors_name_the_variable_without_the_url() {
-        let printed = format!("{:#}", nats_connect_error());
-        assert!(printed.contains("HARNX_NATS_URL"), "{printed}");
-        assert!(!printed.contains("://"), "{printed}");
     }
 }

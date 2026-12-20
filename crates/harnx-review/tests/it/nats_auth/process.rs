@@ -1,30 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{credentials::CredentialsBroker, fixture::AuthFixture};
+use super::{fixture::AuthFixture, token_broker::TokenBroker};
 use axum::http::StatusCode;
 use futures_util::TryStreamExt;
 use harnx_nats_common::leader_reads;
-use harnx_review::auth::{
-    config::{AuthConfig, OAuthProvider},
-    Auth,
-};
+use harnx_review::auth::config::OAuthProvider;
 use std::{process::Stdio, time::Duration};
 use tokio::process::Command;
 
 #[tokio::test]
-async fn configured_standalone_process_starts_with_nats_and_never_serves_anonymous_repo_data() {
+async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous_repo_data() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = reserved.local_addr().unwrap();
     let base = format!("http://{addr}/review/");
-    let broker = CredentialsBroker::new().await;
-    let path = broker
-        .auth_config(&f, Some(broker.credentials.clone()))
-        .await;
+    let broker = TokenBroker::new().await;
+    let path = broker.auth_config(&f).await;
     let stderr_path = f.git.root.path().join("process.stderr");
     let stderr = std::fs::File::create(&stderr_path).unwrap();
     drop(reserved);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harnx-review"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+    broker.authenticated_env(&mut command);
+    let mut child = command
         .arg("--addr")
         .arg(addr.to_string())
         .arg("--public-base")
@@ -107,10 +104,9 @@ async fn configured_standalone_process_starts_with_nats_and_never_serves_anonymo
     }
     child.kill().await.unwrap();
     child.wait().await.unwrap();
-    // Read application-created state over a fresh credentialed connection after exit.
+    // Read application-created state over a fresh token-authenticated connection after exit.
     // A bare healthz response alone wouldn't prove authenticated durable storage.
-    let mut config = AuthConfig::load(&path).await.unwrap();
-    let js = async_nats::jetstream::new(Auth::storage_connection(&mut config).await.unwrap());
+    let js = async_nats::jetstream::new(broker.client().await);
     let flows = js.get_key_value("harnx_review_oauth_flows").await.unwrap();
     let keys: Vec<String> = flows.keys().await.unwrap().try_collect().await.unwrap();
     assert_eq!(keys.len(), 1);
@@ -125,6 +121,151 @@ async fn configured_standalone_process_starts_with_nats_and_never_serves_anonymo
     broker.assert_sanitized(&stderr);
     assert!(!stderr.contains(super::fixture::CLIENT_SECRET));
     assert!(!stderr.contains(crate::fixtures::TOKEN));
+}
+
+#[tokio::test]
+async fn oauth_process_with_a_wrong_nats_token_exits_fast_without_leaking_it() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let broker = TokenBroker::new().await;
+    let path = broker.auth_config(&f).await;
+    let wrong = "wrong-nats-token-marker";
+    let port = url::Url::parse(&broker.url).unwrap().port().unwrap();
+    // async-nats ignores URL userinfo, but the printed error must not repeat it either.
+    let with_userinfo = format!("nats://leak-user-marker:leak-pass-marker@127.0.0.1:{port}");
+    for url in [broker.url.clone(), with_userinfo] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+        TokenBroker::nats_env(&mut command, &url, wrong);
+        command
+            .arg("--addr")
+            .arg("127.0.0.1:0")
+            .arg("--public-base")
+            .arg("http://127.0.0.1/")
+            .arg("--cache-root")
+            .arg(f.git.root.path().join("process-cache"))
+            .arg("--github-token-file")
+            .arg(f.git.root.path().join("token"))
+            .arg("--auth-config")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+            .await
+            .expect("a rejected NATS token must end startup within 15 seconds")
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("could not connect to NATS"), "{stderr}");
+        broker.assert_sanitized(&stderr);
+        for secret in [wrong, "leak-user-marker", "leak-pass-marker", url.as_str()] {
+            assert!(!stderr.contains(secret), "NATS secret leaked: {secret}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_process_rejects_legacy_nats_keys_in_the_auth_config() {
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let config = f.config();
+    let path = f.git.root.path().join("legacy-auth.json");
+    tokio::fs::write(
+        &path,
+        serde_json::json!({
+            "nats_url": f.nats_url(), "keyring_file": config.keyring_file,
+            "provider": "oauth-app", "client_id": "test-client-id",
+            "client_secret_file": config.client_secret_file,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    // No `HARNX_NATS_*` at all: the config's targeted error must come before the missing-URL one.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+    TokenBroker::clear_nats_env(&mut command);
+    command
+        .arg("--addr")
+        .arg("127.0.0.1:0")
+        .arg("--cache-root")
+        .arg(f.git.root.path().join("process-cache"))
+        .arg("--github-token-file")
+        .arg(f.git.root.path().join("token"))
+        .arg("--auth-config")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("a legacy auth config must end startup within 15 seconds")
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "NATS settings moved to HARNX_NATS_* environment variables; remove nats_* from the auth config"
+        ),
+        "{stderr}"
+    );
+}
+
+/// `HARNX_NATS_URL` that isn't valid unicode (here with userinfo) must not be echoed.
+#[cfg(unix)]
+#[tokio::test]
+async fn oauth_process_names_a_non_unicode_nats_url_without_printing_it() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+    let config = f.config();
+    let path = f.git.root.path().join("auth.json");
+    tokio::fs::write(
+        &path,
+        serde_json::json!({
+            "keyring_file": config.keyring_file, "provider": "oauth-app",
+            "client_id": "test-client-id", "client_secret_file": config.client_secret_file,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+    TokenBroker::clear_nats_env(&mut command);
+    command
+        .env(
+            "HARNX_NATS_URL",
+            OsString::from_vec(
+                b"nats://leak-user-marker:leak-pass-marker@127.0.0.1:1/\xff".to_vec(),
+            ),
+        )
+        .arg("--addr")
+        .arg("127.0.0.1:0")
+        .arg("--cache-root")
+        .arg(f.git.root.path().join("process-cache"))
+        .arg("--github-token-file")
+        .arg(f.git.root.path().join("token"))
+        .arg("--auth-config")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("a bad HARNX_NATS_URL must end startup within 15 seconds")
+        .unwrap();
+    assert!(!output.status.success());
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        printed.contains("HARNX_NATS_URL is not valid unicode"),
+        "{printed}"
+    );
+    for secret in ["leak-user-marker", "leak-pass-marker", "127.0.0.1:1"] {
+        assert!(!printed.contains(secret), "NATS URL leaked: {secret}");
+    }
 }
 
 /// Without --harnx-tools the hosted service touches neither the tool registry nor the session
@@ -165,27 +306,24 @@ async fn hosted_tools_need_an_auth_config() {
 
 #[cfg(unix)]
 mod served {
-    use super::super::{credentials::CredentialsBroker, fixture::AuthFixture};
+    use super::super::{fixture::AuthFixture, token_broker::TokenBroker};
     use crate::local_mode::process::served::{reviews_tool_error, ServedTools};
     use harnx_core::instance::{ServerScope, HARNX_SERVER_SCOPE};
-    use harnx_review::auth::{
-        config::{AuthConfig, OAuthProvider},
-        Auth,
-    };
+    use harnx_review::auth::config::OAuthProvider;
     use std::process::Stdio;
     use tokio::process::Command;
 
     #[tokio::test]
     async fn hosted_process_serves_the_reviews_tools_when_opted_in() {
         let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-        let broker = CredentialsBroker::new().await;
-        let path = broker
-            .auth_config(&f, Some(broker.credentials.clone()))
-            .await;
+        let broker = TokenBroker::new().await;
+        let path = broker.auth_config(&f).await;
         let scope = ServerScope::new();
         // The test only talks to the tools over NATS, so the child binds any free port and the
         // public base is never dialed.
-        let mut child = Command::new(env!("CARGO_BIN_EXE_harnx-review"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+        broker.authenticated_env(&mut command);
+        let mut child = command
             .arg("--addr")
             .arg("127.0.0.1:0")
             .arg("--public-base")
@@ -206,8 +344,7 @@ mod served {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut config = AuthConfig::load(&path).await.unwrap();
-        let client = Auth::storage_connection(&mut config).await.unwrap();
+        let client = broker.client().await;
         let js = async_nats::jetstream::new(client.clone());
         let tools = tokio::select! {
             tools = ServedTools::registered(client, scope) => tools,

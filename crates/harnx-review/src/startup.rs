@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use anyhow::Context;
 use harnx_nats_common::connect::NatsConnection;
 use harnx_review::{
-    auth::{config::AuthConfig, Auth},
+    auth::{config::AuthConfig, Auth, AuthOptions},
     http::{self, AppState, DenyAccess},
     reviews::{api::ReviewApi, ReviewPolicy, ReviewStore},
     tools::{ReviewTools, ToolDeps},
@@ -31,7 +32,7 @@ pub(super) async fn configure(
     match path {
         Some(path) => authenticated(path, service, policy, tools).await,
         None if tools.enabled => anyhow::bail!(
-            "--harnx-tools (HARNX_REVIEW_HARNX_TOOLS) needs --auth-config for its NATS connection"
+            "--harnx-tools (HARNX_REVIEW_HARNX_TOOLS) needs --auth-config, which serves them from the NATS server named by HARNX_NATS_*"
         ),
         None => Ok(ConfiguredHttp {
             router: http::router(AppState::new(service, Arc::new(DenyAccess))),
@@ -46,28 +47,30 @@ async fn authenticated(
     policy: ReviewPolicy,
     options: ToolOptions,
 ) -> anyhow::Result<ConfiguredHttp> {
-    let mut config = AuthConfig::load(&path).await?;
-    let client = Auth::storage_connection(&mut config).await?;
+    // The auth config first, so a config with the removed NATS keys gets its targeted error
+    // even when `HARNX_NATS_URL` isn't set yet.
+    let config = AuthConfig::load(&path).await?;
+    let nats = harnx_review::nats::endpoint_from_env()
+        .context("hosted mode (--auth-config) takes its NATS server from HARNX_NATS_*")?;
+    let replicas = nats.resolved_replicas();
+    let client = harnx_review::nats::connect(&nats).await?;
     let js = async_nats::jetstream::new(client.clone());
     let retention = policy.retention;
-    let store = ReviewStore::open(&js, config.nats_replicas, policy).await?;
+    let store = ReviewStore::open(&js, replicas, policy).await?;
     let tools = match options.enabled {
         true => {
             let tools = ReviewTools::open(ToolDeps {
                 service: service.clone(),
                 store: store.clone(),
                 nats: client.clone(),
-                replicas: config.nats_replicas,
+                replicas,
                 retention,
                 local: None,
                 session_cluster: options.session_cluster,
                 plans: None,
             })
             .await?;
-            let connection = NatsConnection {
-                client,
-                replicas: config.nats_replicas,
-            };
+            let connection = NatsConnection { client, replicas };
             Some((tools, connection))
         }
         false => None,
@@ -77,7 +80,10 @@ async fn authenticated(
         &js,
         service.github.clone(),
         service.cache.config().public_base.clone(),
-        Default::default(),
+        AuthOptions {
+            replicas,
+            ..Default::default()
+        },
     )
     .await?;
     let api = ReviewApi {
