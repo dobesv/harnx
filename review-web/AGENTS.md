@@ -21,5 +21,5 @@ non-GET write captured from the accepted session at action time, fence async upd
 (`403` except `csrf_rejected`, `404 ref_unavailable`), account switch, and logout, and never
 auto-replay mutations or overflow 32-bit `setTimeout` slices on `429` cooldowns.
 For plan reviews (`PlanWorkspace`, `PlanMarkdown`, `routes.ts`, `SubmitBar`), follow the
-authoritative **Plan review workspace** invariants and local-mode E2E notes in
+authoritative **Plan review workspace** invariants and plan E2E notes in
 [the standalone review UI guide](../docs/development/web.md#standalone-review-ui-review-web).

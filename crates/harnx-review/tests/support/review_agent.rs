@@ -23,6 +23,7 @@ use harnx_review::{
     Service,
 };
 use harnx_runtime::{
+    nats_lease::{LeaseRecord, NatsLeaseConfig},
     nats_session_metadata::{SessionAgentSource, SessionMetadataStore},
     NatsSession, NatsSessionConfig, SessionActivationRoute, SessionInitializer,
 };
@@ -33,12 +34,14 @@ use tokio_util::sync::CancellationToken;
 const AGENT: &str = "pantheon/atlas";
 const SESSION_ID: &str = "abc123";
 const CLUSTER: &str = "review-agents";
+const WORKER_ID: &str = "review-agent-worker";
 const RETENTION: Duration = Duration::from_secs(30 * 86400);
 
 /// The principal agent replies are stored under.
 pub const AGENT_PRINCIPAL: &str = "harnx.pantheon.atlas.abc123";
 
 pub struct ReviewAgent {
+    js: async_nats::jetstream::Context,
     tools: Arc<ReviewTools>,
     store: Arc<ReviewStore>,
     registrations: Registrations,
@@ -66,7 +69,7 @@ impl ReviewAgent {
             retention: RETENTION,
             access,
             session_cluster: Some(CLUSTER.into()),
-            plans: None,
+            plans: Arc::new(harnx_review::plan_source::NatsPlanSource::new(js.clone())),
         })
         .await?;
         let session = NatsSession::new(
@@ -94,6 +97,7 @@ impl ReviewAgent {
             .created_at;
         let registrations = Registrations::open(&js, 1, RETENTION).await?;
         Ok(Self {
+            js,
             tools,
             store,
             registrations,
@@ -172,6 +176,39 @@ impl ReviewAgent {
         }
         let args = if args.is_null() { json!({}) } else { args };
         self.call(repo_id, head_sha, "feedback", args).await
+    }
+
+    /// `reviews_link_plan` on `plan_url`. The session takes a worker lease first: linking
+    /// records where submit delivery wakes it, and only a leased session has a route.
+    pub async fn link_plan(&self, plan_url: &str) -> Result<Value, String> {
+        self.lease().await.map_err(|error| format!("{error:#}"))?;
+        self.invoke("link_plan", json!({ "plan_url": plan_url }))
+            .await
+    }
+
+    async fn lease(&self) -> anyhow::Result<()> {
+        let config = NatsLeaseConfig::default();
+        let leases = self
+            .js
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: config.bucket.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let record = LeaseRecord {
+            execution_id: None,
+            worker_id: WORKER_ID.to_owned(),
+            generation: 1,
+            acquired_at: chrono::Utc::now().to_rfc3339(),
+            holder: None,
+        };
+        leases
+            .put(
+                config.key_for_session(&self.storage_key),
+                serde_json::to_vec(&record)?.into(),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn invoke(&self, tool: &str, args: Value) -> Result<Value, String> {

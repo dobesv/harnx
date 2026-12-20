@@ -167,8 +167,9 @@ pub enum ReviewTarget {
         head_sha: String,
         fingerprint: String,
     },
-    /// A harnx plan, reviewed in local mode only. `plan_url` is the canonical plan index URL
-    /// (`cid:plan:<agent>/<session>/<slug>`, no `/tasks/` or `/notes/` suffix).
+    /// A harnx plan, reviewed through a tokenized link in either mode. `plan_url` is the
+    /// canonical plan index URL (`cid:plan:<agent>/<session>/<slug>`, no `/tasks/` or
+    /// `/notes/` suffix).
     Plan {
         plan_url: String,
     },

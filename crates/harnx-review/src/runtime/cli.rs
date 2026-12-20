@@ -2,7 +2,7 @@
 
 //! [`RuntimeSettings`] from the command line.
 
-use super::{ModeSettings, OAuthSettings, RuntimeSettings, PROBE_TIMEOUT};
+use super::{AttachmentSettings, ModeSettings, OAuthSettings, RuntimeSettings, PROBE_TIMEOUT};
 use crate::{
     auth::{config::AuthConfig, AuthOptions},
     config::{Cli, LOCAL_ADDR},
@@ -18,8 +18,12 @@ use url::Url;
 pub async fn settings_from_cli(mut cli: Cli) -> anyhow::Result<RuntimeSettings> {
     let policy = cli.review.policy();
     let public_base = cli.public_base.take();
+    let attachments = AttachmentSettings {
+        base: cli.attachment_base.take(),
+        addr: cli.attachment_addr.take(),
+    };
     let chosen = match cli.auth_config.take() {
-        None => local_mode(&mut cli, public_base.is_some())?,
+        None => local_mode(&mut cli, public_base.is_some(), &attachments)?,
         Some(path) => oauth_mode(&mut cli, &path, public_base.as_ref()).await?,
     };
     Ok(RuntimeSettings {
@@ -31,6 +35,7 @@ pub async fn settings_from_cli(mut cli: Cli) -> anyhow::Result<RuntimeSettings> 
         bounds: Bounds::default(),
         endpoints: None,
         mode: chosen.mode,
+        attachments,
     })
 }
 
@@ -41,7 +46,14 @@ struct ChosenMode {
     mode: ModeSettings,
 }
 
-fn local_mode(cli: &mut Cli, public_base: bool) -> anyhow::Result<ChosenMode> {
+fn local_mode(
+    cli: &mut Cli,
+    public_base: bool,
+    attachments: &AttachmentSettings,
+) -> anyhow::Result<ChosenMode> {
+    if attachments.base.is_some() {
+        bail!("local mode (no --auth-config) serves plan attachments from a second loopback port; remove --attachment-base (HARNX_REVIEW_ATTACHMENT_BASE)");
+    }
     let token_file = local_token_file(cli, public_base)?;
     let nats = crate::nats::endpoint_from_env()
         .context("local mode stores reviews in the harnx NATS server")?;

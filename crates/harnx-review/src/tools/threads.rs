@@ -2,7 +2,7 @@
 
 //! `reply` and `resolve`: a linked session answering or completing a submitted comment.
 
-use super::{caller::principal, specs, Caller, ReviewTools, COMMIT_ID_LEN, LOCAL_ONLY, NOT_LINKED};
+use super::{caller::principal, specs, Caller, ReviewTools, COMMIT_ID_LEN, NOT_LINKED};
 use crate::{
     error::{Error, Result},
     model::ReviewTarget,
@@ -34,7 +34,7 @@ impl ReviewTools {
         generation: &str,
     ) -> Result<(ReviewTarget, ReviewVersion)> {
         self.ready()?;
-        let (target, head) = thread_target(review, self.plans.is_some())?;
+        let (target, head) = thread_target(review)?;
         let row = self
             .registrations
             .get_for(&target, &caller.storage_key)
@@ -108,11 +108,7 @@ impl ReviewTools {
 }
 
 /// The review a thread names, and for a pushed head the repository and commit to authorize.
-/// Plan reviews exist only where the server has a plan store.
-fn thread_target(
-    review: specs::ThreadReview<'_>,
-    plans: bool,
-) -> Result<(ReviewTarget, Option<(u64, String)>)> {
+fn thread_target(review: specs::ThreadReview<'_>) -> Result<(ReviewTarget, Option<(u64, String)>)> {
     match review {
         specs::ThreadReview::Commit { repo_id, head_sha }
             if head_sha.len() == COMMIT_ID_LEN
@@ -126,13 +122,12 @@ fn thread_target(
             Ok((target, Some((repo_id, head_sha))))
         }
         specs::ThreadReview::Commit { .. } => Err(BAD_HEAD_SHA),
-        specs::ThreadReview::Plan { plan_url } if plans => {
+        specs::ThreadReview::Plan { plan_url } => {
             let plan = PlanUrl::parse(plan_url)?;
             let target = ReviewTarget::Plan {
                 plan_url: plan.to_string(),
             };
             Ok((target, None))
         }
-        specs::ThreadReview::Plan { .. } => Err(LOCAL_ONLY),
     }
 }

@@ -60,6 +60,8 @@ export interface ActivePlanLineComposer {
 
 export interface PlanWorkspaceProps {
   planUrl: string;
+  /** The `?token=` from the plan link; every plan API call sends it back. */
+  planToken: string | null;
   publicBase: string;
   client: ReviewApiClient;
   actor: BrowserActor;
@@ -214,6 +216,7 @@ function parseLineDraftKey(key: string): ActivePlanLineComposer | null {
 
 export function PlanWorkspace({
   planUrl,
+  planToken,
   publicBase,
   client,
   actor,
@@ -318,8 +321,8 @@ export function PlanWorkspace({
   const cardNodesRef = useRef<Map<string, HTMLElement>>(new Map());
 
   const target: ReviewTarget = useMemo(
-    () => ({ kind: 'plan', plan_url: planUrl }),
-    [planUrl],
+    () => ({ kind: 'plan', plan_url: planUrl, token: planToken }),
+    [planUrl, planToken],
   );
   const visiblePlanView = rateLimitMode === 'read' ? null : planView;
   const reviewVersion = visiblePlanView?.review ?? null;
@@ -476,7 +479,7 @@ export function PlanWorkspace({
       setPlanError(null);
 
       try {
-        const view = await client.getPlanReview(planUrl, epochSignal);
+        const view = await client.getPlanReview(planUrl, planToken, epochSignal);
         if (!isCurrentEpoch(capturedEpoch, epochSignal) || planLoadSeqRef.current !== loadSeq) {
           return;
         }
@@ -505,6 +508,7 @@ export function PlanWorkspace({
     [
       client,
       planUrl,
+      planToken,
       target,
       resetReadEpochBusyState,
       rateLimitSeqRef,
@@ -521,6 +525,9 @@ export function PlanWorkspace({
 
   const loadPlan = useCallback(async () => {
     if (isRateLimitCooldownActive()) {
+      // Queue the read so the plan loads when the cooldown ends; otherwise a plan opened (or
+      // remounted for a new token) during a cooldown stays on its loading state.
+      pendingReloadRef.current = true;
       return;
     }
     await executePlanLoad({ bumpEpoch: true });
@@ -534,7 +541,7 @@ export function PlanWorkspace({
     let active = true;
     void (async () => {
       await Promise.resolve();
-      if (active && !isRateLimitCooldownActive()) {
+      if (active) {
         await loadPlan();
       }
     })();
@@ -921,6 +928,7 @@ export function PlanWorkspace({
       try {
         const nextReview = await client.createPlanComment(
           planUrl,
+          planToken,
           requestPayload,
           { csrfToken, signal: writeSignal },
           idempotencyKey,
@@ -1093,6 +1101,7 @@ export function PlanWorkspace({
       clearCreateError,
       client,
       planUrl,
+      planToken,
       csrfToken,
       rememberUnsettledKey,
       target,
@@ -1637,7 +1646,7 @@ export function PlanWorkspace({
     ) => {
       const conflictLoadSeq = ++planLoadSeqRef.current;
       try {
-        const freshView = await client.getPlanReview(planUrl, epochSignal);
+        const freshView = await client.getPlanReview(planUrl, planToken, epochSignal);
         if (!mountedRef.current || !isCurrentEpoch(capturedEpoch, epochSignal)) {
           return;
         }
@@ -1700,6 +1709,7 @@ export function PlanWorkspace({
     [
       client,
       planUrl,
+      planToken,
       target,
       isCurrentEpoch,
       applyFullPlanView,
@@ -1851,12 +1861,12 @@ export function PlanWorkspace({
     const urls = new Map<string, string>();
     if (!visiblePlanView) return urls;
     for (const attachment of visiblePlanView.attachments) {
-      if (attachment.eligible && attachment.preview === 'html') {
-        urls.set(attachment.url, client.planAttachmentUrl(planUrl, attachment.url));
+      if (attachmentShown(attachment) && attachment.preview === 'html' && attachment.href) {
+        urls.set(attachment.url, attachment.href);
       }
     }
     return urls;
-  }, [visiblePlanView, client, planUrl]);
+  }, [visiblePlanView]);
 
   const emptyClassification = useMemo(
     () => ({ sameContext: true, outdated: false, matchingFile: null }),
@@ -2502,7 +2512,7 @@ export function PlanWorkspace({
                         </span>
                         <span
                           className={
-                            attachment.eligible && attachment.preview !== 'none'
+                            attachmentShown(attachment) && attachment.preview !== 'none'
                               ? 'rv-badge rv-badge-context'
                               : 'rv-badge rv-badge-muted'
                           }
@@ -2533,20 +2543,22 @@ export function PlanWorkspace({
                     </header>
 
                     {(attachment.preview !== 'html' ||
-                      !attachment.eligible ||
+                      !attachmentShown(attachment) ||
                       composerOpen ||
                       attComments.length > 0) && (
                       <div className="rv-file-body">
-                        {attachment.eligible && attachment.preview === 'image' ? (
+                        {attachmentShown(attachment) &&
+                        attachment.preview === 'image' &&
+                        attachment.href ? (
                           <div className="rv-attachment-image-wrap">
                             <img
                               key={refreshNonce}
                               className="rv-attachment-image"
-                              src={client.planAttachmentUrl(planUrl, attachment.url)}
+                              src={attachment.href}
                               alt={`Attachment preview for ${label}`}
                             />
                           </div>
-                        ) : !(attachment.eligible && attachment.preview === 'html') ? (
+                        ) : !(attachmentShown(attachment) && attachment.preview === 'html') ? (
                           <div className="rv-placeholder-box">
                             <strong>{attachmentUnavailableTitle(attachment)}</strong>
                             <p>
@@ -2861,14 +2873,30 @@ function itemKindLabel(kind: PlanItemKind): string {
   }
 }
 
+const ATTACHMENTS_NOT_CONFIGURED = "Attachments aren't configured on this review server";
+
+/**
+ * The attachment can be shown: the server allows a preview and gave a URL on the attachment
+ * origin. An eligible attachment without one means the server has no attachment origin.
+ */
+function attachmentShown(att: AttachmentView): boolean {
+  return att.eligible && att.href !== null;
+}
+
+function attachmentsNotConfigured(att: AttachmentView): boolean {
+  return att.eligible && att.href === null;
+}
+
 function attachmentBadgeLabel(att: AttachmentView): string {
-  if (att.eligible && att.preview === 'html') return 'opens in new tab';
-  if (att.eligible && att.preview === 'image') return 'image preview';
+  if (attachmentShown(att) && att.preview === 'html') return 'opens in new tab';
+  if (attachmentShown(att) && att.preview === 'image') return 'image preview';
+  if (attachmentsNotConfigured(att)) return 'not configured';
   if (att.reason === 'unavailable') return 'unavailable';
   return 'metadata only';
 }
 
 function attachmentUnavailableTitle(att: AttachmentView): string {
+  if (attachmentsNotConfigured(att)) return ATTACHMENTS_NOT_CONFIGURED;
   switch (att.reason) {
     case 'missing':
       return 'Attachment missing from store';
@@ -2883,6 +2911,9 @@ function attachmentUnavailableTitle(att: AttachmentView): string {
 }
 
 function attachmentUnavailableMessage(att: AttachmentView, maxBytes: number): string {
+  if (attachmentsNotConfigured(att)) {
+    return 'Previews need a separate attachment origin (--attachment-base); the comments still work.';
+  }
   switch (att.reason) {
     case 'missing':
       return 'The attachment object is referenced by the plan, but its bytes could not be found in the attachment store.';

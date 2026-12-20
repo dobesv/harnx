@@ -36,6 +36,9 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
       expect(linked.plan_url).toBe(planUrl);
       expect(linked.url).toContain('/plans/');
       expect(linked.url).toContain('%252F');
+      // The link carries the plan's token; the plan API answers nothing without it.
+      const token = new URL(linked.url).searchParams.get('token');
+      expect(token).toMatch(/^[A-Za-z0-9_-]{20,}$/);
 
       const page = await context.newPage();
       const pageErrors: string[] = [];
@@ -51,7 +54,8 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
       await page.goto(linked.url);
 
       await expect(page.getByText('@service-owner')).toBeVisible();
-      await expect(page.getByText('local', { exact: true })).toBeVisible();
+      await expect(page.getByRole('region', { name: /Plan: Local Plan E2E/i })).toBeVisible();
+      await expect(page.locator('.rv-badge', { hasText: /^local$/ })).toHaveCount(0);
       await expect(page.getByRole('button', { name: /Sign out/i })).toHaveCount(0);
 
       // Sidebar grouped Plan / Tasks / Notes / Attachments
@@ -72,6 +76,11 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
       const sidebarHtmlLink = sidebar.locator('section', { hasText: 'Attachments' }).getByRole('link');
       await expect(sidebarHtmlLink).toHaveAttribute('target', '_blank');
       await expect(sidebarHtmlLink).toHaveAttribute('rel', 'noopener noreferrer');
+      // Attachments come from their own origin (the attachment port), never the review origin.
+      const htmlHref = new URL((await sidebarHtmlLink.getAttribute('href')) ?? '');
+      expect(htmlHref.origin).not.toBe(new URL(linked.url).origin);
+      expect(htmlHref.pathname).toContain('/media/');
+      expect(htmlHref.href).not.toContain(token ?? '');
       const [sidebarTab] = await Promise.all([
         context.waitForEvent('page'),
         sidebarHtmlLink.click(),
@@ -82,6 +91,9 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
       await expect(sidebarTab.locator('#mockup-status')).toHaveText('idle');
       await sidebarTab.locator('#mockup-action').click();
       await expect(sidebarTab.locator('#mockup-status')).toHaveText('clicked');
+      // Its scripts run in an opaque sandboxed origin: no cookies, no reach into the review page.
+      expect(await sidebarTab.evaluate(() => self.origin)).toBe('null');
+      expect(await sidebarTab.evaluate(() => window.opener)).toBeNull();
       await sidebarTab.close();
       await expect(sidebarHtmlLink).toBeFocused();
 
@@ -244,6 +256,14 @@ test('local-mode plan review opens linked URL, opens HTML attachments directly v
 
       expect(pageErrors).toEqual([]);
       expect(failedResponses).toEqual([]);
+
+      // The same page without the token: the shell loads, the plan API says not found.
+      const bare = await context.newPage();
+      const bareApi = bare.waitForResponse((resp) => resp.url().includes('/api/plans/'));
+      await bare.goto(linked.url.split('?')[0]);
+      expect((await bareApi).status()).toBe(404);
+      await expect(bare.getByRole('region', { name: /Plan: Local Plan E2E/i })).toHaveCount(0);
+      await bare.close();
     } finally {
       await context.close();
     }

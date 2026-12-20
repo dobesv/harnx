@@ -23,7 +23,11 @@ use harnx_review::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+mod attachments;
+mod hosted;
+mod refusals;
 
 const HTML: &[u8] =
     b"<!doctype html><title>Mockup</title><p>Plan mockup</p><script>window.__ok=1;</script>\n";
@@ -84,16 +88,22 @@ pub(super) fn api(plan: &PlanUrl, suffix: &str) -> String {
     format!("/api/plans/{}{suffix}", encoded(plan))
 }
 
-fn preview(plan: &PlanUrl, media: &CidUrl) -> String {
-    preview_spelled(plan, &media.to_string())
+/// The attachment listener path for `media` (spelled exactly as given) under `credential`.
+fn attachment_path(plan: &PlanUrl, credential: &str, media: &str) -> String {
+    let media = media.strip_prefix("cid:media:").unwrap();
+    format!("/plans/{}/{credential}/media/{media}", encoded(plan))
 }
 
-/// The preview route for `media` exactly as spelled, canonical or not.
-fn preview_spelled(plan: &PlanUrl, media: &str) -> String {
-    let query: String = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("url", media)
-        .finish();
-    api(plan, &format!("/attachment?{query}"))
+/// The credential segment of an attachment `href`.
+fn credential_of(href: &str) -> String {
+    let url = url::Url::parse(href).unwrap();
+    url.path_segments().unwrap().nth(2).unwrap().to_owned()
+}
+
+/// The path of the view's `href` for `media`.
+fn href_path(view: &Value, media: &CidUrl) -> String {
+    let href = attachment(view, media)["href"].as_str().unwrap();
+    url::Url::parse(href).unwrap().path().to_owned()
 }
 
 /// A plan whose task links an HTML mockup, an attachment over the preview bound and an SVG.
@@ -183,6 +193,8 @@ async fn link(local: &Local, plan: &PlanUrl) -> Value {
         .open_plan_review(&target(plan), &url)
         .await
         .unwrap();
+    let token = review.review.access_token.as_ref().unwrap().expose();
+    *local.plan_token.lock().unwrap() = Some(token.to_owned());
     serde_json::to_value(review).unwrap()
 }
 
@@ -263,6 +275,22 @@ impl Fixture {
         .await
     }
 
+    /// `method` on the attachment listener, with the `Host` it answers to.
+    async fn fetch_as(&self, method: Method, path: &str) -> axum::response::Response {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, self.attachment_host().parse().unwrap());
+        call(&self.local.attachments, method, path, &headers, None).await
+    }
+
+    async fn fetch(&self, path: &str) -> axum::response::Response {
+        self.fetch_as(Method::GET, path).await
+    }
+
+    fn attachment_host(&self) -> String {
+        let serving = self.local.runtime.attachments.as_ref().unwrap();
+        serving.addr.to_string()
+    }
+
     async fn view(&self) -> Value {
         let (status, view) = self.local.get(&api(&self.s.plan, "")).await;
         assert_eq!(status, StatusCode::OK, "{view}");
@@ -282,6 +310,22 @@ impl Fixture {
         let (status, review) = self.create(request).await;
         assert_eq!(status, StatusCode::OK, "{review}");
         review
+    }
+
+    /// Creates a whole-item comment on the seeded task. Returns the generation, the task's
+    /// revision and the new comment's id.
+    async fn task_comment(&self) -> (Value, u64, String) {
+        let (generation, revision) = draft_basis(&self.view().await, &self.s.task);
+        let review = self
+            .created(comment(
+                &generation,
+                &self.s.task,
+                Some(revision),
+                Value::Null,
+            ))
+            .await;
+        let id = review["comment_id"].as_str().unwrap().to_owned();
+        (generation, revision, id)
     }
 
     async fn write(&self, method: Method, suffix: &str, request: Value) -> Value {
@@ -307,9 +351,11 @@ async fn plan_routes_need_a_link_and_an_existing_plan() {
     // Not linked yet: nothing is served, not even the attachment.
     let (status, error) = local.get(&api(&s.plan, "")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
-    assert_eq!(error["error"], "plan_review_missing");
-    let (status, _) = local.get(&preview(&s.plan, &s.html)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"], "not_found");
+    let response = fx
+        .fetch(&attachment_path(&s.plan, "cred", &s.html.to_string()))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     // Linked but the plan doesn't exist.
     let ghost = plan_url("ghost");
@@ -364,101 +410,33 @@ async fn plan_view_lists_items_and_attachment_eligibility() {
 }
 
 #[tokio::test]
-async fn attachment_routes_serve_html_directly_sandbox_images_and_deny_refusals() {
+async fn plan_api_needs_the_token_and_the_current_generation() {
     let fx = Fixture::linked().await;
     let s = &fx.s;
-
-    // HTML opens directly as original bytes without CSP or framing permission.
-    let response = fx.read(&preview(&s.plan, &s.html)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let headers = response.headers().clone();
-    assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
-    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
-    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    assert_eq!(headers[header::CONTENT_TYPE], "text/html");
-    assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
-    assert!(!headers.contains_key(header::CONTENT_SECURITY_POLICY));
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    assert_eq!(&bytes[..], HTML);
-
-    // Raster image previews remain sandboxed and frameable by this origin only.
-    let response = fx.read(&preview(&s.plan, &s.png)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let headers = response.headers().clone();
-    assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
-    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
-    assert_eq!(headers[header::CONTENT_DISPOSITION], "inline");
-    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
-    assert!(csp.contains("sandbox"), "{csp}");
-    assert!(csp.contains("img-src 'self'"), "{csp}");
-    assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
-    assert!(!csp.contains("allow-scripts"), "{csp}");
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    assert_eq!(&bytes[..], PNG);
-
-    // Refusals: unlinked, linked but not stored, over the bound and no preview type.
-    // Refusals still deny framing.
-    for (media, expected, code) in [
-        (
-            &s.unlinked,
-            StatusCode::NOT_FOUND,
-            "attachment_not_referenced",
-        ),
-        (&s.missing, StatusCode::NOT_FOUND, "attachment_missing"),
-        (&s.big, StatusCode::PAYLOAD_TOO_LARGE, "resource_limit"),
-        (
-            &s.svg,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "attachment_no_preview",
-        ),
-    ] {
-        let response = fx.read(&preview(&s.plan, media)).await;
-        assert_eq!(response.status(), expected, "{media}");
-        assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
-        assert_eq!(body(response).await["error"], code, "{media}");
+    let path = api(&s.plan, "");
+    let token = fx.local.plan_token.lock().unwrap().clone().unwrap();
+    let (_, unlinked) = fx.local.get(&api(&plan_url("not-linked"), "")).await;
+    for presented in [None, Some("wrong".to_owned()), Some(format!("{token}x"))] {
+        *fx.local.plan_token.lock().unwrap() = presented.clone();
+        let (status, error) = fx.local.get(&path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{presented:?}");
+        assert_eq!(error, unlinked, "{presented:?}");
     }
-}
+    *fx.local.plan_token.lock().unwrap() = Some(token);
 
-#[tokio::test]
-async fn previews_accept_only_the_canonical_spelling() {
-    let fx = Fixture::linked().await;
-    let s = &fx.s;
-    // Lowercase percent-encoding names the same object, but links use the canonical spelling,
-    // so the preview route doesn't treat it as linked.
-    let alternate = s.html.to_string().replace("%2F", "%2f");
-    assert_ne!(alternate, s.html.to_string());
-    assert_eq!(CidUrl::parse(&alternate).unwrap(), s.html);
-    let response = fx.read(&preview_spelled(&s.plan, &alternate)).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body(response).await["error"], "attachment_not_referenced");
-    let response = fx
-        .read(&preview_spelled(&s.plan, &s.html.to_string()))
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn unreadable_attachment_store_lists_attachments_as_unavailable() {
-    let fx = Fixture::linked().await;
-    let s = &fx.s;
-    fx._f
-        .js
-        .delete_object_store(harnx_blob_store::ATTACHMENTS_BUCKET)
-        .await
-        .unwrap();
-
-    // The plan still loads; its attachments can't be described and previews say retry.
+    // A mutation for another generation is refused the same way.
     let view = fx.view().await;
-    let html = attachment(&view, &s.html);
-    assert_eq!(
-        (&html["eligible"], &html["reason"]),
-        (&json!(false), &json!("unavailable"))
-    );
-    let response = fx.read(&preview(&s.plan, &s.html)).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
-    assert_eq!(body(response).await["error"], "attachment_unavailable");
+    let (_, revision) = draft_basis(&view, &s.task);
+    let (status, error) = fx
+        .create(comment(
+            &json!("stale"),
+            &s.task,
+            Some(revision),
+            lines(1, 1),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(error, unlinked);
 }
 
 #[tokio::test]
@@ -682,11 +660,7 @@ async fn item_comments_need_the_plan_index() {
 async fn plan_comment_lifecycle_runs_against_the_plan_target() {
     let fx = Fixture::linked().await;
     let s = &fx.s;
-    let (generation, revision) = draft_basis(&fx.view().await, &s.task);
-    let review = fx
-        .created(comment(&generation, &s.task, Some(revision), Value::Null))
-        .await;
-    let id = review["comment_id"].as_str().unwrap().to_owned();
+    let (generation, _, id) = fx.task_comment().await;
     let review = fx
         .created(comment(&generation, &s.html, None, Value::Null))
         .await;
@@ -759,12 +733,15 @@ async fn plan_pages_serve_the_spa_shell_for_an_encoded_plan_url() {
 
     let page = page(&s.plan);
     assert!(page.contains("%252F"), "{page}");
-    let response = fx.read(&page).await;
+    // The shell needs no token: the page reads it from its own URL.
+    let mut no_token = local.read_headers();
+    no_token.remove("x-review-token");
+    let response = call(&local.app, Method::GET, &page, &no_token, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
     assert_eq!(
         response.headers()[header::CONTENT_SECURITY_POLICY],
-        "img-src 'self' data: blob:"
+        format!("img-src 'self' data: blob: http://{}", fx.attachment_host()).as_str()
     );
     let html = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     let html = String::from_utf8(html.to_vec()).unwrap();
@@ -833,27 +810,6 @@ async fn missing_plan_buckets_leave_diff_review_working() {
     assert!(registrations.list_for(&other).await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn hosted_mode_does_not_serve_plan_routes() {
-    let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
-    let s = seed(&f.js).await;
-    let store = ReviewStore::open(&f.js, 1, ReviewPolicy::default())
-        .await
-        .unwrap();
-    // Even with a linked review document in the shared store.
-    store
-        .open_plan_review(&s.target, "http://127.0.0.1:1/plans/x")
-        .await
-        .unwrap();
-    let app = super::hosted_router(&f, store).await;
-    let cookie = f.login(&app, 7).await;
-    for path in [api(&s.plan, ""), preview(&s.plan, &s.html), page(&s.plan)] {
-        let path = format!("/review{path}");
-        let response = call(&app, Method::GET, &path, &headers(&cookie), None).await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
-    }
-}
-
 /// Every plan handler takes the verified browser, so mounting the plan router without
 /// `AccessMode::protect` refuses requests instead of serving them.
 #[tokio::test]
@@ -866,14 +822,11 @@ async fn plan_routes_refuse_requests_without_the_access_layer() {
         service: runtime.service.clone(),
         store: runtime.store.clone(),
         plans: runtime.plans.clone(),
+        access: runtime.plan_access.clone(),
     }
     .router();
     let headers = local.read_headers();
-    for path in [
-        api(&s.plan, ""),
-        api(&s.plan, "/feedback"),
-        preview(&s.plan, &s.html),
-    ] {
+    for path in [api(&s.plan, ""), api(&s.plan, "/feedback")] {
         let response = call(&bare, Method::GET, &path, &headers, None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }

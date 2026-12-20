@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod base;
 mod limits;
 
 use crate::policy;
+pub(crate) use base::{attachment_base, validate_public_base};
 pub use limits::Limits;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{bail, Context};
 use clap::{Parser, ValueEnum};
@@ -112,6 +118,19 @@ pub struct Cli {
     /// and refuses this flag.
     #[arg(long, env = "HARNX_REVIEW_PUBLIC_BASE")]
     pub public_base: Option<Url>,
+    /// OAuth mode origin for plan attachments, such as `https://attachments.review.example/`.
+    /// Its host must differ from the public base's, so agent-written HTML never runs on the
+    /// review UI's origin. Without it, OAuth mode serves no plan attachments. Local mode serves
+    /// them from a second loopback port and refuses this flag.
+    #[arg(long, env = "HARNX_REVIEW_ATTACHMENT_BASE", hide_env_values = true)]
+    pub attachment_base: Option<Url>,
+    /// Where the attachment listener binds, default 127.0.0.1:8087. Needs --attachment-base.
+    #[arg(
+        long,
+        env = "HARNX_REVIEW_ATTACHMENT_ADDR",
+        requires = "attachment_base"
+    )]
+    pub attachment_addr: Option<SocketAddr>,
     /// Default `harnx-review` under the user cache directory (a per-user temp directory when
     /// there is none). Every harnx-review process on a host may share one root; keep it on a
     /// local filesystem.
@@ -150,11 +169,12 @@ pub struct Cli {
 /// [`crate::runtime::Runtime::start`] resolves the real one.
 const UNBOUND_PUBLIC_BASE: &str = "http://127.0.0.1/";
 /// Where OAuth mode listens without --addr.
-pub const DEFAULT_OAUTH_ADDR: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8086);
+pub const DEFAULT_OAUTH_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8086);
+/// Where OAuth mode's attachment listener binds without --attachment-addr.
+pub const DEFAULT_ATTACHMENT_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8087);
 /// Where local mode always listens: loopback, with a port the OS picks.
-pub const LOCAL_ADDR: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+pub const LOCAL_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 /// The cache root without `--cache-root`: `harnx-review` under the OS user cache directory, or
 /// under a per-user temp directory when there is none. The temp fallback has a predictable
@@ -226,16 +246,12 @@ pub fn oauth_addr(cli: &Cli) -> SocketAddr {
 impl Cli {
     pub fn service_config(self) -> anyhow::Result<ServiceConfig> {
         let web_assets = self.web_assets.or_else(default_web_assets_dir);
-        let public_base = match self.public_base {
-            Some(base) => base,
-            None => UNBOUND_PUBLIC_BASE.parse()?,
-        };
+        let public_base = self
+            .public_base
+            .map_or_else(|| UNBOUND_PUBLIC_BASE.parse(), Ok)?;
         let mut config = ServiceConfig {
             public_base,
-            cache_root: match self.cache_root {
-                Some(root) => root,
-                None => default_cache_root()?,
-            },
+            cache_root: self.cache_root.map_or_else(default_cache_root, Ok)?,
             source_mode: self.source_mode,
             local_repos: self.local_repo,
             local_root: self.local_root,
@@ -268,32 +284,6 @@ fn default_web_assets_dir() -> Option<PathBuf> {
     };
     let dir = data_dir.join("review-web-assets");
     dir.join("index.html").is_file().then_some(dir)
-}
-
-pub(crate) fn validate_public_base(base: &Url) -> anyhow::Result<()> {
-    // Any loopback IP, so every address `resolve_public_base` derives from a loopback bind
-    // passes too.
-    let loopback = match base.host() {
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    if !(base.scheme() == "https" || base.scheme() == "http" && loopback)
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.query().is_some()
-        || base.fragment().is_some()
-        || base.path().contains(['{', '}', '*', '\\'])
-        || base
-            .path_segments()
-            .is_some_and(|mut s| s.any(|p| p.contains('%')))
-    {
-        bail!(
-            "public base must be HTTPS (or loopback HTTP), without credentials, query or fragment"
-        );
-    }
-    Ok(())
 }
 
 #[derive(clap::Args, Debug, Default)]
@@ -431,6 +421,32 @@ mod tests {
             "/keys/app.pem"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn attachment_addr_requires_an_attachment_base() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = [
+            "HARNX_REVIEW_GITHUB_TOKEN_FILE",
+            "HARNX_REVIEW_ATTACHMENT_BASE",
+            "HARNX_REVIEW_ATTACHMENT_ADDR",
+        ]
+        .map(EnvGuard::remove);
+        let error = Cli::try_parse_from(["harnx-review", "--attachment-addr", "127.0.0.1:9000"])
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from([
+            "harnx-review",
+            "--attachment-base",
+            "https://files.example/",
+            "--attachment-addr",
+            "127.0.0.1:9000",
+        ])
+        .unwrap();
+        assert_eq!(cli.attachment_addr, Some("127.0.0.1:9000".parse().unwrap()));
     }
 
     #[test]

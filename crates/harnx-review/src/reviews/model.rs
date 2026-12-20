@@ -143,6 +143,28 @@ pub struct ReviewDoc {
     /// Recent `Idempotency-Key` writes, oldest first. Stored only: API responses omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub idempotency: Vec<IdempotencyRecord>,
+    /// Plan reviews only: the capability token in the link `reviews_link_plan` returns. One per
+    /// generation. Stored only: API responses, review URLs and delivery messages omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<PlanToken>,
+}
+/// A plan review's capability token. `Debug` hides the value so the token can't reach logs
+/// through a derived `Debug` of the document.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlanToken(String);
+impl PlanToken {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for PlanToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlanToken(<redacted>)")
+    }
 }
 /// One deduplicated create/reply. `key` digests actor, operation (and thread) and client key;
 /// `request` digests the request content so a reused key with other content is rejected.
@@ -162,7 +184,8 @@ pub struct ReviewVersion {
     pub review: ReviewDoc,
 }
 impl ReviewVersion {
-    /// Moves the review and anchor URLs onto `base`, keeping the route path, query and fragment.
+    /// Moves the review and anchor URLs onto `base`, keeping the route path (a compare range or
+    /// `plans/<plan>`), query and fragment.
     /// Instances share one store but each serves on its own origin (a local port or a hosted
     /// base with its own path prefix).
     pub fn rebased(mut self, base: &url::Url) -> Self {
@@ -178,7 +201,7 @@ fn rebase_url(value: &mut String, base: &url::Url) {
         return;
     };
     let mut url = base.clone();
-    match compare_route(stored.path()) {
+    match compare_route(stored.path()).or_else(|| plan_route(stored.path())) {
         Some(route) => url.set_path(&format!("{}{route}", base.path())),
         None => url.set_path(stored.path()),
     }
@@ -199,7 +222,17 @@ fn compare_route(path: &str) -> Option<&str> {
     let route = &path[skipped..];
     (!segments[owner].is_empty() && !segments[owner + 1].is_empty()).then_some(route)
 }
-/// The response view of a stored document: everything except idempotency records.
+/// The `plans/<plan>` tail of a plan review URL path, without the base path prefix of the
+/// deployment that stored it. The plan segment is `encodeURIComponent`-encoded, so it never
+/// holds a `/`.
+fn plan_route(path: &str) -> Option<&str> {
+    let (rest, plan) = path.rsplit_once('/')?;
+    let prefix = rest.strip_suffix("plans")?;
+    (!plan.is_empty() && (prefix.is_empty() || prefix.ends_with('/')))
+        .then(|| &path[prefix.len()..])
+}
+/// The response view of a stored document: everything except idempotency records and the plan
+/// access token.
 fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Public<'a> {
@@ -223,6 +256,7 @@ fn public_review<S: serde::Serializer>(doc: &ReviewDoc, serializer: S) -> Result
         created_at,
         updated_at,
         idempotency: _,
+        access_token: _,
     } = doc;
     Public {
         repository,
@@ -263,6 +297,27 @@ mod tests {
         let mut value = stored.to_owned();
         rebase_url(&mut value, &base.parse().unwrap());
         value
+    }
+
+    #[test]
+    fn rebasing_moves_plan_review_urls_across_base_prefixes() {
+        let route = "plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fp#item";
+        let hosted = format!("https://review.example/review/{route}");
+        let local = format!("http://127.0.0.1:4000/{route}");
+        assert_eq!(
+            rebased(&hosted, "http://127.0.0.1:5000/"),
+            format!("http://127.0.0.1:5000/{route}")
+        );
+        assert_eq!(rebased(&local, "https://review.example/review/"), hosted);
+        // `xplans/...` and a bare `plans/` aren't plan routes.
+        assert_eq!(
+            rebased("https://h/p/xplans/abc", "http://l/x/"),
+            "http://l/p/xplans/abc"
+        );
+        assert_eq!(
+            rebased("https://h/p/plans/", "http://l/x/"),
+            "http://l/p/plans/"
+        );
     }
 
     #[test]
@@ -307,8 +362,10 @@ mod tests {
     }
 
     #[test]
-    fn public_review_omits_idempotency_records() {
+    fn public_review_omits_idempotency_records_and_the_access_token() {
         let mut doc = test_support::doc();
+        doc.access_token = Some(PlanToken::new("secret-token".into()));
+        assert!(!format!("{doc:?}").contains("secret-token"));
         doc.idempotency.push(IdempotencyRecord {
             key: "k".into(),
             request: "r".into(),
@@ -319,6 +376,7 @@ mod tests {
         assert!(stored.get("idempotency").is_some());
         let mut expected = stored;
         expected.as_object_mut().unwrap().remove("idempotency");
+        expected.as_object_mut().unwrap().remove("access_token");
         assert_eq!(public, expected);
         let version = serde_json::to_value(ReviewVersion {
             revision: 1,

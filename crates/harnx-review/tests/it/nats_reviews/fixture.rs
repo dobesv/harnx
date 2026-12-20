@@ -303,7 +303,10 @@ async fn replica(
         service.clone(),
         store.clone(),
         AccessMode::OAuth(Arc::clone(&auth)),
-        None,
+        runtime::PlanRoutes {
+            source: Arc::new(harnx_review::plan_source::NatsPlanSource::new(js.clone())),
+            access: Default::default(),
+        },
         &Bounds::default(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

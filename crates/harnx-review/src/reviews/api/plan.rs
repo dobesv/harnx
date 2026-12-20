@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Browser routes for plan reviews. Local mode only: [`crate::runtime::Runtime::router`]
-//! mounts them there and hosted routers never do.
+//! Browser routes for plan reviews, in both modes: the page shell at `/plans/{plan}` and the
+//! plan API under `/api/plans/{plan}`.
 //!
-//! A plan is served only when it has a review document (created by linking the plan), and an
-//! attachment only when the plan's items link it. There is no generic `cid:` read. Plan reviews
-//! have no viewed state and no event stream: the page reloads after each mutation.
+//! A plan is served only when it has a review document (created by linking the plan) and the
+//! request carries that document's token ([`access`]). Attachments are not served here: they
+//! come from the separate attachment listener ([`attachment`]), and only when the plan's items
+//! link them. There is no generic `cid:` read. Plan reviews have no viewed state and no event
+//! stream: the page reloads after each mutation.
 //!
 //! `{plan}` in every path is the canonical plan index URL encoded once with
 //! `encodeURIComponent`, so the `%2F` in the agent segment arrives as `%252F` and decodes back
 //! to `%2F`.
 
+pub mod access;
+pub mod attachment;
 mod create;
 mod view;
 
+pub use access::{AttachmentOrigin, PlanAccess};
 pub use create::CreatePlanComment;
 pub use view::PreviewKind;
 
@@ -27,6 +32,7 @@ use crate::{
     error::{Error, Result},
     model::ReviewTarget,
     plan_source::{PlanSource, PlanUrl},
+    reviews::model::PlanToken,
     Service,
 };
 use axum::{
@@ -56,15 +62,25 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-/// Marker a handler puts in its response extensions to have the local security middleware send
-/// `X-Frame-Options: SAMEORIGIN` instead of `DENY`. Only image attachment previews set it.
-#[derive(Clone, Copy, Debug)]
-pub struct SameOriginFraming;
+/// `value` encoded like JavaScript's `encodeURIComponent`.
+fn encode_component(value: &str) -> String {
+    utf8_percent_encode(value, URI_COMPONENT).to_string()
+}
 
-/// The browser page of a plan review: `<base>plans/<encodeURIComponent(plan_url)>`.
+/// The browser page of a plan review without its token:
+/// `<base>plans/<encodeURIComponent(plan_url)>`. Stored as the review URL and shown in
+/// feedback; it opens nothing on its own.
 pub fn plan_page_url(base: &url::Url, plan: &PlanUrl) -> String {
-    let encoded = utf8_percent_encode(&plan.to_string(), URI_COMPONENT).to_string();
-    format!("{base}plans/{encoded}")
+    format!("{base}plans/{}", encode_component(&plan.to_string()))
+}
+
+/// The link `reviews_link_plan` returns: [`plan_page_url`] with the review's token.
+pub fn plan_link_url(base: &url::Url, plan: &PlanUrl, token: &PlanToken) -> String {
+    format!(
+        "{}?token={}",
+        plan_page_url(base, plan),
+        encode_component(token.expose())
+    )
 }
 
 /// State of the plan review routes.
@@ -73,16 +89,18 @@ pub struct PlanReviewState {
     pub service: Arc<Service>,
     pub store: Arc<ReviewStore>,
     pub plans: Arc<dyn PlanSource>,
+    pub access: Arc<PlanAccess>,
 }
 
 impl PlanReviewState {
-    /// Plan review routes, mounted under the public base prefix.
+    /// The plan page shell and the plan API, mounted under the public base prefix. They are
+    /// mounted together so neither can be enabled without the other.
     pub fn router(self) -> Router {
         let prefix = self.service.cache.config().prefix().to_owned();
         let routes = Router::new()
+            .route("/plans/{plan}", get(page))
             .route("/api/plans/{plan}", get(view::read))
             .route("/api/plans/{plan}/feedback", get(feedback))
-            .route("/api/plans/{plan}/attachment", get(view::attachment))
             .route("/api/plans/{plan}/comments", post(create::create))
             .route(
                 "/api/plans/{plan}/comments/{comment_id}",
@@ -122,43 +140,73 @@ impl PlanReviewState {
     }
 }
 
-/// The plan URL and its review target. The review document must exist: unlinked plans are not
-/// served.
-async fn linked(store: &ReviewStore, plan: &str) -> Result<(PlanUrl, ReviewTarget, ReviewVersion)> {
+async fn page(State(api): State<PlanReviewState>, Path(plan): Path<String>) -> Result<Response> {
+    crate::http::plan_page(
+        &api.service,
+        &plan,
+        api.access.attachment_source().as_deref(),
+    )
+    .await
+}
+
+/// The plan URL, its review target and the stored review, when the request may read it: the
+/// review document exists and the request carries its token. Anything else is the same 404.
+async fn linked(
+    api: &PlanReviewState,
+    plan: &str,
+    headers: &HeaderMap,
+) -> Result<(PlanUrl, ReviewTarget, ReviewVersion)> {
     let plan = PlanUrl::parse(plan)?;
     let target = ReviewTarget::Plan {
         plan_url: plan.to_string(),
     };
-    let review = store.read(&target).await?.ok_or(NOT_LINKED)?;
+    let review = api.store.read(&target).await?.ok_or(access::NOT_FOUND)?;
+    access::read(&review.review, access::token(headers))?;
     Ok((plan, target, review))
 }
 
-/// Submitted-only local reader. Uses the same host/origin gate as the plan read routes;
-/// hosted routers never mount it. Takes the verified browser like every plan route, so the
-/// handler refuses to run if it is ever mounted without [`crate::access::AccessMode::protect`].
+/// [`linked`] for a mutation of `generation`: the token must belong to that generation, so a
+/// page opened from an older link can't write to a newer review. Checked before the store's
+/// own generation fence, which still answers 410 when the review changes underneath.
+async fn linked_write(
+    api: &PlanReviewState,
+    plan: &str,
+    headers: &HeaderMap,
+    generation: &str,
+) -> Result<(PlanUrl, ReviewTarget)> {
+    let (plan, target, review) = linked(api, plan, headers).await?;
+    access::write(&review.review, access::token(headers), generation)?;
+    Ok((plan, target))
+}
+
+/// Submitted-only reader. Takes the verified browser like every plan route, so the handler
+/// refuses to run if it is ever mounted without [`crate::access::AccessMode::protect`].
 async fn feedback(
     _browser: VerifiedBrowser,
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
+    headers: HeaderMap,
     Query(query): Query<crate::reviews::feedback::FeedbackQuery>,
 ) -> Result<Response> {
-    let (_, target, stored) = linked(&api.store, &plan).await?;
+    let (_, target, stored) = linked(&api, &plan, &headers).await?;
     let result = crate::reviews::feedback::read_feedback(&target, &stored, &query)?;
     crate::http::bounded_json(&result)
 }
 
-/// [`linked`] for a route naming one comment: a malformed comment id is a 400, like the
+/// [`linked_write`] for a route naming one comment: a malformed comment id is a 400, like the
 /// commit review routes, before the review is read.
-async fn linked_comment(store: &ReviewStore, plan: &str, comment: &str) -> Result<ReviewTarget> {
+async fn linked_comment(
+    api: &PlanReviewState,
+    plan: &str,
+    comment: &str,
+    headers: &HeaderMap,
+    generation: &str,
+) -> Result<ReviewTarget> {
     crate::reviews::validation::generation_id(comment)?;
-    linked(store, plan).await.map(|(_, target, _)| target)
+    linked_write(api, plan, headers, generation)
+        .await
+        .map(|(_, target)| target)
 }
-
-const NOT_LINKED: Error = Error::new(
-    StatusCode::NOT_FOUND,
-    "plan_review_missing",
-    "no review for this plan; link the plan first",
-);
 const ITEM_CHANGED: Error = Error::new(
     StatusCode::CONFLICT,
     "plan_item_changed",
@@ -169,10 +217,11 @@ async fn edit(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
     browser: VerifiedBrowser,
+    headers: HeaderMap,
     Json(request): Json<EditComment>,
 ) -> Result<Response> {
     let actor = browser.actor();
-    let target = linked_comment(&api.store, &plan, &comment).await?;
+    let target = linked_comment(&api, &plan, &comment, &headers, &request.generation).await?;
     api.respond(
         api.store
             .edit_comment(&target, actor, &comment, &request)
@@ -184,10 +233,11 @@ async fn delete(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
     browser: VerifiedBrowser,
+    headers: HeaderMap,
     Json(request): Json<DeleteComment>,
 ) -> Result<Response> {
     let actor = browser.actor();
-    let target = linked_comment(&api.store, &plan, &comment).await?;
+    let target = linked_comment(&api, &plan, &comment, &headers, &request.generation).await?;
     api.respond(
         api.store
             .delete_comment(&target, actor, &comment, &request)
@@ -204,7 +254,7 @@ async fn reply(
 ) -> Result<Response> {
     let key = idempotency::header(&headers)?;
     let actor = browser.actor().into();
-    let target = linked_comment(&api.store, &plan, &comment).await?;
+    let target = linked_comment(&api, &plan, &comment, &headers, &request.generation).await?;
     let idempotency = key
         .map(|key| Idempotency::reply(&actor, &comment, key, &request.body))
         .transpose()?;
@@ -219,9 +269,10 @@ async fn complete(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
     _browser: VerifiedBrowser,
+    headers: HeaderMap,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
-    let target = linked_comment(&api.store, &plan, &comment).await?;
+    let target = linked_comment(&api, &plan, &comment, &headers, &request.generation).await?;
     api.respond(api.store.complete(&target, &comment, &request).await?)
 }
 
@@ -229,10 +280,11 @@ async fn submit(
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
     browser: VerifiedBrowser,
+    headers: HeaderMap,
     Json(request): Json<SubmitReview>,
 ) -> Result<Response> {
     let actor = browser.actor();
-    let (_, target, _) = linked(&api.store, &plan).await?;
+    let (_, target) = linked_write(&api, &plan, &headers, &request.generation).await?;
     api.respond(api.store.submit(&target, actor, &request).await?)
 }
 
@@ -248,6 +300,10 @@ mod tests {
         assert_eq!(
             plan_page_url(&base, &plan),
             "http://127.0.0.1:4000/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling"
+        );
+        assert_eq!(
+            plan_link_url(&base, &plan, &PlanToken::new("a-b_c".into())),
+            "http://127.0.0.1:4000/plans/cid%3Aplan%3Apantheon%252Fdaedalus%2FayLHiQ%2Fplan-review-tooling?token=a-b_c"
         );
     }
 }

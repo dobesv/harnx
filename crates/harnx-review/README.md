@@ -90,13 +90,22 @@ Run `harnx-review --help` for flags. Environment options:
 `HARNX_REVIEW_ADDR`, `HARNX_REVIEW_PUBLIC_BASE`, `HARNX_REVIEW_CACHE_ROOT`,
 `HARNX_REVIEW_WEB_ASSETS`, `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
 `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`,
-`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_AUTH_CONFIG` and
+`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_AUTH_CONFIG`,
+`HARNX_REVIEW_ATTACHMENT_BASE`, `HARNX_REVIEW_ATTACHMENT_ADDR` and
 `HARNX_REVIEW_SESSION_CLUSTER` (see [Agent tools](#agent-tools)).
 
 `--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`) picks the mode: with it harnx-review runs the
 hosted OAuth service on `--addr` (default `127.0.0.1:8086`), without it [local
 mode](#local-mode). `--addr` requires `--auth-config`, so `harnx-review --addr 0.0.0.0:8086`
 alone fails at argument parsing.
+
+Plan attachments are served by a second listener on their own origin, never by the review
+listener. In OAuth mode set `--attachment-base` (`HARNX_REVIEW_ATTACHMENT_BASE`) to a URL on
+a host other than `--public-base`'s; the listener binds `--attachment-addr`
+(`HARNX_REVIEW_ATTACHMENT_ADDR`, default `127.0.0.1:8087`) and answers `healthz` under the
+base path. Without `--attachment-base` plans list attachments but don't serve them. Local mode
+binds the attachment listener on a second random loopback port and rejects both flags. See
+[Plan review](../../docs/deployment/review.md#plan-review) for ingress and log advice.
 
 ## Local mode
 
@@ -152,8 +161,8 @@ harnx-review
   the new version ignores that tree. Stop the old local processes, then delete it with
   `rm -rf ~/.cache/harnx-review/instances` (or the same path under your
   `--cache-root`).
-- `--addr` (or `HARNX_REVIEW_ADDR`) fails at argument parsing; `--public-base` and GitHub
-  App credentials are rejected at startup. OAuth (`/auth/*`) routes aren't mounted.
+- `--addr` (or `HARNX_REVIEW_ADDR`) fails at argument parsing; `--public-base`,
+  `--attachment-base` and GitHub App credentials are rejected at startup. OAuth (`/auth/*`) routes aren't mounted.
 - Every request must carry `Host: <bound addr>`. Writes also need
   `Origin: http://<bound addr>` and the `x-csrf-token` from `GET api/auth/session`, and
   API reads marked cross-site by `Sec-Fetch-Site` are refused. This protects the port
@@ -207,7 +216,9 @@ gate. Pass `grant.repo_access()` to the `Service::*_with` methods: `RepoAccess::
 over the gate's backend-side authorization so the service doesn't repeat it, and
 `RepoAccess::Checked(id)` makes `Service` run it itself. Either way `Service` checks the
 canonical repo id. `runtime::router(service, store, access, plans, bounds)` composes the
-complete routes; `runtime::Runtime::router()` is the same for a started runtime.
+complete routes; `runtime::Runtime::router()` is the same for a started runtime, and
+`Runtime::attachment_router()` returns the attachment listener's routes when attachments are
+served. `Runtime::servers()` pairs each router with its bound listener.
 
 | Route | Request / response |
 | --- | --- |
@@ -603,8 +614,10 @@ submit reviews. After editing selected text, author must explicitly resubmit.
 ## Agent tools
 
 harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
-`reviews_link_plan` in local mode only, `reviews_feedback`, `reviews_reply`,
-`reviews_resolve`) in both modes. `reviews_link` records which harnx session opened a review in the
+`reviews_link_plan`, `reviews_feedback`, `reviews_reply`, `reviews_resolve`) in both modes.
+`reviews_link_plan` returns a plan page link carrying a capability token (`?token=`); see
+[Plan reviews](docs/state-api.md#plan-reviews) for the token and attachment origin.
+`reviews_link` records which harnx session opened a review in the
 `harnx_review_registrations` bucket, and a Submit that changes a reviewer's ready selection
 prompts every linked session with the submitted feedback. Pantheon starts the local server through
 `packages/pantheon/tool_servers/reviews.yaml`. See

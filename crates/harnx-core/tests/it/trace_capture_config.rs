@@ -181,6 +181,8 @@ fn built_in_suffixes_exclude_credential_tools() {
         "github_connect",
         "github_disconnect",
         "github_credential_status",
+        "reviews_link_plan",
+        "review__reviews_link_plan",
         // The raw NATS alias of the credential toolsets' `environment` tool.
         "environment",
     ] {
@@ -194,6 +196,7 @@ fn built_in_suffixes_exclude_credential_tools() {
         "deploy_environment",
         "environment_list",
         "fs_read",
+        "reviews_link",
     ] {
         assert!(!config.is_excluded_tool(name), "{name}");
     }

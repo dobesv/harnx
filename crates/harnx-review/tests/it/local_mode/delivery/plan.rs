@@ -67,13 +67,17 @@ async fn plan_submit_prompts_current_generation_sessions_with_the_selected_comme
     );
     let text = &first_prompts[0].1;
     let plan_url = s.plan.to_string();
+    // The prompt names the bare page URL: the link's token stays out of delivered text.
+    let (page, token) = linked["url"]
+        .as_str()
+        .unwrap()
+        .split_once("?token=")
+        .unwrap();
     assert!(
-        text.starts_with(&format!(
-            "Plan review submitted for {plan_url}\n{}\n",
-            linked["url"].as_str().unwrap()
-        )),
+        text.starts_with(&format!("Plan review submitted for {plan_url}\n{page}\n")),
         "{text}"
     );
+    assert!(!text.contains(token), "{text}");
     for expected in [
         format!("plan_url: {plan_url}"),
         format!("generation: {}", draft.generation.as_str().unwrap()),

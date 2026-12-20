@@ -8,7 +8,7 @@ use ring::{
 };
 use sha2::{Digest, Sha256};
 
-pub(super) fn random_secret() -> Result<String> {
+pub(crate) fn random_secret() -> Result<String> {
     let mut bytes = [0; super::config::OPAQUE_RANDOM_BYTES];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -24,7 +24,7 @@ pub(super) fn digest(value: &str) -> String {
 pub(super) fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
-pub(super) fn constant_eq(actual: &str, expected: &str) -> bool {
+pub(crate) fn constant_eq(actual: &str, expected: &str) -> bool {
     // HMAC verification supplies constant-time equality without a second crypto implementation.
     let key = hmac::Key::new(hmac::HMAC_SHA256, b"harnx-review-equality-v1");
     let tag = hmac::sign(&key, expected.as_bytes());

@@ -26,7 +26,7 @@ pub(super) async fn runtime_config(State(state): State<AppState>) -> Json<Runtim
     Json(RuntimeConfig {
         public_base: base.to_string(),
         api_base: format!("{base}api/"),
-        auth_required: !state.local,
+        auth_required: state.access.auth_required(),
     })
 }
 pub(super) async fn compare_page(
@@ -43,32 +43,46 @@ pub(super) async fn compare_page(
     }
     index(State(state)).await
 }
-/// Images a plan page may load: its own origin (attachment previews) and inline data. Plan
-/// Markdown is agent-written, so a remote image would let it make the reviewer's browser
-/// fetch arbitrary URLs.
-const PLAN_PAGE_CSP: &str = "img-src 'self' data: blob:";
+/// Images a plan page may load: its own origin, inline data and, when attachments are enabled,
+/// exactly the attachment origin. Plan Markdown is agent-written, so a remote image would let it
+/// make the reviewer's browser fetch arbitrary URLs.
+const PLAN_PAGE_IMAGES: &str = "img-src 'self' data: blob:";
+
+/// The plan page's CSP for an attachment origin (`scheme://host[:port]`), if attachments are on.
+pub(crate) fn plan_page_csp(attachment_source: Option<&str>) -> String {
+    match attachment_source {
+        Some(source) => format!("{PLAN_PAGE_IMAGES} {source}"),
+        None => PLAN_PAGE_IMAGES.to_owned(),
+    }
+}
 
 /// SPA shell for `/plans/<encodeURIComponent(plan url)>`. The path is decoded once, so the
-/// `%2F` inside the plan URL's agent segment survives.
-pub(super) async fn plan_page(
-    State(state): State<AppState>,
-    Path(plan): Path<String>,
+/// `%2F` inside the plan URL's agent segment survives. The shell holds no plan data, so it is
+/// served without the token; the plan API checks it.
+pub(crate) async fn plan_page(
+    service: &crate::Service,
+    plan: &str,
+    attachment_source: Option<&str>,
 ) -> Result<Response> {
-    crate::plan_source::PlanUrl::parse(&plan)?;
-    let mut response = index(State(state)).await?;
+    crate::plan_source::PlanUrl::parse(plan)?;
+    let mut response = index_page(service).await?;
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static(PLAN_PAGE_CSP),
+        header::HeaderValue::from_str(&plan_page_csp(attachment_source))
+            .map_err(|_| Error::internal())?,
     );
     Ok(response)
 }
 pub(super) async fn index(State(state): State<AppState>) -> Result<Response> {
-    let base = state.service.cache.config().public_base.as_str();
+    index_page(&state.service).await
+}
+async fn index_page(service: &crate::Service) -> Result<Response> {
+    let base = service.cache.config().public_base.as_str();
     let base = base
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;");
-    if let Some(root) = &state.service.cache.config().web_assets {
+    if let Some(root) = &service.cache.config().web_assets {
         let asset = serve_asset(root, "index.html").await?;
         let bytes = axum::body::to_bytes(asset.into_body(), policy::HTTP_RESPONSE_BYTES)
             .await

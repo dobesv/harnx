@@ -5,7 +5,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import App from '../App.tsx';
 import { PlanMarkdown } from '../components/PlanMarkdown.tsx';
-import { buildCompareUrl, buildPlanUrl, parseCompareRoute } from '../lib/routes.ts';
+import {
+  buildCompareUrl,
+  buildPlanUrl,
+  normalizeReturnTo,
+  parseCompareRoute,
+} from '../lib/routes.ts';
 import type { PlanReviewView, ReviewComment, ReviewVersion } from '../types.ts';
 
 const PLAN_URL = 'cid:plan:pantheon%2Fdaedalus/ayLHiQ/plan-review-tooling';
@@ -17,6 +22,11 @@ const PNG_ATT_URL =
   'cid:media:pantheon%2Fdaedalus/ayLHiQ/1111111111111111111111111111111111111111111111111111111111111111';
 const PDF_ATT_URL =
   'cid:media:pantheon%2Fdaedalus/ayLHiQ/2222222222222222222222222222222222222222222222222222222222222222';
+// The server hands out attachment links on their own origin; the SPA uses them verbatim.
+const ATTACHMENT_ORIGIN = `http://attachments.test/plans/${encodeURIComponent(PLAN_URL)}/cred`;
+const HTML_HREF = `${ATTACHMENT_ORIGIN}/media/pantheon%252Fdaedalus/ayLHiQ/b9756446053911150726835683a1baf9b10853740e64b0e78919d1362058918c`;
+const PNG_HREF = `${ATTACHMENT_ORIGIN}/media/pantheon%252Fdaedalus/ayLHiQ/1111111111111111111111111111111111111111111111111111111111111111`;
+const PLAN_TOKEN = 'plan-token-1';
 
 const SESSION = {
   actor: { github_user_id: 7, login: 'alice' },
@@ -71,6 +81,7 @@ function makePlanView(overrides?: Partial<PlanReviewView>): PlanReviewView {
     plan_url: PLAN_URL,
     page_url: pageUrl,
     max_attachment_bytes: 5_242_880,
+    attachments_enabled: true,
     items: [
       {
         kind: 'index',
@@ -102,6 +113,7 @@ function makePlanView(overrides?: Partial<PlanReviewView>): PlanReviewView {
         eligible: true,
         preview: 'html',
         referenced_by: [PLAN_URL],
+        href: HTML_HREF,
       },
       {
         url: PNG_ATT_URL,
@@ -110,6 +122,7 @@ function makePlanView(overrides?: Partial<PlanReviewView>): PlanReviewView {
         eligible: true,
         preview: 'image',
         referenced_by: [PLAN_URL],
+        href: PNG_HREF,
       },
       {
         url: PDF_ATT_URL,
@@ -119,6 +132,7 @@ function makePlanView(overrides?: Partial<PlanReviewView>): PlanReviewView {
         preview: 'none',
         reason: 'too_large',
         referenced_by: [NOTE_URL],
+        href: null,
       },
     ],
     review: reviewVersion,
@@ -149,7 +163,27 @@ describe('plan review routes', () => {
     expect(parsed).toEqual({
       kind: 'plan',
       planUrl: PLAN_URL,
+      token: null,
     });
+  });
+
+  it('keeps the plan link token from the query string', () => {
+    const built = buildPlanUrl('http://localhost/review/', PLAN_URL);
+    expect(parseCompareRoute(built, `?token=${PLAN_TOKEN}`, 'http://localhost/review/')).toEqual({
+      kind: 'plan',
+      planUrl: PLAN_URL,
+      token: PLAN_TOKEN,
+    });
+    expect(parseCompareRoute(built, '?token=', 'http://localhost/review/')).toMatchObject({
+      token: null,
+    });
+  });
+
+  it('keeps the token through the sign-in return path', () => {
+    const built = buildPlanUrl('http://localhost/review/', PLAN_URL);
+    expect(normalizeReturnTo(built, `?token=${PLAN_TOKEN}`, 'http://localhost/review/')).toBe(
+      `${built}?token=${PLAN_TOKEN}`,
+    );
   });
 
   it('rejects malformed or double-decoded plan routes', () => {
@@ -300,7 +334,7 @@ describe('PlanMarkdown security and rendering', () => {
 
   it('opens eligible HTML attachment CID links (ordinary and image-style) in a new tab while keeping ineligible CID links in-page', async () => {
     const onSelectCidUrl = vi.fn();
-    const htmlResolvedUrl = `/api/plans/${encodeURIComponent(PLAN_URL)}/attachment?url=${encodeURIComponent(HTML_ATT_URL)}`;
+    const htmlResolvedUrl = HTML_HREF;
     const htmlAttachmentUrls = new Map([[HTML_ATT_URL, htmlResolvedUrl]]);
     const content = [
       `[Open Mockup](${HTML_ATT_URL})`,
@@ -451,6 +485,7 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     let conflictOnce = true;
     let failRangeOnce = true;
     const requestedUrls: string[] = [];
+    const seenReviewTokens: (string | null)[] = [];
     const seenCsrfHeaders: (string | null)[] = [];
     const seenIdempotencyKeys: (string | null)[] = [];
     const seenCreatePayloads: Array<{
@@ -467,6 +502,12 @@ describe('PlanWorkspace end-to-end UI flow', () => {
       selected: Array<{ id: string; content_version: number }>;
     }> = [];
 
+    // Opened from a tokenized plan link, as reviews_link_plan hands it out.
+    window.history.replaceState(
+      null,
+      '',
+      `${buildPlanUrl('http://localhost/', PLAN_URL)}?token=${PLAN_TOKEN}`,
+    );
     const eventSourceMock = vi.fn();
     vi.stubGlobal('EventSource', eventSourceMock);
 
@@ -478,6 +519,9 @@ describe('PlanWorkspace end-to-end UI flow', () => {
         const url = String(input);
         requestedUrls.push(url);
         const headers = new Headers(init?.headers);
+        if (url.startsWith(planApiBase)) {
+          seenReviewTokens.push(headers.get('X-Review-Token'));
+        }
 
         if (url.endsWith('/api/config')) {
           return jsonResponse({
@@ -714,8 +758,8 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     const htmlSidebarLink = within(sidebar).getByRole('link', { name: /b9756446/i });
     expect(htmlSidebarLink).toHaveAttribute('target', '_blank');
     expect(htmlSidebarLink).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(htmlSidebarLink.getAttribute('href')).toContain('/attachment?url=');
-    expect(screen.getByAltText(/Attachment preview for/i)).toBeInTheDocument();
+    expect(htmlSidebarLink).toHaveAttribute('href', HTML_HREF);
+    expect(screen.getByAltText(/Attachment preview for/i)).toHaveAttribute('src', PNG_HREF);
     expect(screen.getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
 
     // Source / Rendered toggle strips front matter in Rendered mode
@@ -806,6 +850,10 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     const callsBeforeRefresh = getPlanCalls;
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(getPlanCalls).toBe(callsBeforeRefresh + 1));
+    // Every plan API call, reads and writes alike (comment, reply, complete, submit, refresh),
+    // carried the plan link's token.
+    expect(seenReviewTokens.length).toBeGreaterThan(10);
+    expect(seenReviewTokens.every((v) => v === PLAN_TOKEN)).toBe(true);
   });
 
   it('supports comment edit with 409 baseline reconciliation, newer-draft preservation, and two-step delete', async () => {
@@ -1653,6 +1701,138 @@ describe('PlanWorkspace end-to-end UI flow', () => {
     expect(screen.getByText('L1 feedback')).toBeInTheDocument();
   });
 
+  it('reloads the plan with the new token when the link token changes', async () => {
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    const first = makePlanView();
+    const second: PlanReviewView = {
+      ...first,
+      items: first.items.map((item) =>
+        item.kind === 'index' ? { ...item, title: 'Second Token Plan' } : item,
+      ),
+    };
+    const seen: (string | null)[] = [];
+    let releaseSecond: (() => void) | null = null;
+    stubPlanFetch(async (url, method, init) => {
+      if (url === planApiBase && method === 'GET') {
+        const token = new Headers(init?.headers).get('X-Review-Token');
+        seen.push(token);
+        if (token === 'second') {
+          await new Promise<void>((resolve) => {
+            releaseSecond = resolve;
+          });
+          return jsonResponse(second);
+        }
+        return jsonResponse(first);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+    const planPath = buildPlanUrl('http://localhost/', PLAN_URL);
+    window.history.replaceState(null, '', `${planPath}?token=first`);
+
+    render(<App />);
+    await screen.findByRole('region', { name: 'Plan: Plan Review Tooling' });
+    expect(seen).toEqual(['first']);
+
+    act(() => {
+      window.history.pushState(null, '', `${planPath}?token=second`);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => expect(seen).toEqual(['first', 'second']));
+    // While the new token's read is in flight, the plan read with the old token is gone.
+    expect(screen.queryByRole('region', { name: 'Plan: Plan Review Tooling' })).toBeNull();
+    await act(async () => {
+      releaseSecond!();
+    });
+    await screen.findByRole('region', { name: 'Plan: Second Token Plan' });
+  });
+
+  it('loads a plan opened during a read cooldown once the cooldown ends', async () => {
+    vi.useFakeTimers();
+    const flushMicrotasks = async () => {
+      await act(async () => {
+        for (let i = 0; i < 12; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+    try {
+      const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+      const seen: (string | null)[] = [];
+      stubPlanFetch(async (url, method, init) => {
+        if (url === planApiBase && method === 'GET') {
+          const token = new Headers(init?.headers).get('X-Review-Token');
+          seen.push(token);
+          if (token === 'first') {
+            return new Response(
+              JSON.stringify({ error: 'rate_limited', message: 'Slow down', retry_after_seconds: 5 }),
+              { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '5' } },
+            );
+          }
+          return jsonResponse(makePlanView());
+        }
+        return jsonResponse({ error: 'unexpected', message: url }, 500);
+      });
+      const planPath = buildPlanUrl('http://localhost/', PLAN_URL);
+      window.history.replaceState(null, '', `${planPath}?token=first`);
+
+      render(<App />);
+      await flushMicrotasks();
+      expect(screen.getByRole('heading', { name: 'Rate limit reached' })).toBeInTheDocument();
+
+      // A new token remounts the workspace during the cooldown: its first read waits.
+      act(() => {
+        window.history.pushState(null, '', `${planPath}?token=second`);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await flushMicrotasks();
+      expect(seen).toEqual(['first']);
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await flushMicrotasks();
+      expect(seen).toEqual(['first', 'second']);
+      expect(screen.getByRole('region', { name: 'Plan: Plan Review Tooling' })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says attachments are not configured when the server has no attachment origin', async () => {
+    const base = makePlanView();
+    // What a hosted server without --attachment-base answers: eligible, but nowhere to load from.
+    const view: PlanReviewView = {
+      ...base,
+      attachments_enabled: false,
+      attachments: base.attachments.map((att) => ({ ...att, href: null })),
+    };
+    const planApiBase = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
+    stubPlanFetch(async (url, method) => {
+      if (url === planApiBase && method === 'GET') {
+        return jsonResponse(view);
+      }
+      return jsonResponse({ error: 'unexpected', message: url }, 500);
+    });
+
+    render(<App />);
+    const htmlCard = await screen.findByRole('region', { name: /Attachment .*b9756446/i });
+    const pngCard = screen.getByRole('region', { name: /Attachment .*11111111/i });
+    for (const card of [htmlCard, pngCard]) {
+      expect(within(card).getByText('not configured')).toBeInTheDocument();
+      expect(
+        within(card).getByText("Attachments aren't configured on this review server"),
+      ).toBeInTheDocument();
+      expect(within(card).getByRole('button', { name: 'Comment on attachment' })).toBeInTheDocument();
+    }
+    expect(screen.queryByAltText(/Attachment preview for/i)).toBeNull();
+    // Nothing points at the old same-origin attachment route.
+    for (const link of screen.queryAllByRole('link')) {
+      expect(link.getAttribute('href') ?? '').not.toContain('/attachment');
+    }
+    // The oversized PDF still explains its own reason.
+    expect(screen.getByText('Attachment exceeds preview size limit')).toBeInTheDocument();
+  });
+
   it('shows transient retry message for unavailable attachments (not no-preview) and allows commenting on them', async () => {
     const unavailableUrl =
       'cid:media:pantheon%2Fdaedalus/ayLHiQ/3333333333333333333333333333333333333333333333333333333333333333';
@@ -1670,6 +1850,7 @@ describe('PlanWorkspace end-to-end UI flow', () => {
           preview: 'none',
           reason: 'unavailable',
           referenced_by: [TASK_URL],
+          href: null,
         },
         {
           url: missingUrl,
@@ -1679,6 +1860,7 @@ describe('PlanWorkspace end-to-end UI flow', () => {
           preview: 'none',
           reason: 'missing',
           referenced_by: [NOTE_URL],
+          href: null,
         },
       ],
     };
@@ -5476,12 +5658,13 @@ describe('PlanWorkspace end-to-end UI flow', () => {
           preview: 'html',
           reason: 'too_large',
           referenced_by: [PLAN_URL],
+          href: null,
         },
       ],
     };
 
     const planApiUrl = `http://localhost/api/plans/${encodeURIComponent(PLAN_URL)}`;
-    const expectedHtmlHref = `${planApiUrl}/attachment?url=${encodeURIComponent(HTML_ATT_URL)}`;
+    const expectedHtmlHref = HTML_HREF;
     const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
     const scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock;

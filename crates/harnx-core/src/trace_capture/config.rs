@@ -11,13 +11,16 @@ pub const MAX_MAX_BYTES: usize = 262_144;
 
 /// Tool-name suffixes whose tools handle credentials. Matching by suffix also
 /// catches prefixed names such as `pkg__aws_creds_environment`.
-pub const BUILTIN_EXCLUDED_SUFFIXES: [&str; 6] = [
+/// `reviews_link_plan` returns a plan review link whose `?token=` opens the
+/// review, so its result is a credential too.
+pub const BUILTIN_EXCLUDED_SUFFIXES: [&str; 7] = [
     "proxy_auth_environment",
     "aws_creds_environment",
     "k8s_creds_environment",
     "_connect",
     "_disconnect",
     "_credential_status",
+    "reviews_link_plan",
 ];
 
 /// Tool names excluded only as a whole name. The credential toolsets

@@ -20,8 +20,13 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use chrono::Utc;
+use harnx_blob_store::plans::{self, PlanDocument, PlanFrontMatter};
+use harnx_core::cid_url::{CidUrl, PlanItem, SessionRef};
 use harnx_credentials::Keyring;
 use harnx_review::{
     access::AccessMode,
@@ -32,7 +37,14 @@ use harnx_review::{
     config::{Limits, ServiceConfig, SourceMode},
     github::{Backend, Endpoints, Github},
     listener::Bounds,
-    reviews::{ReviewPolicy, ReviewStore},
+    plan_source::{NatsPlanSource, PlanSource},
+    reviews::{
+        api::plan::{
+            attachment::{self as plan_attachment, AttachmentState},
+            AttachmentOrigin, PlanAccess,
+        },
+        ReviewPolicy, ReviewStore,
+    },
     runtime, Service,
 };
 use serde::Deserialize;
@@ -52,6 +64,17 @@ const TOKEN: &str = "fixture-service-token";
 const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
 const ACCESS_TOKEN: &str = "user-access-secret-marker";
 const REFRESH_TOKEN: &str = "rotating-refresh-secret-marker";
+/// The plan's owner: a namespaced agent, so attachment URLs carry `%2F` in the agent segment.
+const PLAN_AGENT: &str = "pantheon/daedalus";
+const PLAN_SESSION: &str = "ayHost";
+const PLAN_SLUG: &str = "hosted-plan-e2e";
+/// A 1x1 PNG, previewed cross-origin from the attachment host.
+const PNG_ATTACHMENT: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+/// The attachment host: another loopback IP than the review host's 127.0.0.1, so attachments
+/// load cross-site, with a path prefix the proxy must keep.
+const ATTACHMENT_HOST: &str = "127.0.0.2";
+const ATTACHMENT_PREFIX: &str = "review-files/";
 
 #[derive(Clone)]
 struct MockPr {
@@ -69,11 +92,13 @@ struct MockState {
 
 struct ReplicaNode {
     url: String,
+    attachment_url: String,
     cache_dir: PathBuf,
     service: Arc<Service>,
     access: AccessMode,
     _store: Arc<ReviewStore>,
     _server: tokio::task::JoinHandle<()>,
+    _attachment_server: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -88,6 +113,7 @@ struct ProxyState {
     base_sha: String,
     agent_a: Arc<ReviewAgent>,
     agent_b: Arc<ReviewAgent>,
+    plan_url: String,
     _git_server: Arc<tokio::task::JoinHandle<()>>,
     _mock_server: Arc<tokio::task::JoinHandle<()>>,
 }
@@ -127,6 +153,13 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     let proxy_url = format!("http://{proxy_addr}");
     let public_base = Url::parse(&format!("{proxy_url}/review/"))?;
+    let attachment_listener = tokio::net::TcpListener::bind((ATTACHMENT_HOST, 0)).await?;
+    let attachment_base = Url::parse(&format!(
+        "http://{}/{ATTACHMENT_PREFIX}",
+        attachment_listener.local_addr()?
+    ))?;
+    // The session endpoint as the browser reaches it, for the mockup's isolation probe.
+    let session_url = public_base.join("api/auth/session")?;
     let auth_config = build_fixture_auth_config(keyring_file, oauth_secret_file);
 
     let replica_deps = ReplicaDeps {
@@ -137,6 +170,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         mock_origin: &mock_origin,
         git_url: &git_url,
         public_base: &public_base,
+        attachment_base: &attachment_base,
         web_assets: &web_assets,
     };
     let replica_a = spawn_replica("replica-a", &replica_deps).await?;
@@ -146,7 +180,16 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     let agent_a = start_agent(&nats_url, &replica_a).await?;
     let agent_b = start_agent(&nats_url, &replica_b).await?;
 
+    let plan_url = seed_plan(&js, &session_url).await?;
     let proxy_client = build_proxy_client()?;
+    let attachment_proxy = AttachmentProxy {
+        client: proxy_client.clone(),
+        upstreams: [
+            replica_a.attachment_url.clone(),
+            replica_b.attachment_url.clone(),
+        ],
+        active_replica: Arc::new(AtomicUsize::new(0)),
+    };
 
     println!(
         "READY {}",
@@ -158,6 +201,9 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
             "replica_b_url": replica_b.url,
             "base_sha": base_sha,
             "feature_sha": feature_sha,
+            "plan_url": plan_url,
+            "attachment_base": attachment_base.as_str(),
+            "session_url": session_url.as_str(),
         })
     );
 
@@ -167,21 +213,90 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         replica_b_url: replica_b.url,
         cache_a: replica_a.cache_dir,
         cache_b: replica_b.cache_dir,
-        active_replica: Arc::new(AtomicUsize::new(0)),
+        active_replica: Arc::clone(&attachment_proxy.active_replica),
         mock: mock_state,
         base_sha,
         agent_a,
         agent_b,
+        plan_url,
         _git_server: Arc::new(git_server),
         _mock_server: Arc::new(mock_server),
     };
 
+    let attachment_server = tokio::spawn(async move {
+        let app = Router::new()
+            .fallback(any(attachment_forward))
+            .with_state(attachment_proxy);
+        let _ = axum::serve(attachment_listener, app).await;
+    });
     axum::serve(proxy_listener, proxy_router(proxy_state))
         .with_graceful_shutdown(fixture_cli::shutdown_signal())
         .await?;
+    attachment_server.abort();
 
     drop(broker);
     Ok(())
+}
+
+/// A mockup that proves its script runs, tries to read the review session from its opaque
+/// origin, and loads a sibling attachment by relative URL.
+fn mockup_html(session_url: &Url, sibling: &str) -> String {
+    let session = serde_json::to_string(session_url.as_str()).expect("serialize URL");
+    format!(
+        r#"<!doctype html><html><head><title>Hosted Mockup</title></head><body>
+<h1>Hosted Mockup</h1>
+<p id="script-ran">no</p>
+<p id="session-read">pending</p>
+<img id="sibling" src="./{sibling}" alt="Sibling attachment">
+<script>
+document.getElementById('script-ran').textContent = 'yes';
+fetch({session}, {{ credentials: 'include' }})
+  .then(function (r) {{ return r.text(); }})
+  .then(
+    function (t) {{ document.getElementById('session-read').textContent = 'read:' + t; }},
+    function () {{ document.getElementById('session-read').textContent = 'blocked'; }}
+  );
+</script>
+</body></html>
+"#
+    )
+}
+
+/// Stores a plan that references a PNG and an HTML mockup from the same agent session, and
+/// returns the plan's URL.
+async fn seed_plan(
+    js: &async_nats::jetstream::Context,
+    session_url: &Url,
+) -> anyhow::Result<String> {
+    let session = SessionRef::new(Some(PLAN_AGENT.into()), PLAN_SESSION.into())?;
+    let index = CidUrl::Plan {
+        session: session.clone(),
+        slug: PLAN_SLUG.into(),
+        item: PlanItem::Index,
+    };
+    let kv = harnx_blob_store::ensure_plans_bucket(js, 1).await?;
+    let attachments = harnx_blob_store::create_or_open_attachments_bucket(js, 1).await?;
+    let png = STANDARD.decode(PNG_ATTACHMENT)?;
+    let png_hash = fixture_cli::sha256_hex(&png);
+    let png_url = harnx_blob_store::media_cid_url(&session, &png_hash);
+    harnx_blob_store::put_media(&attachments, &png_url, &png, "image/png").await?;
+    let html = mockup_html(session_url, &png_hash);
+    let html_url =
+        harnx_blob_store::media_cid_url(&session, &fixture_cli::sha256_hex(html.as_bytes()));
+    harnx_blob_store::put_media(&attachments, &html_url, html.as_bytes(), "text/html").await?;
+    let doc = plans::serialize_plan(&PlanDocument {
+        front: PlanFrontMatter {
+            id: PLAN_SLUG.into(),
+            title: Some("Hosted Plan E2E".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        },
+        body: format!(
+            "# Hosted Plan E2E\n\nMockup: [Hosted Mockup]({html_url})\n\nScreen: [Screen]({png_url})\n"
+        ),
+    })?;
+    plans::create_document(&kv, &index, &doc).await?;
+    Ok(index.to_string())
 }
 
 fn new_mock_state(remote: PathBuf, feature_sha: String) -> Arc<MockState> {
@@ -237,6 +352,8 @@ fn proxy_router(state: ProxyState) -> Router {
             post(fixture_force_push_and_gc),
         )
         .route("/__fixture/agent", post(fixture_agent))
+        .route("/__fixture/link-plan", post(fixture_link_plan))
+        .route("/__fixture/plan-feedback", post(fixture_plan_feedback))
         .fallback(any(proxy_forward))
         .with_state(state)
 }
@@ -249,6 +366,7 @@ struct ReplicaDeps<'a> {
     mock_origin: &'a Url,
     git_url: &'a Url,
     public_base: &'a Url,
+    attachment_base: &'a Url,
     web_assets: &'a Path,
 }
 
@@ -293,25 +411,50 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
     };
     let service = Service::new(service_config, github).await?;
     let access = AccessMode::OAuth(auth);
+    let plans: Arc<dyn PlanSource> = Arc::new(NatsPlanSource::new(deps.js.clone()));
+    let plan_access = Arc::new(PlanAccess::new(AttachmentOrigin {
+        base: Some(deps.attachment_base.clone()),
+    }));
     let app = runtime::router(
         Arc::clone(&service),
         store.clone(),
         access.clone(),
-        None,
+        runtime::PlanRoutes {
+            source: Arc::clone(&plans),
+            access: plan_access,
+        },
         &Bounds::default(),
+    );
+    // Each replica's own attachment listener, reached through the fixture's attachment host
+    // the way an ingress forwards the attachment base to `--attachment-addr`.
+    let attachments = plan_attachment::router(
+        AttachmentState {
+            store: store.clone(),
+            plans,
+            base_path: deps.attachment_base.path().to_owned(),
+        },
+        &Bounds::default(),
+        None,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    let attachment_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let attachment_url = format!("http://{}", attachment_listener.local_addr()?);
+    let attachment_server = tokio::spawn(async move {
+        let _ = axum::serve(attachment_listener, attachments).await;
+    });
     Ok(ReplicaNode {
         url,
+        attachment_url,
         cache_dir,
         service,
         access,
         _store: store,
         _server: server,
+        _attachment_server: attachment_server,
     })
 }
 
@@ -646,6 +789,23 @@ async fn proxy_forward(State(state): State<ProxyState>, request: Request) -> Res
     } else {
         &state.replica_b_url
     };
+    forward(&state.client, upstream, request).await
+}
+
+/// The attachment host's proxy: the active replica's attachment listener, path unchanged.
+#[derive(Clone)]
+struct AttachmentProxy {
+    client: reqwest::Client,
+    upstreams: [String; 2],
+    active_replica: Arc<AtomicUsize>,
+}
+
+async fn attachment_forward(State(state): State<AttachmentProxy>, request: Request) -> Response {
+    let upstream = &state.upstreams[state.active_replica.load(Ordering::SeqCst).min(1)];
+    forward(&state.client, upstream, request).await
+}
+
+async fn forward(client: &reqwest::Client, upstream: &str, request: Request) -> Response {
     let path_and_query = request
         .uri()
         .path_and_query()
@@ -659,7 +819,7 @@ async fn proxy_forward(State(state): State<ProxyState>, request: Request) -> Res
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
 
-    let mut req = state.client.request(method.clone(), &target_url);
+    let mut req = client.request(method.clone(), &target_url);
     for (name, value) in &req_headers {
         if is_forwarded_request_header(name.as_str()) {
             req = req.header(name, value);
@@ -849,6 +1009,31 @@ async fn fixture_agent(
         agent.call(42, &req.head_sha, &req.tool, args).await
     };
     Json(match result {
+        Ok(body) => json!({ "ok": true, "body": body }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    })
+}
+
+/// Links the seeded plan from the agent session next to replica A.
+async fn fixture_link_plan(State(state): State<ProxyState>) -> Json<Value> {
+    Json(match state.agent_a.link_plan(&state.plan_url).await {
+        Ok(body) => json!({ "ok": true, "body": body }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    })
+}
+
+#[derive(Deserialize)]
+struct PlanFeedbackRequest {
+    generation: String,
+}
+
+/// `reviews_feedback` on the seeded plan at `generation`, from the same agent session.
+async fn fixture_plan_feedback(
+    State(state): State<ProxyState>,
+    Json(req): Json<PlanFeedbackRequest>,
+) -> Json<Value> {
+    let args = json!({ "plan_url": state.plan_url, "generation": req.generation });
+    Json(match state.agent_a.invoke("feedback", args).await {
         Ok(body) => json!({ "ok": true, "body": body }),
         Err(error) => json!({ "ok": false, "error": error }),
     })

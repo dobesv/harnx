@@ -3,7 +3,7 @@
 //! Building blocks every HTTP listener shares: the outer request bounds with the response
 //! security headers, and the exact `Host` check that blocks DNS rebinding on loopback.
 
-use crate::{error::Error, policy, reviews::api::plan::SameOriginFraming};
+use crate::{error::Error, policy};
 use axum::{
     extract::{Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -46,13 +46,28 @@ impl Bounds {
 
     /// Wraps `app` so these bounds and the review headers cover every response it produces.
     pub fn wrap(&self, app: Router) -> Router {
-        app.layer(middleware::from_fn_with_state(self.clone(), bounded))
+        self.wrap_with(app, review_headers)
+    }
+
+    /// [`Self::wrap`] with other response headers, for the attachment listener.
+    pub fn wrap_with(&self, app: Router, headers: SetHeaders) -> Router {
+        app.layer(middleware::from_fn_with_state(
+            (self.clone(), headers),
+            bounded,
+        ))
     }
 }
 
-async fn bounded(State(bounds): State<Bounds>, request: Request, next: Next) -> Response {
+/// Adds a listener's fixed response headers.
+pub type SetHeaders = fn(&mut Response);
+
+async fn bounded(
+    State((bounds, headers)): State<(Bounds, SetHeaders)>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = admit(&bounds, request, next).await;
-    review_headers(&mut response);
+    headers(&mut response);
     response
 }
 
@@ -79,19 +94,23 @@ async fn admit(bounds: &Bounds, request: Request, next: Next) -> Response {
     }
 }
 
-/// Headers on every review-listener response. Only responses marked [`SameOriginFraming`]
-/// (plan image previews) may be framed, and only by this origin.
+/// Headers on every review-listener response. Nothing the review listener serves may be framed.
 fn review_headers(response: &mut Response) {
-    let framing = if response.extensions().get::<SameOriginFraming>().is_some() {
-        "SAMEORIGIN"
-    } else {
-        "DENY"
-    };
+    security_headers(response, "no-store");
+}
+
+/// Headers on every attachment-listener response: like [`review_headers`], and the bytes are
+/// private to the browser that fetched them.
+pub fn attachment_headers(response: &mut Response) {
+    security_headers(response, "private, no-store");
+}
+
+fn security_headers(response: &mut Response, cache: &'static str) {
     for (key, value) in [
-        (header::CACHE_CONTROL, "no-store"),
+        (header::CACHE_CONTROL, cache),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::X_FRAME_OPTIONS, framing),
+        (header::X_FRAME_OPTIONS, "DENY"),
     ] {
         response
             .headers_mut()
@@ -202,19 +221,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn marked_responses_may_be_framed_by_this_origin_in_either_mode() {
-        let app = Bounds::default().wrap(Router::new().route(
-            "/image",
-            get(|| async {
-                let mut response = "png".into_response();
-                response.extensions_mut().insert(SameOriginFraming);
-                response
-            }),
-        ));
+    async fn attachment_responses_are_private_and_never_framed() {
+        let app = Bounds::default().wrap_with(
+            Router::new().route("/image", get(|| async { "png" })),
+            attachment_headers,
+        );
         let (code, headers) = status(&app, "/image").await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
     #[test]

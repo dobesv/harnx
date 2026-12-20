@@ -58,6 +58,7 @@ impl Harness {
         link_deadline: Duration,
     ) -> Self {
         let client = async_nats::connect(f.nats_url()).await.unwrap();
+        let plans = local.runtime.plans.clone();
         let deps = ToolDeps {
             service: Arc::clone(&local.runtime.service),
             store: Arc::clone(&local.runtime.store),
@@ -66,7 +67,7 @@ impl Harness {
             retention: RETENTION,
             access: local.runtime.access.clone(),
             session_cluster: session_cluster.map(str::to_owned),
-            plans: Some(local.runtime.plans.clone()),
+            plans,
         };
         let tools = ReviewTools::open_with_link_deadline(deps, link_deadline)
             .await
@@ -694,7 +695,11 @@ async fn a_tool_server_failure_stops_http_and_is_returned() {
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         tools::serve_with_http(
-            vec![(listener, ok_router())],
+            vec![tools::HttpListener {
+                name: "review",
+                listener,
+                router: ok_router(),
+            }],
             None,
             Some(failing),
             std::future::pending(),
@@ -721,7 +726,11 @@ async fn shutdown_stops_http_then_joins_the_tool_server() {
         Ok(())
     };
     let server = tokio::spawn(tools::serve_with_http(
-        vec![(listener, ok_router())],
+        vec![tools::HttpListener {
+            name: "review",
+            listener,
+            router: ok_router(),
+        }],
         None,
         Some(tool_server),
         async {

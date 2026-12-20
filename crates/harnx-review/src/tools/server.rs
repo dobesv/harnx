@@ -21,8 +21,13 @@ pub fn scope_from_env() -> ServerScope {
         )
 }
 
-/// One HTTP listener and the router it serves.
-pub type HttpListener = (tokio::net::TcpListener, axum::Router);
+/// One HTTP listener, the name failures report it by, and the router it serves.
+pub struct HttpListener {
+    /// Such as `review` or `attachment`: errors say "<name> listener failed".
+    pub name: &'static str,
+    pub listener: tokio::net::TcpListener,
+    pub router: axum::Router,
+}
 
 type Unit = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>;
 
@@ -47,19 +52,29 @@ where
 
 type Starter = Box<dyn FnOnce(CancellationToken) -> Unit + Send>;
 
-fn http_unit((listener, router): HttpListener) -> Starter {
-    Box::new(move |stop: CancellationToken| -> Unit {
+/// A supervised listener: its name for errors, and how to run it.
+type Named = (&'static str, Starter);
+
+fn http_unit(
+    HttpListener {
+        name,
+        listener,
+        router,
+    }: HttpListener,
+) -> Named {
+    let start: Starter = Box::new(move |stop: CancellationToken| -> Unit {
         Box::pin(async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
                 .map_err(anyhow::Error::from)
         })
-    })
+    });
+    (name, start)
 }
 
 async fn supervise<T, F>(
-    units: Vec<Starter>,
+    units: Vec<Named>,
     reviews: Option<Arc<ReviewStore>>,
     tool_server: Option<T>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -92,24 +107,27 @@ where
         })
     };
     let mut fronts = tokio::task::JoinSet::new();
-    for unit in units {
+    let mut names = std::collections::HashMap::new();
+    for (name, unit) in units {
         let stop = stop.clone();
-        fronts.spawn(async move {
+        let handle = fronts.spawn(async move {
             // Cancels the siblings even when this listener panics.
             let _guard = stop.clone().drop_guard();
             let result = unit(stop.clone()).await;
             match result {
                 Ok(()) if stop.is_cancelled() => Ok(()),
-                Ok(()) => Err(anyhow::anyhow!("review listener stopped unexpectedly")),
-                Err(error) => Err(error.context("review listener failed")),
+                Ok(()) => Err(anyhow::anyhow!("{name} listener stopped unexpectedly")),
+                Err(error) => Err(error.context(format!("{name} listener failed"))),
             }
         });
+        names.insert(handle.id(), name);
     }
     let mut first_error = None;
-    while let Some(joined) = fronts.join_next().await {
-        let result = joined
-            .map_err(|error| anyhow::Error::from(error).context("review listener panicked"))
-            .and_then(|result| result);
+    while let Some(joined) = fronts.join_next_with_id().await {
+        let result = joined.map(|(_, result)| result).unwrap_or_else(|error| {
+            let name = names.get(&error.id()).copied().unwrap_or("HTTP");
+            Err(anyhow::Error::from(error).context(format!("{name} listener panicked")))
+        });
         keep_first(&mut first_error, result);
     }
     stop.cancel();
@@ -161,33 +179,40 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
-        ((listener, router), addr)
+        let listener = HttpListener {
+            name: "review",
+            listener,
+            router,
+        };
+        (listener, addr)
     }
 
     async fn closed(addr: SocketAddr) -> bool {
         TcpStream::connect(addr).await.is_err()
     }
 
-    fn failing(after: std::time::Duration) -> Starter {
-        Box::new(move |_stop| -> Unit {
+    fn failing(after: std::time::Duration) -> Named {
+        let start: Starter = Box::new(move |_stop| -> Unit {
             Box::pin(async move {
                 tokio::time::sleep(after).await;
                 Err(anyhow::anyhow!("listener broke"))
             })
-        })
+        });
+        ("attachment", start)
     }
 
-    fn http(listener: HttpListener) -> Starter {
+    fn http(listener: HttpListener) -> Named {
         http_unit(listener)
     }
 
-    fn panicking() -> Starter {
-        Box::new(|_stop| -> Unit {
+    fn panicking() -> Named {
+        let start: Starter = Box::new(|_stop| -> Unit {
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 panic!("listener panicked on purpose")
             })
-        })
+        });
+        ("attachment", start)
     }
 
     #[tokio::test]
@@ -223,6 +248,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(format!("{error:#}").contains("listener broke"), "{error:#}");
+            // The failure names the listener that broke, not the healthy one.
+            assert!(
+                error.to_string().contains("attachment listener failed"),
+                "{error:#}"
+            );
             assert!(closed(addr).await);
         }
     }
@@ -231,6 +261,7 @@ mod tests {
     async fn a_listener_ending_on_its_own_is_a_failure() {
         let (healthy, addr) = listener().await;
         let ended: Starter = Box::new(|_stop| -> Unit { Box::pin(async { Ok(()) }) });
+        let ended = ("attachment", ended);
         let error = supervise(
             vec![http(healthy), ended],
             None,
@@ -240,7 +271,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            error.to_string().contains("stopped unexpectedly"),
+            error
+                .to_string()
+                .contains("attachment listener stopped unexpectedly"),
             "{error:#}"
         );
         assert!(closed(addr).await);

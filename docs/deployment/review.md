@@ -143,6 +143,8 @@ auth config.
 | --- | --- | --- | --- |
 | `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON. Selects the mode: with it the service runs in OAuth (hosted) mode, without it in single-user [local mode](#local-mode-single-user-tool-server). |
 | `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for the HTTP listener in OAuth mode. Requires `--auth-config`; without it the command fails at argument parsing. Local mode always binds a random loopback port. |
+| `--attachment-base` | `HARNX_REVIEW_ATTACHMENT_BASE` | None | Public base URL for plan attachments, on a host other than `--public-base`'s (HTTPS unless loopback; may have a path prefix). Without it plans list attachments but don't serve them. OAuth mode only; local mode rejects it. |
+| `--attachment-addr` | `HARNX_REVIEW_ATTACHMENT_ADDR` | `127.0.0.1:8087` | TCP bind address of the attachment listener. Requires `--attachment-base`. Give each replica on one host its own port. |
 | `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | The bound address (`http://<addr>/`) for a loopback `--addr` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. Required when `--addr` isn't loopback. OAuth mode only. |
 | `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `<user cache dir>/harnx-review` | Git bare cache root, the same in both modes. Falls back to `<temp dir>/harnx-review-<uid>/harnx-review` on Unix when the OS reports no user cache dir. Local filesystem only. |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
@@ -167,7 +169,7 @@ auth config.
 
 ## Two-replica deployment behind private ingress
 
-Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica a cache root on its own local volume:
+Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--attachment-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica a cache root on its own local volume:
 
 Each replica needs its NATS settings in its environment (here a token-protected 3-node cluster):
 
@@ -182,16 +184,21 @@ export HARNX_NATS_REPLICAS=3
 harnx-review \
   --addr 127.0.0.1:8086 \
   --public-base https://reviews.internal/review/ \
+  --attachment-addr 127.0.0.1:8186 \
+  --attachment-base https://review-attachments.internal/files/ \
   --cache-root /var/lib/harnx-review/cache-a \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
   --github-private-key-file /run/secrets/harnx-review/app-key.pem \
   --auth-config /run/secrets/harnx-review/auth.json
 
-# Replica B (same NATS, keyring, public-base, and retention; cache root on its own volume here)
+# Replica B (same NATS, keyring, public and attachment bases, and retention; its own ports,
+# and its cache root on its own volume here)
 harnx-review \
   --addr 127.0.0.1:8087 \
   --public-base https://reviews.internal/review/ \
+  --attachment-addr 127.0.0.1:8187 \
+  --attachment-base https://review-attachments.internal/files/ \
   --cache-root /var/lib/harnx-review/cache-b \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
@@ -244,9 +251,48 @@ server {
         proxy_read_timeout 3600s;
     }
 }
+
+upstream harnx_review_attachments {
+    server 127.0.0.1:8186;
+    server 127.0.0.1:8187;
+}
+
+# Plan attachments on their own host, matching --attachment-base
+server {
+    listen 443 ssl;
+    server_name review-attachments.internal;
+
+    ssl_certificate /etc/nginx/tls/attachments.crt;
+    ssl_certificate_key /etc/nginx/tls/attachments.key;
+    ssl_client_certificate /etc/nginx/tls/client-ca.crt;
+    ssl_verify_client on;
+
+    location /files/ {
+        proxy_pass http://harnx_review_attachments;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+
+        # Take the whole response (up to 8 MiB) from the replica, then feed slow clients from
+        # nginx. The replica's request limits end when it hands the body over, so without
+        # buffering a slow reader holds that memory and delays the replica's shutdown.
+        proxy_buffering on;
+        proxy_buffers 16 1m;
+        proxy_busy_buffers_size 2m;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        send_timeout 60s;
+    }
+}
 ```
 
-Agents reach review state through the `reviews` toolset over NATS, not through this proxy, so they never need browser cookies or OAuth redirects. Keep `127.0.0.1:8086` and `127.0.0.1:8087` unreachable except through the proxy.
+The attachment URL's credential is what authorizes a read, so the attachment host needs no
+sign-in, but keep it behind the same edge authentication as the review host when you can:
+then a leaked URL is still useless outside your network. Health-check each replica's attachment listener at
+`http://127.0.0.1:8186/files/healthz` (the attachment base path plus `healthz`); the review
+listener's `/review/healthz` doesn't cover it.
+
+Agents reach review state through the `reviews` toolset over NATS, not through this proxy, so they never need browser cookies or OAuth redirects. Keep `127.0.0.1:8086`, `127.0.0.1:8087`, `127.0.0.1:8186` and `127.0.0.1:8187` unreachable except through the proxy.
 
 ## Source modes and unpublished local checkouts
 
@@ -399,8 +445,10 @@ harnx-review
   is best effort), delaying other cold clones and growing fetches on that root while ready
   reads keep running. Windows uses kill-on-drop and a Windows Job Object to terminate Git
   children instead of a Unix supervisor with inherited locks.
-- **Rejected options.** `--addr` fails at argument parsing; `--public-base` and GitHub
-  App flags fail at startup. OAuth routes aren't served.
+- **Rejected options.** `--addr` fails at argument parsing; `--public-base`,
+  `--attachment-base` and GitHub App flags fail at startup, and `--attachment-addr` fails at
+  argument parsing because it needs `--attachment-base`. Local mode serves attachments from a
+  second random loopback port instead. OAuth routes aren't served.
 
 ## Agent tools (`reviews` toolset)
 
@@ -419,8 +467,8 @@ registered under `HARNX_SERVER_SCOPE` (default `shared`).
   one compare for the merge base), without cloning or diffing, so it answers quickly on
   large repositories. If GitHub doesn't answer within 40 seconds the call fails with
   `github_timeout` and nothing is recorded.
-- `reviews_link_plan {plan_url}` opens a plan review (local mode only, see
-  [Plan review](#plan-review-local-mode-only)) and returns `{plan_url, url, generation}`.
+- `reviews_link_plan {plan_url}` opens a plan review (see [Plan review](#plan-review)) and
+  returns `{plan_url, url, generation}`; `url` carries the review's capability token.
 - `reviews_reply {repo_id, head_sha, generation, comment_id, version, body}` replies to a
   submitted comment as `harnx.<agent>.<session>` and returns the thread's new `version`.
 - `reviews_resolve {repo_id, head_sha, generation, comment_id, version, completed?}` marks
@@ -437,7 +485,7 @@ registered under `HARNX_SERVER_SCOPE` (default `shared`).
   `feedback_changed`: discard collected pages and restart without revision or byte_offset, and
   re-link if the review expired. Native reads keep reply/resolve's link, incarnation and
   repository checks.
-  Plans remain local-only.
+  Plan reviews use the same tools in both modes; see [Plan review](#plan-review).
 
 In local mode the tools act as the PAT's owner and answer `initializing`,
 `github_token_unavailable` or `github_identity_failed` like the HTTP routes. In hosted
@@ -497,7 +545,7 @@ that revision (author, file and lines, quote, body, `comment_id` and `version`) 
 selection arrives as `Review submitted with no comments (approved)`. Commit feedback over
 64 KiB is replaced by a retrieval notice with exact `reviews_feedback` arguments, including
 immutable target, generation, committed review revision and byte_offset=0. Plan feedback keeps
-bounded previews plus the same retrieval information (see [Plan review](#plan-review-local-mode-only)).
+bounded previews plus the same retrieval information (see [Plan review](#plan-review)).
 No agent needs the browser to retrieve feedback; URLs remain for human reviewers.
 
 The prompt goes in the way any harnx client sends one: it's appended to the session's log,
@@ -512,15 +560,16 @@ already gone when delivery looks it up isn't created again; one deleted between 
 and the append can be. Delivery is best effort and doesn't affect
 the Submit response: failures are logged to stderr and not retried.
 
-## Plan review (local mode only)
+## Plan review
 
-A local-mode `harnx-review` can also review a harnx plan. An agent calls
+`harnx-review` can also review a harnx plan, in both modes. An agent calls
 `reviews_link_plan {plan_url}` with the plan's index URL (`cid:plan:<agent>/<session>/<slug>`,
 not a task or note URL) and gives the user the `url` it returns, which looks like
-`http://127.0.0.1:<port>/plans/<encoded plan URL>`. The page lists the plan index, its tasks
-and notes, and the `cid:media:` attachments linked from them. A reviewer can comment on a line
-range or a whole item of the stored Markdown (front matter included, so line 1 of a task is
-`---`) and on a whole attachment, then Submit. Submit prompts every session that linked the
+`<public base>/plans/<encoded plan URL>?token=<token>`. Share the link only with the reviewers
+you mean: in OAuth mode any GitHub user who signs in and holds it can read and comment. The
+page lists the plan index, its tasks and notes, and the `cid:media:` attachments linked from
+them. A reviewer can comment on a line range or a whole item of the stored Markdown (front
+matter included, so line 1 of a task is `---`) and on a whole attachment, then Submit. Submit prompts every session that linked the
 plan for the current generation, delivered the same way as a commit review: the prompt names
 the `plan_url` and `generation`, and lists each comment with its item URL, revision, lines,
 quote, `comment_id` and `version`. Plan feedback over 64 KiB isn't replaced by a URL note;
@@ -538,13 +587,30 @@ current revision is unknown instead of implying the item is unchanged. Agents an
 
 Limits and requirements:
 
-- **Local mode only.** Hosted mode answers `reviews_link_plan` with an error and serves no
-  plan routes. Plan content comes straight from NATS, so reading a plan doesn't touch GitHub.
-  Local mode starts without a token file, but it resolves the reviewer's GitHub identity from
-  `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`, `reviews_feedback`,
-  `reviews_reply`, `reviews_resolve`, `/api/auth/session`, `GET /api/plans/{plan}/feedback`
-  and every plan write route (comment, reply, resolve, submit). Without a readable, valid
-  token those answer 503 `github_token_unavailable` or `github_identity_failed`.
+- **Access.** Each review generation has one random token, minted when the plan is first
+  linked; linking again returns the same link until the generation expires, then a new token
+  starts and old links stop working. A request without the right token gets the same 404 as an
+  unlinked plan. The token adds to the mode's normal checks, it doesn't replace them: in OAuth
+  mode the reviewer must also sign in with GitHub (a signed-out reviewer following the link is
+  sent through sign-in and back to the same tokenized URL), and comments are attributed to that
+  GitHub user. Repository access plays no part, since a plan has no repository. Plan content
+  comes straight from NATS, so reading a plan doesn't touch GitHub.
+- **Local mode identity.** Local mode starts without a token file, but it resolves the
+  reviewer's GitHub identity from `HARNX_REVIEW_GITHUB_TOKEN_FILE` for `reviews_link_plan`,
+  `reviews_feedback`, `reviews_reply`, `reviews_resolve`, `/api/auth/session`,
+  `GET /api/plans/{plan}/feedback` and every plan write route (comment, reply, resolve,
+  submit). Without a readable, valid token those answer 503 `github_token_unavailable` or
+  `github_identity_failed`.
+- **Tokens in logs.** The token is in the page URL's query string, and the attachment
+  credential derived from it is in every attachment URL's path. Ingress, proxy and CDN access
+  logs may record both; treat those logs as holding live review links until the generation
+  expires, or keep them out: drop the query string from `<public base>plans/...` requests and
+  log only the path up to `plans/` for requests under the attachment base (URLs look like
+  `<attachment base>plans/<plan>/<credential>/media/<agent>/<session>/<sha256>`). API calls
+  carry the token in the `X-Review-Token` header, so don't log request headers either.
+  harnx-review itself never logs either. Agent transcripts are sensitive too: the
+  `reviews_link_plan` result holds the live link, so it's left out of opt-in trace capture,
+  but an agent that repeats the link in chat puts it in the session log.
 - **NATS access.** The NATS user needs read access to the `harnx_plans` KV bucket, plus the
   review buckets above, and read access to the `harnx_attachments` object store when plans
   link attachments. harnx-review opens these buckets and never creates them. A missing
@@ -552,10 +618,9 @@ Limits and requirements:
   diff reviews keep working. `harnx_attachments` is opened only when a plan links at least
   one `cid:media:` attachment. If it's missing, or a lookup fails or takes over 5 seconds,
   the plan still loads: those attachments are listed as unavailable (no type or size) and
-  their preview answers 503 `attachment_unavailable`, so the page can retry. An object
-  that's simply gone is listed as missing and its preview answers 404
-  `attachment_missing`. In local mode any session whose tool server can read a plan on
-  the shared NATS account can link it; that matches the single-user, per-worker deployment.
+  their URL answers 503 `attachment_unavailable`, so the page can retry. An object that's
+  simply gone is listed as missing and its URL answers 404. Any session whose tool server can
+  read a plan on the shared NATS account can link it.
 - **Plan identity is the URL.** A review belongs to the plan index URL, not to a particular
   copy of the plan. If a plan is deleted and a new one is stored at the same URL, the existing
   review, its generation, comments and session links carry over to the new plan; comments
@@ -565,29 +630,42 @@ Limits and requirements:
 - **Untrusted plan text.** The submit prompt wraps each quote taken from the plan in a
   `<quoted-plan-content>` block and tells the agent to treat it as data, since plan text is
   agent-authored and may contain instructions. Plan pages are served with
-  `img-src 'self' data: blob:`, so Markdown in a plan can't make the browser fetch remote
-  images.
+  `img-src 'self' data: blob:` plus the attachment origin, so Markdown in a plan can't make the
+  browser fetch remote images.
 - **Attachments.** Only `cid:media:` attachments linked from the plan's index, tasks or notes
-  are served. Eligible `text/html` attachments open directly in a new browser tab from existing
-  sidebar items and rendered Markdown CID links rather than an embedded iframe, and the attachment
-  route serves their original bytes inline with no injected CSP and `X-Frame-Options: DENY`. Any
-  JavaScript inside an opened HTML attachment (including agent-produced HTML) runs on the review
-  origin with the logged-in user's full same-origin read and write authority—it can read review
-  data and `/api/auth/session` CSRF tokens and perform authenticated mutations as the local
-  service-token owner; `noopener` and `X-Frame-Options: DENY` do not isolate the serving origin.
-  JPEG, PNG, GIF and WebP show inline as `<img>` previews under a sandboxed CSP (no scripts, no
-  network) and `X-Frame-Options: SAMEORIGIN`—the only response allowed to be framed, by the review
-  page itself. SVG and all other types show metadata only. Attachments over 8 MiB are listed, but
-  their bytes aren't served. Every other response keeps `X-Frame-Options: DENY`.
+  are served, and never by the review listener: a second listener on its own origin serves
+  them, so agent-written HTML can't reach the review cookie, CSRF token or API. Local mode binds
+  the review IP on a random second port. OAuth mode serves attachments only when
+  `--attachment-base` (`HARNX_REVIEW_ATTACHMENT_BASE`) is set; it binds `--attachment-addr`
+  (`HARNX_REVIEW_ATTACHMENT_ADDR`, default `127.0.0.1:8087`), which your ingress must route the
+  attachment host to. Health-check it at the attachment base path plus `healthz`, and buffer
+  its responses at the proxy (see the [nginx example](#two-replica-deployment-behind-private-ingress)).
+  Without `--attachment-base` the server starts with a warning and plans
+  list attachments without serving them. The attachment base must use a host other than the
+  public base's (another port isn't enough). Prefer a separate registrable domain
+  (`review-attachments.example` rather than `files.review.example`): a sibling subdomain can set
+  cookies for the shared parent domain, which could shadow the review cookie. JPEG, PNG, GIF and
+  WebP show inline as `<img>` previews; `text/html` opens in a new tab with its scripts running
+  in a sandboxed, opaque origin (no cookies, no storage, no access to the review site). SVG and
+  all other types show metadata only, and attachments over 8 MiB are listed but not served.
+  Attachment URLs hold a per-generation credential rather than the token: anyone with one can
+  fetch every attachment the plan references, without signing in, until the generation expires.
+  They grant nothing else. That trust boundary includes the HTML itself: an opened HTML
+  attachment's scripts can read their own URL and send it out, handing the plan's other
+  attachments (but not the review, its comments or other plans) to wherever they send it. Only
+  open HTML attachments you'd be fine sharing with the people the HTML's author picked.
+- **Revoking a link.** There's no revoke command. To cut off a plan link and its attachment
+  URLs before they expire, delete the review: purge its document from the
+  `harnx_review_documents` bucket. Its comments go with it, and the next `reviews_link_plan`
+  starts a new generation with a new token.
 - **No live updates.** Plan reviews have no viewed state and no event stream. Use the page's
   Refresh control to see a revised plan or agent replies.
 - **Mixed versions.** Plan review records use an optional `repository` and a `plan` comment
   anchor. An older `harnx-review` binary can't deserialize them, so it fails on plan reviews
-  written by a newer one. Local mode runs one process per worker, so this only matters when
-  binaries of different versions share a NATS account; upgrade them together.
+  written by a newer one. Upgrade every binary sharing a NATS account together.
 
 The route and JSON contract is in
-[`crates/harnx-review/docs/state-api.md`](../../crates/harnx-review/docs/state-api.md#plan-reviews-local-mode-only).
+[`crates/harnx-review/docs/state-api.md`](../../crates/harnx-review/docs/state-api.md#plan-reviews).
 
 ## Safe isolated local startup verification
 

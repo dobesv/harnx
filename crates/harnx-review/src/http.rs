@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod assets;
+pub(crate) use assets::plan_page;
 mod comparison;
 use assets::{asset, compare_page, index, runtime_config};
 use comparison::{compare_get, compare_post, snapshot_post};
@@ -35,6 +36,11 @@ pub trait AccessControl: Send + Sync {
         repo: &RepoName,
         requested_ref: Option<&str>,
     ) -> Result<BrowserAccess>;
+
+    /// Whether browsers must sign in (OAuth mode). The web app hides sign-in when this is false.
+    fn auth_required(&self) -> bool {
+        true
+    }
 }
 
 /// Result of a browser gate: the request-scoped backend proof, or only an authorized id.
@@ -56,15 +62,8 @@ pub struct AppState {
     pub service: Arc<Service>,
     pub access: Arc<dyn AccessControl>,
     pub reviews: Option<Arc<crate::reviews::ReviewStore>>,
-    /// Local mode: no browser login (the web app hides sign-in).
-    pub local: bool,
 }
 impl AppState {
-    /// Marks the state as local mode when `local` holds.
-    pub fn local_if(mut self, local: bool) -> Self {
-        self.local = local;
-        self
-    }
     pub fn with_reviews(mut self, reviews: Arc<crate::reviews::ReviewStore>) -> Self {
         self.reviews = Some(reviews);
         self
@@ -74,7 +73,6 @@ impl AppState {
             service,
             access,
             reviews: None,
-            local: false,
         }
     }
 }
@@ -82,7 +80,7 @@ impl AppState {
 /// All paths are relative to public_base. Keep proxy prefix intact; no root-absolute asset URLs.
 pub fn router(state: AppState) -> Router {
     let prefix = state.service.cache.config().prefix().to_owned();
-    let mut inner = Router::new()
+    let inner = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/metrics", get(metrics))
         .route("/api/config", get(runtime_config))
@@ -92,10 +90,6 @@ pub fn router(state: AppState) -> Router {
         .route("/{owner}/{repo}/compare/{*spec}", get(compare_page))
         .route("/", get(index))
         .fallback(get(asset));
-    if state.local {
-        // Plan review is local mode only; OAuth mode has no plan routes at all.
-        inner = inner.route("/plans/{plan}", get(assets::plan_page));
-    }
     let mounted = if prefix.is_empty() {
         inner
     } else {

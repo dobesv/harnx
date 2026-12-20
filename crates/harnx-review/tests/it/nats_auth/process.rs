@@ -121,10 +121,22 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         async_nats::jetstream::stream::StorageType::File
     );
     assert_tool_buckets(&js).await;
+    assert_stderr(&broker, &stderr_path).await;
+}
+
+/// The process logged no secrets, and said attachments are off without --attachment-base.
+async fn assert_stderr(broker: &TokenBroker, stderr_path: &std::path::Path) {
     let stderr = tokio::fs::read_to_string(stderr_path).await.unwrap();
     broker.assert_sanitized(&stderr);
     assert!(!stderr.contains(super::fixture::CLIENT_SECRET));
     assert!(!stderr.contains(crate::fixtures::TOKEN));
+    // Without --attachment-base the server still starts; it only says attachments are off.
+    assert!(
+        stderr.contains(
+            "plan attachments are disabled: set --attachment-base to a host other than the public base"
+        ),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]

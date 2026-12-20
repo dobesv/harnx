@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Reading a plan review: the plan's items, linked attachments and stale comments, and
-//! serving linked attachments.
+//! Reading a plan review: the plan's items, linked attachments (with the links the attachment
+//! listener serves them under) and stale comments. Also the serving decisions the attachment
+//! listener ([`super::attachment`]) shares with this listing.
 
-use super::{linked, plan_page_url, PlanReviewState, SameOriginFraming, PLAN_ATTACHMENT_BYTES};
+use super::{linked, plan_page_url, PlanReviewState, PLAN_ATTACHMENT_BYTES};
 use crate::{
     auth::VerifiedBrowser,
     error::{Error, Result},
@@ -11,32 +12,32 @@ use crate::{
     reviews::model::ReviewVersion,
 };
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
+    extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use harnx_core::cid_url::CidUrl;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// CSP for raster image previews, matching `harnx-serve`'s `CID_CONTENT_SECURITY_POLICY`.
+/// CSP for raster image previews: `harnx-serve`'s `CID_CONTENT_SECURITY_POLICY` without
+/// `frame-ancestors 'self'`. The page shows images with `<img>`, never in a frame.
 const IMAGE_PREVIEW_CSP: &str =
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'";
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
 
-const NOT_REFERENCED: Error = Error::new(
-    StatusCode::NOT_FOUND,
-    "attachment_not_referenced",
-    "attachment is not linked from this plan",
-);
-const ATTACHMENT_MISSING: Error = Error::new(
-    StatusCode::NOT_FOUND,
-    "attachment_missing",
-    "attachment is missing from the store",
-);
+/// CSP for HTML attachments opened in their own tab. Scripts may run (mockups are often
+/// interactive) inside an opaque-origin sandbox on the attachment origin, so they can't read
+/// cookies or storage of any origin and can't be framed.
+const HTML_ATTACHMENT_CSP: &str =
+    "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'";
+
+/// Every attachment request the attachment listener can't serve for lack of access or of the
+/// object itself: the same 404 as an unknown plan review.
+const ATTACHMENT_MISSING: Error = super::access::NOT_FOUND;
 const ATTACHMENT_UNAVAILABLE: Error = Error::new(
     StatusCode::SERVICE_UNAVAILABLE,
     "attachment_unavailable",
-    "attachment metadata can't be read right now; retry shortly",
+    "attachment can't be read right now; retry shortly",
 );
 const ATTACHMENT_TOO_LARGE: Error = Error::limit("attachment exceeds the 8 MiB preview limit");
 const PLAN_TOO_LARGE: &str = "plan review exceeds the 8 MiB response limit; reduce the plan's \
@@ -51,9 +52,9 @@ const NO_PREVIEW: Error = Error::new(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
-    /// Original HTML opened in a new tab from the attachment route.
+    /// Original HTML opened in a new tab from the attachment origin.
     Html,
-    /// `<img>` from the preview route (raster allowlist, no SVG).
+    /// `<img>` from the attachment origin (raster allowlist, no SVG).
     Image,
     /// Metadata only.
     None,
@@ -90,12 +91,15 @@ struct AttachmentView<'a> {
     size: Option<u64>,
     referenced_by: &'a [String],
     preview: PreviewKind,
-    /// Whether the preview route serves this attachment's bytes.
+    /// Whether the attachment listener serves this attachment's bytes.
     eligible: bool,
     /// Why the bytes are refused: `missing`, `unavailable` (lookup failed; retry), `too_large`
     /// or `no_preview`.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
+    /// Where the page loads an eligible attachment from. `None` when it isn't eligible or
+    /// attachments are disabled on this server.
+    href: Option<String>,
 }
 
 /// A comment whose anchor no longer matches the plan's current content.
@@ -110,13 +114,19 @@ struct PlanReviewView<'a> {
     plan_url: &'a str,
     page_url: String,
     max_attachment_bytes: u64,
+    /// Whether this server serves attachments at all (OAuth mode needs `--attachment-base`).
+    attachments_enabled: bool,
     review: &'a ReviewVersion,
     items: Vec<PlanItemView<'a>>,
     attachments: Vec<AttachmentView<'a>>,
     stale_comments: BTreeMap<&'a str, StaleComment>,
 }
 
-fn attachment_view(info: &crate::plan_source::AttachmentInfo) -> AttachmentView<'_> {
+/// `info` as listed, with `href` kept only for an eligible attachment.
+fn attachment_view(
+    info: &crate::plan_source::AttachmentInfo,
+    href: Option<url::Url>,
+) -> AttachmentView<'_> {
     let preview = info
         .mime_type
         .as_deref()
@@ -136,6 +146,7 @@ fn attachment_view(info: &crate::plan_source::AttachmentInfo) -> AttachmentView<
         preview,
         eligible: reason.is_none(),
         reason,
+        href: href.filter(|_| reason.is_none()).map(String::from),
     }
 }
 
@@ -180,14 +191,21 @@ pub(super) async fn read(
     _browser: VerifiedBrowser,
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response> {
-    let (plan, _, review) = linked(&api.store, &plan).await?;
+    let (plan, _, review) = linked(&api, &plan, &headers).await?;
     let content = api.plans.load(&plan).await?;
+    let attachments = content
+        .attachments
+        .iter()
+        .map(|info| attachment_view(info, api.access.attachment_href(&review.review, &info.url)))
+        .collect();
     let review = review.rebased(&api.service.cache.config().public_base);
     let view = PlanReviewView {
         plan_url: &content.plan_url,
         page_url: plan_page_url(&api.service.cache.config().public_base, &plan),
         max_attachment_bytes: PLAN_ATTACHMENT_BYTES,
+        attachments_enabled: api.access.attachments_enabled(),
         review: &review,
         items: content
             .items
@@ -200,7 +218,7 @@ pub(super) async fn read(
                 revision: item.revision,
             })
             .collect(),
-        attachments: content.attachments.iter().map(attachment_view).collect(),
+        attachments,
         stale_comments: stale_comments(&review, &content),
     };
     view_response(&view)
@@ -210,39 +228,11 @@ fn view_response(view: &PlanReviewView<'_>) -> Result<Response> {
     crate::http::bounded_json_or(view, PLAN_TOO_LARGE)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AttachmentQuery {
-    url: String,
-}
-
-pub(super) async fn attachment(
-    _browser: VerifiedBrowser,
-    State(api): State<PlanReviewState>,
-    Path(plan): Path<String>,
-    Query(query): Query<AttachmentQuery>,
-) -> Result<Response> {
-    let (plan, _, _) = linked(&api.store, &plan).await?;
-    // The canonical spelling only, as links and comment anchors use, so one object has one URL.
-    let url = crate::plan_source::parse_canonical(&query.url).ok_or(NOT_REFERENCED)?;
-    let info = api
-        .plans
-        .linked_attachment(&plan, &url)
-        .await?
-        .ok_or(NOT_REFERENCED)?;
-    let csp = preview_csp(&attachment_view(&info))?;
-    let bytes = attachment_bytes(api.plans.as_ref(), &url).await?;
-    // Type the response from the listing the decision above used, not a later read. An
-    // eligible attachment always has a listed type.
-    let mime = info.mime_type.as_deref().ok_or(NO_PREVIEW)?;
-    preview_response(mime, csp, bytes.bytes)
-}
-
-/// The CSP an eligible attachment is served with (`None` for direct HTML), or why it is refused.
-fn preview_csp(view: &AttachmentView<'_>) -> Result<Option<&'static str>> {
+/// The CSP an eligible attachment is served with, or why it is refused.
+fn preview_csp(view: &AttachmentView<'_>) -> Result<&'static str> {
     match (view.reason, view.preview) {
-        (None, PreviewKind::Html) => Ok(None),
-        (None, PreviewKind::Image) => Ok(Some(IMAGE_PREVIEW_CSP)),
+        (None, PreviewKind::Html) => Ok(HTML_ATTACHMENT_CSP),
+        (None, PreviewKind::Image) => Ok(IMAGE_PREVIEW_CSP),
         (Some("missing"), _) => Err(ATTACHMENT_MISSING),
         (Some("unavailable"), _) => Err(ATTACHMENT_UNAVAILABLE),
         (Some("too_large"), _) => Err(ATTACHMENT_TOO_LARGE),
@@ -263,12 +253,44 @@ fn read_refusal(error: PlanSourceError) -> Error {
         PlanSourceError::TooLarge { .. } => ATTACHMENT_TOO_LARGE,
         // Listed a moment ago, gone now.
         PlanSourceError::NotFound(_) => ATTACHMENT_MISSING,
+        PlanSourceError::Read(error) => {
+            eprintln!("harnx-review: attachment read failed: {error:#}");
+            ATTACHMENT_UNAVAILABLE
+        }
+        PlanSourceError::Unavailable | PlanSourceError::InvalidUrl => ATTACHMENT_UNAVAILABLE,
+    }
+}
+
+/// Serves linked attachment `url` of `plan`: the listing decides (missing, unavailable, too
+/// large, no preview) before any bytes are read, and types the response.
+pub(super) async fn serve_attachment(
+    plans: &dyn PlanSource,
+    plan: &crate::plan_source::PlanUrl,
+    url: &CidUrl,
+) -> Result<Response> {
+    let info = plans
+        .linked_attachment(plan, url)
+        .await
+        .map_err(lookup_refusal)?
+        .ok_or(ATTACHMENT_MISSING)?;
+    let csp = preview_csp(&attachment_view(&info, None))?;
+    let bytes = attachment_bytes(plans, url).await?;
+    // Type the response from the listing the decision above used, not a later read. An
+    // eligible attachment always has a listed type.
+    let mime = info.mime_type.as_deref().ok_or(NO_PREVIEW)?;
+    preview_response(mime, csp, bytes.bytes)
+}
+
+/// A failed plan read while looking an attachment up: a missing plan is the uniform 404.
+fn lookup_refusal(error: PlanSourceError) -> Error {
+    match error {
+        PlanSourceError::NotFound(_) | PlanSourceError::InvalidUrl => ATTACHMENT_MISSING,
         other => other.into(),
     }
 }
 
-/// Inline attachment bytes; only CSP-sandboxed image previews allow same-origin framing.
-fn preview_response(mime: &str, csp: Option<&'static str>, bytes: Vec<u8>) -> Result<Response> {
+/// Inline attachment bytes under `csp`.
+fn preview_response(mime: &str, csp: &'static str, bytes: Vec<u8>) -> Result<Response> {
     let mut response = (
         [
             (
@@ -283,13 +305,10 @@ fn preview_response(mime: &str, csp: Option<&'static str>, bytes: Vec<u8>) -> Re
         bytes,
     )
         .into_response();
-    if let Some(csp) = csp {
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(csp),
-        );
-        response.extensions_mut().insert(SameOriginFraming);
-    }
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
     Ok(response)
 }
 
@@ -317,44 +336,50 @@ mod tests {
 
     #[test]
     fn missing_and_unreadable_attachments_are_refused_differently() {
-        let refusal = |info| preview_csp(&attachment_view(&info)).unwrap_err();
+        let refusal = |info| preview_csp(&attachment_view(&info, None)).unwrap_err();
         let missing = refusal(info(None, false));
         assert_eq!(
             (missing.status, missing.code),
-            (StatusCode::NOT_FOUND, "attachment_missing")
+            (StatusCode::NOT_FOUND, "not_found")
         );
         let unavailable = refusal(info(None, true));
         assert_eq!(
             (unavailable.status, unavailable.code),
             (StatusCode::SERVICE_UNAVAILABLE, "attachment_unavailable")
         );
+        let href: url::Url = "https://files.example/x".parse().unwrap();
+        let unreadable = info(None, true);
+        let unavailable = attachment_view(&unreadable, Some(href.clone()));
+        assert_eq!(unavailable.reason, Some("unavailable"));
+        assert_eq!(unavailable.href, None);
         assert_eq!(
-            attachment_view(&info(None, true)).reason,
-            Some("unavailable")
+            attachment_view(&info(Some(1), false), Some(href.clone())).href,
+            Some(href.to_string())
         );
         assert_eq!(
-            preview_csp(&attachment_view(&info(Some(1), false))).unwrap(),
-            Some(IMAGE_PREVIEW_CSP)
+            preview_csp(&attachment_view(&info(Some(1), false), None)).unwrap(),
+            IMAGE_PREVIEW_CSP
         );
         let html_info = crate::plan_source::AttachmentInfo {
             mime_type: Some("text/html; charset=utf-8".into()),
             ..info(Some(10), false)
         };
-        assert_eq!(preview_csp(&attachment_view(&html_info)).unwrap(), None);
+        assert_eq!(
+            preview_csp(&attachment_view(&html_info, None)).unwrap(),
+            HTML_ATTACHMENT_CSP
+        );
 
-        let html_resp = preview_response("text/html", None, b"<h1>hi</h1>".to_vec()).unwrap();
-        assert!(!html_resp
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY));
-        assert!(html_resp.extensions().get::<SameOriginFraming>().is_none());
-
-        let img_resp =
-            preview_response("image/png", Some(IMAGE_PREVIEW_CSP), vec![1, 2, 3]).unwrap();
+        let html_resp =
+            preview_response("text/html", HTML_ATTACHMENT_CSP, b"<h1>hi</h1>".to_vec()).unwrap();
+        assert_eq!(
+            html_resp.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'"
+        );
+        let img_resp = preview_response("image/png", IMAGE_PREVIEW_CSP, vec![1, 2, 3]).unwrap();
         assert_eq!(
             img_resp.headers()[header::CONTENT_SECURITY_POLICY],
-            IMAGE_PREVIEW_CSP
+            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
         );
-        assert!(img_resp.extensions().get::<SameOriginFraming>().is_some());
     }
 
     #[test]
@@ -365,15 +390,20 @@ mod tests {
         };
         assert_eq!(
             refusal(PlanSourceError::NotFound("cid:media:a/b/c".into())),
-            (StatusCode::NOT_FOUND, "attachment_missing")
+            (StatusCode::NOT_FOUND, "not_found")
         );
         assert_eq!(
             refusal(PlanSourceError::TooLarge { size: 9, max: 8 }),
             (StatusCode::PAYLOAD_TOO_LARGE, "resource_limit")
         );
+        // Store failures are the attachment's, not the plan's: 503 `attachment_unavailable`.
+        let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "attachment_unavailable");
+        assert_eq!(refusal(PlanSourceError::Unavailable), unavailable);
         assert_eq!(
-            refusal(PlanSourceError::Unavailable).0,
-            StatusCode::SERVICE_UNAVAILABLE
+            refusal(PlanSourceError::Read(anyhow::anyhow!(
+                "object store hiccup"
+            ))),
+            unavailable
         );
     }
 
@@ -390,6 +420,7 @@ mod tests {
             plan_url: "cid:plan:a/b/c",
             page_url: String::new(),
             max_attachment_bytes: PLAN_ATTACHMENT_BYTES,
+            attachments_enabled: false,
             review: &review,
             items: vec![PlanItemView {
                 url: "cid:plan:a/b/c",

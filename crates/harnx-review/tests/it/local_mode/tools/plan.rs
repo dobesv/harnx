@@ -21,18 +21,32 @@ use harnx_review::{
 use harnx_toolset::ToolInvokeError;
 use serde_json::{json, Value};
 
+/// The `token` query parameter of a `reviews_link_plan` result's link.
+pub(in crate::local_mode) fn link_token(linked: &Value) -> String {
+    let url = url::Url::parse(linked["url"].as_str().unwrap()).unwrap();
+    let mut pairs = url.query_pairs();
+    let (name, token) = pairs.next().expect("the link carries a token");
+    assert_eq!(name, "token");
+    assert!(pairs.next().is_none(), "{url}");
+    token.into_owned()
+}
+
 impl Harness {
     pub(in crate::local_mode) async fn link_plan(
         &self,
         storage_key: &str,
         plan: &PlanUrl,
     ) -> Result<Value, ToolInvokeError> {
-        self.call(
-            storage_key,
-            "link_plan",
-            json!({"plan_url": plan.to_string()}),
-        )
-        .await
+        let linked = self
+            .call(
+                storage_key,
+                "link_plan",
+                json!({"plan_url": plan.to_string()}),
+            )
+            .await?;
+        // The page reads its token from the link; the test browser does the same.
+        *self.local.plan_token.lock().unwrap() = Some(link_token(&linked));
+        Ok(linked)
     }
 
     /// Links `storage_key` to `plan` and returns the draft basis for its comments.
@@ -228,7 +242,22 @@ async fn link_plan_registers_the_session_and_returns_the_plan_page() {
     let linked = h.link_plan(&key, &s.plan).await.unwrap();
     let encoded = api(&s.plan, "").replace("/api/plans/", "plans/");
     assert_eq!(linked["plan_url"], s.plan.to_string());
-    assert_eq!(linked["url"], format!("{}{encoded}", h.local.base()));
+    let token = link_token(&linked);
+    assert_eq!(
+        linked["url"],
+        format!("{}{encoded}?token={token}", h.local.base())
+    );
+    // The review document and its URL never carry the token.
+    let review = h
+        .local
+        .runtime
+        .store
+        .read(&plan_target(&s.plan))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!review.review.url.contains(&token));
+    assert_eq!(review.review.url, format!("{}{encoded}", h.local.base()));
     let generation = linked["generation"].as_str().unwrap();
     let registrations = Registrations::open(&h.js, 1, super::RETENTION)
         .await
@@ -525,13 +554,12 @@ async fn plan_feedback_pages_submitted_feedback_for_linked_sessions() {
 }
 
 #[tokio::test]
-async fn hosted_tools_refuse_plan_reviews() {
+async fn hosted_tools_link_plans_with_a_token() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let local = super::Local::start(&f, super::instances(&f), super::token_file(&f)).await;
     local.ready().await;
     let s = seed(&f.js).await;
     let client = async_nats::connect(f.nats_url()).await.unwrap();
-    // Hosted mode wires no local access and no plan store.
     let tools = ReviewTools::open(ToolDeps {
         service: local.runtime.service.clone(),
         store: local.runtime.store.clone(),
@@ -540,7 +568,7 @@ async fn hosted_tools_refuse_plan_reviews() {
         retention: super::RETENTION,
         access: AccessMode::OAuth(f.auth().await),
         session_cluster: None,
-        plans: None,
+        plans: local.runtime.plans.clone(),
     })
     .await
     .unwrap();
@@ -551,24 +579,13 @@ async fn hosted_tools_refuse_plan_reviews() {
         client,
     };
     let key = h.local_session("local-1").await;
-    let error = message(h.link_plan(&key, &s.plan).await);
-    assert!(error.starts_with("plan_reviews_unavailable"), "{error}");
-    let error = message(
-        h.call(
-            &key,
-            "reply",
-            json!({"plan_url": s.plan.to_string(), "comment_id": "c", "generation": "g", "version": 1, "body": "x"}),
-        )
-        .await,
-    );
-    assert!(error.starts_with("plan_reviews_unavailable"), "{error}");
-    let error = message(
-        h.call(
-            &key,
-            "feedback",
-            json!({"plan_url": s.plan.to_string(), "generation": "g"}),
-        )
-        .await,
-    );
-    assert!(error.starts_with("plan_reviews_unavailable"), "{error}");
+    let linked = h.link_plan(&key, &s.plan).await.unwrap();
+    let token = link_token(&linked);
+    // Linking again within the generation returns the same link.
+    let again = h.link_plan(&key, &s.plan).await.unwrap();
+    assert_eq!(link_token(&again), token);
+    let (status, view) = h.local.get(&api(&s.plan, "")).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert!(!view.to_string().contains(&token));
+    assert!(!view["page_url"].as_str().unwrap().contains("token"));
 }
