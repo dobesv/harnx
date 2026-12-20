@@ -412,6 +412,28 @@ describe('api.ts', () => {
     });
   });
 
+  describe('runtime-note response companions', () => {
+    it.each([undefined, {}, { 'runtime-note-v1-id': 'Runtime note' }])(
+      'preserves additive session and page maps without rewriting rows: %j',
+      async (notes) => {
+        const rows = [{ id: 'runtime-note-v1-id', role: 'user', content: '[Runtime note] raw\ntext' }];
+        const companion = notes === undefined ? {} : { history_runtime_notes: notes };
+        const session = { history_snapshot: rows, ...companion };
+        const page = { history_snapshot: rows, next_cursor: null, prev_cursor: null, ...companion };
+        fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ result: session }) });
+        const receivedSession = await getSession('agent', 'session');
+        expect(receivedSession).toEqual(session);
+        expect(receivedSession.history_snapshot).toBe(rows);
+        expect(receivedSession.history_runtime_notes).toEqual(notes);
+        fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ result: page }) });
+        const receivedPage = await getSessionHistory('agent', 'session', { from_seq: 1, to_seq: 1 });
+        expect(receivedPage).toEqual(page);
+        expect(receivedPage.history_snapshot).toBe(rows);
+        expect(receivedPage.history_runtime_notes).toEqual(notes);
+      },
+    );
+  });
+
   describe('getSessionHistory', () => {
     it('calls session/history with before_compaction and returns result', async () => {
       const mockResult = {

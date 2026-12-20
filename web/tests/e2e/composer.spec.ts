@@ -78,6 +78,110 @@ test('a queued prompt scrolls into view when it extends the transcript', async (
   await expect(page.locator('.aui-queued-label')).toBeInViewport();
 });
 
+async function scrollThreadViewportToTop(page: import('@playwright/test').Page): Promise<number> {
+  const metrics = await page.evaluate(
+    () =>
+      new Promise<{ maxScroll: number; scrollTop: number }>((resolve) => {
+        const viewport = document.querySelector('.aui-thread-viewport') as HTMLElement;
+        const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+        viewport.scrollTop = 0;
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() =>
+            resolve({ maxScroll, scrollTop: viewport.scrollTop }),
+          ),
+        );
+      }),
+  );
+  expect(metrics.maxScroll).toBeGreaterThan(300);
+  expect(metrics.scrollTop).toBe(0);
+  return metrics.maxScroll;
+}
+
+async function expectViewportAtBottom(page: import('@playwright/test').Page): Promise<void> {
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const viewport = document.querySelector('.aui-thread-viewport') as HTMLElement;
+        return Math.abs(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop);
+      }),
+    )
+    .toBeLessThanOrEqual(2);
+}
+
+test('accepted explicit submit while scrolled up restores bottom follow through queued and hydrated tail', async ({ page }) => {
+  await page.goto('/agents/coding%2Fcoder/sessions/session-1?scenario=queued');
+  await expect(page.locator('.aui-assistant-message')).toContainText('Hello from mock session');
+
+  // Seed an overflowing transcript so the user can scroll well away from the bottom.
+  const seedText = Array.from({ length: 35 }, (_, index) => `Seed line ${index + 1}`).join('\n\n');
+  await page.locator('.aui-composer-input').fill(seedText);
+  await page.locator('.aui-composer-send').click();
+  await expect(page.locator('.aui-queued-message')).toContainText('Seed line 35');
+  await page.evaluate(() => (window as any).__msw.flushQueuedPrompts());
+  await expect(page.locator('.aui-queued-message')).toHaveCount(0, { timeout: 10000 });
+  await expect(page.locator('.aui-assistant-message').filter({ hasText: 'Mock streamed reply to: Seed line 1' })).toHaveCount(1);
+
+  await scrollThreadViewportToTop(page);
+
+  await page.locator('.aui-composer-input').fill('explicit follow-up while scrolled up');
+  await page.locator('.aui-composer-send').click();
+
+  await expect(page.locator('.aui-queued-message')).toContainText('explicit follow-up while scrolled up');
+  await expectViewportAtBottom(page);
+  await expect(page.locator('.aui-queued-label')).toBeInViewport();
+
+  // Flushing hydrates the server user row and assistant reply tail; follow-bottom must persist.
+  await page.evaluate(() => (window as any).__msw.flushQueuedPrompts());
+  await expect(page.locator('.aui-queued-message')).toHaveCount(0, { timeout: 10000 });
+  const reply = page.locator('.aui-assistant-message').filter({
+    hasText: 'Mock streamed reply to: explicit follow-up while scrolled up',
+  });
+  await expect(reply).toHaveCount(1);
+  await expectViewportAtBottom(page);
+  await expect(reply).toBeInViewport();
+});
+
+test('accepted explicit submit on idle session restores bottom follow and failed submit does not jump', async ({ page }) => {
+  await page.goto('/agents/coding%2Fcoder/sessions/session-1?scenario=happy');
+  await expect(page.locator('.aui-assistant-message')).toContainText('Hello from mock session');
+
+  const seedText = Array.from({ length: 35 }, (_, index) => `Happy seed ${index + 1}`).join('\n\n');
+  await page.locator('.aui-composer-input').fill(seedText);
+  await page.locator('.aui-composer-send').click();
+  await expect(page.locator('.aui-assistant-message').filter({ hasText: 'Mock streamed reply to: Happy seed 1' })).toHaveCount(1, { timeout: 10000 });
+
+  await scrollThreadViewportToTop(page);
+
+  // Switch to failing session/prompt: failed submission must keep scrolled reading position.
+  await page.evaluate(() => {
+    const msw = (window as any).__msw;
+    msw.worker.resetHandlers(...msw.scenarios.sendFail);
+  });
+  await page.locator('.aui-composer-input').fill('failed follow-up');
+  await page.locator('.aui-composer-send').click();
+  await expect(page.getByTestId('send-error')).toBeVisible();
+
+  const afterFailScrollTop = await page.evaluate(
+    () => (document.querySelector('.aui-thread-viewport') as HTMLElement).scrollTop,
+  );
+  expect(afterFailScrollTop).toBe(0);
+
+  // Restore happy handlers and re-submit: accepted explicit submit jumps to bottom and follows reply.
+  await page.evaluate(() => {
+    const msw = (window as any).__msw;
+    msw.worker.resetHandlers(...msw.scenarios.happy);
+  });
+  await page.locator('.aui-composer-input').fill('recovered follow-up');
+  await page.locator('.aui-composer-send').click();
+
+  const reply = page.locator('.aui-assistant-message').filter({
+    hasText: 'Mock streamed reply to: recovered follow-up',
+  });
+  await expect(reply).toHaveCount(1, { timeout: 10000 });
+  await expectViewportAtBottom(page);
+  await expect(reply).toBeInViewport();
+});
+
 test('queued prompts survive switching away and back to the session', async ({ page }) => {
   await page.goto('/agents/coding%2Fcoder/sessions/session-1?scenario=queued');
   await expect(page.locator('.aui-assistant-message')).toContainText('Hello from mock session');

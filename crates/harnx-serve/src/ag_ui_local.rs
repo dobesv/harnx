@@ -114,7 +114,7 @@ async fn hydrate(
             .await
     } else {
         for event in crate::transcript_snapshot::HistorySnapshot::default().events_for(features) {
-            writer.event(event, false, false).await?;
+            writer.ag_ui_event(event, false, false).await?;
         }
         write_warnings(writer, &read.warnings(&read.base.id)).await?;
         read.controls()

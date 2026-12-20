@@ -38,6 +38,7 @@ Example result for `before_compaction: 15, limit: 2` using the shared fixture:
   "result": {
     "history_reasoning": {},
     "history_tool_coalesce": {},
+    "history_runtime_notes": {},
     "history_snapshot": [
       {
         "role": "assistant",
@@ -132,7 +133,7 @@ Example result (other fields omitted):
 On an AG-UI SSE `POST` to the session URL, send
 `x-harnx-snapshot-features: history-reasoning` to opt in. The header accepts
 comma-separated feature tokens. An opted-in stream sends this companion
-immediately after each `MESSAGES_SNAPSHOT`:
+after each `MESSAGES_SNAPSHOT` (after `session_compaction` when `runtime-notes` is also negotiated):
 
 ```text
 data: {"type":"CUSTOM","name":"history_reasoning","value":{"d951259d-1bb5-4ea1-824f-85d5dfd28d13":["Check the test results."]}}
@@ -199,7 +200,7 @@ archive has `from_seq > to_seq`. Optional `earlier_compaction` identifies the
 previous compaction. Optional `kept_count` is omitted when unknown; clients
 mustn't rely on it being present.
 
-Every live, attach, and lag-recovery replacement starts with:
+Without `runtime-notes`, every live, attach, and lag-recovery replacement starts with:
 
 ```json
 {
@@ -216,9 +217,11 @@ switch or rewind. `session/get` instead omits the field when uncompacted.
 Prompted attaches omit the **initial** snapshot and metadata pair. Live compaction
 and actual local broadcast lag can still replace history for a prompted
 subscriber. A durable poll, exhausted remote byte credits, or suspected advisory
-loss doesn't introduce a replacement. During a live replacement, outstanding
+loss doesn't introduce a replacement. Without `runtime-notes`, outstanding
 text/step/tool/thinking lifecycles close after `session_compaction` and before
-`MESSAGES_SNAPSHOT`; the negotiated reasoning companion follows the snapshot.
+`MESSAGES_SNAPSHOT`; negotiated reasoning and coalescing companions follow.
+With `runtime-notes`, closes precede the adjacent start/snapshot pair, and
+compaction belongs inside the replacement described below.
 
 Snapshots keep the same SSE event and JSON schema. Server writes one event in
 bounded transport chunks; chunk boundaries aren't partial snapshots. Source
@@ -233,6 +236,67 @@ for bounds, extra reads, and the standalone history endpoints outside this claim
 
 `session_compacting_completed` retains `outcome` and optional `compaction_id`,
 and adds optional `summary`, `from_seq`, `to_seq`, and `compaction_seq` from
-the current view. The completed event precedes `session_compaction` and
-`MESSAGES_SNAPSHOT`. Without an available compaction marker, those four fields
-are omitted.
+the current view. The completed event precedes the replacement unit (or the
+legacy `session_compaction`/`MESSAGES_SNAPSHOT` pair). Without an available
+compaction marker, those four fields are omitted.
+
+### Runtime-note display companions
+
+`session/get`, `session/history` and `GET .../history` return
+`history_runtime_notes: {"<wire user row ID>": "<compact label>"}` beside
+`history_snapshot`, including `{}` when no rows classify. Page maps contain
+only rows on that page. These derived labels inherit transcript authorization,
+cache eviction, encryption and deletion/incarnation boundaries; they aren't
+persisted separately. Serialized map bytes count toward the history cache limit.
+Older servers may omit the field. The legacy non-history GET remains a message
+array, not a new response envelope.
+
+Classification uses original user-row provenance, before ID normalization:
+reserved `runtime-note-v1-*`/`timing-v1-*` IDs, trusted synthesized cancellation
+and sub-agent notes, or the validated legacy timing predicate for originally
+ID-less message rows. Ordinary UUID lookalikes and hook-context rows remain
+ordinary. Known labels reuse core formatting, capped at 120 Unicode scalars
+(119 plus `…` when truncated). Unknown, malformed or receipt-only notes use
+`Runtime note`, never a free-form first line. Original rows, roles, IDs, content
+and admission/tool-coalescing boundaries don't change. Labels are display data,
+not proof of authorship or permission to hide the original payload.
+
+For SSE, opt in with `x-harnx-snapshot-features: runtime-notes`. Tokens are
+independent; this example also enables reasoning and tool coalescing:
+
+```text
+[lifecycle closes, if needed]
+data: {"type":"CUSTOM","name":"history_snapshot_start","value":{"companions":["session_compaction","history_reasoning","history_tool_coalesce","history_runtime_notes"]}}
+
+data: {"type":"MESSAGES_SNAPSHOT","messages":[]}
+
+data: {"type":"CUSTOM","name":"session_compaction","value":{"compaction":null}}
+
+data: {"type":"CUSTOM","name":"history_reasoning","value":{}}
+
+data: {"type":"CUSTOM","name":"history_tool_coalesce","value":{}}
+
+data: {"type":"CUSTOM","name":"history_runtime_notes","value":{}}
+
+```
+
+Each admitted snapshot is one ordered unit. Start and snapshot are adjacent;
+`session_compaction` always follows, including explicit `null`. Only negotiated
+reasoning/coalescing companions appear, in that order. `history_runtime_notes`
+is always last, including `{}` and empty snapshots. No other snapshot interleaves,
+and rejected admission cannot emit an orphan start. Guarded materialized and
+streamed replacements close open lifecycles before start; unguarded initial
+attach uses the same order without closes. Transport chunk boundaries and the
+server's shutdown-only `unit_end` aren't client commit markers. Attachments and
+control hydration can follow without delaying the display unit.
+
+Stage rows and all listed companions until the final runtime map, then publish
+them together. Replace full-snapshot maps; never merge prior keys or bind a map
+to a different page/request/session. Treat present empty labels as `Runtime note`;
+ignore nonstring entries, unknown/non-user IDs and malformed maps, using own
+entries rather than inherited properties. Missing metadata keeps ordinary
+rendering. Do not classify by a label/body prefix. Incomplete units must not
+expose pending rows; discard them on connection loss or bounded timeout and keep
+the last committed view while transport recovery runs. See
+[client lifecycle](clients.md#runtime-note-snapshot-units) for framing scope.
+Without `runtime-notes`, wire ordering and legacy feature behavior are unchanged.

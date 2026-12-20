@@ -8,8 +8,10 @@ import {
 import { MarkdownTextPrimitive, type CodeHeaderProps, type SyntaxHighlighterProps } from '@assistant-ui/react-markdown';
 import { makeLightAsyncSyntaxHighlighter } from '@assistant-ui/react-syntax-highlighter';
 import remarkGfm from 'remark-gfm';
+import { useAgUiDisplayExtras } from '@assistant-ui/react-ag-ui';
 import { hasThinkTags, hasUnclosedThinkOpener, resolveThinkSegments } from '../lib/thinkBlocks';
 import { useHistoryReasoningSupport } from '../historyReasoningSupport';
+import type { HarnxDisplaySidecar } from '../runtimeNoteDisplay';
 import { ThinkingBlock } from './ThinkingBlock';
 import { MarkdownLink } from '../markdownLink';
 import { markdownUrlTransform } from '../markdownUrl';
@@ -68,7 +70,12 @@ export interface MessageTextPartProps {
 export const MessageTextPart: React.FC<MessageTextPartProps> = (props) => {
   const part = useMessagePartText();
   const role = useAuiState((s) => s?.message?.role);
-  const hasHistoryReasoning = useHistoryReasoningSupport();
+  const displayExtras = useAgUiDisplayExtras<HarnxDisplaySidecar>();
+  const legacyHasHistoryReasoning = useHistoryReasoningSupport();
+  const hasHistoryReasoning =
+    displayExtras !== undefined
+      ? displayExtras.hasHistoryReasoning
+      : legacyHasHistoryReasoning;
   const { text: smoothedText, status } = useSmooth(part, true);
   const isRunning = status.type === 'running';
 

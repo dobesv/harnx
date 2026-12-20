@@ -27,6 +27,7 @@ pub(crate) fn session_attach_boundary_frame(attached_seq: u64) -> Bytes {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn snapshot_event(messages: Vec<AgUiMessage>) -> Event {
     Event::MessagesSnapshot(messages_snapshot(messages))
 }

@@ -1,4 +1,4 @@
-import { Fragment, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { SubAgentNote } from './subAgentNotes';
 import { SubAgentRow } from './SubAgentRow';
 import { HarnxHttpAgent } from './ChatProvider';
@@ -24,21 +24,42 @@ function computeUsageElapsed(current: SubAgentNote): number {
     : current.elapsedMs + Math.max(0, Date.now() - current.updatedAtMs);
 }
 
-function ChildMetricsSubscriber({ note, dispatch }: { note: SubAgentNote; dispatch: (event: unknown) => void }) {
+function ChildMetricsSubscriber({
+  note,
+  dispatch,
+  onObserverError,
+}: {
+  note: SubAgentNote;
+  dispatch: (event: unknown) => void;
+  onObserverError: (noteId: string, message: string | null) => void;
+}) {
   const noteRef = useRef(note);
   const dispatchRef = useRef(dispatch);
+  const onObserverErrorRef = useRef(onObserverError);
   const toolCallCountRef = useRef(note.toolCallCount || 0);
   const terminalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const interruptedRef = useRef(false);
+  const childTerminalPendingRef = useRef(false);
+  const pendingFailureRef = useRef(false);
+  const disposedRef = useRef(false);
 
   useEffect(() => {
     noteRef.current = note;
     dispatchRef.current = dispatch;
+    onObserverErrorRef.current = onObserverError;
     if (note.toolCallCount > toolCallCountRef.current) toolCallCountRef.current = note.toolCallCount;
-  }, [note, dispatch]);
+  }, [note, dispatch, onObserverError]);
 
-  useEffect(() => () => {
-    if (terminalTimerRef.current !== null) clearTimeout(terminalTimerRef.current);
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      if (terminalTimerRef.current !== null) {
+        clearTimeout(terminalTimerRef.current);
+        terminalTimerRef.current = null;
+      }
+      onObserverErrorRef.current(noteRef.current.id, null);
+    };
   }, []);
 
   const clearTerminalTimer = () => {
@@ -87,6 +108,7 @@ function ChildMetricsSubscriber({ note, dispatch }: { note: SubAgentNote; dispat
     const current = noteRef.current;
     const dispatchTerminal = () => {
       terminalTimerRef.current = null;
+      if (disposedRef.current) return;
       dispatchRef.current({
         type: 'CHILD_TERMINAL',
         invocationId: current.invocationId,
@@ -133,30 +155,100 @@ function ChildMetricsSubscriber({ note, dispatch }: { note: SubAgentNote; dispat
     });
   };
 
-  const agent = useMemo(() => new HarnxHttpAgent({
-    url: `/v1/agents/${encodeURIComponent(note.agent)}/sessions/${encodeURIComponent(note.sessionId)}`,
-    onStatus: () => {},
-    onRunFailed: () => {},
-    isForeground: false,
-    onHitlPendingApproval: handleAwaitingApproval,
-    onTurnInterrupted: handleTurnInterrupted,
-    onUsage: handleUsage,
-    onToolSummary: () => { toolCallCountRef.current++; },
-    onSubAgentEvent: (event: any) => {
-      if (event?.type === 'RUN_STARTED') {
-        handleRunStarted();
-      } else if (event?.type === 'RUN_FINISHED' || event?.type === 'RUN_ERROR') {
-        handleLifecycleTerminal(event);
-      }
-    },
-  }), [note.agent, note.sessionId]);
+  const agentEntry = useMemo(() => {
+    let active = true;
+    const isCurrentAgent = () => active;
+    const agentInstance: HarnxHttpAgent = new HarnxHttpAgent({
+      url: `/v1/agents/${encodeURIComponent(note.agent)}/sessions/${encodeURIComponent(note.sessionId)}`,
+      onStatus: () => {},
+      onRunFailed: (message) => {
+        if (!isCurrentAgent()) return;
+        if (!childTerminalPendingRef.current && !pendingFailureRef.current) {
+          onObserverErrorRef.current(
+            noteRef.current.id,
+            message || 'Failed to observe sub-agent session',
+          );
+        }
+      },
+      isForeground: false,
+      onHitlPendingApproval: () => {
+        if (!isCurrentAgent()) return;
+        onObserverErrorRef.current(noteRef.current.id, null);
+        handleAwaitingApproval();
+      },
+      onTurnInterrupted: () => {
+        if (!isCurrentAgent()) return;
+        childTerminalPendingRef.current = true;
+        onObserverErrorRef.current(noteRef.current.id, null);
+        handleTurnInterrupted();
+      },
+      onUsage: (usageData) => {
+        if (!isCurrentAgent()) return;
+        onObserverErrorRef.current(noteRef.current.id, null);
+        handleUsage(usageData);
+      },
+      onToolSummary: () => {
+        if (!isCurrentAgent()) return;
+        onObserverErrorRef.current(noteRef.current.id, null);
+        toolCallCountRef.current++;
+      },
+      onSubAgentEvent: (event: any) => {
+        if (!isCurrentAgent()) return;
+        if (event?.type === 'RUN_STARTED') {
+          if (pendingFailureRef.current) {
+            return;
+          }
+          childTerminalPendingRef.current = false;
+          onObserverErrorRef.current(noteRef.current.id, null);
+          handleRunStarted();
+        } else if (event?.type === 'MESSAGES_SNAPSHOT') {
+          onObserverErrorRef.current(noteRef.current.id, null);
+        } else if (event?.type === 'RUN_FINISHED' || event?.type === 'RUN_ERROR') {
+          if (pendingFailureRef.current) {
+            return;
+          }
+          if (event?.type === 'RUN_ERROR' || event?.result?.status === 'failed') {
+            pendingFailureRef.current = true;
+          }
+          childTerminalPendingRef.current = true;
+          onObserverErrorRef.current(noteRef.current.id, null);
+          handleLifecycleTerminal(event);
+        }
+      },
+    });
+    return {
+      agent: agentInstance,
+      activate: () => {
+        active = true;
+      },
+      dispose: () => {
+        active = false;
+      },
+    };
+  }, [note.agent, note.sessionId]);
 
-  const runtime = useAgUiRuntime({ agent });
+  useEffect(() => {
+    agentEntry.activate();
+    return () => {
+      agentEntry.dispose();
+      pendingFailureRef.current = false;
+      childTerminalPendingRef.current = false;
+      clearTerminalTimer();
+      onObserverErrorRef.current(noteRef.current.id, null);
+      agentEntry.agent.abortActiveRuns?.();
+    };
+  }, [agentEntry]);
+
+  const runtime = useAgUiRuntime({ agent: agentEntry.agent });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <RuntimeSessionSubscriber
         enabled={true}
         eventsUrl={`/v1/agents/${encodeURIComponent(note.agent)}/sessions/${encodeURIComponent(note.sessionId)}/events`}
+        syncOwner={agentEntry.agent}
+        isSyncBlocked={() => agentEntry.agent.isSyncBlocked()}
+        isSyncExhausted={() => agentEntry.agent.isSyncExhausted?.() ?? false}
+        subscribeSyncState={(listener) => agentEntry.agent.subscribeSyncState?.(listener) ?? (() => {})}
       />
     </AssistantRuntimeProvider>
   );
@@ -165,6 +257,33 @@ function ChildMetricsSubscriber({ note, dispatch }: { note: SubAgentNote; dispat
 export function SubAgentSessionNotes({ notes, onOpen }: SubAgentSessionNotesProps) {
   const { dispatch } = useContext(SubAgentNotesContext);
   const [clockMs, setClockMs] = useState(0);
+  const [observerErrors, setObserverErrors] = useState<Record<string, { instanceKey: string; message: string }>>({});
+  const getObserverInstanceKey = (note: SubAgentNote) =>
+    `${note.agent}:${note.sessionId}:${note.startedAtMs ?? 0}`;
+  const noteInstanceKeys = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const note of notes) {
+      map.set(note.id, getObserverInstanceKey(note));
+    }
+    return map;
+  }, [notes]);
+  const noteInstanceKeysRef = useRef(noteInstanceKeys);
+  useEffect(() => {
+    noteInstanceKeysRef.current = noteInstanceKeys;
+  }, [noteInstanceKeys]);
+  const handleObserverError = useCallback((noteId: string, message: string | null) => {
+    const instanceKey = noteInstanceKeysRef.current.get(noteId) ?? '';
+    setObserverErrors((prev) => {
+      if (!message) {
+        if (!(noteId in prev)) return prev;
+        const { [noteId]: _removed, ...rest } = prev;
+        return rest;
+      }
+      const existing = prev[noteId];
+      if (existing && existing.instanceKey === instanceKey && existing.message === message) return prev;
+      return { ...prev, [noteId]: { instanceKey, message } };
+    });
+  }, []);
   const hasRunning = notes.some((note) => note.status === 'running');
   useEffect(() => {
     if (!hasRunning) return undefined;
@@ -177,14 +296,30 @@ export function SubAgentSessionNotes({ notes, onOpen }: SubAgentSessionNotesProp
 
   return (
     <div className="aui-sub-agent-notes" aria-label="Sub-agent sessions">
-      {notes.map((note) => (
-        <Fragment key={note.id}>
-          <SubAgentRow note={note} nowMs={nowMs} onOpen={onOpen} />
-          {(note.status === 'running' || note.status === 'awaiting_approval') && (
-            <ChildMetricsSubscriber note={note} dispatch={dispatch} />
-          )}
-        </Fragment>
-      ))}
+      {notes.map((note) => {
+        const instanceKey = getObserverInstanceKey(note);
+        const isLive = note.status === 'running' || note.status === 'awaiting_approval';
+        const entry = isLive ? observerErrors[note.id] : undefined;
+        const observerError = entry && entry.instanceKey === instanceKey ? entry.message : undefined;
+        return (
+          <Fragment key={note.id}>
+            <SubAgentRow
+              note={note}
+              nowMs={nowMs}
+              onOpen={onOpen}
+              observerError={observerError}
+            />
+            {isLive && (
+              <ChildMetricsSubscriber
+                key={instanceKey}
+                note={note}
+                dispatch={dispatch}
+                onObserverError={handleObserverError}
+              />
+            )}
+          </Fragment>
+        );
+      })}
     </div>
   );
 }

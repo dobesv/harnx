@@ -66,34 +66,46 @@ The proxy is configured to be **SSE-safe**. It disables buffering for `text/even
     blocks (`web/src/components/ThinkingBlock.tsx`), open while streaming and
     collapsed when done or on reload. Two hydration wire formats are supported:
     - **Structured `history_reasoning` (current)**: `ChatProvider.tsx` sends
-      `x-harnx-snapshot-features: history-reasoning` on same-origin requests
-      (omitted on cross-origin URLs to avoid CORS preflight failures against
-      older servers) so SSE streams emit a companion `CUSTOM` event
-      (`name: "history_reasoning"`, `value: Record<string, string[]>`)
-      immediately after each `MESSAGES_SNAPSHOT`. `HarnxHttpAgent` consumes this
-      control metadata and injects synthetic `role: "reasoning"` messages
-      (`id: "<ownerId>:reasoning-<index>"`) immediately before each owning
-      assistant message so `@assistant-ui/react-ag-ui` hydrates reasoning parts
-      without exposing the raw custom event. Each `history_reasoning` map
-      replaces the previous map (including `{}`). RPC/HTTP history responses
-      (`session/get`, `session/history`, `GET .../history`) include the same
-      sibling `history_reasoning` map for `ArchivedHistoryMessages.tsx`.
+      `x-harnx-snapshot-features: history-reasoning, tool-coalesce, runtime-notes`
+      on same-origin requests (omitted on cross-origin URLs to avoid CORS
+      preflight failures against older servers) so SSE streams emit explicit
+      snapshot units: `[lifecycle closes if needed]`, `history_snapshot_start`,
+      `MESSAGES_SNAPSHOT`, `session_compaction` (always present, including
+      `null`), enabled `history_reasoning` (`name: "history_reasoning"`,
+      `value: Record<string, string[]>`), enabled `history_tool_coalesce`, and
+      `history_runtime_notes` last (legacy servers without `runtime-notes` emit
+      `session_compaction`, lifecycle closes, `MESSAGES_SNAPSHOT`, and then
+      `history_reasoning` / `history_tool_coalesce`; see
+      [`harnx-serve` history docs](../crates/harnx-serve/docs/history.md#runtime-note-display-companions)).
+      `HarnxHttpAgent` consumes this control metadata and injects synthetic
+      `role: "reasoning"` messages (`id: "<ownerId>:reasoning-<index>"`)
+      immediately before each owning assistant message so
+      `@assistant-ui/react-ag-ui` hydrates reasoning parts without exposing the
+      raw custom event. Each `history_reasoning` map replaces the previous map
+      (including `{}`). RPC/HTTP history responses (`session/get`,
+      `session/history`, `GET .../history`) include the same sibling
+      `history_reasoning` map for `ArchivedHistoryMessages.tsx`.
     - **Legacy inline `<think>`/`<thinking>` tags (fallback)**: older servers
       without `history_reasoning` emit inline tags inside assistant message
-      content. Both `MessageTextPart.tsx` and `ArchivedHistoryMessages.tsx`
-      parse inline tags only for `assistant` messages and only when
-      `history_reasoning` has not been received on the session or history
-      response, so literal `<think>`/`<thinking>` tags in user/system rows or
-      modern assistant answers render verbatim in both views.
+      content. `MessageTextPart.tsx` reads
+      `useAgUiDisplayExtras<HarnxDisplaySidecar>()?.hasHistoryReasoning` when the
+      sidecar is present and falls back to `useHistoryReasoningSupport()` only
+      when the sidecar is absent; `ArchivedHistoryMessages.tsx` checks whether
+      `history_reasoning` is present on the RPC/HTTP history response. Both
+      parse inline tags only for `assistant` messages and only when structured
+      `history_reasoning` is absent, so literal `<think>`/`<thinking>` tags in
+      user/system rows or modern assistant answers render verbatim in both views.
     - **Upgrade / cross-origin note**: servers strip inline `<think>` tags from
       assistant snapshot text unconditionally and deliver reasoning via
-      `history_reasoning` only when requested by `x-harnx-snapshot-features:
-      history-reasoning`. Because that header is sent only on same-origin
-      requests, cross-origin web deployments do not receive structured
-      reasoning in the main transcript (archived history still displays it via
-      RPC/HTTP). Old web builds paired with a new server also lose thinking in
-      hydrated reloads because they do not send the opt-in header; deploy
-      matching web assets alongside the server (server-first for cross-origin).
+      `history_reasoning` only when requested by `x-harnx-snapshot-features`
+      (`history-reasoning, tool-coalesce, runtime-notes`). Because that header
+      is sent only on same-origin requests, cross-origin web deployments do not
+      receive structured `history_reasoning`, `history_tool_coalesce`, or
+      `history_runtime_notes` in the main transcript (archived history still
+      displays them via RPC/HTTP). Old web builds paired with a new server also
+      lose thinking in hydrated reloads because they do not send the opt-in
+      header; deploy matching web assets alongside the server (server-first for
+      cross-origin).
 - **Out of Scope** (Deferred to `harnx-webui-parity` backlog):
   - General transcript message editing and history rewinding.
   - Model switching.
@@ -137,25 +149,91 @@ The web client is integrated into the `.github/workflows/web-ci.yml` lane. It ru
 
 Single-binary embedding via `rust-embed` (embedding the `web/dist` assets into the `harnx-serve` binary) is deferred and does not gate the v1 release. See the `harnx-webui-parity` backlog for details. Currently, the web client is served exclusively via the Vite dev server or a standalone static host.
 
-### Compaction snapshots during streaming
+### Compaction snapshots and atomic snapshot units
 
-`patches/@assistant-ui__react-ag-ui@0.1.11.patch` fixes the pinned adapter's
-snapshot handling. A snapshot between tool rounds must discard the accumulator's
-completed parts (`RunAggregator.checkpointSnapshot`) and anchor the next reply
-on the new transcript head. Open text, reasoning and pending tool state stay
-live. Status-only events after a snapshot don't create an empty assistant row.
-The snapshot such a checkpoint imports replaces earlier reasoning and activity
-parts instead of merging them back in, so a `history_reasoning: {}` clears
-stale reasoning.
+`patches/@assistant-ui__react-ag-ui@0.1.13.patch` fixes the pinned adapter's
+snapshot handling and pairs with `ChatProvider.tsx` for atomic runtime snapshot
+publication (`history_snapshot_start` -> `MESSAGES_SNAPSHOT` -> companions ->
+single `publishUpdate()`). A snapshot between tool rounds discards the
+accumulator's completed parts (`RunAggregator.checkpointSnapshot`) and anchors
+the next reply on the new transcript head while keeping open text, reasoning,
+and pending tool state live. Status-only events after a snapshot don't create an
+empty assistant row.
+
+`useAgUiDisplayExtras<T>()` exposes committed per-snapshot display metadata
+(`compactionMetadata`, `hasHistoryReasoning`, `historyCoalesceKeys`,
+`historyCoalesceResultIds`, `runtimeNotes`) alongside the committed message
+tuple in the same React render without extra renders. Snapshot imports with
+`history_reasoning` replace earlier historical reasoning instead of merging it
+back in (`history_reasoning: {}` clears stale historical reasoning while keeping
+active stream reasoning). Malformed top-level `history_reasoning` payloads
+(`parseHistoryReasoning` returning `undefined`) are ignored rather than coerced
+to `{}`, leaving prior reasoning and pending legacy idle snapshots intact;
+legacy streams without `history_snapshot_start` still flush pending snapshots
+after the 50 ms `SNAPSHOT_REASONING_FLUSH_MS` delay when `history_reasoning` is
+absent, trigger the same abort/recovery path on strict import failure, and
+retain `lastFlushedIdleSnapshot` only after a successful flush. Per-message
+runtime-note metadata (`__harnx_display`) is stripped in `toAgUiMessages` before
+SDK assignment and outbound serialization.
+
+`registerAgUiSnapshotExtras` triggers a full synchronous transaction inside
+`AgUiThreadController` (not just pinning the public `snapshot`): on import
+failure it rolls back `session`, `snapshot`, `state`, `displayExtras`,
+`(activeRunAgent ?? agent).messages`, `RunAggregator`, and internal
+replay/history-ID maps together, and defers history persistence and
+tool-result resumes until after `publishUpdate()`. Aborted staged or legacy
+snapshot arrays are marked via `markAgUiSnapshotAborted` (`isAgUiSnapshotAborted`
+in `@assistant-ui/react-ag-ui`) so an aborted publication cannot later mutate
+controller state. Legacy recovery registers `{}` without `displayExtras` so the
+controller still enables strict rollback while `hasNextDisplayExtras`
+(`snapshotExtras?.displayExtras !== undefined`) clears stale `displayExtras` to
+`undefined` instead of forging an empty sidecar.
+
+On protocol errors, 10s unit/publication watchdog timeouts, or strict controller
+import failures, the transaction marks the failed primary run `observeOnly` and
+issues at most one sterile recovery POST (`messages: []`, `state: {}`,
+`tools: []`, `context: []`, `forwardedProps: {}`, no `resume`) via a fresh
+transport-only `HttpAgent` inside the owning `HarnxHttpAgent.runAgent` call (at
+most two POSTs per `runAgent()` call total; never via scheduler reload or a live
+SDK agent that could re-trigger prompts, tools, or approvals). Recovery
+distinguishes a genuine primary `RUN_ERROR` from observer/transport failures: a
+recovery-stream `RUN_ERROR` is treated as an observer failure (never child
+terminal authority), whereas after a genuine primary `RUN_ERROR`
+(`sawPrimaryServerRunError`), recovery `RUN_STARTED`/`RUN_FINISHED` events are
+suppressed (`suppressLifecycleAfterPrimaryRunError`), primary diagnostics are
+preserved, and coherent foreground recovery commits re-emit `RUN_ERROR` so
+unresolved `sub_agent_progress` children transition to `failed` (`ChildMetricsSubscriber`
+holds child failure across recovery lifecycle events and the 5s startup grace
+via `pendingFailureRef`). First coherent snapshot publication disarms the
+initial 10s recovery deadline (`disarmInitialDeadline()`) so healthy joined
+streams past 10s stay open, while later explicit units keep per-unit 10s
+`watchdogTimer` limits and post-publication or recovery failures latch
+`recoveryExhausted` (retaining the last committed tuple) until a fresh
+`runAgent()` call. Because `recoveryExhausted` makes both `isSyncBlocked()` and
+`isSyncExhausted()` true, mounted `RuntimeSessionSubscriber` observers discard
+passive SSE wakeups rather than auto-rearming or resubmitting prompts;
+recovering an exhausted mounted session requires reload or session remount, not
+an accepted `session/prompt` RPC.
+
+`RuntimeSessionSubscriber` separates its sync-state subscription
+(`[enabled, eventsUrl, syncBindingKey]`, with `syncOwner={agent}`) from its SSE
+`EventSource` effect (`[enabled, eventsUrl]`), so replacing `HarnxHttpAgent` on
+the same URL rebinds `subscribeSyncState` and flushes one coalesced
+`pendingWhileBlocked` wakeup without recreating `EventSource`. In
+`SubAgentSessionNotes.tsx`, `ChildMetricsSubscriber` fences callbacks via
+per-instance `activate`/`dispose` tokens and keys `observerErrors` by
+`{ instanceKey, message }` (`agent:sessionId:startedAtMs`) so removed-and-readded
+notes or disposed observers cannot surface stale alerts.
 
 The adapter notifies listeners of streamed content from a zero-delay timer, so
 a test that reads thread state right after an event waits a timer tick first.
 
 Keep the source and distributed JavaScript changes in sync when updating this
-patch. `ChatProviderCompactionStreaming.test.tsx` uses the real runtime and must
-pass before removing the patch during an adapter upgrade. Ship the patched web
-bundle with or before the runtime that emits mid-turn compaction snapshots.
-Compaction lifecycle CUSTOM events update Harnx state but aren't chat message parts.
+patch. `ChatProviderCompactionStreaming.test.tsx` and
+`ChatProviderSnapshotAtomic.test.tsx` use the real mounted runtime and must
+pass before updating or removing the patch. Ship the patched web bundle with or
+before the runtime that emits explicit snapshot units. Compaction lifecycle
+CUSTOM events update Harnx state without synthesizing chat message parts.
 
 ## HTTP Layer Architecture
 

@@ -94,6 +94,9 @@ export interface LastTurn {
   requested_by?: string;
 }
 
+/** Derived display labels for user wire IDs in the same snapshot/page only. */
+export type HistoryRuntimeNotesMap = Record<string, string>;
+
 export interface SessionInfo {
   state?: SessionState;
   last_turn?: LastTurn;
@@ -101,6 +104,7 @@ export interface SessionInfo {
   canCancel?: boolean;
   history_snapshot?: HistoryMessage[];
   history_reasoning?: HistoryReasoningMap;
+  history_runtime_notes?: HistoryRuntimeNotesMap;
   compaction?: CompactionMetadata;
   history_warnings?: unknown[];
   capabilities?: Record<string, unknown>;
@@ -110,6 +114,7 @@ export interface SessionInfo {
 export interface SessionHistoryResult {
   history_snapshot: HistoryMessage[];
   history_reasoning?: HistoryReasoningMap;
+  history_runtime_notes?: HistoryRuntimeNotesMap;
   compaction?: CompactionMetadata;
   next_cursor: string | null;
   prev_cursor: string | null;

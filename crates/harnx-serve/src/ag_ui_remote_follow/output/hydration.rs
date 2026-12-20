@@ -45,7 +45,7 @@ pub(super) async fn hydrate(
             if let Some(guard) = &guard {
                 forward(writer, event, guard, &mut None).await?;
             } else {
-                writer.event(event, false, false).await?;
+                writer.ag_ui_event(event, false, false).await?;
             }
         }
         if !completion {

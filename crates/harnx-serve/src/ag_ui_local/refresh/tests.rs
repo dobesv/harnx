@@ -329,3 +329,4 @@ async fn local_nats_real_broadcast_lag_failed_source_errors_committed_body() {
 }
 
 mod coverage;
+mod runtime_notes;

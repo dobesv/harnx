@@ -18,11 +18,16 @@ cd web
 pnpm exec tsc -b                                    # Typecheck (NOT tsc --noEmit — root tsconfig has files: [] so it always exits 0)
 pnpm exec oxlint                                    # Lint
 pnpm exec vitest run                                # Unit tests
-pnpm test:e2e                                       # Playwright end-to-end tests
+pnpm test:e2e                                       # Playwright end-to-end tests (Vite on port 5180)
 ```
 
 **Use `tsc -b`, not `tsc --noEmit`.** Both `web/tsconfig.json` and `review-web/tsconfig.json`
 set `files: []`, so `--noEmit` is hollow and always exits 0; `-b` builds the actual project references.
+
+For the R5 runtime-note performance and production contrast suite (`web/tests/e2e/perf-runtime-notes.spec.ts`),
+follow the full baseline-worktree build, baseline capture, and candidate `pnpm build` procedure in
+[Runtime-Note Performance & Production Contrast (R5)](../../web/tests/README.md#runtime-note-performance--production-contrast-r5) —
+running `playwright.perf.config.ts` standalone does not run `pnpm build` and fails candidate validation without a verified baseline `summary.json`.
 
 ### Standalone review UI (`review-web/`)
 
@@ -96,8 +101,11 @@ Archived history browse-back (`ArchivedHistoryViewer`) and other modal overlays 
 invariants:
 
 1. **Focus trap** — `useHistoryDialog` traps Tab/Shift+Tab within the dialog using
-   `FOCUSABLE_SELECTOR` (`web/src/useHistoryDialog.ts`). Focus moves to the close button
-   on mount and restores the previously-focused element on unmount (ESC or close button).
+   `FOCUSABLE_SELECTOR` (`web/src/useHistoryDialog.ts`), including visible,
+   non-hidden/non-inert native `details > summary:first-child` disclosures while
+   excluding descendants of collapsed `<details>`, `hidden`/`inert` subtrees, and
+   disabled controls. Focus moves to the close button on mount and restores the
+   previously-focused element on unmount (ESC or close button).
 
 2. **Background inert** — The opening effect sets `inert` and `aria-hidden="true"` on
    `.app-container` and `overflow: hidden` on `document.body`. The cleanup effect removes both
@@ -109,13 +117,27 @@ invariants:
    before applying. The abort signal is passed to `getSessionHistory`.
 
 4. **Read-only transcript** — Archived history rendering uses the same markdown components as the
-   main transcript (`MarkdownCode` with `SyntaxHighlighter`, accessible table wrapper). No
-   composer, execution actions, or context injection.
+   main transcript (`MarkdownCode` with `SyntaxHighlighter`, accessible table wrapper) and the
+   same shared literal native disclosure (`web/src/components/RuntimeNoteBlock.tsx`) for
+   classified runtime notes in `history_runtime_notes`. No composer, execution actions, or
+   context injection.
 
 See `web/src/ArchivedHistoryViewer.tsx`, `web/src/ArchivedHistoryMessages.tsx`,
+`web/src/components/RuntimeNoteBlock.tsx`, `web/src/runtimeNoteDisplay.ts`,
 `web/src/useHistoryDialog.ts`, `web/src/useHistoryNavigation.ts`,
-`web/src/useHistoryPageLoader.ts`, and `web/src/__tests__/archivedHistory.spec.tsx` for
-implementation and test coverage.
+`web/src/useHistoryPageLoader.ts`, `web/src/__tests__/archivedHistory.spec.tsx`,
+`web/src/__tests__/RuntimeNoteBlock.test.tsx`,
+`web/src/__tests__/RuntimeNoteMountedFlow.test.tsx`,
+`web/src/__tests__/RuntimeNoteProfiler.test.tsx`,
+`web/tests/e2e/runtime-notes.spec.ts`, and
+`web/tests/e2e/perf-runtime-notes.spec.ts` for implementation, isolation
+profiling, compositor-correlated performance, and production contrast coverage.
+Manual AT (`NVDA`+Chrome, `VoiceOver`+Safari), physical touch, `400%` zoom, and
+OS `forced-colors` verification remain manual release gates outside Playwright
+emulation.
+
+Runtime-note transport negotiation and atomic snapshot ordering are defined in
+[`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions).
 
 Wire contract for `session/get` and live snapshots (AG-UI `MESSAGES_SNAPSHOT` /
 CUSTOM `session_compaction`): the synthetic summary message is an AG-UI **assistant** role with
@@ -146,12 +168,19 @@ Coalescing keys reach the Web client on two paths, both additive (existing
   `harnx-serve/src/ag_ui.rs`). It is sent for key-only calls too, so the reducer
   must not assume `markdown` is present.
 - **Snapshots:** request the `tool-coalesce` token in
-  `x-harnx-snapshot-features` (alongside `history-reasoning`). Every
-  `MESSAGES_SNAPSHOT` is then followed by `CUSTOM history_tool_coalesce`, whose
-  `value` maps tool call IDs in that snapshot to keys and replaces the previous
-  map wholesale, including `{}`. With both tokens the order is snapshot,
-  `history_reasoning`, `history_tool_coalesce`. JSON `session/get` and
-  `session/history` always include the same map as `history_tool_coalesce`.
+  `x-harnx-snapshot-features` (comma-separated alongside `history-reasoning` and
+  `runtime-notes`). With `tool-coalesce`, every `MESSAGES_SNAPSHOT` includes
+  `CUSTOM history_tool_coalesce`, whose `value` maps tool call IDs in that
+  snapshot to keys and replaces the previous map wholesale, including `{}`.
+  Without `runtime-notes`, with `history-reasoning, tool-coalesce` the order is
+  `MESSAGES_SNAPSHOT`, `history_reasoning`, `history_tool_coalesce`; with
+  `runtime-notes`, the explicit unit closes open lifecycles first if needed,
+  then emits adjacent `history_snapshot_start` and `MESSAGES_SNAPSHOT`,
+  `session_compaction` (including `null`), enabled `history_reasoning`, enabled
+  `history_tool_coalesce`, and `history_runtime_notes` last (see
+  [`harnx-serve` history docs](../../crates/harnx-serve/docs/history.md#runtime-note-display-companions)).
+  JSON `session/get`, `session/history`, and `GET .../history` always include
+  the same map as `history_tool_coalesce`.
 
 Server side: `SnapshotFeatures` and `expand_live_event` in
 `harnx-serve/src/transcript_snapshot.rs`, snapshot streaming in
@@ -166,15 +195,22 @@ The Web client folds runs at render time; transcript rows are never merged or
 rewritten, so reloads and history paging fold the same way.
 
 - `web/src/ChatProvider.tsx` sends `x-harnx-snapshot-features:
-  history-reasoning, tool-coalesce` and keeps a `ToolCoalesceKeys` state
-  (`live`, `history`, `historyResultIds`) exposed through `UsageContext`. The
-  agent records the tool result IDs of each `MESSAGES_SNAPSHOT`; when
-  `history_tool_coalesce` arrives, those IDs become the precedence fence: a
-  call whose result is in the latest snapshot uses only the history map, so an
-  absent key there means unkeyed even if a live `tool_summary` sent one. Other
-  calls use the live key, falling back to history. The companion is consumed
-  like `history_reasoning`: it isn't forwarded and doesn't flush buffered
-  messages. Keys reset on agent or session switch.
+  history-reasoning, tool-coalesce, runtime-notes` on same-origin requests. In
+  explicit `runtime-notes` units, `history_tool_coalesce` and its snapshot
+  result IDs (`historyCoalesceResultIds`) are staged inside the unit and
+  committed atomically with `MESSAGES_SNAPSHOT` on the final
+  `history_runtime_notes` companion, exposing `historyCoalesceKeys` and
+  `historyCoalesceResultIds` through `useAgUiDisplayExtras<HarnxDisplaySidecar>()`.
+  `useThreadToolFold` (`web/src/ToolFoldContext.ts`) reads those sidecar fields
+  when active and falls back to `UsageContext.coalesceKeys` (which also holds
+  `live` keys from `tool_summary`) when the sidecar is absent on legacy paths.
+  When `history_tool_coalesce` commits (explicit unit or legacy companion),
+  `snapshotResultIds` becomes the precedence fence: a call whose result is in
+  the latest snapshot uses only the history map, so an absent key there means
+  unkeyed even if a live `tool_summary` sent one. Other calls use the live key,
+  falling back to history. On legacy streams without `history_snapshot_start`,
+  the companion is consumed like `history_reasoning`: it isn't forwarded and
+  doesn't flush buffered messages. Keys reset on agent or session switch.
 - `web/src/toolCoalescing.ts` holds the pure logic: `lookupCoalesceKey`,
   `foldRuns` (mirror of the Rust grouping rule; a repeated call ID is a
   boundary; as there, only an empty key means unkeyed and keys compare

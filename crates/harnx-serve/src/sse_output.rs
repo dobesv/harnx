@@ -279,6 +279,23 @@ impl SseWriter {
         .await
     }
 
+    /// Materialized AG-UI replacements may carry an internal atomic unit.
+    /// Ordinary events retain the streaming serializer and its memory bounds.
+    pub(crate) async fn ag_ui_event(
+        &self,
+        event: ag_ui_core::event::Event,
+        terminal: bool,
+        unit_end: bool,
+    ) -> io::Result<()> {
+        if matches!(&event, ag_ui_core::event::Event::MessagesSnapshot(snapshot) if snapshot.base.raw_event.as_ref().is_some_and(|raw| raw.get(crate::transcript_snapshot::RAW_SNAPSHOT_UNIT).is_some()))
+        {
+            let frames = crate::ag_ui_events::frame_event(&event).map_err(io::Error::other)?;
+            self.framed(frames.into(), terminal, unit_end).await
+        } else {
+            self.event(event, terminal, unit_end).await
+        }
+    }
+
     pub(crate) async fn event<T: Serialize + Send + 'static>(
         &self,
         event: T,

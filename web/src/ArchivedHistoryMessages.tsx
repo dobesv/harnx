@@ -4,6 +4,8 @@ import type { HistoryMessage, SessionHistoryResult } from './types';
 import { markdownUrlTransform } from './markdownUrl';
 import { splitThinkBlocks } from './lib/thinkBlocks';
 import { ThinkingBlock } from './components/ThinkingBlock';
+import { RuntimeNoteBlock } from './components/RuntimeNoteBlock';
+import { getHistoryRuntimeNoteLabel } from './runtimeNoteDisplay';
 
 interface CompactionMarkerRowProps {
   msg: HistoryMessage;
@@ -62,13 +64,39 @@ function CompactionMarkerRow({
 interface MessageRowProps {
   msg: HistoryMessage;
   reasoning?: string[];
+  runtimeNoteLabel: string | null;
+  sessionKey?: string;
   hasHistoryReasoning: boolean;
   markdownComponents: Components;
 }
 
-function MessageRow({ msg, reasoning, hasHistoryReasoning, markdownComponents }: MessageRowProps) {
+function MessageRow({
+  msg,
+  reasoning,
+  runtimeNoteLabel,
+  sessionKey,
+  hasHistoryReasoning,
+  markdownComponents,
+}: MessageRowProps) {
   const roleClass = msg.role || 'assistant';
   const content = msg.content || '';
+
+  if (runtimeNoteLabel !== null) {
+    return (
+      <div
+        className="archived-history-runtime-note"
+        data-testid="archived-runtime-note"
+        data-wire-id={msg.id}
+      >
+        <RuntimeNoteBlock
+          key={sessionKey ? `${sessionKey}:${msg.id}` : msg.id}
+          label={runtimeNoteLabel}
+          content={content}
+          wireId={msg.id}
+        />
+      </div>
+    );
+  }
 
   if (msg.role !== 'assistant') {
     return (
@@ -161,11 +189,12 @@ function MessageRow({ msg, reasoning, hasHistoryReasoning, markdownComponents }:
 
 interface MessagesListProps {
   data: SessionHistoryResult;
+  sessionKey?: string;
   onShowEarlier: (seq: number) => void;
   markdownComponents: Components;
 }
 
-export function MessagesList({ data, onShowEarlier, markdownComponents }: MessagesListProps) {
+export function MessagesList({ data, sessionKey, onShowEarlier, markdownComponents }: MessagesListProps) {
   const compaction = data.compaction;
   const historyReasoning =
     data.history_reasoning !== null &&
@@ -192,11 +221,14 @@ export function MessagesList({ data, onShowEarlier, markdownComponents }: Messag
           historyReasoning && typeof msg.id === 'string' && Object.hasOwn(historyReasoning, msg.id)
             ? historyReasoning[msg.id]
             : undefined;
+        const runtimeNoteLabel = getHistoryRuntimeNoteLabel(data.history_runtime_notes, msg);
         return (
           <MessageRow
             key={msg.id}
             msg={msg}
             reasoning={reasoning}
+            runtimeNoteLabel={runtimeNoteLabel}
+            sessionKey={sessionKey}
             hasHistoryReasoning={historyReasoning !== undefined}
             markdownComponents={markdownComponents}
           />

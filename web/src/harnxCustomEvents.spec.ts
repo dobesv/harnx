@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleHarnxCustomEvent, NAVIGATION_CONTROL_EVENTS, parseHistoryReasoning, parseHistoryToolCoalesce, parsePendingInteraction, parseA2uiSurface, type HarnxCustomEventCallbacks } from './harnxCustomEvents';
+import {
+  handleHarnxCustomEvent,
+  NAVIGATION_CONTROL_EVENTS,
+  parseHistoryReasoning,
+  parseHistoryRuntimeNotes,
+  parseHistorySnapshotStart,
+  parseHistoryToolCoalesce,
+  parsePendingInteraction,
+  parseA2uiSurface,
+  parseSessionCompactionValue,
+  type HarnxCustomEventCallbacks,
+} from './harnxCustomEvents';
 
 const callbacks = (isForeground: boolean): HarnxCustomEventCallbacks => ({
   onStatus: () => {},
@@ -702,5 +713,151 @@ describe('tool coalescing events', () => {
     );
     expect(onHistoryToolCoalesce).toHaveBeenCalledWith(new Map([['c1', 'k']]));
     expect(NAVIGATION_CONTROL_EVENTS).toContain('history_tool_coalesce');
+  });
+});
+
+describe('history snapshot protocol parsers', () => {
+  it('registers history_snapshot_start and history_runtime_notes in NAVIGATION_CONTROL_EVENTS', () => {
+    expect(NAVIGATION_CONTROL_EVENTS).toContain('history_snapshot_start');
+    expect(NAVIGATION_CONTROL_EVENTS).toContain('history_runtime_notes');
+  });
+
+  describe('parseHistorySnapshotStart', () => {
+    it('accepts valid companion lists in server-defined order', () => {
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 'history_runtime_notes'],
+        }),
+      ).toEqual({
+        companions: ['session_compaction', 'history_runtime_notes'],
+      });
+
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 'history_reasoning', 'history_runtime_notes'],
+        }),
+      ).toEqual({
+        companions: ['session_compaction', 'history_reasoning', 'history_runtime_notes'],
+      });
+
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 'history_tool_coalesce', 'history_runtime_notes'],
+        }),
+      ).toEqual({
+        companions: ['session_compaction', 'history_tool_coalesce', 'history_runtime_notes'],
+      });
+
+      expect(
+        parseHistorySnapshotStart({
+          companions: [
+            'session_compaction',
+            'history_reasoning',
+            'history_tool_coalesce',
+            'history_runtime_notes',
+          ],
+        }),
+      ).toEqual({
+        companions: [
+          'session_compaction',
+          'history_reasoning',
+          'history_tool_coalesce',
+          'history_runtime_notes',
+        ],
+      });
+    });
+
+    it('rejects malformed, duplicate, unknown, or out-of-order companion lists', () => {
+      expect(parseHistorySnapshotStart(null)).toBeUndefined();
+      expect(parseHistorySnapshotStart([])).toBeUndefined();
+      expect(parseHistorySnapshotStart({})).toBeUndefined();
+      expect(parseHistorySnapshotStart({ companions: ['session_compaction'] })).toBeUndefined();
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 'session_compaction', 'history_runtime_notes'],
+        }),
+      ).toBeUndefined();
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 'unknown_companion', 'history_runtime_notes'],
+        }),
+      ).toBeUndefined();
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['history_runtime_notes', 'session_compaction'],
+        }),
+      ).toBeUndefined();
+      expect(
+        parseHistorySnapshotStart({
+          companions: [
+            'session_compaction',
+            'history_tool_coalesce',
+            'history_reasoning',
+            'history_runtime_notes',
+          ],
+        }),
+      ).toBeUndefined();
+      expect(
+        parseHistorySnapshotStart({
+          companions: ['session_compaction', 123, 'history_runtime_notes'],
+        }),
+      ).toBeUndefined();
+    });
+  });
+
+  describe('parseSessionCompactionValue', () => {
+    it('accepts explicit null and valid metadata, and rejects missing or invalid values', () => {
+      expect(parseSessionCompactionValue({ compaction: null })).toEqual({
+        valid: true,
+        compaction: null,
+      });
+
+      const validMeta = {
+        message_id: 'c1',
+        compaction_seq: 3,
+        summary: 'summary',
+        from_seq: 1,
+        to_seq: 2,
+      };
+      expect(parseSessionCompactionValue({ compaction: validMeta })).toEqual({
+        valid: true,
+        compaction: validMeta,
+      });
+
+      expect(parseSessionCompactionValue(null)).toEqual({ valid: false });
+      expect(parseSessionCompactionValue([])).toEqual({ valid: false });
+      expect(parseSessionCompactionValue({})).toEqual({ valid: false });
+      expect(parseSessionCompactionValue(Object.create({ compaction: null }))).toEqual({
+        valid: false,
+      });
+      expect(parseSessionCompactionValue({ compaction: 'bad' })).toEqual({ valid: false });
+      expect(
+        parseSessionCompactionValue({
+          compaction: { message_id: '', compaction_seq: 1, summary: 's', from_seq: 0, to_seq: 1 },
+        }),
+      ).toEqual({ valid: false });
+    });
+  });
+
+  describe('parseHistoryRuntimeNotes', () => {
+    it('normalizes empty strings, drops invalid entries, preserves own __proto__, and rejects non-objects', () => {
+      const protoPayload = JSON.parse(
+        '{"__proto__":"Prototype note","u1":"","u2":"Timing note"," ":"blank-key","u3":42,"u4":null}',
+      );
+      const parsed = parseHistoryRuntimeNotes(protoPayload);
+      expect(parsed).toBeDefined();
+      expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+      expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(true);
+      expect(parsed!['__proto__']).toBe('Prototype note');
+      expect(parsed!.u1).toBe('Runtime note');
+      expect(parsed!.u2).toBe('Timing note');
+      expect(Object.keys(parsed!).sort()).toEqual(['__proto__', 'u1', 'u2']);
+
+      expect(parseHistoryRuntimeNotes({})).toEqual({});
+      expect(parseHistoryRuntimeNotes(null)).toBeUndefined();
+      expect(parseHistoryRuntimeNotes([])).toBeUndefined();
+      expect(parseHistoryRuntimeNotes('bad')).toBeUndefined();
+      expect(parseHistoryRuntimeNotes(123)).toBeUndefined();
+    });
   });
 });

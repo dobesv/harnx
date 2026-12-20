@@ -163,3 +163,25 @@ pub(super) fn snapshot_index(events: &[Value]) -> usize {
         .position(|event| event["type"] == "MESSAGES_SNAPSHOT")
         .unwrap()
 }
+
+pub(super) async fn delete_history(f: &Fixture) -> Result<()> {
+    let config = harnx_runtime::config::Config {
+        nats_servers: vec![harnx_runtime::config::NatsServerConfig {
+            user_id: None,
+            name: "local".into(),
+            url: f._nats.url().into(),
+            token: None,
+            replicas: None,
+            tls: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            ignore_discovered_servers: None,
+            agents: vec![],
+        }],
+        ..Default::default()
+    };
+    harnx_runtime::nats_admin::delete_remote_session(&config, "local", "allowed", "history")
+        .await?;
+    Ok(())
+}

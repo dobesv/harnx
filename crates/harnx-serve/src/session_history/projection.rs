@@ -3,7 +3,7 @@ use super::{
     params::{Cursor, Selector, Window},
 };
 use crate::{
-    history_projection::{HistoryReasoning, HistoryToolCoalesce},
+    history_projection::{HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce},
     transcript_snapshot::SessionCompaction,
 };
 use ag_ui_core::types::message::Message as AgUiMessage;
@@ -20,6 +20,7 @@ pub(crate) struct HistoryPage {
     pub history_reasoning: HistoryReasoning,
     /// Persisted coalesce keys for this page's tool calls, by projected call ID.
     pub history_tool_coalesce: HistoryToolCoalesce,
+    pub history_runtime_notes: HistoryRuntimeNotes,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<SessionCompaction>,
     pub next_cursor: Option<String>,
@@ -58,6 +59,7 @@ impl Projection {
                     messages: vec![marker.message()],
                     reasoning: None,
                     tool_coalesce: Vec::new(),
+                    runtime_note: None,
                     marker: true,
                 },
             );
@@ -95,6 +97,10 @@ impl Projection {
                 .iter()
                 .flat_map(|group| group.tool_coalesce.iter().cloned())
                 .collect(),
+            history_runtime_notes: groups
+                .iter()
+                .filter_map(|group| group.runtime_note.clone())
+                .collect(),
             compaction: groups
                 .iter()
                 .any(|group| group.marker)
@@ -123,6 +129,14 @@ impl Projection {
                     + std::mem::size_of::<Group>()
             })
             .sum();
+        // Count the serialized companion, including escaped labels, map keys
+        // and empty-object overhead, within the same projection cache budget.
+        let runtime_notes: std::collections::BTreeMap<_, _> = self
+            .groups
+            .iter()
+            .filter_map(|group| group.runtime_note.as_ref().map(|(id, label)| (id, label)))
+            .collect();
+        self.bytes += serde_json::to_vec(&runtime_notes).map_or(0, |bytes| bytes.len());
         self.bytes += self
             .compaction
             .as_ref()

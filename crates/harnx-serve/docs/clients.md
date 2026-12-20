@@ -49,7 +49,8 @@ remote-follow):
   guard (text message, step, tool call started on this stream, thinking).
 - **Messages snapshot resets guard:** When a live `MESSAGES_SNAPSHOT` replaces
   a lagged broadcast stream, the guard must finalize any open lifecycles first
-  so subsequent END events don't appear orphaned.
+  so subsequent END events don't appear orphaned. With `runtime-notes`, closes
+  must precede `history_snapshot_start`, keeping start adjacent to snapshot.
 - **Generation-aware queue:** Remote-follow retains the attached prompt's
   generation through its backpressured event queue. Accepted root interruption
   ends the run without waiting for lease release or `TurnEnd`; a replacement
@@ -79,7 +80,7 @@ Cross-process live synchronization and durable session persistence use NATS.
 | `Turn::RetryAttempt` / `ModelFallback` / `HandoffRequested` | `CUSTOM` | Names: `turn_retry_attempt`, `turn_model_fallback`, `turn_handoff_requested`. A handoff request is informational; clients must not navigate on it. Navigation uses the static handoff row from the tool result marker or the confirmed `session_handoff` event. |
 | `Session::HandoffCommitted` | `CUSTOM` | Name: `session_handoff`. Emitted only after the target prompt is accepted for dispatch, with nonempty `agent`, resolved `session_id`, optional `handoff_tool_call_id`, and optional durable `after_seq`. Hydration always sets `after_seq` from the handoff log entry's sequence. |
 | Attach boundary | `CUSTOM` | Name: `session_attach_boundary`. Emitted immediately after `RUN_STARTED` with `attached_seq` set to the durable log tail observed at attach time, before snapshot, hydrated control, or live events. |
-| `Session::Compacting*` | `CUSTOM` (+ `MESSAGES_SNAPSHOT` on completed) | Names: `session_compacting_started`, `session_compacting_completed`, `session_compacting_failed`. Completion adds optional `summary`, `from_seq`, `to_seq`, `compaction_seq`, then emits `session_compaction` metadata and re-snapshots the transcript. |
+| `Session::Compacting*` | `CUSTOM` (+ `MESSAGES_SNAPSHOT` on completed) | Names: `session_compacting_started`, `session_compacting_completed`, `session_compacting_failed`. Completion adds optional `summary`, `from_seq`, `to_seq`, `compaction_seq`, then emits a replacement with `session_compaction` metadata (see [runtime-note units](#runtime-note-snapshot-units) for negotiated order). |
 | `Session::TitleUpdated` / `TitleGenerationFailed` | `CUSTOM` | Names: `session_title_updated`, `session_title_generation_failed`. |
 | `Session::Saved` / `AgentInitializing` / `ModelChanged` / `RagIndexing` / `Generic` | `CUSTOM` | Stable names prefixed with `session_...`. |
 | `Session::LogSeqAssigned` | dropped | Persistence bookkeeping for local transcript patching; not useful on AG-UI wire. |
@@ -120,7 +121,9 @@ feature have none. A pending call (no result yet) has no history key.
 With `tool-coalesce` negotiated, **every** `MESSAGES_SNAPSHOT` is followed by
 `history_tool_coalesce`, including `value: {}`. Order is fixed:
 `MESSAGES_SNAPSHOT`, then `history_reasoning` (only if `history-reasoning` was
-negotiated), then `history_tool_coalesce`. The companions belong to the same
+negotiated), then `history_tool_coalesce`. When `runtime-notes` is also enabled,
+`session_compaction` sits after the snapshot and `history_runtime_notes` ends
+[the explicit unit](#runtime-note-snapshot-units). The companions belong to the same
 output unit as the snapshot, so a disconnect or shutdown never separates them.
 Without the token the companion is omitted and the snapshot is unchanged
 (`rawEvent` is never sent).
@@ -195,3 +198,25 @@ On ACP `session/load`, harnx replays a round's assistant text **after** that
 round's tool calls. Live, the text streams before the calls. ACP clients that
 fold on load should treat a round's text as preceding its calls, so the text
 closes the previous run rather than splitting the round's own calls.
+
+### Runtime-note snapshot units
+
+The independent `runtime-notes` SSE feature adds `history_snapshot_start` and
+`history_runtime_notes` as navigation-control companions. The exact schema,
+ordering, map validation and response scopes are authoritative in
+[Runtime-note display companions](history.md#runtime-note-display-companions).
+
+One queued replacement owns compaction, rows and negotiated companions until
+encoded delivery. Apply admission/sequence fences to that unit, not its prelude
+or individual companions. Lifecycle repair happens before emitting start;
+no frame may separate start from `MESSAGES_SNAPSHOT`. Internal carrier metadata
+is never AG-UI `rawEvent` on the wire. Streamed producers preserve bounded row
+serialization and collect only needed display companions.
+
+Clients stage this connection-local unit and commit on its final runtime map,
+not on reasoning, timers intended for legacy batching, unrelated callbacks,
+run-end frames or notification GET reopen. Reject stale session/connection
+callbacks. Incomplete units retain the prior committed tuple; no fallback may
+mount a pending classified row as an ordinary user message. Genuine status and
+failure UI remains separate. JSON get/page responses need no prelude because
+their rows and maps already arrive together.
