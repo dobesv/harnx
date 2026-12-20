@@ -185,6 +185,8 @@ fn built_in_suffixes_exclude_credential_tools() {
         "review__reviews_link_plan",
         // The raw NATS alias of the credential toolsets' `environment` tool.
         "environment",
+        // The raw NATS alias of `reviews_link_plan`.
+        "link_plan",
     ] {
         assert!(config.is_excluded_tool(name), "{name}");
     }
@@ -197,6 +199,9 @@ fn built_in_suffixes_exclude_credential_tools() {
         "environment_list",
         "fs_read",
         "reviews_link",
+        // `link_plan` is matched as a whole name, not as a suffix.
+        "unlink_plan",
+        "link_plan_docs",
     ] {
         assert!(!config.is_excluded_tool(name), "{name}");
     }

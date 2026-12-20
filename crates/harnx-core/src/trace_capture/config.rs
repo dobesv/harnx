@@ -29,8 +29,10 @@ pub const BUILTIN_EXCLUDED_SUFFIXES: [&str; 7] = [
 /// older sessions, so it is the same tool as `aws_creds_environment`. It isn't
 /// a suffix: that would also exclude unrelated tools such as
 /// `deploy_environment`. Another tool named exactly `environment` is
-/// excluded too.
-pub const BUILTIN_EXCLUDED_NAMES: [&str; 1] = ["environment"];
+/// excluded too. `link_plan` is the raw NATS alias of `reviews_link_plan`,
+/// kept routable for the same reason; as a suffix it would also catch
+/// unrelated tools such as `unlink_plan`.
+pub const BUILTIN_EXCLUDED_NAMES: [&str; 2] = ["environment", "link_plan"];
 
 /// Which content kinds go on trace spans, and how large each attribute may be.
 ///

@@ -233,6 +233,8 @@ redundant browser GETs, not watch churn. Authorization remains uncached and inde
 rechecked; matching tuples do not extend grants or change the 30-second bound. Stream limits
 bound resources per replica, not aggregate GitHub quota across replicas/tabs.
 
+<a id="machine-operations"></a>
+
 ## Agent feedback
 
 Agents don't use HTTP. The `reviews` tools (`reviews_feedback`, `reviews_reply`,
@@ -325,6 +327,7 @@ are rejected.
 Malformed or oversized responses remain errors, never false no-feedback. Callers must treat
 non-JSON/error responses as errors.
 
+<a id="plan-reviews-local-mode-only"></a>
 
 ## Plan reviews
 

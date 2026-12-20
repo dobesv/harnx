@@ -560,6 +560,8 @@ already gone when delivery looks it up isn't created again; one deleted between 
 and the append can be. Delivery is best effort and doesn't affect
 the Submit response: failures are logged to stderr and not retried.
 
+<a id="plan-review-local-mode-only"></a>
+
 ## Plan review
 
 `harnx-review` can also review a harnx plan, in both modes. An agent calls
@@ -663,6 +665,12 @@ Limits and requirements:
 - **Mixed versions.** Plan review records use an optional `repository` and a `plan` comment
   anchor. An older `harnx-review` binary can't deserialize them, so it fails on plan reviews
   written by a newer one. Upgrade every binary sharing a NATS account together.
+- **Upgrading from untokened plan reviews.** Plan reviews opened by a release before plan
+  tokens have no token, so after the upgrade their old links and every `/api/plans/...` call
+  for them answer 404, and their attachments aren't listed with a URL. Call
+  `reviews_link_plan` again for each plan still under review: it adds a token to the existing
+  document, keeping its generation, comments and session links, and returns the new tokenized
+  link. Share that link with the reviewers in place of the old one.
 
 The route and JSON contract is in
 [`crates/harnx-review/docs/state-api.md`](../../crates/harnx-review/docs/state-api.md#plan-reviews).
