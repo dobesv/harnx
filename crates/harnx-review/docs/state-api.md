@@ -453,7 +453,10 @@ the attachment base path answers `200 ok` for load balancer health checks; it re
 from NATS. In order: an unlinked
 plan, wrong or stale credential, malformed or non-media CID, a CID the current plan doesn't
 reference, a missing object and a plan that no longer exists all answer the same 404
-`not_found`; an unreadable store or a failed byte read 503 `attachment_unavailable`; an object over
+`not_found`. When NATS can't answer, the status is 503 and the code names the store that failed:
+`review_unavailable` for the review KV, `plan_store_unavailable` (bucket unreachable) or
+`plan_store_error` (read failed) for the plan bucket, whose lookup proves the CID is
+referenced, and `attachment_unavailable` for the attachment object store or a failed byte read. An object over
 `max_attachment_bytes` 413; a type without a preview 415. HTML gets `Content-Security-Policy:
 sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'` (scripts run in an
 opaque origin, without `localStorage` or cookies); raster images get `default-src 'none';

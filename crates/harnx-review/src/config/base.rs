@@ -35,12 +35,14 @@ fn validate_base(base: &Url, what: &str) -> anyhow::Result<()> {
         || base.password().is_some()
         || base.query().is_some()
         || base.fragment().is_some()
-        || base.path().contains(['{', '}', '*', '\\'])
+        // The path becomes part of axum route patterns, which treat `{…}`, `*` and a leading
+        // `:` as captures (a `:` segment panics at router build), so none of them may appear.
+        || base.path().contains(['{', '}', '*', ':', '\\'])
         || base
             .path_segments()
             .is_some_and(|mut s| s.any(|p| p.contains('%')))
     {
-        bail!("{what} must be HTTPS (or loopback HTTP), without credentials, query or fragment");
+        bail!("{what} must be HTTPS (or loopback HTTP), without credentials, query, fragment, or any of `{{ }} * : \\ %` in its path");
     }
     Ok(())
 }
@@ -68,11 +70,28 @@ mod tests {
             "http://files.example/",
             "https://user:pw@files.example/",
             "https://files.example/?q=1",
+            "https://files.example/:x/",
+            "https://files.example/a:b/",
         ] {
             assert!(base(refused).is_err(), "{refused}");
         }
         let local: Url = "http://127.0.0.1:8086/".parse().unwrap();
         assert!(attachment_base("http://127.0.0.2:8087/".parse().unwrap(), &local).is_ok());
         assert!(attachment_base("http://127.0.0.1:8087/".parse().unwrap(), &local).is_err());
+    }
+
+    #[test]
+    fn route_pattern_characters_are_refused_in_either_base() {
+        for refused in [
+            "https://review.example/:x/",
+            "https://review.example/{x}/",
+            "https://review.example/*x/",
+        ] {
+            assert!(
+                validate_public_base(&refused.parse().unwrap()).is_err(),
+                "{refused}"
+            );
+        }
+        assert!(validate_public_base(&"https://review.example/review/".parse().unwrap()).is_ok());
     }
 }

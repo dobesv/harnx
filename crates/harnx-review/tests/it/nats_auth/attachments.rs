@@ -4,20 +4,25 @@
 //! and the bases startup refuses.
 
 use super::{fixture::AuthFixture, token_broker::TokenBroker};
+use crate::local_mode::process;
 use axum::http::StatusCode;
 use harnx_review::auth::config::OAuthProvider;
-use std::{net::SocketAddr, path::Path, process::Stdio, time::Duration};
+use std::{net::TcpListener, path::Path, process::Stdio, time::Duration};
 use tokio::process::{Child, Command};
 
-/// A free loopback port, released for the process to bind.
-async fn free_addr() -> SocketAddr {
-    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reserved.local_addr().unwrap()
+/// A free loopback port. The caller holds the listener until just before spawning, so two
+/// reservations can't get the same port. That narrows the race but doesn't close it: between
+/// the drop and the child's bind, another process can still take the port. The test needs
+/// the addresses before spawning (the public and attachment bases name them), so `:0` with
+/// a reported address isn't an option.
+fn reserve() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
 }
 
-/// `harnx-review` in OAuth mode against the fixture's NATS and GitHub, plus `extra` arguments.
+/// `harnx-review` in OAuth mode against the fixture's NATS and GitHub, plus `extra` arguments,
+/// with the harness environment scrub (no inherited `HARNX_REVIEW_*` or `HARNX_NATS_*`).
 fn oauth_command(f: &AuthFixture, broker: &TokenBroker, config: &Path, extra: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
+    let mut command = process::command(f.git.root.path());
     broker.authenticated_env(&mut command);
     command
         .arg("--cache-root")
@@ -26,10 +31,7 @@ fn oauth_command(f: &AuthFixture, broker: &TokenBroker, config: &Path, extra: &[
         .arg(f.git.root.path().join("token"))
         .arg("--auth-config")
         .arg(config)
-        .args(extra)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .kill_on_drop(true);
+        .args(extra);
     command
 }
 
@@ -62,12 +64,16 @@ async fn oauth_process_serves_attachments_on_the_explicit_attachment_addr() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let broker = TokenBroker::new().await;
     let config = broker.auth_config(&f).await;
-    let (addr, attachment_addr) = (free_addr().await, free_addr().await);
+    let (review, attachments) = (reserve(), reserve());
+    let (addr, attachment_addr) = (
+        review.local_addr().unwrap(),
+        attachments.local_addr().unwrap(),
+    );
     let public_base = format!("http://{addr}/review/");
     // Another loopback host than the public base, without the trailing slash startup adds.
     let attachment_base = format!("http://localhost:{}/files", attachment_addr.port());
     let log = f.git.root.path().join("attachments.stderr");
-    let mut child = oauth_command(
+    let mut command = oauth_command(
         &f,
         &broker,
         &config,
@@ -81,16 +87,11 @@ async fn oauth_process_serves_attachments_on_the_explicit_attachment_addr() {
             "--attachment-addr",
             &attachment_addr.to_string(),
         ],
-    )
-    .stderr(std::fs::File::create(&log).unwrap())
-    .spawn()
-    .unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
+    );
+    command.stderr(std::fs::File::create(&log).unwrap());
+    drop((review, attachments));
+    let mut child = command.spawn().unwrap();
+    let client = process::client();
     wait_healthy(&mut child, &client, &format!("{public_base}healthz"), &log).await;
     let files = format!("http://{attachment_addr}/files/");
     wait_healthy(&mut child, &client, &format!("{files}healthz"), &log).await;
@@ -133,7 +134,6 @@ async fn oauth_process_refuses_an_attachment_base_on_the_public_host() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let broker = TokenBroker::new().await;
     let config = broker.auth_config(&f).await;
-    let attachment_addr = free_addr().await;
     let output = oauth_command(
         &f,
         &broker,
@@ -143,11 +143,12 @@ async fn oauth_process_refuses_an_attachment_base_on_the_public_host() {
             "127.0.0.1:0",
             "--public-base",
             "http://127.0.0.1/review/",
-            // Same host, another port and path: still the review UI's site.
+            // Same host, another port and path: still the review UI's site. Startup refuses
+            // before binding anything, so the ports never need to be free.
             "--attachment-base",
-            &format!("http://127.0.0.1:{}/files/", attachment_addr.port()),
+            "http://127.0.0.1:8087/files/",
             "--attachment-addr",
-            &attachment_addr.to_string(),
+            "127.0.0.1:8087",
         ],
     )
     .stderr(Stdio::piped())
@@ -168,21 +169,14 @@ async fn oauth_process_refuses_an_attachment_base_on_the_public_host() {
 #[tokio::test]
 async fn local_process_refuses_an_attachment_base() {
     let root = tempfile::tempdir().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_harnx-review"));
-    TokenBroker::clear_nats_env(&mut command);
-    let output = command
-        .env_remove("HARNX_REVIEW_AUTH_CONFIG")
-        .env_remove("HARNX_REVIEW_ATTACHMENT_ADDR")
+    let output = process::command(root.path())
         .env(
             "HARNX_REVIEW_ATTACHMENT_BASE",
             "https://attachments.example/",
         )
         .arg("--cache-root")
         .arg(root.path().join("cache"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(Duration::from_secs(15), output)
         .await

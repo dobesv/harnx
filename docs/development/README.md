@@ -28,7 +28,7 @@ Read the topic needed for the code you are changing. Start with [required verifi
 | Implement patch merges, progress publication, and ACP or Web projection | [Tool progress protocol](progress.md) |
 | Change terminal status, transcript links, live rows, agent/session pickers, or confirmation modals | [TUI implementation contracts](tui.md) |
 | Verify the Web UI and preserve live state, modal, and tool-update behavior | [Web and HTTP frontend contracts](web.md) |
-| Work on standalone GitHub diff review (`harnx-review`, `review-web`) | [Standalone review UI](web.md#standalone-review-ui-review-web), [harnx-review](../../crates/harnx-review/README.md) |
+| Work on GitHub diff and plan review (`harnx-review`, `review-web`) | [Standalone review UI](web.md#standalone-review-ui-review-web), [harnx-review](../../crates/harnx-review/README.md) |
 | Bound HTTP attach/follow memory, stream snapshots, or run observer benchmarks | [HTTP observer memory](observer-memory.md) |
 | Change OpenTelemetry spans, opt-in content capture, or binary placeholders | [Tracing and content capture](tracing.md) |
 

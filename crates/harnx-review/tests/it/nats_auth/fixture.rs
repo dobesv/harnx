@@ -186,12 +186,21 @@ impl Drop for AuthFixture {
 }
 impl AuthFixture {
     pub async fn new(provider: OAuthProvider) -> Self {
+        Self::with_nats_config(provider, "", async_nats::ConnectOptions::new()).await
+    }
+    /// [`Self::new`] on a broker started with `nats_config` (nats-server config file syntax),
+    /// with [`Self::js`] connected through `connect`.
+    pub async fn with_nats_config(
+        provider: OAuthProvider,
+        nats_config: &str,
+        connect: async_nats::ConnectOptions,
+    ) -> Self {
         let git = Fixture::new().await;
-        let broker = harnx_test_bins::spawn_nats_server()
+        let broker = harnx_test_bins::spawn_configured_nats_server(nats_config)
             .await
             .unwrap()
             .expect("pinned nats-server required");
-        let js = async_nats::jetstream::new(async_nats::connect(broker.url()).await.unwrap());
+        let js = async_nats::jetstream::new(connect.connect(broker.url()).await.unwrap());
         let state = Arc::new(OAuthState {
             remote: git.remote.clone(),
             ..Default::default()

@@ -21,8 +21,8 @@ relevant to the task. For work spanning crates, use the routing table below.
   the workspace enables `serde_json/preserve_order`.
 - Durable `SessionLogEntry` variants are protocol changes: deploy readers before writers.
   See [session protocol](docs/development/sessions.md). Advisory events and TUI-local items have different contracts.
-- Add a [changeset](docs/development/releases.md#changeset-files) for user-visible behavior changes.
-  Use Conventional Commits.
+- Add a [changeset](docs/development/releases.md#changeset-files) for user-visible behavior changes;
+  never edit released `CHANGELOG.md` entries. Use Conventional Commits.
 
 ## Verifying Changes
 

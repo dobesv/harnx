@@ -388,3 +388,14 @@ evicted either: until serve restarts, every attach that uses it waits the full
 15 seconds and then fails, as a fresh connect to that broker would. The
 managed local broker is not shared.
 Workers, the CLI and the TUI still connect per call.
+
+### `NatsEndpoint` `{:?}` formatting and env/connect errors carry secrets
+
+`harnx_nats_common::connect::NatsEndpoint` derives `Debug` and stores `token`
+and `url` (which may carry userinfo) in plain strings, so never log or format an
+endpoint with `{:?}`. `NatsEndpoint::from_env()` also preserves
+`VarError::NotUnicode` as an error source holding raw environment bytes, and
+`NatsEndpoint::connect()` / `async_nats` errors can echo URL userinfo. When
+printing startup or connection errors to stderr or logs, pre-validate Unicode
+and replace connect failures with fixed variable-naming text (see
+`crates/harnx-review/src/nats.rs::endpoint_from_env` and `connect`).

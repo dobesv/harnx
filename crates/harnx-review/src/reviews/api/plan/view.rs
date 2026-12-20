@@ -257,7 +257,12 @@ fn read_refusal(error: PlanSourceError) -> Error {
             eprintln!("harnx-review: attachment read failed: {error:#}");
             ATTACHMENT_UNAVAILABLE
         }
-        PlanSourceError::Unavailable | PlanSourceError::InvalidUrl => ATTACHMENT_UNAVAILABLE,
+        // The listing already accepted this URL, so a refusal here is a bug worth naming.
+        PlanSourceError::InvalidUrl => {
+            eprintln!("harnx-review: attachment read refused a listed URL as invalid");
+            ATTACHMENT_UNAVAILABLE
+        }
+        PlanSourceError::Unavailable => ATTACHMENT_UNAVAILABLE,
     }
 }
 

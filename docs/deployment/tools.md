@@ -174,7 +174,7 @@ The NATS user needs:
 - read access to the `harnx_sessions` session metadata;
 - subscribe on `harnx.v1.<scope>.tools.<identity>.>` and `harnx.v1.<scope>.tools.control`,
   and publish on reply inboxes and the control subject, as for
-  [harnx-review](review.md);
+  [harnx-review](review.md#nats-permissions);
 - for delivery, what a harnx frontend needs to prompt a session: write admission records
   under `sessions/<storage key>/` in `harnx_sessions`, read and append to session logs, and
   publish session activations.
@@ -189,6 +189,17 @@ Anything that can call the tools can watch any pull request the server's credent
 read and have updates sent to its session, and can write to any pull request they can
 write to, so only trusted harnx workers should be able to publish on its tool subjects.
 There's no webhook receiver to expose.
+
+### Review pages: harnx-review
+
+`harnx-review` registers the `reviews` toolset (GitHub diff review and plan review) like the
+servers above and also serves the review web UI, so it needs ingress, GitHub OAuth and a
+second hostname for plan attachments. Run it with `--auth-config` and the workers'
+`HARNX_SERVER_SCOPE`, on the same NATS broker, account and TLS settings as the workers, but
+as its own restricted NATS user rather than with the workers' credentials (a client
+certificate mapped to that user works; a shared token can't tell the two apart). See
+[Deploying harnx-review](review.md) for the permissions, how to identify its user, worker
+setup and a [Kubernetes example](review.md#kubernetes-deployment).
 
 ### Filesystem and shell tools: use sandbox gateway
 
