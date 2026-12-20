@@ -222,6 +222,7 @@ impl AuthFixture {
         self._broker.url().to_owned()
     }
     /// Writes [`Self::config`] as an `--auth-config` file under the fixture root.
+    #[cfg(unix)]
     pub async fn write_auth_config(&self) -> std::path::PathBuf {
         let config = self.config();
         let path = self.git.root.path().join("auth.json");

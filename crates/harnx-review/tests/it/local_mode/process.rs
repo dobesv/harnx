@@ -65,6 +65,7 @@ pub(crate) async fn listening_base(child: &mut Child) -> String {
 }
 
 /// Reads stderr until the hosted listening line and returns the base URL of its bound address.
+#[cfg(unix)]
 pub(crate) async fn hosted_listening_base(child: &mut Child) -> String {
     let rest = listening_line(child, "harnx-review listening on ").await;
     let addr = rest.split(';').next().unwrap();
