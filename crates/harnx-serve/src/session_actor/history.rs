@@ -281,7 +281,7 @@ impl SessionActor {
         self.validate_cached_history().await?;
         crate::ag_ui_local::same_incarnation(self.observer.as_deref(), &observer)?;
         let state = observer.state(self.lease_acquisition_timeout()).await?;
-        observer.replay.cut().validate().await?;
+        observer.check_failed_projection().await?;
         let warnings = observer.warnings(self.key.session());
         Ok(LoadedHistorySnapshot {
             observer: Some(observer),

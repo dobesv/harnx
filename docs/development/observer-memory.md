@@ -23,8 +23,9 @@ edit, assembled tool round, long pending round, and aggregate approval state
 remain payload floors. This is not constant memory.
 
 Per-entry checks run in the stream: a cohort entry's incarnation and numbering,
-and a legacy stream's identity. Metadata checks run when a cut is captured and
-around each page of up to 1,000 entries, not around each record. A session
+and a legacy stream's identity. Metadata checks run when a cut is captured, around each
+`read_window` page, and after each page of a replay scan (up to 1,000 entries),
+not around each record. A session
 deleted and recreated during one attach may fail that attach or show stale
 content until reload. Appends stay fenced, and warm actors reload on an identity
 change. A warm actor reads only the entries after its cached cut, and falls back
@@ -34,7 +35,7 @@ name, which happens when records below the cached cut were deleted. So a plan
 naming a deleted record is never carried into the next attach.
 
 A forward read adds the rest of one pull to the working set: at most
-`FORWARD_BATCH_MESSAGES` (64) messages and `FORWARD_BATCH_BYTES` (1 MiB), or a
+`FORWARD_BATCH_MESSAGES` (512) messages and `FORWARD_BATCH_BYTES` (1 MiB), or a
 single larger entry, which comes in a pull of its own. The next pull goes out
 only once the last one is handed out. `SourceReader::cached_record_count` and
 `read_ahead_bytes`, and the `read_ahead_records` and `read_ahead_bytes` fields
@@ -83,9 +84,11 @@ entries aren't removed one at a time, so a cohort cut's retained tail equals
 its upper bound. Windows and point reads use the same page sizes in both
 layouts (both page through `ObserverCut::read_forward`), so descriptor and
 payload bounds above are unchanged. Metadata record checks bracket the cut's
-capture and each `read_window` page; `SourceReader` refetches make none. A
-different incarnation, a closed or moved location, or a switch between layouts
-fails as `ObserverIdentityLost`, and a cohort entry carrying another
+capture and each `read_window` page. A replay scan's pages, read through
+`ObserverCursor`, are checked only after each read, since the check before
+would repeat the capture's or the previous page's. `SourceReader` refetches
+make none. A different incarnation, a closed or moved location, or a switch
+between layouts fails as `ObserverIdentityLost`, and a cohort entry carrying another
 incarnation's message ID fails the read. The identity
 checks on advisory intake and on the `/events` ticker read only the record,
 never a cohort tail, so an `/events` subscription reads a cohort session's

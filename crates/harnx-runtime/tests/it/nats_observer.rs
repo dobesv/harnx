@@ -18,7 +18,8 @@ use harnx_core::{
 use harnx_runtime::{
     nats_event_sink::{events_subject, AdvisoryEnvelope, SessionObserver},
     nats_session_log::{
-        stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCursor, SCAN_RECORD_LIMIT,
+        stream_name_for_session, DurableObserver, NatsSessionLog, ObserverCursor,
+        ObserverIdentityLost, SCAN_RECORD_LIMIT,
     },
     nats_session_metadata::{SessionInitializer, SessionMetadata, SessionMetadataStore},
     session_log_layout::SessionLogLayout,
@@ -293,6 +294,38 @@ async fn nats_observer_rejects_same_sequence_stream_recreation() -> Result<()> {
     assert!(
         cursor.read_next(&replacement).await.is_err(),
         "cursor cannot cross broker generations"
+    );
+    Ok(())
+}
+
+/// A scan's pages are checked after they are read, so a session deleted
+/// before the first page is found by the read itself. It still reads as
+/// missing, not as a changed stream: a never-attached reader recovers from
+/// the first and retires on the second.
+#[tokio::test]
+async fn nats_observer_page_after_session_deletion_reads_as_missing() -> Result<()> {
+    let fixture = Fixture::new(false).await?;
+    fixture.append("deleted with its session").await?;
+    let cut = fixture.reader().capture_cut().await?;
+    fixture
+        .store
+        .purge_session_prefix(&fixture.metadata.storage_key())
+        .await?;
+    fixture
+        .js
+        .delete_stream(stream_name_for_session(&fixture.metadata.storage_key()))
+        .await?;
+
+    let error = ObserverCursor::default()
+        .read_next(&cut)
+        .await
+        .expect_err("the session is gone");
+    assert!(
+        matches!(
+            error.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::SessionMissing)
+        ),
+        "{error:#}"
     );
     Ok(())
 }

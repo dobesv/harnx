@@ -70,7 +70,7 @@ use metadata::ensure_session_metadata_claim;
 pub use metadata::{create_or_read_session_metadata, SessionMetadataClaim};
 pub mod interrupt;
 mod observed;
-pub use observed::{ObservedEventSink, ObservedPrompt};
+pub use observed::{observed_activation_may_be_pending, ObservedEventSink, ObservedPrompt};
 mod prompt_append;
 mod steering;
 mod surface_action;

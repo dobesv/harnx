@@ -239,6 +239,31 @@ async fn reader_reads_a_later_edit_record_and_continues_forward() {
     assert_edited_pass_reads_in_bulk(&[replacing(5, 6, &["five", "six"])]).await;
 }
 
+/// An edit record far past the read-ahead but inside the batch it holds is
+/// read by number, so the records the pass goes back for still come from
+/// that batch: one read-ahead for the whole pass, not a second to reread it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_record_in_the_held_batch_keeps_the_batch() {
+    let edits = [replacing(5, 6, &["five", "six"])];
+    let Some(mut measured) = measured(200, &edits).await else {
+        return;
+    };
+    let mut read = Vec::new();
+    let requests = measured
+        .tap
+        .requests_of(async {
+            read = read_effective(&measured.plan).await?;
+            anyhow::Ok(())
+        })
+        .await;
+    assert_eq!(read, replayed(&measured.log).await);
+    let consumers = requests
+        .iter()
+        .filter(|name| name.starts_with("CONSUMER.CREATE."))
+        .count();
+    assert_eq!(consumers, 1, "{requests:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reader_skips_a_deleted_range_in_bulk() {
     assert_edited_pass_reads_in_bulk(&[replacing(5, 150, &[])]).await;
@@ -285,6 +310,113 @@ async fn projecting_a_500_entry_session_reads_it_in_bulk() {
         .filter(|name| name.starts_with("STREAM.MSG.GET.") || name.starts_with("DIRECT.GET."))
         .count();
     assert!(lookups <= 2, "{lookups} lookups by number: {requests:?}");
+}
+
+/// A pass over 500 entries takes them in one pull, not one per 64.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_500_entry_pass_pulls_once() {
+    let Some(mut measured) = measured(500, &[]).await else {
+        return;
+    };
+    let requests = measured
+        .tap
+        .requests_of(async {
+            read_effective(&measured.plan).await?;
+            anyhow::Ok(())
+        })
+        .await;
+    let pulls = requests
+        .iter()
+        .filter(|name| name.starts_with("CONSUMER.MSG.NEXT."))
+        .count();
+    // One pull, or two when the broker ends the pull with a status.
+    assert!((1..=2).contains(&pulls), "{pulls} pulls: {requests:?}");
+}
+
+/// A record a hundred past the batch the read-ahead holds is read by
+/// number: the read-through gap is not the batch size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_100_past_the_held_batch_is_read_by_number() {
+    let Some(mut measured) = measured(700, &[]).await else {
+        return;
+    };
+    let plan = &measured.plan;
+    let messages = measured
+        .tap
+        .routed_by(async {
+            let mut reader = plan.reader();
+            // The read-ahead starts at entry 3 and holds through 514.
+            for index in (1..=10).chain([613]) {
+                reader.read_descriptor(&plan.effective()[index]).await?;
+            }
+            anyhow::Ok(())
+        })
+        .await;
+    let requests: Vec<_> = messages
+        .iter()
+        .filter_map(|message| {
+            let name = message.subject.as_str().strip_prefix("$JS.API.")?;
+            Some((
+                name.to_owned(),
+                String::from_utf8_lossy(&message.payload).into_owned(),
+            ))
+        })
+        .collect();
+    // The read-ahead may still be pulling or cleaning up in the background,
+    // so look for the lookup by number rather than the last request.
+    let (name, payload) = requests
+        .iter()
+        .rfind(|(name, _)| name.starts_with("STREAM.MSG.GET."))
+        .expect("a lookup by number");
+    assert!(name.starts_with("STREAM.MSG.GET."), "{requests:?}");
+    assert!(payload.contains("last_by_subj"), "{requests:?}");
+    assert!(payload.contains(".614\""), "{requests:?}");
+    let consumers = requests
+        .iter()
+        .filter(|(name, _)| name.starts_with("CONSUMER.CREATE."))
+        .count();
+    assert_eq!(consumers, 1, "{requests:?}");
+}
+
+/// After a first long gap read by number, a second one to a record the
+/// read-ahead already holds takes it from the batch: its bytes have
+/// arrived, so neither another lookup nor a new read-ahead is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_in_the_held_batch_are_taken_from_it() {
+    let Some(mut measured) = measured(200, &[]).await else {
+        return;
+    };
+    let plan = &measured.plan;
+    let mut read = Vec::new();
+    let requests = measured
+        .tap
+        .requests_of(async {
+            let mut reader = plan.reader();
+            // Entry 2 by number, then a read-ahead from entry 3 that holds
+            // the rest of the cut.
+            for index in (1..=10).chain([109, 174]) {
+                read.push(reader.read_descriptor(&plan.effective()[index]).await?);
+            }
+            anyhow::Ok(())
+        })
+        .await;
+    let all = read_effective(plan).await.unwrap();
+    let expected: Vec<_> = (1..=10)
+        .chain([109, 174])
+        .map(|index| all[index].clone())
+        .collect();
+    assert_eq!(read, expected);
+    let lookups = requests
+        .iter()
+        .filter(|name| name.starts_with("STREAM.MSG.GET."))
+        .count();
+    let consumers = requests
+        .iter()
+        .filter(|name| name.starts_with("CONSUMER.CREATE."))
+        .count();
+    // Entry 2 by number, the read-ahead's lookup of its first entry, and
+    // entry 110, the first long gap, by number.
+    assert_eq!((lookups, consumers), (3, 1), "{requests:?}");
 }
 
 /// A reader that reads one record reads it by number and opens no consumer.
@@ -481,4 +613,60 @@ async fn a_legacy_plan_is_not_advanced_past_a_deleted_record() {
         .await
         .unwrap();
     assert_eq!(again.raw().len(), 6);
+}
+
+/// A plan of a legacy session with no stream yet advances to a cut that
+/// pinned a first, still empty stream. Nothing is scanned, so the advance
+/// checks that stream itself: one deleted since the cut is not adopted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_first_stream_deleted_before_the_advance_is_not_adopted() {
+    use crate::nats_session_log::cohort_test_support::{
+        broker, create_record, new_id, record, AGENT,
+    };
+    use crate::nats_session_log::{
+        stream_name_for_session, subject_for_session, DurableObserver, NatsSessionLog,
+        ObserverIdentityLost,
+    };
+    use crate::nats_session_metadata::SessionMetadataStore;
+    use crate::session_log_layout::SessionLogLayout;
+
+    let Some((_server, js)) = broker().await else {
+        return;
+    };
+    let id = new_id();
+    let log = NatsSessionLog::for_agent(js.clone(), AGENT, &id).with_replicas(1);
+    let metadata = record(AGENT, &id, SessionLogLayout::Legacy);
+    create_record(&js, &metadata).await;
+    let store = SessionMetadataStore::ensure(&js, 1).await.unwrap();
+    let mut observer = DurableObserver::new(log.clone(), store, metadata.created_at);
+    let mut plan = ReplayPlan::discover(observer.capture_cut().await.unwrap())
+        .await
+        .unwrap();
+    assert!(plan.cut().identity().log.is_none(), "no stream yet");
+    let stream = stream_name_for_session(log.storage_key());
+    js.create_stream(async_nats::jetstream::stream::Config {
+        name: stream.clone(),
+        subjects: vec![subject_for_session(log.storage_key())],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cut = observer.capture_cut().await.unwrap();
+    assert!(cut.identity().log.is_some(), "the empty stream is pinned");
+    assert_eq!(cut.upper_sequence(), 0);
+    js.delete_stream(&stream).await.unwrap();
+
+    let error = plan
+        .advance(cut)
+        .await
+        .expect_err("the pinned stream is gone");
+
+    assert!(
+        matches!(
+            error.downcast_ref::<ObserverIdentityLost>(),
+            Some(ObserverIdentityLost::StreamChanged)
+        ),
+        "{error:#}"
+    );
+    assert!(plan.cut().identity().log.is_none(), "the plan is unchanged");
 }

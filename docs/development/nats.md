@@ -218,7 +218,7 @@ session's log forward to a cut. It is not an ordered consumer: async-nats
 sends an ordered consumer's pulls with no byte limit and offers no way to set
 one, and a lost ordered consumer is recreated where this read should fail.
 
-The read pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (64)
+The read pulls one batch at a time, at most `FORWARD_BATCH_MESSAGES` (512)
 messages and `FORWARD_BATCH_BYTES` (1 MiB), and asks for the next only once
 it has handed out the last. So the client never holds more than one batch:
 1 MiB, or one larger entry. Each pull doesn't wait (`no_wait`), so the broker
@@ -362,3 +362,29 @@ Workers must not use their own `HARNX_NATS_SERVER` as the Web UI's display
 default when recording `web_session_url`: the UI may use a different default.
 Qualify non-`__local__` agent names with their cluster. Never call
 `apply_frontend_nats_routing()` in a worker process.
+
+### harnx-serve shares one client per named cluster
+
+`harnx-serve` calls `share_nats_clients()`
+(`crates/harnx-runtime/src/config/shared_nats_clients.rs`), so every resolve of
+a named cluster returns the same `async_nats::Client`. The cache is keyed by
+the settings that shape the socket (url, token, TLS settings,
+`ignore_discovered_servers`) and never evicts: the client reconnects without
+limit. Two cases follow from that:
+
+- `tls_cert`, `tls_key` and `tls_ca` files rotated in place keep the same key,
+  and the client's TLS config was built once, so serve picks them up only
+  after a restart.
+- A config that names a different `url` or token for the cluster is a
+  different key, so the next connect opens a new client. The old client stays
+  open, reconnecting, until serve restarts.
+
+Racing first connects share one attempt, which runs on its own task so a
+caller that gives up doesn't stall it; a failed attempt is not cached. A hit on
+a client that is reconnecting waits for it within the 15-second recovery
+budget a fresh connect would have had. A cached client that never reconnects,
+because the broker stays down or now refuses its credentials, is never
+evicted either: until serve restarts, every attach that uses it waits the full
+15 seconds and then fails, as a fresh connect to that broker would. The
+managed local broker is not shared.
+Workers, the CLI and the TUI still connect per call.

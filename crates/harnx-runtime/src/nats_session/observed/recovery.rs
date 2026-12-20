@@ -6,13 +6,34 @@ use anyhow::{Context, Result};
 use harnx_core::session::SessionLogEntry;
 use std::sync::Arc;
 
+/// Whether [`NatsSession::republish_observed_activation`] might act on
+/// `plan`: a wind-up, a resumable prompt, or an admission the plan doesn't
+/// show closed. Reads only the admission records, so an idle session's
+/// attach can skip building the control session recovery needs. A plan
+/// recovery reads later holds everything this one does, so `false` here
+/// means recovery would find nothing either, unless the session changed in
+/// between; the next attach or refresh picks that up.
+pub async fn observed_activation_may_be_pending(plan: &ReplayPlan) -> Result<bool> {
+    let (windup, resumable) = plan.activation_state();
+    if windup.is_some() || resumable {
+        return Ok(true);
+    }
+    let cut = plan.cut();
+    Ok(cut
+        .metadata_store()
+        .active_admission_view(&cut.identity().storage_key, AdmissionView::Observer(plan))
+        .await?
+        .is_some())
+}
+
 impl NatsSession {
     /// Retry attachment recovery under the pin of the plan the caller already
     /// holds. Recovery decides from a cut it captures now, as a fresh
     /// discovery would, but reads only the entries after `previous`'s cut, so
     /// an attach doesn't scan the log a second time. Any append stays fenced
     /// on the plan's own durable observer, so it can't land in a recreated
-    /// session's log.
+    /// session's log. A new case this acts on belongs in
+    /// [`observed_activation_may_be_pending`] too, or an idle attach skips it.
     // qual:allow(iosp) — Recovery checks raw root evidence before selecting either wake-up or bind-before-append repair.
     // qual:allow(complexity, max_cognitive=16) reason: "Raw-root recovery prevents duplicate append while effective membership controls activation."
     // qual:allow(complexity, max_function_lines=89) reason: "Recovery transaction preserves fixed-ticket ownership and bind-before-append sequencing."

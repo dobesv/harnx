@@ -33,12 +33,11 @@
 mod consumer;
 
 use super::cohort_log::check_incarnation;
-use super::{ObserverCut, ObserverIdentityLost};
+use super::ObserverCut;
 use crate::nats_session_log::cohort;
 use crate::nats_session_log::window::window_entry;
 use crate::session_log_layout::CohortLocation;
 use anyhow::{anyhow, bail, Result};
-use async_nats::jetstream::stream::Stream;
 use consumer::{open_consumer, Reading};
 use harnx_core::session::SessionLogEntry;
 use time::OffsetDateTime;
@@ -47,7 +46,7 @@ use time::OffsetDateTime;
 /// once it has handed out every message of the last one, so the client
 /// holds no more than this many undelivered messages, and no more than
 /// [`FORWARD_BATCH_BYTES`] of them.
-pub const FORWARD_BATCH_MESSAGES: i64 = 64;
+pub const FORWARD_BATCH_MESSAGES: i64 = 512;
 
 /// Most bytes one pull asks for, as the broker counts a message: payload,
 /// headers and subject. An entry larger than this comes alone, in a pull of
@@ -151,13 +150,19 @@ impl ObserverCut {
     }
 
     /// The stream is opened once and must be the generation the cut
-    /// pinned. Holes are stepped over: a consumer delivers only messages
-    /// that are there.
+    /// pinned. A missing or different stream is reported after a record
+    /// recheck, so a deleted session reads as missing. Holes are stepped
+    /// over: a consumer delivers only messages that are there.
     async fn forward_legacy(&self, after: u64) -> Result<ForwardRead> {
         let stream = self.observer.open_stream().await?;
-        self.observer
-            .check_stream(stream.as_ref().map(Stream::cached_info))?;
-        let stream = stream.ok_or(ObserverIdentityLost::StreamChanged)?;
+        let pinned = stream.as_ref().is_some_and(|stream| {
+            self.observer
+                .check_stream(Some(stream.cached_info()))
+                .is_ok()
+        });
+        let Some(stream) = stream.filter(|_| pinned) else {
+            return Err(self.lost_entries().await);
+        };
         let mut read = self.ended_read(Numbering::StreamSequence, after);
         let state = &stream.cached_info().state;
         if state.messages == 0 || state.first_sequence > self.upper_sequence() {

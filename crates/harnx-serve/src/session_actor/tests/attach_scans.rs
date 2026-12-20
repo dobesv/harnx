@@ -1,4 +1,5 @@
-//! How many times one Web UI attach reads a session's log.
+//! How many times one Web UI attach reads a session's log, and which other
+//! JetStream requests it makes.
 
 use super::*;
 use crate::ag_ui::AgUiError;
@@ -110,8 +111,8 @@ fn idle_agent() -> (TestConfigSandbox, Config) {
     (sandbox, config)
 }
 
-/// A seeded session with an actor warmed by one attach.
-struct Warm {
+/// An idle seeded session and a registry to attach to it through.
+struct Seeded {
     _sandbox: TestConfigSandbox,
     config: Config,
     session_id: String,
@@ -120,14 +121,12 @@ struct Warm {
     registry: SessionRegistry,
 }
 
-async fn warm_session(name: &str, messages: &[Message]) -> Option<Warm> {
+async fn seeded_session(name: &str, messages: &[Message]) -> Option<Seeded> {
     let (sandbox, config) = idle_agent();
     let session_id = format!("{name}-{}", uuid::Uuid::new_v4());
     let (key, incarnation) = seed(&config, &session_id, messages).await?;
     let registry = SessionRegistry::new(config.clone());
-    let (attached, _) = attach(&registry, &key, incarnation).await.unwrap();
-    assert_eq!(attached.len(), messages.len());
-    Some(Warm {
+    Some(Seeded {
         _sandbox: sandbox,
         config,
         session_id,
@@ -135,6 +134,16 @@ async fn warm_session(name: &str, messages: &[Message]) -> Option<Warm> {
         incarnation,
         registry,
     })
+}
+
+/// A seeded session with an actor warmed by one attach.
+async fn warm_session(name: &str, messages: &[Message]) -> Option<Seeded> {
+    let seeded = seeded_session(name, messages).await?;
+    let (attached, _) = attach(&seeded.registry, &seeded.key, seeded.incarnation)
+        .await
+        .unwrap();
+    assert_eq!(attached.len(), messages.len());
+    Some(seeded)
 }
 
 /// Append `messages` without IDs, so the transcript shows generated ones,
@@ -236,7 +245,7 @@ async fn warm_attach_after_recreation_shows_the_new_session() {
     let Some(warm) = warm_session("attach-recreated", &conversation("old", 6)).await else {
         return;
     };
-    let Warm {
+    let Seeded {
         config,
         session_id,
         key,
@@ -276,7 +285,7 @@ async fn warm_attach_after_appends_matches_a_cold_load() {
     let Some(warm) = warm_session("attach-ids", &conversation("first", 4)).await else {
         return;
     };
-    let Warm {
+    let Seeded {
         config,
         session_id,
         key,
@@ -352,4 +361,163 @@ async fn attach_to_a_pending_prompt_reads_the_log_from_the_start_once() {
         full_scans, 1,
         "the attach read the log from the start {full_scans} times"
     );
+}
+
+/// The subjects of the JetStream API requests made while `operation` runs.
+async fn api_requests<T>(
+    config: &Config,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, Vec<String>) {
+    let client = config.nats_client(LOCAL_CLUSTER_KEY).await.unwrap();
+    let mut requests = client.subscribe("$JS.API.>").await.unwrap();
+    client.flush().await.unwrap();
+    let output = operation.await;
+    // The broker handled every request above before this marker, so it
+    // delivers them to this subscription first.
+    let marker = "$JS.API.TEST.FINISHED";
+    client.publish(marker, "".into()).await.unwrap();
+    client.flush().await.unwrap();
+    let mut subjects = Vec::new();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), requests.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if message.subject.as_str() == marker {
+            break;
+        }
+        subjects.push(message.subject.to_string());
+    }
+    (output, subjects)
+}
+
+/// Nothing is pending on an idle session, so the attach doesn't build the
+/// control session activation recovery would use: no account info, no
+/// metadata bucket creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_attach_opens_no_control_session() {
+    let Some(idle) = seeded_session("attach-idle", &conversation("seeded", 4)).await else {
+        return;
+    };
+
+    let (attached, subjects) = api_requests(
+        &idle.config,
+        attach(&idle.registry, &idle.key, idle.incarnation),
+    )
+    .await;
+
+    assert_eq!(attached.unwrap().0.len(), 4);
+    let control: Vec<&String> = subjects
+        .iter()
+        .filter(|subject| {
+            *subject == "$JS.API.INFO" || *subject == "$JS.API.STREAM.CREATE.KV_harnx_sessions"
+        })
+        .collect();
+    assert!(
+        control.is_empty(),
+        "the attach opened a control session: {subjects:#?}"
+    );
+}
+
+/// How many times `operation` reads the metadata record of `storage_key`.
+async fn record_reads<T>(
+    config: &Config,
+    storage_key: &str,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, usize) {
+    let client = config.nats_client(LOCAL_CLUSTER_KEY).await.unwrap();
+    let subject = "$JS.API.STREAM.MSG.GET.KV_harnx_sessions";
+    let mut gets = client.subscribe(subject).await.unwrap();
+    client.flush().await.unwrap();
+    let output = operation.await;
+    // The broker handled every request above before this marker, so it
+    // delivers them to this subscription first. The marker goes to the
+    // API subject itself so it shares the subscription's ordering.
+    client.publish(subject, "finished".into()).await.unwrap();
+    client.flush().await.unwrap();
+    let record = format!("{}/meta", storage_key);
+    let mut reads = 0;
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), gets.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if message.payload.as_ref() == b"finished" {
+            break;
+        }
+        let request: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
+        let wanted = request["last_by_subj"].as_str().unwrap_or_default();
+        reads += usize::from(wanted.ends_with(&record));
+    }
+    (output, reads)
+}
+
+/// A promptless attach as a Web UI makes it on a named cluster: remote
+/// follow declines an idle session, then the local output writes the
+/// snapshot.
+async fn route_attach(
+    registry: &SessionRegistry,
+    config: &Config,
+    key: &SessionKey,
+    authorized: chrono::DateTime<chrono::Utc>,
+) -> Vec<serde_json::Value> {
+    let (handle, subscription) =
+        crate::ag_ui::actor_calls::subscribe_current(registry, key, Some(authorized))
+            .await
+            .unwrap();
+    let followed = crate::ag_ui_remote_follow::resolve_event_stream(
+        crate::ag_ui_remote_follow::EventStreamParams {
+            config,
+            key,
+            run_id: "run",
+            thread_id: "thread",
+            subscription: &subscription,
+            features: crate::transcript_snapshot::SnapshotFeatures::WITH_HISTORY_REASONING,
+            eligible: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(followed.is_none(), "an idle session is not followed");
+    let (output, guard) = crate::ag_ui_local::build(
+        handle.clone(),
+        subscription,
+        crate::ag_ui_local::LocalRun {
+            prompted: false,
+            watched_message: None,
+            features: crate::transcript_snapshot::SnapshotFeatures::WITH_HISTORY_REASONING,
+            run_id: "run".into(),
+            thread_id: "thread".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let frames = drain(output, guard).await;
+    let _ = handle.tx.send(SessionCommand::Unsubscribe).await;
+    snapshot_messages(&frames)
+}
+
+/// A cold idle attach reads the session's record where a check follows a
+/// log read or authorizes a step: the actor's and remote follow's
+/// authorizing reads, the check after each cut's tail read, the check after
+/// each of the actor's two scan pages, the response's preflight, the check
+/// after the snapshot rows, and the check after the token pass. A check with no log read since the one
+/// before it is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_attach_reads_the_session_record_at_most_n_times() {
+    let Some(idle) = seeded_session("attach-record", &conversation("seeded", 1_200)).await else {
+        return;
+    };
+    let storage = harnx_core::session_identity::session_key(Some("plain"), &idle.session_id);
+
+    let (messages, reads) = record_reads(
+        &idle.config,
+        &storage,
+        route_attach(&idle.registry, &idle.config, &idle.key, idle.incarnation),
+    )
+    .await;
+
+    assert_eq!(messages.len(), 1_200);
+    assert!(reads > 0, "the attach's record reads went uncounted");
+    assert!(reads <= 9, "{reads} session record reads");
 }

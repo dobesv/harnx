@@ -7,30 +7,10 @@ use std::time::Duration;
 
 impl LocalObserver {
     pub async fn state(&self, acquisition_timeout: Duration) -> Result<SessionState> {
-        let replay = &self.replay;
         if let Some(cancel_seq) = self.interrupted_sequence() {
             return Ok(SessionState::Interrupted { cancel_seq });
         }
-        let mut reader = replay.reader();
-        let mut approvals = Vec::new();
-        for source in replay.pending_approval_sources() {
-            approvals.push((
-                source.sequence(),
-                self.controls().read_source(source, &mut reader).await?,
-            ));
-        }
-        let mut outcome = crate::ag_ui::derive_hitl_interrupt_outcome(&approvals);
-        if outcome.is_none() {
-            let sources = replay.pending_interaction_sources();
-            if let Some(first) = sources.first() {
-                let value = self
-                    .controls()
-                    .pending_interaction_value(*first, sources.len() - 1, &mut reader)
-                    .await?;
-                outcome = Some(serde_json::json!({"type":"interaction", "pending": value}));
-            }
-        }
-        if let Some(metadata) = outcome {
+        if let Some(metadata) = self.pending_interrupt().await? {
             return Ok(SessionState::AwaitingApproval {
                 pending: Box::new(PendingInterrupt { metadata }),
             });
@@ -42,6 +22,38 @@ impl LocalObserver {
             return Ok(SessionState::Stalled { prompt_seq, reason });
         }
         Ok(SessionState::Pending)
+    }
+
+    /// The approval or interaction the session waits on, read from the log.
+    async fn pending_interrupt(&self) -> Result<Option<serde_json::Value>> {
+        let replay = &self.replay;
+        let mut reader = replay.reader();
+        let mut approvals = Vec::new();
+        for source in replay.pending_approval_sources() {
+            approvals.push((
+                source.sequence(),
+                self.controls().read_source(source, &mut reader).await?,
+            ));
+        }
+        let mut read_log = !approvals.is_empty();
+        let mut outcome = crate::ag_ui::derive_hitl_interrupt_outcome(&approvals);
+        if outcome.is_none() {
+            let sources = replay.pending_interaction_sources();
+            if let Some(first) = sources.first() {
+                let value = self
+                    .controls()
+                    .pending_interaction_value(*first, sources.len() - 1, &mut reader)
+                    .await?;
+                read_log = true;
+                outcome = Some(serde_json::json!({"type":"interaction", "pending": value}));
+            }
+        }
+        // The entries come from the log unchecked; a state built from them
+        // waits for the cut's identity check. One that read none needs none.
+        if read_log {
+            replay.cut().validate().await?;
+        }
+        Ok(outcome)
     }
 
     fn interrupted_sequence(&self) -> Option<u64> {

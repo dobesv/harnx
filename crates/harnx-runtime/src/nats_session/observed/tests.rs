@@ -3,6 +3,7 @@ mod child_repair;
 mod cohort_admission;
 mod cohort_cancel;
 mod controls;
+mod pending_activation;
 mod replay_branches;
 
 use super::*;

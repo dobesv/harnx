@@ -165,6 +165,7 @@ impl SnapshotSource {
         writer
             .raw(b"data: {\"type\":\"CUSTOM\",\"name\":\"history_reasoning\",\"value\":{")
             .await?;
+        let read_log = !reasoning.is_empty();
         let mut reader = self.projection.reader();
         for (ordinal, (id, index)) in reasoning.into_iter().enumerate() {
             let group = self
@@ -185,7 +186,11 @@ impl SnapshotSource {
             writer.raw(b":").await?;
             writer.json(thoughts).await?;
         }
-        self.projection.replay().cut().validate().await?;
+        // With no reasoning read, the check after the rows was the last one
+        // needed.
+        if read_log {
+            self.projection.replay().cut().validate().await?;
+        }
         writer.raw(b"}}").await?;
         writer.end_event(false, unit_end).await?;
         Ok(())

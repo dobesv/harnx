@@ -32,7 +32,12 @@ impl SnapshotSource {
             Arc::new(ProjectionPlan::prepare(replay, preserve_pending, ignore_system).await?);
         report_resources(&projection);
         let source = Self { projection };
-        source.preflight().await?;
+        // Without a compaction summary read from the log, the replay's own
+        // identity check was the last one needed.
+        let Some(_) = source.check_projection().await? else {
+            return Ok(source);
+        };
+        source.projection.replay().cut().validate().await?;
         Ok(source)
     }
 
@@ -43,11 +48,16 @@ impl SnapshotSource {
     /// Run before returning a response (or choosing a pre-event refresh fallback).
     /// Later read failures belong to the fallible body, even on its first poll.
     pub(crate) async fn preflight(&self) -> Result<()> {
+        self.check_projection().await?;
+        self.projection.replay().cut().validate().await
+    }
+
+    /// Returns the compaction summary, the one check that reads the log.
+    async fn check_projection(&self) -> Result<Option<SessionCompaction>> {
         // Full observer loading rejects raw Unknown and invalid worker rows even
         // when default_view would hide them behind compaction.
         let _ = self.projection.warning_messages("")?;
-        self.compaction().await?;
-        self.projection.replay().cut().validate().await
+        self.compaction().await
     }
 
     /// Remote refresh may reuse only the previous validated cut, never a newer
@@ -195,6 +205,50 @@ impl SnapshotSource {
         tokens: Option<crate::ag_ui::UsageContextSnapshot>,
         warning_session: Option<String>,
     ) -> std::io::Result<()> {
+        self.write_hydration_with(writer, features, warning_session, || async { Ok(tokens) })
+            .await
+    }
+
+    /// Like `write_hydration`, but counts the context tokens after the
+    /// snapshot rows and attachments are written, so the token pass doesn't
+    /// delay the first snapshot byte. Only the controls need the figure.
+    pub(crate) async fn write_hydration_for_model(
+        &self,
+        writer: &crate::sse_output::SseWriter,
+        features: SnapshotFeatures,
+        model: &harnx_core::model::Model,
+        warning_session: Option<String>,
+    ) -> std::io::Result<()> {
+        self.write_hydration_with(writer, features, warning_session, || async {
+            let usage = self
+                .context_usage(model)
+                .await
+                .map_err(std::io::Error::other)?;
+            // The token pass read the log after the rows were checked.
+            self.projection
+                .replay()
+                .cut()
+                .validate()
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(Some(usage))
+        })
+        .await
+    }
+
+    async fn write_hydration_with<F, Fut>(
+        &self,
+        writer: &crate::sse_output::SseWriter,
+        features: SnapshotFeatures,
+        warning_session: Option<String>,
+        tokens: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<
+            Output = std::io::Result<Option<crate::ag_ui::UsageContextSnapshot>>,
+        >,
+    {
         self.write_replacement(writer, features, None, false)
             .await
             .map_err(std::io::Error::other)?;
@@ -216,6 +270,7 @@ impl SnapshotSource {
         self.write_attachments(writer)
             .await
             .map_err(std::io::Error::other)?;
+        let tokens = tokens().await?;
         self.write_controls(writer, tokens.as_ref())
             .await
             .map_err(std::io::Error::other)?;

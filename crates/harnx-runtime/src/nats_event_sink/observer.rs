@@ -2,7 +2,7 @@
 
 use super::{events_subject, AdvisoryEnvelope, LiveEventState};
 use crate::nats_session_log::{DurableObserver, NatsSessionLog, ObserverCut};
-use crate::nats_session_metadata::SessionMetadataStore;
+use crate::nats_session_metadata::{SessionMetadata, SessionMetadataStore};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -21,6 +21,32 @@ pub struct SessionObserver {
     pending: Option<AdvisoryEnvelope>,
 }
 
+/// Subscribe to the session's advisories before its cut is captured.
+async fn subscribe(
+    jetstream: &async_nats::jetstream::Context,
+    storage_key: &str,
+) -> Result<async_nats::Subscriber> {
+    // Use the cut reader's connection: its later STREAM.INFO round trip
+    // must follow SUB on the broker, even if callers own other clients.
+    // flush alone writes bytes; it is not a server acknowledgment.
+    let client = jetstream.client();
+    // Flush can wait indefinitely while this client reconnects. Keep the
+    // subscriber inside the bounded setup future so failure drops it too.
+    tokio::time::timeout(harnx_nats_common::recovery::RECOVERY_TIMEOUT, async {
+        let subscriber = client
+            .subscribe(events_subject(storage_key))
+            .await
+            .context("Subscribe observer to session events")?;
+        client
+            .flush()
+            .await
+            .context("Flush observer subscription")?;
+        Ok::<_, anyhow::Error>(subscriber)
+    })
+    .await
+    .context("Timed out setting up observer subscription")?
+}
+
 impl SessionObserver {
     pub async fn attach(
         jetstream: async_nats::jetstream::Context,
@@ -28,39 +54,43 @@ impl SessionObserver {
         store: SessionMetadataStore,
         metadata_created_at: DateTime<Utc>,
     ) -> Result<Self> {
-        // Use the cut reader's connection: its later STREAM.INFO round trip
-        // must follow SUB on the broker, even if callers own other clients.
-        // flush alone writes bytes; it is not a server acknowledgment.
-        let client = jetstream.client();
-        // Flush can wait indefinitely while this client reconnects. Keep the
-        // subscriber inside the bounded setup future so failure drops it too.
-        let subscriber =
-            tokio::time::timeout(harnx_nats_common::recovery::RECOVERY_TIMEOUT, async {
-                let subscriber = client
-                    .subscribe(events_subject(storage_key))
-                    .await
-                    .context("Subscribe observer to session events")?;
-                client
-                    .flush()
-                    .await
-                    .context("Flush observer subscription")?;
-                Ok::<_, anyhow::Error>(subscriber)
-            })
-            .await
-            .context("Timed out setting up observer subscription")??;
+        let subscriber = subscribe(&jetstream, storage_key).await?;
         let mut reader = DurableObserver::new(
             NatsSessionLog::new(jetstream, storage_key),
             store,
             metadata_created_at,
         );
         let cut = reader.capture_cut().await?;
-        Ok(Self {
+        Ok(Self::new(reader, cut, subscriber))
+    }
+
+    /// [`Self::attach`] to the incarnation `metadata` names, a record the
+    /// caller has just read: the cut's capture starts from it instead of
+    /// reading it again.
+    pub async fn attach_to_record(
+        jetstream: async_nats::jetstream::Context,
+        storage_key: &str,
+        store: SessionMetadataStore,
+        metadata: &SessionMetadata,
+    ) -> Result<Self> {
+        let subscriber = subscribe(&jetstream, storage_key).await?;
+        let mut reader = DurableObserver::new(
+            NatsSessionLog::new(jetstream, storage_key),
+            store,
+            metadata.created_at,
+        );
+        let cut = reader.capture_cut_through_with(metadata, u64::MAX).await?;
+        Ok(Self::new(reader, cut, subscriber))
+    }
+
+    fn new(reader: DurableObserver, cut: ObserverCut, subscriber: async_nats::Subscriber) -> Self {
+        Self {
             reader,
             cut,
             subscriber,
             live: LiveEventState::default(),
             pending: None,
-        })
+        }
     }
 
     pub(crate) fn durable_reader(&self) -> DurableObserver {
