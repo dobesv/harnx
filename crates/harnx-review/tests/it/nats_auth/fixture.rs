@@ -130,16 +130,12 @@ impl AuthFixture {
             server,
         }
     }
+    /// The fixture broker's URL. It accepts anonymous clients.
+    pub fn nats_url(&self) -> String {
+        self._broker.url().to_owned()
+    }
     pub fn config(&self) -> AuthConfig {
         AuthConfig {
-            nats_url: self._broker.url().to_owned(),
-            nats_credentials_file: None,
-            nats_tls: None,
-            nats_ignore_discovered_servers: None,
-            nats_tls_ca: None,
-            nats_tls_cert: None,
-            nats_tls_key: None,
-            nats_replicas: 1,
             keyring_file: self.git.root.path().join("keyring"),
             client_secret_file: self.git.root.path().join("oauth-secret"),
             provider: self.provider,
@@ -185,6 +181,7 @@ impl AuthFixture {
             AuthOptions {
                 policy,
                 endpoints: OAuthEndpoints::loopback_fixture(self.origin.clone()).unwrap(),
+                ..Default::default()
             },
         )
         .await

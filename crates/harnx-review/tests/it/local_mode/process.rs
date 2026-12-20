@@ -121,7 +121,7 @@ async fn local_process_starts_without_a_token_and_names_the_variable() {
             "HARNX_REVIEW_GITHUB_TOKEN_FILE",
             f.git.root.path().join("missing-token"),
         )
-        .env("HARNX_NATS_URL", f.config().nats_url)
+        .env("HARNX_NATS_URL", f.nats_url())
         .env(
             "HARNX_REVIEW_LOCAL_CACHE_BASE",
             f.git.root.path().join("local-cache"),
@@ -181,7 +181,7 @@ async fn hosted_mode_ignores_nats_env_and_keeps_its_default_base() {
         .arg(f.git.root.path().join("hosted-cache"))
         .arg("--github-token-file")
         .arg(f.git.root.path().join("token"))
-        .env("HARNX_NATS_URL", f.config().nats_url)
+        .env("HARNX_NATS_URL", f.nats_url())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -395,7 +395,7 @@ pub(crate) mod served {
                 "HARNX_REVIEW_GITHUB_TOKEN_FILE",
                 f.git.root.path().join("token"),
             )
-            .env("HARNX_NATS_URL", f.config().nats_url)
+            .env("HARNX_NATS_URL", f.nats_url())
             .env(
                 "HARNX_REVIEW_LOCAL_CACHE_BASE",
                 f.git.root.path().join("local-cache"),
@@ -405,7 +405,7 @@ pub(crate) mod served {
             .spawn()
             .unwrap();
         listening_base(&mut child).await;
-        let client = async_nats::connect(f.config().nats_url).await.unwrap();
+        let client = async_nats::connect(f.nats_url()).await.unwrap();
         let tools = ServedTools::registered(client, scope).await;
 
         // The call reaches the ReviewTools behind the process's NATS connection. Child processes

@@ -153,7 +153,7 @@ fn settings(
         service: f.git.config("unused"),
         cache,
         nats: NatsEndpoint {
-            url: f.config().nats_url,
+            url: f.nats_url(),
             ..Default::default()
         },
         policy: ReviewPolicy::default(),

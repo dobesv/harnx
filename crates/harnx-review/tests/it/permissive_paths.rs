@@ -216,7 +216,7 @@ fn local_command(f: &AuthFixture) -> tokio::process::Command {
             "HARNX_REVIEW_GITHUB_TOKEN_FILE",
             f.git.root.path().join("missing-token"),
         )
-        .env("HARNX_NATS_URL", f.config().nats_url)
+        .env("HARNX_NATS_URL", f.nats_url())
         .stderr(Stdio::piped());
     command
 }
@@ -279,7 +279,7 @@ async fn nats_hosted_process_starts_under_umask_0002_with_group_writable_cache_r
         .arg(&root)
         .arg("--github-token-file")
         .arg(f.git.root.path().join("token"))
-        .env("HARNX_NATS_URL", f.config().nats_url)
+        .env("HARNX_NATS_URL", f.nats_url())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

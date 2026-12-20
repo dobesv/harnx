@@ -529,7 +529,7 @@ async fn hosted_tools_refuse_plan_reviews() {
     let local = super::Local::start(&f, super::instances(&f), super::token_file(&f)).await;
     local.ready().await;
     let s = seed(&f.js).await;
-    let client = async_nats::connect(f.config().nats_url).await.unwrap();
+    let client = async_nats::connect(f.nats_url()).await.unwrap();
     // Hosted mode wires no local access and no plan store.
     let tools = ReviewTools::open(ToolDeps {
         service: local.runtime.service.clone(),

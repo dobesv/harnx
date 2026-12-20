@@ -104,7 +104,7 @@ harnx-review --local-mode --addr 127.0.0.1:0
 ```
 
 - The NATS connection comes from the `HARNX_NATS_*` environment, the same variables
-  harnx tool servers receive. Hosted mode ignores them.
+  harnx tool servers receive. Hosted mode reads the same variables.
 - `--addr` must be loopback; port `0` picks a free port. The public base is always
   `http://<bound addr>/`. Review and comment URLs in browser review responses and
   `/api/compare` are rewritten to that base, so links saved by another instance (or a
@@ -413,8 +413,6 @@ Existing backend flags remain independent. Required fields and optional machine 
 
 ```json
 {
-  "nats_url": "nats://127.0.0.1:4222",
-  "nats_replicas": 1,
   "keyring_file": "/run/secrets/harnx-review/keyring.json",
   "provider": "github-app",
   "client_id": "REGISTERED_CLIENT_ID",
@@ -442,12 +440,15 @@ machine grants on every replica and restart them. Expiry is checked on every req
 Same principal may have overlapping keys during rotation; repo ids and scopes are never
 inferred from caller input. No edit/submit/impersonation/raw-diff scope exists.
 
-Optional NATS settings: `nats_credentials_file` for standard JWT/nkey credentials,
-`nats_tls`, `nats_tls_ca`, `nats_tls_cert`, `nats_tls_key`, and
-`nats_ignore_discovered_servers`. Paths and NATS URL live only in private configuration.
-`tls://` forces TLS even without custom CA; cert/key require both. TLS setup uses shared
-`harnx_nats_common::connect::NatsEndpoint` provider selection, not runtime configuration.
-Broker must have JetStream enabled. Use 1, 3 or 5 storage replicas matching broker cluster.
+NATS settings don't go in this file. Hosted mode reads `HARNX_NATS_URL`,
+`HARNX_NATS_TOKEN`, `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CA`, `HARNX_NATS_TLS_CERT`,
+`HARNX_NATS_TLS_KEY`, `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` and `HARNX_NATS_REPLICAS`
+through `harnx_nats_common::connect::NatsEndpoint::from_env()`, like local mode and the other
+harnx NATS clients. Any of the removed keys (`nats_url`, `nats_credentials_file`, `nats_tls`,
+`nats_tls_ca`, `nats_tls_cert`, `nats_tls_key`, `nats_replicas`,
+`nats_ignore_discovered_servers`) left in the auth config fails startup with "NATS settings
+moved to HARNX_NATS_* environment variables; remove nats_* from the auth config". Broker
+must have JetStream enabled; set `HARNX_NATS_REPLICAS` to match the broker cluster.
 Startup rejects incompatible bucket history/TTL/size/replica policies rather than silently
 changing live authentication guarantees. NATS account/credentials remain trust boundary.
 

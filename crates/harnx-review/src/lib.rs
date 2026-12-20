@@ -11,6 +11,7 @@ pub mod github;
 pub mod http;
 pub mod local;
 pub mod model;
+pub mod nats;
 pub mod plan_source;
 pub mod reviews;
 pub mod tools;

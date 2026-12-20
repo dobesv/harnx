@@ -3,7 +3,6 @@
 use super::{CacheLocation, LocalSettings, PROBE_TIMEOUT};
 use crate::config::Cli;
 use anyhow::{bail, Context};
-use harnx_nats_common::connect::NatsEndpoint;
 
 /// Settings for `--local-mode`, rejecting options that only make sense for a hosted service.
 pub fn settings_from_cli(mut cli: Cli) -> anyhow::Result<LocalSettings> {
@@ -28,8 +27,8 @@ pub fn settings_from_cli(mut cli: Cli) -> anyhow::Result<LocalSettings> {
         (None, Some(base)) => CacheLocation::Shared(base),
         (None, None) => CacheLocation::default_shared(),
     };
-    let nats =
-        NatsEndpoint::from_env().context("--local-mode stores reviews in the harnx NATS server")?;
+    let nats = crate::nats::endpoint_from_env()
+        .context("--local-mode stores reviews in the harnx NATS server")?;
     Ok(LocalSettings {
         addr: cli.addr,
         token_file: cli.github.github_token_file.take(),

@@ -17,7 +17,6 @@ use std::{sync::Arc, time::Duration};
 use url::Url;
 
 mod authorization;
-mod bootstrap;
 mod browser;
 pub mod config;
 mod flow;
@@ -36,10 +35,21 @@ use secrets::digest;
 pub use session::BrowserActor;
 use storage::AuthStorage;
 
-#[derive(Default)]
 pub struct AuthOptions {
     pub policy: AuthPolicy,
     pub endpoints: OAuthEndpoints,
+    /// JetStream replica count for the auth buckets: `NatsEndpoint::resolved_replicas()` of the
+    /// shared connection, so it follows `HARNX_NATS_REPLICAS`.
+    pub replicas: usize,
+}
+impl Default for AuthOptions {
+    fn default() -> Self {
+        Self {
+            policy: AuthPolicy::default(),
+            endpoints: OAuthEndpoints::default(),
+            replicas: 1,
+        }
+    }
 }
 
 pub struct Auth {
@@ -138,25 +148,6 @@ impl RepoAccess<'_> {
 }
 
 impl Auth {
-    /// Share one configured NATS transport between standalone authorization and review storage.
-    pub async fn storage_connection(config: &mut AuthConfig) -> anyhow::Result<async_nats::Client> {
-        bootstrap::connect(config).await
-    }
-    pub async fn configured(
-        mut config: AuthConfig,
-        base: Url,
-        github: Arc<Github>,
-    ) -> anyhow::Result<Arc<Self>> {
-        let client = Self::storage_connection(&mut config).await?;
-        Self::open(
-            config,
-            &jetstream::new(client),
-            github,
-            base,
-            AuthOptions::default(),
-        )
-        .await
-    }
     pub async fn open(
         config: AuthConfig,
         js: &jetstream::Context,
@@ -197,7 +188,7 @@ impl Auth {
             base.join("auth/callback")?,
             options.endpoints,
         )?;
-        let storage = AuthStorage::open(js, config.nats_replicas, keys).await?;
+        let storage = AuthStorage::open(js, options.replicas, keys).await?;
         Ok(Arc::new(Self {
             origin: base.origin().ascii_serialization(),
             public_base: base,

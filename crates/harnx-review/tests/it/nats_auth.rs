@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod boundaries;
-mod credentials;
 pub(crate) mod fixture;
 mod process;
 mod refresh;
 mod throttle;
+mod token_broker;
 
 use crate::fixtures::{file, request};
 use axum::http::{header, HeaderMap, Method, StatusCode};

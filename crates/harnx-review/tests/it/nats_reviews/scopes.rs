@@ -24,6 +24,7 @@ async fn scoped_app(f: &ReviewFixture, scope: MachineScope) -> Router {
         AuthOptions {
             policy: Default::default(),
             endpoints: OAuthEndpoints::loopback_fixture(f.auth.origin.clone()).unwrap(),
+            ..Default::default()
         },
     )
     .await

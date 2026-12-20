@@ -57,7 +57,7 @@ impl Harness {
         session_cluster: Option<&str>,
         link_deadline: Duration,
     ) -> Self {
-        let client = async_nats::connect(f.config().nats_url).await.unwrap();
+        let client = async_nats::connect(f.nats_url()).await.unwrap();
         let deps = ToolDeps {
             service: Arc::clone(&local.runtime.service),
             store: Arc::clone(&local.runtime.store),

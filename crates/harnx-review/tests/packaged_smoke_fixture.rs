@@ -89,20 +89,8 @@ fn main() -> ExitCode {
     fixture_cli::run_fixture("packaged_smoke_fixture", run)
 }
 
-fn build_fixture_auth_config(
-    nats_url: String,
-    keyring_file: PathBuf,
-    client_secret_file: PathBuf,
-) -> AuthConfig {
+fn build_fixture_auth_config(keyring_file: PathBuf, client_secret_file: PathBuf) -> AuthConfig {
     AuthConfig {
-        nats_url,
-        nats_credentials_file: None,
-        nats_tls: None,
-        nats_ignore_discovered_servers: None,
-        nats_tls_ca: None,
-        nats_tls_cert: None,
-        nats_tls_key: None,
-        nats_replicas: 1,
         keyring_file,
         client_secret_file,
         provider: OAuthProvider::OAuthApp,
@@ -155,7 +143,7 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
     let proxy_url = format!("http://{proxy_addr}");
     let public_base = Url::parse(&format!("{proxy_url}/review/"))?;
-    let auth_config = build_fixture_auth_config(nats_url, keyring_file, oauth_secret_file);
+    let auth_config = build_fixture_auth_config(keyring_file, oauth_secret_file);
 
     let replica_deps = ReplicaDeps {
         root: root.path(),
@@ -244,14 +232,6 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
     )?;
     let auth = Auth::open(
         AuthConfig {
-            nats_url: auth_config.nats_url.clone(),
-            nats_credentials_file: None,
-            nats_tls: None,
-            nats_ignore_discovered_servers: None,
-            nats_tls_ca: None,
-            nats_tls_cert: None,
-            nats_tls_key: None,
-            nats_replicas: 1,
             keyring_file: auth_config.keyring_file.clone(),
             provider: auth_config.provider,
             client_id: auth_config.client_id.clone(),
@@ -264,6 +244,7 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
         AuthOptions {
             policy: Default::default(),
             endpoints: OAuthEndpoints::loopback_fixture(deps.mock_origin.clone())?,
+            replicas: 1,
         },
     )
     .await?;
