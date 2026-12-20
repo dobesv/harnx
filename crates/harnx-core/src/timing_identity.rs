@@ -84,6 +84,7 @@ impl MilestoneCoverage {
     pub const ALL_PERCENTAGES: Self = Self(0b1110);
 
     /// Create coverage from a raw bitmask.
+    // qual:api — Preserve the existing public raw-bitmask constructor for receipt consumers.
     pub fn from_bits(bits: u32) -> Self {
         Self(bits)
     }
@@ -241,9 +242,28 @@ pub fn is_timing_notice(text: &str) -> bool {
 /// execution decision, so a user-authored lookalike only loses some display
 /// verbosity and nothing about the message's executability changes.
 pub fn compact_timing_display(line: &str) -> Option<String> {
+    let (fields, threshold) = parse_timing_display(line)?;
+    format_timing_label(&fields, threshold)
+}
+
+/// Web labels require actual timing context, not receipt coverage alone, and
+/// must not interpolate malformed/free-form duration fields. Keep the legacy
+/// formatter permissive for existing TUI/CLI consumers.
+pub(crate) fn known_timing_display(line: &str) -> Option<String> {
+    let (fields, threshold) = parse_timing_display(line)?;
+    fields.has_known_context().then_some(())?;
+    format_timing_label(&fields, threshold)
+}
+
+fn parse_timing_display(line: &str) -> Option<(TimingDisplayFields<'_>, Option<u32>)> {
     let receipt = TimingReceipt::from_notice_line(line)?;
     let context = TimingReceipt::context_start(line).map_or("", |start| &line[start..]);
     let fields = TimingDisplayFields::parse(context);
+    let threshold = covered_threshold_percent(&receipt.coverage);
+    Some((fields, threshold))
+}
+
+fn format_timing_label(fields: &TimingDisplayFields<'_>, threshold: Option<u32>) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(elapsed) = fields.elapsed {
         parts.push(format!("⏱ {elapsed} elapsed"));
@@ -255,7 +275,7 @@ pub fn compact_timing_display(line: &str) -> Option<String> {
     // every later notice. Surface the highest covered one: the threshold
     // emission is the notice's "time is running low" signal, and without it
     // the compact form would hide it behind plain elapsed/remaining numbers.
-    if let Some(percent) = covered_threshold_percent(&receipt.coverage) {
+    if let Some(percent) = threshold {
         parts.push(format!("{percent}% threshold passed"));
     }
     if parts.is_empty() {
@@ -285,6 +305,23 @@ struct TimingDisplayFields<'a> {
 }
 
 impl<'a> TimingDisplayFields<'a> {
+    fn has_known_context(&self) -> bool {
+        let duration = |value: &str| {
+            !value.is_empty()
+                && value.split(' ').all(|part| {
+                    let Some(number) = part.strip_suffix(['h', 'm', 's']) else {
+                        return false;
+                    };
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        };
+        (self.elapsed.is_some() || (self.remaining.is_some() && self.budget.is_some()))
+            && [self.elapsed, self.remaining, self.budget]
+                .into_iter()
+                .flatten()
+                .all(duration)
+    }
+
     /// Parse the `label: value` pairs of the notice context.
     ///
     /// The context is `fields | guidance prose`; fields end at the first

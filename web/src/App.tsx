@@ -6,6 +6,7 @@ import {
   type Attachment,
   useAui,
   useAuiState,
+  useThreadViewportStore,
 } from '@assistant-ui/react';
 import { FoldableToolCallCard } from './FoldableToolCallCard';
 import {
@@ -17,8 +18,14 @@ import {
 import { isMessageFullyFolded, type FoldPart } from './toolCoalescing';
 import { ReasoningPartAdapter } from './components/ReasoningPartAdapter';
 import { MessageTextPart } from './components/MessageTextPart';
-import { useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
+import { RuntimeNoteBlock } from './components/RuntimeNoteBlock';
+import { useAgUiDisplayExtras, useAgUiInterrupts } from '@assistant-ui/react-ag-ui';
 import { agUiMessageId } from './agUiMessageId';
+import {
+  extractLiteralMessageText,
+  getMessageRuntimeNoteLabel,
+  type HarnxDisplaySidecar,
+} from './runtimeNoteDisplay';
 import { ChatProvider, attachmentToMessageParts } from './ChatProvider';
 import type { PendingInteraction } from './harnxCustomEvents';
 import { PendingContext, type HydratedPendingApproval } from './PendingContext';
@@ -66,19 +73,25 @@ function formatTokenCount(value: number | undefined) {
   return value.toLocaleString();
 }
 
+const MESSAGE_CONTENT_COMPONENTS = {
+  Text: MessageTextPart,
+  Reasoning: ReasoningPartAdapter,
+  tools: { Fallback: FoldableToolCallCard },
+};
+
 export const MessageContent = () => (
-  <MessagePrimitive.Content components={{
-    Text: (props: any) => <MessageTextPart {...props} />,
-    Reasoning: (props: any) => <ReasoningPartAdapter {...props} />,
-    tools: { Fallback: FoldableToolCallCard }
-  }} />
+  <MessagePrimitive.Content components={MESSAGE_CONTENT_COMPONENTS} />
 );
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const MyMessage = () => {
   const messageId = useAuiState((s) => agUiMessageId(s.message));
+  const displayExtras = useAgUiDisplayExtras<HarnxDisplaySidecar>();
   const compactionContext = useCompactionMetadata();
-  const compactionMetadata = compactionContext?.metadata ?? null;
+  const compactionMetadata =
+    displayExtras !== undefined
+      ? displayExtras.compactionMetadata
+      : (compactionContext?.metadata ?? null);
   if (compactionMetadata && compactionMetadata.message_id === messageId) {
     return <CompactionMarker metadata={compactionMetadata} />;
   }
@@ -107,6 +120,7 @@ export const ThreadMessages = () => {
 const ChatMessage = () => {
   const role = useAuiState((s) => s.message.role);
   const messageId = useAuiState((s) => agUiMessageId(s.message));
+  const runtimeNoteLabel = useAuiState((s) => getMessageRuntimeNoteLabel(s.message));
 
   // An assistant message with no parts still gets .aui-message padding, so it
   // shows up as a blank gap in the transcript. The promptless subscribe that
@@ -135,6 +149,23 @@ const ChatMessage = () => {
     isMessageFullyFolded({ id: messageId, role, content: content ?? [] }, fold);
 
   if ((isEmpty || fullyFolded) && messageNotes.length === 0) return null;
+
+  if (runtimeNoteLabel !== null) {
+    return (
+      <MessagePrimitive.Root
+        className="aui-message aui-runtime-note-message"
+        data-testid="runtime-note-row"
+        data-wire-id={messageId}
+      >
+        <RuntimeNoteBlock
+          key={messageId}
+          label={runtimeNoteLabel}
+          content={extractLiteralMessageText(content)}
+          wireId={messageId}
+        />
+      </MessagePrimitive.Root>
+    );
+  }
 
   if (role === 'system') {
     return (
@@ -380,6 +411,7 @@ export const MyComposer = ({
   const composerAttachments = useAuiState(s => s.composer?.attachments);
 
   const triggerMarkRead = useComposerMarkRead({ agentName, sessionId, isUnread, onMarkRead });
+  const viewportStore = useThreadViewportStore({ optional: true });
 
   const resizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -460,6 +492,10 @@ export const MyComposer = ({
         // locally until its server-authored row is hydrated, then let the user
         // compose another message without waiting for that run to finish.
         recordAcceptedPrompt(result, text, savedAttachments, onPromptQueued);
+        // Existing-session sends bypass composerRuntime.send() and the viewport
+        // keeps scrollToBottomOnRunStart={false} so passive hydration never jumps;
+        // restore bottom-follow explicitly only once session/prompt accepts.
+        viewportStore?.getState().scrollToBottom();
         await clearAcceptedPrompt({ resetComposerInput, setErrorText, setIsSending, attachments: savedAttachments, setBlockedAttachmentIds });
       };
 
@@ -1209,52 +1245,54 @@ const MyThread = ({
 
   return (
     <ThreadPrimitive.Root className={`aui-thread ${isEmpty && reconciled.prompts.length === 0 && unattachedSurfaces.length === 0 ? 'aui-thread-empty' : ''}`}>
-      <RunStateMonitor onRunFinish={onRunFinish} />
-      <div role="log" aria-label="Queued messages" aria-live="polite" aria-relevant="additions" className="aui-visually-hidden">
-        {reconciled.prompts.map((prompt) => <div key={prompt.id}>Message accepted and queued.</div>)}
-      </div>
+      <ThreadPrimitive.ViewportProvider>
+        <RunStateMonitor onRunFinish={onRunFinish} />
+        <div role="log" aria-label="Queued messages" aria-live="polite" aria-relevant="additions" className="aui-visually-hidden">
+          {reconciled.prompts.map((prompt) => <div key={prompt.id}>Message accepted and queued.</div>)}
+        </div>
 
-      {(!isEmpty || reconciled.prompts.length > 0 || unattachedSurfaces.length > 0) && (
-        <ThreadPrimitive.Viewport className="aui-thread-viewport">
-          <ThreadMessages />
-          {unattachedSurfaces.map((surface) => (
-            <A2uiSurfaceCard
-              key={`${surface.surfaceId}:${surface.publishSeq}`}
-              surface={surface}
+        {(!isEmpty || reconciled.prompts.length > 0 || unattachedSurfaces.length > 0) && (
+          <ThreadPrimitive.Viewport className="aui-thread-viewport" scrollToBottomOnRunStart={false}>
+            <ThreadMessages />
+            {unattachedSurfaces.map((surface) => (
+              <A2uiSurfaceCard
+                key={`${surface.surfaceId}:${surface.publishSeq}`}
+                surface={surface}
+                agentName={agentName}
+                sessionId={sessionId}
+              />
+            ))}
+            {reconciled.prompts.map((prompt) => (
+              <div key={prompt.id} className="aui-message aui-user-message aui-queued-message">
+                <div className="aui-message-content">{prompt.text}</div>
+                {prompt.attachmentNames.map((name, index) => <div key={index}>{name}</div>)}
+                <span className="aui-queued-label">Queued</span>
+              </div>
+            ))}
+          </ThreadPrimitive.Viewport>
+        )}
+
+        <div className="aui-thread-bottom">
+          <StatusBar />
+          <BatchInterruptUI agentName={agentName} sessionId={sessionId} />
+          <SendErrorIndicator />
+          <div className="aui-composer-container">
+            <MyComposer
               agentName={agentName}
               sessionId={sessionId}
+              isUnread={isUnread}
+              onMarkRead={onMarkRead}
+              isFreshSession={isFreshSession}
+              markSessionNotFresh={markSessionNotFresh}
+              onSwitchAgent={onSwitchAgent}
+              onSwitchSession={onSwitchSession}
+              switchAgentHref={switchAgentHref}
+              switchSessionHref={switchSessionHref}
+              onPromptQueued={onPromptQueued}
             />
-          ))}
-          {reconciled.prompts.map((prompt) => (
-            <div key={prompt.id} className="aui-message aui-user-message aui-queued-message">
-              <div className="aui-message-content">{prompt.text}</div>
-              {prompt.attachmentNames.map((name, index) => <div key={index}>{name}</div>)}
-              <span className="aui-queued-label">Queued</span>
-            </div>
-          ))}
-        </ThreadPrimitive.Viewport>
-      )}
-
-      <div className="aui-thread-bottom">
-        <StatusBar />
-        <BatchInterruptUI agentName={agentName} sessionId={sessionId} />
-        <SendErrorIndicator />
-        <div className="aui-composer-container">
-          <MyComposer
-            agentName={agentName}
-            sessionId={sessionId}
-            isUnread={isUnread}
-            onMarkRead={onMarkRead}
-            isFreshSession={isFreshSession}
-            markSessionNotFresh={markSessionNotFresh}
-            onSwitchAgent={onSwitchAgent}
-            onSwitchSession={onSwitchSession}
-            switchAgentHref={switchAgentHref}
-            switchSessionHref={switchSessionHref}
-            onPromptQueued={onPromptQueued}
-          />
+          </div>
         </div>
-      </div>
+      </ThreadPrimitive.ViewportProvider>
     </ThreadPrimitive.Root>
   );
 };

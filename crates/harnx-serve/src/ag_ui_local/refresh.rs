@@ -136,8 +136,15 @@ impl LocalOutput {
                 "Pinned observer unavailable during lag recovery",
             ));
         }
-        for event in std::mem::take(&mut read.snapshot).events_for(self.run.features) {
-            self.writer.event(event, false, false).await?;
+        let snapshot = std::mem::take(&mut read.snapshot);
+        if self.run.features.runtime_notes {
+            for event in snapshot.live_events() {
+                self.forward(event, None).await?;
+            }
+            return Ok(());
+        }
+        for event in snapshot.events_for(self.run.features) {
+            self.writer.ag_ui_event(event, false, false).await?;
         }
         self.writer.end_unit().await
     }

@@ -327,6 +327,7 @@ pub struct SessionInfo {
     pub history_snapshot: Vec<AgUiMessage>,
     pub history_reasoning: crate::history_projection::HistoryReasoning,
     pub history_tool_coalesce: crate::history_projection::HistoryToolCoalesce,
+    pub history_runtime_notes: crate::history_projection::HistoryRuntimeNotes,
     pub compaction: Option<SessionCompaction>,
     pub history_warnings: Vec<String>,
     pub capabilities: SessionCapabilities,

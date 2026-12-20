@@ -56,6 +56,14 @@ fn assert_compaction_cleared(event: &Value) {
     );
 }
 
+fn legacy_snapshot_unit(event: Event) -> Event {
+    let mut unit = crate::transcript_snapshot::SnapshotFeatures::default().expand_live_event(event);
+    assert_compaction_cleared(&serde_json::to_value(unit.next().expect("metadata")).unwrap());
+    let snapshot = unit.next().expect("snapshot");
+    assert!(unit.next().is_none());
+    snapshot
+}
+
 fn assert_attach_boundary(event: &Value, attached_seq: u64) {
     assert_eq!(event["name"], "session_attach_boundary");
     assert_eq!(event["value"]["attached_seq"], attached_seq);
@@ -1320,8 +1328,7 @@ fn ag_ui_sink_maps_compaction_completed_to_custom_and_snapshot() {
         }
         other => panic!("expected compaction custom, got: {other:?}"),
     }
-    assert_compaction_cleared(&serde_json::to_value(rx.try_recv().expect("metadata")).unwrap());
-    match rx.try_recv().expect("snapshot") {
+    match legacy_snapshot_unit(rx.try_recv().expect("snapshot unit")) {
         Event::MessagesSnapshot(event) => {
             assert_eq!(event.messages.len(), 1);
             assert!(
@@ -1390,8 +1397,7 @@ fn ag_ui_sink_maps_compaction_events_with_compaction_id_and_outcome() {
         other => panic!("expected completed custom, got: {other:?}"),
     }
     // Snapshot follows completed
-    assert_compaction_cleared(&serde_json::to_value(rx.try_recv().expect("metadata")).unwrap());
-    match rx.try_recv().expect("snapshot") {
+    match legacy_snapshot_unit(rx.try_recv().expect("snapshot unit")) {
         Event::MessagesSnapshot(_) => {}
         other => panic!("expected MessagesSnapshot, got: {other:?}"),
     }

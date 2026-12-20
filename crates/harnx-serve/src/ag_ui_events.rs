@@ -19,9 +19,59 @@ pub(crate) struct LiveEventContext<'a> {
 }
 
 pub fn frame_event(event: &Event) -> Result<String, AgUiError> {
-    let json = serde_json::to_string(event)
+    if let Event::MessagesSnapshot(snapshot) = event {
+        if let Some(companions) = snapshot
+            .base
+            .raw_event
+            .as_ref()
+            .and_then(|raw| raw.get(crate::transcript_snapshot::RAW_SNAPSHOT_UNIT))
+            .and_then(serde_json::Value::as_array)
+        {
+            return frame_snapshot_unit(snapshot, companions);
+        }
+    }
+    serialize_frame(event)
+}
+
+fn serialize_frame(value: &impl serde::Serialize) -> Result<String, AgUiError> {
+    let json = serde_json::to_string(value)
         .map_err(|err| AgUiError::Internal(format!("failed to serialize AG-UI event: {err}")))?;
     Ok(format!("data: {json}\n\n"))
+}
+
+/// Serialize the admitted unit together, after any guard lifecycle closes.
+/// Borrow rows rather than copying the materialized transcript for framing.
+fn frame_snapshot_unit(
+    snapshot: &ag_ui_core::event::MessagesSnapshotEvent,
+    companions: &[serde_json::Value],
+) -> Result<String, AgUiError> {
+    #[derive(serde::Serialize)]
+    struct WireSnapshot<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        #[serde(flatten)]
+        base: ag_ui_core::event::BaseEvent,
+        messages: &'a [ag_ui_core::types::message::Message],
+    }
+    let names: Vec<_> = companions
+        .iter()
+        .filter_map(|event| event.get("name"))
+        .collect();
+    let mut frames = serialize_frame(&serde_json::json!({
+        "type": "CUSTOM", "name": crate::transcript_snapshot::HISTORY_SNAPSHOT_START,
+        "value": { "companions": names },
+    }))?;
+    let mut base = snapshot.base.clone();
+    base.raw_event = None;
+    frames.push_str(&serialize_frame(&WireSnapshot {
+        kind: "MESSAGES_SNAPSHOT",
+        base,
+        messages: &snapshot.messages,
+    })?);
+    for companion in companions {
+        frames.push_str(&serialize_frame(companion)?);
+    }
+    Ok(frames)
 }
 
 pub(crate) fn append_event_frames(initial: Option<Bytes>, events: Vec<Event>) -> Option<Bytes> {
@@ -60,6 +110,7 @@ pub(crate) fn live_subscription_events(
                         messages: info.history_snapshot,
                         reasoning: info.history_reasoning,
                         tool_coalesce: info.history_tool_coalesce,
+                        runtime_notes: info.history_runtime_notes,
                         compaction: info.compaction,
                     }
                     .events_for(features)

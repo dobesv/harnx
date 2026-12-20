@@ -914,6 +914,10 @@ mod tests {
         let compact =
             harnx_core::runtime_note::compact_display(&line).expect("notice line must compact");
         assert_eq!(compact, "⏱ 0s elapsed · 1440m left of 1440m");
+        assert_eq!(
+            harnx_core::runtime_note::known_summary(&line).as_deref(),
+            Some(compact.as_str())
+        );
         assert!(!compact.contains("[Runtime note]"), "compact: {compact}");
     }
 

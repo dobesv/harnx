@@ -188,7 +188,7 @@ overrides:
   assistant-stream: 0.3.60
 
 patchedDependencies:
-  '@assistant-ui/react-ag-ui@0.1.13': fb15c889a0edfcf99ab2e1f8db677e928d162c5af996d606ce0e923140293530
+  '@assistant-ui/react-ag-ui@0.1.13': f436efc11a60fff1fb832556ee2c4ee58e5b0c3f5074e97e83e071d90a1511ed
 
 importers:
 
@@ -202,7 +202,7 @@ importers:
         version: 0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@assistant-ui/react-ag-ui':
         specifier: 0.1.13
-        version: 0.1.13(patch_hash=fb15c889a0edfcf99ab2e1f8db677e928d162c5af996d606ce0e923140293530)(@assistant-ui/react@0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)
+        version: 0.1.13(patch_hash=f436efc11a60fff1fb832556ee2c4ee58e5b0c3f5074e97e83e071d90a1511ed)(@assistant-ui/react@0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)
       '@assistant-ui/react-markdown':
         specifier: 0.14.27
         version: 0.14.27(@assistant-ui/react@0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -2855,7 +2855,7 @@ snapshots:
       - ioredis
       - redis
 
-  '@assistant-ui/react-ag-ui@0.1.13(patch_hash=fb15c889a0edfcf99ab2e1f8db677e928d162c5af996d606ce0e923140293530)(@assistant-ui/react@0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)':
+  '@assistant-ui/react-ag-ui@0.1.13(patch_hash=f436efc11a60fff1fb832556ee2c4ee58e5b0c3f5074e97e83e071d90a1511ed)(@assistant-ui/react@0.15.40(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)(zod@4.6.7)':
     dependencies:
       '@ag-ui/client': 1.0.5(zod@4.6.7)
       '@assistant-ui/core': 0.3.41(@assistant-ui/store@0.3.26(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1))(@assistant-ui/tap@0.9.28(@types/react@19.3.4)(react@19.3.1))(@types/react@19.3.4)(react@19.3.1)

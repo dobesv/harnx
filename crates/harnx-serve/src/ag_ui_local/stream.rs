@@ -85,7 +85,7 @@ impl LocalOutput {
             return hydrate(read, &self.writer, self.run.features).await;
         }
         for event in std::mem::take(&mut subscription.snapshot).events_for(self.run.features) {
-            self.writer.event(event, false, false).await?;
+            self.writer.ag_ui_event(event, false, false).await?;
         }
         write_warnings(&self.writer, &subscription.history_warnings).await?;
         self.writer.end_unit().await

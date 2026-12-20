@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import type { ThreadMessage } from '@assistant-ui/react';
+import { useAgUiDisplayExtras } from '@assistant-ui/react-ag-ui';
 import { agUiMessageId } from './agUiMessageId';
+import type { HarnxDisplaySidecar } from './runtimeNoteDisplay';
 import { UsageContext } from './UsageContext';
 import {
   EMPTY_THREAD_TOOL_FOLD,
@@ -9,6 +11,7 @@ import {
   lookupCoalesceKey,
   type FoldMessage,
   type ThreadToolFold,
+  type ToolCoalesceKeys,
 } from './toolCoalescing';
 
 /** The current thread's tool-call fold, computed once per render of the thread. */
@@ -16,7 +19,19 @@ export const ToolFoldContext = createContext<ThreadToolFold>(EMPTY_THREAD_TOOL_F
 
 /** Fold the thread's tool calls with the session's coalesce keys. */
 export function useThreadToolFold(messages: readonly ThreadMessage[] | undefined): ThreadToolFold {
-  const coalesceKeys = useContext(UsageContext).coalesceKeys ?? EMPTY_TOOL_COALESCE_KEYS;
+  const displayExtras = useAgUiDisplayExtras<HarnxDisplaySidecar>();
+  const usageCoalesceKeys = useContext(UsageContext).coalesceKeys ?? EMPTY_TOOL_COALESCE_KEYS;
+  const coalesceKeys: ToolCoalesceKeys = useMemo(
+    () =>
+      displayExtras !== undefined
+        ? {
+            live: usageCoalesceKeys.live,
+            history: displayExtras.historyCoalesceKeys,
+            historyResultIds: displayExtras.historyCoalesceResultIds,
+          }
+        : usageCoalesceKeys,
+    [displayExtras, usageCoalesceKeys],
+  );
   return useMemo(() => {
     if (!messages?.length) return EMPTY_THREAD_TOOL_FOLD;
     // Nothing keyed means nothing folds; skip walking the thread, which

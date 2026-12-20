@@ -146,3 +146,37 @@ async fn json_serialization_survives_single_byte_utf8_escape_and_delimiter_split
     .unwrap();
     assert_eq!(actual, expected);
 }
+
+#[tokio::test]
+async fn runtime_notes_materialized_writer_emits_complete_unit_without_raw_carrier() {
+    use crate::transcript_snapshot::{HistorySnapshot, SnapshotFeatures};
+    let snapshot = HistorySnapshot::default();
+    let features = SnapshotFeatures::WITH_RUNTIME_NOTES;
+    let mut output = produce(
+        OutputBudget {
+            chunk_bytes: 7,
+            queue_slots: 1,
+        },
+        move |writer| async move {
+            for event in snapshot.events_for(features) {
+                writer.ag_ui_event(event, false, true).await?;
+            }
+            Ok(())
+        },
+    );
+    let mut bytes = Vec::new();
+    let mut units = 0;
+    while let Some(chunk) = output.next().await {
+        let chunk = chunk.unwrap();
+        units += usize::from(chunk.unit_end);
+        bytes.extend(chunk.bytes);
+    }
+    assert_eq!(units, 1);
+    let events = crate::transcript_snapshot::tests::runtime_units::decode_chunks(&bytes);
+    crate::transcript_snapshot::tests::runtime_units::assert_unit(
+        &events,
+        &HistorySnapshot::default(),
+        features,
+    );
+    assert!(!String::from_utf8(bytes).unwrap().contains("rawEvent"));
+}

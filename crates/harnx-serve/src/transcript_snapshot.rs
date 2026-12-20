@@ -1,6 +1,8 @@
 //! AG-UI projection of the shared default transcript view.
 
-use crate::history_projection::{project_message, HistoryReasoning, HistoryToolCoalesce};
+use crate::history_projection::{
+    project_message, HistoryReasoning, HistoryRuntimeNotes, HistoryToolCoalesce,
+};
 use ag_ui_core::{
     event::{BaseEvent, CustomEvent, Event},
     types::message::Message as AgUiMessage,
@@ -72,6 +74,7 @@ pub(crate) struct HistorySnapshot {
     pub messages: Vec<AgUiMessage>,
     pub reasoning: HistoryReasoning,
     pub tool_coalesce: HistoryToolCoalesce,
+    pub runtime_notes: HistoryRuntimeNotes,
     pub compaction: Option<SessionCompaction>,
 }
 
@@ -92,6 +95,7 @@ impl HistorySnapshot {
             snapshot.messages.extend(projected.rows);
             snapshot.reasoning.extend(projected.reasoning);
             snapshot.tool_coalesce.extend(projected.tool_coalesce);
+            snapshot.runtime_notes.extend(projected.runtime_note);
         }
         snapshot
     }
@@ -114,35 +118,24 @@ impl HistorySnapshot {
         self
     }
 
-    /// Keep rows and their side channels in one queued event. A broadcast lag
-    /// or remote sequence fence can drop an event; it must not separate the
-    /// snapshot from its companion frames. `SnapshotFeatures::expand_live_event`
-    /// consumes the internal `raw_event` before framing the snapshot for a
-    /// subscriber.
-    pub(crate) fn live_events(self) -> [Event; 2] {
+    /// Queue one replacement, including compaction. Admission may discard the
+    /// event, but cannot separate its prelude, rows or display companions.
+    pub(crate) fn live_events(self) -> [Event; 1] {
         let mut snapshot = crate::ag_ui_attach::messages_snapshot(self.messages);
         snapshot.base.raw_event = Some(json!({
             RAW_REASONING: self.reasoning,
             RAW_TOOL_COALESCE: self.tool_coalesce,
+            RAW_RUNTIME_NOTES: self.runtime_notes,
+            RAW_COMPACTION: self.compaction,
         }));
-        [
-            compaction_event(self.compaction.as_ref()),
-            Event::MessagesSnapshot(snapshot),
-        ]
+        [Event::MessagesSnapshot(snapshot)]
     }
 
     pub(crate) fn events_for(self, features: SnapshotFeatures) -> Vec<Event> {
-        let mut events = vec![
-            compaction_event(self.compaction.as_ref()),
-            crate::ag_ui_attach::snapshot_event(self.messages),
-        ];
-        if features.history_reasoning {
-            events.push(companion_event(HISTORY_REASONING, json!(self.reasoning)));
-        }
-        if features.tool_coalesce {
-            events.push(tool_coalesce_event(&self.tool_coalesce));
-        }
-        events
+        self.live_events()
+            .into_iter()
+            .flat_map(|event| features.expand_live_event(event))
+            .collect()
     }
 }
 
@@ -172,15 +165,21 @@ pub(crate) const HISTORY_REASONING: &str = "history_reasoning";
 pub(crate) const HISTORY_TOOL_COALESCE: &str = "history_tool_coalesce";
 const RAW_REASONING: &str = "reasoning";
 const RAW_TOOL_COALESCE: &str = "tool_coalesce";
+const RAW_RUNTIME_NOTES: &str = "runtime_notes";
+const RAW_COMPACTION: &str = "compaction";
+pub(crate) const HISTORY_RUNTIME_NOTES: &str = "history_runtime_notes";
+pub(crate) const HISTORY_SNAPSHOT_START: &str = "history_snapshot_start";
+// Internal encoding carrier, never serialized as AG-UI rawEvent.
+pub(crate) const RAW_SNAPSHOT_UNIT: &str = "harnx_snapshot_unit";
 
 /// `x-harnx-snapshot-features` opts an SSE request into companion CUSTOM
-/// events immediately after each MESSAGES_SNAPSHOT, in this order:
-/// `history-reasoning` adds `history_reasoning`, `tool-coalesce` adds
-/// `history_tool_coalesce`.
+/// events. `runtime-notes` keeps the entire replacement in one guarded
+/// encoding unit; legacy feature combinations keep their original wire order.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SnapshotFeatures {
     pub(crate) history_reasoning: bool,
     pub(crate) tool_coalesce: bool,
+    pub(crate) runtime_notes: bool,
 }
 
 impl SnapshotFeatures {
@@ -188,16 +187,26 @@ impl SnapshotFeatures {
     pub(crate) const WITH_HISTORY_REASONING: Self = Self {
         history_reasoning: true,
         tool_coalesce: false,
+        runtime_notes: false,
     };
     #[cfg(test)]
     pub(crate) const WITH_TOOL_COALESCE: Self = Self {
         history_reasoning: false,
         tool_coalesce: true,
+        runtime_notes: false,
     };
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         history_reasoning: true,
         tool_coalesce: true,
+        runtime_notes: false,
+    };
+
+    #[cfg(test)]
+    pub(crate) const WITH_RUNTIME_NOTES: Self = Self {
+        history_reasoning: true,
+        tool_coalesce: true,
+        runtime_notes: true,
     };
 
     pub(crate) fn from_headers(headers: &http::HeaderMap) -> Self {
@@ -211,26 +220,72 @@ impl SnapshotFeatures {
         Self {
             history_reasoning: tokens.contains(&"history-reasoning"),
             tool_coalesce: tokens.contains(&"tool-coalesce"),
+            runtime_notes: tokens.contains(&"runtime-notes"),
         }
     }
 
     /// Whether any companion frame follows a snapshot.
     pub(crate) fn has_companions(self) -> bool {
-        self.history_reasoning || self.tool_coalesce
+        self.history_reasoning || self.tool_coalesce || self.runtime_notes
     }
 
-    pub(crate) fn expand_live_event(self, mut event: Event) -> impl Iterator<Item = Event> {
-        let mut raw = match &mut event {
+    pub(crate) fn start_event(self) -> Event {
+        let mut companions = vec!["session_compaction"];
+        if self.history_reasoning {
+            companions.push(HISTORY_REASONING);
+        }
+        if self.tool_coalesce {
+            companions.push(HISTORY_TOOL_COALESCE);
+        }
+        companions.push(HISTORY_RUNTIME_NOTES);
+        companion_event(HISTORY_SNAPSHOT_START, json!({ "companions": companions }))
+    }
+
+    pub(crate) fn expand_live_event(self, mut event: Event) -> std::vec::IntoIter<Event> {
+        let raw = match &mut event {
             Event::MessagesSnapshot(snapshot) => snapshot.base.raw_event.take(),
-            _ => None,
+            _ => return vec![event].into_iter(),
         };
-        let mut companion = |enabled: bool, field: &str, name: &str| {
-            let value = raw.as_mut()?.get_mut(field).map(Value::take);
-            enabled.then(|| companion_event(name, value.unwrap_or_else(|| json!({}))))
-        };
-        let reasoning = companion(self.history_reasoning, RAW_REASONING, HISTORY_REASONING);
-        let tool_coalesce = companion(self.tool_coalesce, RAW_TOOL_COALESCE, HISTORY_TOOL_COALESCE);
-        std::iter::once(event).chain(reasoning).chain(tool_coalesce)
+        if raw.is_none() && !self.runtime_notes {
+            return vec![event].into_iter();
+        }
+        let value = |field: &str| raw.as_ref().and_then(|raw| raw.get(field)).cloned();
+        let mut companions = Vec::new();
+        // Unadorned snapshots still form complete explicit units, including null.
+        if self.runtime_notes || value(RAW_COMPACTION).is_some() {
+            companions.push(companion_event(
+                "session_compaction",
+                json!({ "compaction": value(RAW_COMPACTION).unwrap_or(Value::Null) }),
+            ));
+        }
+        for (enabled, field, name) in [
+            (self.history_reasoning, RAW_REASONING, HISTORY_REASONING),
+            (self.tool_coalesce, RAW_TOOL_COALESCE, HISTORY_TOOL_COALESCE),
+            (self.runtime_notes, RAW_RUNTIME_NOTES, HISTORY_RUNTIME_NOTES),
+        ] {
+            if enabled {
+                companions.push(companion_event(
+                    name,
+                    value(field).unwrap_or_else(|| json!({})),
+                ));
+            }
+        }
+        if self.runtime_notes {
+            // The guard must close lifecycles BEFORE the start. Keep this as a
+            // single event until encoding, also giving admission one decision.
+            if let Event::MessagesSnapshot(snapshot) = &mut event {
+                snapshot.base.raw_event = Some(json!({ RAW_SNAPSHOT_UNIT: companions }));
+            }
+            vec![event].into_iter()
+        } else {
+            let mut events = Vec::new();
+            if companions.first().is_some_and(|event| matches!(event, Event::Custom(custom) if custom.name == "session_compaction")) {
+                events.push(companions.remove(0));
+            }
+            events.push(event);
+            events.extend(companions);
+            events.into_iter()
+        }
     }
 }
 
@@ -247,6 +302,10 @@ pub(crate) fn compaction_event(compaction: Option<&SessionCompaction>) -> Event 
 
 pub(crate) fn tool_coalesce_event(tool_coalesce: &HistoryToolCoalesce) -> Event {
     companion_event(HISTORY_TOOL_COALESCE, json!(tool_coalesce))
+}
+
+pub(crate) fn runtime_notes_event(runtime_notes: &HistoryRuntimeNotes) -> Event {
+    companion_event(HISTORY_RUNTIME_NOTES, json!(runtime_notes))
 }
 
 fn companion_event(name: &str, value: Value) -> Event {

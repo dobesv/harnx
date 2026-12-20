@@ -1,7 +1,252 @@
+diff --git a/dist/hooks.d.ts b/dist/hooks.d.ts
+index 806f3d6193ed568f619f228d1081e4878842c297..d0493b5f8e584ab2f4cd812885b8ad0cd5c31ee9 100644
+--- a/dist/hooks.d.ts
++++ b/dist/hooks.d.ts
+@@ -32,4 +32,5 @@ export declare const useAgUiSubmitInterruptResponses: () => (responses: readonly
+ export declare const useAgUiSteerAway: () => (message: CreateAppendMessage, responses?: readonly AgUiResumeEntry[]) => Promise<void>;
+ export declare const useAgUiState: <TState = ReadonlyJSONValue>() => TState | undefined;
+ export declare const useAgUiSetState: <TState = ReadonlyJSONValue>() => (next: TState | ((prev: TState | undefined) => TState)) => void;
++export declare const useAgUiDisplayExtras: <T = unknown>() => T | undefined;
+ //# sourceMappingURL=hooks.d.ts.map
+\ No newline at end of file
+diff --git a/dist/hooks.js b/dist/hooks.js
+index b0cbc32a12bcd1a394f16186aca8a3620cf9fdf1..54bec0b0fd0702b5943960fa6dccbea245d9f0f3 100644
+--- a/dist/hooks.js
++++ b/dist/hooks.js
+@@ -2,7 +2,7 @@
+ import { agUiExtras } from "./agUiExtras.js";
+ import { c } from "@assistant-ui/tap/react-shim/compiler-runtime";
+ import "@assistant-ui/tap/react-shim";
+-import { useAui } from "@assistant-ui/store";
++import { useAui, useAuiState } from "@assistant-ui/store";
+ // src/hooks.ts
+ const EMPTY_INTERRUPTS = [];
+ /**
+@@ -76,6 +76,10 @@ const useAgUiSetState = () => {
+ 	} else t0 = $[1];
+ 	return t0;
+ };
+-export { useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSetState, useAgUiState, useAgUiSteerAway, useAgUiSubmitInterruptResponses };
++const useAgUiDisplayExtras = () => useAuiState((s) => {
++	const extras = s.optional.thread?.extras;
++	return agUiExtras.is(extras) ? extras.displayExtras : void 0;
++});
++export { useAgUiDisplayExtras, useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSetState, useAgUiState, useAgUiSteerAway, useAgUiSubmitInterruptResponses };
+ 
+ //# sourceMappingURL=hooks.js.map
+\ No newline at end of file
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 0532d34596ef0766b769810b10baf569c7066cbd..347cfb6816f086fc9b2939fe720d84b57e622f32 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -1,7 +1,8 @@
+ export { useAgUiRuntime } from "./useAgUiRuntime.js";
+ export type { AgUiAssistantRuntime } from "./useAgUiRuntime.js";
+-export { useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSubmitInterruptResponses, useAgUiSteerAway, useAgUiState, useAgUiSetState, } from "./hooks.js";
++export { useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSubmitInterruptResponses, useAgUiSteerAway, useAgUiState, useAgUiSetState, useAgUiDisplayExtras, } from "./hooks.js";
++export { registerAgUiSnapshotExtras, unregisterAgUiSnapshotExtras, markAgUiRunObserveOnly, markAgUiSnapshotAborted, isAgUiSnapshotAborted, } from "./runtime/snapshotExtras.js";
++export type { AgUiSnapshotExtrasEntry } from "./runtime/snapshotExtras.js";
+ export { fromAgUiMessages, toAgUiMessages, } from "./runtime/adapter/conversions.js";
+ export type { AgUiMessage, FromAgUiMessagesOptions, } from "./runtime/adapter/conversions.js";
+ export type { AgUiInterrupt, AgUiInterruptReason, AgUiResumeEntry, AgUiResumeTranscript, AgUiRunFinishedOutcome, UseAgUiRuntimeOptions, UseAgUiRuntimeAdapters, UseAgUiThreadListAdapter, } from "./runtime/types.js";
+-//# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/index.js b/dist/index.js
+index d0d371c2b54eae27ba7c337ce12bd3c12aa0045d..1d6727665b04be97cc2653e52c08e564c384d7ad 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,4 +1,4 @@
+-import { useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSetState, useAgUiState, useAgUiSteerAway, useAgUiSubmitInterruptResponses } from "./hooks.js";
+-import { fromAgUiMessages, toAgUiMessages } from "./runtime/adapter/conversions.js";
+-import { useAgUiRuntime } from "./useAgUiRuntime.js";
+-export { fromAgUiMessages, toAgUiMessages, useAgUiInterrupts, useAgUiRuntime, useAgUiSendA2uiAction, useAgUiSetState, useAgUiState, useAgUiSteerAway, useAgUiSubmitInterruptResponses };
++export { useAgUiRuntime } from "./useAgUiRuntime.js";
++export { useAgUiInterrupts, useAgUiSendA2uiAction, useAgUiSubmitInterruptResponses, useAgUiSteerAway, useAgUiState, useAgUiSetState, useAgUiDisplayExtras, } from "./hooks.js";
++export { registerAgUiSnapshotExtras, unregisterAgUiSnapshotExtras, markAgUiRunObserveOnly, markAgUiSnapshotAborted, isAgUiSnapshotAborted, } from "./runtime/snapshotExtras.js";
++export { fromAgUiMessages, toAgUiMessages, } from "./runtime/adapter/conversions.js";
+diff --git a/dist/runtime/AgUiThreadController.d.ts b/dist/runtime/AgUiThreadController.d.ts
+index 89c1ae9ca683213fb4ec45798ad1e573fb6e9280..ab152688621bb5449c139ca14b893ea9ea490b6e 100644
+--- a/dist/runtime/AgUiThreadController.d.ts
++++ b/dist/runtime/AgUiThreadController.d.ts
+@@ -38,6 +38,9 @@ export declare class AgUiThreadController {
+     private readonly listeners;
+     private pendingUpdateNotification;
+     private snapshot;
++    private displayExtras;
++    private activeSnapshotTransaction;
++    private observeOnlyRun;
+     private readonly isThreadSwitching;
+     private readonly reportedErrors;
+     private readonly optimisticIds;
+@@ -73,6 +76,7 @@ export declare class AgUiThreadController {
+         isRunning: boolean;
+         messageRepository: ExportedMessageRepository;
+         state: ReadonlyJSONValue | undefined;
++        displayExtras: unknown;
+     };
+     private dispatch;
+     private publishUpdate;
+@@ -225,4 +229,3 @@ export declare class AgUiThreadController {
+     private appendHistoryItem;
+ }
+ export {};
+-//# sourceMappingURL=AgUiThreadController.d.ts.map
+\ No newline at end of file
 diff --git a/dist/runtime/AgUiThreadController.js b/dist/runtime/AgUiThreadController.js
+index 135b505a5dd07c91968bb7dba95f29049109f050..22e0807ab480670c81fc97ceebe8306468079566 100644
 --- a/dist/runtime/AgUiThreadController.js
 +++ b/dist/runtime/AgUiThreadController.js
-@@ -1193,7 +1193,7 @@
+@@ -1,15 +1,16 @@
+ "use client";
++import { fromThreadMessageLike, generateId, isMcpAppUri } from "@assistant-ui/core";
++import { appendToolInteraction, createHistoryWriteChain, createMessageRepositorySession, invokeUserCallback, iterateToolCallParts, mapToolCallPartsDeep } from "@assistant-ui/core/internal";
++import jsonpatch from "fast-json-patch";
+ import { createAgUiThreadState, reduceAgUiThreadState } from "./agUiThreadState.js";
+ import { readMcpAppResourceUri, toolContentText } from "./mcp-tool-result.js";
+ import { AG_UI_METADATA_NAMESPACE } from "./types.js";
+-import { buildToolApprovalResume, preserveToolApprovalDecision, projectAgUiToolApprovals, withSettledToolApprovals, withToolApprovalDecision } from "./adapter/tool-approval.js";
+-import { agUiWireMessageId, fromAgUiSnapshotMessages, toAgUiMessages, toAgUiTools, withAgUiPartMessageMetadata } from "./adapter/conversions.js";
++import { consumeAgUiSnapshotExtras, isAgUiSnapshotAborted, registerAgUiObserveOnlyControl, unregisterAgUiObserveOnlyControl } from "./snapshotExtras.js";
+ import { RunAggregator, isPlainObject, tryParseJSON } from "./adapter/run-aggregator.js";
++import { agUiWireMessageId, fromAgUiSnapshotMessages, toAgUiMessages, toAgUiTools, withAgUiPartMessageMetadata } from "./adapter/conversions.js";
+ import { createAgUiSubscriber } from "./adapter/subscriber.js";
+ import { createReplayContentMerger, groupReplayToolContent, indexReplayToolOwners, preserveToolResult } from "./adapter/replay-content.js";
+-import { fromThreadMessageLike, generateId, isMcpAppUri } from "@assistant-ui/core";
+-import { appendToolInteraction, createHistoryWriteChain, createMessageRepositorySession, invokeUserCallback, iterateToolCallParts, mapToolCallPartsDeep } from "@assistant-ui/core/internal";
+-import jsonpatch from "fast-json-patch";
++import { buildToolApprovalResume, preserveToolApprovalDecision, projectAgUiToolApprovals, withSettledToolApprovals, withToolApprovalDecision } from "./adapter/tool-approval.js";
+ // src/runtime/AgUiThreadController.ts
+ const agentInitialStates = /* @__PURE__ */ new WeakMap();
+ const getAgentInitialState = (agent) => {
+@@ -133,6 +134,41 @@ const settleNestedContent = (content, status, runSubagentIds) => mapToolCallPart
+ const invokeRuntimeCallback = (name, callback, ...args) => {
+ 	invokeUserCallback("react-ag-ui", name, callback, ...args);
+ };
++const stripNullHarnxDisplay = (custom, stripAll = false) => {
++	if (!custom) return custom;
++	const shouldClearTop = "__harnx_display" in custom && (stripAll || custom.__harnx_display === null);
++	let next = custom;
++	let changed = false;
++	if (shouldClearTop) {
++		const { __harnx_display: _cleared, ...rest } = custom;
++		next = rest;
++		changed = true;
++	}
++	const ns = next[AG_UI_METADATA_NAMESPACE];
++	if (isPlainObject(ns) && isPlainObject(ns.messageMetadata)) {
++		const msgMeta = ns.messageMetadata;
++		if (shouldClearTop && "__harnx_display" in msgMeta || "__harnx_display" in msgMeta && (stripAll || msgMeta.__harnx_display === null)) {
++			const { __harnx_display: _clearedNested, ...restMsgMeta } = msgMeta;
++			const nextNs = {
++				...ns,
++				messageMetadata: restMsgMeta
++			};
++			next = {
++				...next,
++				[AG_UI_METADATA_NAMESPACE]: nextNs
++			};
++			changed = true;
++		}
++	}
++	return changed ? next : custom;
++};
++const stripReasoningFromAssistantMessage = (message, liveReasoningParts) => {
++	if (!message.content.some((part) => part.type === "reasoning" && !(liveReasoningParts?.has(part) ?? false))) return message;
++	return {
++		...message,
++		content: message.content.filter((part) => part.type !== "reasoning" || (liveReasoningParts?.has(part) ?? false))
++	};
++};
+ const mergeAgUiNamespace = (current, incoming) => {
+ 	const merged = {
+ 		...current,
+@@ -160,6 +196,9 @@ var AgUiThreadController = class {
+ 	listeners = /* @__PURE__ */ new Set();
+ 	pendingUpdateNotification;
+ 	snapshot;
++	displayExtras = void 0;
++	activeSnapshotTransaction = null;
++	observeOnlyRun = false;
+ 	isThreadSwitching;
+ 	reportedErrors = /* @__PURE__ */ new WeakSet();
+ 	optimisticIds = /* @__PURE__ */ new Set();
+@@ -232,12 +271,17 @@ var AgUiThreadController = class {
+ 		isLoading: this.state.isLoading,
+ 		isRunning: this.state.isRunning,
+ 		messageRepository: this.session.export(),
+-		state: this.state.stateSnapshot
++		state: this.state.stateSnapshot,
++		displayExtras: this.displayExtras
+ 	};
+ 	dispatch(action) {
+ 		this.state = reduceAgUiThreadState(this.state, action);
+ 	}
+ 	publishUpdate(deferNotification = false) {
++		if (this.activeSnapshotTransaction) {
++			this.activeSnapshotTransaction.dirty = true;
++			return;
++		}
+ 		this.snapshot = void 0;
+ 		if (deferNotification) {
+ 			if (this.pendingUpdateNotification !== void 0) return;
+@@ -329,6 +373,7 @@ var AgUiThreadController = class {
+ 			this.historyMessageIds.clear();
+ 			this.wireMessageIds.clear();
+ 			this.unappendedHistoryIds.clear();
++			this.displayExtras = void 0;
+ 			for (const { message } of repo.messages) {
+ 				this.persistedHistoryIds.add(message.id);
+ 				this.historyMessageIds.set(agUiWireMessageId(message), message.id);
+@@ -945,6 +990,7 @@ var AgUiThreadController = class {
+ 	}
+ 	maybeResumeAfterToolResults(messageId, accountedResultIds) {
+ 		if (!this.maybeCompleteAfterToolResults(messageId)) return;
++		if (this.observeOnlyRun) return;
+ 		if (accountedResultIds) {
+ 			const message = this.session.tryGetMessage(messageId)?.message;
+ 			if (message?.role !== "assistant" || !Array.from(iterateToolCallParts(message.content)).some((part) => isResolvedToolCall(part) && !accountedResultIds.has(part.toolCallId))) return;
+@@ -965,6 +1011,10 @@ var AgUiThreadController = class {
+ 		if (this.getPendingToolCalls()) return;
+ 		const headId = turn.at(-1)?.id;
+ 		if (headId === void 0) return;
++		if (this.activeSnapshotTransaction) {
++			this.activeSnapshotTransaction.stagedResumeHeadIds.push(headId);
++			return;
++		}
+ 		this.startResumeRun(headId);
+ 	}
+ 	maybeCompleteAfterToolResults(messageId) {
+@@ -1111,6 +1161,9 @@ var AgUiThreadController = class {
+ 		this.wireMessageIds.clear();
+ 		this.unappendedHistoryIds = /* @__PURE__ */ new Set();
+ 		this.historyWrites = createHistoryWriteChain();
++		this.displayExtras = void 0;
++		this.activeSnapshotTransaction = null;
++		this.observeOnlyRun = false;
+ 		if (controller) {
+ 			this.abortController = null;
+ 			this.activeRunAgent = null;
+@@ -1176,6 +1229,10 @@ var AgUiThreadController = class {
+ 			replayMessageIds.push(message.id);
+ 		}
+ 		const accountedResultIds = new Set(historicalMessages.flatMap((message) => message.role === "assistant" ? Array.from(iterateToolCallParts(message.content)).filter(isResolvedToolCall).map((part) => part.toolCallId) : []));
++		let runStreamReasoningParts = /* @__PURE__ */ new WeakSet();
++		const onCopyReplayPart = (source, copy) => {
++			if (runStreamReasoningParts.has(source)) runStreamReasoningParts.add(copy);
++		};
+ 		const candidateContexts = /* @__PURE__ */ new Map();
+ 		for (const message of selectedMessages) {
+ 			if (message.role !== "assistant" || !replayMessageIds.includes(message.id)) continue;
+@@ -1183,7 +1240,7 @@ var AgUiThreadController = class {
+ 				originalContent: message.content,
+ 				accountedResultIds,
+ 				admittedToolCallIds: actionableToolCallIds(message),
+-				merge: createReplayContentMerger()
++				merge: createReplayContentMerger(void 0, onCopyReplayPart)
+ 			});
+ 		}
+ 		let replayContexts = /* @__PURE__ */ new Map();
+@@ -1193,7 +1250,7 @@ var AgUiThreadController = class {
  		const joinStrategy = this.joinStrategy;
  		const hasRunUserBoundary = parent?.message.role === "user" && !resume;
  		let pendingError = null;
@@ -10,7 +255,16 @@ diff --git a/dist/runtime/AgUiThreadController.js b/dist/runtime/AgUiThreadContr
  		let assistantMessageId;
  		let assistantWireMessageId;
  		let snapshotAssistantId;
-@@ -1291,11 +1291,13 @@
+@@ -1211,6 +1268,8 @@ var AgUiThreadController = class {
+ 		const snapshotResultIds = /* @__PURE__ */ new Set();
+ 		let announcingMove = false;
+ 		const retainedSnapshots = /* @__PURE__ */ new Map();
++		let observeOnly = false;
++		let lastSnapshotCheckpointed = false;
+ 		const ensureAssistant = (allowRecreate = false) => {
+ 			const cached = assistantMessageId;
+ 			if (cached !== void 0 && this.session.tryGetMessage(cached)) return cached;
+@@ -1291,11 +1350,13 @@ var AgUiThreadController = class {
  				content: this.preserveToolResults(previous.content, snapshot.content, replay.originalContent)
  			} : snapshot;
  		};
@@ -24,7 +278,138 @@ diff --git a/dist/runtime/AgUiThreadController.js b/dist/runtime/AgUiThreadContr
  			if (!replayEnded && assistantMessageId === void 0) {
  				if (!update.status || update.status.type === "running") return;
  				replayEnded = true;
-@@ -1626,6 +1628,11 @@
+@@ -1362,7 +1423,7 @@ var AgUiThreadController = class {
+ 			}
+ 			const resolved = this.updateAssistantMessage(messageId, primaryUpdate, replayContexts.get(messageId), restrictedPendingToolCallIds, deferUpdateNotifications);
+ 			if (messageId === frameMessageId && resolved !== assistantMessageId) assistantMessageId = resolved;
+-			for (const messageId of pendingMessages) this.maybeResumeAfterToolResults(messageId, replayMessageIds.includes(messageId) ? accountedResultIds : void 0);
++			if (!observeOnly) for (const messageId of pendingMessages) this.maybeResumeAfterToolResults(messageId, replayMessageIds.includes(messageId) ? accountedResultIds : void 0);
+ 		};
+ 		const adoptServerMessageId = (serverId, startNewMessage, openToolCallIds = []) => {
+ 			const existing = this.findMessageByWireId(serverId);
+@@ -1465,6 +1526,9 @@ var AgUiThreadController = class {
+ 			resolveMessageId: (wireId) => (assistantWireMessageId === wireId ? assistantMessageId : void 0) ?? this.findMessageByWireId(wireId)?.message.id ?? wireId,
+ 			joinStrategy,
+ 			logger: this.logger,
++			onMaterializeReasoningPart: (part) => {
++				runStreamReasoningParts.add(part);
++			},
+ 			emit: (update) => {
+ 				const currentSnapshotAssistant = assistantMessageId === void 0 ? void 0 : this.session.tryGetMessage(assistantMessageId)?.message;
+ 				const listedSnapshotToolCallIds = currentSnapshotAssistant?.role === "assistant" ? listedPendingToolCallIds(currentSnapshotAssistant) : void 0;
+@@ -1523,7 +1587,7 @@ var AgUiThreadController = class {
+ 				});
+ 				for (const ownerId of frameOwnerIds) {
+ 					const replay = replayContexts.get(ownerId);
+-					if (replay) replay.merge = createReplayContentMerger();
++					if (replay) replay.merge = createReplayContentMerger(void 0, onCopyReplayPart);
+ 				}
+ 				frameOwnerIds.clear();
+ 				adoptServerMessageId(serverId, true, frameOpenIds);
+@@ -1577,6 +1641,8 @@ var AgUiThreadController = class {
+ 		});
+ 		const dispatch = (event) => {
+ 			if (this.abortController !== abortController || this.drainingRun?.ignoreEvents) return;
++			if (event.type === "MESSAGES_SNAPSHOT" && isAgUiSnapshotAborted(event.messages)) return;
++			if (observeOnly && (event.type === "RUN_ERROR" || event.type === "RUN_CANCELLED")) return;
+ 			if (event.type === "SUBAGENT_STARTED") runSubagentIds.add(event.subagentRunId);
+ 			if (event.type === "RUN_FINISHED") {
+ 				runFinished = true;
+@@ -1586,7 +1652,7 @@ var AgUiThreadController = class {
+ 					waiter: null,
+ 					ignoreEvents: false
+ 				};
+-				if (event.outcome?.type === "interrupt") replayInterruptMessageId = assistantMessageId ?? replayTail;
++				if (!observeOnly && event.outcome?.type === "interrupt") replayInterruptMessageId = assistantMessageId ?? replayTail;
+ 				const ids = event.outcome?.type === "success" ? event.outcome.pendingToolCallIds : void 0;
+ 				restrictedPendingToolCallIds = ids === void 0 ? void 0 : new Set(ids);
+ 			}
+@@ -1594,6 +1660,63 @@ var AgUiThreadController = class {
+ 				if (!assistantCollided && candidateContexts.size) accountedResultIds.add(event.toolCallId);
+ 				for (const openToolCallIds of heldMessages.values()) openToolCallIds.delete(event.toolCallId);
+ 			}
++			const snapshotExtras = event.type === "MESSAGES_SNAPSHOT" ? consumeAgUiSnapshotExtras(event.messages) : void 0;
++			const authoritativeReasoning = snapshotExtras?.hasReasoningCompanion === true;
++			const snapshotCheckpointState = event.type === "MESSAGES_SNAPSHOT" ? {
++				prevPinnedSnapshot: this.getSnapshot(),
++				prevSessionExport: this.session.export(),
++				prevState: this.state,
++				prevDisplayExtras: this.displayExtras,
++				prevOptimisticIds: new Set(this.optimisticIds),
++				prevSnapshotHeadMovedAssistantIds: new Set(this.snapshotHeadMovedAssistantIds),
++				prevAssistantHistoryParents: new Map(this.assistantHistoryParents),
++				prevSubagentParentToolCallIds: new Map(this.subagentParentToolCallIds),
++				prevInterruptNamedToolCallIds: new Set(this.interruptNamedToolCallIds),
++				prevSnapshotHistoryIds: new Set(this.snapshotHistoryIds),
++				prevPersistedHistoryIds: new Set(this.persistedHistoryIds),
++				prevHistoryMessageIds: new Map(this.historyMessageIds),
++				prevWireMessageIds: new Map(this.wireMessageIds),
++				prevUnappendedHistoryIds: new Set(this.unappendedHistoryIds),
++				prevAggregatorState: aggregator.captureSnapshotState(),
++				prevSnapshotResultIds: new Set(snapshotResultIds),
++				prevHeldMessages: new Map(Array.from(heldMessages, ([k, v]) => [k, new Set(v)])),
++				prevImportedRunAssistants: new Set(importedRunAssistants),
++				prevReplayContextsSameAsCandidate: replayContexts === candidateContexts,
++				prevReplayContexts: new Map(Array.from(replayContexts, ([k, v]) => [k, {
++					...v,
++					admittedToolCallIds: new Set(v.admittedToolCallIds),
++					merge: v.merge.clone()
++				}])),
++				prevCandidateContexts: new Map(Array.from(candidateContexts, ([k, v]) => [k, {
++					...v,
++					admittedToolCallIds: new Set(v.admittedToolCallIds),
++					merge: v.merge.clone()
++				}])),
++				prevAccountedResultIds: new Set(accountedResultIds),
++				prevFrameOwnerIds: new Set(frameOwnerIds),
++				prevAssistantMessageId: assistantMessageId,
++				prevSnapshotCheckpoint: snapshotCheckpoint,
++				prevAssistantParentId: assistantParentId,
++				prevAssistantCollided: assistantCollided,
++				prevAssistantWireMessageId: assistantWireMessageId,
++				prevLatestSnapshot: latestSnapshot,
++				prevSnapshotToolCallIds: new Set(snapshotToolCallIds),
++				prevSnapshotAssistantId: snapshotAssistantId,
++				prevRetainedSnapshots: new Map(retainedSnapshots),
++				prevRunStreamReasoningParts: runStreamReasoningParts,
++				prevLastSnapshotCheckpointed: lastSnapshotCheckpointed
++			} : void 0;
++			if (event.type === "MESSAGES_SNAPSHOT") {
++				lastSnapshotCheckpointed = false;
++				this.activeSnapshotTransaction = {
++					strict: snapshotExtras !== void 0,
++					dirty: false,
++					hasNextDisplayExtras: snapshotExtras?.displayExtras !== void 0,
++					nextDisplayExtras: snapshotExtras?.displayExtras,
++					stagedHistoryPersists: [],
++					stagedResumeHeadIds: []
++				};
++			}
+ 			if (event.type === "MESSAGES_SNAPSHOT") for (const record of event.messages) {
+ 				if (record?.role !== "tool" || typeof record.toolCallId !== "string") continue;
+ 				snapshotResultIds.add(record.toolCallId);
+@@ -1604,9 +1727,13 @@ var AgUiThreadController = class {
+ 			const beforeSnapshot = event.type === "MESSAGES_SNAPSHOT" ? this.session.getMessages() : [];
+ 			const previousDeferredNotifications = deferUpdateNotifications;
+ 			deferUpdateNotifications = event.type === "TEXT_MESSAGE_CONTENT" || event.type === "REASONING_MESSAGE_CONTENT" || event.type === "TOOL_CALL_ARGS" || event.type === "ACTIVITY_DELTA" || event.type === "STATE_DELTA";
++			let txPublished = false;
+ 			try {
+-				const nextAssistantMessageId = this.handleEvent(aggregator, event, assistantMessageId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, candidateContexts.size ? reconcileReplaySnapshot : void 0);
++				const nextAssistantMessageId = this.handleEvent(aggregator, event, assistantMessageId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, candidateContexts.size ? reconcileReplaySnapshot : void 0, authoritativeReasoning, runStreamReasoningParts, () => {
++					lastSnapshotCheckpointed = true;
++				});
+ 				if (event.type === "MESSAGES_SNAPSHOT") {
++					if (nextAssistantMessageId === void 0 && lastSnapshotCheckpointed) runStreamReasoningParts = /* @__PURE__ */ new WeakSet();
+ 					const previousIds = new Set(beforeSnapshot.map(({ id }) => id));
+ 					for (const message of this.session.getMessages()) {
+ 						if (message.role !== "assistant" || runStartMessageIds.has(message.id)) continue;
+@@ -1621,11 +1748,16 @@ var AgUiThreadController = class {
+ 						const context = replayContexts.get(message.id);
+ 						const current = this.session.tryGetMessage(message.id)?.message;
+ 						if (context && current?.content !== message.content) {
+-							context.merge = createReplayContentMerger();
++							context.merge = createReplayContentMerger(void 0, onCopyReplayPart);
+ 							frameOwnerIds.delete(message.id);
  						}
  					}
  					assistantMessageId = nextAssistantMessageId;
@@ -36,55 +421,670 @@ diff --git a/dist/runtime/AgUiThreadController.js b/dist/runtime/AgUiThreadContr
  					const activeMessage = assistantMessageId === void 0 ? void 0 : this.session.tryGetMessage(assistantMessageId)?.message;
  					assistantWireMessageId = activeMessage && agUiWireMessageId(activeMessage) !== activeMessage.id ? agUiWireMessageId(activeMessage) : void 0;
  					const imported = assistantMessageId ? this.session.tryGetMessage(assistantMessageId)?.message : void 0;
-@@ -2242,6 +2249,10 @@
+@@ -1645,12 +1777,35 @@ var AgUiThreadController = class {
+ 							toolCallIds: snapshotRecordToolCallIds(record)
+ 						});
+ 					}
++					if (authoritativeReasoning) {
++						const activeLiveReasoningParts = lastSnapshotCheckpointed ? void 0 : runStreamReasoningParts;
++						for (const [id, entry] of retainedSnapshots) {
++							const wireId = agUiWireMessageId(entry.message);
++							if (!event.messages.some((record) => record?.role === "assistant" && record.id === wireId)) retainedSnapshots.set(id, {
++								...entry,
++								message: stripReasoningFromAssistantMessage(entry.message, activeLiveReasoningParts)
++							});
++						}
++					}
+ 					announcingMove = true;
+ 					try {
+ 						aggregator.announceRetained();
+ 					} finally {
+ 						announcingMove = false;
+ 					}
++					const tx = this.activeSnapshotTransaction;
++					if (tx) {
++						if (tx.hasNextDisplayExtras) this.displayExtras = tx.nextDisplayExtras;
++						else this.displayExtras = void 0;
++						this.activeSnapshotTransaction = null;
++						const staged = tx.stagedHistoryPersists;
++						const stagedResumes = tx.stagedResumeHeadIds;
++						txPublished = true;
++						this.publishUpdate();
++						for (const item of staged) if (item.kind === "settled") this.persistSettledAssistant(item.messageId);
++						else this.persistAssistantHistory(item.messageId);
++						for (const headId of stagedResumes) if (!this.observeOnlyRun && !this.abortController && !this.getPendingToolCalls() && !this.getPendingInterrupts()) this.startResumeRun(headId);
++					}
+ 				}
+ 				if (event.type === "RUN_ERROR") settleRunSubagents({
+ 					type: "incomplete",
+@@ -1663,7 +1818,76 @@ var AgUiThreadController = class {
+ 				});
+ 				if (settlingRun) persistRunAssistants(false);
+ 				if (event.type === "RUN_FINISHED" && this.abortController === abortController && !this.drainingRun?.waiter && this.state.pendingResume?.owner !== abortController && this.state.pendingA2uiResumeOwner !== abortController) this.setRunning(false);
++			} catch (error) {
++				if (snapshotCheckpointState) {
++					this.activeSnapshotTransaction = null;
++					this.state = snapshotCheckpointState.prevState;
++					this.displayExtras = snapshotCheckpointState.prevDisplayExtras;
++					this.optimisticIds.clear();
++					for (const id of snapshotCheckpointState.prevOptimisticIds) this.optimisticIds.add(id);
++					if (snapshotCheckpointState.prevSessionExport.messages.length === 0) this.session.clear();
++					else this.session.applyExternalMessageRepository(snapshotCheckpointState.prevSessionExport);
++					this.snapshot = snapshotCheckpointState.prevPinnedSnapshot;
++					try {
++						(this.activeRunAgent ?? this.agent).messages = toAgUiMessages(this.session.getMessages());
++					} catch {}
++					this.snapshotHeadMovedAssistantIds.clear();
++					for (const id of snapshotCheckpointState.prevSnapshotHeadMovedAssistantIds) this.snapshotHeadMovedAssistantIds.add(id);
++					this.assistantHistoryParents.clear();
++					for (const [k, v] of snapshotCheckpointState.prevAssistantHistoryParents) this.assistantHistoryParents.set(k, v);
++					this.subagentParentToolCallIds.clear();
++					for (const [k, v] of snapshotCheckpointState.prevSubagentParentToolCallIds) this.subagentParentToolCallIds.set(k, v);
++					this.interruptNamedToolCallIds.clear();
++					for (const id of snapshotCheckpointState.prevInterruptNamedToolCallIds) this.interruptNamedToolCallIds.add(id);
++					this.snapshotHistoryIds.clear();
++					for (const id of snapshotCheckpointState.prevSnapshotHistoryIds) this.snapshotHistoryIds.add(id);
++					this.persistedHistoryIds.clear();
++					for (const id of snapshotCheckpointState.prevPersistedHistoryIds) this.persistedHistoryIds.add(id);
++					this.historyMessageIds.clear();
++					for (const [k, v] of snapshotCheckpointState.prevHistoryMessageIds) this.historyMessageIds.set(k, v);
++					this.wireMessageIds.clear();
++					for (const [k, v] of snapshotCheckpointState.prevWireMessageIds) this.wireMessageIds.set(k, v);
++					this.unappendedHistoryIds.clear();
++					for (const id of snapshotCheckpointState.prevUnappendedHistoryIds) this.unappendedHistoryIds.add(id);
++					aggregator.restoreSnapshotState(snapshotCheckpointState.prevAggregatorState);
++					snapshotResultIds.clear();
++					for (const id of snapshotCheckpointState.prevSnapshotResultIds) snapshotResultIds.add(id);
++					heldMessages.clear();
++					for (const [k, v] of snapshotCheckpointState.prevHeldMessages) heldMessages.set(k, v);
++					importedRunAssistants.clear();
++					for (const id of snapshotCheckpointState.prevImportedRunAssistants) importedRunAssistants.add(id);
++					if (snapshotCheckpointState.prevReplayContextsSameAsCandidate) {
++						candidateContexts.clear();
++						for (const [k, v] of snapshotCheckpointState.prevCandidateContexts) candidateContexts.set(k, v);
++						replayContexts = candidateContexts;
++					} else {
++						replayContexts = snapshotCheckpointState.prevReplayContexts;
++						candidateContexts.clear();
++						for (const [k, v] of snapshotCheckpointState.prevCandidateContexts) candidateContexts.set(k, v);
++					}
++					accountedResultIds.clear();
++					for (const id of snapshotCheckpointState.prevAccountedResultIds) accountedResultIds.add(id);
++					frameOwnerIds = snapshotCheckpointState.prevFrameOwnerIds;
++					assistantMessageId = snapshotCheckpointState.prevAssistantMessageId;
++					snapshotCheckpoint = snapshotCheckpointState.prevSnapshotCheckpoint;
++					assistantParentId = snapshotCheckpointState.prevAssistantParentId;
++					assistantCollided = snapshotCheckpointState.prevAssistantCollided;
++					assistantWireMessageId = snapshotCheckpointState.prevAssistantWireMessageId;
++					latestSnapshot = snapshotCheckpointState.prevLatestSnapshot;
++					snapshotToolCallIds = snapshotCheckpointState.prevSnapshotToolCallIds;
++					snapshotAssistantId = snapshotCheckpointState.prevSnapshotAssistantId;
++					retainedSnapshots.clear();
++					for (const [k, v] of snapshotCheckpointState.prevRetainedSnapshots) retainedSnapshots.set(k, v);
++					runStreamReasoningParts = snapshotCheckpointState.prevRunStreamReasoningParts;
++					lastSnapshotCheckpointed = snapshotCheckpointState.prevLastSnapshotCheckpointed;
++					if (txPublished) {
++						deferUpdateNotifications = false;
++						this.publishUpdate();
++					}
++				}
++				throw error;
+ 			} finally {
++				this.activeSnapshotTransaction = null;
+ 				deferUpdateNotifications = previousDeferredNotifications;
+ 				settlingRun = false;
+ 			}
+@@ -1679,10 +1903,12 @@ var AgUiThreadController = class {
+ 				this.drainingRun = null;
+ 				closeDrain();
+ 			}
+-			if (abortSignal.reason === detachReason) settleInterruptedRun();
+-			else cancelRun();
++			if (!observeOnly) {
++				if (abortSignal.reason === detachReason) settleInterruptedRun();
++				else cancelRun();
++			}
+ 			this.finishRun(abortController);
+-			invokeRuntimeCallback("onCancel", this.onCancel);
++			if (!observeOnly) invokeRuntimeCallback("onCancel", this.onCancel);
+ 		}, { once: true });
+ 		this.setRunning(true);
+ 		try {
+@@ -1731,18 +1957,28 @@ var AgUiThreadController = class {
+ 						return true;
+ 					}
+ 				});
++				registerAgUiObserveOnlyControl(subscriber, () => {
++					observeOnly = true;
++					if (this.abortController === abortController) this.observeOnlyRun = true;
++					replayInterruptMessageId = void 0;
++					this.clearDeferredContinuations(abortController, true);
++				});
+ 				try {
+ 					runAgentInstance.messages = input.messages;
+ 					runAgentInstance.threadId = input.threadId;
+ 					runAgentInstance.state = input.state;
+ 				} catch {}
+-				if (resumeSource === "connect") await runAgentInstance.connectAgent(input, subscriber);
+-				else await runAgentInstance.runAgent.bind(runAgentInstance)(input, subscriber, { signal: abortSignal });
++				try {
++					if (resumeSource === "connect") await runAgentInstance.connectAgent(input, subscriber);
++					else await runAgentInstance.runAgent.bind(runAgentInstance)(input, subscriber, { signal: abortSignal });
++				} finally {
++					unregisterAgUiObserveOnlyControl(subscriber);
++				}
+ 			}
+ 		} catch (error) {
+ 			if (!abortSignal.aborted && !pendingError) {
+ 				const err = error instanceof Error ? error : new Error(String(error));
+-				if (!runFinished) dispatch({
++				if (!observeOnly && !runFinished) dispatch({
+ 					type: "RUN_ERROR",
+ 					message: err.message
+ 				});
+@@ -1750,7 +1986,10 @@ var AgUiThreadController = class {
+ 				pendingError = err;
+ 			}
+ 		} finally {
+-			if (this.abortController === abortController) settleInterruptedRun();
++			if (this.abortController === abortController) {
++				if (!observeOnly) settleInterruptedRun();
++				this.observeOnlyRun = false;
++			}
+ 			if (this.runCount === runNumber) {
+ 				persistRunAssistants(true);
+ 				if (assistantMessageId) this.persistAssistantHistory(assistantMessageId);
+@@ -1765,11 +2004,12 @@ var AgUiThreadController = class {
+ 		if (pendingError) {
+ 			const err = pendingError;
+ 			this.reportedErrors.add(err);
+-			this.clearDeferredContinuations(abortController);
++			this.clearDeferredContinuations(abortController, observeOnly);
+ 			throw err;
+ 		}
+-		if (superseded) {
+-			this.clearDeferredContinuations(abortController, generation === this.state.historyMutationGeneration && !this.isThreadSwitching?.());
++		if (superseded || observeOnly) {
++			this.clearDeferredContinuations(abortController, observeOnly || generation === this.state.historyMutationGeneration && !this.isThreadSwitching?.());
++			if (!superseded && this.abortController === null) this.setRunning(false);
+ 			return;
+ 		}
+ 		const pending = replayInterruptMessageId ? this.getPendingInterrupts() : null;
+@@ -2094,10 +2334,10 @@ var AgUiThreadController = class {
+ 		});
+ 		return changed ? content : next;
+ 	}
+-	mergeSnapshotAssistantContent(previous, next, snapshotHasReasoning, snapshotHasActivity, keepMissingToolCalls = /* @__PURE__ */ new Set(), keepPriorTranscripts = false) {
+-		const shouldKeep = (part) => part.type === "tool-call" ? keepMissingToolCalls.has(part.toolCallId) && !next.some((incoming) => incoming.type === "tool-call" && incoming.toolCallId === part.toolCallId) : part.type === "reasoning" ? this.showThinking && !snapshotHasReasoning : part.type === "data" && !isActivityPart(part) ? !next.some((incoming) => incoming.type === "data" && incoming.name === part.name) : isActivityPart(part) && !snapshotHasActivity;
++	mergeSnapshotAssistantContent(previous, next, snapshotHasReasoning, snapshotHasActivity, keepMissingToolCalls = /* @__PURE__ */ new Set(), keepPriorTranscripts = false, authoritativeNestedReasoning = false, liveReasoningParts) {
++		const shouldKeep = (part) => part.type === "tool-call" ? keepMissingToolCalls.has(part.toolCallId) && !next.some((incoming) => incoming.type === "tool-call" && incoming.toolCallId === part.toolCallId) : part.type === "reasoning" ? authoritativeNestedReasoning ? this.showThinking && Boolean(liveReasoningParts?.has(part)) && !next.some((incoming) => incoming.type === "reasoning" && incoming.text === part.text) : this.showThinking && !snapshotHasReasoning : part.type === "data" && !isActivityPart(part) ? !next.some((incoming) => incoming.type === "data" && incoming.name === part.name) : isActivityPart(part) && !snapshotHasActivity;
+ 		const kept = previous.filter(shouldKeep);
+-		const merged = this.reconcileSnapshotNestedContent(previous, this.preserveToolInteractions(previous, next), keepPriorTranscripts);
++		const merged = this.reconcileSnapshotNestedContent(previous, this.preserveToolInteractions(previous, next), keepPriorTranscripts, authoritativeNestedReasoning, liveReasoningParts);
+ 		if (kept.length === 0) return merged;
+ 		const mergedByType = /* @__PURE__ */ new Map();
+ 		const mergedTools = /* @__PURE__ */ new Map();
+@@ -2129,7 +2369,7 @@ var AgUiThreadController = class {
+ 		result.push(...insertions[merged.length]);
+ 		return result;
+ 	}
+-	reconcileSnapshotNestedContent(previous, next, keepPriorTranscripts) {
++	reconcileSnapshotNestedContent(previous, next, keepPriorTranscripts, authoritativeNestedReasoning = false, liveReasoningParts) {
+ 		const nestedIds = /* @__PURE__ */ new Set();
+ 		for (const part of previous) {
+ 			if (part.type !== "tool-call" || !part.messages) continue;
+@@ -2162,12 +2402,12 @@ var AgUiThreadController = class {
+ 			if (prior?.messages === void 0) return [part];
+ 			if (part.messages === void 0) return [{
+ 				...part,
+-				messages: prior.messages
++				messages: authoritativeNestedReasoning ? prior.messages.map((nested) => nested.role === "assistant" ? stripReasoningFromAssistantMessage(nested, liveReasoningParts) : nested) : prior.messages
+ 			}];
+ 			if (part.messages.length === 0) return [part];
+ 			return [{
+ 				...part,
+-				messages: this.mergeNestedTranscripts(prior.messages, part.messages, keepPriorTranscripts)
++				messages: this.mergeNestedTranscripts(prior.messages, part.messages, keepPriorTranscripts, authoritativeNestedReasoning, liveReasoningParts)
+ 			}];
+ 		});
+ 	}
+@@ -2179,12 +2419,12 @@ var AgUiThreadController = class {
+ 	* prior status that is running or incomplete, and the prior status when the
+ 	* snapshot waits on calls the merged content has already resolved.
+ 	*/
+-	mergeNestedTranscripts(prior, next, importingSnapshot) {
++	mergeNestedTranscripts(prior, next, importingSnapshot, authoritativeNestedReasoning = false, liveReasoningParts) {
+ 		const priorById = new Map(prior.map((message) => [message.id, message]));
+ 		const merged = next.map((message) => {
+ 			const previous = priorById.get(message.id);
+ 			if (previous?.role !== "assistant" || message.role !== "assistant") return message;
+-			let content = this.mergeSnapshotAssistantContent(previous.content, this.preserveToolResults(previous.content, message.content), message.content.some((part) => part.type === "reasoning"), message.content.some(isActivityPart), new Set(Array.from(iterateToolCallParts(previous.content), (call) => call.toolCallId)), importingSnapshot);
++			let content = this.mergeSnapshotAssistantContent(previous.content, this.preserveToolResults(previous.content, message.content), authoritativeNestedReasoning || message.content.some((part) => part.type === "reasoning"), message.content.some(isActivityPart), new Set(Array.from(iterateToolCallParts(previous.content), (call) => call.toolCallId)), importingSnapshot, authoritativeNestedReasoning, liveReasoningParts);
+ 			const priorText = textOf(previous.content);
+ 			const incomingText = textOf(message.content);
+ 			if (priorText.length > incomingText.length && priorText.startsWith(incomingText)) content = replaceTextParts(content, previous.content);
+@@ -2201,7 +2441,12 @@ var AgUiThreadController = class {
+ 		});
+ 		if (!importingSnapshot) return merged;
+ 		const mergedById = new Map(merged.map((message) => [message.id, message]));
+-		return [...prior.map((message) => mergedById.get(message.id) ?? message), ...merged.filter((message) => !priorById.has(message.id))];
++		return [...prior.map((message) => {
++			const matched = mergedById.get(message.id);
++			if (matched !== void 0) return matched;
++			if (authoritativeNestedReasoning && message.role === "assistant") return stripReasoningFromAssistantMessage(message, liveReasoningParts);
++			return message;
++		}), ...merged.filter((message) => !priorById.has(message.id))];
+ 	}
+ 	mergeAssistantMetadata(current, incoming) {
+ 		const annotations = incoming.unstable_annotations ? [...current.unstable_annotations, ...incoming.unstable_annotations] : current.unstable_annotations;
+@@ -2217,7 +2462,7 @@ var AgUiThreadController = class {
+ 			custom: incoming.custom ? mergeAgUiNamespace(current.custom, incoming.custom) : current.custom
+ 		};
+ 	}
+-	handleEvent(aggregator, event, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot) {
++	handleEvent(aggregator, event, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot, authoritativeReasoning = false, liveReasoningParts, onCheckpoint) {
+ 		if (event.type === "SUBAGENT_STARTED" && !this.subagentParentToolCallIds.has(event.subagentRunId)) this.subagentParentToolCallIds.set(event.subagentRunId, event.parentToolCallId);
+ 		switch (event.type) {
+ 			case "STATE_SNAPSHOT":
+@@ -2242,10 +2487,15 @@ var AgUiThreadController = class {
  				break;
  			case "MESSAGES_SNAPSHOT": {
  				aggregator.handle(event);
 +				if (aggregator.checkpointSnapshot()) {
-+					this.importMessagesSnapshot(event.messages, void 0, joinStrategy, runStartMessageIds, hasRunUserBoundary, /* @__PURE__ */ new Map(), void 0, true);
++					onCheckpoint?.();
++					this.importMessagesSnapshot(event.messages, void 0, joinStrategy, runStartMessageIds, hasRunUserBoundary, /* @__PURE__ */ new Map(), void 0, true, authoritativeReasoning, void 0);
 +					return;
 +				}
  				const previousHeadId = this.session.headId;
  				const activeAssistant = activeAssistantId === void 0 ? void 0 : this.session.tryGetMessage(activeAssistantId)?.message;
  				const hasActiveText = activeAssistant?.role === "assistant" && activeAssistant.content.some((part) => part.type === "text");
-@@ -2393,7 +2404,7 @@
+-				this.importMessagesSnapshot(event.messages, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot);
++				this.importMessagesSnapshot(event.messages, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot, false, authoritativeReasoning, liveReasoningParts);
+ 				const headId = this.session.headId;
+ 				const head = headId === null ? void 0 : this.session.tryGetMessage(headId)?.message;
+ 				if (headId !== previousHeadId && activeAssistant?.role === "assistant" && activeAssistant.id !== headId) this.snapshotHeadMovedAssistantIds.add(activeAssistant.id);
+@@ -2393,7 +2643,7 @@ var AgUiThreadController = class {
  		if (this.maybeCompleteAfterToolResults(messageId)) return;
  		this.persistSettledAssistant(messageId);
  	}
 -	importMessagesSnapshot(rawMessages, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot) {
-+	importMessagesSnapshot(rawMessages, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot, authoritative = false) {
++	importMessagesSnapshot(rawMessages, activeAssistantId, joinStrategy, runStartMessageIds, hasRunUserBoundary, heldMessages, reconcileSnapshot, authoritative = false, authoritativeReasoning = false, liveReasoningParts) {
  		try {
  			const activeAssistantItem = activeAssistantId ? this.session.tryGetMessage(activeAssistantId) : void 0;
  			const activeMessage = activeAssistantItem?.message;
-@@ -2422,8 +2433,8 @@
+@@ -2411,19 +2661,28 @@ var AgUiThreadController = class {
+ 				const previous = message.id ? this.findMessageByWireId(message.id)?.message : void 0;
+ 				const fallbackStatus = previous?.role === "assistant" && previous.status?.type === "running" ? previous.status : FALLBACK_USER_STATUS;
+ 				const imported = fromThreadMessageLike(message, generateId(), fallbackStatus);
+-				converted.push(previous === void 0 ? imported : {
++				const stripAllHarnxDisplay = !this.activeSnapshotTransaction?.hasNextDisplayExtras;
++				const mergedCustom = previous === void 0 ? stripNullHarnxDisplay(imported.metadata.custom, stripAllHarnxDisplay) : stripNullHarnxDisplay(mergeAgUiNamespace(previous.metadata.custom, imported.metadata.custom), stripAllHarnxDisplay);
++				converted.push(previous === void 0 ? {
++					...imported,
++					metadata: {
++						...imported.metadata,
++						custom: mergedCustom ?? {}
++					}
++				} : {
+ 					...imported,
+ 					id: previous.id,
+ 					metadata: {
+ 						...imported.metadata,
+-						custom: mergeAgUiNamespace(previous.metadata.custom, imported.metadata.custom)
++						custom: mergedCustom ?? {}
+ 					}
+ 				});
  			} catch (error) {
++				if (this.activeSnapshotTransaction?.strict) throw error;
  				this.logger.error?.("[agui] failed to import message from snapshot", error);
  			}
 -			const snapshotHasReasoning = converted.some((message) => message.role === "assistant" && message.content.some((part) => part.type === "reasoning"));
 -			const snapshotHasActivity = converted.some((message) => message.role === "assistant" && message.content.some(isActivityPart));
-+			const snapshotHasReasoning = authoritative || converted.some((message) => message.role === "assistant" && message.content.some((part) => part.type === "reasoning"));
++			const snapshotHasReasoning = authoritativeReasoning || converted.some((message) => message.role === "assistant" && message.content.some((part) => part.type === "reasoning"));
 +			const snapshotHasActivity = authoritative || converted.some((message) => message.role === "assistant" && message.content.some(isActivityPart));
  			for (let index = 0; index < converted.length; index++) {
  				const convertedMessage = converted[index];
  				const existing = this.session.tryGetMessage(convertedMessage.id)?.message;
+@@ -2436,7 +2695,7 @@ var AgUiThreadController = class {
+ 					converted[index] = previous ? {
+ 						...snapshot,
+ 						...preservesRunningStatus || preservesSettledStatus ? { status: previous.status } : {},
+-						content: this.mergeSnapshotAssistantContent(previous.content, snapshot.content, snapshotHasReasoning, snapshotHasActivity, /* @__PURE__ */ new Set(), true)
++						content: this.mergeSnapshotAssistantContent(previous.content, snapshot.content, snapshotHasReasoning, snapshotHasActivity, /* @__PURE__ */ new Set(), true, authoritativeReasoning, liveReasoningParts)
+ 					} : snapshot;
+ 				}
+ 			}
+@@ -2450,7 +2709,7 @@ var AgUiThreadController = class {
+ 					while (converted[endIndex]?.role === "assistant") endIndex++;
+ 					const runMessages = converted.slice(startIndex, endIndex);
+ 					const includesStreamedPrefix = activeIndex < 0 && activeAssistant?.content.some((part) => part.type !== "data");
+-					if (includesStreamedPrefix && activeAssistant) runMessages.unshift(activeAssistant);
++					if (includesStreamedPrefix && activeAssistant) runMessages.unshift(authoritativeReasoning ? stripReasoningFromAssistantMessage(activeAssistant, liveReasoningParts) : activeAssistant);
+ 					if (runMessages.length > 1) {
+ 						const [first, ...rest] = runMessages;
+ 						let content = runMessages.flatMap((message) => message.content);
+@@ -2489,7 +2748,7 @@ var AgUiThreadController = class {
+ 			}
+ 			const snapshotContainsActiveAssistant = converted.some((message) => activeAssistant !== void 0 && agUiWireMessageId(message) === agUiWireMessageId(activeAssistant));
+ 			const preservesActiveAssistant = activeAssistant !== void 0 && !snapshotContainsActiveAssistant && (activeAssistant.metadata.isOptimistic !== true || converted.at(-1)?.role !== "assistant" || activeAssistantParentId !== void 0 && converted.at(-1)?.id === activeAssistantParentId);
+-			if (preservesActiveAssistant) converted.push(activeAssistant);
++			if (preservesActiveAssistant) converted.push(authoritativeReasoning ? stripReasoningFromAssistantMessage(activeAssistant, liveReasoningParts) : activeAssistant);
+ 			this.applyExternalMessages(converted);
+ 			if (activeAssistant !== void 0) {
+ 				const activeItem = this.session.tryGetMessage(activeAssistant.id);
+@@ -2499,6 +2758,7 @@ var AgUiThreadController = class {
+ 				}
+ 			}
+ 		} catch (error) {
++			if (this.activeSnapshotTransaction?.strict) throw error;
+ 			this.logger.error?.("[agui] failed to import messages snapshot", error);
+ 		}
+ 	}
+@@ -2524,6 +2784,13 @@ var AgUiThreadController = class {
+ 		this.assistantHistoryParents.set(messageId, parentId);
+ 	}
+ 	persistSettledAssistant(messageId) {
++		if (this.activeSnapshotTransaction) {
++			this.activeSnapshotTransaction.stagedHistoryPersists.push({
++				kind: "settled",
++				messageId
++			});
++			return;
++		}
+ 		const item = this.session.tryGetMessage(messageId);
+ 		if (!this.history?.update || !item) return;
+ 		if (!this.isTerminalStatus(item.message.status)) return;
+@@ -2533,6 +2800,13 @@ var AgUiThreadController = class {
+ 		this.persistAssistantHistory(messageId);
+ 	}
+ 	persistAssistantHistory(messageId) {
++		if (this.activeSnapshotTransaction) {
++			this.activeSnapshotTransaction.stagedHistoryPersists.push({
++				kind: "assistant",
++				messageId
++			});
++			return;
++		}
+ 		const history = this.history;
+ 		if (!history) return;
+ 		const historyWrites = this.historyWrites;
+diff --git a/dist/runtime/adapter/conversions.js b/dist/runtime/adapter/conversions.js
+index ec09f1764bf693a699dbe1a768ec30be6df27d96..ff592a0aec4d768261391c83f22e35218585a023 100644
+--- a/dist/runtime/adapter/conversions.js
++++ b/dist/runtime/adapter/conversions.js
+@@ -57,12 +57,23 @@ function toSnapshotCustom(metadata, state = {}) {
+ 		...Object.keys(namespaced).length > 0 ? { [AG_UI_METADATA_NAMESPACE]: namespaced } : {}
+ 	};
+ }
++const HARNX_DISPLAY_META_KEY = "__harnx_display";
++function withoutHarnxDisplayMetadata(record) {
++	if (!(HARNX_DISPLAY_META_KEY in record)) return record;
++	const { [HARNX_DISPLAY_META_KEY]: _display, ...rest } = record;
++	return rest;
++}
+ function toAgUiMessageMetadata(metadata) {
+ 	const custom = readCustomMetadata(metadata);
+ 	const namespaced = readNamespacedMetadata(metadata);
+-	if (isObject(namespaced.messageMetadata)) return { ...namespaced.messageMetadata };
++	if (isObject(namespaced.messageMetadata)) {
++		if (!(HARNX_DISPLAY_META_KEY in namespaced.messageMetadata)) return { ...namespaced.messageMetadata };
++		const cleaned$1 = withoutHarnxDisplayMetadata(namespaced.messageMetadata);
++		return Object.keys(cleaned$1).length > 0 ? cleaned$1 : void 0;
++	}
+ 	const { [AG_UI_METADATA_NAMESPACE]: _state, ...wire } = custom;
+-	return Object.keys(wire).length > 0 ? wire : void 0;
++	const cleaned = withoutHarnxDisplayMetadata(wire);
++	return Object.keys(cleaned).length > 0 ? cleaned : void 0;
+ }
+ function withAgUiMessageMetadata(metadata) {
+ 	const messageMetadata = toAgUiMessageMetadata(metadata);
+diff --git a/dist/runtime/adapter/replay-content.d.ts b/dist/runtime/adapter/replay-content.d.ts
+index ba0042f6540b9b6648e5919128aed8c1f443d8d9..84542ba5913d0544f02526c1025919e2266593a3 100644
+--- a/dist/runtime/adapter/replay-content.d.ts
++++ b/dist/runtime/adapter/replay-content.d.ts
+@@ -4,6 +4,8 @@ type Part = Content[number];
+ export declare function indexReplayToolOwners(owners: readonly ThreadAssistantMessage[]): ReadonlyMap<string, string>;
+ export declare function groupReplayToolContent(owners: readonly ThreadAssistantMessage[], content: Content, fallbackMessageId: string): Map<string, Part[]>;
+ export declare function preserveToolResult(previous: ToolCallMessagePart, next: ToolCallMessagePart): ToolCallMessagePart;
+-export declare function createReplayContentMerger(): (previous: Content, next: Content) => Content;
++export type ReplayContentMerger = ((previous: Content, next: Content) => Content) & {
++    clone: () => ReplayContentMerger;
++};
++export declare function createReplayContentMerger(initialOwned?: Iterable<string>, onCopyPart?: (source: Part, copy: Part) => void): ReplayContentMerger;
+ export {};
+-//# sourceMappingURL=replay-content.d.ts.map
+\ No newline at end of file
+diff --git a/dist/runtime/adapter/replay-content.js b/dist/runtime/adapter/replay-content.js
+index 87b06ca11586dd185dadec3a6e051814d520cedd..5c1449802504d9d736cf3ffdbb93ba7ae8a56646 100644
+--- a/dist/runtime/adapter/replay-content.js
++++ b/dist/runtime/adapter/replay-content.js
+@@ -1,5 +1,5 @@
+-import { preserveToolApprovalDecision } from "./tool-approval.js";
+ import { iterateToolCallParts, mapToolCallPartsDeep } from "@assistant-ui/core/internal";
++import { preserveToolApprovalDecision } from "./tool-approval.js";
+ // src/runtime/adapter/replay-content.ts
+ function indexReplayToolOwners(owners) {
+ 	const ownerByToolCallId = /* @__PURE__ */ new Map();
+@@ -136,14 +136,16 @@ function pruneContent(content, scope, present, owned) {
+ 		hasCurrent
+ 	};
+ }
+-function createReplayContentMerger() {
+-	const owned = /* @__PURE__ */ new Set();
+-	return (previous, next) => {
++function createReplayContentMerger(initialOwned, onCopyPart) {
++	const owned = new Set(initialOwned);
++	const merge = ((previous, next) => {
+ 		const present = /* @__PURE__ */ new Set();
+ 		visitContent(next, [], (key) => present.add(key));
+ 		for (const key of present) owned.add(key);
+-		return pruneContent(mergeReplayContent(previous, next), [], present, owned).content;
+-	};
++		return pruneContent(mergeReplayContent(previous, next, onCopyPart), [], present, owned).content;
++	});
++	merge.clone = () => createReplayContentMerger(owned, onCopyPart);
++	return merge;
+ }
+ function nestedToolIds(content) {
+ 	const nestedIds = /* @__PURE__ */ new Set();
+@@ -156,7 +158,7 @@ function nestedToolIds(content) {
+ 	}
+ 	return nestedIds;
+ }
+-function mergeReplayContent(previous, next) {
++function mergeReplayContent(previous, next, onCopyPart) {
+ 	const nestedIds = nestedToolIds(previous);
+ 	const incomingNestedIds = nestedToolIds(next);
+ 	const movingRoots = new Map(previous.flatMap((part) => part.type === "tool-call" && incomingNestedIds.has(part.toolCallId) ? [[part.toolCallId, part]] : []));
+@@ -173,10 +175,14 @@ function mergeReplayContent(previous, next) {
+ 	}).content];
+ 	return mergeOrdered(keyed(prior), keyed(incoming), (old, fresh) => {
+ 		if (old.type === "tool-call" && fresh.type === "tool-call") return mergeTool(old, fresh);
+-		if ((old.type === "text" || old.type === "reasoning") && (fresh.type === "text" || fresh.type === "reasoning") && old.text.startsWith(fresh.text) && old.text.length > fresh.text.length) return {
+-			...fresh,
+-			text: old.text
+-		};
++		if ((old.type === "text" || old.type === "reasoning") && (fresh.type === "text" || fresh.type === "reasoning") && old.text.startsWith(fresh.text) && old.text.length > fresh.text.length) {
++			const merged = {
++				...fresh,
++				text: old.text
++			};
++			onCopyPart?.(fresh, merged);
++			return merged;
++		}
+ 		return fresh;
+ 	});
+ }
 diff --git a/dist/runtime/adapter/run-aggregator.d.ts b/dist/runtime/adapter/run-aggregator.d.ts
+index 11d5107e0a4318504c59ef99b19fa8b78137952b..ccee43c1e863960990129807f59bef2cbb454798 100644
 --- a/dist/runtime/adapter/run-aggregator.d.ts
 +++ b/dist/runtime/adapter/run-aggregator.d.ts
-@@ -57,6 +57,7 @@
+@@ -4,6 +4,9 @@ import { type AgUiEvent } from "../types.js";
+ import type { Logger } from "../logger.js";
+ type Emit = (update: ChatModelRunResult) => void;
+ export declare const isPlainObject: (value: unknown) => value is Record<string, unknown>;
++export type RunAggregatorSnapshotState = {
++    readonly __runAggregatorSnapshotState: unique symbol;
++};
+ export type RetainedMessageState = {
+     messageId: string;
+     /** A root text frame or a sub-agent run is still open. */
+@@ -21,6 +24,7 @@ export type RunAggregatorOptions = {
+     onServerMessageId?: (messageId: string) => void;
+     /** Returns the id the outgoing message lives under, when it may keep receiving events. */
+     onTextMessageStart?: (messageId: string, openToolCallIds: string[]) => string | void;
++    onMaterializeReasoningPart?: (part: object) => void;
+ };
+ /**
+  * Collects AG-UI events into assistant-ui run snapshots that can be yielded from a ChatModelAdapter.
+@@ -43,6 +47,7 @@ export declare class RunAggregator {
+     private readonly onRetainedMessage;
+     private readonly canRetainMessage;
+     private readonly resolveMessageId;
++    private readonly onMaterializeReasoningPart;
+     private status;
+     private interrupts;
+     private pendingToolCallIds;
+@@ -57,6 +62,9 @@ export declare class RunAggregator {
      private firstTokenTime;
      private totalChunks;
      constructor(options: RunAggregatorOptions);
++    captureSnapshotState(): RunAggregatorSnapshotState;
++    restoreSnapshotState(snapshot: RunAggregatorSnapshotState): void;
 +    checkpointSnapshot(): boolean;
      hasToolCall(toolCallId: string): boolean;
      isRetained(messageId: string): boolean;
      /**
 diff --git a/dist/runtime/adapter/run-aggregator.js b/dist/runtime/adapter/run-aggregator.js
+index 0a700c6e5128ce10be8b2bdc6c7db881a4180dc7..dad7d4ef34abf3856c0eb66ad891108fca97e816 100644
 --- a/dist/runtime/adapter/run-aggregator.js
 +++ b/dist/runtime/adapter/run-aggregator.js
-@@ -139,6 +139,19 @@
+@@ -1,12 +1,12 @@
+ "use client";
+-import { readMcpAppResourceUri, toolContentText } from "../mcp-tool-result.js";
+-import { AG_UI_METADATA_NAMESPACE } from "../types.js";
+-import { projectAgUiToolApprovals } from "./tool-approval.js";
+-import { withAgUiPartMessageMetadata } from "./conversions.js";
+ import { isMcpAppUri } from "@assistant-ui/core";
+-import jsonpatch from "fast-json-patch";
+ import { applyA2uiOperations, surfaceToPresentToolCall } from "@assistant-ui/generative-ui/a2ui";
++import jsonpatch from "fast-json-patch";
+ import { IncrementalJsonObjectParser } from "assistant-stream/utils";
++import { readMcpAppResourceUri, toolContentText } from "../mcp-tool-result.js";
++import { projectAgUiToolApprovals } from "./tool-approval.js";
++import { withAgUiPartMessageMetadata } from "./conversions.js";
++import { AG_UI_METADATA_NAMESPACE } from "../types.js";
+ // src/runtime/adapter/run-aggregator.ts
+ const ROOT_SCOPE = "";
+ const createJSONContainerScanner = () => ({
+@@ -94,6 +94,52 @@ const createMessageBuffer = (id) => ({
+ 	textPartCounter: 0,
+ 	reportedServerMessageId: void 0
+ });
++const cloneMessageBuffer = (b) => ({
++	id: b.id,
++	textParts: new Map(Array.from(b.textParts, ([k, v]) => [k, { buffer: v.buffer }])),
++	openTextFrames: new Set(b.openTextFrames),
++	activeTextMessageIdByScope: new Map(b.activeTextMessageIdByScope),
++	reasoningParts: new Map(Array.from(b.reasoningParts, ([k, v]) => [k, {
++		buffer: v.buffer,
++		...v.timing ? { timing: { ...v.timing } } : {}
++	}])),
++	reasoningSignatures: new Map(b.reasoningSignatures),
++	reasoningSignatureIds: new Map(b.reasoningSignatureIds),
++	hiddenSignatures: new Map(b.hiddenSignatures),
++	hiddenSignatureAnchors: new Map(b.hiddenSignatureAnchors),
++	hiddenBlockAnchors: new Map(b.hiddenBlockAnchors),
++	hiddenReasoningIds: new Set(b.hiddenReasoningIds),
++	stepOpeningReasoning: new Set(b.stepOpeningReasoning),
++	hiddenActiveReasoningId: b.hiddenActiveReasoningId,
++	hasEmittedOpaqueReasoning: b.hasEmittedOpaqueReasoning,
++	loggedDroppedOpaqueIds: new Set(b.loggedDroppedOpaqueIds),
++	reasoningMessageIds: new Map(b.reasoningMessageIds),
++	activeReasoningKeyByScope: new Map(b.activeReasoningKeyByScope),
++	subagentRuns: new Map(Array.from(b.subagentRuns, ([k, v]) => [k, {
++		...v,
++		status: { ...v.status },
++		...v.interruptIds ? { interruptIds: [...v.interruptIds] } : {}
++	}])),
++	nestingMemo: void 0,
++	toolCalls: new Map(Array.from(b.toolCalls, ([k, v]) => [k, {
++		...v,
++		...v.argsTextScanner ? { argsTextScanner: {
++			...v.argsTextScanner,
++			stack: [...v.argsTextScanner.stack]
++		} } : {},
++		...v.parsedArgs ? { parsedArgs: { ...v.parsedArgs } } : {},
++		...v.modelContent ? { modelContent: [...v.modelContent] } : {},
++		...v.resultMetadata ? { resultMetadata: { ...v.resultMetadata } } : {}
++	}])),
++	a2uiBuckets: new Map(Array.from(b.a2uiBuckets, ([k, v]) => [k, new Map(v)])),
++	a2uiToolCallIds: new Set(b.a2uiToolCallIds),
++	activityParts: new Map(Array.from(b.activityParts, ([k, v]) => [k, { ...v }])),
++	lastResolvedToolCallIdByScope: new Map(b.lastResolvedToolCallIdByScope),
++	partOrder: b.partOrder.map((entry) => ({ ...entry })),
++	lastReasoningBeforeToolCall: b.lastReasoningBeforeToolCall ? { ...b.lastReasoningBeforeToolCall } : void 0,
++	textPartCounter: b.textPartCounter,
++	reportedServerMessageId: b.reportedServerMessageId
++});
+ /**
+ * Collects AG-UI events into assistant-ui run snapshots that can be yielded from a ChatModelAdapter.
+ *
+@@ -115,6 +161,7 @@ var RunAggregator = class {
+ 	onRetainedMessage;
+ 	canRetainMessage;
+ 	resolveMessageId;
++	onMaterializeReasoningPart;
+ 	status;
+ 	interrupts;
+ 	pendingToolCallIds;
+@@ -138,6 +185,61 @@ var RunAggregator = class {
+ 		this.onRetainedMessage = options.onRetainedMessage;
  		this.canRetainMessage = options.canRetainMessage;
  		this.resolveMessageId = options.resolveMessageId ?? ((id) => id);
- 	}
++		this.onMaterializeReasoningPart = options.onMaterializeReasoningPart;
++	}
++	captureSnapshotState() {
++		const retained = /* @__PURE__ */ new Map();
++		let bufRetainedKey;
++		let unannouncedKey;
++		for (const [key, value] of this.retained) {
++			if (value === this.buf) bufRetainedKey = key;
++			if (value === this.unannounced) unannouncedKey = key;
++			retained.set(key, cloneMessageBuffer(value));
++		}
++		const bufIsCurrent = this.buf === this.current;
++		return {
++			status: this.status ? { ...this.status } : void 0,
++			interrupts: this.interrupts ? this.interrupts.map((item) => ({ ...item })) : void 0,
++			pendingToolCallIds: this.pendingToolCallIds ? [...this.pendingToolCallIds] : void 0,
++			pendingSnapshotText: new Map(this.pendingSnapshotText),
++			current: cloneMessageBuffer(this.current),
++			bufIsCurrent,
++			bufRetainedKey,
++			bufFallback: !bufIsCurrent && bufRetainedKey === void 0 ? cloneMessageBuffer(this.buf) : void 0,
++			retained,
++			unannouncedKey,
++			unannouncedFallback: this.unannounced !== void 0 && unannouncedKey === void 0 ? cloneMessageBuffer(this.unannounced) : void 0,
++			serverMessageIdReported: this.serverMessageIdReported,
++			lastTextMessageId: this.lastTextMessageId
++		};
++	}
++	restoreSnapshotState(snapshot) {
++		const internal = snapshot;
++		this.status = internal.status ? { ...internal.status } : void 0;
++		this.interrupts = internal.interrupts ? internal.interrupts.map((item) => ({ ...item })) : void 0;
++		this.pendingToolCallIds = internal.pendingToolCallIds ? [...internal.pendingToolCallIds] : void 0;
++		this.pendingSnapshotText.clear();
++		for (const [k, v] of internal.pendingSnapshotText) this.pendingSnapshotText.set(k, v);
++		this.retained.clear();
++		for (const [k, v] of internal.retained) this.retained.set(k, cloneMessageBuffer(v));
++		this.current = cloneMessageBuffer(internal.current);
++		this.buf = internal.bufIsCurrent ? this.current : internal.bufRetainedKey !== void 0 ? this.retained.get(internal.bufRetainedKey) ?? this.current : internal.bufFallback !== void 0 ? cloneMessageBuffer(internal.bufFallback) : this.current;
++		this.unannounced = internal.unannouncedKey !== void 0 ? this.retained.get(internal.unannouncedKey) : internal.unannouncedFallback !== void 0 ? cloneMessageBuffer(internal.unannouncedFallback) : void 0;
++		this.serverMessageIdReported = internal.serverMessageIdReported;
++		this.lastTextMessageId = internal.lastTextMessageId;
++	}
 +	checkpointSnapshot() {
 +		for (const buffer of this.buffers()) if (buffer.openTextFrames.size > 0 || buffer.activeTextMessageIdByScope.size > 0 || buffer.activeReasoningKeyByScope.size > 0 || buffer.hiddenActiveReasoningId !== void 0 || Array.from(buffer.toolCalls.values()).some((call) => call.result === void 0)) return false;
 +		const { hasEmittedOpaqueReasoning } = this.current;
@@ -97,14 +1097,342 @@ diff --git a/dist/runtime/adapter/run-aggregator.js b/dist/runtime/adapter/run-a
 +		this.serverMessageIdReported = false;
 +		this.lastTextMessageId = void 0;
 +		return true;
-+	}
+ 	}
  	hasToolCall(toolCallId) {
  		return this.buffers().some((buffer) => buffer.toolCalls.has(toolCallId));
- 	}
+@@ -1041,12 +1143,14 @@ var RunAggregator = class {
+ 							...reasoningId !== void 0 ? { reasoningId } : {},
+ 							...encryptedValue !== void 0 ? { encryptedValue } : {}
+ 						};
+-						snapshot.push({
++						const reasoningPart = {
+ 							type: "reasoning",
+ 							text: buffer,
+ 							...entry?.timing ? { timing: entry.timing } : {},
+ 							...Object.keys(meta).length > 0 ? { providerMetadata: { [AG_UI_METADATA_NAMESPACE]: meta } } : {}
+-						});
++						};
++						this.onMaterializeReasoningPart?.(reasoningPart);
++						snapshot.push(reasoningPart);
+ 						materialized();
+ 					} else if (isRoot && ctx.root) {
+ 						const encryptedValue = this.buf.reasoningSignatures.get(part.key);
+diff --git a/dist/runtime/snapshotExtras.d.ts b/dist/runtime/snapshotExtras.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa463af5556eae60c6a8490c5dcef6ebd734b433
+--- /dev/null
++++ b/dist/runtime/snapshotExtras.d.ts
+@@ -0,0 +1,13 @@
++export type AgUiSnapshotExtrasEntry = {
++    readonly displayExtras?: unknown;
++    readonly hasReasoningCompanion?: boolean;
++};
++export declare function registerAgUiSnapshotExtras(messages: readonly unknown[], entry: AgUiSnapshotExtrasEntry): void;
++export declare function unregisterAgUiSnapshotExtras(messages: readonly unknown[]): void;
++export declare function getAgUiSnapshotExtras(messages: readonly unknown[]): AgUiSnapshotExtrasEntry | undefined;
++export declare function consumeAgUiSnapshotExtras(messages: readonly unknown[]): AgUiSnapshotExtrasEntry | undefined;
++export declare function registerAgUiObserveOnlyControl(subscriber: object, markObserveOnly: () => void): void;
++export declare function unregisterAgUiObserveOnlyControl(subscriber: object): void;
++export declare function markAgUiRunObserveOnly(subscriber: object | undefined): void;
++export declare function markAgUiSnapshotAborted(messages: readonly unknown[]): void;
++export declare function isAgUiSnapshotAborted(messages: readonly unknown[]): boolean;
+diff --git a/dist/runtime/snapshotExtras.js b/dist/runtime/snapshotExtras.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c56998971f103fb40b2a58760d59486381558fa
+--- /dev/null
++++ b/dist/runtime/snapshotExtras.js
+@@ -0,0 +1,37 @@
++const snapshotExtrasRegistry = new WeakMap();
++const observeOnlyControls = new WeakMap();
++const abortedSnapshots = new WeakSet();
++export function registerAgUiSnapshotExtras(messages, entry) {
++    snapshotExtrasRegistry.set(messages, entry);
++}
++export function unregisterAgUiSnapshotExtras(messages) {
++    snapshotExtrasRegistry.delete(messages);
++}
++export function getAgUiSnapshotExtras(messages) {
++    return snapshotExtrasRegistry.get(messages);
++}
++export function consumeAgUiSnapshotExtras(messages) {
++    const entry = snapshotExtrasRegistry.get(messages);
++    if (entry !== undefined) {
++        snapshotExtrasRegistry.delete(messages);
++    }
++    return entry;
++}
++export function registerAgUiObserveOnlyControl(subscriber, markObserveOnly) {
++    observeOnlyControls.set(subscriber, markObserveOnly);
++}
++export function unregisterAgUiObserveOnlyControl(subscriber) {
++    observeOnlyControls.delete(subscriber);
++}
++export function markAgUiRunObserveOnly(subscriber) {
++    if (!subscriber)
++        return;
++    observeOnlyControls.get(subscriber)?.();
++}
++export function markAgUiSnapshotAborted(messages) {
++    snapshotExtrasRegistry.delete(messages);
++    abortedSnapshots.add(messages);
++}
++export function isAgUiSnapshotAborted(messages) {
++    return abortedSnapshots.has(messages);
++}
+diff --git a/dist/runtime/types.d.ts b/dist/runtime/types.d.ts
+index eb6a3c809bbbebb53efe15dc7a9fb2d3250685d7..6324da0a4346d19b4cfdc4596e11d90b0da32c3c 100644
+--- a/dist/runtime/types.d.ts
++++ b/dist/runtime/types.d.ts
+@@ -164,6 +164,7 @@ export type AgUiRuntimeExtras = {
+     steerAway: (message: CreateAppendMessage, responses?: readonly AgUiResumeEntry[]) => Promise<void>;
+     state: ReadonlyJSONValue | undefined;
+     setState: (next: ReadonlyJSONValue | ((prev: ReadonlyJSONValue | undefined) => ReadonlyJSONValue)) => void;
++    displayExtras?: unknown;
+ };
+ export type AgUiRunFinishedOutcome = {
+     type: "success";
+diff --git a/dist/useAgUiRuntime.js b/dist/useAgUiRuntime.js
+index fd0ef66ffcb55545384e5874a94854bb3d965212..256fe5c2f16f368dba564761424ecb5746398977 100644
+--- a/dist/useAgUiRuntime.js
++++ b/dist/useAgUiRuntime.js
+@@ -188,7 +188,8 @@ function useAgUiRuntime(options) {
+ 				submitInterruptResponses: (responses) => core.submitInterruptResponses(responses),
+ 				steerAway: (message_0, responses_0) => core.steerAway(message_0, responses_0),
+ 				state: snapshot.state,
+-				setState: (next) => core.setState(next)
++				setState: (next) => core.setState(next),
++				displayExtras: snapshot.displayExtras
+ 			}),
+ 			unstable_enableToolInvocations: true,
+ 			unstable_isClientToolCall: (toolCall) => core.isToolCallNamedByInterrupt(toolCall.toolCallId) ? false : void 0,
+diff --git a/src/hooks.ts b/src/hooks.ts
+index b89db74bea2b567309e40eb62c5f35dab5361c37..fc9d55c3bf6ff66e5a37e47c2811ea5360314e70 100644
+--- a/src/hooks.ts
++++ b/src/hooks.ts
+@@ -1,7 +1,7 @@
+ "use client";
+ 
+ import { useCallback } from "react";
+-import { useAui } from "@assistant-ui/store";
++import { useAui, useAuiState } from "@assistant-ui/store";
+ import type { CreateAppendMessage } from "@assistant-ui/core";
+ import type { ReadonlyJSONValue } from "assistant-stream/utils";
+ import { agUiExtras } from "./agUiExtras";
+@@ -76,3 +76,11 @@ export const useAgUiSetState = <TState = ReadonlyJSONValue>() => {
+           | ((prev: ReadonlyJSONValue | undefined) => ReadonlyJSONValue),
+       );
+ };
++
++export const useAgUiDisplayExtras = <T = unknown>(): T | undefined =>
++  useAuiState((s) => {
++    const extras = s.optional.thread?.extras;
++    return agUiExtras.is(extras)
++      ? (extras.displayExtras as T | undefined)
++      : undefined;
++  });
+diff --git a/src/index.ts b/src/index.ts
+index 51c7e0172eb305b22716ddae5ac2ae98431b5689..faa56b1961b5ff36f0b8ff328b53b6bd7751d7e0 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -7,7 +7,16 @@ export {
+   useAgUiSteerAway,
+   useAgUiState,
+   useAgUiSetState,
++  useAgUiDisplayExtras,
+ } from "./hooks";
++export {
++  registerAgUiSnapshotExtras,
++  unregisterAgUiSnapshotExtras,
++  markAgUiRunObserveOnly,
++  markAgUiSnapshotAborted,
++  isAgUiSnapshotAborted,
++} from "./runtime/snapshotExtras";
++export type { AgUiSnapshotExtrasEntry } from "./runtime/snapshotExtras";
+ export {
+   fromAgUiMessages,
+   toAgUiMessages,
 diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadController.ts
+index 42ee69197ac9c1af586bd89190a57e2012a3391f..30387eff3e89d5631a7c7a8076d60c9b1ab83220 100644
 --- a/src/runtime/AgUiThreadController.ts
 +++ b/src/runtime/AgUiThreadController.ts
-@@ -2039,7 +2039,7 @@
+@@ -57,11 +57,19 @@ import type {
+ } from "./types";
+ import { AG_UI_METADATA_NAMESPACE, MCP_APPS_ACTIVITY_TYPE } from "./types";
+ import type { ReadonlyJSONValue } from "assistant-stream/utils";
++import {
++  consumeAgUiSnapshotExtras,
++  isAgUiSnapshotAborted,
++  registerAgUiObserveOnlyControl,
++  unregisterAgUiObserveOnlyControl,
++  type AgUiSnapshotExtrasEntry,
++} from "./snapshotExtras";
+ import {
+   isPlainObject,
+   RunAggregator,
+   tryParseJSON,
+   type RetainedMessageState,
++  type RunAggregatorSnapshotState,
+ } from "./adapter/run-aggregator";
+ import {
+   agUiWireMessageId,
+@@ -380,6 +388,55 @@ const invokeRuntimeCallback = <TArgs extends readonly unknown[]>(
+   void invokeUserCallback("react-ag-ui", name, callback, ...args);
+ };
+ 
++const stripNullHarnxDisplay = (
++  custom: Record<string, unknown> | undefined,
++  stripAll = false,
++): Record<string, unknown> | undefined => {
++  if (!custom) return custom;
++  const shouldClearTop =
++    "__harnx_display" in custom &&
++    (stripAll || custom.__harnx_display === null);
++  let next = custom;
++  let changed = false;
++  if (shouldClearTop) {
++    const { __harnx_display: _cleared, ...rest } = custom;
++    next = rest;
++    changed = true;
++  }
++  const ns = next[AG_UI_METADATA_NAMESPACE];
++  if (isPlainObject(ns) && isPlainObject(ns.messageMetadata)) {
++    const msgMeta = ns.messageMetadata as Record<string, unknown>;
++    if (
++      (shouldClearTop && "__harnx_display" in msgMeta) ||
++      ("__harnx_display" in msgMeta &&
++        (stripAll || msgMeta.__harnx_display === null))
++    ) {
++      const { __harnx_display: _clearedNested, ...restMsgMeta } = msgMeta;
++      const nextNs = { ...ns, messageMetadata: restMsgMeta };
++      next = { ...next, [AG_UI_METADATA_NAMESPACE]: nextNs };
++      changed = true;
++    }
++  }
++  return changed ? next : custom;
++};
++
++const stripReasoningFromAssistantMessage = (
++  message: ThreadAssistantMessage,
++  liveReasoningParts?: WeakSet<object>,
++): ThreadAssistantMessage => {
++  const hasDroppedReasoning = message.content.some(
++    (part) => part.type === "reasoning" && !(liveReasoningParts?.has(part) ?? false),
++  );
++  if (!hasDroppedReasoning) return message;
++  return {
++    ...message,
++    content: message.content.filter(
++      (part) => part.type !== "reasoning" || (liveReasoningParts?.has(part) ?? false),
++    ),
++  };
++};
++
++
+ // The aggregator sends only the agui keys it owns (interrupts and
+ // opaqueReasoning, each as a full replacement), so a shallow spread at the
+ // custom level would drop any sibling agui state a snapshot import attached.
+@@ -420,8 +477,22 @@ export class AgUiThreadController {
+         isRunning: boolean;
+         messageRepository: ExportedMessageRepository;
+         state: ReadonlyJSONValue | undefined;
++        displayExtras: unknown;
+       }
+     | undefined;
++  private displayExtras: unknown = undefined;
++  private activeSnapshotTransaction: {
++    strict: boolean;
++    dirty: boolean;
++    hasNextDisplayExtras: boolean;
++    nextDisplayExtras: unknown;
++    stagedHistoryPersists: Array<{
++      kind: "settled" | "assistant";
++      messageId: string;
++    }>;
++    stagedResumeHeadIds: string[];
++  } | null = null;
++  private observeOnlyRun = false;
+   private readonly isThreadSwitching: (() => boolean) | undefined;
+   private readonly reportedErrors = new WeakSet<object>();
+   private readonly optimisticIds = new Set<string>();
+@@ -522,6 +593,7 @@ export class AgUiThreadController {
+       isRunning: this.state.isRunning,
+       messageRepository: this.session.export(),
+       state: this.state.stateSnapshot,
++      displayExtras: this.displayExtras,
+     });
+ 
+   private dispatch(action: AgUiThreadAction): void {
+@@ -529,6 +601,10 @@ export class AgUiThreadController {
+   }
+ 
+   private publishUpdate(deferNotification = false): void {
++    if (this.activeSnapshotTransaction) {
++      this.activeSnapshotTransaction.dirty = true;
++      return;
++    }
+     this.snapshot = undefined;
+     if (deferNotification) {
+       if (this.pendingUpdateNotification !== undefined) return;
+@@ -643,6 +719,7 @@ export class AgUiThreadController {
+       this.historyMessageIds.clear();
+       this.wireMessageIds.clear();
+       this.unappendedHistoryIds.clear();
++      this.displayExtras = undefined;
+       for (const { message } of repo.messages) {
+         this.persistedHistoryIds.add(message.id);
+         this.historyMessageIds.set(agUiWireMessageId(message), message.id);
+@@ -1664,6 +1741,7 @@ export class AgUiThreadController {
+     accountedResultIds?: ReadonlySet<string>,
+   ): void {
+     if (!this.maybeCompleteAfterToolResults(messageId)) return;
++    if (this.observeOnlyRun) return;
+     if (accountedResultIds) {
+       const message = this.session.tryGetMessage(messageId)?.message;
+       if (
+@@ -1694,6 +1772,10 @@ export class AgUiThreadController {
+     if (this.getPendingToolCalls()) return;
+     const headId = turn.at(-1)?.id;
+     if (headId === undefined) return;
++    if (this.activeSnapshotTransaction) {
++      this.activeSnapshotTransaction.stagedResumeHeadIds.push(headId);
++      return;
++    }
+     this.startResumeRun(headId);
+   }
+ 
+@@ -1906,6 +1988,9 @@ export class AgUiThreadController {
+     this.wireMessageIds.clear();
+     this.unappendedHistoryIds = new Set();
+     this.historyWrites = createHistoryWriteChain();
++    this.displayExtras = undefined;
++    this.activeSnapshotTransaction = null;
++    this.observeOnlyRun = false;
+ 
+     if (controller) {
+       this.abortController = null;
+@@ -2017,6 +2102,12 @@ export class AgUiThreadController {
+           : [],
+       ),
+     );
++    let runStreamReasoningParts = new WeakSet<object>();
++    const onCopyReplayPart = (source: object, copy: object) => {
++      if (runStreamReasoningParts.has(source)) {
++        runStreamReasoningParts.add(copy);
++      }
++    };
+     const candidateContexts = new Map<string, ReplayContext>();
+     for (const message of selectedMessages) {
+       if (
+@@ -2028,7 +2119,7 @@ export class AgUiThreadController {
+         originalContent: message.content,
+         accountedResultIds,
+         admittedToolCallIds: actionableToolCallIds(message),
+-        merge: createReplayContentMerger(),
++        merge: createReplayContentMerger(undefined, onCopyReplayPart),
+       });
+     }
+     let replayContexts = new Map<string, ReplayContext>();
+@@ -2039,7 +2130,7 @@ export class AgUiThreadController {
      const hasRunUserBoundary = parent?.message.role === "user" && !resume;
  
      let pendingError: Error | null = null;
@@ -113,7 +1441,16 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
      let assistantMessageId: string | undefined;
      let assistantWireMessageId: string | undefined;
      let snapshotAssistantId: string | undefined;
-@@ -2236,6 +2236,7 @@
+@@ -2067,6 +2158,8 @@ export class AgUiThreadController {
+       string,
+       { message: ThreadAssistantMessage; toolCallIds: ReadonlySet<string> }
+     >();
++    let observeOnly = false;
++    let lastSnapshotCheckpointed = false;
+     const ensureAssistant = (allowRecreate = false): string => {
+       const cached = assistantMessageId;
+       if (cached !== undefined && this.session.tryGetMessage(cached))
+@@ -2236,6 +2329,7 @@ export class AgUiThreadController {
          : snapshot;
      };
  
@@ -121,7 +1458,7 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
      const applyUpdate = (update: ChatModelRunResult) => {
        if (
          !assistantCollided &&
-@@ -2252,6 +2253,10 @@
+@@ -2252,6 +2346,10 @@ export class AgUiThreadController {
        const hasStreamContent =
          Array.isArray(update.content) &&
          update.content.some((part) => part.type !== "data");
@@ -132,7 +1469,201 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
        if (!replayEnded && assistantMessageId === undefined) {
          if (!update.status || update.status.type === "running") return;
          // No matching producer identity arrived: retain native regeneration.
-@@ -2916,6 +2921,11 @@
+@@ -2387,11 +2485,13 @@ export class AgUiThreadController {
+       if (messageId === frameMessageId && resolved !== assistantMessageId) {
+         assistantMessageId = resolved;
+       }
+-      for (const messageId of pendingMessages) {
+-        this.maybeResumeAfterToolResults(
+-          messageId,
+-          replayMessageIds.includes(messageId) ? accountedResultIds : undefined,
+-        );
++      if (!observeOnly) {
++        for (const messageId of pendingMessages) {
++          this.maybeResumeAfterToolResults(
++            messageId,
++            replayMessageIds.includes(messageId) ? accountedResultIds : undefined,
++          );
++        }
+       }
+     };
+ 
+@@ -2610,6 +2710,9 @@ export class AgUiThreadController {
+         wireId,
+       joinStrategy,
+       logger: this.logger,
++      onMaterializeReasoningPart: (part) => {
++        runStreamReasoningParts.add(part);
++      },
+       emit: (update) => {
+         const currentSnapshotAssistant =
+           assistantMessageId === undefined
+@@ -2741,7 +2844,11 @@ export class AgUiThreadController {
+         // retained history, while removals within this frame remain authoritative.
+         for (const ownerId of frameOwnerIds) {
+           const replay = replayContexts.get(ownerId);
+-          if (replay) replay.merge = createReplayContentMerger();
++          if (replay)
++            replay.merge = createReplayContentMerger(
++              undefined,
++              onCopyReplayPart,
++            );
+         }
+         frameOwnerIds.clear();
+         adoptServerMessageId(serverId, true, frameOpenIds);
+@@ -2819,6 +2926,16 @@ export class AgUiThreadController {
+         this.drainingRun?.ignoreEvents
+       )
+         return;
++      if (
++        event.type === "MESSAGES_SNAPSHOT" &&
++        isAgUiSnapshotAborted(event.messages)
++      )
++        return;
++      if (
++        observeOnly &&
++        (event.type === "RUN_ERROR" || event.type === "RUN_CANCELLED")
++      )
++        return;
+       if (event.type === "SUBAGENT_STARTED")
+         runSubagentIds.add(event.subagentRunId);
+       if (event.type === "RUN_FINISHED") {
+@@ -2829,7 +2946,7 @@ export class AgUiThreadController {
+           waiter: null,
+           ignoreEvents: false,
+         };
+-        if (event.outcome?.type === "interrupt")
++        if (!observeOnly && event.outcome?.type === "interrupt")
+           replayInterruptMessageId = assistantMessageId ?? replayTail;
+         const ids =
+           event.outcome?.type === "success"
+@@ -2845,6 +2962,91 @@ export class AgUiThreadController {
+           openToolCallIds.delete(event.toolCallId);
+         }
+       }
++      const snapshotExtras =
++        event.type === "MESSAGES_SNAPSHOT"
++          ? consumeAgUiSnapshotExtras(event.messages)
++          : undefined;
++      const authoritativeReasoning =
++        snapshotExtras?.hasReasoningCompanion === true;
++      const snapshotCheckpointState =
++        event.type === "MESSAGES_SNAPSHOT"
++          ? {
++              prevPinnedSnapshot: this.getSnapshot(),
++              prevSessionExport: this.session.export(),
++              prevState: this.state,
++              prevDisplayExtras: this.displayExtras,
++              prevOptimisticIds: new Set(this.optimisticIds),
++              prevSnapshotHeadMovedAssistantIds: new Set(
++                this.snapshotHeadMovedAssistantIds,
++              ),
++              prevAssistantHistoryParents: new Map(
++                this.assistantHistoryParents,
++              ),
++              prevSubagentParentToolCallIds: new Map(
++                this.subagentParentToolCallIds,
++              ),
++              prevInterruptNamedToolCallIds: new Set(
++                this.interruptNamedToolCallIds,
++              ),
++              prevSnapshotHistoryIds: new Set(this.snapshotHistoryIds),
++              prevPersistedHistoryIds: new Set(this.persistedHistoryIds),
++              prevHistoryMessageIds: new Map(this.historyMessageIds),
++              prevWireMessageIds: new Map(this.wireMessageIds),
++              prevUnappendedHistoryIds: new Set(this.unappendedHistoryIds),
++              prevAggregatorState: aggregator.captureSnapshotState(),
++              prevSnapshotResultIds: new Set(snapshotResultIds),
++              prevHeldMessages: new Map(
++                Array.from(heldMessages, ([k, v]) => [k, new Set(v)]),
++              ),
++              prevImportedRunAssistants: new Set(importedRunAssistants),
++              prevReplayContextsSameAsCandidate:
++                replayContexts === candidateContexts,
++              prevReplayContexts: new Map(
++                Array.from(replayContexts, ([k, v]) => [
++                  k,
++                  {
++                    ...v,
++                    admittedToolCallIds: new Set(v.admittedToolCallIds),
++                    merge: v.merge.clone(),
++                  },
++                ]),
++              ),
++              prevCandidateContexts: new Map(
++                Array.from(candidateContexts, ([k, v]) => [
++                  k,
++                  {
++                    ...v,
++                    admittedToolCallIds: new Set(v.admittedToolCallIds),
++                    merge: v.merge.clone(),
++                  },
++                ]),
++              ),
++              prevAccountedResultIds: new Set(accountedResultIds),
++              prevFrameOwnerIds: new Set(frameOwnerIds),
++              prevAssistantMessageId: assistantMessageId,
++              prevSnapshotCheckpoint: snapshotCheckpoint,
++              prevAssistantParentId: assistantParentId,
++              prevAssistantCollided: assistantCollided,
++              prevAssistantWireMessageId: assistantWireMessageId,
++              prevLatestSnapshot: latestSnapshot,
++              prevSnapshotToolCallIds: new Set(snapshotToolCallIds),
++              prevSnapshotAssistantId: snapshotAssistantId,
++              prevRetainedSnapshots: new Map(retainedSnapshots),
++              prevRunStreamReasoningParts: runStreamReasoningParts,
++              prevLastSnapshotCheckpointed: lastSnapshotCheckpointed,
++            }
++          : undefined;
++      if (event.type === "MESSAGES_SNAPSHOT") {
++        lastSnapshotCheckpointed = false;
++        this.activeSnapshotTransaction = {
++          strict: snapshotExtras !== undefined,
++          dirty: false,
++          hasNextDisplayExtras: snapshotExtras?.displayExtras !== undefined,
++          nextDisplayExtras: snapshotExtras?.displayExtras,
++          stagedHistoryPersists: [],
++          stagedResumeHeadIds: [],
++        };
++      }
+       // A result a snapshot delivers answers its call the way a streamed
+       // TOOL_CALL_RESULT does.
+       if (event.type === "MESSAGES_SNAPSHOT") {
+@@ -2870,6 +3072,7 @@ export class AgUiThreadController {
+         event.type === "TOOL_CALL_ARGS" ||
+         event.type === "ACTIVITY_DELTA" ||
+         event.type === "STATE_DELTA";
++      let txPublished = false;
+       try {
+         const nextAssistantMessageId = this.handleEvent(
+           aggregator,
+@@ -2880,8 +3083,16 @@ export class AgUiThreadController {
+           hasRunUserBoundary,
+           heldMessages,
+           candidateContexts.size ? reconcileReplaySnapshot : undefined,
++          authoritativeReasoning,
++          runStreamReasoningParts,
++          () => {
++            lastSnapshotCheckpointed = true;
++          },
+         );
+         if (event.type === "MESSAGES_SNAPSHOT") {
++          if (nextAssistantMessageId === undefined && lastSnapshotCheckpointed) {
++            runStreamReasoningParts = new WeakSet<object>();
++          }
+           // Assistants a snapshot adds belong to the run's history even when
+           // the run never streams into them. Every import resets the pending
+           // marks, so each snapshot marks them again. The import also routes
+@@ -2911,11 +3122,19 @@ export class AgUiThreadController {
+             const context = replayContexts.get(message.id);
+             const current = this.session.tryGetMessage(message.id)?.message;
+             if (context && current?.content !== message.content) {
+-              context.merge = createReplayContentMerger();
++              context.merge = createReplayContentMerger(
++                undefined,
++                onCopyReplayPart,
++              );
+               frameOwnerIds.delete(message.id);
              }
            }
            assistantMessageId = nextAssistantMessageId;
@@ -144,11 +1675,430 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
            const activeMessage =
              assistantMessageId === undefined
                ? undefined
-@@ -4012,6 +4022,19 @@
+@@ -2955,12 +3174,62 @@ export class AgUiThreadController {
+               toolCallIds: snapshotRecordToolCallIds(record),
+             });
+           }
++          if (authoritativeReasoning) {
++            const activeLiveReasoningParts = lastSnapshotCheckpointed
++              ? undefined
++              : runStreamReasoningParts;
++            for (const [id, entry] of retainedSnapshots) {
++              const wireId = agUiWireMessageId(entry.message);
++              const inSnapshot = event.messages.some(
++                (record) => record?.role === "assistant" && record.id === wireId,
++              );
++              if (!inSnapshot) {
++                retainedSnapshots.set(id, {
++                  ...entry,
++                  message: stripReasoningFromAssistantMessage(
++                    entry.message,
++                    activeLiveReasoningParts,
++                  ),
++                });
++              }
++            }
++          }
+           announcingMove = true;
+           try {
+             aggregator.announceRetained();
+           } finally {
+             announcingMove = false;
+           }
++          const tx = this.activeSnapshotTransaction;
++          if (tx) {
++            if (tx.hasNextDisplayExtras) {
++              this.displayExtras = tx.nextDisplayExtras;
++            } else {
++              this.displayExtras = undefined;
++            }
++            this.activeSnapshotTransaction = null;
++            const staged = tx.stagedHistoryPersists;
++            const stagedResumes = tx.stagedResumeHeadIds;
++            txPublished = true;
++            this.publishUpdate();
++            for (const item of staged) {
++              if (item.kind === "settled") {
++                this.persistSettledAssistant(item.messageId);
++              } else {
++                this.persistAssistantHistory(item.messageId);
++              }
++            }
++            for (const headId of stagedResumes) {
++              if (
++                !this.observeOnlyRun &&
++                !this.abortController &&
++                !this.getPendingToolCalls() &&
++                !this.getPendingInterrupts()
++              ) {
++                this.startResumeRun(headId);
++              }
++            }
++          }
+         }
+         if (event.type === "RUN_ERROR") {
+           settleRunSubagents({
+@@ -2981,7 +3250,124 @@ export class AgUiThreadController {
+         ) {
+           this.setRunning(false);
+         }
++      } catch (error) {
++        if (snapshotCheckpointState) {
++          this.activeSnapshotTransaction = null;
++          this.state = snapshotCheckpointState.prevState;
++          this.displayExtras = snapshotCheckpointState.prevDisplayExtras;
++          this.optimisticIds.clear();
++          for (const id of snapshotCheckpointState.prevOptimisticIds) {
++            this.optimisticIds.add(id);
++          }
++          if (snapshotCheckpointState.prevSessionExport.messages.length === 0) {
++            this.session.clear();
++          } else {
++            this.session.applyExternalMessageRepository(
++              snapshotCheckpointState.prevSessionExport,
++            );
++          }
++          this.snapshot = snapshotCheckpointState.prevPinnedSnapshot;
++          try {
++            (this.activeRunAgent ?? this.agent).messages = toAgUiMessages(
++              this.session.getMessages(),
++            );
++          } catch {
++            // ignore
++          }
++          this.snapshotHeadMovedAssistantIds.clear();
++          for (const id of snapshotCheckpointState.prevSnapshotHeadMovedAssistantIds) {
++            this.snapshotHeadMovedAssistantIds.add(id);
++          }
++          this.assistantHistoryParents.clear();
++          for (const [k, v] of snapshotCheckpointState.prevAssistantHistoryParents) {
++            this.assistantHistoryParents.set(k, v);
++          }
++          this.subagentParentToolCallIds.clear();
++          for (const [k, v] of snapshotCheckpointState.prevSubagentParentToolCallIds) {
++            this.subagentParentToolCallIds.set(k, v);
++          }
++          this.interruptNamedToolCallIds.clear();
++          for (const id of snapshotCheckpointState.prevInterruptNamedToolCallIds) {
++            this.interruptNamedToolCallIds.add(id);
++          }
++          this.snapshotHistoryIds.clear();
++          for (const id of snapshotCheckpointState.prevSnapshotHistoryIds) {
++            this.snapshotHistoryIds.add(id);
++          }
++          this.persistedHistoryIds.clear();
++          for (const id of snapshotCheckpointState.prevPersistedHistoryIds) {
++            this.persistedHistoryIds.add(id);
++          }
++          this.historyMessageIds.clear();
++          for (const [k, v] of snapshotCheckpointState.prevHistoryMessageIds) {
++            this.historyMessageIds.set(k, v);
++          }
++          this.wireMessageIds.clear();
++          for (const [k, v] of snapshotCheckpointState.prevWireMessageIds) {
++            this.wireMessageIds.set(k, v);
++          }
++          this.unappendedHistoryIds.clear();
++          for (const id of snapshotCheckpointState.prevUnappendedHistoryIds) {
++            this.unappendedHistoryIds.add(id);
++          }
++          aggregator.restoreSnapshotState(
++            snapshotCheckpointState.prevAggregatorState,
++          );
++          snapshotResultIds.clear();
++          for (const id of snapshotCheckpointState.prevSnapshotResultIds) {
++            snapshotResultIds.add(id);
++          }
++          heldMessages.clear();
++          for (const [k, v] of snapshotCheckpointState.prevHeldMessages) {
++            heldMessages.set(k, v);
++          }
++          importedRunAssistants.clear();
++          for (const id of snapshotCheckpointState.prevImportedRunAssistants) {
++            importedRunAssistants.add(id);
++          }
++          if (snapshotCheckpointState.prevReplayContextsSameAsCandidate) {
++            candidateContexts.clear();
++            for (const [k, v] of snapshotCheckpointState.prevCandidateContexts) {
++              candidateContexts.set(k, v);
++            }
++            replayContexts = candidateContexts;
++          } else {
++            replayContexts = snapshotCheckpointState.prevReplayContexts;
++            candidateContexts.clear();
++            for (const [k, v] of snapshotCheckpointState.prevCandidateContexts) {
++              candidateContexts.set(k, v);
++            }
++          }
++          accountedResultIds.clear();
++          for (const id of snapshotCheckpointState.prevAccountedResultIds) {
++            accountedResultIds.add(id);
++          }
++          frameOwnerIds = snapshotCheckpointState.prevFrameOwnerIds;
++          assistantMessageId = snapshotCheckpointState.prevAssistantMessageId;
++          snapshotCheckpoint = snapshotCheckpointState.prevSnapshotCheckpoint;
++          assistantParentId = snapshotCheckpointState.prevAssistantParentId;
++          assistantCollided = snapshotCheckpointState.prevAssistantCollided;
++          assistantWireMessageId =
++            snapshotCheckpointState.prevAssistantWireMessageId;
++          latestSnapshot = snapshotCheckpointState.prevLatestSnapshot;
++          snapshotToolCallIds = snapshotCheckpointState.prevSnapshotToolCallIds;
++          snapshotAssistantId = snapshotCheckpointState.prevSnapshotAssistantId;
++          retainedSnapshots.clear();
++          for (const [k, v] of snapshotCheckpointState.prevRetainedSnapshots) {
++            retainedSnapshots.set(k, v);
++          }
++          runStreamReasoningParts =
++            snapshotCheckpointState.prevRunStreamReasoningParts;
++          lastSnapshotCheckpointed =
++            snapshotCheckpointState.prevLastSnapshotCheckpointed;
++          if (txPublished) {
++            deferUpdateNotifications = false;
++            this.publishUpdate();
++          }
++        }
++        throw error;
+       } finally {
++        this.activeSnapshotTransaction = null;
+         deferUpdateNotifications = previousDeferredNotifications;
+         settlingRun = false;
+       }
+@@ -3002,10 +3388,12 @@ export class AgUiThreadController {
+           this.drainingRun = null;
+           closeDrain();
+         }
+-        if (abortSignal.reason === detachReason) settleInterruptedRun();
+-        else cancelRun();
++        if (!observeOnly) {
++          if (abortSignal.reason === detachReason) settleInterruptedRun();
++          else cancelRun();
++        }
+         this.finishRun(abortController);
+-        invokeRuntimeCallback("onCancel", this.onCancel);
++        if (!observeOnly) invokeRuntimeCallback("onCancel", this.onCancel);
+       },
+       { once: true },
+     );
+@@ -3065,6 +3453,14 @@ export class AgUiThreadController {
+             return true;
+           },
+         });
++        registerAgUiObserveOnlyControl(subscriber, () => {
++          observeOnly = true;
++          if (this.abortController === abortController) {
++            this.observeOnlyRun = true;
++          }
++          replayInterruptMessageId = undefined;
++          this.clearDeferredContinuations(abortController, true);
++        });
+         try {
+           runAgentInstance.messages = input.messages;
+           runAgentInstance.threadId = input.threadId;
+@@ -3072,12 +3468,16 @@ export class AgUiThreadController {
+         } catch {
+           // ignore
+         }
+-        if (resumeSource === "connect") {
+-          await runAgentInstance.connectAgent(input, subscriber);
+-        } else {
+-          const runAgent: RunAgentWithRunOptions =
+-            runAgentInstance.runAgent.bind(runAgentInstance);
+-          await runAgent(input, subscriber, { signal: abortSignal });
++        try {
++          if (resumeSource === "connect") {
++            await runAgentInstance.connectAgent(input, subscriber);
++          } else {
++            const runAgent: RunAgentWithRunOptions =
++              runAgentInstance.runAgent.bind(runAgentInstance);
++            await runAgent(input, subscriber, { signal: abortSignal });
++          }
++        } finally {
++          unregisterAgUiObserveOnlyControl(subscriber);
+         }
+       }
+     } catch (error) {
+@@ -3085,12 +3485,16 @@ export class AgUiThreadController {
+       // onRunFailed, which reported it.
+       if (!abortSignal.aborted && !pendingError) {
+         const err = error instanceof Error ? error : new Error(String(error));
+-        if (!runFinished) dispatch({ type: "RUN_ERROR", message: err.message });
++        if (!observeOnly && !runFinished)
++          dispatch({ type: "RUN_ERROR", message: err.message });
+         invokeRuntimeCallback("onError", this.onError, err);
+         pendingError = err;
+       }
+     } finally {
+-      if (this.abortController === abortController) settleInterruptedRun();
++      if (this.abortController === abortController) {
++        if (!observeOnly) settleInterruptedRun();
++        this.observeOnlyRun = false;
++      }
+       // Stop may have finished this run already; a newer run owns its own
+       // writes.
+       if (this.runCount === runNumber) {
+@@ -3113,15 +3517,17 @@ export class AgUiThreadController {
+     if (pendingError) {
+       const err = pendingError;
+       this.reportedErrors.add(err);
+-      this.clearDeferredContinuations(abortController);
++      this.clearDeferredContinuations(abortController, observeOnly);
+       throw err;
+     }
+-    if (superseded) {
++    if (superseded || observeOnly) {
+       this.clearDeferredContinuations(
+         abortController,
+-        generation === this.state.historyMutationGeneration &&
+-          !this.isThreadSwitching?.(),
++        observeOnly ||
++          (generation === this.state.historyMutationGeneration &&
++            !this.isThreadSwitching?.()),
+       );
++      if (!superseded && this.abortController === null) this.setRunning(false);
+       return;
+     }
+ 
+@@ -3723,6 +4129,8 @@ export class AgUiThreadController {
+     snapshotHasActivity: boolean,
+     keepMissingToolCalls: ReadonlySet<string> = new Set(),
+     keepPriorTranscripts = false,
++    authoritativeNestedReasoning = false,
++    liveReasoningParts?: WeakSet<object>,
+   ): ThreadAssistantMessage["content"] {
+     const shouldKeep = (part: ThreadAssistantMessage["content"][number]) =>
+       part.type === "tool-call"
+@@ -3733,7 +4141,14 @@ export class AgUiThreadController {
+               incoming.toolCallId === part.toolCallId,
+           )
+         : part.type === "reasoning"
+-          ? this.showThinking && !snapshotHasReasoning
++          ? authoritativeNestedReasoning
++            ? this.showThinking &&
++              Boolean(liveReasoningParts?.has(part)) &&
++              !next.some(
++                (incoming) =>
++                  incoming.type === "reasoning" && incoming.text === part.text,
++              )
++            : this.showThinking && !snapshotHasReasoning
+           : part.type === "data" && !isActivityPart(part)
+             ? !next.some(
+                 (incoming) =>
+@@ -3745,6 +4160,8 @@ export class AgUiThreadController {
+       previous,
+       this.preserveToolInteractions(previous, next),
+       keepPriorTranscripts,
++      authoritativeNestedReasoning,
++      liveReasoningParts,
+     );
+     if (kept.length === 0) return merged;
+ 
+@@ -3795,6 +4212,8 @@ export class AgUiThreadController {
+     previous: ThreadAssistantMessage["content"],
+     next: ThreadAssistantMessage["content"],
+     keepPriorTranscripts: boolean,
++    authoritativeNestedReasoning = false,
++    liveReasoningParts?: WeakSet<object>,
+   ): ThreadAssistantMessage["content"] {
+     const nestedIds = new Set<string>();
+     for (const part of previous) {
+@@ -3845,8 +4264,23 @@ export class AgUiThreadController {
+       if (part.type !== "tool-call") return [part];
+       const prior = previousCalls.get(part.toolCallId);
+       if (prior?.messages === undefined) return [part];
+-      if (part.messages === undefined)
+-        return [{ ...part, messages: prior.messages }];
++      if (part.messages === undefined) {
++        return [
++          {
++            ...part,
++            messages: authoritativeNestedReasoning
++              ? prior.messages.map((nested) =>
++                  nested.role === "assistant"
++                    ? stripReasoningFromAssistantMessage(
++                        nested,
++                        liveReasoningParts,
++                      )
++                    : nested,
++                )
++              : prior.messages,
++          },
++        ];
++      }
+       if (part.messages.length === 0) return [part];
+       return [
+         {
+@@ -3855,6 +4289,8 @@ export class AgUiThreadController {
+             prior.messages,
+             part.messages,
+             keepPriorTranscripts,
++            authoritativeNestedReasoning,
++            liveReasoningParts,
+           ),
+         },
+       ];
+@@ -3873,6 +4309,8 @@ export class AgUiThreadController {
+     prior: readonly ThreadMessage[],
+     next: readonly ThreadMessage[],
+     importingSnapshot: boolean,
++    authoritativeNestedReasoning = false,
++    liveReasoningParts?: WeakSet<object>,
+   ): readonly ThreadMessage[] {
+     const priorById = new Map(prior.map((message) => [message.id, message]));
+     const merged = next.map((message) => {
+@@ -3882,7 +4320,8 @@ export class AgUiThreadController {
+       let content = this.mergeSnapshotAssistantContent(
+         previous.content,
+         this.preserveToolResults(previous.content, message.content),
+-        message.content.some((part) => part.type === "reasoning"),
++        authoritativeNestedReasoning ||
++          message.content.some((part) => part.type === "reasoning"),
+         message.content.some(isActivityPart),
+         new Set(
+           Array.from(
+@@ -3891,6 +4330,8 @@ export class AgUiThreadController {
+           ),
+         ),
+         importingSnapshot,
++        authoritativeNestedReasoning,
++        liveReasoningParts,
+       );
+       const priorText = textOf(previous.content);
+       const incomingText = textOf(message.content);
+@@ -3927,7 +4368,17 @@ export class AgUiThreadController {
+     if (!importingSnapshot) return merged;
+     const mergedById = new Map(merged.map((message) => [message.id, message]));
+     return [
+-      ...prior.map((message) => mergedById.get(message.id) ?? message),
++      ...prior.map((message) => {
++        const matched = mergedById.get(message.id);
++        if (matched !== undefined) return matched;
++        if (authoritativeNestedReasoning && message.role === "assistant") {
++          return stripReasoningFromAssistantMessage(
++            message,
++            liveReasoningParts,
++          );
++        }
++        return message;
++      }),
+       ...merged.filter((message) => !priorById.has(message.id)),
+     ];
+   }
+@@ -3972,6 +4423,9 @@ export class AgUiThreadController {
+     hasRunUserBoundary: boolean,
+     heldMessages: ReadonlyMap<string, unknown>,
+     reconcileSnapshot?: SnapshotMessageReconciler,
++    authoritativeReasoning = false,
++    liveReasoningParts?: WeakSet<object>,
++    onCheckpoint?: () => void,
+   ): string | undefined {
+     if (
+       event.type === "SUBAGENT_STARTED" &&
+@@ -4012,6 +4466,22 @@ export class AgUiThreadController {
        }
        case "MESSAGES_SNAPSHOT": {
          aggregator.handle(event);
 +        if (aggregator.checkpointSnapshot()) {
++          onCheckpoint?.();
 +          this.importMessagesSnapshot(
 +            event.messages,
 +            undefined,
@@ -158,13 +2108,25 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
 +            new Map(),
 +            undefined,
 +            true,
++            authoritativeReasoning,
++            undefined,
 +          );
 +          return undefined;
 +        }
          const previousHeadId = this.session.headId;
          const activeAssistant =
            activeAssistantId === undefined
-@@ -4325,6 +4348,10 @@
+@@ -4028,6 +4498,9 @@ export class AgUiThreadController {
+           hasRunUserBoundary,
+           heldMessages,
+           reconcileSnapshot,
++          false,
++          authoritativeReasoning,
++          liveReasoningParts,
+         );
+         const headId = this.session.headId;
+         const head =
+@@ -4325,6 +4798,12 @@ export class AgUiThreadController {
      hasRunUserBoundary: boolean,
      heldMessages: ReadonlyMap<string, unknown>,
      reconcileSnapshot?: SnapshotMessageReconciler,
@@ -172,10 +2134,60 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
 +    // what earlier snapshots or events put on a message instead of merging
 +    // reasoning and activity parts into it.
 +    authoritative = false,
++    authoritativeReasoning = false,
++    liveReasoningParts?: WeakSet<object>,
    ) {
      try {
        const activeAssistantItem = activeAssistantId
-@@ -4389,15 +4416,20 @@
+@@ -4367,37 +4846,63 @@ export class AgUiThreadController {
+             generateId(),
+             fallbackStatus,
+           );
++          const stripAllHarnxDisplay =
++            !this.activeSnapshotTransaction?.hasNextDisplayExtras;
++          const mergedCustom =
++            previous === undefined
++              ? stripNullHarnxDisplay(
++                  imported.metadata.custom,
++                  stripAllHarnxDisplay,
++                )
++              : stripNullHarnxDisplay(
++                  mergeAgUiNamespace(
++                    previous.metadata.custom,
++                    imported.metadata.custom,
++                  ),
++                  stripAllHarnxDisplay,
++                );
+           converted.push(
+             previous === undefined
+-              ? imported
++              ? ({
++                  ...imported,
++                  metadata: {
++                    ...imported.metadata,
++                    custom: mergedCustom ?? {},
++                  },
++                } as ThreadMessage)
+               : ({
+                   ...imported,
+                   id: previous.id,
+                   metadata: {
+                     ...imported.metadata,
+-                    custom: mergeAgUiNamespace(
+-                      previous.metadata.custom,
+-                      imported.metadata.custom,
+-                    ),
++                    custom: mergedCustom ?? {},
+                   },
+                 } as ThreadMessage),
+           );
+         } catch (error) {
++          if (this.activeSnapshotTransaction?.strict) {
++            throw error;
++          }
+           this.logger.error?.(
+             "[agui] failed to import message from snapshot",
+             error,
            );
          }
        }
@@ -189,7 +2201,7 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
 -          message.role === "assistant" && message.content.some(isActivityPart),
 -      );
 +      const snapshotHasReasoning =
-+        authoritative ||
++        authoritativeReasoning ||
 +        converted.some(
 +          (message) =>
 +            message.role === "assistant" &&
@@ -205,13 +2217,394 @@ diff --git a/src/runtime/AgUiThreadController.ts b/src/runtime/AgUiThreadControl
        for (let index = 0; index < converted.length; index++) {
          const convertedMessage = converted[index]!;
          const existing = this.session.tryGetMessage(
+@@ -4443,6 +4948,8 @@ export class AgUiThreadController {
+                   snapshotHasActivity,
+                   new Set(),
+                   true,
++                  authoritativeReasoning,
++                  liveReasoningParts,
+                 ),
+               }
+             : snapshot;
+@@ -4475,7 +4982,14 @@ export class AgUiThreadController {
+             activeIndex < 0 &&
+             activeAssistant?.content.some((part) => part.type !== "data");
+           if (includesStreamedPrefix && activeAssistant) {
+-            runMessages.unshift(activeAssistant);
++            runMessages.unshift(
++              authoritativeReasoning
++                ? stripReasoningFromAssistantMessage(
++                    activeAssistant,
++                    liveReasoningParts,
++                  )
++                : activeAssistant,
++            );
+           }
+           if (runMessages.length > 1) {
+             const [first, ...rest] = runMessages;
+@@ -4556,7 +5070,14 @@ export class AgUiThreadController {
+           (activeAssistantParentId !== undefined &&
+             converted.at(-1)?.id === activeAssistantParentId));
+       if (preservesActiveAssistant) {
+-        converted.push(activeAssistant);
++        converted.push(
++          authoritativeReasoning
++            ? stripReasoningFromAssistantMessage(
++                activeAssistant,
++                liveReasoningParts,
++              )
++            : activeAssistant,
++        );
+       }
+       this.applyExternalMessages(converted);
+       if (activeAssistant !== undefined) {
+@@ -4572,6 +5093,9 @@ export class AgUiThreadController {
+         }
+       }
+     } catch (error) {
++      if (this.activeSnapshotTransaction?.strict) {
++        throw error;
++      }
+       this.logger.error?.("[agui] failed to import messages snapshot", error);
+     }
+   }
+@@ -4619,6 +5143,13 @@ export class AgUiThreadController {
+   }
+ 
+   private persistSettledAssistant(messageId: string): void {
++    if (this.activeSnapshotTransaction) {
++      this.activeSnapshotTransaction.stagedHistoryPersists.push({
++        kind: "settled",
++        messageId,
++      });
++      return;
++    }
+     const item = this.session.tryGetMessage(messageId);
+     if (!this.history?.update || !item) return;
+     if (!this.isTerminalStatus(item.message.status)) return;
+@@ -4634,6 +5165,13 @@ export class AgUiThreadController {
+   }
+ 
+   private persistAssistantHistory(messageId: string) {
++    if (this.activeSnapshotTransaction) {
++      this.activeSnapshotTransaction.stagedHistoryPersists.push({
++        kind: "assistant",
++        messageId,
++      });
++      return;
++    }
+     const history = this.history;
+     if (!history) return;
+     const historyWrites = this.historyWrites;
+diff --git a/src/runtime/adapter/conversions.ts b/src/runtime/adapter/conversions.ts
+index 5c3e49667b62a83bccd27dfae16bda57ad901b76..cab38006259302fdfb057b0b6386c9701719fc98 100644
+--- a/src/runtime/adapter/conversions.ts
++++ b/src/runtime/adapter/conversions.ts
+@@ -215,16 +215,33 @@ function toSnapshotCustom(
+   };
+ }
+ 
++const HARNX_DISPLAY_META_KEY = "__harnx_display";
++
++function withoutHarnxDisplayMetadata(
++  record: Record<string, unknown>,
++): Record<string, unknown> {
++  if (!(HARNX_DISPLAY_META_KEY in record)) {
++    return record;
++  }
++  const { [HARNX_DISPLAY_META_KEY]: _display, ...rest } = record;
++  return rest;
++}
++
+ function toAgUiMessageMetadata(
+   metadata: unknown,
+ ): Record<string, unknown> | undefined {
+   const custom = readCustomMetadata(metadata);
+   const namespaced = readNamespacedMetadata(metadata);
+   if (isObject(namespaced.messageMetadata)) {
+-    return { ...namespaced.messageMetadata };
++    if (!(HARNX_DISPLAY_META_KEY in namespaced.messageMetadata)) {
++      return { ...namespaced.messageMetadata };
++    }
++    const cleaned = withoutHarnxDisplayMetadata(namespaced.messageMetadata);
++    return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+   }
+   const { [AG_UI_METADATA_NAMESPACE]: _state, ...wire } = custom;
+-  return Object.keys(wire).length > 0 ? wire : undefined;
++  const cleaned = withoutHarnxDisplayMetadata(wire);
++  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+ }
+ 
+ function withAgUiMessageMetadata(metadata: unknown): {
+diff --git a/src/runtime/adapter/replay-content.ts b/src/runtime/adapter/replay-content.ts
+index 396e392493961c1db92606e73439e009c3dabb28..2d22a393290f25e2ac527a1143f3bfb573ff223e 100644
+--- a/src/runtime/adapter/replay-content.ts
++++ b/src/runtime/adapter/replay-content.ts
+@@ -224,19 +224,32 @@ function pruneContent(
+   return { content: kept, hasCurrent };
+ }
+ 
+-export function createReplayContentMerger(): (
++export type ReplayContentMerger = ((
+   previous: Content,
+   next: Content,
+-) => Content {
++) => Content) & {
++  clone: () => ReplayContentMerger;
++};
++
++export function createReplayContentMerger(
++  initialOwned?: Iterable<string>,
++  onCopyPart?: (source: Part, copy: Part) => void,
++): ReplayContentMerger {
+   // Remember stream-owned identities, never a second copy of tool payloads.
+-  const owned = new Set<string>();
+-  return (previous, next) => {
++  const owned = new Set<string>(initialOwned);
++  const merge = ((previous: Content, next: Content) => {
+     const present = new Set<string>();
+     visitContent(next, [], (key) => present.add(key));
+     for (const key of present) owned.add(key);
+-    return pruneContent(mergeReplayContent(previous, next), [], present, owned)
+-      .content;
+-  };
++    return pruneContent(
++      mergeReplayContent(previous, next, onCopyPart),
++      [],
++      present,
++      owned,
++    ).content;
++  }) as ReplayContentMerger;
++  merge.clone = () => createReplayContentMerger(owned, onCopyPart);
++  return merge;
+ }
+ 
+ function nestedToolIds(content: Content): Set<string> {
+@@ -253,7 +266,11 @@ function nestedToolIds(content: Content): Set<string> {
+   return nestedIds;
+ }
+ 
+-function mergeReplayContent(previous: Content, next: Content): Content {
++function mergeReplayContent(
++  previous: Content,
++  next: Content,
++  onCopyPart?: (source: Part, copy: Part) => void,
++): Content {
+   const nestedIds = nestedToolIds(previous);
+   const incomingNestedIds = nestedToolIds(next);
+   const movingRoots = new Map(
+@@ -299,7 +316,9 @@ function mergeReplayContent(previous: Content, next: Content): Content {
+       old.text.startsWith(fresh.text) &&
+       old.text.length > fresh.text.length
+     ) {
+-      return { ...fresh, text: old.text };
++      const merged = { ...fresh, text: old.text };
++      onCopyPart?.(fresh, merged);
++      return merged;
+     }
+     return fresh;
+   });
 diff --git a/src/runtime/adapter/run-aggregator.ts b/src/runtime/adapter/run-aggregator.ts
+index 27e015076a0b2e5e4553071781dd1cf1a90ae4fc..5f585ecc4be1b07c91fe55dc2b639b758aff6c49 100644
 --- a/src/runtime/adapter/run-aggregator.ts
 +++ b/src/runtime/adapter/run-aggregator.ts
-@@ -337,6 +337,34 @@
+@@ -262,6 +262,100 @@ const createMessageBuffer = (id?: string): MessageBuffer => ({
+   reportedServerMessageId: undefined,
+ });
+ 
++export type RunAggregatorSnapshotState = {
++  readonly __runAggregatorSnapshotState: unique symbol;
++};
++
++type RunAggregatorSnapshotStateInternal = {
++  status: ChatModelRunResult["status"] | undefined;
++  interrupts: AgUiInterrupt[] | undefined;
++  pendingToolCallIds: string[] | undefined;
++  pendingSnapshotText: Map<string, string>;
++  current: MessageBuffer;
++  bufIsCurrent: boolean;
++  bufRetainedKey: string | undefined;
++  bufFallback: MessageBuffer | undefined;
++  retained: Map<string, MessageBuffer>;
++  unannouncedKey: string | undefined;
++  unannouncedFallback: MessageBuffer | undefined;
++  serverMessageIdReported: boolean;
++  lastTextMessageId: string | undefined;
++};
++
++const cloneMessageBuffer = (b: MessageBuffer): MessageBuffer => ({
++  id: b.id,
++  textParts: new Map(
++    Array.from(b.textParts, ([k, v]) => [k, { buffer: v.buffer }]),
++  ),
++  openTextFrames: new Set(b.openTextFrames),
++  activeTextMessageIdByScope: new Map(b.activeTextMessageIdByScope),
++  reasoningParts: new Map(
++    Array.from(b.reasoningParts, ([k, v]) => [
++      k,
++      {
++        buffer: v.buffer,
++        ...(v.timing ? { timing: { ...v.timing } } : {}),
++      },
++    ]),
++  ),
++  reasoningSignatures: new Map(b.reasoningSignatures),
++  reasoningSignatureIds: new Map(b.reasoningSignatureIds),
++  hiddenSignatures: new Map(b.hiddenSignatures),
++  hiddenSignatureAnchors: new Map(b.hiddenSignatureAnchors),
++  hiddenBlockAnchors: new Map(b.hiddenBlockAnchors),
++  hiddenReasoningIds: new Set(b.hiddenReasoningIds),
++  stepOpeningReasoning: new Set(b.stepOpeningReasoning),
++  hiddenActiveReasoningId: b.hiddenActiveReasoningId,
++  hasEmittedOpaqueReasoning: b.hasEmittedOpaqueReasoning,
++  loggedDroppedOpaqueIds: new Set(b.loggedDroppedOpaqueIds),
++  reasoningMessageIds: new Map(b.reasoningMessageIds),
++  activeReasoningKeyByScope: new Map(b.activeReasoningKeyByScope),
++  subagentRuns: new Map(
++    Array.from(b.subagentRuns, ([k, v]) => [
++      k,
++      {
++        ...v,
++        status: { ...v.status },
++        ...(v.interruptIds ? { interruptIds: [...v.interruptIds] } : {}),
++      },
++    ]),
++  ),
++  nestingMemo: undefined,
++  toolCalls: new Map(
++    Array.from(b.toolCalls, ([k, v]) => [
++      k,
++      {
++        ...v,
++        ...(v.argsTextScanner
++          ? {
++              argsTextScanner: {
++                ...v.argsTextScanner,
++                stack: [...v.argsTextScanner.stack],
++              },
++            }
++          : {}),
++        ...(v.parsedArgs ? { parsedArgs: { ...v.parsedArgs } } : {}),
++        ...(v.modelContent ? { modelContent: [...v.modelContent] } : {}),
++        ...(v.resultMetadata ? { resultMetadata: { ...v.resultMetadata } } : {}),
++      },
++    ]),
++  ),
++  a2uiBuckets: new Map(
++    Array.from(b.a2uiBuckets, ([k, v]) => [k, new Map(v)]),
++  ),
++  a2uiToolCallIds: new Set(b.a2uiToolCallIds),
++  activityParts: new Map(
++    Array.from(b.activityParts, ([k, v]) => [k, { ...v }]),
++  ),
++  lastResolvedToolCallIdByScope: new Map(b.lastResolvedToolCallIdByScope),
++  partOrder: b.partOrder.map((entry) => ({ ...entry })),
++  lastReasoningBeforeToolCall: b.lastReasoningBeforeToolCall
++    ? { ...b.lastReasoningBeforeToolCall }
++    : undefined,
++  textPartCounter: b.textPartCounter,
++  reportedServerMessageId: b.reportedServerMessageId,
++});
++
+ export type RetainedMessageState = {
+   messageId: string;
+   /** A root text frame or a sub-agent run is still open. */
+@@ -286,6 +380,7 @@ export type RunAggregatorOptions = {
+     messageId: string,
+     openToolCallIds: string[],
+   ) => string | void;
++  onMaterializeReasoningPart?: (part: object) => void;
+ };
+ 
+ /**
+@@ -309,6 +404,9 @@ export class RunAggregator {
+   private readonly onRetainedMessage: RunAggregatorOptions["onRetainedMessage"];
+   private readonly canRetainMessage: RunAggregatorOptions["canRetainMessage"];
+   private readonly resolveMessageId: (wireId: string) => string;
++  private readonly onMaterializeReasoningPart:
++    | ((part: object) => void)
++    | undefined;
+ 
+   private status: ChatModelRunResult["status"] | undefined;
+   private interrupts: AgUiInterrupt[] | undefined;
+@@ -337,6 +435,108 @@ export class RunAggregator {
      this.onRetainedMessage = options.onRetainedMessage;
      this.canRetainMessage = options.canRetainMessage;
      this.resolveMessageId = options.resolveMessageId ?? ((id) => id);
++    this.onMaterializeReasoningPart = options.onMaterializeReasoningPart;
++  }
++
++  captureSnapshotState(): RunAggregatorSnapshotState {
++    const retained = new Map<string, MessageBuffer>();
++    let bufRetainedKey: string | undefined;
++    let unannouncedKey: string | undefined;
++    for (const [key, value] of this.retained) {
++      if (value === this.buf) bufRetainedKey = key;
++      if (value === this.unannounced) unannouncedKey = key;
++      retained.set(key, cloneMessageBuffer(value));
++    }
++    const bufIsCurrent = this.buf === this.current;
++    const state: RunAggregatorSnapshotStateInternal = {
++      status: this.status ? { ...this.status } : undefined,
++      interrupts: this.interrupts
++        ? this.interrupts.map((item) => ({ ...item }))
++        : undefined,
++      pendingToolCallIds: this.pendingToolCallIds
++        ? [...this.pendingToolCallIds]
++        : undefined,
++      pendingSnapshotText: new Map(this.pendingSnapshotText),
++      current: cloneMessageBuffer(this.current),
++      bufIsCurrent,
++      bufRetainedKey,
++      bufFallback:
++        !bufIsCurrent && bufRetainedKey === undefined
++          ? cloneMessageBuffer(this.buf)
++          : undefined,
++      retained,
++      unannouncedKey,
++      unannouncedFallback:
++        this.unannounced !== undefined && unannouncedKey === undefined
++          ? cloneMessageBuffer(this.unannounced)
++          : undefined,
++      serverMessageIdReported: this.serverMessageIdReported,
++      lastTextMessageId: this.lastTextMessageId,
++    };
++    return state as unknown as RunAggregatorSnapshotState;
++  }
++
++  restoreSnapshotState(snapshot: RunAggregatorSnapshotState): void {
++    const internal = snapshot as unknown as RunAggregatorSnapshotStateInternal;
++    this.status = internal.status ? { ...internal.status } : undefined;
++    this.interrupts = internal.interrupts
++      ? internal.interrupts.map((item) => ({ ...item }))
++      : undefined;
++    this.pendingToolCallIds = internal.pendingToolCallIds
++      ? [...internal.pendingToolCallIds]
++      : undefined;
++    this.pendingSnapshotText.clear();
++    for (const [k, v] of internal.pendingSnapshotText) {
++      this.pendingSnapshotText.set(k, v);
++    }
++    this.retained.clear();
++    for (const [k, v] of internal.retained) {
++      this.retained.set(k, cloneMessageBuffer(v));
++    }
++    this.current = cloneMessageBuffer(internal.current);
++    this.buf = internal.bufIsCurrent
++      ? this.current
++      : internal.bufRetainedKey !== undefined
++        ? (this.retained.get(internal.bufRetainedKey) ?? this.current)
++        : internal.bufFallback !== undefined
++          ? cloneMessageBuffer(internal.bufFallback)
++          : this.current;
++    this.unannounced =
++      internal.unannouncedKey !== undefined
++        ? this.retained.get(internal.unannouncedKey)
++        : internal.unannouncedFallback !== undefined
++          ? cloneMessageBuffer(internal.unannouncedFallback)
++          : undefined;
++    this.serverMessageIdReported = internal.serverMessageIdReported;
++    this.lastTextMessageId = internal.lastTextMessageId;
 +  }
 +
 +  // A closed round is already represented by the snapshot's rows, so starting
@@ -243,3 +2636,121 @@ diff --git a/src/runtime/adapter/run-aggregator.ts b/src/runtime/adapter/run-agg
    }
  
    hasToolCall(toolCallId: string): boolean {
+@@ -1710,14 +1910,16 @@ export class RunAggregator {
+               ...(reasoningId !== undefined ? { reasoningId } : {}),
+               ...(encryptedValue !== undefined ? { encryptedValue } : {}),
+             };
+-            snapshot.push({
++            const reasoningPart = {
+               type: "reasoning",
+               text: buffer,
+               ...(entry?.timing ? { timing: entry.timing } : {}),
+               ...(Object.keys(meta).length > 0
+                 ? { providerMetadata: { [AG_UI_METADATA_NAMESPACE]: meta } }
+                 : {}),
+-            } as const);
++            } as const;
++            this.onMaterializeReasoningPart?.(reasoningPart);
++            snapshot.push(reasoningPart);
+             materialized();
+           } else if (isRoot && ctx.root) {
+             // A retracted empty block still carries transport state: without
+diff --git a/src/runtime/snapshotExtras.ts b/src/runtime/snapshotExtras.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..339d59da9beb3631ca6f10b274a243c95b9181f9
+--- /dev/null
++++ b/src/runtime/snapshotExtras.ts
+@@ -0,0 +1,69 @@
++export type AgUiSnapshotExtrasEntry = {
++  readonly displayExtras?: unknown;
++  readonly hasReasoningCompanion?: boolean;
++};
++
++const snapshotExtrasRegistry = new WeakMap<
++  readonly unknown[],
++  AgUiSnapshotExtrasEntry
++>();
++
++const observeOnlyControls = new WeakMap<object, () => void>();
++
++const abortedSnapshots = new WeakSet<readonly unknown[]>();
++
++export function registerAgUiSnapshotExtras(
++  messages: readonly unknown[],
++  entry: AgUiSnapshotExtrasEntry,
++): void {
++  snapshotExtrasRegistry.set(messages, entry);
++}
++
++export function unregisterAgUiSnapshotExtras(
++  messages: readonly unknown[],
++): void {
++  snapshotExtrasRegistry.delete(messages);
++}
++
++export function getAgUiSnapshotExtras(
++  messages: readonly unknown[],
++): AgUiSnapshotExtrasEntry | undefined {
++  return snapshotExtrasRegistry.get(messages);
++}
++
++export function consumeAgUiSnapshotExtras(
++  messages: readonly unknown[],
++): AgUiSnapshotExtrasEntry | undefined {
++  const entry = snapshotExtrasRegistry.get(messages);
++  if (entry !== undefined) {
++    snapshotExtrasRegistry.delete(messages);
++  }
++  return entry;
++}
++
++export function registerAgUiObserveOnlyControl(
++  subscriber: object,
++  markObserveOnly: () => void,
++): void {
++  observeOnlyControls.set(subscriber, markObserveOnly);
++}
++
++export function unregisterAgUiObserveOnlyControl(subscriber: object): void {
++  observeOnlyControls.delete(subscriber);
++}
++
++export function markAgUiRunObserveOnly(
++  subscriber: object | undefined,
++): void {
++  if (!subscriber) return;
++  observeOnlyControls.get(subscriber)?.();
++}
++
++export function markAgUiSnapshotAborted(messages: readonly unknown[]): void {
++  snapshotExtrasRegistry.delete(messages);
++  abortedSnapshots.add(messages);
++}
++
++export function isAgUiSnapshotAborted(messages: readonly unknown[]): boolean {
++  return abortedSnapshots.has(messages);
++}
+diff --git a/src/runtime/types.ts b/src/runtime/types.ts
+index f04e95a923ae25dd647a05d3feb2f296ed8f8963..bc97c335ea32a22ab28b054230f88fb62d5e18c8 100644
+--- a/src/runtime/types.ts
++++ b/src/runtime/types.ts
+@@ -218,6 +218,7 @@ export type AgUiRuntimeExtras = {
+       | ReadonlyJSONValue
+       | ((prev: ReadonlyJSONValue | undefined) => ReadonlyJSONValue),
+   ) => void;
++  displayExtras?: unknown;
+ };
+ 
+ export type AgUiRunFinishedOutcome =
+diff --git a/src/useAgUiRuntime.ts b/src/useAgUiRuntime.ts
+index 47ba1638d17d3fb7e9d272efbf5e3ec6d01480b5..14bd6fffabb2e97c16581c19444f5a7d3ff773e2 100644
+--- a/src/useAgUiRuntime.ts
++++ b/src/useAgUiRuntime.ts
+@@ -334,6 +334,7 @@ export function useAgUiRuntime(
+           steerAway: (message, responses) => core.steerAway(message, responses),
+           state: snapshot.state,
+           setState: (next) => core.setState(next),
++          displayExtras: snapshot.displayExtras,
+         }),
+         unstable_enableToolInvocations: true,
+         unstable_isClientToolCall: (toolCall) =>

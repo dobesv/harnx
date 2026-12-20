@@ -121,10 +121,12 @@ export function SubAgentRow({
   note,
   nowMs,
   onOpen,
+  observerError,
 }: {
   note: SubAgentNote;
   nowMs: number;
   onOpen: SubAgentSessionNotesProps['onOpen'];
+  observerError?: string | null;
 }) {
   const [requestedStop, setRequestedStop] = useState<'cancelling' | 'unconfirmed'>();
   const [error, setError] = useState<string>();
@@ -199,6 +201,11 @@ export function SubAgentRow({
         </button>
       )}
       {error && <span role="alert">{error}</span>}
+      {!isTerminal && observerError && (
+        <span role="alert" className="aui-sub-agent-observer-error">
+          Observer error: {observerError}
+        </span>
+      )}
       <SubAgentPendingControls
         note={note}
         isTerminal={isTerminal}

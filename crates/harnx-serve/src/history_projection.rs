@@ -18,22 +18,47 @@ pub type HistoryReasoning = BTreeMap<String, Vec<String>>;
 /// whose stored result carries a key appear; keys are never recomputed here.
 pub type HistoryToolCoalesce = BTreeMap<String, String>;
 
+/// Safe Web labels keyed only by user row IDs in the corresponding projection.
+/// Derived presentation data; never persist or use for prompt classification.
+pub type HistoryRuntimeNotes = BTreeMap<String, String>;
+
+fn runtime_note_label(text: &str) -> String {
+    const MAX_SCALARS: usize = 120;
+    let label =
+        harnx_core::runtime_note::known_summary(text).unwrap_or_else(|| "Runtime note".to_owned());
+    if label.chars().count() <= MAX_SCALARS {
+        label
+    } else {
+        label.chars().take(MAX_SCALARS - 1).chain(['…']).collect()
+    }
+}
+
+pub(crate) fn is_runtime_note(message: &Message) -> bool {
+    harnx_core::runtime_note::is_display_runtime_note(
+        message.id.as_deref(),
+        &message.role,
+        &message.content,
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectedMessage {
     pub rows: Vec<AgUiMessage>,
     pub reasoning: Option<(String, Vec<String>)>,
     /// `(tool_call_id, coalesce_key)` for this message's keyed tool calls.
     pub tool_coalesce: Vec<(String, String)>,
+    pub runtime_note: Option<(String, String)>,
 }
 
 pub(crate) fn project_message(message: &Message, ordinal: usize) -> ProjectedMessage {
-    project_message_with_ids(message, ordinal, None)
+    project_message_with_ids(message, ordinal, None, is_runtime_note(message))
 }
 
 pub(crate) fn project_message_with_ids(
     message: &Message,
     ordinal: usize,
     generated: Option<&harnx_runtime::observer_replay::GeneratedIds>,
+    is_runtime_note: bool,
 ) -> ProjectedMessage {
     let id = message
         .id
@@ -48,12 +73,16 @@ pub(crate) fn project_message_with_ids(
             split_history_reasoning(text)
         }
         _ => {
+            let text = message.content.to_text();
+            let runtime_note = (is_runtime_note && message.role.is_user())
+                .then(|| (id.to_string(), runtime_note_label(&text)));
             return ProjectedMessage {
                 rows: vec![AgUiMessage::new(
                     ag_ui_role_for_history(message.role),
                     id,
-                    message.content.to_text(),
+                    text,
                 )],
+                runtime_note,
                 ..ProjectedMessage::default()
             };
         }
@@ -80,6 +109,7 @@ pub(crate) fn project_message_with_ids(
         rows,
         reasoning,
         tool_coalesce,
+        runtime_note: None,
     }
 }
 
