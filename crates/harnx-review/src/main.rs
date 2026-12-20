@@ -2,21 +2,19 @@
 
 use std::process::ExitCode;
 
-use anyhow::Context;
 use clap::Parser;
 use harnx_nats_common::connect::NatsConnection;
 use harnx_review::{
     config::Cli,
-    github::Github,
     reviews::ReviewStore,
+    runtime::{self, Runtime},
     tools::{self, ReviewTools, ToolDeps},
     Service,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
-mod startup;
 
 fn main() -> ExitCode {
     // Before askpass: the supervised git's environment also carries the askpass variable.
@@ -51,94 +49,78 @@ fn main() -> ExitCode {
     }
 }
 
-// qual:allow(iosp) reason: "the local-mode branch only picks which server to run; the hosted path is unchanged"
+// qual:allow(iosp) reason: "only dispatches: --list-tools, else the review service"
 async fn run() -> anyhow::Result<()> {
     let args = std::env::args().collect::<Vec<_>>();
     if let Some(format) = harnx_review::tools::requested_listing(&args)? {
         print!("{}", harnx_review::tools::render_listing(format)?);
         return Ok(());
     }
-    let mut cli = Cli::parse();
-    if cli.local_mode {
-        return run_local(cli).await;
-    }
-    let addr = cli.addr;
-    let auth_config = cli.auth_config.take();
-    let review_policy = cli.review.policy();
-    let tools = startup::ToolOptions {
-        enabled: cli.harnx_tools,
-        session_cluster: cli.session_cluster.take(),
-    };
-    let backend = std::mem::take(&mut cli.github).into_backend()?;
-    let config = cli.service_config()?;
-    let github = Github::new(backend)?;
-    let service = Service::new(config, github).await?;
-    let configured = startup::configure(auth_config, service.clone(), review_policy, tools).await?;
-    let reviews = configured.reviews;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("bind review listener")?;
-    eprintln!(
-        "harnx-review listening on {}; content routes require browser authorization",
-        listener.local_addr()?
-    );
-    let sweeper = startup::maintenance(service, reviews.clone());
-    let result = serve(listener, configured.router, reviews, configured.tools).await;
-    sweeper.abort();
-    result
+    serve(Cli::parse()).await
 }
 
-async fn run_local(mut cli: Cli) -> anyhow::Result<()> {
+/// Starts the runtime --auth-config selects, then serves HTTP and the `reviews` tools until
+/// shutdown.
+async fn serve(mut cli: Cli) -> anyhow::Result<()> {
     let session_cluster = cli.session_cluster.take();
-    let settings = harnx_review::local::settings_from_cli(cli)?;
-    let replicas = settings.nats.resolved_replicas();
+    let settings = runtime::settings_from_cli(cli).await?;
     let retention = settings.policy.retention;
-    let (runtime, listener) = harnx_review::local::LocalRuntime::start(settings).await?;
+    let (runtime, listener) = Runtime::start(settings).await?;
     let tools = ReviewTools::open(ToolDeps {
         service: runtime.service.clone(),
         store: runtime.store.clone(),
         nats: runtime.nats.clone(),
-        replicas,
+        replicas: runtime.replicas,
         retention,
-        local: Some(runtime.access.clone()),
+        access: runtime.access.clone(),
         session_cluster,
-        plans: Some(runtime.plans.clone()),
+        plans: runtime.active_plans(),
     })
     .await?;
     let connection = NatsConnection {
         client: runtime.nats.clone(),
-        replicas,
+        replicas: runtime.replicas,
     };
-    eprintln!(
-        "harnx-review local mode listening on http://{}/",
-        runtime.addr
-    );
-    let sweeper = startup::maintenance(runtime.service.clone(), Some(runtime.store.clone()));
-    let result = serve(
-        listener,
-        runtime.router(),
+    announce(runtime.access.auth_required(), runtime.addr);
+    let sweeper = maintenance(runtime.service.clone(), runtime.store.clone());
+    let tool_server = move |stop: CancellationToken| {
+        tools::serve(tools, connection, tools::scope_from_env(), stop)
+    };
+    let result = tools::serve_with_http(
+        vec![(listener, runtime.router())],
         Some(runtime.store.clone()),
-        Some((tools, connection)),
+        Some(tool_server),
+        shutdown(),
     )
     .await;
     sweeper.abort();
     result
 }
 
-/// Serves HTTP, and the harnx tools when enabled, until a shutdown signal or a tool server
-/// failure.
-async fn serve(
-    listener: tokio::net::TcpListener,
-    router: axum::Router,
-    reviews: Option<Arc<ReviewStore>>,
-    tools: Option<(Arc<ReviewTools>, NatsConnection)>,
-) -> anyhow::Result<()> {
-    let tool_server = tools.map(|(tools, connection)| {
-        move |stop: CancellationToken| {
-            tools::serve(tools, connection, tools::scope_from_env(), stop)
+/// Process tests and harnx read these lines for the bound address.
+fn announce(oauth: bool, addr: std::net::SocketAddr) {
+    if oauth {
+        eprintln!("harnx-review listening on {addr}; content routes require browser authorization");
+    } else {
+        eprintln!("harnx-review local mode listening on http://{addr}/");
+    }
+}
+
+const CACHE_SWEEP_SECONDS: u64 = 3600;
+
+fn maintenance(service: Arc<Service>, reviews: Arc<ReviewStore>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(CACHE_SWEEP_SECONDS));
+        loop {
+            interval.tick().await;
+            if service.cache.sweep().await.is_err() {
+                eprintln!("harnx-review cache cleanup failed");
+            }
+            if reviews.sweep().await.is_err() {
+                eprintln!("harnx-review annotation cleanup failed");
+            }
         }
-    });
-    tools::serve_with_http(listener, router, reviews, tool_server, shutdown()).await
+    })
 }
 
 async fn shutdown() {

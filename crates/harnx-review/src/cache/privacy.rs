@@ -15,7 +15,7 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Creates the cache root if it is missing, resolves symlinks at the root or in any ancestor,
-/// and requires the result to be a directory. Run before opening the lock, sweeping residues,
+/// and requires the result to be a directory. Run before sweeping residues,
 /// or fetching objects.
 ///
 /// Nothing here checks or changes the mode or owner of an existing path: group-writable
@@ -47,15 +47,6 @@ pub(super) fn prepare_root(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(root)
 }
 
-/// How a process holds the root's `.owner.lock`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Ownership {
-    /// Hosted mode: one replica per root.
-    Exclusive,
-    /// Local mode: every local process of this user shares the root; a hosted owner excludes them.
-    Shared,
-}
-
 /// Opens (creating if needed) a lock file without following a link at its name, and requires
 /// a regular file. The parent directory must already be checked by the caller.
 pub(super) fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
@@ -76,22 +67,6 @@ pub(super) fn open_lock_file(path: &Path) -> std::io::Result<fs::File> {
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("lock must be a regular file"));
-    }
-    Ok(file)
-}
-
-pub(super) fn lock_root(root: &Path, ownership: Ownership) -> anyhow::Result<fs::File> {
-    let file = open_lock_file(&root.join(".owner.lock"))
-        .map_err(|error| anyhow::anyhow!("cache ownership lock must be a regular file: {error}"))?;
-    match ownership {
-        Ownership::Exclusive => file
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("cache root already owned by another replica"))?,
-        Ownership::Shared => file.try_lock_shared().map_err(|_| {
-            anyhow::anyhow!(
-                "cache root already owned by a hosted replica; local mode can't share it"
-            )
-        })?,
     }
     Ok(file)
 }
@@ -151,13 +126,41 @@ mod tests {
     }
 
     #[test]
-    fn lock_file_must_be_a_regular_file_and_is_not_followed() {
+    fn lock_file_is_not_followed_through_a_symlink() {
         let base = tempfile::tempdir().unwrap();
         let sentinel = base.path().join("sentinel");
         fs::write(&sentinel, b"keep").unwrap();
-        symlink(&sentinel, base.path().join(".owner.lock")).unwrap();
-        assert!(lock_root(base.path(), Ownership::Exclusive).is_err());
-        assert!(lock_root(base.path(), Ownership::Shared).is_err());
+        let lock = base.path().join(".maintenance.lock");
+        symlink(&sentinel, &lock).unwrap();
+        assert!(open_lock_file(&lock).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        // A dangling link is not created through either.
+        let dangling = base.path().join("dangling.lock");
+        symlink(base.path().join("absent"), &dangling).unwrap();
+        assert!(open_lock_file(&dangling).is_err());
+        assert!(!base.path().join("absent").exists());
+    }
+
+    // qual:allow(unsafe) — mkfifo on a NUL-terminated path the test owns.
+    #[test]
+    fn lock_file_must_be_a_regular_file() {
+        let base = tempfile::tempdir().unwrap();
+        // A FIFO opens without blocking because of O_NONBLOCK, then fails the file check.
+        let fifo = base.path().join("fifo.lock");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let error = open_lock_file(&fifo).unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        let directory = base.path().join("dir.lock");
+        fs::create_dir(&directory).unwrap();
+        assert!(open_lock_file(&directory).is_err());
+
+        let file = base.path().join("ok.lock");
+        open_lock_file(&file).unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

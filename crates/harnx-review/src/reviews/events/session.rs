@@ -56,13 +56,11 @@ impl EventSession {
             if budget.is_zero() {
                 return;
             }
-            let auth =
-                crate::reviews::api::browser_gate(&self.api, &self.headers, &self.route, false);
             let grant = tokio::select! {
                 biased;
                 _ = sender.closed() => return,
                 _ = shutdown.changed() => return,
-                result = tokio::time::timeout(budget, auth) => match result {
+                result = tokio::time::timeout(budget, self.recheck()) => match result {
                     Ok(Ok(grant)) => grant,
                     _ => return,
                 },
@@ -73,6 +71,12 @@ impl EventSession {
             self.grant = grant;
             self.authorized_at = Instant::now();
         }
+    }
+    /// The stream outlives its request, so the browser is verified again from the saved
+    /// cookie before access is rechecked.
+    async fn recheck(&self) -> Result<crate::auth::BrowserGrant> {
+        let browser = self.api.access.reverify(&self.headers).await?;
+        crate::reviews::api::browser_gate(&self.api, &browser, &self.route).await
     }
     async fn forward(&mut self, reconcile: &mut tokio::time::Interval) -> Result<()> {
         loop {

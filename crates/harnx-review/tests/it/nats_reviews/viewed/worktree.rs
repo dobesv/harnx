@@ -171,7 +171,7 @@ async fn modified_added_renamed_files_persist_viewed_and_actual_content_changes_
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(persisted.viewed).unwrap(), updated);
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{machine_headers, ReviewFixture};
+use super::fixture::ReviewFixture;
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 
@@ -73,7 +73,7 @@ async fn base_variants_share_generation_but_keep_each_anchor_and_placeholder_lin
             .len(),
         4
     );
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -138,7 +138,7 @@ async fn worktree_generation_is_separate_from_pushed_head_and_changed_worktree_q
         )
         .await;
     assert!(ready["review"]["reviewers"].get("7").is_some());
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
     assert_eq!(
         f.read(&f.b, &f.alice_b).await["review"]["comments"],
         json!([])
@@ -160,14 +160,4 @@ async fn worktree_generation_is_separate_from_pushed_head_and_changed_worktree_q
         stale.json::<Value>().await.unwrap()["error"],
         "stale_snapshot"
     );
-    let denied = f
-        .request(
-            &f.a,
-            Method::GET,
-            &format!("{}?{query}", f.machine_path()),
-            machine_headers(),
-            None,
-        )
-        .await;
-    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
 }

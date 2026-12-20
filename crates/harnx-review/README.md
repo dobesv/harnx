@@ -5,14 +5,16 @@ serves bounded file/diff responses from per-replica bare caches, and optionally 
 explicitly configured local checkouts without changing their index.
 
 Browser OAuth, shared NATS annotations/readiness, viewed state and authenticated live
-invalidations are available with `--auth-config`. Scoped machine APIs return submitted
-feedback only. See [Deploying harnx-review](../../docs/deployment/review.md) for the
+invalidations are available with `--auth-config`. Agents read submitted feedback and
+reply through the `reviews` tools, not over HTTP. See [Deploying harnx-review](../../docs/deployment/review.md) for the
 standalone two-replica deployment guide, built `review-web` UI packaging, private
-ingress/mTLS setup, and isolated local startup verification. Without auth
-configuration the binary denies repository content with `401 authentication_required`;
-there is no anonymous-content switch. Health, metrics, runtime configuration and static
-assets contain no repository data and work without application login. Every route must
-still sit behind deployment's private ingress boundary; never expose this listener around it.
+ingress/mTLS setup, and isolated local startup verification. Without `--auth-config` the binary runs in
+[local mode](#local-mode): it listens on loopback only and every request that passes the
+local Host/Origin/CSRF guard acts as the owner of the configured GitHub token, so the
+trust boundary is the local machine. There is no anonymous-content switch in either mode.
+Health, metrics, runtime configuration and static assets contain no repository data and
+work without application login. A hosted listener must still sit behind the deployment's
+private ingress boundary; never expose it around that boundary.
 
 Agents use the `reviews` toolset (`reviews_link`, `reviews_reply`, `reviews_resolve`); a
 submitted review arrives in the linked harnx session as a new message. See
@@ -20,13 +22,18 @@ submitted review arrives in the linked harnx session as a new message. See
 
 ## Run the foundation
 
-Requires Git on `PATH`, direct HTTPS access to github.com and api.github.com, and a
-writable cache directory used by only this replica. No harnx session, worker, runtime
-or tool server is involved. Backend secrets are file paths, never command-line tokens.
+Requires Git on `PATH`, direct HTTPS access to github.com and api.github.com, a
+reachable NATS server (configured through the `HARNX_NATS_*` environment), and a
+writable cache directory on a local filesystem. No harnx session, worker or runtime is
+involved. Backend secrets are file paths, never command-line tokens. Hosted mode needs an
+OAuth auth config (see [Deploying harnx-review](../../docs/deployment/review.md)); for a
+single-user run without one, use [local mode](#local-mode).
 
 ```sh
 cargo build --locked -p harnx-review
+export HARNX_NATS_URL=nats://127.0.0.1:4222
 ./target/debug/harnx-review \
+  --auth-config /run/secrets/harnx-review/auth.json \
   --addr 127.0.0.1:8086 \
   --public-base http://127.0.0.1:8086/review/ \
   --cache-root /tmp/harnx-review-cache \
@@ -83,14 +90,17 @@ Run `harnx-review --help` for flags. Environment options:
 `HARNX_REVIEW_ADDR`, `HARNX_REVIEW_PUBLIC_BASE`, `HARNX_REVIEW_CACHE_ROOT`,
 `HARNX_REVIEW_WEB_ASSETS`, `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
 `HARNX_REVIEW_GITHUB_APP_ID`, `HARNX_REVIEW_GITHUB_INSTALLATION_ID`,
-`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_LOCAL_MODE`,
-`HARNX_REVIEW_LOCAL_CACHE_BASE` (see [Local mode](#local-mode)),
-`HARNX_REVIEW_HARNX_TOOLS` and `HARNX_REVIEW_SESSION_CLUSTER` (see
-[Agent tools](#agent-tools)).
+`HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE`, `HARNX_REVIEW_AUTH_CONFIG` and
+`HARNX_REVIEW_SESSION_CLUSTER` (see [Agent tools](#agent-tools)).
+
+`--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`) picks the mode: with it harnx-review runs the
+hosted OAuth service on `--addr` (default `127.0.0.1:8086`), without it [local
+mode](#local-mode). `--addr` requires `--auth-config`, so `harnx-review --addr 0.0.0.0:8086`
+alone fails at argument parsing.
 
 ## Local mode
 
-`--local-mode` (`HARNX_REVIEW_LOCAL_MODE=true`) runs one user's review service on a
+Without `--auth-config`, harnx-review runs one user's review service on a random
 loopback port, for example as a harnx tool server, with no OAuth app, auth JSON or
 keyring. The browser acts as the owner of the PAT in `HARNX_REVIEW_GITHUB_TOKEN_FILE`,
 and reviews still live in shared NATS, so several local instances (and a hosted
@@ -99,17 +109,17 @@ deployment on the same NATS) see the same annotations.
 ```sh
 export HARNX_NATS_URL=nats://127.0.0.1:4222   # plus HARNX_NATS_TOKEN / HARNX_NATS_TLS_* as needed
 export HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token
-harnx-review --local-mode --addr 127.0.0.1:0
+harnx-review
 # harnx-review local mode listening on http://127.0.0.1:43117/
 ```
 
 - The NATS connection comes from the `HARNX_NATS_*` environment, the same variables
   harnx tool servers receive. Hosted mode reads the same variables.
-- `--addr` must be loopback; port `0` picks a free port. The public base is always
+- It listens on `127.0.0.1` with a port the OS picks. The public base is always
   `http://<bound addr>/`. Review and comment URLs in browser review responses and
   `/api/compare` are rewritten to that base, so links saved by another instance (or a
   hosted deployment under a path prefix) open on this one. Hosted browser responses do
-  the same with their configured public base; the machine API still returns stored URLs.
+  the same with their configured public base.
 - The token file is read once at startup. Replacing the token needs a restart. A missing
   or unreadable file doesn't stop startup: HTTP comes up and session/review routes answer
   `503 github_token_unavailable` naming the variable.
@@ -117,32 +127,33 @@ harnx-review --local-mode --addr 127.0.0.1:0
   session and review routes answer `503 initializing`; the web app retries with backoff. A
   rejected or stalled probe turns into `503 github_identity_failed` until restart; the
   cause is printed to stderr.
-- Without `--cache-root`, every local process on the host shares one cache root,
+- Without `--cache-root`, every process on the host shares one cache root,
   `<user cache dir>/harnx-review/` (`<temp dir>/harnx-review-<uid>` stands in for the user
-  cache dir when the OS reports none). A repository is cloned once and later processes,
-  including ones started after a restart, reuse the clone; warm fetches update it in place
-  while other processes keep reading. `--local-cache-base`
-  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir. `--cache-root` names the
-  shared root directly, and local processes given the same `--cache-root` share it too. A
-  hosted replica can't use a root that local processes hold, or the other way round.
-- The shared root assumes one user and a local filesystem: processes coordinate with
-  `flock` locks under `.locks/` in the root. If your home directory is on NFS or another
-  network filesystem, point `--local-cache-base` at a host-local directory.
-- Nothing checks the mode, owner or symlinks of any existing cache root, base, fallback
-  (`<temp dir>/harnx-review-<uid>`), or ancestor: a group-writable `~/.cache` (umask 002), a
-  pre-created `<temp dir>/harnx-review-<uid>`, or a symlinked path works, and missing
-  directories along it (`harnx-review-<uid>/harnx-review/`) are created `0700` on Unix. Its
+  cache dir when the OS reports none). Hosted mode uses the same default. A repository is
+  cloned once and later processes, including ones started after a restart, reuse the clone;
+  warm fetches update it in place while other processes keep reading. Processes given the
+  same `--cache-root` share it too, hosted or local.
+- The shared root assumes a local filesystem: processes coordinate with `flock` locks under
+  `.locks/` in the root. If your home directory is on NFS or another network filesystem,
+  point `--cache-root` at a host-local directory.
+- The temp-dir fallback (`<temp dir>/harnx-review-<uid>`) has a predictable name in a
+  shared directory, so on Unix startup creates it `0700` and refuses to use it unless it's a
+  real directory (not a symlink) owned by the current user and not group- or
+  world-writable; pass `--cache-root` if that check fails. Nothing checks the mode, owner
+  or symlinks of a chosen `--cache-root`, the user cache dir, or their ancestors: a
+  group-writable `~/.cache` (umask 002) or a symlinked path works, and missing
+  directories along it are created `0700` on Unix. Its
   `.locks/` and `.failures/` directories are created by the service and rejected if they're
   symlinks. Keeping the default, fallback, or chosen path and its ancestors private is your
-  responsibility; on a multi-user host, put `--local-cache-base` or `--cache-root` under a
+  responsibility; on a multi-user host, put `--cache-root` under a
   directory only you can access instead of relying on defaults or a shared temp directory.
   See [cache filesystem permissions](../../docs/deployment/review.md#cache-filesystem-permissions).
 - Upgrading from a version that used per-process `harnx-review/instances/` directories:
   the new version ignores that tree. Stop the old local processes, then delete it with
   `rm -rf ~/.cache/harnx-review/instances` (or the same path under your
-  `--local-cache-base`).
-- `--auth-config`, `--public-base`, non-loopback `--addr` and GitHub App credentials are
-  rejected. OAuth (`/auth/*`) and machine (`api/machine/*`) routes aren't mounted.
+  `--cache-root`).
+- `--addr` (or `HARNX_REVIEW_ADDR`) fails at argument parsing; `--public-base` and GitHub
+  App credentials are rejected at startup. OAuth (`/auth/*`) routes aren't mounted.
 - Every request must carry `Host: <bound addr>`. Writes also need
   `Origin: http://<bound addr>` and the `x-csrf-token` from `GET api/auth/session`, and
   API reads marked cross-site by `Sec-Fetch-Site` are refused. This protects the port
@@ -183,18 +194,20 @@ or consistent trusted mounts/mappings across replicas.
 
 ## HTTP and Rust integration contract
 
-All routes below are relative to configured public base. `auth::Auth` implements
-`http::AccessControl::browser_repository(headers, repo, requested_ref) -> repo_id`.
-It proves browser user's Contents-read capability independently from backend access.
-Machine credentials never grant access to raw-content routes. `http::DenyAccess` remains
-fail-closed default without auth configuration. Route inputs are validated before entering
-this gate. The routes call `AccessControl::browser_access`, which `Auth` answers with
-`BrowserAccess::Proven`: the gate's backend-side authorization, handed to the `Service::*_with`
-methods as `RepoAccess::Proven` so the service doesn't repeat it. The default implementation
-returns only the id (`RepoAccess::Checked`), and then `Service` runs the backend authorization
-itself. Either way `Service` checks the canonical repo id.
-Compose complete routes with `auth.protect(http::router(AppState::new(service, auth.clone())))`.
-Mount T3 routes before calling `protect`, so its Origin/CSRF checks also cover mutations.
+All routes below are relative to configured public base. `access::AccessMode` is the one
+access gate: `OAuth(Arc<auth::Auth>)` in hosted mode, `Local(Arc<local::LocalAccess>)` (the
+PAT owner acts) in local mode. `AccessMode::protect(prefix, app)` wraps the complete app in
+one auth layer that checks the browser once (OAuth session, or the local Host/Origin/CSRF
+guard; Origin and CSRF for every mutation) and inserts an `auth::VerifiedBrowser` that
+handlers extract; a route mounted outside that layer finds none and answers 401.
+`AccessMode::repository(&browser, repo, reference)` and `repository_id(&browser, repo_id,
+reference)` then prove the browser user's Contents-read capability independently from
+backend access and return a `BrowserGrant`. Route inputs are validated before entering this
+gate. Pass `grant.repo_access()` to the `Service::*_with` methods: `RepoAccess::Proven` hands
+over the gate's backend-side authorization so the service doesn't repeat it, and
+`RepoAccess::Checked(id)` makes `Service` run it itself. Either way `Service` checks the
+canonical repo id. `runtime::router(service, store, access, plans, bounds)` composes the
+complete routes; `runtime::Runtime::router()` is the same for a started runtime.
 
 | Route | Request / response |
 | --- | --- |
@@ -215,7 +228,7 @@ GET/POST compare returns `model::Comparison`:
   authorization token; every replica revalidates it.
 - `target`: `{kind: "commit", repo_id, head_sha}` for GitHub; the same fields with
   `kind: "local_commit"` for a committed local comparison; `kind: "worktree"` with
-  mapping/HEAD/fingerprint for local files. Only `commit` is visible to machines.
+  mapping/HEAD/fingerprint for local files.
   [State API](docs/state-api.md#open-and-read) lists the browser route for each target.
 - `files`: old/new paths, blob ids, modes, status/rename and line stats, binary/large flags.
 - `url`: canonical pinned compare URL including immutable `repo_id` and `merge_base_sha`.
@@ -282,14 +295,21 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
   and applies force updates to `refs/remotes/origin/*`. Branch inventory is limited to
   40 GitHub API pages of 100 heads. An incomplete inventory never replaces tracking refs.
 - 32 in-flight HTTP requests, 180-second request deadline, 128 KiB JSON request body,
-  64 KiB URL, 8 MiB JSON response/static asset cap. Text diff computation has a 100 ms budget.
+  64 KiB URL, 8 MiB JSON response/static asset cap, in both modes. A busy listener answers
+  `503 busy`, an over-long URL `413 resource_limit` and a request past the deadline
+  `504 request_timeout`. Text diff computation has a 100 ms budget.
 
-A hosted replica owns its cache root exclusively with an OS file lock; local-mode processes
-share theirs (see [Local mode](#local-mode)). The cache holds clones of the
+Any number of processes may share one cache root; per-repository `flock` locks coordinate
+them (see [Local mode](#local-mode)). The cache holds clones of the
 repositories under review, so keep it away from other users. harnx-review doesn't check or
-change the mode, owner or symlinks of any existing cache root, default/fallback base, or
-ancestor; missing directories it creates start as `0700` on Unix, and keeping the path
-private is the operator's responsibility. See [cache filesystem
+change the mode, owner or symlinks of an existing `--cache-root`, the OS user cache
+directory or any ancestor; missing directories it creates start as `0700` on Unix, and
+keeping the path private is the operator's responsibility. The one exception is the
+fallback used when there is no OS user cache directory: on Unix it is
+`<temp dir>/harnx-review-<uid>/harnx-review`, and startup refuses the per-user temp
+directory unless it is a real directory (not a symlink) owned by the current user that
+group and others can't write (it creates it as `0700` when missing). Pass `--cache-root`
+to avoid the error. See [cache filesystem
 permissions](../../docs/deployment/review.md#cache-filesystem-permissions) for multi-user
 and container guidance.
 Configured-local checkouts are never chmodded or moved by cache management.
@@ -390,15 +410,13 @@ Use nextest, never `cargo test`. Packaged UI E2E checks (`review-web/`) and work
 verification are governed by [web.md](../../docs/development/web.md#standalone-review-ui-review-web)
 and [verification.md](../../docs/development/verification.md).
 
-## Browser OAuth and machine credentials
+## Browser OAuth
 
 Require private mTLS ingress (recommended first deployment) or an authenticated edge
 proxy, then application GitHub OAuth. Edge login never proves repository access. Proxy
 must preserve public-base prefix, strip/replace any identity headers it uses, and prevent
 connections around it. Application ignores caller-provided user/identity headers.
-Agents need same private transport access plus their separate machine bearer; copying
-browser cookies or following edge-OAuth redirects is not an unattended-auth solution.
-Alternate edge-OAuth deployments need an equivalent private machine route.
+Agents don't call this HTTP service; they use the `reviews` tools over NATS.
 
 Generate shared encryption key explicitly, with restrictive permissions:
 
@@ -409,36 +427,19 @@ cargo run --locked -p harnx-credentials --bin harnx-credentials-keygen > /run/se
 
 Save auth configuration in a private JSON file, then add
 `--auth-config /run/secrets/harnx-review/auth.json` (or `HARNX_REVIEW_AUTH_CONFIG`).
-Existing backend flags remain independent. Required fields and optional machine grant:
+Existing backend flags remain independent. Required fields:
 
 ```json
 {
   "keyring_file": "/run/secrets/harnx-review/keyring.json",
   "provider": "github-app",
   "client_id": "REGISTERED_CLIENT_ID",
-  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret",
-  "machines": [
-    {
-      "principal": "review-bot",
-      "token_sha256": "REPLACE_WITH_LOWERCASE_SHA256_OF_MACHINE_KEY",
-      "repo_ids": [42],
-      "scopes": ["reviews:read", "reviews:reply", "reviews:resolve"],
-      "expires_at": "2027-01-01T00:00:00Z"
-    }
-  ]
+  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret"
 }
 ```
 
-Replace sample repository id, expiry and hash; invalid hashes fail startup. `machines`
-defaults to empty. Never store plaintext machine keys in this configuration. Generate
-at least 32 random bytes, encode as base64url or hex, and provision key to agent through
-mounted secret file, not argv/logs. For example,
-`printf '%s' "$(openssl rand -hex 32)" > machine-key` creates an accepted 64-character
-key without a trailing newline. Hash the trimmed key's UTF-8 bytes with lowercase SHA-256
-(for example, `sha256sum machine-key`); the service expects 64 lowercase hex digits. Credentials are fixed at startup; rotate/remove
-machine grants on every replica and restart them. Expiry is checked on every request.
-Same principal may have overlapping keys during rotation; repo ids and scopes are never
-inferred from caller input. No edit/submit/impersonation/raw-diff scope exists.
+The machine API is gone. A config that still has a `machines` key fails at startup with
+`the machine API was removed; remove machines from the auth config`.
 
 NATS settings don't go in this file. Hosted mode reads `HARNX_NATS_URL`,
 `HARNX_NATS_TOKEN`, `HARNX_NATS_TLS`, `HARNX_NATS_TLS_CA`, `HARNX_NATS_TLS_CERT`,
@@ -550,54 +551,44 @@ GitHub token rotation and NATS write form one transaction.
 
 ### T3 authorization interfaces
 
-`Auth` is shared as `Arc<Auth>`; these methods return verified actors, never accept caller
-identity. Use immutable-id variants for retained annotations, machine polls and SSE:
+`AccessMode` is shared by every route; its methods take the `VerifiedBrowser` the auth layer
+inserted and never accept caller identity. Use immutable-id variants for retained
+annotations and SSE:
 
-- `browser_repository_id(headers, repo_id, reference) -> BrowserGrant` and
-  `browser_mutation_id(...) -> BrowserGrant`. Grant contains `actor`, canonical `repository`,
-  `expires_at` and optional `authorized`, the request-scoped proof of backend-side authorization
-  (absent in local mode). Pass `grant.repo_access()` to the `Service::*_with` methods; it returns
+- `repository_id(&browser, repo_id, reference) -> BrowserGrant`. Grant contains `actor`,
+  canonical `repository`, `expires_at` and optional `authorized`, the request-scoped proof of
+  backend-side authorization. Pass `grant.repo_access()` to the `Service::*_with` methods; it returns
   `RepoAccess::Proven` when a proof exists, otherwise `RepoAccess::Checked(repository.id)`.
   id-only `Service::compare`, `file` and `verified_snapshot` still run the backend
   authorization themselves. Metadata lookup by id survives rename/transfer/old-name reuse; Contents
   probe still required. No snapshot reconstruction is required to read saved comments.
-- `browser_repository_actor(headers, RepoName, reference)` / `browser_mutation_actor(...)`
-  support name-based compare entry. Caller retaining an existing target must compare its
+- `repository(&browser, RepoName, reference)` supports name-based compare entry. Caller retaining an existing target must compare its
   expected repo id with returned repository id. T1 Service already enforces that binding.
-- `machine_repository_id(headers, repo_id, reference, MachineScope)` returns distinct
-  `(MachineActor, Repository)`. `machine_repository(headers, name, expected_id, reference, scope)`
-  additionally supports URL lookup by name. Both verify backend Contents permission.
-  `machine_repository_lookup(headers, name, reference, scope)` returns `(MachineActor,
-  AuthorizedRepository)` for the machine url route.
-- Machine routes belong only under `api/machine/`. They authenticate exact Bearer header,
-  reject browser cookies, and never call browser gates. `Read`, `Reply`, `Resolve` are only
-  supported scopes. T3 uses machine principal only as bot author; never converts it to
-  GitHub user or permits human edits/submits. Browser saved-state and machine submitted-only
-  projections remain T3 responsibility, not a filtering choice left to client.
-- Merge T3 routes **before** `Auth::protect` wraps complete app. Mutation methods enforce
-  Origin/CSRF themselves too. SSE retains opaque request cookies server-side, rereads shared
-  session and reauthorizes by id at `Auth::stream_recheck_interval()` (30 seconds) or expiry.
+- Mount every route inside `AccessMode::protect`; the layer enforces Origin/CSRF for
+  mutations. SSE retains opaque request cookies server-side, rereads the browser through
+  `AccessMode::reverify` (shared session in hosted mode, token owner and readiness in local
+  mode) and reauthorizes by id at `ReviewPolicy::MAX_AUTH_INTERVAL` (30 seconds) or expiry.
   Reconnect/refresh failure must close stream; no comment bodies in invalidations.
 
 NATS/OAuth/mock fixtures cover two replicas, state replay/browser binding, encrypted
 storage, refresh/logout races and cached-content denial. Tests use real pinned NATS and
 mock GitHub/OAuth plus actual authenticated Git transport; no production credentials/calls.
-Saved-state/SSE and machine operation routes compose these gates as described below.
+Saved-state/SSE routes compose these gates as described below.
 See [Deploying harnx-review](../../docs/deployment/review.md) for `review-web` asset
 packaging, two-replica NATS/ingress topology, and agent container mount prerequisites.
 
-## Shared review state and machine API
+## Shared review state
 
 With auth configured, startup also opens bounded review/viewed KV buckets on the same
 NATS transport. Compare opens one shared generation per immutable repository id/head.
 All saved comments are visible to repo-authorized browsers; Submit marks an author's
-exact selection ready. Machine polls expose only currently submitted versions and empty
-approvals. Repeat reads don't consume feedback. Authenticated SSE carries invalidations,
+exact selection ready. The agent `reviews_feedback` tool exposes only currently submitted
+versions. Repeat reads don't consume feedback. Authenticated SSE carries invalidations,
 not annotation bodies, and watches same-user viewed state as well as shared feedback.
 
 See [review state API](docs/state-api.md) for exact routes/types, concurrency semantics,
-limits, unavailable-code behavior and reusable two-replica fixture. `ReviewApi::protected_router`
-composes complete routes before Origin/CSRF enforcement. Extra service options:
+limits, unavailable-code behavior and reusable two-replica fixture. `runtime::router`
+composes every route behind the access mode's Origin/CSRF layer and one outer bounds layer. Extra service options:
 
 - `--review-retention-seconds` / `HARNX_REVIEW_RETENTION_SECONDS`: inactive retention,
   default 2,592,000 seconds (30 days). All replicas must use the same bucket policy.
@@ -613,8 +604,7 @@ submit reviews. After editing selected text, author must explicitly resubmit.
 
 harnx-review also serves a `reviews` harnx toolset over NATS (`reviews_link`,
 `reviews_link_plan` in local mode only, `reviews_feedback`, `reviews_reply`,
-`reviews_resolve`): always in local
-mode, and in hosted mode with `--harnx-tools`. `reviews_link` records which harnx session opened a review in the
+`reviews_resolve`) in both modes. `reviews_link` records which harnx session opened a review in the
 `harnx_review_registrations` bucket, and a Submit that changes a reviewer's ready selection
 prompts every linked session with the submitted feedback. Pantheon starts the local server through
 `packages/pantheon/tool_servers/reviews.yaml`. See

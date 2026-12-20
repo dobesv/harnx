@@ -97,10 +97,14 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         base.clone(),
         format!("{base}owner/repo/compare/main...feature/name"),
     ] {
-        assert_eq!(
-            client.get(path).send().await.unwrap().status(),
-            StatusCode::OK
-        );
+        let response = client.get(path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The SPA's base comes from --public-base, with or without the trailing slash.
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains(&format!("<base href=\"{base}\"")));
     }
     child.kill().await.unwrap();
     child.wait().await.unwrap();
@@ -116,7 +120,7 @@ async fn oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous
         stream.info().await.unwrap().config.storage,
         async_nats::jetstream::stream::StorageType::File
     );
-    assert_no_tool_buckets(&js).await;
+    assert_tool_buckets(&js).await;
     let stderr = tokio::fs::read_to_string(stderr_path).await.unwrap();
     broker.assert_sanitized(&stderr);
     assert!(!stderr.contains(super::fixture::CLIENT_SECRET));
@@ -268,40 +272,18 @@ async fn oauth_process_names_a_non_unicode_nats_url_without_printing_it() {
     }
 }
 
-/// Without --harnx-tools the hosted service touches neither the tool registry nor the session
+/// OAuth mode always serves the reviews tools, so it opens the tool registry and the session
 /// registrations.
-async fn assert_no_tool_buckets(js: &async_nats::jetstream::Context) {
+async fn assert_tool_buckets(js: &async_nats::jetstream::Context) {
     for bucket in [
-        "harnx_review_registrations",
+        harnx_review::reviews::registrations::BUCKET,
         harnx_toolset_server::TOOL_REGISTRY_BUCKET,
     ] {
-        assert!(js.get_key_value(bucket).await.is_err(), "{bucket} exists");
+        assert!(
+            js.get_key_value(bucket).await.is_ok(),
+            "{bucket} is missing"
+        );
     }
-}
-
-#[tokio::test]
-async fn hosted_tools_need_an_auth_config() {
-    let root = tempfile::tempdir().unwrap();
-    let token = root.path().join("token");
-    std::fs::write(&token, "x").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_harnx-review"))
-        .arg("--harnx-tools")
-        .arg("--addr")
-        .arg("127.0.0.1:0")
-        .arg("--github-token-file")
-        .arg(&token)
-        .arg("--cache-root")
-        .arg(root.path().join("cache"))
-        .env_remove("HARNX_REVIEW_AUTH_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("needs --auth-config"), "{stderr}");
 }
 
 #[cfg(unix)]
@@ -314,7 +296,7 @@ mod served {
     use tokio::process::Command;
 
     #[tokio::test]
-    async fn hosted_process_serves_the_reviews_tools_when_opted_in() {
+    async fn oauth_process_serves_the_reviews_tools() {
         let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
         let broker = TokenBroker::new().await;
         let path = broker.auth_config(&f).await;
@@ -334,7 +316,6 @@ mod served {
             .arg(f.git.root.path().join("token"))
             .arg("--auth-config")
             .arg(&path)
-            .arg("--harnx-tools")
             .arg("--session-cluster")
             .arg("prod")
             .env(HARNX_SERVER_SCOPE, scope.as_str())
@@ -360,6 +341,67 @@ mod served {
         let error = tools.link_until_ready(&"cd".repeat(32)).await;
         assert!(reviews_tool_error(&error), "{error}");
 
+        tools.terminate_and_check_stopped(&mut child).await;
+    }
+
+    /// An auth config alone selects OAuth mode on the default 127.0.0.1:8086 with the reviews
+    /// tools registered. Another process may already hold that port on a shared test host; the
+    /// bind error then still proves which address OAuth mode chose.
+    #[tokio::test]
+    async fn auth_config_alone_starts_oauth_mode_on_the_default_addr() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
+        let broker = TokenBroker::new().await;
+        let path = broker.auth_config(&f).await;
+        let scope = ServerScope::new();
+        let mut command = crate::local_mode::process::command(f.git.root.path());
+        broker.authenticated_env(&mut command);
+        let mut child = command
+            .arg("--cache-root")
+            .arg(f.git.root.path().join("process-cache"))
+            .arg("--github-token-file")
+            .arg(f.git.root.path().join("token"))
+            .arg("--auth-config")
+            .arg(&path)
+            .env(HARNX_SERVER_SCOPE, scope.as_str())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        let listening = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(rest) = line.strip_prefix("harnx-review listening on ") {
+                    assert!(rest.starts_with("127.0.0.1:8086;"), "{line}");
+                    return true;
+                }
+                seen.push(line);
+            }
+            false
+        })
+        .await
+        .unwrap();
+        if !listening {
+            let stderr = seen.join("\n");
+            // Only a port someone else holds may skip the rest of the test.
+            assert!(
+                stderr.contains("bind review listener on 127.0.0.1:8086")
+                    && stderr.contains("Address already in use"),
+                "{stderr}"
+            );
+            return;
+        }
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let config: serde_json::Value = crate::local_mode::process::client()
+            .get("http://127.0.0.1:8086/api/config")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(config["auth_required"], true);
+        let tools = ServedTools::registered(broker.client().await, scope).await;
         tools.terminate_and_check_stopped(&mut child).await;
     }
 }

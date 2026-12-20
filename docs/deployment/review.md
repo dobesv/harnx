@@ -7,27 +7,29 @@ Deploy the standalone GitHub diff-review service (`harnx-review`), its browser U
 ## Architecture and trust boundaries
 
 ```text
-Browser (OAuth + Origin/CSRF) ──\
-                                 +──> [Private Reverse Proxy / mTLS Ingress (/review/)]
-Agent   (mTLS + Bearer key)   ──/             |
-                                              v
-                              +---------------+---------------+
-                              |                               |
-                              v                               v
-                     [harnx-review A]                [harnx-review B]
-                     (--cache-root A)                (--cache-root B)
-                              |                               |
-                              +---------------+---------------+
-                                              |
-                                              v
-                                     [NATS JetStream]
-                           (oauth_flows, browser_sessions,
-                            review_documents, review_viewed)
+Browser (OAuth + Origin/CSRF)
+        |
+        v
+[Private Reverse Proxy / mTLS Ingress (/review/)]
+        |
+        +---------------+---------------+
+        |                               |
+        v                               v
+[harnx-review A]                [harnx-review B]
+(--cache-root A)                (--cache-root B)
+        |                               |
+        +---------------+---------------+
+                        |
+                        v
+                 [NATS JetStream]  <────  Agents (`reviews` toolset over
+       (oauth_flows, browser_sessions,     harnx tool subjects, NATS ACLs)
+        review_documents, review_viewed,
+        registrations, tool registry)
 ```
 
-`harnx-review` is a standalone HTTP service. It does not require `harnx-serve`, `harnx-worker`, Harnx sessions, the runtime outbox, MCP servers, or native tool registration.
+`harnx-review` serves browsers over HTTP and agents over NATS: it registers the `reviews` toolset in the harnx tool registry (see [Agent tools](#agent-tools-reviews-toolset)), and agents never call its HTTP routes. It does not require `harnx-serve`, `harnx-worker`, the runtime outbox or MCP servers; submit delivery prompts sessions through the same NATS records a harnx frontend uses.
 
-- **Fail-closed content routes:** Without `--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`), every repository content route returns `401 authentication_required`. There is no anonymous-content flag.
+- **Mode follows `--auth-config`:** A hosted deployment always passes `--auth-config` (`HARNX_REVIEW_AUTH_CONFIG`), which selects OAuth mode: every repository content route needs a signed-in browser session and returns `401 authentication_required` otherwise. There is no anonymous-content flag. Without `--auth-config` the binary runs single-user [local mode](#local-mode-single-user-tool-server) on a random loopback port instead, and `--addr` is rejected.
 - **Unauthenticated operational routes:** `GET healthz`, `GET metrics`, `GET api/config`, and static UI shell/asset routes carry no repository data or secrets. Keep the service listener behind your private network and reverse proxy anyway; never expose replica ports directly.
 - **Ingress enforces mTLS, not `harnx-review`:** `harnx-review` serves plain HTTP on `--addr` and relies on the surrounding private network and reverse proxy to terminate TLS, enforce client mTLS (or authenticated edge access), strip or overwrite proxy identity headers, and prevent direct connections around the proxy.
 
@@ -38,7 +40,7 @@ Runtime prerequisites:
 - `git` on `PATH` (integration fixtures also require `git-http-backend`).
 - Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
 - NATS Server 2.11+ with JetStream enabled (`HARNX_NATS_REPLICAS` matching your broker cluster).
-- One writable local `--cache-root` directory per replica (locked exclusively at startup; never share a cache directory across replicas). Keep the cache root and its ancestors away from other users yourself; harnx-review doesn't check the mode, owner, or symlinks of existing paths, including defaults and fallbacks. See [cache filesystem permissions](#cache-filesystem-permissions).
+- One writable cache root per node, on a local filesystem (`--cache-root`, default `<user cache dir>/harnx-review`). Replicas and local-mode processes on a node may share one root; give each node its own, and don't put it on NFS or another network filesystem, because the per-repository locks use `flock`. In Kubernetes, set `--cache-root` to an `emptyDir` or other volume mounted inside the pod. Keep the cache root and its ancestors away from other users yourself; harnx-review doesn't check the mode, owner, or symlinks of existing paths, except the Unix temp-directory fallback (`<temp dir>/harnx-review-<uid>`), which must be a real directory owned by the service user and not group- or world-writable. See [cache filesystem permissions](#cache-filesystem-permissions).
 - A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
 
 Packaging and asset resolution:
@@ -78,22 +80,9 @@ Packaging and asset resolution:
    Every repository request proves canonical immutable repository ID and **Contents read** under both the browser user token and the service credential, even when serving from a warm local cache. Positive grant cache TTL is **0**.
 
    - **Revocation and expiry caveats:** A revoked GitHub user token returns `401` and revokes the shared server session; denied Contents permission returns `403`. In-flight HTTP requests that already passed authorization may finish during a revocation race. Long-lived SSE streams recheck user and service authorization at least every 30 seconds and before grant expiry, closing the stream on failure. No GitHub webhook is required.
-   - **Cookies, Origin, and CSRF:** Cookies are opaque, `HttpOnly`, host-only, `SameSite=Lax`, and scoped to the `--public-base` path. `Secure` follows the configured `--public-base` scheme (`https` is required everywhere except loopback `http://localhost`, `127.0.0.1`, or `[::1]`), never forwarded headers. Every browser `POST`, `PUT`, `PATCH`, and `DELETE` request—including read-only `POST api/compare`, `POST api/file`, and `POST api/snapshot`—requires an `Origin` header matching `--public-base` and an `X-CSRF-Token` from `GET api/auth/session`. Changing `--public-base`, `provider`, or `client_id` isolates existing flow/session keys and requires users to log in again.
+   - **Cookies, Origin, and CSRF:** Cookies are opaque, `HttpOnly`, host-only, `SameSite=Lax`, and scoped to the `--public-base` path. `Secure` follows the configured `--public-base` scheme (`https` is required everywhere except loopback `http://localhost`, any `127.0.0.0/8` address, or `[::1]`), never forwarded headers. Every browser `POST`, `PUT`, `PATCH`, and `DELETE` request—including read-only `POST api/compare`, `POST api/file`, and `POST api/snapshot`—requires an `Origin` header matching `--public-base` and an `X-CSRF-Token` from `GET api/auth/session`. Changing `--public-base`, `provider`, or `client_id` isolates existing flow/session keys and requires users to log in again.
 
-4. **Machine bearer grants (`machines` in `--auth-config`):**
-   - Generate a random secret of 32 to 256 ASCII `[A-Za-z0-9_-]` bytes without a trailing newline, and hash those exact bytes with lowercase SHA-256:
-
-     ```sh
-     umask 077
-     printf '%s' "$(openssl rand -hex 32)" > /run/secrets/harnx-review/machine-key
-     sha256sum /run/secrets/harnx-review/machine-key
-     ```
-
-     (If an existing key file ends with a newline, strip it before hashing, e.g. `tr -d '\r\n' < /run/secrets/harnx-review/machine-key | sha256sum`.)
-
-   - Put only the 64-character lowercase `token_sha256` digest in `auth.json`, never the plaintext key.
-   - Grants require non-zero immutable GitHub `repo_ids`, an RFC3339 `expires_at` timestamp, and explicit `scopes` from `reviews:read`, `reviews:reply`, `reviews:resolve`.
-   - Machine keys reject requests carrying browser `Cookie` headers, cannot access browser raw-content or diff routes, and cannot edit, submit, or impersonate browser reviewers. Grants are loaded at startup; update every replica's `auth.json` and restart replicas to rotate or revoke machine keys.
+Agents don't authenticate over HTTP. They read and answer submitted feedback through the `reviews` harnx toolset over NATS (see [Agent tools](#agent-tools-reviews-toolset)).
 
 ## Configuration reference
 
@@ -106,16 +95,7 @@ Packaging and asset resolution:
   "keyring_file": "/run/secrets/harnx-review/keyring.json",
   "provider": "github-app",
   "client_id": "Iv1.0123456789abcdef",
-  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret",
-  "machines": [
-    {
-      "principal": "pantheon-review-bot",
-      "token_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "repo_ids": [42],
-      "scopes": ["reviews:read", "reviews:reply", "reviews:resolve"],
-      "expires_at": "2027-01-01T00:00:00Z"
-    }
-  ]
+  "client_secret_file": "/run/secrets/harnx-review/oauth-client-secret"
 }
 ```
 
@@ -125,13 +105,14 @@ Packaging and asset resolution:
 | `provider` | Yes | `"github-app"` or `"oauth-app"`. |
 | `client_id` | Yes | GitHub App or OAuth App client ID (1–256 bytes). |
 | `client_secret_file` | Yes | Path to OAuth client secret file. |
-| `machines` | No | Array of `{principal, token_sha256, repo_ids, scopes, expires_at}` (default `[]`). |
 
 The auth configuration holds no NATS settings. A config that still contains one of the
 removed keys (`nats_url`, `nats_credentials_file`, `nats_tls`, `nats_tls_ca`, `nats_tls_cert`,
 `nats_tls_key`, `nats_replicas`, `nats_ignore_discovered_servers`) fails startup with "NATS
 settings moved to HARNX_NATS_* environment variables; remove nats_* from the auth config".
-Any other unknown key fails with the generic unknown-field error.
+The `machines` key (bearer grants for the removed machine HTTP API) fails with "the machine
+API was removed; remove machines from the auth config". Any other unknown key fails with the
+generic unknown-field error.
 
 ### NATS connection (`HARNX_NATS_*`)
 
@@ -160,12 +141,10 @@ auth config.
 
 | Flag | Environment variable | Default | Purpose |
 | --- | --- | --- | --- |
-| `--local-mode` | `HARNX_REVIEW_LOCAL_MODE` | `false` | Single-user loopback mode; see [Local mode](#local-mode-single-user-tool-server). |
-| `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON; required for repository content and shared state. |
-| `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for HTTP listener. |
-| `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | `http://127.0.0.1:8086/` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. |
-| `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `.harnx-review-cache` | Per-replica OS-locked Git bare cache root. |
-| `--local-cache-base` | `HARNX_REVIEW_LOCAL_CACHE_BASE` | user cache dir | Local mode only: base of the shared `harnx-review/` cache root (conflicts with `--cache-root`). |
+| `--auth-config` | `HARNX_REVIEW_AUTH_CONFIG` | None | Path to auth JSON. Selects the mode: with it the service runs in OAuth (hosted) mode, without it in single-user [local mode](#local-mode-single-user-tool-server). |
+| `--addr` | `HARNX_REVIEW_ADDR` | `127.0.0.1:8086` | TCP bind address for the HTTP listener in OAuth mode. Requires `--auth-config`; without it the command fails at argument parsing. Local mode always binds a random loopback port. |
+| `--public-base` | `HARNX_REVIEW_PUBLIC_BASE` | The bound address (`http://<addr>/`) for a loopback `--addr` | Canonical external base URL (HTTPS or loopback HTTP), including subpath prefix. Required when `--addr` isn't loopback. OAuth mode only. |
+| `--cache-root` | `HARNX_REVIEW_CACHE_ROOT` | `<user cache dir>/harnx-review` | Git bare cache root, the same in both modes. Falls back to `<temp dir>/harnx-review-<uid>/harnx-review` on Unix when the OS reports no user cache dir. Local filesystem only. |
 | `--web-assets` | `HARNX_REVIEW_WEB_ASSETS` | `<data_dir>/review-web-assets` | Built `review-web` assets directory (used when `index.html` exists). |
 | `--github-token-file` | `HARNX_REVIEW_GITHUB_TOKEN_FILE` | None | GitHub PAT file (mutually exclusive with App flags). |
 | `--github-app-id` | `HARNX_REVIEW_GITHUB_APP_ID` | None | GitHub App ID (requires key file). |
@@ -173,7 +152,6 @@ auth config.
 | `--github-private-key-file` | `HARNX_REVIEW_GITHUB_PRIVATE_KEY_FILE` | None | Path to GitHub App PEM private key. |
 | `--review-retention-seconds` | `HARNX_REVIEW_RETENTION_SECONDS` | `2592000` (30d) | Inactive review/viewed retention (max 365d). Must match across replicas. |
 | `--review-stream-limit` | `HARNX_REVIEW_STREAM_LIMIT` | `128` | Max concurrent SSE streams per replica (`1..=1024`). |
-| `--harnx-tools` | `HARNX_REVIEW_HARNX_TOOLS` | `false` | Hosted mode: also serve the `reviews` harnx toolset over NATS; see [Agent tools](#agent-tools-reviews-toolset). Requires `--auth-config`. Local mode always serves it. |
 | `--session-cluster` | `HARNX_REVIEW_SESSION_CLUSTER` | None | NATS cluster recorded for sessions leased by non-local workers, so a submitted review can be routed back to them. |
 | `--source-mode` | — | `github-only` | `github-only` or `configured-local`. |
 | `--local-repo` | — | `[]` | Repeatable `owner/repo@<repo_id>=<path>` local checkout binding. |
@@ -189,7 +167,7 @@ auth config.
 
 ## Two-replica deployment behind private ingress
 
-Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica its own `--cache-root`:
+Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica a cache root on its own local volume:
 
 Each replica needs its NATS settings in its environment (here a token-protected 3-node cluster):
 
@@ -210,7 +188,7 @@ harnx-review \
   --github-private-key-file /run/secrets/harnx-review/app-key.pem \
   --auth-config /run/secrets/harnx-review/auth.json
 
-# Replica B (separate --cache-root; same NATS, keyring, public-base, and retention)
+# Replica B (same NATS, keyring, public-base, and retention; cache root on its own volume here)
 harnx-review \
   --addr 127.0.0.1:8087 \
   --public-base https://reviews.internal/review/ \
@@ -221,9 +199,21 @@ harnx-review \
   --auth-config /run/secrets/harnx-review/auth.json
 ```
 
-Upgrading from a release that read NATS settings from `auth.json`: a new binary rejects the old file (the `nats_*` keys) and an old binary rejects a file without them, so replicas on different versions can't share one `auth.json`. Give each version its own copy while you roll, and remove the `nats_*` keys once every replica runs the new binary.
+Upgrading from a release that served agents over HTTP (machine bearer keys) or ran
+separate hosted and local binaries' tool servers: upgrade Pantheon and harnx-review together:
+Pantheon's `packages/pantheon/tool_servers/reviews.yaml` no longer passes
+`--local-mode --addr 127.0.0.1:0`, and the new binary rejects both (`--addr` needs
+`--auth-config`). For the same reason unset `HARNX_REVIEW_ADDR` wherever a tool server
+launches harnx-review in local mode. Give the hosted NATS user the tool subject grants in
+[Agent tools](#agent-tools-reviews-toolset) (exact `tools.<identity>.>` subjects, never a
+`tools.>` wildcard). The default cache root moved to one shared
+`<user cache dir>/harnx-review/`; the first start after the upgrade clones each repository
+again, and old per-process `harnx-review/instances/` trees can be deleted once the old
+processes are gone.
 
-Place both replicas behind a private reverse proxy that terminates TLS, enforces client mTLS (or an authenticated edge proxy with a separate private mTLS route for unattended machine clients), preserves the `/review/` prefix, forwards `Host` and `X-Forwarded-Proto`, and disables SSE buffering:
+Upgrading from a release that read NATS settings from `auth.json`: a new binary rejects the old file (the `nats_*` keys) and an old binary rejects a file without them, so replicas on different versions can't share one `auth.json`. Give each version its own copy while you roll, and remove the `nats_*` keys once every replica runs the new binary. The same applies to `machines`: the release that removed the machine HTTP API rejects it, so drop the key (and the bearer keys it hashed) when you upgrade.
+
+Place both replicas behind a private reverse proxy that terminates TLS, enforces client mTLS (or an authenticated edge proxy), preserves the `/review/` prefix, forwards `Host` and `X-Forwarded-Proto`, and disables SSE buffering:
 
 ```nginx
 upstream harnx_review_replicas {
@@ -256,42 +246,43 @@ server {
 }
 ```
 
-If an edge OAuth proxy is used in front of browsers, do not send agents through browser OAuth redirects or share browser cookies. Expose an equivalent private mTLS route to `/review/api/machine/` and keep `127.0.0.1:8086` and `127.0.0.1:8087` unreachable except through the proxy.
+Agents reach review state through the `reviews` toolset over NATS, not through this proxy, so they never need browser cookies or OAuth redirects. Keep `127.0.0.1:8086` and `127.0.0.1:8087` unreachable except through the proxy.
 
 ## Source modes and unpublished local checkouts
 
 - **`github-only` (default):** Reads pushed GitHub refs only and rejects local source requests and `WORKTREE`, even if `--local-repo` mappings remain on the CLI. Requests never accept arbitrary disk paths or Git remote URLs.
 - **`configured-local`:** Enabled with `--source-mode configured-local`, `--local-root <dir>`, and `--local-repo owner/repo@<repo_id>=<path>`. This deliberately exposes unpublished local checkout contents—including staged additions, unstaged edits, and non-ignored untracked files under `head=WORKTREE`—to **every GitHub user authorized to read that repository**. Enable it only when both the checkout files and the repository's authorized reviewers are operator-trusted.
 
-`WORKTREE` comparisons compute a content fingerprint (`mapping`, `head_sha`, and file-content/path/mode hash), stay isolated from committed `HEAD` reviews, and never appear in machine polling. Run a single configured-local replica or keep identical trusted mounts and mappings across replicas.
+`WORKTREE` comparisons compute a content fingerprint (`mapping`, `head_sha`, and file-content/path/mode hash), stay isolated from committed `HEAD` reviews, and never appear in agent `reviews_feedback` reads. Run a single configured-local replica or keep identical trusted mounts and mappings across replicas.
 
 ## Review state, pinned reads, and 410 retention
 
 - **Shared saves vs. submitted readiness:** Browser routes (`api/reviews/{repo_id}/{head_sha}`) return all saved comments and drafts across repo-authorized users. An author must explicitly call `Submit` (`POST .../submit`) with an exact list of `{id, content_version}` pairs—or `[]` for explicit approval without comments—before their feedback becomes ready. Editing, deleting, or adding a comment clears only that author's readiness; replies and completion toggles never create or clear readiness.
-- **Non-consuming pinned-SHA machine reads:** Machine polls (`GET api/machine/reviews/{repo_id}/{head_sha}`) return only currently ready selections (plus replies and completion) and never return drafts. Reads are repeatable and non-consuming; there is no delivery journal, batch cursor, or consumption flag.
-- **Pinned objects and `410 snapshot_unavailable`:** Code routes reconstruct exact pinned commit, merge-base, and blob objects and never substitute moving branch or default-branch bytes. If force-pushes, Git garbage collection, and cache eviction make pinned objects unavailable, code/file reads and new comment creation return `410 snapshot_unavailable`, while saved annotations and line quotes remain readable by immutable `repo_id` via `GET api/reviews/...` and `GET api/machine/reviews/...`. The browser UI retains unsaved editor text across `401`, `409`, `410`, and SSE disconnects.
+- **Non-consuming pinned-SHA agent reads:** `reviews_feedback {repo_id, head_sha, generation}` returns only currently ready selections (plus replies and completion) and never returns drafts. Reads are repeatable and non-consuming; there is no delivery journal, batch cursor, or consumption flag.
+- **Pinned objects and `410 snapshot_unavailable`:** Code routes reconstruct exact pinned commit, merge-base, and blob objects and never substitute moving branch or default-branch bytes. If force-pushes, Git garbage collection, and cache eviction make pinned objects unavailable, code/file reads and new comment creation return `410 snapshot_unavailable`, while saved annotations and line quotes remain readable by immutable `repo_id` via `GET api/reviews/...` and `reviews_feedback`. The browser UI retains unsaved editor text across `401`, `409`, `410`, and SSE disconnects.
 
 ## Cache filesystem permissions
 
 The cache root holds clones of the repositories under review, which may be private.
 harnx-review doesn't validate or change the permissions, ownership, or symlinks of any
-existing directory or symlink along the cache path—including explicit paths, default paths
-(hosted `.harnx-review-cache` in the working directory; local `<user cache dir>/harnx-review/`),
-and the local shared temporary-directory fallback (`<temp dir>/harnx-review-<uid>/harnx-review/`
-on Unix, or `<temp dir>/harnx-review/` elsewhere, when the OS reports no user cache dir).
-It starts as-is under `umask 0002`, with group-writable ancestors, a pre-created
-group-writable root or base, a symlinked root, or a symlinked ancestor such as `~/.cache`
+existing directory or symlink along the cache path—including explicit paths and default
+paths (`<user cache dir>/harnx-review/` in both modes). The one exception is the shared
+temporary-directory fallback used when the OS reports no user cache dir
+(`<temp dir>/harnx-review-<uid>/harnx-review/` on Unix, `<temp dir>/harnx-review/`
+elsewhere): its name is predictable in a shared directory, so on Unix the service creates
+`<temp dir>/harnx-review-<uid>` mode `0700` and refuses to start unless it is a real
+directory (not a symlink) owned by the effective user and not group- or world-writable.
+Otherwise it starts as-is under `umask 0002`, with group-writable ancestors, a pre-created
+group-writable root, a symlinked root, or a symlinked ancestor such as `~/.cache`
 or `/tmp`. Missing directories created by the service start out mode `0700` on Unix;
 keeping the chosen, default, or fallback cache root and all of its ancestors private (and
 fixing any pre-existing path or later change) is the operator's responsibility. `umask 077`
 only affects entries created after it is set.
 
-- **Multi-user hosts:** don't rely on the default relative `.harnx-review-cache` or on a
-  shared temporary-directory fallback under `/tmp` or `$TMPDIR`. If `<temp dir>/harnx-review-<uid>`
-  or its `harnx-review/` subdirectory already exists or was symlinked by another user before
-  first start (or sits in a temp directory without the sticky bit), harnx-review uses it
-  without checking ownership or mode. Put `--cache-root` (or `--local-cache-base` in local
-  mode) under a directory only the service user can access, for example `install -d -m 0700
+- **Multi-user hosts:** don't rely on the default root or on a
+  shared temporary-directory fallback under `/tmp` or `$TMPDIR`. The fallback check refuses a
+  `<temp dir>/harnx-review-<uid>` another user created or symlinked, but it can't stop a
+  temp directory without the sticky bit from being renamed away underneath the service. Put `--cache-root` under a directory only the service user can access, for example `install -d -m 0700
   <dir>` as the service user, and keep the root inside it. Don't rely on the umask or on
   the root's own mode: a `0700` directory doesn't protect itself from someone who can
   rename it away by writing its parent.
@@ -304,10 +295,11 @@ only affects entries created after it is set.
 - **Windows and other non-Unix systems:** the service creates no ACLs. Provision an
   owner-only, inheritable ACL on the cache root and its parent yourself, and don't run on
   filesystems that can't provide it.
-- **Still enforced:** the cache lock (`.owner.lock`) must be a regular file and isn't
-  followed through a symlink, the root must be a directory, the `.locks/` and `.failures/`
-  directories inside it must be real directories rather than symlinks, and each hosted
-  replica takes the lock exclusively (local-mode processes share it). These guard against path confusion, not against other users.
+- **Still enforced:** the root must be a directory, and the `.locks/` and `.failures/`
+  directories inside it must be real directories rather than symlinks. These guard against
+  path confusion, not against other users. There's no startup owner lock: any number of
+  processes may open one root, and the per-repository cooperative locks (below) keep them
+  from clobbering each other.
   Configured-local checkouts are operator-trusted sources and are never chmodded or moved
   by cache management.
 
@@ -319,7 +311,7 @@ only affects entries created after it is set.
 | `harnx_review_browser_sessions` | 7 d TTL, 32 KiB/record, 64 MiB bucket | Absolute lifetime (not extended by refresh); 60 s refresh lease, 15 s OAuth timeout. |
 | `harnx_review_documents` | 30 d default TTL (`--review-retention-seconds`), 512 KiB/record, 128 MiB bucket | History 1, limit markers; 300 comments, 100 replies/comment, 300 ready reviewers, 16 KiB body/quote. |
 | `harnx_review_viewed` | Matches `--review-retention-seconds`, 128 KiB/record, 128 MiB bucket | History 1, limit markers; 2,000 file entries per user per generation. |
-| Submitted feedback | 32 KiB serialized pages; legacy machine inline reads up to 64 KiB | Machine diff reads opt into pages with `byte_offset=0`; legacy reads over 64 KiB return `413 review_output_too_large`. Native/local plan reads page automatically. Complete feedback uses generation/revision pins; stale reads return `409 feedback_changed`. Other machine JSON keeps a 64 KiB defensive cap. |
+| Submitted feedback | 32 KiB serialized pages | `reviews_feedback` returns feedback inline up to 32 KiB and pages anything larger. Complete feedback uses generation/revision pins; stale reads return `feedback_changed`. |
 | Per-replica Git cache | 128 repos, 2 GiB/repo, 10 GiB total, 14 d idle TTL | 200 ms disk monitor (short transient overshoot possible; use filesystem/container disk quotas for hard caps); hourly sweep. |
 | SSE streams (`.../events`) | `--review-stream-limit` (default 128/replica) | Exact-key header-only NATS watches (`docs` + user `viewed`), 1-slot queue, 15 s reconcile, `<=30 s` / expiry auth recheck, no `Last-Event-ID` replay. |
 
@@ -335,20 +327,20 @@ Do not point an older `harnx-review` binary at a cache root that a newer version
 To roll back safely (in hosted deployments or local mode):
 
 1. Stop all new-version `harnx-review` processes and **drain all writers**—wait for every `git` child and, on Unix, every supervisor child to finish or exit cleanly before downgrading. Windows uses kill-on-drop and a Windows Job Object, not a Unix supervisor with inherited locks.
-2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, or a new `--local-cache-base` in local mode, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
+2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
 3. Expect cold clones on the fresh root. Old pinned commits whose objects are no longer reachable from GitHub refs (after force-pushes or Git garbage collection) may be unrecoverable (`410 snapshot_unavailable`) on the cold root, though saved NATS annotations remain readable.
 
 ## Local mode (single-user tool server)
 
-`--local-mode` is for running harnx-review on a developer machine, typically as a harnx
-tool server, rather than as a hosted deployment. It needs only a NATS connection and a
-PAT; there's no OAuth app, `--auth-config` or keyring.
+Local mode is for running harnx-review on a developer machine, typically as a harnx
+tool server, rather than as a hosted deployment. It's what you get without
+`--auth-config`: it needs only a NATS connection and a PAT, with no OAuth app or keyring.
 
 ```sh
 HARNX_NATS_URL=nats://nats.internal:4222 \
 HARNX_NATS_TOKEN=... \
 HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token \
-harnx-review --local-mode --addr 127.0.0.1:0
+harnx-review
 ```
 
 - **Identity.** Every browser request acts as the PAT's owner, resolved once in the
@@ -365,35 +357,33 @@ harnx-review --local-mode --addr 127.0.0.1:0
   local processes, other users on a shared host, containers sharing the network
   namespace, and anyone reaching it through SSH or IDE port forwarding. Run it only on a
   machine (or sandbox) you don't share, and don't forward the port.
-- **Listener.** `--addr` must be loopback. The public base is derived from the bound
-  port. Review and comment URLs in browser review responses and `/api/compare` are
-  rewritten to it, dropping any path prefix of the deployment that saved them. (Hosted
-  replicas rewrite those responses to their own public base the same way; the machine
-  API returns stored URLs unchanged.) All requests must use the
+- **Listener.** Local mode always binds `127.0.0.1` on a random port and prints the URL
+  on stderr; `--addr` is rejected. The public base is derived from the bound port. Review
+  and comment URLs in browser review responses and `/api/compare` are rewritten to it, dropping any path prefix of the deployment that saved them. (Hosted
+  replicas rewrite those responses to their own public base the same way.) All requests must use the
   exact `Host`; writes also need the matching `Origin` and the session's CSRF token, and
   API reads that a browser marks as cross-site (`Sec-Fetch-Site`) are refused, so other
   web pages can't open reviews through the port.
-- **Cache.** By default every local process shares one root, `<user cache dir>/harnx-review/`
+- **Cache.** Same root as hosted mode: `--cache-root`, else `<user cache dir>/harnx-review/`
   (falling back to `<temp dir>/harnx-review-<uid>/harnx-review/` on Unix, or
   `<temp dir>/harnx-review/` elsewhere, when the OS reports no user cache dir). A repository
   is cloned once; later processes and restarts reuse it, and warm fetches update it in place
-  while other processes read. `--local-cache-base`
-  (`HARNX_REVIEW_LOCAL_CACHE_BASE`) replaces the user cache dir, and local processes given the
-  same `--cache-root` share that root the same way. A hosted replica and local processes
-  can't use the same root. Nothing checks the mode, owner, or symlinks of any existing root,
-  base, fallback (`<temp dir>/harnx-review-<uid>`), or ancestor, so a group-writable
-  `~/.cache` (umask 002) or a symlinked path works; missing directories along the path are
+  while other processes read. Local processes and hosted replicas on the same node can share
+  one root. On Unix the fallback `<temp dir>/harnx-review-<uid>` must be a real directory
+  owned by you and not group- or world-writable, or startup fails and asks for
+  `--cache-root`. Nothing checks the mode, owner, or symlinks of any other existing root or
+  ancestor, so a group-writable `~/.cache` (umask 002) or a symlinked path works; missing directories along the path are
   created `0700` on Unix. Keeping the default, fallback, or chosen path and all of its
   ancestors private is the operator's responsibility—on a multi-user host, put
-  `--local-cache-base` or `--cache-root` under a directory only you can access rather than
+  `--cache-root` under a directory only you can access rather than
   relying on defaults or a shared temp directory; see
   [cache filesystem permissions](#cache-filesystem-permissions). The processes coordinate with
-  `flock` locks, which assumes one user and a local filesystem: with a home directory on
-  NFS, point `--local-cache-base` at a host-local directory.
+  `flock` locks, which assumes a local filesystem: with a home directory on
+  NFS, point `--cache-root` at a host-local directory.
 - **Upgrading from per-process caches.** Earlier versions gave each process its own
   directory under `harnx-review/instances/`. The new version ignores that tree and never
   deletes it. Stop the old processes, then run `rm -rf ~/.cache/harnx-review/instances`
-  (adjust the path for `--local-cache-base`). Don't point `--cache-root` into it. For
+  (adjust the path if you set `--cache-root`). Don't point `--cache-root` into it. For
   downgrading, see [Rolling back to an older binary](#rolling-back-to-an-older-binary).
 - **Writer locks and crashes.** Cold clones and growing warm fetches (both branch refreshes
   and missing-commit fetches) hold both the repository's write lock and the root-wide
@@ -409,15 +399,15 @@ harnx-review --local-mode --addr 127.0.0.1:0
   is best effort), delaying other cold clones and growing fetches on that root while ready
   reads keep running. Windows uses kill-on-drop and a Windows Job Object to terminate Git
   children instead of a Unix supervisor with inherited locks.
-- **Rejected options.** `--auth-config`, `--public-base` and GitHub App flags fail at
-  startup. OAuth and machine API routes aren't served.
+- **Rejected options.** `--addr` fails at argument parsing; `--public-base` and GitHub
+  App flags fail at startup. OAuth routes aren't served.
 
 ## Agent tools (`reviews` toolset)
 
 harnx-review can register a `reviews` toolset in the harnx tool registry, so agents call
 `reviews_link`, `reviews_link_plan`, `reviews_reply`, `reviews_resolve` and
 `reviews_feedback` like any other tool
-server's tools. Local mode always serves it; hosted replicas serve it only with `--harnx-tools`. Tools are
+server's tools. Both modes always serve it. Tools are
 registered under `HARNX_SERVER_SCOPE` (default `shared`).
 
 - `reviews_link {repo, head, base?}` opens the pushed-head review and returns its `url`,
@@ -634,23 +624,13 @@ umask 077
 ./target/debug/harnx-credentials-keygen >"$tmp/keyring.json"
 printf 'fixture-oauth-secret\n' >"$tmp/oauth-secret"
 printf 'fixture-github-token\n' >"$tmp/github-token"
-machine_hash="$(printf 'fixture-machine-key-at-least-32-bytes' | sha256sum | awk '{print $1}')"
 
 cat >"$tmp/auth.json" <<EOF
 {
   "keyring_file": "$tmp/keyring.json",
   "provider": "oauth-app",
   "client_id": "test-client-id",
-  "client_secret_file": "$tmp/oauth-secret",
-  "machines": [
-    {
-      "principal": "fixture-bot",
-      "token_sha256": "$machine_hash",
-      "repo_ids": [42],
-      "scopes": ["reviews:read"],
-      "expires_at": "2027-01-01T00:00:00Z"
-    }
-  ]
+  "client_secret_file": "$tmp/oauth-secret"
 }
 EOF
 
@@ -686,12 +666,12 @@ done
 
 curl --fail -sS http://127.0.0.1:18086/review/api/config
 curl -sS -i http://127.0.0.1:18086/review/api/auth/session   # Expect 401 authentication_required
-curl -sS -i http://127.0.0.1:18087/review/api/machine/reviews/42/0123456789abcdef0123456789abcdef01234567 # Expect 401
+curl -sS -i http://127.0.0.1:18087/review/api/reviews/42/0123456789abcdef0123456789abcdef01234567 # Expect 401
 curl -sS -i http://127.0.0.1:18086/review/auth/login         # Expect 303 to github.com + Path=/review/
 curl --fail -sS http://127.0.0.1:18086/review/owner/repo/compare/main...feature/name | grep -q '<base href="http://127.0.0.1:18086/review/">'
 ```
 
 What this isolated recipe verifies and what it leaves out:
 
-- **Verified by the recipe:** Two `harnx-review` replicas connecting to shared NATS JetStream buckets with consistent `--public-base`, `--review-retention-seconds`, and `keyring_file`; fail-closed `401` responses on anonymous session and machine routes; OAuth redirect generation with `Path=/review/`; and prefixed static shell rendering with `<base href="http://127.0.0.1:18086/review/">`.
+- **Verified by the recipe:** Two `harnx-review` replicas connecting to shared NATS JetStream buckets with consistent `--public-base`, `--review-retention-seconds`, and `keyring_file`; fail-closed `401` responses on anonymous session and review routes; OAuth redirect generation with `Path=/review/`; and prefixed static shell rendering with `<base href="http://127.0.0.1:18086/review/">`.
 - **Not verified by the recipe:** Live GitHub OAuth token exchange, live GitHub API/Git transport, private reverse-proxy TLS/mTLS termination, browser interactions, or live production rollout. For mocked end-to-end OAuth, Git smart-HTTP, and two-replica Playwright coverage, see `crates/harnx-review/tests/it/nats_auth/process.rs::oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous_repo_data` and `crates/harnx-review/tests/packaged_smoke_fixture.rs`.

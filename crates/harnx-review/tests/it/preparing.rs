@@ -30,7 +30,7 @@ fn config(root: &Path, tweak: impl FnOnce(&mut Limits)) -> ServiceConfig {
 }
 
 async fn service(f: &Fixture, name: &str, tweak: impl FnOnce(&mut Limits)) -> Arc<Service> {
-    Service::new_shared(config(&f.root.path().join(name), tweak), f.github())
+    Service::new(config(&f.root.path().join(name), tweak), f.github())
         .await
         .unwrap()
 }
@@ -274,14 +274,14 @@ async fn preparing_failed_clone_is_shared_and_backed_off() {
         limits.max_cache_bytes = 100;
         limits.failure_backoff = Duration::from_secs(600);
     };
-    let first = Service::new_shared(config(&root, oversize), f.github())
+    let first = Service::new(config(&root, oversize), f.github())
         .await
         .unwrap();
     let error = first.compare(request(&f), 42).await.unwrap_err();
     assert_eq!(error.code, "resource_limit");
     let record = root.join(".failures/42.json");
     assert!(record.exists());
-    let second = Service::new_shared(config(&root, oversize), f.github())
+    let second = Service::new(config(&root, oversize), f.github())
         .await
         .unwrap();
     let calls = f.state.git_calls.load(Ordering::SeqCst);
@@ -291,7 +291,7 @@ async fn preparing_failed_clone_is_shared_and_backed_off() {
     }
     assert_eq!(f.state.git_calls.load(Ordering::SeqCst), calls);
     // A process whose backoff has ended clones again; success clears the record.
-    let later = Service::new_shared(
+    let later = Service::new(
         config(&root, |limits| {
             limits.failure_backoff = Duration::from_secs(1)
         }),
@@ -456,7 +456,7 @@ async fn preparing_failed_transfer_is_not_shared() {
     let f = Fixture::new().await;
     let root = f.root.path().join("transfer");
     let backoff = |limits: &mut Limits| limits.failure_backoff = Duration::from_secs(600);
-    let first = Service::new_shared(config(&root, backoff), f.github())
+    let first = Service::new(config(&root, backoff), f.github())
         .await
         .unwrap();
     f.state.truncate_fetch.store(true, Ordering::SeqCst);
@@ -464,7 +464,7 @@ async fn preparing_failed_transfer_is_not_shared() {
     assert_eq!(error.code, "git_failed", "{error:?}");
     assert!(!root.join(".failures/42.json").exists());
     f.state.truncate_fetch.store(false, Ordering::SeqCst);
-    let second = Service::new_shared(config(&root, backoff), f.github())
+    let second = Service::new(config(&root, backoff), f.github())
         .await
         .unwrap();
     let calls = f.state.git_calls.load(Ordering::SeqCst);
@@ -534,7 +534,7 @@ async fn preparing_fetch_uses_transfer_deadline_not_local_git_deadline() {
     let mut config = f.config("transfer-deadline");
     config.limits.git_timeout = Duration::from_secs(2);
     config.limits.fetch_timeout = Duration::from_secs(15);
-    let service = Service::new_shared(config, f.github()).await.unwrap();
+    let service = Service::new(config, f.github()).await.unwrap();
     f.state.hold_git.store(true, Ordering::SeqCst);
     let entered = f.state.entered_git.notified();
     let release = async {

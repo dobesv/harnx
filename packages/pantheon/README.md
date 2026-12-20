@@ -267,7 +267,7 @@ fragment.
 
 ## Pushed-commit reviews
 
-`tool_servers/reviews.yaml` runs `harnx-review --local-mode` as the `reviews` tool server.
+`tool_servers/reviews.yaml` runs `harnx-review` in local mode (no `--auth-config`) as the `reviews` tool server.
 Atlas and Sisyphus open a review page for a pushed commit with `reviews_link`; a submitted
 review arrives in the session as a new message, and they answer it with `reviews_reply` and
 `reviews_resolve`. Use `reviews_feedback` to retrieve complete submitted feedback, including

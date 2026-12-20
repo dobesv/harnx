@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::machine::MachineGrant;
 use anyhow::{bail, Context};
 use serde::Deserialize;
 use std::{
@@ -16,7 +15,6 @@ pub const OAUTH_REQUEST_SECONDS: u64 = 15;
 pub const AUTH_RECORD_BYTES: usize = 32 * 1024;
 pub const AUTH_BUCKET_BYTES: i64 = 64 * 1024 * 1024;
 pub const AUTH_CONFIG_BYTES: usize = 64 * 1024;
-pub const AUTH_RECHECK_SECONDS: u64 = 30;
 
 pub const SAFE_RETURN_BYTES: usize = 8192;
 pub const OAUTH_CODE_BYTES: usize = 4096;
@@ -24,8 +22,6 @@ pub const OAUTH_CLIENT_ID_BYTES: usize = 256;
 pub const OAUTH_CONNECT_SECONDS: u64 = 5;
 pub const OPAQUE_RANDOM_BYTES: usize = 32;
 pub const OPAQUE_ENCODED_BYTES: usize = 43;
-pub const MACHINE_KEY_MIN_BYTES: usize = 32;
-pub const MACHINE_KEY_MAX_BYTES: usize = 256;
 pub const REFRESH_POLL_MILLIS: u64 = 200;
 pub const REFRESH_WAIT_SLACK_SECONDS: u64 = 5;
 pub const AUTH_CAS_ATTEMPTS: usize = 8;
@@ -43,6 +39,10 @@ const LEGACY_NATS_KEYS: &[&str] = &[
 ];
 const LEGACY_NATS_KEYS_ERROR: &str =
     "NATS settings moved to HARNX_NATS_* environment variables; remove nats_* from the auth config";
+/// Bearer-token grants for the removed machine HTTP API. Agents use the review tools.
+const LEGACY_MACHINES_KEY: &str = "machines";
+const LEGACY_MACHINES_ERROR: &str =
+    "the machine API was removed; remove machines from the auth config";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -52,8 +52,7 @@ pub enum OAuthProvider {
     OAuthApp,
 }
 
-/// Secret fields are paths; machine keys are provisioned as SHA-256 digests only. The NATS
-/// connection is configured from `HARNX_NATS_*`, not here.
+/// Secret fields are paths. The NATS connection is configured from `HARNX_NATS_*`, not here.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
@@ -61,8 +60,6 @@ pub struct AuthConfig {
     pub provider: OAuthProvider,
     pub client_id: String,
     pub client_secret_file: PathBuf,
-    #[serde(default)]
-    pub machines: Vec<MachineGrant>,
 }
 impl AuthConfig {
     pub async fn load(path: &Path) -> anyhow::Result<Self> {
@@ -86,18 +83,21 @@ impl AuthConfig {
         if self.client_id.is_empty() || self.client_id.len() > OAUTH_CLIENT_ID_BYTES {
             bail!("invalid OAuth client id");
         }
-        super::machine::validate_grants(&self.machines)
+        Ok(())
     }
 }
 
 /// Keys removed from the auth config get a targeted error instead of the generic
 /// unknown-field one, so an old deployment learns where its settings went.
 fn reject_legacy_keys(value: &serde_json::Value) -> anyhow::Result<()> {
-    let legacy = value
-        .as_object()
-        .is_some_and(|fields| LEGACY_NATS_KEYS.iter().any(|key| fields.contains_key(*key)));
-    if legacy {
+    let Some(fields) = value.as_object() else {
+        return Ok(());
+    };
+    if LEGACY_NATS_KEYS.iter().any(|key| fields.contains_key(*key)) {
         bail!(LEGACY_NATS_KEYS_ERROR);
+    }
+    if fields.contains_key(LEGACY_MACHINES_KEY) {
+        bail!(LEGACY_MACHINES_ERROR);
     }
     Ok(())
 }
@@ -195,6 +195,14 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), LEGACY_NATS_KEYS_ERROR);
+    }
+
+    #[tokio::test]
+    async fn machine_grants_get_the_targeted_error_from_load() {
+        for machines in [r#","machines":[]"#, r#","machines":[{"principal":"bot"}]"#] {
+            let error = load(&auth_json(machines)).await.err().unwrap();
+            assert_eq!(error.to_string(), LEGACY_MACHINES_ERROR, "{machines}");
+        }
     }
 
     #[tokio::test]

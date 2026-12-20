@@ -156,7 +156,6 @@ async fn existing_root_is_used_as_is_without_chmod_or_sweeping_other_names() {
     assert_eq!(fs::read(&kept).unwrap(), b"prior contents");
     // Startup never chmods an existing root, whatever its mode.
     assert_eq!(fs::metadata(root).unwrap().mode() & 0o777, 0o755);
-    assert!(root.join(".owner.lock").is_file());
 }
 
 #[tokio::test]
@@ -170,7 +169,6 @@ async fn symlinked_root_and_parent_aliases_resolve_to_the_physical_directory() {
     let via_root = Service::new(f.config("link"), f.github()).await.unwrap();
     let target = fs::canonicalize(&target).unwrap();
     assert_eq!(via_root.cache.config().cache_root, target);
-    assert!(target.join(".owner.lock").is_file());
     drop(via_root);
     let via_parent = Service::new(f.config("link/nested/cache"), f.github())
         .await
@@ -183,31 +181,15 @@ async fn symlinked_root_and_parent_aliases_resolve_to_the_physical_directory() {
 }
 
 #[tokio::test]
-async fn symlinked_or_non_regular_lock_files_and_file_roots_are_rejected() {
+async fn a_file_where_the_root_should_be_is_rejected_and_left_alone() {
     let f = Fixture::new().await;
-    let target = f.root.path().join("target");
-    fs::create_dir(&target).unwrap();
-    mode(&target, 0o700);
     let sentinel = f.root.path().join("sentinel");
     fs::write(&sentinel, b"do not modify").unwrap();
-    symlink(&sentinel, target.join(".owner.lock")).unwrap();
-    assert!(Service::new(f.config("target"), f.github()).await.is_err());
-    assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
     // A root path that is a regular file is not a directory.
     assert!(Service::new(f.config("sentinel"), f.github())
         .await
         .is_err());
     assert_eq!(fs::read(&sentinel).unwrap(), b"do not modify");
-    // A lock path that is not a regular file (here a FIFO, which opens without blocking).
-    let fifo_root = f.root.path().join("fifo-root");
-    fs::create_dir(&fifo_root).unwrap();
-    let fifo = std::ffi::CString::new(fifo_root.join(".owner.lock").to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let error = Service::new(f.config("fifo-root"), f.github())
-        .await
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains("regular file"), "{error:#}");
 }
 
 #[tokio::test]

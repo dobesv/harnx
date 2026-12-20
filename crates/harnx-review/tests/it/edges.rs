@@ -8,18 +8,19 @@ use std::{
 use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body},
-    http::{HeaderMap, Request, StatusCode},
+    http::{Request, StatusCode},
 };
 use harnx_review::{
+    auth::VerifiedBrowser,
     error::Result,
     github::Github,
-    http::{self, AccessControl, AppState},
+    http::{self, AccessControl, AppState, BrowserAccess},
     model::*,
     Service,
 };
 use tower::ServiceExt;
 
-use super::fixtures::{file, git, request, Fixture};
+use super::fixtures::{file, git, request, DenyFixture, Fixture};
 
 #[tokio::test]
 async fn git_app_auth_refreshes_for_clone_and_uses_verified_default_without_git_lookup() {
@@ -200,10 +201,10 @@ async fn corrupt_other_repo_directory_is_isolated_and_quota_counted() {
     let mut config = fixture.config("cache");
     config.limits.max_repositories = 1;
     let root = config.cache_root.clone();
-    let service = Service::new_shared(config.clone(), fixture.github())
+    let service = Service::new(config.clone(), fixture.github())
         .await
         .unwrap();
-    let peer = Service::new_shared(config, fixture.github()).await.unwrap();
+    let peer = Service::new(config, fixture.github()).await.unwrap();
     fixture.state.id.store(100, Ordering::SeqCst);
     // No reader release can free the unknown directory's slot. Surface operator action,
     // without poisoning the next clone after that action (in this process or its peer).
@@ -325,21 +326,22 @@ struct UserProbe {
 }
 #[async_trait]
 impl AccessControl for UserProbe {
-    async fn browser_repository(
+    async fn browser_access(
         &self,
-        _: &HeaderMap,
+        _: Option<&VerifiedBrowser>,
         repo: &RepoName,
         reference: Option<&str>,
-    ) -> Result<u64> {
-        Ok(self
-            .github
-            .authorize_with_token(
-                repo,
-                reference,
-                Some(&harnx_review::github::Secret::new("user-token".into())?),
-            )
-            .await?
-            .id)
+    ) -> Result<BrowserAccess> {
+        Ok(BrowserAccess::Checked(
+            self.github
+                .authorize_with_token(
+                    repo,
+                    reference,
+                    Some(&harnx_review::github::Secret::new("user-token".into())?),
+                )
+                .await?
+                .id,
+        ))
     }
 }
 
@@ -668,12 +670,13 @@ async fn criss_cross_uses_github_best_ancestor_and_cold_reopen_keeps_it() {
     );
 }
 
+/// The binary half of this check is in
+/// `nats_auth::process::oauth_process_connects_with_harnx_nats_token_and_never_serves_anonymous_repo_data`.
 #[tokio::test]
-async fn public_base_root_with_and_without_slash_is_served_by_router_and_binary() {
-    use tokio::io::AsyncBufReadExt;
+async fn public_base_root_with_and_without_slash_is_served_by_router() {
     let fixture = Fixture::new().await;
     let service = fixture.service("root-router").await;
-    let app = http::router(AppState::new(service, Arc::new(http::DenyAccess)));
+    let app = http::router(AppState::new(service, Arc::new(DenyFixture)));
     for path in ["/review", "/review/"] {
         let response = app
             .clone()
@@ -687,64 +690,6 @@ async fn public_base_root_with_and_without_slash_is_served_by_router_and_binary(
                 .contains("<base href=")
         );
     }
-    let assets = fixture.root.path().join("binary-assets");
-    tokio::fs::create_dir_all(&assets).await.unwrap();
-    tokio::fs::write(
-        assets.join("index.html"),
-        "<!doctype html><html><head><title>fixture</title></head><body>assets</body></html>",
-    )
-    .await
-    .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_harnx-review"))
-        .args([
-            "--addr",
-            "127.0.0.1:0",
-            "--public-base",
-            "http://127.0.0.1:8086/review/",
-            "--cache-root",
-        ])
-        .arg(fixture.root.path().join("root-binary"))
-        .arg("--github-token-file")
-        .arg(fixture.root.path().join("token"))
-        .arg("--web-assets")
-        .arg(&assets)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let addr = line
-        .strip_prefix("harnx-review listening on ")
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    for path in ["/review", "/review/"] {
-        let response = client
-            .get(format!("http://{addr}{path}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "binary {path}");
-        assert!(response
-            .text()
-            .await
-            .unwrap()
-            .contains("<base href=\"http://127.0.0.1:8086/review/\""));
-    }
-    child.kill().await.unwrap();
-    child.wait().await.unwrap();
 }
 
 #[tokio::test]

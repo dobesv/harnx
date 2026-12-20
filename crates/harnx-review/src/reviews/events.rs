@@ -11,7 +11,7 @@ use super::{
     unavailable, validation, ReviewStore,
 };
 use crate::{
-    auth::BrowserGrant,
+    auth::{BrowserGrant, VerifiedBrowser},
     error::{Error, Result},
 };
 use axum::{
@@ -42,10 +42,11 @@ pub(super) struct EventSession {
 pub(super) async fn events(
     State(api): State<ReviewState>,
     route: ReviewRoute,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
 ) -> Result<Response> {
     let permit = Arc::new(api.store.events.acquire()?);
-    let grant = crate::reviews::api::browser_gate(&api, &headers, &route, false).await?;
+    let grant = crate::reviews::api::browser_gate(&api, &browser, &route).await?;
     let authorized_at = tokio::time::Instant::now();
     let generation = route.generation()?;
     let (review_watch, viewed_watch) = open_watches(

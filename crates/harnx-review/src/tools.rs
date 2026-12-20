@@ -22,8 +22,8 @@ pub use listing::{render_listing, requested_listing};
 pub use server::{scope_from_env, serve, serve_with_http};
 
 use crate::{
+    access::AccessMode,
     error::{Error, Result},
-    local::LocalAccess,
     model::{CompareRequest, LinkedComparison, RepoName, ReviewTarget, Source},
     plan_source::{PlanSource, PlanUrl},
     reviews::{
@@ -48,12 +48,13 @@ pub struct ToolDeps {
     pub nats: async_nats::Client,
     pub replicas: usize,
     pub retention: Duration,
-    /// Local mode: calls report the token check's configuration error until it passes.
-    pub local: Option<Arc<LocalAccess>>,
+    /// The server's access mode: in local mode, calls report the token check's configuration
+    /// error until it passes.
+    pub access: AccessMode,
     /// Cluster recorded for sessions held by cluster workers (`--session-cluster`).
     pub session_cluster: Option<String>,
     /// Local mode's plan store. Plan reviews (`link_plan`, and reply and resolve with a
-    /// `plan_url`) need it; hosted mode passes `None` and refuses them.
+    /// `plan_url`) need it; OAuth mode passes `None` and refuses them.
     pub plans: Option<Arc<dyn PlanSource>>,
 }
 
@@ -62,7 +63,7 @@ pub struct ReviewTools {
     store: Arc<ReviewStore>,
     registrations: Arc<Registrations>,
     js: async_nats::jetstream::Context,
-    local: Option<Arc<LocalAccess>>,
+    access: AccessMode,
     session_cluster: Option<String>,
     /// Bound on `link`'s GitHub calls; tests shorten it.
     link_deadline: Duration,
@@ -135,7 +136,7 @@ impl ReviewTools {
             store: deps.store,
             registrations,
             js,
-            local: deps.local,
+            access: deps.access,
             // A blank HARNX_REVIEW_SESSION_CLUSTER means unset, not a cluster named "".
             session_cluster: deps
                 .session_cluster
@@ -146,10 +147,7 @@ impl ReviewTools {
     }
 
     fn ready(&self) -> Result<()> {
-        match &self.local {
-            Some(access) => access.actor().map(|_| ()),
-            None => Ok(()),
-        }
+        self.access.ready()
     }
 
     async fn link(&self, caller: Caller, args: specs::LinkArgs) -> Result<Value> {
@@ -274,7 +272,7 @@ fn session_not_found() -> Error {
 const LOCAL_ONLY: Error = Error::new(
     StatusCode::BAD_REQUEST,
     "plan_reviews_unavailable",
-    "plan reviews need harnx-review in local mode (--local-mode); this server is hosted",
+    "plan reviews need harnx-review in local mode (no --auth-config); this server runs in OAuth mode",
 );
 
 const NOT_LINKED: Error = Error::new(

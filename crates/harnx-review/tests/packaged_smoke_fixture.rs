@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
@@ -24,15 +24,16 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use harnx_credentials::Keyring;
 use harnx_review::{
+    access::AccessMode,
     auth::{
         config::{AuthConfig, OAuthEndpoints, OAuthProvider},
-        machine::{MachineGrant, MachineScope},
         Auth, AuthOptions,
     },
     config::{Limits, ServiceConfig, SourceMode},
     github::{Backend, Endpoints, Github},
-    reviews::{api::ReviewApi, ReviewPolicy, ReviewStore},
-    Service,
+    listener::Bounds,
+    reviews::{ReviewPolicy, ReviewStore},
+    runtime, Service,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,12 +41,14 @@ use serde_json::{json, Value};
 mod fixture_cli;
 #[path = "support/github_objects.rs"]
 mod github_objects;
+#[path = "support/review_agent.rs"]
+mod review_agent;
+use review_agent::ReviewAgent;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use url::Url;
 
 const TOKEN: &str = "fixture-service-token";
-const MACHINE_KEY: &str = "test-machine-key-with-at-least-32-random-bytes";
 const CLIENT_SECRET: &str = "test-oauth-client-secret-marker";
 const ACCESS_TOKEN: &str = "user-access-secret-marker";
 const REFRESH_TOKEN: &str = "rotating-refresh-secret-marker";
@@ -67,6 +70,8 @@ struct MockState {
 struct ReplicaNode {
     url: String,
     cache_dir: PathBuf,
+    service: Arc<Service>,
+    access: AccessMode,
     _store: Arc<ReviewStore>,
     _server: tokio::task::JoinHandle<()>,
 }
@@ -81,6 +86,8 @@ struct ProxyState {
     active_replica: Arc<AtomicUsize>,
     mock: Arc<MockState>,
     base_sha: String,
+    agent_a: Arc<ReviewAgent>,
+    agent_b: Arc<ReviewAgent>,
     _git_server: Arc<tokio::task::JoinHandle<()>>,
     _mock_server: Arc<tokio::task::JoinHandle<()>>,
 }
@@ -95,17 +102,6 @@ fn build_fixture_auth_config(keyring_file: PathBuf, client_secret_file: PathBuf)
         client_secret_file,
         provider: OAuthProvider::OAuthApp,
         client_id: "test-client-id".into(),
-        machines: vec![MachineGrant {
-            principal: "review-bot".into(),
-            token_sha256: fixture_cli::sha256_hex(MACHINE_KEY.as_bytes()),
-            repo_ids: BTreeSet::from([42]),
-            scopes: BTreeSet::from([
-                MachineScope::Read,
-                MachineScope::Reply,
-                MachineScope::Resolve,
-            ]),
-            expires_at: Utc::now() + chrono::Duration::hours(2),
-        }],
     }
 }
 
@@ -122,22 +118,10 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     let (base_sha, feature_sha) = init_git_remote(&remote, &work).await?;
     let (git_url, git_server) = serve_git_http(remote.clone()).await?;
 
-    let mock_state = Arc::new(MockState {
-        remote: remote.clone(),
-        codes: Mutex::new(HashMap::new()),
-        next_user_id: AtomicU64::new(7),
-        pr: Mutex::new(None),
-        commit_sha: Mutex::new(feature_sha.clone()),
-    });
+    let mock_state = new_mock_state(remote.clone(), feature_sha.clone());
     let (mock_origin, mock_server) = serve_mock_github(mock_state.clone()).await?;
 
-    let key = Keyring::generate_key_file()?;
-    let keyring_file = root.path().join("keyring.json");
-    tokio::fs::write(&keyring_file, key.expose()).await?;
-    let oauth_secret_file = root.path().join("oauth-secret");
-    tokio::fs::write(&oauth_secret_file, CLIENT_SECRET).await?;
-    let token_file = root.path().join("github-token");
-    tokio::fs::write(&token_file, TOKEN).await?;
+    let (keyring_file, oauth_secret_file, token_file) = write_secret_files(root.path()).await?;
 
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr: SocketAddr = proxy_listener.local_addr()?;
@@ -157,13 +141,12 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
     };
     let replica_a = spawn_replica("replica-a", &replica_deps).await?;
     let replica_b = spawn_replica("replica-b", &replica_deps).await?;
+    // Agent tool sessions next to each replica, so the smoke test drives reply and resolve
+    // through the same tools an agent uses.
+    let agent_a = start_agent(&nats_url, &replica_a).await?;
+    let agent_b = start_agent(&nats_url, &replica_b).await?;
 
-    let proxy_client = reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
-        .build()?;
+    let proxy_client = build_proxy_client()?;
 
     println!(
         "READY {}",
@@ -187,11 +170,63 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
         active_replica: Arc::new(AtomicUsize::new(0)),
         mock: mock_state,
         base_sha,
+        agent_a,
+        agent_b,
         _git_server: Arc::new(git_server),
         _mock_server: Arc::new(mock_server),
     };
 
-    let proxy_app = Router::new()
+    axum::serve(proxy_listener, proxy_router(proxy_state))
+        .with_graceful_shutdown(fixture_cli::shutdown_signal())
+        .await?;
+
+    drop(broker);
+    Ok(())
+}
+
+fn new_mock_state(remote: PathBuf, feature_sha: String) -> Arc<MockState> {
+    Arc::new(MockState {
+        remote,
+        codes: Mutex::new(HashMap::new()),
+        next_user_id: AtomicU64::new(7),
+        pr: Mutex::new(None),
+        commit_sha: Mutex::new(feature_sha),
+    })
+}
+
+fn build_proxy_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+}
+
+async fn write_secret_files(root: &Path) -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
+    let key = Keyring::generate_key_file()?;
+    let keyring_file = root.join("keyring.json");
+    tokio::fs::write(&keyring_file, key.expose()).await?;
+    let oauth_secret_file = root.join("oauth-secret");
+    tokio::fs::write(&oauth_secret_file, CLIENT_SECRET).await?;
+    let token_file = root.join("github-token");
+    tokio::fs::write(&token_file, TOKEN).await?;
+    Ok((keyring_file, oauth_secret_file, token_file))
+}
+
+async fn start_agent(nats_url: &str, replica: &ReplicaNode) -> anyhow::Result<Arc<ReviewAgent>> {
+    let agent = ReviewAgent::start(
+        nats_url,
+        Arc::clone(&replica.service),
+        replica.access.clone(),
+        ReviewPolicy::default(),
+    )
+    .await?;
+    Ok(Arc::new(agent))
+}
+
+fn proxy_router(state: ProxyState) -> Router {
+    Router::new()
         .route("/__fixture/health", get(fixture_health))
         .route("/__fixture/switch", post(fixture_switch))
         .route("/__fixture/next-user", post(fixture_next_user))
@@ -201,16 +236,9 @@ async fn run(web_assets: PathBuf) -> anyhow::Result<()> {
             "/__fixture/force-push-and-gc",
             post(fixture_force_push_and_gc),
         )
-        .route("/__fixture/machine", post(fixture_machine))
+        .route("/__fixture/agent", post(fixture_agent))
         .fallback(any(proxy_forward))
-        .with_state(proxy_state);
-
-    axum::serve(proxy_listener, proxy_app)
-        .with_graceful_shutdown(fixture_cli::shutdown_signal())
-        .await?;
-
-    drop(broker);
-    Ok(())
+        .with_state(state)
 }
 
 struct ReplicaDeps<'a> {
@@ -236,7 +264,6 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
             provider: auth_config.provider,
             client_id: auth_config.client_id.clone(),
             client_secret_file: auth_config.client_secret_file.clone(),
-            machines: auth_config.machines.clone(),
         },
         deps.js,
         github.clone(),
@@ -265,12 +292,14 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
         askpass: std::env::current_exe()?,
     };
     let service = Service::new(service_config, github).await?;
-    let api = ReviewApi {
-        service,
-        auth,
-        store: store.clone(),
-    };
-    let app = api.protected_router();
+    let access = AccessMode::OAuth(auth);
+    let app = runtime::router(
+        Arc::clone(&service),
+        store.clone(),
+        access.clone(),
+        None,
+        &Bounds::default(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -279,6 +308,8 @@ async fn spawn_replica(name: &str, deps: &ReplicaDeps<'_>) -> anyhow::Result<Rep
     Ok(ReplicaNode {
         url,
         cache_dir,
+        service,
+        access,
         _store: store,
         _server: server,
     })
@@ -788,47 +819,37 @@ async fn fixture_force_push_and_gc(
     Ok(Json(json!({ "feature_sha": new_sha })))
 }
 
-fn replica_base_url(state: &ProxyState, replica: Option<&str>) -> String {
-    let base = match replica {
-        Some("b") => &state.replica_b_url,
-        _ => &state.replica_a_url,
-    };
-    format!("{base}/review/")
-}
-
 #[derive(Deserialize)]
-struct MachineRequest {
-    method: String,
-    /// Path below the replica's `/review/` base, e.g. `api/machine/reviews/42/<sha>`.
-    path: String,
-    body: Option<Value>,
+struct AgentRequest {
+    /// `feedback`, `reply` or `resolve`.
+    tool: String,
+    head_sha: String,
+    #[serde(default)]
+    args: Value,
     replica: Option<String>,
 }
 
-/// Calls the machine API with the fixture's machine bearer, as an agent client would.
-async fn fixture_machine(
+/// Calls an agent review tool on PR repo 42 from the session next to the chosen replica.
+async fn fixture_agent(
     State(state): State<ProxyState>,
-    Json(req): Json<MachineRequest>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let url = format!(
-        "{}{}",
-        replica_base_url(&state, req.replica.as_deref()),
-        req.path
-    );
-    let method = reqwest::Method::from_bytes(req.method.as_bytes())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let mut request = state.client.request(method, url).bearer_auth(MACHINE_KEY);
-    if let Some(body) = req.body {
-        request = request.json(&body);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let status = response.status().as_u16();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "status": status, "body": body })))
+    Json(req): Json<AgentRequest>,
+) -> Json<Value> {
+    let agent = match req.replica.as_deref() {
+        Some("b") => &state.agent_b,
+        _ => &state.agent_a,
+    };
+    let result = if req.tool == "feedback" {
+        agent.feedback(42, &req.head_sha, req.args).await
+    } else {
+        let args = if req.args.is_null() {
+            json!({})
+        } else {
+            req.args
+        };
+        agent.call(42, &req.head_sha, &req.tool, args).await
+    };
+    Json(match result {
+        Ok(body) => json!({ "ok": true, "body": body }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    })
 }

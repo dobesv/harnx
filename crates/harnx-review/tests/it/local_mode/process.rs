@@ -76,13 +76,8 @@ async fn local_mode_rejects_hosted_only_options() {
     let root = tempfile::tempdir().unwrap();
     let token = root.path().join("token");
     std::fs::write(&token, "x").unwrap();
-    let cases: [(&[&str], &str); 5] = [
-        (
-            &["--cache-root", "a", "--local-cache-base", "b"],
-            "cannot be used with",
-        ),
-        (&["--addr", "0.0.0.0:0"], "loopback"),
-        (&["--auth-config", "auth.yaml"], "--auth-config"),
+    let cases: [(&[&str], &str); 3] = [
+        (&["--local-cache-base", "b"], "unexpected argument"),
         (&["--public-base", "http://127.0.0.1:9/"], "--public-base"),
         (
             &[
@@ -98,7 +93,6 @@ async fn local_mode_rejects_hosted_only_options() {
     ];
     for (args, message) in cases {
         let output = command(root.path())
-            .arg("--local-mode")
             .args(args)
             .env("HARNX_NATS_URL", "nats://127.0.0.1:1")
             .stderr(Stdio::piped())
@@ -111,19 +105,46 @@ async fn local_mode_rejects_hosted_only_options() {
     }
 }
 
+/// `--addr` only applies to OAuth mode, so without an auth config clap rejects it before
+/// anything starts, whether it comes from the flag or the environment.
+#[tokio::test]
+async fn addr_without_an_auth_config_fails_at_argument_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    for (args, env) in [
+        (&["--addr", "0.0.0.0:8086"][..], None),
+        (&["--addr", "127.0.0.1:0"][..], None),
+        (&[][..], Some("0.0.0.0:8086")),
+    ] {
+        let mut command = command(root.path());
+        command
+            .args(args)
+            .env("HARNX_NATS_URL", "nats://127.0.0.1:1")
+            .stderr(Stdio::piped());
+        if let Some(addr) = env {
+            command.env("HARNX_REVIEW_ADDR", addr);
+        }
+        let output = command.output().await.unwrap();
+        // clap exits with 2 on usage errors.
+        assert_eq!(output.status.code(), Some(2), "{args:?} {env:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--auth-config"),
+            "{args:?} {env:?}: {stderr}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn local_process_starts_without_a_token_and_names_the_variable() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let mut child = command(f.git.root.path())
-        .env("HARNX_REVIEW_LOCAL_MODE", "true")
-        .env("HARNX_REVIEW_ADDR", "127.0.0.1:0")
         .env(
             "HARNX_REVIEW_GITHUB_TOKEN_FILE",
             f.git.root.path().join("missing-token"),
         )
         .env("HARNX_NATS_URL", f.nats_url())
         .env(
-            "HARNX_REVIEW_LOCAL_CACHE_BASE",
+            "HARNX_REVIEW_CACHE_ROOT",
             f.git.root.path().join("local-cache"),
         )
         .stderr(Stdio::piped())
@@ -166,45 +187,26 @@ async fn local_process_starts_without_a_token_and_names_the_variable() {
             .unwrap()
             .contains("HARNX_REVIEW_GITHUB_TOKEN_FILE"));
     }
-    let shared = f.git.root.path().join("local-cache/harnx-review");
-    assert!(shared.join(".owner.lock").is_file());
+    let shared = f.git.root.path().join("local-cache");
+    assert!(shared.is_dir());
     assert!(!shared.join("instances").exists());
 }
 
+/// With no arguments at all the binary runs local mode on a random loopback port.
 #[tokio::test]
-async fn hosted_mode_ignores_nats_env_and_keeps_its_default_base() {
+async fn bare_process_starts_local_mode_on_a_random_loopback_port() {
     let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
     let mut child = command(f.git.root.path())
-        .arg("--addr")
-        .arg("127.0.0.1:0")
-        .arg("--cache-root")
-        .arg(f.git.root.path().join("hosted-cache"))
-        .arg("--github-token-file")
-        .arg(f.git.root.path().join("token"))
         .env("HARNX_NATS_URL", f.nats_url())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let client = client();
-    // The child binds its own port; read the bound address from its listening line.
-    let base = hosted_listening_base(&mut child).await;
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            assert!(child.try_wait().unwrap().is_none());
-            if client
-                .get(format!("{base}healthz"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status() == StatusCode::OK)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let config: serde_json::Value = client
+    let base = listening_base(&mut child).await;
+    let url = url::Url::parse(&base).unwrap();
+    assert_eq!(url.host_str(), Some("127.0.0.1"), "{base}");
+    let port = url.port().unwrap();
+    assert!(port != 0 && port != 8086, "{base}");
+    let config: serde_json::Value = client()
         .get(format!("{base}api/config"))
         .send()
         .await
@@ -212,28 +214,8 @@ async fn hosted_mode_ignores_nats_env_and_keeps_its_default_base() {
         .json()
         .await
         .unwrap();
-    assert_eq!(config["public_base"], "http://127.0.0.1:8086/");
-    assert_eq!(config["auth_required"], true);
-    // Without --auth-config nothing reads NATS: no session or review routes, content denied.
-    let session = client
-        .get(format!("{base}api/auth/session"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(!session.contains("csrf_token"), "{session}");
-    let response = client
-        .get(format!("{base}api/compare?owner=owner&repo=repo&head=main"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    // Nothing under the local-mode default cache base (HOME points at the fixture root).
-    for local_default in [".cache", "Library"] {
-        assert!(!f.git.root.path().join(local_default).exists());
-    }
+    assert_eq!(config["public_base"], base);
+    assert_eq!(config["auth_required"], false);
 }
 
 /// Runs the `reviews` tool server in a child process. Unix-only: stopping it cleanly takes
@@ -389,15 +371,13 @@ pub(crate) mod served {
         let f = AuthFixture::new(OAuthProvider::OAuthApp).await;
         let scope = ServerScope::new();
         let mut child = command(f.git.root.path())
-            .env("HARNX_REVIEW_LOCAL_MODE", "true")
-            .env("HARNX_REVIEW_ADDR", "127.0.0.1:0")
             .env(
                 "HARNX_REVIEW_GITHUB_TOKEN_FILE",
                 f.git.root.path().join("token"),
             )
             .env("HARNX_NATS_URL", f.nats_url())
             .env(
-                "HARNX_REVIEW_LOCAL_CACHE_BASE",
+                "HARNX_REVIEW_CACHE_ROOT",
                 f.git.root.path().join("local-cache"),
             )
             .env(HARNX_SERVER_SCOPE, scope.as_str())

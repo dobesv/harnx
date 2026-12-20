@@ -69,6 +69,7 @@ pub fn private_fixture_root() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+#[allow(dead_code)] // Each fixture binary includes this module; only some hash attachments.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()

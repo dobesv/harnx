@@ -2,7 +2,7 @@
 
 //! The HTTP shape of `503 preparing` on every route that may need a cold clone.
 
-use super::fixture::{machine_headers, Replica, ReviewFixture};
+use super::fixture::{Replica, ReviewFixture};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +12,7 @@ use std::{
 
 const COMPARE: &str = "/review/api/compare?owner=owner&repo=repo&base=main&head=feature%2Fname";
 
-/// One request a page or machine client sends, with the headers it carries.
+/// One request a page sends, with the headers it carries.
 struct Route {
     method: Method,
     path: String,
@@ -27,8 +27,6 @@ fn routes(f: &ReviewFixture, comparison: &Value) -> Vec<Route> {
         .iter()
         .find(|file| file["new_path"] == "edit.txt")
         .unwrap();
-    let request =
-        json!({"repo":{"owner":"owner","name":"repo"},"base":"main","head":"feature/name"});
     let route = |method: Method, path: &str, headers: HeaderMap, body: Option<Value>| Route {
         method,
         path: path.into(),
@@ -60,12 +58,6 @@ fn routes(f: &ReviewFixture, comparison: &Value) -> Vec<Route> {
             "/review/api/file",
             f.alice.write(),
             Some(json!({"snapshot":comparison["snapshot"],"file":file})),
-        ),
-        route(
-            Method::POST,
-            "/review/api/machine/url",
-            machine_headers(),
-            Some(request),
         ),
     ]
 }
@@ -198,7 +190,7 @@ async fn http_local_source_never_answers_preparing() {
 
 /// Feedback comes from the submitted NATS projection, not the replica's Git cache.
 #[tokio::test(flavor = "multi_thread")]
-async fn http_feedback_pages_preserve_pins_and_privacy_while_cold_clone_is_held() {
+async fn agent_feedback_pages_preserve_pins_and_privacy_while_cold_clone_is_held() {
     let f = ReviewFixture::new().await;
     let (comparison, _, generation) = f.submitted_comment(&"é".repeat(7 * 1024)).await;
     f.comment(
@@ -208,11 +200,12 @@ async fn http_feedback_pages_preserve_pins_and_privacy_while_cold_clone_is_held(
         "private draft during preparation",
     )
     .await;
-    let submitted = f.machine().await;
+    let submitted = f.feedback().await;
     let revision = submitted["revision"].as_u64().unwrap();
     let id = submitted["comments"][0]["id"].as_str().unwrap();
-    let pins = format!("source=github&generation={generation}&revision={revision}&comment_id={id}");
+    let pins = |offset: u64| json!({"generation": generation, "revision": revision, "comment_id": id, "byte_offset": offset});
     let cold = cold_replica(&f, "feedback-cold").await;
+    let agent = f.agent_on(&cold).await;
     let git = &f.auth.git;
     git.state.hold_git.store(true, Ordering::SeqCst);
     let entered = git.state.entered_git.notified();
@@ -230,20 +223,13 @@ async fn http_feedback_pages_preserve_pins_and_privacy_while_cold_clone_is_held(
     let mut next = Some(0);
     let mut pages = 0;
     while let Some(offset) = next {
-        let response = tokio::time::timeout(
+        let page = tokio::time::timeout(
             Duration::from_secs(15),
-            f.request(
-                &cold,
-                Method::GET,
-                &format!("{}?{pins}&byte_offset={offset}", f.machine_path()),
-                machine_headers(),
-                None,
-            ),
+            agent.feedback(42, &f.auth.git.feature, pins(offset)),
         )
         .await
-        .expect("feedback must finish before the held clone is released");
-        assert_eq!(response.status(), StatusCode::OK);
-        let page: Value = response.json().await.unwrap();
+        .expect("feedback must finish before the held clone is released")
+        .unwrap();
         assert!(serde_json::to_vec(&page).unwrap().len() <= 32 * 1024);
         assert_eq!(page["generation"], generation);
         assert_eq!(page["revision"], revision);
@@ -259,19 +245,11 @@ async fn http_feedback_pages_preserve_pins_and_privacy_while_cold_clone_is_held(
     // A later private write still invalidates the raw KV revision while Git is held.
     f.comment(&f.a, &f.bob, &comparison, "another private draft")
         .await;
-    let stale = f
-        .request(
-            &cold,
-            Method::GET,
-            &format!("{}?{pins}&byte_offset=0", f.machine_path()),
-            machine_headers(),
-            None,
-        )
-        .await;
-    assert_eq!(stale.status(), StatusCode::CONFLICT);
-    let error: Value = stale.json().await.unwrap();
-    assert_eq!(error["error"], "feedback_changed");
-    assert!(error.get("text").is_none());
+    let stale = agent
+        .feedback(42, &f.auth.git.feature, pins(0))
+        .await
+        .unwrap_err();
+    assert!(stale.starts_with("feedback_changed"), "{stale}");
     git.state.hold_git.store(false, Ordering::SeqCst);
     git.state.release_git.notify_waiters();
 }

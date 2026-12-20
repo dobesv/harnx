@@ -2,7 +2,7 @@
 
 //! Request budgets for the review service on a ~200-file pull request.
 //!
-//! Every request goes through the real `Auth::protect` gate (`ReviewFixture`),
+//! Every request goes through the real `AccessMode::protect` gate (`ReviewFixture`),
 //! so the counts include the user-side and backend-side GitHub authorization
 //! the gate performs as well as whatever the service does after it. GitHub
 //! requests are counted by route and credential side from the mock's request
@@ -17,7 +17,7 @@
 use crate::{
     fixtures::git,
     nats_auth::fixture::{body, call},
-    nats_reviews::fixture::{machine_headers, Replica, ReviewFixture},
+    nats_reviews::fixture::{Replica, ReviewFixture},
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use serde_json::{json, Value};
@@ -321,57 +321,16 @@ async fn browser_compare_then_every_file() {
     assert_eq!(generated.len(), 1, "generated files differ in cost");
 }
 
-// The machine url rows' two extra git commands since the shared cache are the
-// published-reachability checks (for-each-ref --contains) on the base and head branch tips,
-// which every named-branch read now makes. The cold compare above pays the same two.
-//
-// Warm routes run right after one browser compare on the same replica; the
-// cold machine url is a fresh replica (1 fetch, 3 smart-http; others 0).
+// Both routes run right after one browser compare on the same replica.
 //
 //                              BASELINE (090bafb33)                       NOW
 //   route                      GitHub user | backend           git cmds   GitHub user | backend          git cmds
-//   machine url, cold replica  0           | 8 (2 auth           12       0           | 5 (1 auth          14
-//                                            + ListHeads + pulls)                       + ListHeads + pulls)
 //   api/snapshot               3 (1 auth)  | 6 (2 auth)          11       3 (1 auth)  | 3 (1 auth)          6
 //   api/reviews/open           4 (1 auth   | 7 (2 auth           11       4 (1 auth   | 4 (1 auth           6
 //                              + /repositories/{id}, both sides)          + /repositories/{id}, both sides)
-//   machine url, warm replica  0           | 7 (2 auth + pulls)   8       0           | 4 (1 auth + pulls) 10
 #[tokio::test]
-async fn snapshot_open_and_machine_url_routes() {
-    let (f, head) = large_pull_request().await;
-    let url_request =
-        json!({"repo":{"owner":"owner","name":"repo"},"base":"main","head":"feature/name"});
-
-    // Replica b has served nothing yet, so its first machine url builds the clone.
-    let cold = Meter::new(&f, &f.b);
-    let (url, cold_url) = cold
-        .measure(send(
-            &f.b,
-            Method::POST,
-            "/review/api/machine/url",
-            machine_headers(),
-            Some(url_request.clone()),
-        ))
-        .await;
-    assert_eq!(url["head_sha"], head);
-    report("machine url, cold replica", &cold_url);
-    assert_counts(
-        "machine url, cold replica",
-        &cold_url,
-        &expected(
-            &[
-                &BACKEND_AUTH,
-                &[
-                    "backend POST /graphql ListHeads",
-                    "backend GET /repos/{owner}/{repo}/pulls",
-                ],
-            ],
-            14,
-            1,
-            3,
-        ),
-    );
-
+async fn snapshot_and_open_routes() {
+    let (f, _head) = large_pull_request().await;
     let meter = Meter::new(&f, &f.a);
     let comparison = compare(&f, &f.a).await;
     let snapshot = comparison["snapshot"].clone();
@@ -420,28 +379,6 @@ async fn snapshot_open_and_machine_url_routes() {
                 ],
             ],
             6,
-            0,
-            0,
-        ),
-    );
-
-    let (url, warm_url) = meter
-        .measure(send(
-            &f.a,
-            Method::POST,
-            "/review/api/machine/url",
-            machine_headers(),
-            Some(url_request),
-        ))
-        .await;
-    assert_eq!(url["head_sha"], head);
-    report("machine url, warm replica", &warm_url);
-    assert_counts(
-        "machine url, warm replica",
-        &warm_url,
-        &expected(
-            &[&BACKEND_AUTH, &["backend GET /repos/{owner}/{repo}/pulls"]],
-            10,
             0,
             0,
         ),

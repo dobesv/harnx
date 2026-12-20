@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::nats_auth::fixture::{body, call, headers, mutation_headers, AuthFixture, MACHINE_KEY};
+use crate::nats_auth::fixture::{body, call, headers, mutation_headers, AuthFixture};
+use crate::review_agent::ReviewAgent;
 use axum::{
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     Router,
 };
 use harnx_review::{
-    auth::{config::OAuthProvider, machine::MachineScope, Auth},
-    reviews::{api::ReviewApi, ReviewPolicy, ReviewStore},
-    Service,
+    access::AccessMode,
+    auth::{config::OAuthProvider, Auth},
+    listener::Bounds,
+    reviews::{ReviewPolicy, ReviewStore},
+    runtime, Service,
 };
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -21,6 +24,8 @@ pub struct ReviewFixture {
     pub alice_b: Device,
     pub bob: Device,
     pub client: reqwest::Client,
+    policy: ReviewPolicy,
+    agent: tokio::sync::OnceCell<ReviewAgent>,
 }
 pub struct Replica {
     pub app: Router,
@@ -72,7 +77,15 @@ impl ReviewFixture {
             |_| (),
         )
         .await;
-        let b = replica(&auth, "reviews-b", policy, auth_policy, false, |_| ()).await;
+        let b = replica(
+            &auth,
+            "reviews-b",
+            policy.clone(),
+            auth_policy,
+            false,
+            |_| (),
+        )
+        .await;
         let alice = device(&auth, &a.app, 7).await;
         let alice_b = device(&auth, &b.app, 7).await;
         let bob = device(&auth, &b.app, 8).await;
@@ -90,14 +103,12 @@ impl ReviewFixture {
             alice_b,
             bob,
             client,
+            policy,
+            agent: Default::default(),
         }
     }
     pub fn path(&self) -> String {
         format!("/review/api/reviews/42/{}", self.auth.git.feature)
-    }
-    pub fn machine_path(&self) -> String {
-        self.path()
-            .replace("/api/reviews/", "/api/machine/reviews/")
     }
     pub async fn request(
         &self,
@@ -144,15 +155,49 @@ impl ReviewFixture {
         self.json(replica, Method::GET, &self.path(), device.read(), None)
             .await
     }
-    pub async fn machine(&self) -> Value {
-        self.json(
-            &self.b,
-            Method::GET,
-            &self.machine_path(),
-            machine_headers(),
-            None,
+    /// The linked agent session, reading GitHub through replica B's service.
+    pub async fn agent(&self) -> &ReviewAgent {
+        self.agent
+            .get_or_init(|| async {
+                ReviewAgent::start(
+                    &self.auth.nats_url(),
+                    Arc::clone(&self.b.service),
+                    AccessMode::OAuth(self.b.auth.clone()),
+                    self.policy.clone(),
+                )
+                .await
+                .unwrap()
+            })
+            .await
+    }
+    /// An agent session that reads GitHub through `replica`'s service.
+    pub async fn agent_on(&self, replica: &Replica) -> ReviewAgent {
+        ReviewAgent::start(
+            &self.auth.nats_url(),
+            Arc::clone(&replica.service),
+            AccessMode::OAuth(replica.auth.clone()),
+            self.policy.clone(),
         )
         .await
+        .unwrap()
+    }
+    /// The agent's `reviews_feedback` for the feature head.
+    pub async fn feedback(&self) -> Value {
+        self.feedback_at(&self.auth.git.feature).await
+    }
+    pub async fn feedback_at(&self, head_sha: &str) -> Value {
+        self.agent()
+            .await
+            .feedback(42, head_sha, json!({}))
+            .await
+            .unwrap()
+    }
+    /// Calls an agent thread tool (`reply`, `resolve`, `feedback`) on the feature head.
+    pub async fn agent_call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        self.agent()
+            .await
+            .call(42, &self.auth.git.feature, tool, args)
+            .await
     }
     pub async fn comment(
         &self,
@@ -197,14 +242,6 @@ pub fn selection(comments: &[Value]) -> Value {
             .collect(),
     )
 }
-pub fn machine_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {MACHINE_KEY}").parse().unwrap(),
-    );
-    headers
-}
 async fn device(f: &AuthFixture, app: &Router, user: u64) -> Device {
     let cookie = f.login(app, user).await;
     let response = call(
@@ -230,9 +267,8 @@ async fn replica(
     local: bool,
     limits: impl FnOnce(&mut harnx_review::config::Limits),
 ) -> Replica {
-    let mut auth_config = f.config();
+    let auth_config = f.config();
     let js = async_nats::jetstream::new(async_nats::connect(f.nats_url()).await.unwrap());
-    auth_config.machines[0].scopes.insert(MachineScope::Resolve);
     let auth = Auth::open(
         auth_config,
         &js,
@@ -263,13 +299,13 @@ async fn replica(
         }];
     }
     let service = Service::new(config, f.github().await).await.unwrap();
-    let gate = Arc::clone(&auth);
-    let api = ReviewApi {
-        service: service.clone(),
-        auth: gate,
-        store: store.clone(),
-    };
-    let app = api.protected_router();
+    let app = runtime::router(
+        service.clone(),
+        store.clone(),
+        AccessMode::OAuth(Arc::clone(&auth)),
+        None,
+        &Bounds::default(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let serving = app.clone();

@@ -13,12 +13,14 @@ interface FixtureReady {
   feature_sha: string;
 }
 
-type MachineReview = {
+type AgentFeedback = {
   generation: string;
   comments: { id: string; version: number; body: string }[];
 };
 
-test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre worker, SSE, and machine API', async ({
+type AgentResult<T> = { ok: boolean; body?: T; error?: string };
+
+test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre worker, SSE, and agent tools', async ({
   browser,
 }) => {
   const fixture = await startCargoFixture<FixtureReady>('packaged_smoke_fixture');
@@ -209,47 +211,46 @@ test('packaged UI under /review/ subpath across two replicas, OAuth, Pierre work
     await expect(editBox).toHaveValue('Unsaved local edit draft');
     await srcCard.getByRole('button', { name: 'Cancel' }).click();
 
-    // An agent's machine reads on Replica B see only the submitted feedback.
-    const machinePath = `api/machine/reviews/42/${initialFeatureSha}`;
-    const commentsJson = await controlPost<{ status: number; body: MachineReview }>(
-      proxyUrl,
-      'machine',
-      { method: 'GET', path: machinePath, replica: 'b' },
-    );
-    expect(commentsJson.status).toBe(200);
-    const parsedMachine = commentsJson.body;
-    expect(parsedMachine.comments.map((c) => c.body)).toContain('Alice file feedback on added.rs');
+    // An agent's feedback read next to Replica B sees only the submitted feedback.
+    const feedbackRes = await controlPost<AgentResult<AgentFeedback>>(proxyUrl, 'agent', {
+      tool: 'feedback',
+      head_sha: initialFeatureSha,
+      replica: 'b',
+    });
+    expect(feedbackRes.error).toBeUndefined();
+    const feedback = feedbackRes.body!;
+    expect(feedback.comments.map((c) => c.body)).toContain('Alice file feedback on added.rs');
     const targetComment =
-      parsedMachine.comments.find((c) => c.body === 'Alice line 2 feedback') ??
-      parsedMachine.comments[0];
-    const threadPath = `${machinePath}/comments/${encodeURIComponent(targetComment.id)}`;
+      feedback.comments.find((c) => c.body === 'Alice line 2 feedback') ?? feedback.comments[0];
 
-    // Machine reply on Replica B and completion on Replica A reach Device 1 live via SSE.
-    const replyRes = await controlPost<{ status: number }>(proxyUrl, 'machine', {
-      method: 'POST',
-      path: `${threadPath}/replies`,
-      body: {
-        generation: parsedMachine.generation,
+    // An agent reply next to Replica B and completion next to Replica A reach Device 1 live via SSE.
+    const replyRes = await controlPost<AgentResult<unknown>>(proxyUrl, 'agent', {
+      tool: 'reply',
+      head_sha: initialFeatureSha,
+      args: {
+        generation: feedback.generation,
+        comment_id: targetComment.id,
         version: targetComment.version,
-        body: 'Bot handled feedback via the machine API',
+        body: 'Bot handled feedback via the agent tools',
       },
       replica: 'b',
     });
-    expect(replyRes.status).toBe(200);
+    expect(replyRes.error).toBeUndefined();
 
-    await expect(page1.getByText('Bot handled feedback via the machine API')).toBeVisible();
+    await expect(page1.getByText('Bot handled feedback via the agent tools')).toBeVisible();
 
-    const resolveRes = await controlPost<{ status: number }>(proxyUrl, 'machine', {
-      method: 'PUT',
-      path: `${threadPath}/completed`,
-      body: {
-        generation: parsedMachine.generation,
+    const resolveRes = await controlPost<AgentResult<unknown>>(proxyUrl, 'agent', {
+      tool: 'resolve',
+      head_sha: initialFeatureSha,
+      args: {
+        generation: feedback.generation,
+        comment_id: targetComment.id,
         version: targetComment.version + 1,
         completed: true,
       },
       replica: 'a',
     });
-    expect(resolveRes.status).toBe(200);
+    expect(resolveRes.error).toBeUndefined();
     await expect(page2.getByText('Completed').first()).toBeVisible();
 
     // 6. PR view link shows when PR exists

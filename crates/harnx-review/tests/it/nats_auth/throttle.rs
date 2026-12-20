@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{
-    body, call, failure::Failure, headers, AuthFixture, ACCESS_TOKEN, MACHINE_KEY,
-};
+use super::fixture::{body, call, failure::Failure, headers, AuthExt, AuthFixture, ACCESS_TOKEN};
 use axum::{
     http::{header, Method, StatusCode},
     response::IntoResponse,
@@ -151,7 +149,6 @@ async fn github_throttle_error_body_and_headers_are_sanitized_and_bounded() {
             "private-header-marker",
             "private-cookie-marker",
             ACCESS_TOKEN,
-            MACHINE_KEY,
         ] {
             assert!(!text.contains(secret));
         }

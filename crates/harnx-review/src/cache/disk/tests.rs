@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::super::layout::{touch_used, write_binding, USED};
-use super::super::{Binding, Cache, ObjectProvenance, Ownership};
+use super::super::{Binding, Cache, ObjectProvenance};
 use crate::config::{Limits, ServiceConfig, SourceMode};
 use crate::git::Git;
 use crate::github::{Backend, Github};
@@ -27,9 +27,7 @@ pub(in crate::cache) async fn cache_with(
     };
     let git = Git::new(config.limits.clone(), config.askpass.clone(), false);
     let github = Github::new(Backend::Pat(None)).unwrap();
-    Cache::open(config, github, git, Ownership::Shared)
-        .await
-        .unwrap()
+    Cache::open(config, github, git).await.unwrap()
 }
 
 fn backdate(repository: &std::path::Path) {

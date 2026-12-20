@@ -42,7 +42,7 @@ async fn two_devices_different_submit_selections_first_wins_retry_noop_exact_ver
             .await["revision"],
         accepted["revision"]
     );
-    assert_eq!(f.machine().await["comments"], json!([comments[0]]));
+    assert_eq!(f.feedback().await["comments"], json!([comments[0]]));
     let id = comments[0]["id"].as_str().unwrap();
     f.json(&f.a, Method::PATCH, &f.comment_path(id), f.alice.write(), Some(json!({"generation":saved["review"]["generation"],"content_version":1,"body":"modified"}))).await;
     let stale = f
@@ -57,7 +57,7 @@ async fn two_devices_different_submit_selections_first_wins_retry_noop_exact_ver
     assert_eq!(stale.status(), StatusCode::CONFLICT);
     let final_browser = f.read(&f.a, &f.alice).await;
     assert!(final_browser["review"]["reviewers"].get("7").is_none());
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn concurrent_unrelated_edits_survive_stale_same_comment_conflicts_and_sub
     let final_a = f.read(&f.a, &f.alice).await;
     assert_eq!(final_a, f.read(&f.b, &f.alice_b).await);
     assert_eq!(final_a["review"]["comments"][0]["content_version"], 3);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -178,7 +178,7 @@ async fn stale_revision_delete_cannot_sweep_successful_mutation_deleted_doc_cann
         f.read(&f.b, &f.alice_b).await["review"]["comments"],
         json!([])
     );
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn retention_expires_without_read_renewal_recreation_changes_generation_an
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
     let recreated = f.compare(&f.b, &f.alice_b).await;
     assert_ne!(recreated["review"]["review"]["generation"], generation);
     let stale = json!({"generation":generation,"expected_revision":comparison["review"]["revision"],"selected":[]});
@@ -288,7 +288,7 @@ async fn simultaneous_submit_different_selections_never_merge_or_replace_first_a
         browser["review"]["reviewers"]["7"]["selected"],
         winner["selected"]
     );
-    let machine = f.machine().await;
+    let machine = f.feedback().await;
     assert_eq!(machine["comments"].as_array().unwrap().len(), 1);
     assert_eq!(machine["comments"][0]["id"], winner["selected"][0]["id"]);
     assert_eq!(f.read(&f.b, &f.alice_b).await, browser);

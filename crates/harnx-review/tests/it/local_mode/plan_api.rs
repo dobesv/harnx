@@ -16,11 +16,10 @@ use harnx_review::{
     model::ReviewTarget,
     plan_source::PlanUrl,
     reviews::{
-        api::{plan::plan_page_url, ReviewApi},
+        api::plan::plan_page_url,
         registrations::{Registration, Registrations, Route},
         ReviewPolicy, ReviewStore,
     },
-    Service,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -846,19 +845,41 @@ async fn hosted_mode_does_not_serve_plan_routes() {
         .open_plan_review(&s.target, "http://127.0.0.1:1/plans/x")
         .await
         .unwrap();
-    let mut config = f.git.config("hosted");
-    config.public_base = f.base.clone();
-    let service = Service::new(config, f.github().await).await.unwrap();
-    let app = ReviewApi {
-        service,
-        auth: f.auth().await,
-        store,
-    }
-    .protected_router();
+    let app = super::hosted_router(&f, store).await;
     let cookie = f.login(&app, 7).await;
     for path in [api(&s.plan, ""), preview(&s.plan, &s.html), page(&s.plan)] {
         let path = format!("/review{path}");
         let response = call(&app, Method::GET, &path, &headers(&cookie), None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// Every plan handler takes the verified browser, so mounting the plan router without
+/// `AccessMode::protect` refuses requests instead of serving them.
+#[tokio::test]
+async fn plan_routes_refuse_requests_without_the_access_layer() {
+    let fx = Fixture::start().await;
+    let (local, s) = (&fx.local, &fx.s);
+    link(local, &s.plan).await;
+    let runtime = &local.runtime;
+    let bare = harnx_review::reviews::api::plan::PlanReviewState {
+        service: runtime.service.clone(),
+        store: runtime.store.clone(),
+        plans: runtime.plans.clone(),
+    }
+    .router();
+    let headers = local.read_headers();
+    for path in [
+        api(&s.plan, ""),
+        api(&s.plan, "/feedback"),
+        preview(&s.plan, &s.html),
+    ] {
+        let response = call(&bare, Method::GET, &path, &headers, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    // The same requests through the production router are served.
+    for path in [api(&s.plan, ""), api(&s.plan, "/feedback")] {
+        let (status, body) = local.get(&path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
 }

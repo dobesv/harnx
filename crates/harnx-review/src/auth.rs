@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Standalone browser OAuth and machine grants. No harnx runtime identity is accepted.
+//! Browser identity for both access modes, and the OAuth mode that issues it.
+//!
+//! [`VerifiedBrowser`], [`BrowserActor`] and [`BrowserGrant`] are mode-neutral: the auth layer
+//! in [`crate::access::AccessMode::protect`] inserts a `VerifiedBrowser` for an OAuth session
+//! or, in local mode, for the GitHub token owner after the local request guard passed.
+//! [`Auth`] is the OAuth side: GitHub sign-in, browser sessions in NATS KV, and per-repository
+//! grants. No harnx runtime identity is accepted.
 
 use crate::{
     error::{Error, Result},
     github::Github,
-    http::{AccessControl, BrowserAccess},
     model::{RepoName, Repository},
 };
 use async_nats::jetstream;
-use async_trait::async_trait;
-use axum::http::{HeaderMap, StatusCode};
+use axum::{
+    extract::FromRequestParts,
+    http::{request::Parts, StatusCode},
+};
 use chrono::{DateTime, Utc};
 use harnx_credentials::{Keyring, Secret};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use url::Url;
 
 mod authorization;
 mod browser;
 pub mod config;
 mod flow;
-pub mod machine;
 mod oauth;
 mod routes;
 mod secrets;
@@ -28,8 +34,7 @@ mod security;
 mod session;
 mod storage;
 
-use config::{AuthConfig, AuthPolicy, OAuthEndpoints, AUTH_RECHECK_SECONDS};
-use machine::MachineGrant;
+use config::{AuthConfig, AuthPolicy, OAuthEndpoints};
 use oauth::OAuthClient;
 use secrets::digest;
 pub use session::BrowserActor;
@@ -62,8 +67,50 @@ pub struct Auth {
     cookie_name: String,
     flow_cookie_name: String,
     policy: AuthPolicy,
-    machines: Vec<MachineGrant>,
-    requests: Arc<tokio::sync::Semaphore>,
+}
+
+/// A browser request whose credentials the mode's auth layer checked once before routing:
+/// the OAuth session (plus origin and CSRF for mutations), or in local mode the exact host,
+/// origin and CSRF token and the token owner's identity. Handlers read it from the request
+/// extensions and never repeat those checks.
+#[derive(Clone)]
+pub struct VerifiedBrowser {
+    actor: BrowserActor,
+    /// The OAuth session the checks read; local mode has none.
+    session: Option<Arc<session::SessionRead>>,
+}
+impl VerifiedBrowser {
+    fn oauth(session: session::SessionRead) -> Self {
+        Self {
+            actor: session.version.value.actor.clone(),
+            session: Some(Arc::new(session)),
+        }
+    }
+    /// The local token owner, after the local request guard passed.
+    pub(crate) fn local(actor: BrowserActor) -> Self {
+        Self {
+            actor,
+            session: None,
+        }
+    }
+    pub fn actor(&self) -> &BrowserActor {
+        &self.actor
+    }
+    fn session(&self) -> Result<&session::SessionRead> {
+        self.session.as_deref().ok_or_else(login_required)
+    }
+}
+/// Routes behind the auth layer extract the verified browser it inserted. A route mounted
+/// without that layer finds none and fails closed.
+impl<S: Send + Sync> FromRequestParts<S> for VerifiedBrowser {
+    type Rejection = Error;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(login_required)
+    }
 }
 
 /// A browser actor and repository are verified together; callers still compare expected repo id.
@@ -71,9 +118,9 @@ pub struct BrowserGrant {
     pub actor: BrowserActor,
     pub repository: Repository,
     pub expires_at: DateTime<Utc>,
-    /// The backend-side authorization this request's gate already ran, if it ran one. Pass
+    /// The backend-side authorization this request's gate already ran. Pass
     /// [`BrowserGrant::repo_access`] to the service so it doesn't repeat the same backend
-    /// Contents probe. Local mode has no separate backend check and leaves this empty.
+    /// Contents probe. In local mode the backend check is the user check, so it's always set.
     pub authorized: Option<AuthorizedRepository>,
 }
 impl BrowserGrant {
@@ -87,8 +134,8 @@ impl BrowserGrant {
 }
 
 /// Request-scoped proof that this request's auth gate ran the backend-side authorization
-/// (canonical metadata plus Contents probe) for `repository` at `reference`, after the user or
-/// machine side was checked. Only the auth module can construct one, it isn't serializable,
+/// (canonical metadata plus Contents probe) for `repository` at `reference`, after the user
+/// side was checked. Only the browser gates construct one, it isn't serializable,
 /// and nothing stores it past the request, so positive grant TTL stays zero.
 #[derive(Debug)]
 pub struct AuthorizedRepository {
@@ -96,7 +143,7 @@ pub struct AuthorizedRepository {
     reference: Option<String>,
 }
 impl AuthorizedRepository {
-    fn new(repository: Repository, reference: Option<&str>) -> Self {
+    pub(crate) fn new(repository: Repository, reference: Option<&str>) -> Self {
         Self {
             repository,
             reference: reference.map(str::to_owned),
@@ -199,45 +246,10 @@ impl Auth {
             flow_cookie_name: format!("{cookie_name}_flow"),
             cookie_name,
             policy: options.policy,
-            machines: config.machines,
-            requests: Arc::new(tokio::sync::Semaphore::new(crate::policy::HTTP_REQUESTS)),
         }))
     }
-    /// T3 SSE must reauthorize no later than this interval, and before grant/token expiry.
-    pub fn stream_recheck_interval() -> Duration {
-        Duration::from_secs(AUTH_RECHECK_SECONDS)
-    }
 }
-#[async_trait]
-impl AccessControl for Auth {
-    async fn browser_repository(
-        &self,
-        headers: &HeaderMap,
-        repo: &RepoName,
-        requested_ref: Option<&str>,
-    ) -> Result<u64> {
-        Ok(self
-            .browser_repository_actor(headers, repo, requested_ref)
-            .await?
-            .repository
-            .id)
-    }
-    async fn browser_access(
-        &self,
-        headers: &HeaderMap,
-        repo: &RepoName,
-        requested_ref: Option<&str>,
-    ) -> Result<BrowserAccess> {
-        let grant = self
-            .browser_repository_actor(headers, repo, requested_ref)
-            .await?;
-        Ok(match grant.authorized {
-            Some(proof) => BrowserAccess::Proven(proof),
-            None => BrowserAccess::Checked(grant.repository.id),
-        })
-    }
-}
-pub(super) fn login_required() -> Error {
+pub(crate) fn login_required() -> Error {
     Error::new(
         StatusCode::UNAUTHORIZED,
         "authentication_required",

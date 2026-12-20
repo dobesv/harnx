@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{bounded_json, AppState};
+use super::{bounded_json, AppState, Browser};
 use crate::{
     error::Result,
     model::{CompareRequest, FileEntry, RepoName, ReviewTarget, Snapshot, Source},
 };
 use axum::{
     extract::{Query, State},
-    http::HeaderMap,
     response::Response,
     Json,
 };
@@ -28,12 +27,12 @@ pub(super) struct CompareQuery {
 }
 pub(super) async fn compare_get(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    browser: Browser,
     Query(query): Query<CompareQuery>,
 ) -> Result<Response> {
     compare(
         state,
-        headers,
+        browser,
         CompareRequest {
             repo: RepoName::new(&query.owner, &query.repo)?,
             repo_id: query.repo_id,
@@ -49,16 +48,16 @@ pub(super) async fn compare_get(
 }
 pub(super) async fn compare_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    browser: Browser,
     Json(request): Json<CompareRequest>,
 ) -> Result<Response> {
-    compare(state, headers, request).await
+    compare(state, browser, request).await
 }
-async fn compare(state: AppState, headers: HeaderMap, request: CompareRequest) -> Result<Response> {
+async fn compare(state: AppState, browser: Browser, request: CompareRequest) -> Result<Response> {
     request.validate()?;
     let access = state
         .access
-        .browser_access(&headers, &request.repo, Some(&request.head))
+        .browser_access(browser.as_deref(), &request.repo, Some(&request.head))
         .await?;
     let comparison = state.service.compare_with(request, access.access()).await?;
     let review = match &state.reviews {
@@ -84,13 +83,17 @@ async fn compare(state: AppState, headers: HeaderMap, request: CompareRequest) -
 }
 pub(super) async fn snapshot_post(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    browser: Browser,
     Json(snapshot): Json<Snapshot>,
 ) -> Result<Response> {
     snapshot.validate_locator()?;
     let access = state
         .access
-        .browser_access(&headers, &snapshot.repo.name, Some(&snapshot.head_sha))
+        .browser_access(
+            browser.as_deref(),
+            &snapshot.repo.name,
+            Some(&snapshot.head_sha),
+        )
         .await?;
     let (_handle, files) = state
         .service

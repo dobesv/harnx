@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::fixture::{machine_headers, ReviewFixture};
+use super::fixture::ReviewFixture;
 use crate::fixtures::request;
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ async fn http_open_creates_one_shared_generation_from_verified_pins_and_preserve
     // Build the real locator without opening a review through the compare HTTP handler.
     let comparison = f.a.service.compare(request(&f.auth.git), 42).await.unwrap();
     let snapshot = serde_json::to_value(&comparison.snapshot).unwrap();
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
     let (a, b) = tokio::join!(
         f.json(
             &f.a,
@@ -71,7 +71,7 @@ async fn http_open_creates_one_shared_generation_from_verified_pins_and_preserve
         .await;
     assert_eq!(reopened, saved);
     assert_eq!(reopened["review"]["generation"], generation);
-    assert_eq!(f.machine().await["ready"], false);
+    assert_eq!(f.feedback().await["ready"], false);
 }
 
 #[tokio::test]
@@ -95,7 +95,6 @@ async fn http_open_requires_browser_origin_csrf_and_both_repository_credentials(
         (wrong_csrf, StatusCode::FORBIDDEN),
         (wrong_origin, StatusCode::FORBIDDEN),
         (anonymous, StatusCode::UNAUTHORIZED),
-        (machine_headers(), StatusCode::FORBIDDEN),
         (HeaderMap::new(), StatusCode::FORBIDDEN),
     ] {
         let response = f
@@ -121,7 +120,7 @@ async fn http_open_requires_browser_origin_csrf_and_both_repository_credentials(
         );
         denied.store(false, Ordering::SeqCst);
     }
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
     let response = f
         .request(&f.b, Method::POST, OPEN, f.alice.write(), Some(snapshot))
         .await;
@@ -179,7 +178,7 @@ async fn http_open_rejects_tampered_locators_before_creating_review() {
         response.json::<Value>().await.unwrap()["error"],
         "ref_unavailable"
     );
-    assert_eq!(f.machine().await["review_exists"], false);
+    assert_eq!(f.feedback().await["review_exists"], false);
 }
 
 #[tokio::test]

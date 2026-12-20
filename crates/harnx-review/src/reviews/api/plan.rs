@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Browser routes for plan reviews. Local mode only: [`crate::local::LocalRuntime::router`]
-//! mounts them and hosted routers never do.
+//! Browser routes for plan reviews. Local mode only: [`crate::runtime::Runtime::router`]
+//! mounts them there and hosted routers never do.
 //!
 //! A plan is served only when it has a review document (created by linking the plan), and an
 //! attachment only when the plan's items link it. There is no generic `cid:` read. Plan reviews
@@ -23,9 +23,8 @@ use super::super::{
     ReviewStore,
 };
 use crate::{
-    auth::BrowserActor,
+    auth::VerifiedBrowser,
     error::{Error, Result},
-    local::LocalAccess,
     model::ReviewTarget,
     plan_source::{PlanSource, PlanUrl},
     Service,
@@ -73,7 +72,6 @@ pub fn plan_page_url(base: &url::Url, plan: &PlanUrl) -> String {
 pub struct PlanReviewState {
     pub service: Arc<Service>,
     pub store: Arc<ReviewStore>,
-    pub access: Arc<LocalAccess>,
     pub plans: Arc<dyn PlanSource>,
 }
 
@@ -136,21 +134,17 @@ async fn linked(store: &ReviewStore, plan: &str) -> Result<(PlanUrl, ReviewTarge
 }
 
 /// Submitted-only local reader. Uses the same host/origin gate as the plan read routes;
-/// hosted routers never mount it.
+/// hosted routers never mount it. Takes the verified browser like every plan route, so the
+/// handler refuses to run if it is ever mounted without [`crate::access::AccessMode::protect`].
 async fn feedback(
+    _browser: VerifiedBrowser,
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
     Query(query): Query<crate::reviews::feedback::FeedbackQuery>,
 ) -> Result<Response> {
-    api.access.actor()?;
     let (_, target, stored) = linked(&api.store, &plan).await?;
-    let result = crate::reviews::feedback::read_feedback(
-        &target,
-        Some(&stored),
-        serde_json::Value::Null,
-        &query,
-    )?;
-    crate::reviews::projection::machine_json(&result, "")
+    let result = crate::reviews::feedback::read_feedback(&target, &stored, &query)?;
+    crate::http::bounded_json(&result)
 }
 
 /// [`linked`] for a route naming one comment: a malformed comment id is a 400, like the
@@ -158,12 +152,6 @@ async fn feedback(
 async fn linked_comment(store: &ReviewStore, plan: &str, comment: &str) -> Result<ReviewTarget> {
     crate::reviews::validation::generation_id(comment)?;
     linked(store, plan).await.map(|(_, target, _)| target)
-}
-
-/// Writes need the local origin/CSRF checks and the token owner's identity.
-fn writer(access: &LocalAccess, headers: &HeaderMap) -> Result<BrowserActor> {
-    access.guard.check_write(headers)?;
-    access.actor()
 }
 
 const NOT_LINKED: Error = Error::new(
@@ -180,14 +168,14 @@ const ITEM_CHANGED: Error = Error::new(
 async fn edit(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<EditComment>,
 ) -> Result<Response> {
-    let actor = writer(&api.access, &headers)?;
+    let actor = browser.actor();
     let target = linked_comment(&api.store, &plan, &comment).await?;
     api.respond(
         api.store
-            .edit_comment(&target, &actor, &comment, &request)
+            .edit_comment(&target, actor, &comment, &request)
             .await?,
     )
 }
@@ -195,14 +183,14 @@ async fn edit(
 async fn delete(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<DeleteComment>,
 ) -> Result<Response> {
-    let actor = writer(&api.access, &headers)?;
+    let actor = browser.actor();
     let target = linked_comment(&api.store, &plan, &comment).await?;
     api.respond(
         api.store
-            .delete_comment(&target, &actor, &comment, &request)
+            .delete_comment(&target, actor, &comment, &request)
             .await?,
     )
 }
@@ -210,11 +198,12 @@ async fn delete(
 async fn reply(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
     Json(request): Json<AddReply>,
 ) -> Result<Response> {
     let key = idempotency::header(&headers)?;
-    let actor = (&writer(&api.access, &headers)?).into();
+    let actor = browser.actor().into();
     let target = linked_comment(&api.store, &plan, &comment).await?;
     let idempotency = key
         .map(|key| Idempotency::reply(&actor, &comment, key, &request.body))
@@ -229,10 +218,9 @@ async fn reply(
 async fn complete(
     State(api): State<PlanReviewState>,
     Path((plan, comment)): Path<(String, String)>,
-    headers: HeaderMap,
+    _browser: VerifiedBrowser,
     Json(request): Json<SetCompleted>,
 ) -> Result<Response> {
-    writer(&api.access, &headers)?;
     let target = linked_comment(&api.store, &plan, &comment).await?;
     api.respond(api.store.complete(&target, &comment, &request).await?)
 }
@@ -240,12 +228,12 @@ async fn complete(
 async fn submit(
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
-    headers: HeaderMap,
+    browser: VerifiedBrowser,
     Json(request): Json<SubmitReview>,
 ) -> Result<Response> {
-    let actor = writer(&api.access, &headers)?;
+    let actor = browser.actor();
     let (_, target, _) = linked(&api.store, &plan).await?;
-    api.respond(api.store.submit(&target, &actor, &request).await?)
+    api.respond(api.store.submit(&target, actor, &request).await?)
 }
 
 #[cfg(test)]

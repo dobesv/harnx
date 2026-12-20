@@ -39,7 +39,7 @@ pub struct Delivery {
     /// deployment.
     url_base: url::Url,
     /// Local mode's plan store, read to tell a plan comment's reader that its item changed
-    /// since the comment was made. `None` in hosted mode, which has no plan reviews.
+    /// since the comment was made. `None` in OAuth mode, which has no plan reviews.
     plans: Option<Arc<dyn PlanSource>>,
     fence: fence::Fence,
 }

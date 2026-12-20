@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{config::AUTH_RECORD_BYTES, login_required, Auth};
+use super::{config::AUTH_RECORD_BYTES, login_required, Auth, VerifiedBrowser};
 use crate::error::{Error, Result};
 use axum::{
     extract::{rejection::QueryRejection, DefaultBodyLimit, Query, State},
     http::{header, HeaderMap},
-    middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
@@ -13,19 +12,16 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub(super) fn protect(auth: Arc<Auth>, app: Router) -> Router {
-    let prefix = auth.public_base.path().trim_end_matches('/');
-    let routes = Router::new()
+/// The OAuth sign-in routes and the browser session route, mounted under `prefix`: the same
+/// prefix [`crate::access::AccessMode::protect`] guards, so the two can't disagree.
+pub(super) fn routes(auth: Arc<Auth>, prefix: &str) -> Router {
+    Router::new()
         .route(&format!("{prefix}/auth/login"), get(login))
         .route(&format!("{prefix}/auth/callback"), get(callback))
         .route(&format!("{prefix}/auth/logout"), post(logout))
         .route(&format!("{prefix}/api/auth/session"), get(identity))
         .layer(DefaultBodyLimit::max(AUTH_RECORD_BYTES))
-        .with_state(auth.clone());
-    app.merge(routes).layer(middleware::from_fn_with_state(
-        auth,
-        super::security::security,
-    ))
+        .with_state(auth.clone())
 }
 #[derive(Deserialize)]
 struct LoginQuery {
@@ -86,8 +82,8 @@ async fn logout(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Result<Res
         .append(header::SET_COOKIE, auth.cookie(&auth.cookie_name, "", 0)?);
     Ok(response)
 }
-async fn identity(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Result<Response> {
-    let session = auth.session(&headers).await?;
+async fn identity(browser: VerifiedBrowser) -> Result<Response> {
+    let session = browser.session()?;
     #[derive(Serialize)]
     struct BrowserIdentity<'a> {
         actor: &'a super::BrowserActor,
@@ -110,9 +106,10 @@ fn clear_flow_cookie(auth: &Auth, response: &mut Response) {
 }
 
 impl Auth {
-    /// Mount auth routes and CSRF enforcement around the complete prefixed service router.
-    pub fn protect(self: &Arc<Self>, app: Router) -> Router {
-        protect(self.clone(), app)
+    /// Sign-in, callback, logout and session routes. The access mode's auth layer wraps them
+    /// with the rest of the router.
+    pub(crate) fn routes(self: &Arc<Self>, prefix: &str) -> Router {
+        routes(self.clone(), prefix)
     }
 }
 

@@ -89,43 +89,34 @@ impl ServiceConfig {
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "Standalone GitHub diff review service (content disabled until auth is configured)"
+    about = "GitHub diff and harnx plan review service, served as the `reviews` harnx tool server"
 )]
 pub struct Cli {
     #[command(flatten)]
     pub review: crate::reviews::ReviewOptions,
+    /// GitHub OAuth configuration. With it, harnx-review runs in OAuth mode: browsers sign in
+    /// with GitHub, and --addr and --public-base choose where it is served. Without it, it runs
+    /// in local mode: loopback on a random port, acting as the GitHub token's owner.
     #[arg(long, env = "HARNX_REVIEW_AUTH_CONFIG")]
     pub auth_config: Option<PathBuf>,
-    /// Run as a per-session local tool server: loopback only, no OAuth, the browser acts as the
-    /// GitHub token's owner, and reviews are stored in the NATS named by HARNX_NATS_*.
-    #[arg(long, env = "HARNX_REVIEW_LOCAL_MODE")]
-    pub local_mode: bool,
-    /// Serve the `reviews` harnx tools (link, reply, resolve) on the NATS server named by
-    /// HARNX_NATS_*; hosted mode needs --auth-config for it. Local mode always serves them.
-    #[arg(long, env = "HARNX_REVIEW_HARNX_TOOLS")]
-    pub harnx_tools: bool,
     /// harnx cluster whose workers hold the sessions `reviews_link` links. Without it, only
     /// sessions on frontend-local workers can be linked.
     #[arg(long, env = "HARNX_REVIEW_SESSION_CLUSTER")]
     pub session_cluster: Option<String>,
-    #[arg(long, env = "HARNX_REVIEW_ADDR", default_value = "127.0.0.1:8086")]
-    pub addr: SocketAddr,
-    /// Default http://127.0.0.1:8086/. Local mode derives it from the bound address instead.
+    /// OAuth mode listen address, default 127.0.0.1:8086. Needs --auth-config: local mode always
+    /// listens on 127.0.0.1 with a random port.
+    #[arg(long, env = "HARNX_REVIEW_ADDR", requires = "auth_config")]
+    pub addr: Option<SocketAddr>,
+    /// OAuth mode browser URL, default `http://<bound address>/` (a loopback --addr only; a
+    /// wildcard or public --addr needs this flag). Local mode derives it from the bound address
+    /// and refuses this flag.
     #[arg(long, env = "HARNX_REVIEW_PUBLIC_BASE")]
     pub public_base: Option<Url>,
-    /// Default .harnx-review-cache. Local mode defaults to `harnx-review` under the user
-    /// cache directory, shared by every local-mode process of this user.
+    /// Default `harnx-review` under the user cache directory (a per-user temp directory when
+    /// there is none). Every harnx-review process on a host may share one root; keep it on a
+    /// local filesystem.
     #[arg(long, env = "HARNX_REVIEW_CACHE_ROOT")]
     pub cache_root: Option<PathBuf>,
-    /// Local mode only: use `<this directory>/harnx-review` as the shared cache root instead
-    /// of the one under the user cache directory.
-    #[arg(
-        long,
-        env = "HARNX_REVIEW_LOCAL_CACHE_BASE",
-        requires = "local_mode",
-        conflicts_with = "cache_root"
-    )]
-    pub local_cache_base: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "github-only")]
     pub source_mode: SourceMode,
     #[arg(long)]
@@ -155,21 +146,96 @@ pub struct Cli {
     pub cache_idle_seconds: u64,
 }
 
-const DEFAULT_PUBLIC_BASE: &str = "http://127.0.0.1:8086/";
-const DEFAULT_CACHE_ROOT: &str = ".harnx-review-cache";
+/// Stands in for the public base until the listener is bound and
+/// [`crate::runtime::Runtime::start`] resolves the real one.
+const UNBOUND_PUBLIC_BASE: &str = "http://127.0.0.1/";
+/// Where OAuth mode listens without --addr.
+pub const DEFAULT_OAUTH_ADDR: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8086);
+/// Where local mode always listens: loopback, with a port the OS picks.
+pub const LOCAL_ADDR: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+/// The cache root without `--cache-root`: `harnx-review` under the OS user cache directory, or
+/// under a per-user temp directory when there is none. The temp fallback has a predictable
+/// name in a shared directory, so it is created private and refused when someone else owns it
+/// or can write to it.
+pub fn default_cache_root() -> anyhow::Result<PathBuf> {
+    if let Some(dir) = dirs::cache_dir() {
+        return Ok(dir.join("harnx-review"));
+    }
+    let base = user_temp_dir();
+    claim_private_dir(&base)?;
+    Ok(base.join("harnx-review"))
+}
+
+/// A temp directory only this user uses. On Unix the temp dir is usually shared `/tmp`, where
+/// another user's private `harnx-review` would block startup, so the name carries the uid.
+/// Windows already gives each user their own temp dir.
+// qual:allow(unsafe) — geteuid, which has no preconditions.
+fn user_temp_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("harnx-review-{uid}"))
+    }
+    #[cfg(not(unix))]
+    std::env::temp_dir()
+}
+
+/// Creates `path` as a `0700` directory, or accepts an existing one only when it is a real
+/// directory (not a symlink) owned by this user that neither group nor others can write.
+/// Another local user could otherwise pre-create the fallback and control what is in it.
+// qual:allow(unsafe) — geteuid, which has no preconditions.
+#[cfg(unix)]
+fn claim_private_dir(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    /// Owner-only access.
+    const PRIVATE_DIR_MODE: u32 = 0o700;
+    match std::fs::DirBuilder::new()
+        .mode(PRIVATE_DIR_MODE)
+        .create(path)
+    {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no preconditions and does not mutate process state.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+        "cache fallback {} must be a directory owned by this user that group and others cannot \
+         write; remove it or pass --cache-root",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn claim_private_dir(_path: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// The OAuth mode listen address: --addr, else [`DEFAULT_OAUTH_ADDR`].
+pub fn oauth_addr(cli: &Cli) -> SocketAddr {
+    cli.addr.unwrap_or(DEFAULT_OAUTH_ADDR)
+}
 
 impl Cli {
     pub fn service_config(self) -> anyhow::Result<ServiceConfig> {
         let web_assets = self.web_assets.or_else(default_web_assets_dir);
         let public_base = match self.public_base {
             Some(base) => base,
-            None => DEFAULT_PUBLIC_BASE.parse()?,
+            None => UNBOUND_PUBLIC_BASE.parse()?,
         };
         let mut config = ServiceConfig {
             public_base,
-            cache_root: self
-                .cache_root
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_ROOT)),
+            cache_root: match self.cache_root {
+                Some(root) => root,
+                None => default_cache_root()?,
+            },
             source_mode: self.source_mode,
             local_repos: self.local_repo,
             local_root: self.local_root,
@@ -205,7 +271,14 @@ fn default_web_assets_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn validate_public_base(base: &Url) -> anyhow::Result<()> {
-    let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    // Any loopback IP, so every address `resolve_public_base` derives from a loopback bind
+    // passes too.
+    let loopback = match base.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
     if !(base.scheme() == "https" || base.scheme() == "http" && loopback)
         || !base.username().is_empty()
         || base.password().is_some()
@@ -377,6 +450,152 @@ mod tests {
             cli.service_config().unwrap().limits.cache_idle_ttl,
             Duration::from_secs(60)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_fallback_is_claimed_private_and_refused_when_unsafe() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let fresh = base.path().join("fresh");
+        claim_private_dir(&fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Reusing our own private directory is fine.
+        claim_private_dir(&fresh).unwrap();
+
+        for bits in [0o770, 0o707, 0o777] {
+            let open = base.path().join(format!("open-{bits:o}"));
+            std::fs::create_dir(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(bits)).unwrap();
+            let error = claim_private_dir(&open).unwrap_err();
+            assert!(error.to_string().contains("--cache-root"), "{error}");
+        }
+
+        let link = base.path().join("link");
+        symlink(&fresh, &link).unwrap();
+        assert!(claim_private_dir(&link).is_err());
+        let file = base.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(claim_private_dir(&file).is_err());
+    }
+
+    // qual:allow(unsafe) — geteuid, which has no preconditions.
+    #[cfg(unix)]
+    #[test]
+    fn temp_fallback_owned_by_someone_else_is_refused() {
+        // /  is root-owned and not group/world writable, so only the owner check rejects it
+        // when the tests run as an ordinary user.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let error = claim_private_dir(std::path::Path::new("/")).unwrap_err();
+        assert!(error.to_string().contains("owned by this user"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_fallback_is_per_user() {
+        use std::os::unix::fs::MetadataExt;
+        // A file this process creates is owned by its effective uid.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let uid = file.as_file().metadata().unwrap().uid();
+        let dir = user_temp_dir();
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(
+            dir.file_name().unwrap(),
+            format!("harnx-review-{uid}").as_str()
+        );
+    }
+
+    #[test]
+    fn cache_root_is_the_flag_else_the_shared_user_default() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env =
+            ["HARNX_REVIEW_GITHUB_TOKEN_FILE", "HARNX_REVIEW_CACHE_ROOT"].map(EnvGuard::remove);
+        let config = Cli::try_parse_from(["harnx-review"])
+            .unwrap()
+            .service_config()
+            .unwrap();
+        assert_eq!(config.cache_root, default_cache_root().unwrap());
+        assert_eq!(config.cache_root.file_name().unwrap(), "harnx-review");
+        let config = Cli::try_parse_from(["harnx-review", "--cache-root", "/srv/cache"])
+            .unwrap()
+            .service_config()
+            .unwrap();
+        assert_eq!(config.cache_root, PathBuf::from("/srv/cache"));
+    }
+
+    #[test]
+    fn removed_cache_base_flag_is_an_unknown_argument() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = EnvGuard::remove("HARNX_REVIEW_GITHUB_TOKEN_FILE");
+        let error = Cli::try_parse_from(["harnx-review", "--local-cache-base", "/x"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn addr_requires_an_auth_config_but_not_the_other_way_round() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = [
+            "HARNX_REVIEW_GITHUB_TOKEN_FILE",
+            "HARNX_REVIEW_ADDR",
+            "HARNX_REVIEW_AUTH_CONFIG",
+        ]
+        .map(EnvGuard::remove);
+        let error = Cli::try_parse_from(["harnx-review", "--addr", "0.0.0.0:8086"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from(["harnx-review", "--auth-config", "auth.json"]).unwrap();
+        assert_eq!(cli.addr, None);
+        assert_eq!(oauth_addr(&cli), "127.0.0.1:8086".parse().unwrap());
+        let cli = Cli::try_parse_from([
+            "harnx-review",
+            "--auth-config",
+            "auth.json",
+            "--addr",
+            "0.0.0.0:9000",
+        ])
+        .unwrap();
+        assert_eq!(oauth_addr(&cli), "0.0.0.0:9000".parse().unwrap());
+        let cli = Cli::try_parse_from(["harnx-review"]).unwrap();
+        assert_eq!((cli.auth_config, cli.addr), (None, None));
+    }
+
+    #[test]
+    fn addr_from_the_environment_also_requires_an_auth_config() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _token = EnvGuard::remove("HARNX_REVIEW_GITHUB_TOKEN_FILE");
+        let _config = EnvGuard::remove("HARNX_REVIEW_AUTH_CONFIG");
+        let _addr = EnvGuard::set("HARNX_REVIEW_ADDR", "0.0.0.0:8086");
+        let error = Cli::try_parse_from(["harnx-review"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let _config = EnvGuard::set("HARNX_REVIEW_AUTH_CONFIG", "auth.json");
+        let cli = Cli::try_parse_from(["harnx-review"]).unwrap();
+        assert_eq!(oauth_addr(&cli), "0.0.0.0:8086".parse().unwrap());
+    }
+
+    #[test]
+    fn removed_mode_flags_are_unknown_arguments() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = EnvGuard::remove("HARNX_REVIEW_GITHUB_TOKEN_FILE");
+        // Built from the bare names so the repository search for leftover references to the
+        // removed flags only finds the changelog.
+        for name in ["local-mode", "harnx-tools"] {
+            let flag = format!("--{name}");
+            let error = Cli::try_parse_from(["harnx-review", flag.as_str()]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+        }
     }
 
     #[test]

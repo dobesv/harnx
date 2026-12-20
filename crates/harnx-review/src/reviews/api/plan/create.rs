@@ -3,8 +3,9 @@
 //! Creating a plan comment: the anchor is checked against the plan as stored now, and a line
 //! comment quotes the lines it covers.
 
-use super::{linked, plan_page_url, writer, PlanReviewState, ITEM_CHANGED};
+use super::{linked, plan_page_url, PlanReviewState, ITEM_CHANGED};
 use crate::{
+    auth::VerifiedBrowser,
     error::{Error, Result},
     plan_source::{plan_quote, ItemContent, PlanSource, PlanSourceError, PlanUrl},
     reviews::{
@@ -43,17 +44,18 @@ pub struct CreatePlanComment {
 pub(super) async fn create(
     State(api): State<PlanReviewState>,
     Path(plan): Path<String>,
+    browser: VerifiedBrowser,
     headers: HeaderMap,
     Json(request): Json<CreatePlanComment>,
 ) -> Result<Response> {
     validation::body_text(&request.body)?;
     let key = idempotency::header(&headers)?;
-    let actor = writer(&api.access, &headers)?;
+    let actor = browser.actor();
     let (plan, target, _) = linked(&api.store, &plan).await?;
     let idempotency = key
         .map(|key| {
             Idempotency::create(
-                &(&actor).into(),
+                &actor.into(),
                 key,
                 &(
                     &request.body,
@@ -79,7 +81,7 @@ pub(super) async fn create(
         anchor: comment_anchor(&api, &plan, &request).await?,
         idempotency: idempotency.as_ref(),
     };
-    let (committed, id) = api.store.create_comment(&target, &actor, new).await?;
+    let (committed, id) = api.store.create_comment(&target, actor, new).await?;
     api.respond_created(committed, id)
 }
 

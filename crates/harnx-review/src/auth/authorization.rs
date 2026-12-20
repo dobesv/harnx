@@ -3,7 +3,7 @@
 use super::{
     login_required,
     session::{SessionRead, SessionStatus},
-    Auth, AuthorizedRepository, BrowserGrant,
+    Auth, AuthorizedRepository, BrowserGrant, VerifiedBrowser,
 };
 use crate::{
     error::{Error, Result},
@@ -31,59 +31,42 @@ impl RepoSelector<'_> {
     }
 }
 impl Auth {
+    /// Checks the browser's session cookie once per request, and for `mutation` requests the
+    /// `Origin` header and CSRF token too. The auth layer runs this before routing and hands
+    /// the result to handlers, so no handler repeats it.
+    pub async fn verify(&self, headers: &HeaderMap, mutation: bool) -> Result<VerifiedBrowser> {
+        if mutation {
+            self.check_origin(headers)?;
+        }
+        let session = self.session(headers).await?;
+        if mutation {
+            self.check_csrf(headers, &session.version.value)?;
+        }
+        Ok(VerifiedBrowser::oauth(session))
+    }
     /// No positive repo-grant cache: canonical identity and both Contents probes run on every read.
-    pub async fn browser_repository_actor(
+    pub async fn repository(
         &self,
-        headers: &HeaderMap,
+        browser: &VerifiedBrowser,
         name: &RepoName,
         reference: Option<&str>,
     ) -> Result<BrowserGrant> {
-        let session = self.session(headers).await?;
-        self.browser_for_session(session, RepoSelector::Name(name), reference)
+        self.browser_for_session(browser.session()?, RepoSelector::Name(name), reference)
             .await
     }
-    /// T3 retained reviews/SSE resolve by immutable id, not a stale saved owner/name.
-    pub async fn browser_repository_id(
+    /// Retained reviews and event streams resolve by immutable id, not a stale saved owner/name.
+    pub async fn repository_id(
         &self,
-        headers: &HeaderMap,
+        browser: &VerifiedBrowser,
         repo_id: u64,
         reference: Option<&str>,
     ) -> Result<BrowserGrant> {
-        let session = self.session(headers).await?;
-        self.browser_for_session(session, RepoSelector::Id(repo_id), reference)
+        self.browser_for_session(browser.session()?, RepoSelector::Id(repo_id), reference)
             .await
-    }
-    /// Mutating handlers use this even when mounted outside protect().
-    // qual:api — T3 annotation/viewed mutations use this browser-only CSRF gate.
-    pub async fn browser_mutation_actor(
-        &self,
-        headers: &HeaderMap,
-        name: &RepoName,
-        reference: Option<&str>,
-    ) -> Result<BrowserGrant> {
-        let session = self.mutation_session(headers).await?;
-        self.browser_for_session(session, RepoSelector::Name(name), reference)
-            .await
-    }
-    pub async fn browser_mutation_id(
-        &self,
-        headers: &HeaderMap,
-        repo_id: u64,
-        reference: Option<&str>,
-    ) -> Result<BrowserGrant> {
-        let session = self.mutation_session(headers).await?;
-        self.browser_for_session(session, RepoSelector::Id(repo_id), reference)
-            .await
-    }
-    async fn mutation_session(&self, headers: &HeaderMap) -> Result<SessionRead> {
-        self.check_origin(headers)?;
-        let session = self.session(headers).await?;
-        self.check_csrf(headers, &session.version.value)?;
-        Ok(session)
     }
     async fn browser_for_session(
         &self,
-        session: SessionRead,
+        session: &SessionRead,
         selector: RepoSelector<'_>,
         reference: Option<&str>,
     ) -> Result<BrowserGrant> {
@@ -92,14 +75,14 @@ impl Auth {
         let result = selector
             .authorize(&self.github, reference, Some(&user_token))
             .await;
-        self.invalidate_rejected(&session, &result).await?;
+        self.invalidate_rejected(session, &result).await?;
         let user = result?;
         let service = selector.authorize(&self.github, reference, None).await?;
         verify_repository_ids(user.id, service.id)?;
         let expires_at = token.access_expires.min(session.version.value.expires);
         validate_grant_expiry(expires_at)?;
         Ok(BrowserGrant {
-            actor: session.version.value.actor,
+            actor: session.version.value.actor.clone(),
             repository: user,
             expires_at,
             authorized: Some(AuthorizedRepository::new(service, reference)),
