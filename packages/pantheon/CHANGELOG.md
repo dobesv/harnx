@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to the `pantheon` agent package will be documented here.
+## 0.6.3 (2026-12-21)
+
+### Fixes
+
+- The `reviews` tool server now starts `harnx-review` with no arguments, which runs local mode on a random loopback port, instead of passing the removed `--local-mode` flag.
+
 ## 0.6.2 (2026-12-19)
 
 ### Features

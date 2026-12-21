@@ -32,7 +32,7 @@ description: "Deployment verification specialist \u2014 produces Go/No-Go deploy
   \ checklists with pre-deployment checks, migration verification, rollback procedures,\
   \ and monitoring plans. Named after Tyche (TY-kee), goddess of fortune who determines\
   \ whether chance favors the prepared.\n"
-version: '0.6.2'
+version: '0.6.3'
 variables:
 - name: review_records
   description: Plan notes for findings, Judge assessments and the final verdict

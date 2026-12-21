@@ -46,7 +46,7 @@ use_tools:
 - github_pr_get_pull_request_artifact
 - github_pr_read_pull_request_artifact_attachment
 description: "Reconnaissance and research agent — explores codebases, fetches GitHub PR/issue context (Jira and GitHub Issues), and caches findings as plan notes for other agents. Performs fast code analysis using ripgrep, ast-grep, and file inspection. Named after Pytheas (pih-THEE-us) of Massalia, the Greek explorer who sailed beyond the known world.\n"
-version: '0.6.2'
+version: '0.6.3'
 variables:
 - name: review_records
   description: Plan notes for Aristarchus review assignments

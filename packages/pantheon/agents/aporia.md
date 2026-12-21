@@ -19,7 +19,7 @@ use_tools:
 description: Feature design adversary — stress-tests whether designs are feasible, accessible (WCAG 2.1
   AA), appropriately scoped, and build on existing components. Challenges complexity, reuse, usability,
   and testability. Named after Aporia (ah-POR-ee-ah), the Greek concept of productive puzzlement.
-version: '0.6.2'
+version: '0.6.3'
 variables:
 - name: core
   description: aporia role and workflow
