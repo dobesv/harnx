@@ -12,7 +12,10 @@ request is merged or closed. A watch can name a branch before its pull request e
 reports the pull request once someone opens it. The agent doesn't have to stay awake
 waiting for feedback: an idle session is woken, a busy one gets the message as a steer.
 
-It polls the GitHub REST API. There are no webhooks to set up and no public endpoint.
+It polls the GitHub REST API, and in cluster deployments can also listen for GitHub webhooks
+so watched pull requests poll within about a minute instead of waiting for the next
+15-minute poll (see [Webhooks (optional, cluster)](#webhooks-optional-cluster)). Local setups
+stay polling-only.
 
 ## Tools
 
@@ -276,6 +279,78 @@ If one watch's poll panics, the error goes into that watch's `last_error` (shown
 watches still poll. If the whole polling task panics, the error is logged and the replica
 rejoins the election after a delay that starts at 5 seconds and doubles up to 5 minutes.
 
+## Webhooks (optional, cluster)
+
+In cluster deployments, `harnx-github-pr-tools` can serve an optional HTTP receiver on
+`POST /github/webhook` (`--webhook-addr <HOST:PORT>` or `HARNX_GITHUB_PR_WEBHOOK_ADDR`,
+such as `0.0.0.0:8090`). Every replica runs the listener whether or not it holds the poller
+lease, and writes go to the shared `harnx_pr_watches` KV bucket.
+
+Webhooks are a best-effort speed-up, not a separate delivery path:
+
+- When a signed delivery identifies a watched pull request (or a waiting branch watch whose
+  head owner and branch match, and whose base matches when the watch sets one), the
+  receiver only pulls that watch's `next_poll_at` forward to `now + settle`
+  (`HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS`, default `15`, minimum `0`) and changes nothing
+  else in the record.
+- A watch whose last poll failed (`last_error` in `list_pull_request_watches`) isn't
+  pulled forward: it keeps the poller's retry time, which for a rate limit or pause is
+  when GitHub said requests may resume. The next successful poll clears the error and
+  deliveries mark the watch again.
+- The leader still wakes every 60 seconds, fetches from the GitHub REST API, diffs, and
+  delivers one message batch per poll. Payload content is never rendered or trusted.
+- Normal-case latency is best-effort: the settle delay plus up to 60 seconds (about 75
+  seconds by default).
+- Bursts coalesce: deliveries arriving while `next_poll_at` is already due within
+  `now + settle` skip without writing, so events in that window land in one poll and one
+  batch. Events arriving after the fetch trigger another poll.
+
+Polling stays as the backstop and covers everything webhooks don't:
+
+- **Base-branch conflicts:** advancing the base branch can introduce a merge conflict
+  without sending a pull request webhook for the watched PR.
+- **`status` events:** commit status webhooks carry a commit SHA rather than a pull request
+  number, so the receiver ignores them (`200`).
+- **Fork check runs:** `check_run` and `check_suite` events for fork pull requests often
+  arrive with an empty `pull_requests` list.
+- **Dropped deliveries:** transient network or ingress failures, a replica shutting down
+  mid-request, or exhausted write retries.
+- **Events racing an in-flight fetch:** if a delivery arrives while the leader is already
+  polling a past-due watch, the receiver skips it rather than pushing `next_poll_at` later;
+  the change appears on the next regular poll (up to 15 minutes, or 1 hour when idle)
+  unless another webhook arrives first.
+
+To configure GitHub:
+
+- **Payload URL:** `https://<host>/github/webhook` (the receiver accepts payloads up to
+  5 MiB and returns `413` above that; other paths return `404` and other methods `405`).
+- **Content type:** `application/json` (only JSON bodies are supported).
+- **Secret:** set the same value as `HARNX_GITHUB_PR_WEBHOOK_SECRET`. Every delivery is
+  authenticated with `X-Hub-Signature-256` (HMAC-SHA256 over the raw body, compared in
+  constant time) before the watch store is read; missing or invalid signatures get `401`.
+- **Events:** subscribe to **Pull requests** (`pull_request`), **Pull request reviews**
+  (`pull_request_review`), **Pull request review comments**
+  (`pull_request_review_comment`), **Pull request review threads**
+  (`pull_request_review_thread`), **Issue comments** (`issue_comment`; plain issues are
+  ignored), **Check runs** (`check_run`), and **Check suites** (`check_suite`). Check
+  events can be frequent and each matching one schedules a poll; see the GitHub API load
+  note in [the deployment guide](deployment/tools.md#github-pr-tools-harnx-github-pr-tools)
+  before subscribing on busy repositories.
+
+Repository webhooks, organization webhooks, and GitHub App webhooks all work: the receiver
+matches `repository.owner.login` and `repository.name` against stored watches.
+
+Enabling `--webhook-addr` requires a full `HOST:PORT` (not the `:PORT` shorthand used by
+`--healthz-addr` and `--metrics-addr`), a non-empty `HARNX_GITHUB_PR_WEBHOOK_SECRET` (read
+only from the environment), and configured GitHub credentials so a poller exists to act on
+marks; otherwise startup fails. In `--mcp-stdio`, `--mcp-http`, and `--list-tools` modes
+the webhook listener isn't started.
+
+Local Pantheon setups (`packages/pantheon/tool_servers/github_pr.yaml`) stay polling-only.
+Harnx has no built-in relay client; if you want webhooks locally, run a forwarder yourself
+(such as `gh webhook forward` or a tunnel) targeting a listener started with
+`--webhook-addr`.
+
 ## Credentials
 
 The server picks credentials once at startup, in this order:
@@ -338,6 +413,7 @@ Options:
 | `--session-cluster <CLUSTER>` | `HARNX_GITHUB_PR_SESSION_CLUSTER` | Worker cluster that watch messages go through. Required for sessions on cluster workers. |
 | `--github-api-url <URL>` | `HARNX_GITHUB_API_URL` | GitHub REST API base. Default `https://api.github.com`. |
 | `--github-web-url <URL>` | `HARNX_GITHUB_WEB_URL` | GitHub web origin that artifact attachments live on, HTTPS with no path, for example `https://ghe.example`. Defaults to `https://github.com` when the API base is the default; with any other API base (a proxy or GitHub Enterprise Server) it has no default, and `read_pull_request_artifact_attachment` answers `attachments_unavailable` until it's set. |
+| `--webhook-addr <HOST:PORT>` | `HARNX_GITHUB_PR_WEBHOOK_ADDR` | Address (`HOST:PORT`, such as `0.0.0.0:8090`; `:PORT` is not accepted) for the optional GitHub webhook receiver (`POST /github/webhook`). Default off. Requires `HARNX_GITHUB_PR_WEBHOOK_SECRET` and GitHub credentials. |
 
 The usual toolset server flags also apply: `--name`, `--enable-tool`, `--list-tools`,
 `--metrics-addr`, `--healthz-addr`, and `--mcp-stdio` / `--mcp-http` (port 3012). Over MCP
@@ -362,7 +438,8 @@ Limitations of local mode:
 
 ### Cluster
 
-Run one Deployment shared by the scope; see
+Run one Deployment shared by the scope, and optionally expose `/github/webhook` over HTTPS
+so GitHub deliveries wake watched pull requests within about a minute; see
 [Deploying tool servers](deployment/tools.md#github-pr-tools-harnx-github-pr-tools).
 
 ## Metrics

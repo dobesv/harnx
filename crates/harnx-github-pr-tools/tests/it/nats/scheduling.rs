@@ -73,8 +73,9 @@ async fn wakes_between_due_times_make_no_requests() {
     assert!(env.mock.hits().is_empty(), "{:?}", env.mock.hits());
 }
 
-#[tokio::test]
-async fn a_rate_limited_bucket_delays_every_watch_on_it_and_refuses_registration() {
+/// An environment whose repository requests answer `429` with a 10-minute
+/// `retry-after` while the returned flag is set.
+pub(super) async fn rate_limitable() -> (Env, Arc<AtomicBool>) {
     let limiting = Arc::new(AtomicBool::new(false));
     let flag = limiting.clone();
     let env = Env::with_hook(world_with(Pr::open("o", "r")), move |hit| {
@@ -87,6 +88,12 @@ async fn a_rate_limited_bucket_delays_every_watch_on_it_and_refuses_registration
         })
     })
     .await;
+    (env, limiting)
+}
+
+#[tokio::test]
+async fn a_rate_limited_bucket_delays_every_watch_on_it_and_refuses_registration() {
+    let (env, limiting) = rate_limitable().await;
     let first = env.session().await;
     let second = env.session().await;
     env.watch(&first).await;

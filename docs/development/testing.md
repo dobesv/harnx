@@ -98,7 +98,14 @@ For exact cache-expiry tests, `hold_paused_clock` in
 `crates/harnx-mcp-remote/src/client_credentials/tests.rs` keeps time fixed
 across socket I/O and lets the test advance it explicitly. For a deliberate
 timeout, wait until the request reaches the intended stage before pausing
-time, then resume it before the recovery request.
+time, then resume it before the recovery request. When testing Axum router
+timeout or concurrency middleware without real sockets, drive the layered
+`Router` via `tower::ServiceExt::oneshot`. Paused time
+(`#[tokio::test(start_paused = true)]`) suits the timeout test, but Tokio jumps
+the clock forward whenever the runtime goes idle, so a saturation test whose
+handlers stall would fire its own timeouts. Run that test on real time with a
+timeout far longer than the test, passed in through the same layering (in
+`crates/harnx-github-pr-tools/src/webhook/http.rs`, `bound(handler, timeout)`).
 
 ### Broker-backed tests and wall-clock margins
 

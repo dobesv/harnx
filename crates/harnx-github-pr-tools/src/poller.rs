@@ -187,8 +187,9 @@ impl Poller {
         Ok(outcomes)
     }
 
-    /// Poll one watch now (a future webhook can call this when GitHub reports activity).
-    // qual:api — entry point for event-driven polling; the poller itself uses `wake`.
+    /// Poll one watch now, outside a wake. The webhook receiver doesn't call this: it
+    /// only moves `next_poll_at` and leaves polling to the leader's wakes.
+    // qual:api — test entry point; the poller itself uses `wake`.
     pub async fn poll_one(&self, stored: StoredPrWatch) -> Result<PollOutcome> {
         self.poll(&Tick::default(), stored).await
     }

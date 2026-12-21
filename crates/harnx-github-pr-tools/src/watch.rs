@@ -5,7 +5,7 @@
 //! (`message`) and pace requests per credential bucket (`ratelimit`).
 //!
 //! Fetching and diffing are pure apart from GitHub I/O: the clock and API base are
-//! injected, so a poller (or a future webhook) can run them per watch.
+//! injected, so the poller can run them per watch.
 
 pub mod clock;
 pub mod diff;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Watch timing read from `HARNX_GITHUB_PR_WATCH_*` at startup.
+//! Watch timing read from `HARNX_GITHUB_PR_WATCH_*` at startup, and the webhook
+//! receiver's settings (`HARNX_GITHUB_PR_WEBHOOK_*`).
 
 use chrono::Duration;
 
@@ -9,12 +10,19 @@ pub const ENV_POLL_SECONDS: &str = "HARNX_GITHUB_PR_WATCH_POLL_SECONDS";
 pub const ENV_IDLE_AFTER_SECONDS: &str = "HARNX_GITHUB_PR_WATCH_IDLE_AFTER_SECONDS";
 pub const ENV_IDLE_POLL_SECONDS: &str = "HARNX_GITHUB_PR_WATCH_IDLE_POLL_SECONDS";
 pub const ENV_MIN_RATE_REMAINING: &str = "HARNX_GITHUB_PR_WATCH_MIN_RATE_REMAINING";
+/// `HOST:PORT` the webhook receiver listens on; unset means no receiver.
+pub const ENV_WEBHOOK_ADDR: &str = "HARNX_GITHUB_PR_WEBHOOK_ADDR";
+/// Secret GitHub signs deliveries with. Read only from the environment.
+pub const ENV_WEBHOOK_SECRET: &str = "HARNX_GITHUB_PR_WEBHOOK_SECRET";
+/// How far after a delivery a watch is scheduled, so bursts coalesce.
+pub const ENV_WEBHOOK_SETTLE_SECONDS: &str = "HARNX_GITHUB_PR_WEBHOOK_SETTLE_SECONDS";
 
 /// A watch lasts three days from its last registration.
 const DEFAULT_TTL_SECONDS: u64 = 3 * 24 * 60 * 60;
 const DEFAULT_POLL_SECONDS: u64 = 15 * 60;
 const DEFAULT_IDLE_AFTER_SECONDS: u64 = 60 * 60;
 const DEFAULT_IDLE_POLL_SECONDS: u64 = 60 * 60;
+const DEFAULT_WEBHOOK_SETTLE_SECONDS: u64 = 15;
 /// The poller wakes once a minute, so polling more often than that can't happen.
 const MIN_POLL_SECONDS: u64 = 60;
 
@@ -90,6 +98,18 @@ impl WatchSettings {
     }
 }
 
+/// The webhook settle delay from `ENV_WEBHOOK_SETTLE_SECONDS`: 15 seconds unless set,
+/// and zero is allowed.
+pub fn webhook_settle(env: &dyn Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    read_seconds(
+        env,
+        ENV_WEBHOOK_SETTLE_SECONDS,
+        DEFAULT_WEBHOOK_SETTLE_SECONDS,
+        0,
+    )
+    .map(secs)
+}
+
 /// Settings longer than `MAX_DELAY` are clamped to it.
 fn secs(value: u64) -> Duration {
     crate::watch::clock::seconds_delay(value)
@@ -118,17 +138,36 @@ fn read_seconds(
 mod tests {
     use super::*;
 
-    fn with(pairs: &[(&str, &str)]) -> Result<WatchSettings, ConfigError> {
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let pairs: Vec<(String, String)> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        WatchSettings::from_env(&move |name| {
+        move |name| {
             pairs
                 .iter()
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.clone())
-        })
+        }
+    }
+
+    fn with(pairs: &[(&str, &str)]) -> Result<WatchSettings, ConfigError> {
+        WatchSettings::from_env(&lookup(pairs))
+    }
+
+    #[test]
+    fn webhook_settle_defaults_to_fifteen_seconds_and_allows_zero() {
+        assert_eq!(webhook_settle(&lookup(&[])), Ok(Duration::seconds(15)));
+        assert_eq!(
+            webhook_settle(&lookup(&[(ENV_WEBHOOK_SETTLE_SECONDS, "0")])),
+            Ok(Duration::zero())
+        );
+        assert_eq!(
+            webhook_settle(&lookup(&[(ENV_WEBHOOK_SETTLE_SECONDS, " 40 ")])),
+            Ok(Duration::seconds(40))
+        );
+        let error = webhook_settle(&lookup(&[(ENV_WEBHOOK_SETTLE_SECONDS, "-1")])).unwrap_err();
+        assert!(error.to_string().contains(ENV_WEBHOOK_SETTLE_SECONDS));
     }
 
     #[test]

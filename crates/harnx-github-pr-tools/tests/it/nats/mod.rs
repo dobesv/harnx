@@ -15,6 +15,7 @@ mod rest_errors;
 mod scheduling;
 mod server;
 mod tools;
+mod webhook;
 
 use crate::{
     fetch::world_with,

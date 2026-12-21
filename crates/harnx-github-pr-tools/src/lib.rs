@@ -6,8 +6,9 @@
 //!
 //! `pr_ref` (which pull request a tool call names) and `credentials` (which GitHub
 //! credentials the server uses) are shared by every tool in the server. `tools` is the
-//! `github_pr` toolset, `poller` delivers what changed to watching sessions, and
-//! `server` wires both up for the binary.
+//! `github_pr` toolset, `poller` delivers what changed to watching sessions, `webhook`
+//! receives GitHub deliveries that pull matching watches' next poll forward, and
+//! `server` wires them up for the binary.
 
 pub mod cli;
 pub mod config;
@@ -18,3 +19,4 @@ pub mod pr_ref;
 pub mod server;
 pub mod tools;
 pub mod watch;
+pub mod webhook;
