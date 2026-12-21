@@ -80,6 +80,15 @@ lines becomes a `####` heading made from its first line, followed by the
 remaining lines, so keep the first line a complete sentence and don't
 hard-wrap it.
 
+### Released changelogs
+
+Never edit released entries in `CHANGELOG.md`, `packages/pantheon/CHANGELOG.md`,
+or `packages/coding/CHANGELOG.md`. Knope generates release sections from
+`.changeset/*.md`, and released entries are the historical record of what
+shipped in that tag. When later work changes, removes, or corrects documented
+behavior from an earlier release, record the change in a new `.changeset/` file
+rather than rewriting a released section.
+
 ## GitHub Actions workflows that open pull requests
 
 Open PRs with a token minted from the `harnx-release-bot` GitHub App

@@ -101,7 +101,7 @@ fn credential_of(href: &str) -> String {
 }
 
 /// The path of the view's `href` for `media`.
-fn href_path(view: &Value, media: &CidUrl) -> String {
+pub(super) fn href_path(view: &Value, media: &CidUrl) -> String {
     let href = attachment(view, media)["href"].as_str().unwrap();
     url::Url::parse(href).unwrap().path().to_owned()
 }
@@ -198,7 +198,7 @@ async fn link(local: &Local, plan: &PlanUrl) -> Value {
     serde_json::to_value(review).unwrap()
 }
 
-fn item<'a>(view: &'a Value, url: &CidUrl) -> &'a Value {
+pub(super) fn item<'a>(view: &'a Value, url: &CidUrl) -> &'a Value {
     view["items"]
         .as_array()
         .unwrap()
@@ -207,7 +207,7 @@ fn item<'a>(view: &'a Value, url: &CidUrl) -> &'a Value {
         .unwrap()
 }
 
-fn attachment<'a>(view: &'a Value, url: &CidUrl) -> &'a Value {
+pub(super) fn attachment<'a>(view: &'a Value, url: &CidUrl) -> &'a Value {
     view["attachments"]
         .as_array()
         .unwrap()
@@ -224,7 +224,12 @@ fn page(plan: &PlanUrl) -> String {
     format!("/plans/{}", encoded(plan))
 }
 
-fn comment(generation: &Value, item_url: &CidUrl, revision: Option<u64>, lines: Value) -> Value {
+pub(super) fn comment(
+    generation: &Value,
+    item_url: &CidUrl,
+    revision: Option<u64>,
+    lines: Value,
+) -> Value {
     json!({
         "generation": generation,
         "body": "Please clarify.",
@@ -234,7 +239,7 @@ fn comment(generation: &Value, item_url: &CidUrl, revision: Option<u64>, lines: 
     })
 }
 
-fn lines(start: u32, end: u32) -> Value {
+pub(super) fn lines(start: u32, end: u32) -> Value {
     json!({"start": start, "end": end})
 }
 

@@ -2,6 +2,8 @@
 
 mod delivery;
 mod link;
+#[cfg(unix)]
+mod permissions;
 mod plan_api;
 mod plan_source;
 pub(crate) mod process;

@@ -136,6 +136,11 @@ test = ["harnx"]
 globs = ["packages/pantheon/agents/daedalus.md", "packages/pantheon/agents/shared/**"]
 test = ["harnx-tui", "harnx-a2a-server"]
 
+# harnx-review's permission test checks the guide's NATS permission list against its fixture.
+[[test-path]]
+globs = ["docs/deployment/review.md"]
+test = ["harnx-review"]
+
 # Middleware tests execute guide examples and load shipped confirmation agents.
 [[test-path]]
 globs = [

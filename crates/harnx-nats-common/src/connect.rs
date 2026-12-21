@@ -87,6 +87,12 @@ pub fn parse_replicas_env() -> Result<Option<usize>> {
 /// Built either from a `NatsServerConfig` (config-file clusters, see
 /// `harnx-runtime`) or from `HARNX_NATS_*` environment variables (standalone
 /// tool servers, see [`NatsEndpoint::from_env`]).
+///
+/// Never log or format a `NatsEndpoint` with `{:?}`: `Debug` prints `token` and
+/// any `url` userinfo in plain text. Callers surfacing startup or connect
+/// errors (such as `harnx-review/src/nats.rs`) must also guard against
+/// `VarError::NotUnicode` error sources and `async_nats` errors that echo the
+/// raw URL.
 #[derive(Debug, Clone, Default)]
 pub struct NatsEndpoint {
     pub name: String,

@@ -274,6 +274,11 @@ review arrives in the session as a new message, and they answer it with `reviews
 large reviews that need revision-pinned pages. The server needs `HARNX_REVIEW_GITHUB_TOKEN_FILE` in the worker's
 environment. See [Deploying harnx-review](../../docs/deployment/review.md#local-mode-single-user-tool-server).
 
+A team can run one hosted harnx-review on the shared NATS account instead. Workers reach it
+only when they run without `--manage-servers` in the same `HARNX_SERVER_SCOPE`; a worker
+that manages its own servers keeps using this per-worker instance. See
+[Workers that use the hosted toolset](../../docs/deployment/review.md#workers-that-use-the-hosted-toolset).
+
 ## Plan publishing
 
 When a stored plan is used for a PR delivery, Clio renders it as public-safe
@@ -295,9 +300,11 @@ Clio can sanitize and retry.
 The package includes ready-to-use tool server configs in `tool_servers/`. Bundled native toolset servers run directly, while external stdio servers use a bridge adapter. All servers are automatically active when the package is installed — you don't need to copy or symlink anything.
 
 > **Don't edit files inside the package directory.** They will be overwritten
-> when you run `harnx-pkg update`. To customise a server, create a file with
-> the same name in `~/.config/harnx/tool_servers/` — your top-level config
-> takes precedence over the package's copy.
+> when you run `harnx-pkg update`. To customise or disable a package server, use a
+> patch file (`~/.config/harnx/packages/pantheon.patch.yaml`; see
+> [Local patch files](../../docs/packages.md#local-patch-files)). A file with the
+> same name in `~/.config/harnx/tool_servers/` doesn't replace the package's
+> server: both load and run side by side.
 
 ### Bundled tool servers (under tool_servers/)
 

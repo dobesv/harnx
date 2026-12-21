@@ -2,7 +2,12 @@
 
 [Documentation](../README.md) · [Deploy Harnx on Kubernetes](../kubernetes-deployment.md) · [harnx-review README](../../crates/harnx-review/README.md)
 
-Deploy the standalone GitHub diff-review service (`harnx-review`), its browser UI (`review-web-assets`), independent NATS JetStream storage, private prefix-preserving ingress, and the `reviews` agent toolset.
+`harnx-review` is a harnx tool server. It registers the `reviews` toolset on the shared harnx NATS account, where agents call it like any other tool server, and it serves the review web UI (GitHub diff review and plan review) over HTTP. It keeps its review, OAuth and browser session state in JetStream buckets on that same NATS account and reads plans and attachments from the buckets harnx already keeps there. There is no separate NATS server or account for reviews.
+
+Pick a mode by whether you pass `--auth-config`:
+
+- **Without `--auth-config` (local mode):** one user on one machine. Pantheon starts it as a per-worker tool server; it binds a random loopback port and prints its URL on stderr, and agents get review links from the `reviews_link` and `reviews_link_plan` tools. See [Local mode](#local-mode-single-user-tool-server).
+- **With `--auth-config` (OAuth mode):** a shared deployment. Browsers sign in with GitHub, replicas share state through NATS, and workers on the same tool scope reach the one hosted `reviews` toolset. The rest of this guide covers this mode, from the [NATS connection](#nats-connection-harnx_nats_) and [permissions](#nats-permissions) to a [Kubernetes example](#kubernetes-deployment).
 
 ## Architecture and trust boundaries
 
@@ -10,7 +15,9 @@ Deploy the standalone GitHub diff-review service (`harnx-review`), its browser U
 Browser (OAuth + Origin/CSRF)
         |
         v
-[Private Reverse Proxy / mTLS Ingress (/review/)]
+[Private Reverse Proxy / mTLS Ingress]
+   /review/ on the review host -> review listener (--addr)
+   /files/ on the attachment host -> attachment listener (--attachment-addr)
         |
         +---------------+---------------+
         |                               |
@@ -39,7 +46,7 @@ Runtime prerequisites:
 
 - `git` on `PATH` (integration fixtures also require `git-http-backend`).
 - Direct outbound HTTPS access from `harnx-review` to `github.com` and `api.github.com`.
-- NATS Server 2.11+ with JetStream enabled (`HARNX_NATS_REPLICAS` matching your broker cluster).
+- The harnx NATS account your workers use: NATS Server 2.11+ with JetStream enabled (`HARNX_NATS_REPLICAS` matching your broker cluster), and a NATS user for harnx-review with the [permissions](#nats-permissions) below.
 - One writable cache root per node, on a local filesystem (`--cache-root`, default `<user cache dir>/harnx-review`). Replicas and local-mode processes on a node may share one root; give each node its own, and don't put it on NFS or another network filesystem, because the per-repository locks use `flock`. In Kubernetes, set `--cache-root` to an `emptyDir` or other volume mounted inside the pod. Keep the cache root and its ancestors away from other users yourself; harnx-review doesn't check the mode, owner, or symlinks of existing paths, except the Unix temp-directory fallback (`<temp dir>/harnx-review-<uid>`), which must be a real directory owned by the service user and not group- or world-writable. See [cache filesystem permissions](#cache-filesystem-permissions).
 - A shared encryption keyring (`keyring_file`), GitHub backend credentials (PAT file or GitHub App), and GitHub OAuth credentials (`provider`, `client_id`, `client_secret_file`).
 
@@ -116,26 +123,138 @@ generic unknown-field error.
 
 ### NATS connection (`HARNX_NATS_*`)
 
-Hosted mode connects to NATS the same way local mode and every other harnx NATS client
-does, from these environment variables:
+Both modes connect to the shared harnx NATS account the same way every other harnx NATS
+client does, from these environment variables. Point harnx-review at the same broker,
+account, CA/TLS settings and tool scope as the workers whose agents should use it, but give
+it its own NATS principal (see [Identifying the harnx-review user](#identifying-the-harnx-review-user)):
 
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `HARNX_NATS_URL` | Yes | NATS server URL (`nats://`, `tls://`, `ws://`, or `wss://`). |
-| `HARNX_NATS_TOKEN` | No | Broker auth token. |
+| `HARNX_NATS_TOKEN` | No | Broker auth token. NATS token auth has one principal per broker, so it can't select the restricted harnx-review user; use it only where every client shares one identity. |
 | `HARNX_NATS_TLS` | No | `true` forces TLS (`tls://` and `wss://` already imply it). |
 | `HARNX_NATS_TLS_CA` | No | Path to CA certificate PEM for NATS TLS. |
-| `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY` | No | Client cert/key PEM paths for NATS mTLS; provide both together. |
+| `HARNX_NATS_TLS_CERT`, `HARNX_NATS_TLS_KEY` | No | Client cert/key PEM paths for NATS mTLS; provide both together. With `verify_and_map` on the broker, the certificate selects the harnx-review user. |
 | `HARNX_NATS_IGNORE_DISCOVERED_SERVERS` | No | Ignore broker-advertised cluster peers (defaults to on for WebSocket URLs, off for TCP). |
 | `HARNX_NATS_REPLICAS` | No | JetStream bucket replicas (default `1`); match your broker cluster. |
+| `HARNX_SERVER_SCOPE` | No | Tool scope the `reviews` toolset registers under (default `shared`). Workers only see tool servers in their own scope, so set the same value as theirs. |
+
+`--session-cluster` (`HARNX_REVIEW_SESSION_CLUSTER`) names the harnx cluster whose workers
+run your agents' sessions. When a session held by a cluster worker links a review, submit
+delivery wakes that cluster (`cluster.<name>.sessions.notify`) so a worker picks the
+feedback up. Set it to your workers' cluster name; without it, linking from a
+cluster-worker session fails with `session_cluster_unset`. Sessions run by a local `harnx`
+process are woken directly and don't need it.
+
+One deployment serves one session cluster: every non-local link wakes the single
+`--session-cluster` it was started with, whatever cluster the calling session belongs to.
+If several clusters share one NATS account, run a harnx-review deployment per cluster, each
+under its own `HARNX_SERVER_SCOPE` that only that cluster's workers use. Those deployments
+aren't isolated from each other: the `harnx_review_*` bucket names are fixed, so every
+deployment on the account shares the same review, OAuth, browser session and registration
+buckets. They need the same `HARNX_NATS_REPLICAS` and `--review-retention-seconds` (different
+bucket settings fail startup), and each needs its own scope's
+`harnx.v1.<scope>.tools.<identity>.>` subscribe entry and control subject in its
+[permissions](#nats-permissions).
+
+Workers find the hosted toolset through their `HARNX_NATS_*` connection, while harnx-review
+links reviews to sessions in the session plane (the buckets the cluster's
+`nats_servers/<cluster>.yaml` points at). Both must be the same NATS account. A worker whose
+tool discovery and session plane are in different accounts can call the toolset, but
+`reviews_link` and `reviews_link_plan` can't find its session, and submitted reviews never
+reach it.
+
+Use TLS for any NATS connection that leaves the host: set `HARNX_NATS_TLS=true` (or a
+`tls://` URL) and `HARNX_NATS_TLS_CA` when the broker's certificate comes from a private CA.
+A token sent over plaintext NATS can be read by anyone on the path. Plaintext is only
+reasonable for a broker on loopback, as in the smoke recipes below.
 
 If the connection fails, startup exits with a fixed message that doesn't include the URL,
-token or underlying error. A `HARNX_NATS_*` variable that isn't valid unicode is rejected by
-name, without its value.
+token or underlying error. A `HARNX_NATS_*` variable that isn't valid Unicode fails startup
+with an error naming the variable, without its value.
 
 Every replica needs the same `HARNX_NATS_*` settings in its own environment; the process
 reads only what you set, so a variable you leave out is unset, not inherited from the old
 auth config.
+
+#### Identifying the harnx-review user
+
+The [permissions](#nats-permissions) below are attached to a named NATS user, so the broker
+has to know which user a connection belongs to. harnx-review authenticates with either a
+token (`HARNX_NATS_TOKEN`) or a TLS client certificate (`HARNX_NATS_TLS_CERT` and
+`HARNX_NATS_TLS_KEY`). It doesn't read NATS `.creds` files or a separate user/password
+setting.
+
+- **Restricted user (recommended for shared deployments):** issue harnx-review its own client
+  certificate and map it to a user on the broker with
+  [`verify_and_map`](https://docs.nats.io/running-a-nats-service/configuration/securing_nats/auth_intro/tls_mutual_auth).
+  `HARNX_REVIEW_PERMISSIONS` is the map from [NATS permissions](#nats-permissions), pasted
+  above the `authorization` block (nats-server variables must be defined before they're
+  used). This example keeps every user in the account harnx already uses; see below before
+  you put them in a named account instead:
+
+  ```text
+  # HARNX_REVIEW_PERMISSIONS = { publish: { ... } subscribe: { ... } }, from NATS permissions
+
+  tls {
+    cert_file: "/etc/nats/server.pem"
+    key_file:  "/etc/nats/server-key.pem"
+    ca_file:   "/etc/nats/ca.pem"
+    verify_and_map: true
+  }
+  authorization {
+    users = [
+      { user: "CN=harnx-review,O=example", permissions: $HARNX_REVIEW_PERMISSIONS }
+      # Add one entry for every other client of this listener (workers, harnx-serve, other
+      # tool servers, the nats CLI), each with the grants it already has. An entry without
+      # `permissions` is unrestricted, so don't add bare placeholders.
+    ]
+  }
+  ```
+
+  ```sh
+  export HARNX_NATS_URL=tls://nats.example.internal:4222
+  export HARNX_NATS_TLS_CA=/run/secrets/nats/ca.pem
+  export HARNX_NATS_TLS_CERT=/run/secrets/harnx-review/nats-client.pem
+  export HARNX_NATS_TLS_KEY=/run/secrets/harnx-review/nats-client-key.pem
+  unset HARNX_NATS_TOKEN
+  ```
+
+  The certificate must chain to the broker's `ca_file`, and the user name must match the
+  certificate's subject (or a SAN, as described in the NATS docs). harnx-review's user must be
+  in the same account as the workers' and frontends' users, since JetStream state (plans,
+  attachments, sessions, leases, the tool registry and review state) belongs to one account.
+
+  Decide which change you're making:
+
+  - **Auth only, same account.** A broker that authenticates with a single
+    `authorization { token: ... }` puts every client in the global account (`$G`). Listing
+    the certificate users in a top-level `authorization { users = [...] }`, as above, keeps
+    them in `$G`, so every existing bucket and stream stays visible. If the broker already
+    uses named `accounts`, add the users to the account harnx uses today instead.
+  - **Account move.** Putting the users in a new `accounts { HARNX { users = [...] } }` entry
+    moves them out of `$G`. The new account starts with empty JetStream: plans, attachments,
+    session records and logs, worker leases, the tool registry and review state stay
+    stranded in `$G`, where the moved clients can't see them. Sessions and plans appear lost,
+    users sign in again and review links stop working. Only do this deliberately, and copy
+    the streams you need into the new account first (for example with
+    `nats stream backup` and `nats stream restore`) or accept starting empty.
+
+  `verify_and_map` applies to the whole client listener, not to one user. Once it's on, every
+  client of that listener must present a certificate that maps to a user: workers,
+  `harnx-serve` and other frontends, every independently deployed tool server, and the `nats`
+  CLI you administer the broker with. The shared token stops working, since nats-server
+  doesn't accept a token alongside a `users` list. Moving from token auth to this is therefore
+  a change to both sides at once: the broker config above, and every client's environment
+  (`HARNX_NATS_TLS_CERT`/`HARNX_NATS_TLS_KEY` in, `HARNX_NATS_TOKEN` out, or `tls_cert`/`tls_key`
+  in `nats_servers/<cluster>.yaml`). Issue every certificate first, then switch the broker and
+  the clients together in a planned window; clients still on the token can't connect once
+  the broker reloads.
+- **Single principal:** a broker that authenticates every client with one token
+  (`HARNX_NATS_TOKEN`) can't tell harnx-review apart from workers, so the ACL below can't be
+  applied to it alone. That's fine for a trusted single-team broker or the loopback smoke
+  recipes, and it's what the token examples in this guide show; just don't expect the
+  permission list to contain a compromised replica there.
 
 ### CLI flags and environment variables
 
@@ -169,12 +288,14 @@ auth config.
 
 ## Two-replica deployment behind private ingress
 
-Run an independent JetStream-enabled NATS server (or a 3-node cluster matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--attachment-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica a cache root on its own local volume:
+Point both replicas at the harnx NATS account your workers use (a 3-node JetStream cluster here, matching `HARNX_NATS_REPLICAS=3`; see [NATS setup](../nats/setup.md)), start two `harnx-review` replicas with identical `--public-base`, `--attachment-base`, `--auth-config`, `--review-retention-seconds`, and shared `keyring_file`, and give each replica a cache root on its own local volume:
 
-Each replica needs its NATS settings in its environment (here a token-protected 3-node cluster):
+Each replica needs its NATS settings in its environment. This example uses a token-protected 3-node cluster with a private CA, which is a single-principal broker: the [permissions](#nats-permissions) can't be applied to harnx-review alone there. To run it as its own restricted user, replace `HARNX_NATS_TOKEN` with a client certificate as in [Identifying the harnx-review user](#identifying-the-harnx-review-user).
 
 ```sh
 export HARNX_NATS_URL=nats://nats.internal:4222
+export HARNX_NATS_TLS=true
+export HARNX_NATS_TLS_CA=/run/secrets/harnx-review/nats-ca.pem
 export HARNX_NATS_TOKEN="$(cat /run/secrets/harnx-review/nats-token)"
 export HARNX_NATS_REPLICAS=3
 ```
@@ -186,6 +307,7 @@ harnx-review \
   --public-base https://reviews.internal/review/ \
   --attachment-addr 127.0.0.1:8186 \
   --attachment-base https://review-attachments.internal/files/ \
+  --session-cluster east \
   --cache-root /var/lib/harnx-review/cache-a \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
@@ -199,6 +321,7 @@ harnx-review \
   --public-base https://reviews.internal/review/ \
   --attachment-addr 127.0.0.1:8187 \
   --attachment-base https://review-attachments.internal/files/ \
+  --session-cluster east \
   --cache-root /var/lib/harnx-review/cache-b \
   --web-assets /usr/local/share/harnx/review-web-assets \
   --github-app-id 123 \
@@ -206,23 +329,14 @@ harnx-review \
   --auth-config /run/secrets/harnx-review/auth.json
 ```
 
-Upgrading from a release that served agents over HTTP (machine bearer keys) or ran
-separate hosted and local binaries' tool servers: upgrade Pantheon and harnx-review together:
-Pantheon's `packages/pantheon/tool_servers/reviews.yaml` no longer passes
-`--local-mode --addr 127.0.0.1:0`, and the new binary rejects both (`--addr` needs
-`--auth-config`). For the same reason unset `HARNX_REVIEW_ADDR` wherever a tool server
-launches harnx-review in local mode. Give the hosted NATS user the tool subject grants in
-[Agent tools](#agent-tools-reviews-toolset) (exact `tools.<identity>.>` subjects, never a
-`tools.>` wildcard). The default cache root moved to one shared
-`<user cache dir>/harnx-review/`; the first start after the upgrade clones each repository
-again, and old per-process `harnx-review/instances/` trees can be deleted once the old
-processes are gone.
-
-Upgrading from a release that read NATS settings from `auth.json`: a new binary rejects the old file (the `nats_*` keys) and an old binary rejects a file without them, so replicas on different versions can't share one `auth.json`. Give each version its own copy while you roll, and remove the `nats_*` keys once every replica runs the new binary. The same applies to `machines`: the release that removed the machine HTTP API rejects it, so drop the key (and the bearer keys it hashed) when you upgrade.
-
 Place both replicas behind a private reverse proxy that terminates TLS, enforces client mTLS (or an authenticated edge proxy), preserves the `/review/` prefix, forwards `Host` and `X-Forwarded-Proto`, and disables SSE buffering:
 
 ```nginx
+# In the http block: an access log format without the query string, which carries plan
+# review tokens.
+log_format harnx_review_noquery '$remote_addr [$time_local] "$request_method $uri" '
+                                '$status $body_bytes_sent $request_time';
+
 upstream harnx_review_replicas {
     server 127.0.0.1:8086;
     server 127.0.0.1:8087;
@@ -236,6 +350,12 @@ server {
     ssl_certificate_key /etc/nginx/tls/server.key;
     ssl_client_certificate /etc/nginx/tls/client-ca.crt;
     ssl_verify_client on;
+
+    # Plan review links carry their token in the query string, and sign-in carries return_to
+    # and the OAuth code there too; log the path only. The format also leaves out the Referer.
+    # nginx's error log quotes the full request line (query string included) whatever the
+    # access log does, so restrict and redact the error log as well.
+    access_log /var/log/nginx/harnx-review.access.log harnx_review_noquery;
 
     # Preserve the /review/ subpath matching --public-base https://reviews.internal/review/
     location /review/ {
@@ -267,6 +387,11 @@ server {
     ssl_client_certificate /etc/nginx/tls/client-ca.crt;
     ssl_verify_client on;
 
+    # Every attachment URL's path holds a credential for the plan's attachments, so don't
+    # log requests here, not even $uri. nginx's error log still quotes the request line and
+    # Referer of failed upstream requests, so restrict who can read it.
+    access_log off;
+
     location /files/ {
         proxy_pass http://harnx_review_attachments;
         proxy_http_version 1.1;
@@ -293,6 +418,533 @@ then a leaked URL is still useless outside your network. Health-check each repli
 listener's `/review/healthz` doesn't cover it.
 
 Agents reach review state through the `reviews` toolset over NATS, not through this proxy, so they never need browser cookies or OAuth redirects. Keep `127.0.0.1:8086`, `127.0.0.1:8087`, `127.0.0.1:8186` and `127.0.0.1:8187` unreachable except through the proxy.
+
+nginx writes the request line, upstream URI and Referer to its error log for failed or slow
+upstream requests, independent of `access_log`. On both hosts that line can hold a plan review
+token, a sign-in `return_to` or an attachment credential. Every copy that still holds those
+values unredacted needs readers restricted to the people who may hold the secrets themselves
+and a short retention: the error log file, container stdout and stderr, pod logs, node and
+kubelet log files, and collector buffers. Redact query strings and `/files/` paths before
+logs reach any broader sink; redaction there doesn't make the unredacted copies upstream of it
+safe.
+
+After the proxy is up, check it from a browser on the private network: open a plan review link
+from `reviews_link_plan` and make sure an attachment on the page loads through the attachment
+host. Then confirm the attachment host serves nothing else: on it, both
+`/review/api/auth/session` and `/api/auth/session` must return 404.
+
+Check the logs in staging before production, with synthetic canary values you can search
+for. None of these URLs need to name a real plan or credential:
+
+1. Request each route with a canary, each with a
+   `Referer: https://review.example.com/review/?token=CANARYREF` header:
+   - review link: `https://review.example.com/review/plans/CANARYPLAN?token=CANARYTOKEN`
+   - sign-in: `https://review.example.com/review/auth/login?return_to=/review/plans/CANARYRETURN`
+     (a path under the public base, so `return_to` passes validation and the request
+     reaches the sign-in redirect)
+   - callback: `https://review.example.com/review/auth/callback?code=CANARYCODE&state=CANARYSTATE`
+   - attachment, canary in the credential segment:
+     `https://review-attachments.example.net/files/plans/CANARYPLAN/CANARYCRED/media/a/s/0`
+2. Force an upstream error for each route on each upstream, the review listener and the
+   attachment listener, so nginx writes the error log: point that upstream at a closed port,
+   or block the replica port with a firewall rule, and repeat the requests for it. Confirm
+   the error happened: the client gets nginx's 502 or 504, and nginx's error log has an
+   `upstream` line for that request. Stopping every replica isn't enough with ingress-nginx,
+   which answers 503 itself without proxying when a Service has no endpoints.
+3. Search each sink from the list above separately for `CANARY`, and confirm each one
+   received the forced-error lines (a sink that got nothing proves nothing). No canary
+   should appear anywhere you haven't accepted it, with the restricted readers and retention
+   described above.
+
+## NATS permissions
+
+harnx-review needs its own NATS user on the shared account, not the workers' or the frontends'
+credentials; [Identifying the harnx-review user](#identifying-the-harnx-review-user) shows how
+the broker tells that user apart. This is the publish and subscribe set it needs for scope
+`shared`, as a `nats-server` permissions map assigned to a variable; the user entry in that
+section refers to it as `$HARNX_REVIEW_PERMISSIONS`. The test config
+`crates/harnx-review/tests/it/data/nats-permissions.conf` holds the same map inside a complete,
+working `authorization` block. `____reviews` is its tool server identity
+when `HARNX_SERVER_PACKAGE` and `HARNX_SERVER_CONFIG` are unset, as in a hosted deployment; when
+Pantheon starts it the identity is `pantheon__reviews__reviews`. The identity is the part after
+`<scope>.` in the server's `harnx_tool_registry` key (`<scope>.<identity>`), and the same token
+follows `harnx.v1.<scope>.tools.` in its request subject.
+
+The list covers sessions held by cluster workers. The `session_scope.__local__...` entry wakes
+sessions held by a local `harnx` process; leave it out if only cluster workers use the
+deployment.
+
+```text
+HARNX_REVIEW_PERMISSIONS = {
+  publish: {
+    allow: [
+      "$JS.API.INFO",
+      "$JS.API.STREAM.CREATE.*",
+
+      # Best effort: config updates to its own buckets during upgrades.
+      "$JS.API.STREAM.UPDATE.KV_harnx_review_documents",
+      "$JS.API.STREAM.UPDATE.KV_harnx_review_viewed",
+      "$JS.API.STREAM.UPDATE.KV_harnx_review_registrations",
+      "$JS.API.STREAM.UPDATE.KV_harnx_review_oauth_flows",
+      "$JS.API.STREAM.UPDATE.KV_harnx_review_browser_sessions",
+      "$JS.API.STREAM.UPDATE.KV_harnx_tool_registry",
+      "$JS.API.STREAM.UPDATE.KV_harnx_tool_invocations",
+
+      "$JS.API.STREAM.INFO.*",
+      "$JS.API.STREAM.MSG.GET.*",
+      "$JS.API.DIRECT.GET.>",
+      "$JS.API.CONSUMER.*.*",
+
+      # Best effort: filtered consumers, acks and flow control.
+      "$JS.API.CONSUMER.*.*.>",
+      "$JS.ACK.>",
+      "$JS.FC.>",
+
+      "$KV.harnx_review_documents.>",
+
+      # Best effort: commit reviews' viewed-file state.
+      "$KV.harnx_review_viewed.>",
+
+      "$KV.harnx_review_registrations.>",
+      "$KV.harnx_review_oauth_flows.>",
+      "$KV.harnx_review_browser_sessions.>",
+      "$KV.harnx_tool_registry.>",
+      "$KV.harnx_tool_invocations.>",
+      "$KV.harnx_sessions.>",
+      "slog.>",
+      "cluster.*.sessions.notify",
+
+      # Best effort: local sessions, legacy log subjects, cache invalidation.
+      "session_scope.__local__.workers.*.sessions.notify",
+      "sessions.*.log",
+      "harnx.session.*.metadata.invalidated",
+      "harnx.session.*.read.invalidated",
+
+      "_INBOX.>",
+
+      # Best effort: tool progress.
+      "harnx.v1.shared.tools.control"
+    ]
+  }
+  subscribe: {
+    allow: [
+      "_INBOX.>",
+      "harnx.v1.shared.tools.____reviews.>",
+
+      # Best effort: cancels.
+      "harnx.v1.shared.tools.control"
+    ]
+  }
+}
+```
+
+What each group is for, and what it lets the user do beyond that. Several wildcards can't be
+narrowed to named streams because session log streams are named at runtime, so read this as
+the authority you hand the user, not only what harnx-review uses:
+
+- **Its own buckets.** harnx-review creates and writes `harnx_review_documents`,
+  `harnx_review_viewed`, `harnx_review_registrations`, `harnx_review_oauth_flows`,
+  `harnx_review_browser_sessions`, `harnx_tool_registry` and `harnx_tool_invocations` (the tool
+  call journal). Leave room for them in the account's JetStream storage (see
+  [Quotas](#quotas-ttls-caches-and-sse-limits)). `harnx_tool_registry` and
+  `harnx_tool_invocations` are shared with every tool server in the account, so the user can
+  rewrite or delete other servers' registrations and call records, not only its own.
+- **Stream creation (`$JS.API.STREAM.CREATE.*`).** Submit delivery makes sure `harnx_sessions`
+  and the day's session log stream exist before appending. The wildcard lets the user create
+  any stream in the account, which uses account storage. Creating a stream that already exists
+  with the same config changes nothing, but nothing stops a new stream under another name.
+- **Stream info, message gets, direct gets and consumers.** These read KV entries, watches, key
+  listings, the `harnx_plans` bucket, the `harnx_attachments` object store, worker leases
+  (`harnx_leases`), session records and session logs. They aren't limited to those streams:
+  the user can read every stream in the account, including every session's transcript, and
+  `$JS.API.CONSUMER.*.*.>` also matches consumer deletion (`CONSUMER.DELETE.<stream>.<name>`) on
+  any stream. harnx-review only reads plans and attachments, and the list grants no direct
+  writes to `$KV.harnx_plans` or `$O.harnx_attachments`. That isn't an integrity boundary:
+  `$JS.API.STREAM.CREATE.*` is account-wide server-side authority. The user could, for
+  example, create a stream that sources `KV_harnx_plans` or `OBJ_harnx_attachments` (copying
+  their content), or a stream whose RePublish setting publishes into `$KV.harnx_plans.>` or
+  `$O.harnx_attachments.>`, where the server writes on its behalf.
+- **Submit delivery.** Delivery prompts a session the way a harnx frontend does: it writes the
+  admission and activity records in `harnx_sessions`, appends to the session log (`slog.>`),
+  and wakes the worker (`cluster.<name>.sessions.notify`, or the local worker's subject). These
+  grants cover every session in the account: the user can write any session's records, append
+  to any session's log and wake any cluster's workers.
+- **Inboxes (`_INBOX.>`).** Tool replies and JetStream API replies use the client's inbox.
+  async-nats picks inbox names under `_INBOX.`, so the grant is account-wide: the user can
+  publish to, and subscribe to, any client's reply inbox that uses the default prefix.
+- **Tool requests.** Subscribe only on this server's own subject. Don't grant
+  `harnx.v1.<scope>.tools.>`: that would let harnx-review answer requests meant for other tool
+  servers in the scope.
+
+Entries in a group under a best-effort comment (up to the next blank line) aren't on the
+path the permission test drives, but are needed: bucket config updates during upgrades,
+filtered consumers, acks and flow control (large reads stall without `$JS.FC.>`), commit
+reviews' viewed state, waking local sessions, legacy session log subjects and cache
+invalidation notices, and tool progress and cancels. The other entries are each required by
+`local_mode::permissions::harnx_review_works_with_the_documented_nats_permissions`, which runs
+OAuth-mode harnx-review as a user restricted to
+[`crates/harnx-review/tests/it/data/nats-permissions.conf`](../../crates/harnx-review/tests/it/data/nats-permissions.conf)
+and drives tool registration, worker discovery, `reviews_link_plan`, an attachment read and
+Submit delivery. `local_mode::permissions::documented_permissions_match_the_test_config` fails
+when this list and that file disagree.
+
+Publishing a tool request is what makes a link, reply or resolve happen, so only trusted
+harnx workers should be able to publish on the reviews tool subjects: the service takes the
+calling session named in the request on trust. Only harnx-review should be able to write
+`harnx_review_registrations`: a row there decides which session gets each submitted review.
+
+The trust boundary is the NATS credentials: anything holding harnx-review's can read and
+prompt any session in the account, so give it the same trust as a frontend. In OAuth mode the
+tools act with the service's own GitHub reach. Browser authorization doesn't apply to calls
+arriving over NATS, so any session that can call the tools can link, reply to and resolve
+reviews on every repository the service can read.
+
+## Workers that use the hosted toolset
+
+Workers find tool servers through the `harnx_tool_registry` bucket, within one scope. To give
+their agents the hosted `reviews` tools:
+
+- Start the workers without `--manage-servers`, with the same `HARNX_SERVER_SCOPE` as
+  harnx-review (`shared` unless you set it), and `HARNX_NATS_*` pointing at the same broker
+  and account, with the same TLS settings. Workers keep their own NATS user; they don't share
+  harnx-review's. A worker without `--manage-servers` refuses to start without
+  `HARNX_SERVER_SCOPE`. Its tool discovery connection reads only `HARNX_NATS_*`, not
+  `--cluster`'s `nats_servers/<cluster>.yaml`; see
+  [Independently deployed tool servers](../nats/workers.md#independently-deployed-tool-servers).
+- Put the workers' tool discovery connection and their session plane
+  (`nats_servers/<cluster>.yaml`) in the same NATS account as harnx-review. Otherwise the
+  worker finds the toolset, but harnx-review can't see the sessions it links.
+- Set harnx-review's `--session-cluster` to the workers' `--cluster` name, so submitted
+  reviews wake them. One deployment wakes one cluster; see
+  [NATS connection](#nats-connection-harnx_nats_).
+
+A worker started with `--manage-servers` (as `harnx` and `harnx-serve` start theirs) addresses
+servers under its own private scope, so it never sees the hosted toolset. It launches
+Pantheon's per-worker `reviews` server in local mode instead. Disabling that entry with a
+package patch (`~/.config/harnx/packages/pantheon.patch.yaml`, see
+[Local patch files](../packages.md#local-patch-files)) only stops the local instance; it
+doesn't connect the worker to the hosted one:
+
+```yaml
+tool_servers:
+  - 'if .name == "reviews" then .enabled = false end'
+```
+
+## Kubernetes deployment
+
+This example runs two OAuth-mode replicas, each pod with the review listener on 8086 and the
+attachment listener on 8087, behind ingress-nginx. The image (`docker/harnx.Dockerfile`)
+already contains the UI assets and sets `HARNX_REVIEW_WEB_ASSETS`, so no `--web-assets` flag is
+needed. Secrets hold the NATS CA and harnx-review's own NATS client certificate (mapped to its
+restricted user, see [Identifying the harnx-review user](#identifying-the-harnx-review-user)),
+the auth config, keyring and OAuth client secret, and the GitHub App key. Use a release that
+includes this guide's shared-NATS `harnx-review` (the first release after 0.37.2):
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harnx-review
+  labels:
+    app: harnx-review
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: harnx-review
+  template:
+    metadata:
+      labels:
+        app: harnx-review
+    spec:
+      containers:
+        - name: harnx-review
+          image: ghcr.io/dobesv/harnx:<version>
+          command:
+            - harnx-review
+            - --auth-config
+            - /run/secrets/harnx-review/auth.json
+            - --addr
+            - 0.0.0.0:8086
+            - --public-base
+            - https://reviews.example.com/review/
+            - --attachment-addr
+            - 0.0.0.0:8087
+            - --attachment-base
+            - https://review-attachments.example.net/files/
+            - --session-cluster
+            - prod
+            - --cache-root
+            - /var/cache/harnx-review
+            - --github-app-id
+            - "123"
+            - --github-private-key-file
+            - /run/secrets/harnx-review/app-key.pem
+          env:
+            - name: HARNX_SERVER_SCOPE
+              value: shared
+            - name: HARNX_NATS_URL
+              value: nats://nats.harnx.svc.cluster.local:4222
+            - name: HARNX_NATS_TLS
+              value: "true"
+            - name: HARNX_NATS_TLS_CA
+              value: /run/secrets/harnx-nats/ca.crt
+            - name: HARNX_NATS_TLS_CERT
+              value: /run/secrets/harnx-nats/tls.crt
+            - name: HARNX_NATS_TLS_KEY
+              value: /run/secrets/harnx-nats/tls.key
+            - name: HARNX_NATS_REPLICAS
+              value: "3"
+          ports:
+            - containerPort: 8086
+              name: review
+            - containerPort: 8087
+              name: attachments
+          readinessProbe:
+            httpGet:
+              path: /review/healthz
+              port: review
+          # The probe path is the --public-base path plus `healthz`. The review listener
+          # always exists, so a disabled attachment listener doesn't restart the pod. healthz
+          # does count toward the review listener's 32-request cap and answers 503 while it's
+          # full. With these settings the probe tolerates five failures in a row and restarts
+          # the pod on the sixth, about 50 seconds after the first.
+          livenessProbe:
+            httpGet:
+              path: /review/healthz
+              port: review
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: review-secrets
+              mountPath: /run/secrets/harnx-review
+              readOnly: true
+            - name: nats-ca
+              mountPath: /run/secrets/harnx-nats
+              readOnly: true
+            - name: cache
+              mountPath: /var/cache/harnx-review
+      volumes:
+        # auth.json, keyring.json, oauth-client-secret and app-key.pem. auth.json's
+        # keyring_file and client_secret_file point into this mount.
+        - name: review-secrets
+          secret:
+            secretName: harnx-review
+            defaultMode: 0400
+        # ca.crt, plus tls.crt and tls.key: harnx-review's NATS client certificate. `items`
+        # mounts only these keys, so a `token` key left over from token auth isn't mounted;
+        # drop it if the Secret is fresh and holds nothing else.
+        - name: nats-ca
+          secret:
+            secretName: harnx-review-nats
+            defaultMode: 0400
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: cache
+          emptyDir:
+            sizeLimit: 12Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harnx-review
+spec:
+  selector:
+    app: harnx-review
+  ports:
+    - name: review
+      port: 8086
+      targetPort: review
+    - name: attachments
+      port: 8087
+      targetPort: attachments
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: harnx-review
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  ingressClassName: nginx-internal
+  tls:
+    - hosts: [reviews.example.com]
+      secretName: reviews-example-com-tls
+  rules:
+    - host: reviews.example.com
+      http:
+        paths:
+          - path: /review/
+            pathType: Prefix
+            backend:
+              service:
+                name: harnx-review
+                port:
+                  name: review
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: harnx-review-attachments
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "on"
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
+spec:
+  ingressClassName: nginx-internal
+  tls:
+    - hosts: [review-attachments.example.net]
+      secretName: review-attachments-example-net-tls
+  rules:
+    - host: review-attachments.example.net
+      http:
+        paths:
+          - path: /files/
+            pathType: Prefix
+            backend:
+              service:
+                name: harnx-review
+                port:
+                  name: attachments
+---
+# The access log format is set on the controller, not per Ingress: ingress-nginx disables
+# snippet annotations by default. Merge this key into the existing ConfigMap of the internal
+# controller that serves these hosts (or its Helm `controller.config` values) rather than
+# applying this manifest on its own, which can drop keys the ConfigMap already has (and Helm
+# may overwrite it on the next upgrade). The format applies to every Ingress on
+# that controller, so use a dedicated internal controller or accept it for the others.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-internal-controller
+  namespace: ingress-nginx
+data:
+  log-format-upstream: >-
+    $remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent
+    $request_time $upstream_addr $upstream_status
+```
+
+Points the manifests depend on:
+
+- **Private ingress only.** Use an internal ingress class or load balancer, and add your edge
+  authentication (client mTLS or an authenticating proxy). Keep the pod ports unreachable
+  except through it, for example with a NetworkPolicy that admits only the ingress
+  controller's pods to 8086 and 8087.
+- **Prefixes and paths pass through unchanged.** Don't add `rewrite-target` or anything that
+  strips `/review/` or `/files/`, and don't let the attachment ingress decode or normalize
+  paths: attachment URLs carry percent-encoded plan URLs, and a rewritten path no longer
+  matches its credential.
+- **Each host reaches one port.** The review host routes only to the `review` port and the
+  attachment host only to `attachments`. The attachment host never runs GitHub sign-in; the
+  URL's credential authorizes the read.
+- **Separate attachment domain.** `--attachment-base` must name a host other than
+  `--public-base`'s. Use a separate registrable domain (`example.net` here, next to
+  `example.com`): a sibling subdomain of the review host can set cookies on the shared parent
+  domain, which could shadow the review cookie. Leave `--attachment-base` and
+  `--attachment-addr` out to disable attachments; the pod then starts with a warning and plans
+  list attachments without serving them.
+- **Logs.** The review host's access logs see plan review tokens, sign-in `return_to` and
+  OAuth codes in query strings, and the attachment host's see attachment credentials in paths.
+  The controller's `log-format-upstream` logs `$uri` instead of `$request` and leaves out
+  `$http_referer`, and the attachment Ingress turns access logs off. The default ingress-nginx
+  format logs both `$request` and `$http_referer`, so check the ConfigMap is applied before
+  sending traffic. The controller's error log still quotes request lines and Referers of failed
+  upstream requests on both hosts: restrict readers and keep retention short for every
+  unredacted copy (pod and node logs included), redact before broader sinks, and run the
+  staging check from
+  [Two-replica deployment](#two-replica-deployment-behind-private-ingress) against the
+  ingress. Anyone holding an attachment URL can fetch every attachment of that plan without
+  signing in until the review generation expires.
+- **Shutdown.** On `SIGTERM` one stop signal starts two drains at once: the listeners stop
+  accepting and wait for in-flight HTTP requests, and the tool server stops taking calls and
+  waits for in-flight ones. The tool drain gives up after 10 seconds whatever the grace period
+  is, and a `reviews_link` call can spend up to 40 seconds pinning a GitHub ref, so a slow
+  link call during a redeploy can fail and the agent has to retry it.
+  `terminationGracePeriodSeconds` (30 seconds by default) only bounds when Kubernetes kills
+  the pod; raising it gives slow HTTP requests more time but doesn't extend the tool drain.
+- **Secret ownership.** `defaultMode: 0400` makes the mounted files readable only by their
+  owner, root unless you set `fsGroup`. The image runs harnx-review as root; if you run it as
+  another user, set `securityContext.fsGroup` and `defaultMode: 0440`, or the process can't read
+  its keys.
+- **Cache.** `--cache-root` points at an `emptyDir` inside the pod; size it above
+  `--max-cache-bytes` (10 GiB by default). A rescheduled pod clones repositories again.
+- **Same settings on every replica.** All replicas share `auth.json`, the keyring,
+  `--public-base`, `--attachment-base`, `--review-retention-seconds` and `HARNX_NATS_REPLICAS`.
+
+## Upgrading
+
+### Moving from a separate review NATS
+
+Earlier releases ran harnx-review on its own NATS server or account. Nothing is copied from
+the old broker. harnx-review opens the `harnx_review_*` buckets it finds on the shared account
+and creates the missing ones, so on an account that never ran it, review, OAuth and session
+link state start empty: users sign in again, existing review links stop working, and agents
+relink with `reviews_link` or `reviews_link_plan`. If the shared account already has those
+buckets (from a trial run, say), their entries are used as they are. Buckets written by
+releases before the pushed/local source split may contain legacy committed-review rows
+(`r.<id>.<commit-digest>`), which the service doesn't read or migrate; reviewers must reopen
+the comparison and resubmit. Stop old replicas before enabling agent traffic; see [Upgrade
+from mixed-source committed keys](../../crates/harnx-review/docs/state-api.md#upgrade-from-mixed-source-committed-keys).
+Before you switch, give harnx-review its own user on the shared account with the
+[permissions](#nats-permissions) above, and move any workers that should use it to the
+[same scope](#workers-that-use-the-hosted-toolset).
+
+The switch deletes nothing. Review documents, OAuth flows and browser sessions stay on the old
+account until their TTLs expire or you delete the buckets, and the new account keeps its own
+copies the same way. Delete the old account's `harnx_review_*` buckets once you won't roll
+back, if that data shouldn't linger. Deleting them isn't erasure: submitted feedback was also
+delivered into session transcripts, which stay in the session log streams.
+
+To roll back, redeploy the previous image with its previous configuration: the old
+`auth.json` with its NATS keys and a fresh, private `--cache-root` (see
+[Rolling back to an older binary](#rolling-back-to-an-older-binary)). The old deployment picks
+up whatever state survived on the old account: sessions and reviews that haven't expired come
+back, and anything created on the shared account in the meantime isn't there. Review URLs
+issued by the new deployment may not work on the old one; agents reissue them with
+`reviews_link_plan`. An old local-mode binary on the same broker doesn't check plan review
+tokens, so don't run one against the shared account.
+
+### Release notes for operators
+
+- **Non-Unicode `HARNX_NATS_*` values fail startup.** A `HARNX_NATS_*` variable whose value
+  isn't valid Unicode used to be treated as unset. It now stops startup with an error that
+  names the variable.
+- **Colons in base paths are refused.** `--public-base` and `--attachment-base` whose path
+  contains `:` (for example `https://host/:x/`) now fail startup with a configuration error;
+  they used to crash while building routes.
+- **Agents over NATS only.** Upgrading from a release that served agents over HTTP (machine
+  bearer keys) or ran separate hosted and local tool servers: upgrade Pantheon and
+  harnx-review together. Pantheon's `packages/pantheon/tool_servers/reviews.yaml` no longer
+  passes the old local-mode flags, and the new binary rejects them (`--addr` needs
+  `--auth-config`). Unset `HARNX_REVIEW_ADDR` wherever a tool server launches harnx-review in
+  local mode. The `machines` key in `auth.json` now fails startup; drop it and the bearer keys
+  it hashed.
+- **NATS settings left `auth.json`.** A new binary rejects an `auth.json` that still has the
+  removed `nats_*` keys, and an old binary rejects one without them, so replicas on different
+  versions can't share one file. Give each version its own copy while you roll, and remove the
+  `nats_*` keys once every replica runs the new binary.
+- **One shared cache root.** The default cache root moved to `<user cache dir>/harnx-review/`.
+  The first start after the upgrade clones each repository again, and old per-process
+  `harnx-review/instances/` trees can be deleted once the old processes are gone.
+
+### Rolling back to an older binary
+
+Do not point an older `harnx-review` binary at a cache root that a newer version wrote or touched:
+
+- **Incompatible binding format:** Newer `harnx-review-binding.json` files include `inventory_generation` and `publishing` fields. Older binaries parse bindings with `deny_unknown_fields` and reject those directories.
+- **Unchecked startup sweep vs. supervised writers:** Older binaries' startup sweep removes `.clone-*` directories unconditionally without honoring `.locks/` write or maintenance leases retained by orphaned Unix `harnx-review` writer supervisors.
+
+To roll back safely (in hosted deployments or local mode):
+
+1. Stop all new-version `harnx-review` processes and **drain all writers**—wait for every `git` child and, on Unix, every supervisor child to finish or exit cleanly before downgrading. Windows uses kill-on-drop and a Windows Job Object, not a Unix supervisor with inherited locks.
+2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
+3. Expect cold clones on the fresh root. Old pinned commits whose objects are no longer reachable from GitHub refs (after force-pushes or Git garbage collection) may be unrecoverable (`410 snapshot_unavailable`) on the cold root, though saved NATS annotations remain readable.
 
 ## Source modes and unpublished local checkouts
 
@@ -363,19 +1015,6 @@ only affects entries created after it is set.
 
 All replicas must share the same `HARNX_NATS_REPLICAS` and `--review-retention-seconds`; incompatible JetStream bucket settings fail startup fast. Reads and SSE heartbeats do not extend review retention. Corrupt or unbound numeric cache directories count toward Git cache quotas and require stopping that replica and removing the directory manually.
 
-### Rolling back to an older binary
-
-Do not point an older `harnx-review` binary at a cache root that a newer version wrote or touched:
-
-- **Incompatible binding format:** Newer `harnx-review-binding.json` files include `inventory_generation` and `publishing` fields. Older binaries parse bindings with `deny_unknown_fields` and reject those directories.
-- **Unchecked startup sweep vs. supervised writers:** Older binaries' startup sweep removes `.clone-*` directories unconditionally without honoring `.locks/` write or maintenance leases retained by orphaned Unix `harnx-review` writer supervisors.
-
-To roll back safely (in hosted deployments or local mode):
-
-1. Stop all new-version `harnx-review` processes and **drain all writers**—wait for every `git` child and, on Unix, every supervisor child to finish or exit cleanly before downgrading. Windows uses kill-on-drop and a Windows Job Object, not a Unix supervisor with inherited locks.
-2. Start the older binary with a **separate, fresh, private cache root** (a new `--cache-root`, inside a directory only the service user can access on multi-user hosts). Don't reuse the newer version's root or edit `harnx-review-binding.json` files.
-3. Expect cold clones on the fresh root. Old pinned commits whose objects are no longer reachable from GitHub refs (after force-pushes or Git garbage collection) may be unrecoverable (`410 snapshot_unavailable`) on the cold root, though saved NATS annotations remain readable.
-
 ## Local mode (single-user tool server)
 
 Local mode is for running harnx-review on a developer machine, typically as a harnx
@@ -384,6 +1023,7 @@ tool server, rather than as a hosted deployment. It's what you get without
 
 ```sh
 HARNX_NATS_URL=nats://nats.internal:4222 \
+HARNX_NATS_TLS=true \
 HARNX_NATS_TOKEN=... \
 HARNX_REVIEW_GITHUB_TOKEN_FILE=$HOME/.config/harnx/github-token \
 harnx-review
@@ -396,9 +1036,10 @@ harnx-review
 - **Token rotation.** The token file is read once. Replacing the token needs a restart
   (hosted mode rereads PAT files instead). If the file is missing at startup the service
   still listens and answers `503 github_token_unavailable`.
-- **NATS.** Connection settings come from `HARNX_NATS_URL`, `HARNX_NATS_TOKEN` and
-  `HARNX_NATS_TLS*`. Reviews use the same buckets as hosted replicas, so annotations are
-  shared with them and with other local instances.
+- **NATS.** Connection settings come from the same [`HARNX_NATS_*`](#nats-connection-harnx_nats_)
+  variables as OAuth mode; a worker that launches it passes its own. Reviews use the same
+  buckets as hosted replicas, so annotations are shared with them and with other local
+  instances.
 - **Single user only.** Anything that can reach the port acts as the PAT's owner: other
   local processes, other users on a shared host, containers sharing the network
   namespace, and anyone reaching it through SSH or IDE port forwarding. Run it only on a
@@ -452,7 +1093,7 @@ harnx-review
 
 ## Agent tools (`reviews` toolset)
 
-harnx-review can register a `reviews` toolset in the harnx tool registry, so agents call
+harnx-review registers a `reviews` toolset in the harnx tool registry, so agents call
 `reviews_link`, `reviews_link_plan`, `reviews_reply`, `reviews_resolve` and
 `reviews_feedback` like any other tool
 server's tools. Both modes always serve it. Tools are
@@ -496,40 +1137,12 @@ entries expire after `--review-retention-seconds`). Each link records the sessio
 time, so a session deleted and created again under the same id doesn't inherit the old
 session's links.
 
-Beyond the review buckets, the NATS user needs:
+The NATS user's grants, and why each is needed, are in [NATS permissions](#nats-permissions).
 
-- the JetStream API to create, read and write the `harnx_review_registrations`,
-  `harnx_tool_registry` and `harnx_tool_invocations` (tool call journal) KV buckets, and
-  room in the account's JetStream storage for them;
-- read access to `harnx_leases`, and to the `harnx_sessions` session metadata bucket
-  (every `reviews` tool checks the
-  calling session's record; the tools never create that bucket);
-- subscribe on `harnx.v1.<scope>.tools.<identity>.>` (tool requests, in queue group
-  `<identity>`; `<identity>` is the token after `<scope>.` in the server's
-  `harnx_tool_registry` key) and on
-  `harnx.v1.<scope>.tools.control` (cancels), and publish on callers' reply inboxes and
-  the control subject (progress). Don't grant `harnx.v1.<scope>.tools.>`: that would let
-  harnx-review answer requests meant for other tool servers in the scope;
-- for submit delivery, what a harnx frontend needs to prompt a session: read session
-  metadata, write the admission records under `sessions/<storage key>/` in
-  `harnx_sessions` (including `sessions/<storage key>/activity`, which delivery creates
-  before appending when it is missing), read and append to session logs, and publish session
-  activations (including the JetStream API for the notify streams).
-
-Publishing a tool request is what makes a link, reply or resolve happen, so only trusted
-harnx workers should be able to publish on the reviews tool subjects: the service takes
-the calling session named in the request on trust. Only the review service
-should be able to write `harnx_review_registrations`: a row there decides which session
-gets each submitted review.
-
-The trust boundary is the NATS credentials: anything holding them can prompt any session,
-so give harnx-review the same trust as a frontend. In hosted mode the tools act with the
-review service's own GitHub reach. The browser authorization and the auth config's repo
-access rules don't apply to calls arriving over NATS, so any session that can call the
-tools can link, reply to and resolve reviews on every repository the service can read.
-
-To start it from a harnx worker, add Pantheon's `tool_servers/reviews.yaml` (or an
-equivalent entry) to the worker's tool servers. It sets `linger: never`: a worker only
+To start a per-worker instance in local mode, add Pantheon's `tool_servers/reviews.yaml` (or
+an equivalent entry) to the tool servers of a worker started with `--manage-servers`. To use
+one hosted deployment instead, see [Workers that use the hosted toolset](#workers-that-use-the-hosted-toolset).
+Pantheon's entry sets `linger: never`: a worker only
 counts running turns as users, and the default linger would stop the server between
 turns, taking open review pages with it. If the binary is missing, the worker logs the
 server as unavailable and turns carry on without the tools.
@@ -613,9 +1226,9 @@ Limits and requirements:
   harnx-review itself never logs either. Agent transcripts are sensitive too: the
   `reviews_link_plan` result holds the live link, so it's left out of opt-in trace capture,
   but an agent that repeats the link in chat puts it in the session log.
-- **NATS access.** The NATS user needs read access to the `harnx_plans` KV bucket, plus the
-  review buckets above, and read access to the `harnx_attachments` object store when plans
-  link attachments. harnx-review opens these buckets and never creates them. A missing
+- **NATS access.** The NATS user needs read access to the `harnx_plans` KV bucket and the
+  `harnx_attachments` object store, as listed in [NATS permissions](#nats-permissions).
+  harnx-review opens these buckets and never creates them. A missing
   `harnx_plans` makes plan routes and `reviews_link_plan` answer `plan_store_unavailable`;
   diff reviews keep working. `harnx_attachments` is opened only when a plan links at least
   one `cid:media:` attachment. If it's missing, or a lookup fails or takes over 5 seconds,

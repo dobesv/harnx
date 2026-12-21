@@ -270,6 +270,11 @@ pub(crate) mod served {
             }
         }
 
+        /// The tool server identity it registered under.
+        pub(crate) fn identity(&self) -> &str {
+            &self.identity
+        }
+
         /// Calls `tool` the way a worker does, as session `storage_key` of `pantheon/atlas`.
         pub(crate) async fn call(
             &self,

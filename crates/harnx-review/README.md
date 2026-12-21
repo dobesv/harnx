@@ -1,14 +1,15 @@
 # harnx-review
 
-Standalone GitHub comparison service. Resolves GitHub refs into pinned git objects,
-serves bounded file/diff responses from per-replica bare caches, and optionally reads
-explicitly configured local checkouts without changing their index.
+Harnx tool server for GitHub diff review and plan review. It registers the `reviews` toolset on
+the shared harnx NATS account and serves the review web UI. It resolves GitHub refs into pinned
+git objects, serves bounded file/diff responses from per-replica bare caches, and optionally
+reads explicitly configured local checkouts without changing their index.
 
 Browser OAuth, shared NATS annotations/readiness, viewed state and authenticated live
 invalidations are available with `--auth-config`. Agents read submitted feedback and
 reply through the `reviews` tools, not over HTTP. See [Deploying harnx-review](../../docs/deployment/review.md) for the
-standalone two-replica deployment guide, built `review-web` UI packaging, private
-ingress/mTLS setup, and isolated local startup verification. Without `--auth-config` the binary runs in
+deployment guide on shared NATS (permissions, worker setup, two replicas, Kubernetes), built
+`review-web` UI packaging, private ingress/mTLS setup, and isolated local startup verification. Without `--auth-config` the binary runs in
 [local mode](#local-mode): it listens on loopback only and every request that passes the
 local Host/Origin/CSRF guard acts as the owner of the configured GitHub token, so the
 trust boundary is the local machine. There is no anonymous-content switch in either mode.
@@ -16,7 +17,8 @@ Health, metrics, runtime configuration and static assets contain no repository d
 work without application login. A hosted listener must still sit behind the deployment's
 private ingress boundary; never expose it around that boundary.
 
-Agents use the `reviews` toolset (`reviews_link`, `reviews_reply`, `reviews_resolve`); a
+Agents use the `reviews` toolset (`reviews_link`, `reviews_link_plan`, `reviews_reply`,
+`reviews_resolve`, `reviews_feedback`); a
 submitted review arrives in the linked harnx session as a new message. See
 [Agent tools](../../docs/deployment/review.md#agent-tools-reviews-toolset).
 
@@ -218,7 +220,13 @@ over the gate's backend-side authorization so the service doesn't repeat it, and
 canonical repo id. `runtime::router(service, store, access, plans, bounds)` composes the
 complete routes; `runtime::Runtime::router()` is the same for a started runtime, and
 `Runtime::attachment_router()` returns the attachment listener's routes when attachments are
-served. `Runtime::servers()` pairs each router with its bound listener.
+served. `Runtime::servers()` pairs each router with its bound listener as an `HttpListener`.
+Every HTTP listener—the review listener, the attachment listener, and any future listener—must
+be passed through `tools::serve_with_http()` (which wraps each one in `http_unit()`): spawning
+a listener outside `serve_with_http()` bypasses sibling `CancellationToken` drop-guard
+cancellation on failure or panic and breaks shutdown ordering (listeners and
+`ReviewStore::events` SSE streams must drain before the `reviews` tool server cancels and
+deregisters from NATS).
 
 | Route | Request / response |
 | --- | --- |
@@ -391,7 +399,7 @@ repository supplied its objects. Stop the old replica and start the new one with
 cache root; never add the provenance field to an old sidecar. Reopening a pin on a cold
 replica still requires GitHub to have its objects. Upgrade all replicas and their web
 assets together; see [committed review key compatibility](docs/state-api.md#upgrade-from-mixed-source-committed-keys)
-for the separate NATS migration boundary.
+for the committed-key migration boundary.
 
 **Rolling back to an older binary:** Drain all writers (including Unix supervisor children)
 before downgrading and start the older binary on a separate, fresh, private cache root. Newer

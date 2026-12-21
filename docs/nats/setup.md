@@ -57,7 +57,7 @@ replicas: 3   # JetStream replica count for resources harnx creates; defaults to
 tls: true
 tls_cert: "/etc/harnx/client-cert.pem"
 tls_key: "/etc/harnx/client-key.pem"
-# Note: tls_ca + client cert is NOT supported; use trusted certs or drop tls_ca.
+tls_ca: "/etc/harnx/nats-ca.pem" # Optional: private CA for the broker; works with a client cert
 ```
 Restart `harnx-serve` after replacing the TLS files in place: serve keeps one NATS client per cluster and builds its TLS config once. A changed `url` or token takes effect at the next connect, but the old connection stays open until serve restarts.
 
