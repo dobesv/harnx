@@ -1,6 +1,9 @@
+use std::ops::Range;
 use std::sync::LazyLock;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
+};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -11,6 +14,7 @@ use ratatui::{
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color as SyntectColor, FontStyle, Theme};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
+use textwrap::{core::Word, WordSeparator, WordSplitter};
 use unicode_width::UnicodeWidthStr;
 
 /// Comes from <https://github.com/sharkdp/bat/raw/5e77ca37e89c873e4490b42ff556370dc5c6ba4f/assets/syntaxes.bin>
@@ -633,10 +637,158 @@ struct MarkdownRenderer<'a> {
     table_state: Option<TableState>,
     links: Vec<ExtractedLink>,
     current_link: Option<(String, String)>,
+    split_url: SplitUrl<'a>,
+}
+
+/// Follows a bare URL across the emphasis events pulldown-cmark splits it
+/// into. The parser applies emphasis before the renderer sees text, so
+/// `https://x.test/pkg/__init__.py` arrives as text `https://x.test/pkg/`,
+/// a strong `init` and text `.py`. The link is extracted from the first
+/// part right away. While the next events carry on the URL with no gap
+/// (an emphasis that opens right after it, text up to whitespace, a control
+/// character, `<` or `>`, the closing delimiter), the target grows to the
+/// URL as written. Anything else ends it, so `**https://x.test**'s` or a URL
+/// in a table cell keeps just the visible URL. So does trailing punctuation
+/// that `trimmed_url_len` drops: `https://x.test.**Next**` stops at `test`.
+struct SplitUrl<'a> {
+    source: &'a str,
+    pending: Option<PendingUrl>,
+}
+
+struct PendingUrl {
+    /// Index of the extracted link in `MarkdownRenderer::links`.
+    link: usize,
+    /// The URL as written so far: displayed text plus emphasis delimiters.
+    written: String,
+    /// Source offset the URL has been followed to.
+    source_end: usize,
+    /// Emphasis spans opened inside the URL and not yet closed.
+    depth: usize,
+    /// Length of `written` through the last closing delimiter of an
+    /// emphasis opened inside the URL. Trimming never cuts below it, so
+    /// `pkg/__init__` keeps its closing `__`.
+    closed_len: usize,
+}
+
+impl SplitUrl<'_> {
+    /// Starts following a URL whose text reaches the end of its event.
+    fn start(&mut self, link: usize, written: &str, source_end: usize) {
+        self.pending = Some(PendingUrl {
+            link,
+            written: written.to_string(),
+            source_end,
+            depth: 0,
+            closed_len: 0,
+        });
+    }
+
+    /// Continues the URL through emphasis start/end events; any other
+    /// non-text event ends it.
+    fn observe(&mut self, event: &Event<'_>, range: &Range<usize>, links: &mut [ExtractedLink]) {
+        let source = self.source;
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let continues = match event {
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                let opens = source
+                    .get(range.start..)
+                    .is_some_and(|rest| rest.starts_with(EMPHASIS_DELIMITERS));
+                let joined = opens && pending.append_delimiters(source, range.start);
+                pending.depth += usize::from(joined);
+                joined
+            }
+            Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough)
+                if pending.depth > 0 =>
+            {
+                let joined = pending.append_delimiters(source, range.end);
+                if joined {
+                    pending.depth -= 1;
+                    pending.closed_len = pending.written.len();
+                }
+                joined
+            }
+            _ => false,
+        };
+        if !continues {
+            self.finish(links);
+        }
+    }
+
+    /// Bytes at the start of `content` that continue the URL. Trailing
+    /// punctuation the URL drops is left out and ends it.
+    fn continue_text(
+        &mut self,
+        content: &str,
+        range: &Range<usize>,
+        links: &mut [ExtractedLink],
+    ) -> usize {
+        let source = self.source;
+        let Some(pending) = self.pending.as_mut() else {
+            return 0;
+        };
+        let run = url_run_len(content);
+        if run == 0 || !pending.append_delimiters(source, range.start) {
+            self.finish(links);
+            return 0;
+        }
+        let before = pending.written.len();
+        pending.written.push_str(&content[..run]);
+        let kept = pending.trimmed_len().saturating_sub(before);
+        pending.written.truncate(before + kept);
+        pending.source_end = range.end;
+        if kept < content.len() {
+            self.finish(links);
+        }
+        kept
+    }
+
+    /// Stops following the URL and stores the target it grew to.
+    fn finish(&mut self, links: &mut [ExtractedLink]) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let url = &pending.written[..pending.trimmed_len()];
+        // Only ever lengthen the target: the visible URL is a safe floor.
+        if let Some(link) = links
+            .get_mut(pending.link)
+            .filter(|link| url.len() > link.url.len())
+        {
+            link.url = url.to_string();
+            link.text = url.to_string();
+        }
+    }
+}
+
+const EMPHASIS_DELIMITERS: [char; 3] = ['*', '_', '~'];
+
+impl PendingUrl {
+    fn trimmed_len(&self) -> usize {
+        trimmed_url_len(&self.written).max(self.closed_len)
+    }
+
+    /// Appends the source between the URL's end and `to` if it holds only
+    /// emphasis delimiters, which the parser drops from the text. A
+    /// backslash there starts an escape whose character is in the next
+    /// text event, so it's allowed but not part of the URL.
+    fn append_delimiters(&mut self, source: &str, to: usize) -> bool {
+        let Some(gap) = source.get(self.source_end..to) else {
+            return false;
+        };
+        if !gap
+            .chars()
+            .all(|c| c == '\\' || EMPHASIS_DELIMITERS.contains(&c))
+        {
+            return false;
+        }
+        self.written.extend(gap.chars().filter(|&c| c != '\\'));
+        self.source_end = to;
+        true
+    }
 }
 
 impl<'a> MarkdownRenderer<'a> {
-    fn new(base_style: Style, width: u16, theme: Option<&'a Theme>) -> Self {
+    fn new(base_style: Style, width: u16, theme: Option<&'a Theme>, source: &'a str) -> Self {
         Self {
             emitter: BlockEmitter::new(base_style, width),
             theme,
@@ -649,6 +801,10 @@ impl<'a> MarkdownRenderer<'a> {
             table_state: None,
             links: Vec::new(),
             current_link: None,
+            split_url: SplitUrl {
+                source,
+                pending: None,
+            },
         }
     }
 
@@ -708,7 +864,10 @@ impl<'a> MarkdownRenderer<'a> {
         }
     }
 
-    fn handle_event(&mut self, event: Event<'_>) {
+    fn handle_event(&mut self, event: Event<'_>, range: Range<usize>) {
+        if !matches!(event, Event::Text(_)) {
+            self.split_url.observe(&event, &range, &mut self.links);
+        }
         let span_style = resolve_span_style(
             self.emitter.base_style,
             &self.inline_stack,
@@ -717,7 +876,7 @@ impl<'a> MarkdownRenderer<'a> {
         match event {
             Event::Start(tag) => self.handle_start(tag),
             Event::End(tag_end) => self.handle_end(tag_end),
-            Event::Text(content) => self.handle_text(&content, span_style),
+            Event::Text(content) => self.handle_text(&content, span_style, range),
             Event::Code(content) => self.handle_code(content.into_string(), span_style),
             Event::Html(content) | Event::InlineHtml(content) => {
                 append_link_text(&mut self.current_link, &content);
@@ -742,12 +901,47 @@ impl<'a> MarkdownRenderer<'a> {
         }
     }
 
-    fn handle_text(&mut self, content: &str, span_style: Style) {
+    fn handle_text(&mut self, content: &str, span_style: Style, range: Range<usize>) {
         append_link_text(&mut self.current_link, content);
         if self.in_code_block {
             self.code_block_buffer.push_str(content);
-        } else {
+            return;
+        }
+        if self.current_link.is_some() {
+            // Already inside `[text](url)` or `<url>`: the enclosing link owns it.
             self.push_text_or_cell(content, span_style);
+            return;
+        }
+        // pulldown-cmark has no GFM autolink-literal extension, so bare URLs
+        // arrive as plain text. Style them and collect them like real links.
+        let continued = self
+            .split_url
+            .continue_text(content, &range, &mut self.links);
+        if continued > 0 {
+            self.push_text_or_cell(&content[..continued], span_style.patch(link_style()));
+        }
+        let content = &content[continued..];
+        let mut cursor = 0;
+        for url in find_bare_urls(content) {
+            if url.start > cursor {
+                self.push_text_or_cell(&content[cursor..url.start], span_style);
+            }
+            let url_text = &content[url.clone()];
+            self.push_text_or_cell(url_text, span_style.patch(link_style()));
+            self.links.push(ExtractedLink {
+                text: url_text.to_string(),
+                url: url_text.to_string(),
+            });
+            // Only a URL that runs to the end of the event can continue in
+            // the next one; dropped trailing punctuation is a gap that ends it.
+            if url.end == content.len() {
+                self.split_url
+                    .start(self.links.len() - 1, url_text, range.end);
+            }
+            cursor = url.end;
+        }
+        if cursor < content.len() {
+            self.push_text_or_cell(&content[cursor..], span_style);
         }
     }
 
@@ -962,6 +1156,7 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn finish(mut self) -> RenderedEntry {
+        self.split_url.finish(&mut self.links);
         self.emitter.finish(&mut self.tracker, self.links)
     }
 }
@@ -979,6 +1174,158 @@ fn link_style() -> Style {
     Style::default()
         .fg(Color::Blue)
         .add_modifier(Modifier::UNDERLINED)
+}
+
+/// Finds bare `http://` and `https://` URLs in `text`, following the GFM
+/// extended-autolink rules where they matter for terminal output:
+///
+/// - the scheme must not follow a letter or digit (`xhttps://` is not a link);
+/// - the URL runs until whitespace, a control character, `<` or `>`;
+/// - trailing `? ! . , : ; * _ ~ ' "` are sentence punctuation, not URL;
+/// - a trailing `)` or `]` is dropped while it has no opening partner inside
+///   the URL, so `(see https://x.test/a_(b))` keeps `https://x.test/a_(b)`.
+///
+/// Unlike GFM, the host doesn't need a dot, so `http://localhost:8080` links.
+fn find_bare_urls(text: &str) -> Vec<Range<usize>> {
+    // ASCII lowercasing keeps byte offsets identical to `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut urls = Vec::new();
+    let mut search = 0;
+    while let Some(relative) = lower[search..].find("http") {
+        let start = search + relative;
+        search = start + "http".len();
+        let Some(scheme_len) = web_scheme_len(&text[start..]) else {
+            continue;
+        };
+        if text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let raw_end = start + url_run_len(&text[start..]);
+        let end = start + trimmed_url_len(&text[start..raw_end]);
+        let has_host = text[start + scheme_len..end]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '[');
+        if !has_host {
+            continue;
+        }
+        urls.push(start..end);
+        search = end;
+    }
+    urls
+}
+
+/// Length of the URL-like run at the start of `text`, before trailing
+/// punctuation is trimmed.
+fn url_run_len(text: &str) -> usize {
+    text.find(|c: char| c.is_whitespace() || c.is_control() || c == '<' || c == '>')
+        .unwrap_or(text.len())
+}
+
+fn trimmed_url_len(candidate: &str) -> usize {
+    let is_punct = |c: char| {
+        matches!(
+            c,
+            '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"'
+        )
+    };
+    let mut end = candidate.len();
+    while let Some(last) = candidate[..end]
+        .chars()
+        .next_back()
+        .filter(|&c| is_punct(c))
+    {
+        end -= last.len_utf8();
+    }
+    // Only a trailing closer needs the paren/bracket balance. Skipping the
+    // count otherwise keeps a URL split over many text events linear.
+    if !candidate[..end].ends_with([')', ']']) {
+        return end;
+    }
+    // Closers minus openers, counted once and updated as closers are
+    // trimmed, so a run of `)` in tool output stays linear.
+    let balance = |open: char, close: char| {
+        candidate[..end].chars().fold(0isize, |count, c| {
+            count + isize::from(c == close) - isize::from(c == open)
+        })
+    };
+    let mut parens = balance('(', ')');
+    let mut brackets = balance('[', ']');
+    while let Some(last) = candidate[..end].chars().next_back() {
+        let trim = match last {
+            ')' => parens > 0,
+            ']' => brackets > 0,
+            c => is_punct(c),
+        };
+        if !trim {
+            break;
+        }
+        parens -= isize::from(last == ')');
+        brackets -= isize::from(last == ']');
+        end -= last.len_utf8();
+    }
+    end
+}
+
+/// Whitespace-delimited tokens that contain a bare URL. Wrapping treats each
+/// as one unbreakable word, so a URL never splits at `/`, `?` or `-` and
+/// punctuation glued to it (`(https://x.test).`) stays on the same row.
+fn url_token_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut tokens: Vec<Range<usize>> = Vec::new();
+    for url in find_bare_urls(text) {
+        let start = text[..url.start]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        let end = text[url.end..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |offset| url.end + offset);
+        match tokens.last_mut() {
+            Some(last) if last.end >= start => last.end = last.end.max(end),
+            _ => tokens.push(start..end),
+        }
+    }
+    tokens
+}
+
+/// textwrap word separator that keeps URL tokens whole and defers to the
+/// default Unicode line-breaking rules everywhere else.
+fn url_aware_word_separator(line: &str) -> Box<dyn Iterator<Item = Word<'_>> + '_> {
+    let tokens = url_token_ranges(line);
+    if tokens.is_empty() {
+        return WordSeparator::new().find_words(line);
+    }
+    let mut words = Vec::new();
+    let mut cursor = 0;
+    for token in tokens {
+        if token.start > cursor {
+            words.extend(WordSeparator::new().find_words(&line[cursor..token.start]));
+        }
+        // Word::from treats trailing ' ' as the word's whitespace.
+        let word_end = line[token.end..]
+            .find(|c: char| c != ' ')
+            .map_or(line.len(), |offset| token.end + offset);
+        words.push(Word::from(&line[token.start..word_end]));
+        cursor = word_end;
+    }
+    if cursor < line.len() {
+        words.extend(WordSeparator::new().find_words(&line[cursor..]));
+    }
+    Box::new(words.into_iter())
+}
+
+/// Hyphen splitting for ordinary words; none inside URL tokens.
+fn url_aware_word_splitter(word: &str) -> Vec<usize> {
+    if find_bare_urls(word).is_empty() {
+        WordSplitter::HyphenSplitter.split_points(word)
+    } else {
+        Vec::new()
+    }
 }
 
 fn append_link_text(current_link: &mut Option<(String, String)>, content: &str) {
@@ -1107,14 +1454,36 @@ pub fn render_markdown(
     width: u16,
     theme: Option<&Theme>,
 ) -> RenderedEntry {
-    let parser = Parser::new_ext(text, markdown_parser_options());
-    let mut renderer = MarkdownRenderer::new(base_style, width, theme);
+    // The parser emits adjacent `Text` events around entities, escapes and
+    // unmatched delimiters (`a=1&amp;b=2` arrives as three events). Merging
+    // them lets bare-URL detection see each URL whole.
+    let parser = TextMergeWithOffset::new(
+        Parser::new_ext(text, markdown_parser_options()).into_offset_iter(),
+    );
+    let mut renderer = MarkdownRenderer::new(base_style, width, theme, text);
 
-    for event in parser {
-        renderer.handle_event(event);
+    for (event, range) in parser {
+        renderer.handle_event(event, range);
     }
 
     renderer.finish()
+}
+
+/// Whether `url` is an `http://` or `https://` URL. The scheme is
+/// case-insensitive (RFC 3986), and bare-URL detection accepts `HTTPS://`,
+/// so the openers must too.
+pub(crate) fn is_web_url(url: &str) -> bool {
+    web_scheme_len(url).is_some()
+}
+
+fn web_scheme_len(url: &str) -> Option<usize> {
+    ["http://", "https://"]
+        .iter()
+        .find(|scheme| {
+            url.get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
+        .map(|scheme| scheme.len())
 }
 
 /// Extracts unique links from markdown text, deduplicated by URL (preserving first appearance).
@@ -1414,11 +1783,43 @@ fn wrap_prefixed_spans(
         return vec![Line::from(first_prefix)];
     }
 
-    let first_w = spans_width(&first_prefix);
     let cont_w = spans_width(&cont_prefix);
     let avail = width
         .saturating_sub(cont_w.min(u16::MAX as usize) as u16)
         .max(1);
+
+    let mut lines = Vec::new();
+    let mut first_prefix = Some(first_prefix);
+    for piece in split_long_url_tokens(content, avail as usize) {
+        let prefix = first_prefix.take().unwrap_or_else(|| cont_prefix.clone());
+        match piece {
+            WrapPiece::Text(spans) => {
+                lines.extend(wrap_prefixed_text(
+                    prefix,
+                    &cont_prefix,
+                    spans,
+                    width,
+                    avail,
+                ));
+            }
+            WrapPiece::LongUrl(spans) => lines.extend(hard_wrap_long_url(prefix, spans, width)),
+        }
+    }
+    if let Some(prefix) = first_prefix {
+        lines.push(Line::from(prefix));
+    }
+    lines
+}
+
+fn wrap_prefixed_text(
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: &[Span<'static>],
+    content: Vec<Span<'static>>,
+    width: u16,
+    avail: u16,
+) -> Vec<Line<'static>> {
+    let first_w = spans_width(&first_prefix);
+    let cont_w = spans_width(cont_prefix);
     let wrapped = wrap_spans(content, avail);
 
     if wrapped.is_empty() {
@@ -1434,7 +1835,7 @@ fn wrap_prefixed_spans(
             let mut spans = if idx == 0 {
                 first_prefix.clone()
             } else {
-                cont_prefix.clone()
+                cont_prefix.to_vec()
             };
             spans.extend(line.spans);
             lines.push(Line::from(spans));
@@ -1442,7 +1843,7 @@ fn wrap_prefixed_spans(
     } else {
         lines.push(Line::from(first_prefix));
         for line in wrapped {
-            let mut spans = cont_prefix.clone();
+            let mut spans = cont_prefix.to_vec();
             spans.extend(line.spans);
             lines.push(Line::from(spans));
         }
@@ -1450,7 +1851,109 @@ fn wrap_prefixed_spans(
     lines
 }
 
-fn take_code_line_spans(
+enum WrapPiece {
+    Text(Vec<Span<'static>>),
+    /// A URL token wider than the indented content column.
+    LongUrl(Vec<Span<'static>>),
+}
+
+/// Pulls URL tokens that can't fit in `avail` columns out of `content`, so
+/// they can be hard-wrapped without the hanging indent. Whitespace around a
+/// pulled token is dropped: the token always starts and ends its own rows.
+fn split_long_url_tokens(content: Vec<Span<'static>>, avail: usize) -> Vec<WrapPiece> {
+    let (plain_text, span_ranges) = flatten_spans(&content);
+    let long_tokens: Vec<Range<usize>> = url_token_ranges(&plain_text)
+        .into_iter()
+        .filter(|token| UnicodeWidthStr::width(&plain_text[token.clone()]) > avail)
+        .collect();
+    if long_tokens.is_empty() {
+        return vec![WrapPiece::Text(content)];
+    }
+
+    // Text between pulled tokens; the whitespace that separated it from a
+    // token is dropped, leading whitespace of the whole content is kept.
+    let text_piece = |start: usize, end: usize| -> Option<WrapPiece> {
+        let raw = &plain_text[start..end];
+        let leading = if start > 0 {
+            raw.len() - raw.trim_start().len()
+        } else {
+            0
+        };
+        let text_start = start + leading;
+        let text_end = start + raw.trim_end().len();
+        (text_start < text_end).then(|| {
+            WrapPiece::Text(spans_in_range(
+                &plain_text,
+                &span_ranges,
+                text_start,
+                text_end,
+            ))
+        })
+    };
+    let mut pieces = Vec::new();
+    let mut cursor = 0;
+    for token in long_tokens {
+        pieces.extend(text_piece(cursor, token.start));
+        pieces.push(WrapPiece::LongUrl(spans_in_range(
+            &plain_text,
+            &span_ranges,
+            token.start,
+            token.end,
+        )));
+        cursor = token.end;
+    }
+    pieces.extend(text_piece(cursor, plain_text.len()));
+    pieces
+}
+
+/// Lays out a URL token wider than the content column. The first row keeps
+/// the line prefix (list marker or hanging indent); continuation rows start
+/// at column 0 and use the full width. Indenting them would put spaces
+/// inside the URL for anyone copying the rows or relying on the terminal's
+/// URL detection, which is the bug this avoids (#3594).
+fn hard_wrap_long_url(
+    first_prefix: Vec<Span<'static>>,
+    url: Vec<Span<'static>>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let graphemes = spans_to_graphemes(&url);
+    let width = (width as usize).max(1);
+    let first_avail = width.saturating_sub(spans_width(&first_prefix));
+    // Like `wrap_prefixed_code_spans`: when not even the first grapheme fits
+    // beside the prefix, leave the prefix alone on its row instead of forcing
+    // an overflowing row that the paragraph would re-wrap into an orphan.
+    let defer_first = graphemes
+        .first()
+        .is_some_and(|(_, _, first_width)| *first_width > first_avail);
+    let mut idx = 0;
+    let mut first_row = first_prefix;
+    if !defer_first {
+        let (first_spans, next_idx) = take_grapheme_spans(&graphemes, 0, first_avail);
+        first_row.extend(first_spans);
+        idx = next_idx;
+    }
+    let mut lines = vec![Line::from(first_row)];
+    while idx < graphemes.len() {
+        let (row_spans, next_idx) = take_grapheme_spans(&graphemes, idx, width);
+        lines.push(Line::from(row_spans));
+        idx = next_idx;
+    }
+    lines
+}
+
+fn spans_to_graphemes(spans: &[Span<'static>]) -> Vec<(String, Style, usize)> {
+    spans
+        .iter()
+        .flat_map(|span| {
+            span.styled_graphemes(Style::default()).map(|g| {
+                let w = UnicodeWidthStr::width(g.symbol);
+                (g.symbol.to_string(), g.style, w)
+            })
+        })
+        .collect()
+}
+
+fn take_grapheme_spans(
     graphemes: &[(String, Style, usize)],
     start: usize,
     budget: usize,
@@ -1492,15 +1995,7 @@ fn wrap_prefixed_code_spans(
         return vec![Line::from(spans)];
     }
 
-    let graphemes: Vec<(String, Style, usize)> = content
-        .iter()
-        .flat_map(|span| {
-            span.styled_graphemes(Style::default()).map(|g| {
-                let w = UnicodeWidthStr::width(g.symbol);
-                (g.symbol.to_string(), g.style, w)
-            })
-        })
-        .collect();
+    let graphemes = spans_to_graphemes(&content);
     if graphemes.is_empty() {
         return vec![Line::from(first_prefix)];
     }
@@ -1519,7 +2014,7 @@ fn wrap_prefixed_code_spans(
     if defer_first_line {
         lines.push(Line::from(first_prefix));
     } else {
-        let (first_spans, next_idx) = take_code_line_spans(&graphemes, 0, first_avail);
+        let (first_spans, next_idx) = take_grapheme_spans(&graphemes, 0, first_avail);
         let mut spans = first_prefix;
         spans.extend(first_spans);
         lines.push(Line::from(spans));
@@ -1527,7 +2022,7 @@ fn wrap_prefixed_code_spans(
     }
 
     while idx < graphemes.len() {
-        let (cont_spans, next_idx) = take_code_line_spans(&graphemes, idx, cont_avail);
+        let (cont_spans, next_idx) = take_grapheme_spans(&graphemes, idx, cont_avail);
         let mut spans = cont_prefix.clone();
         spans.extend(cont_spans);
         lines.push(Line::from(spans));
@@ -1659,6 +2154,34 @@ fn paragraph_height(lines: &[Line<'static>], width: u16) -> u16 {
         .unwrap_or(u16::MAX)
 }
 
+fn flatten_spans(spans: &[Span<'static>]) -> (String, Vec<(usize, usize, Style)>) {
+    let mut plain_text = String::new();
+    let mut span_ranges = Vec::with_capacity(spans.len());
+    for span in spans {
+        let byte_start = plain_text.len();
+        plain_text.push_str(span.content.as_ref());
+        span_ranges.push((byte_start, plain_text.len(), span.style));
+    }
+    (plain_text, span_ranges)
+}
+
+fn spans_in_range(
+    plain_text: &str,
+    span_ranges: &[(usize, usize, Style)],
+    start: usize,
+    end: usize,
+) -> Vec<Span<'static>> {
+    span_ranges
+        .iter()
+        .filter_map(|(span_start, span_end, style)| {
+            let overlap_start = (*span_start).max(start);
+            let overlap_end = (*span_end).min(end);
+            (overlap_start < overlap_end)
+                .then(|| Span::styled(plain_text[overlap_start..overlap_end].to_string(), *style))
+        })
+        .collect()
+}
+
 fn wrap_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
     if width == 0 {
         return vec![Line::from(spans)];
@@ -1668,16 +2191,12 @@ fn wrap_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
         return vec![Line::default()];
     }
 
-    let mut plain_text = String::new();
-    let mut span_ranges = Vec::with_capacity(spans.len());
-    for span in spans {
-        let byte_start = plain_text.len();
-        plain_text.push_str(span.content.as_ref());
-        let byte_end = plain_text.len();
-        span_ranges.push((byte_start, byte_end, span.style));
-    }
+    let (plain_text, span_ranges) = flatten_spans(&spans);
 
-    let wrapped = textwrap::wrap(&plain_text, width as usize);
+    let options = textwrap::Options::new(width as usize)
+        .word_separator(WordSeparator::Custom(url_aware_word_separator))
+        .word_splitter(WordSplitter::Custom(url_aware_word_splitter));
+    let wrapped = textwrap::wrap(&plain_text, options);
     if wrapped.is_empty() {
         return vec![Line::default()];
     }
@@ -1693,22 +2212,12 @@ fn wrap_spans(spans: Vec<Span<'static>>, width: u16) -> Vec<Line<'static>> {
         let line_end = line_start + wrapped_line.len();
         search_start = line_end;
 
-        let line_spans = span_ranges
-            .iter()
-            .filter_map(|(span_start, span_end, style)| {
-                let overlap_start = (*span_start).max(line_start);
-                let overlap_end = (*span_end).min(line_end);
-                if overlap_start < overlap_end {
-                    Some(Span::styled(
-                        plain_text[overlap_start..overlap_end].to_string(),
-                        *style,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        lines.push(Line::from(line_spans));
+        lines.push(Line::from(spans_in_range(
+            &plain_text,
+            &span_ranges,
+            line_start,
+            line_end,
+        )));
     }
 
     lines
@@ -1839,8 +2348,8 @@ fn shrink_table_widths(col_widths: &mut [u16], available_width: u16, natural_wid
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_markdown_links, render_markdown, shrink_table_widths, wrap_spans, ExtractedLink,
-        MarkdownBlockData, RenderedEntry,
+        extract_markdown_links, find_bare_urls, is_web_url, render_markdown, shrink_table_widths,
+        url_token_ranges, wrap_spans, ExtractedLink, MarkdownBlockData, RenderedEntry,
     };
     use ratatui::{
         style::{Color, Modifier, Style},
@@ -2721,6 +3230,612 @@ mod tests {
                 "│     ", "│ outr", "│ o   ",
             ]
         );
+    }
+
+    const ISSUE_3594_MARKDOWN: &str = "- **Open the PR:**\nhttps://github.com/dobesv/harnx/compare/main...dobesv/webhook-support-for-harnx-pr-tools-pr-watching?expand=1\n- **Review link** (valid only while this session runs):\nhttp://127.0.0.1:37579/dobesv/harnx/compare/9d8bbf8a5143d8ec42c517024946f591b89114db...240a3a5292be44bb7d04281789e64b1853355231?repo_id=1196884206&merge_base_sha=9d8bbf8a5143d8ec42c517024946f591b89114db&base_label=main\n- **Published plan:**\nhttps://github.com/dobesv/harnx/blob/94286fb493a10e398e089eea3d2ebe3e0d435fd5/2026-12-21-dobesv-webhook-support-for-harnx-pr-tools-pr-watching.md\n";
+
+    const ISSUE_3594_URLS: [&str; 3] = [
+        "https://github.com/dobesv/harnx/compare/main...dobesv/webhook-support-for-harnx-pr-tools-pr-watching?expand=1",
+        "http://127.0.0.1:37579/dobesv/harnx/compare/9d8bbf8a5143d8ec42c517024946f591b89114db...240a3a5292be44bb7d04281789e64b1853355231?repo_id=1196884206&merge_base_sha=9d8bbf8a5143d8ec42c517024946f591b89114db&base_label=main",
+        "https://github.com/dobesv/harnx/blob/94286fb493a10e398e089eea3d2ebe3e0d435fd5/2026-12-21-dobesv-webhook-support-for-harnx-pr-tools-pr-watching.md",
+    ];
+
+    fn link_urls(markdown: &str) -> Vec<String> {
+        extract_markdown_links(markdown)
+            .into_iter()
+            .map(|link| link.url)
+            .collect()
+    }
+
+    /// Buffer position `(x, y)` of the first painted occurrence of `needle`.
+    fn text_position(rows: &[String], needle: &str) -> (u16, u16) {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let byte = row.find(needle)?;
+                Some((row[..byte].chars().count() as u16, y as u16))
+            })
+            .unwrap_or_else(|| panic!("no row contains {needle:?}"))
+    }
+
+    fn bare_url_matches(text: &str) -> Vec<&str> {
+        find_bare_urls(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect()
+    }
+
+    fn is_link_style(style: Style) -> bool {
+        style.fg == Some(Color::Blue) && style.add_modifier.contains(Modifier::UNDERLINED)
+    }
+
+    /// Joins consecutive link-styled fragments across rendered rows, so a URL
+    /// split over several rows comes back as one string. Prefix spans
+    /// (markers, indentation) end a run only if they sit between fragments.
+    fn link_runs(entry: &RenderedEntry) -> Vec<String> {
+        let spans = entry
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                MarkdownBlockData::Paragraph { lines, .. } => Some(lines),
+                MarkdownBlockData::Table { .. } => None,
+            })
+            .flatten()
+            .flat_map(|line| line.spans.iter());
+        let mut runs = Vec::new();
+        let mut current = String::new();
+        for span in spans {
+            if is_link_style(span.style) {
+                current.push_str(span.content.as_ref());
+            } else if !span.content.trim().is_empty() && !current.is_empty() {
+                runs.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            runs.push(current);
+        }
+        runs
+    }
+
+    #[test]
+    fn bare_url_detection_trims_sentence_punctuation() {
+        assert_eq!(
+            bare_url_matches("See https://example.com/a. Then http://x.test/b, ok"),
+            vec!["https://example.com/a", "http://x.test/b"]
+        );
+        assert_eq!(
+            bare_url_matches("Is it https://x.test/path?q=1? Yes!"),
+            vec!["https://x.test/path?q=1"]
+        );
+        assert_eq!(
+            bare_url_matches("(see https://en.wikipedia.org/wiki/Foo_(bar))."),
+            vec!["https://en.wikipedia.org/wiki/Foo_(bar)"]
+        );
+        assert_eq!(
+            bare_url_matches("[https://x.test/a] and 'https://x.test/b'"),
+            vec!["https://x.test/a", "https://x.test/b"]
+        );
+        assert_eq!(
+            bare_url_matches("local http://localhost:8080/x!"),
+            vec!["http://localhost:8080/x"]
+        );
+        assert_eq!(
+            bare_url_matches("HTTPS://Example.com/Path<b>"),
+            vec!["HTTPS://Example.com/Path"]
+        );
+        assert_eq!(
+            bare_url_matches("é https://ünïcode.test/päth end"),
+            vec!["https://ünïcode.test/päth"]
+        );
+        assert!(bare_url_matches("xhttps://glued.test").is_empty());
+        assert!(bare_url_matches("https:// and http://. and httpx://a.test").is_empty());
+        assert!(bare_url_matches("ftp://files.test and www.example.com").is_empty());
+    }
+
+    #[test]
+    fn bare_urls_render_as_links_and_are_extracted() {
+        let md = "Visit https://example.com/docs. See [named](https://named.test) and https://example.com/docs again.";
+        let rendered = render_markdown(md, Style::default(), 200, None);
+        let url_span = find_span(&rendered, "https://example.com/docs");
+        assert_eq!(url_span.content.as_ref(), "https://example.com/docs");
+        assert!(is_link_style(url_span.style));
+        let trailing = find_span(&rendered, ". See ");
+        assert!(!is_link_style(trailing.style));
+
+        assert_eq!(
+            extract_markdown_links(md),
+            vec![
+                ExtractedLink {
+                    text: "https://example.com/docs".to_string(),
+                    url: "https://example.com/docs".to_string(),
+                },
+                ExtractedLink {
+                    text: "named".to_string(),
+                    url: "https://named.test".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_urls_survive_entities_and_escapes_that_split_text_events() {
+        let md = "see https://x.test/?a=1&amp;b=2 and https://x.test/a\\_b_c_ and https://x.test/[a]b ok";
+        assert_eq!(
+            extract_markdown_links(md)
+                .into_iter()
+                .map(|link| link.url)
+                .collect::<Vec<_>>(),
+            vec![
+                "https://x.test/?a=1&b=2",
+                "https://x.test/a_b_c",
+                "https://x.test/[a]b",
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_urls_split_by_emphasis_extract_whole_from_source() {
+        // pulldown-cmark turns `__init__`, `*b*`, `_x_` and `~a~` inside
+        // these URLs into emphasis before the renderer sees the text.
+        let urls = [
+            "https://x.test/pkg/__init__.py",
+            "https://x.test/a*b*c",
+            "https://x.test/_x_/y",
+            "https://x.test/~a~/b",
+        ];
+        let md = format!("see {} ok", urls.join(" and "));
+        let (entry, rows) = paint_rows(&md, 200, None);
+        assert_eq!(
+            rows,
+            vec![md
+                .replace("__init__", "init")
+                .replace("*b*", "b")
+                .replace("_x_", "x")
+                .replace("~a~", "a")]
+        );
+        assert_eq!(
+            entry
+                .links
+                .iter()
+                .map(|link| link.url.as_str())
+                .collect::<Vec<_>>(),
+            urls
+        );
+        let shown = [
+            "https://x.test/pkg/init.py",
+            "https://x.test/abc",
+            "https://x.test/x/y",
+            "https://x.test/a/b",
+        ];
+        assert_eq!(link_runs(&entry), shown);
+
+        // Escapes and entities in any part are decoded, not read raw.
+        assert_eq!(
+            link_urls("go https://x.test/*a*\\_b now"),
+            ["https://x.test/*a*_b"]
+        );
+        assert_eq!(
+            link_urls("go https://x.test/a\\_b/__init__.py now"),
+            ["https://x.test/a_b/__init__.py"]
+        );
+        assert_eq!(
+            link_urls("https://x.test/?q=__init__&x=1 and https://x.test/__a&amp;b__c"),
+            ["https://x.test/?q=__init__&x=1", "https://x.test/__a&b__c"]
+        );
+        assert_eq!(link_urls("https://x.test/*a*b>c"), ["https://x.test/*a*b"]);
+    }
+
+    #[test]
+    fn split_url_trimming_keeps_closing_delimiters_and_stops_at_dropped_punctuation() {
+        // Closing `__` of an emphasis opened inside the URL isn't trailing
+        // punctuation; a `.` after it still is.
+        assert_eq!(
+            link_urls("see https://x.test/pkg/__init__ and https://x.test/pkg/__init__. ok"),
+            ["https://x.test/pkg/__init__"]
+        );
+
+        // A dropped `.` before emphasis is a gap: the URL doesn't continue.
+        let (entry, _) = paint_rows("See https://x.test.**Next** steps", 80, None);
+        assert_eq!(
+            link_urls("See https://x.test.**Next** steps"),
+            ["https://x.test"]
+        );
+        assert_eq!(link_runs(&entry), ["https://x.test"]);
+        assert!(!is_link_style(find_span(&entry, "Next").style));
+        let (entry, _) = paint_rows("go https://x.test/a.*b* now", 80, None);
+        assert_eq!(entry.links[0].url, "https://x.test/a");
+        assert_eq!(link_runs(&entry), ["https://x.test/a"]);
+
+        // Link styling covers only the URL, not punctuation after it.
+        let (entry, _) = paint_rows("see https://x.test/pkg/__init__.py, ok", 80, None);
+        assert_eq!(entry.links[0].url, "https://x.test/pkg/__init__.py");
+        assert_eq!(link_runs(&entry), ["https://x.test/pkg/init.py"]);
+        assert!(!is_link_style(find_span(&entry, ",").style));
+    }
+
+    #[test]
+    fn trailing_closer_trimming_keeps_balanced_pairs() {
+        assert_eq!(
+            bare_url_matches("(see https://x.test/a_(b)))."),
+            ["https://x.test/a_(b)"]
+        );
+        assert_eq!(
+            bare_url_matches("[https://x.test/[a]]]"),
+            ["https://x.test/[a]"]
+        );
+        assert_eq!(
+            bare_url_matches("https://x.test/a((b)"),
+            ["https://x.test/a((b)"]
+        );
+    }
+
+    #[test]
+    fn trailing_closer_trimming_handles_long_closer_runs() {
+        // Rescanning per trimmed closer made this quadratic.
+        let text = format!("https://x.test/a{}", ")".repeat(200_000));
+        assert_eq!(bare_url_matches(&text), ["https://x.test/a"]);
+    }
+
+    /// Asserts the link target of `markdown`, its link-styled runs, and
+    /// that `plain` is painted without the link style.
+    fn assert_split_url(markdown: &str, target: &str, runs: &[&str], plain: &str) {
+        assert_eq!(link_urls(markdown), [target]);
+        let (entry, _) = paint_rows(markdown, 80, None);
+        assert_eq!(link_runs(&entry), runs);
+        assert!(!is_link_style(find_span(&entry, plain).style));
+    }
+
+    #[test]
+    fn split_urls_stop_at_trimmed_continuations_and_keep_balanced_closers() {
+        // The parser reads `__init__` as strong emphasis inside the URL; the
+        // comma and the bold word after it aren't part of the link.
+        assert_split_url(
+            "https://x.test/pkg/__init__.py,**Next**",
+            "https://x.test/pkg/__init__.py",
+            &["https://x.test/pkg/init.py"],
+            "Next",
+        );
+        // The closer arrives in a later text event than its opener.
+        assert_split_url(
+            "https://x.test/a(*b*) after",
+            "https://x.test/a(*b*)",
+            &["https://x.test/a(b)"],
+            "after",
+        );
+        // The URL is still pending after its inner emphasis closes, so the
+        // `?` is a continuation that trims to nothing and stays plain.
+        assert_split_url(
+            "https://x.test/a*b*? after",
+            "https://x.test/a*b*",
+            &["https://x.test/ab"],
+            "?",
+        );
+        // Excess openers keep the closer; excess closers are trimmed.
+        assert_split_url(
+            "https://x.test/a((*b*) after",
+            "https://x.test/a((*b*)",
+            &["https://x.test/a((b)"],
+            "after",
+        );
+        assert_split_url(
+            "https://x.test/a[[*b*]] after",
+            "https://x.test/a[[*b*]]",
+            &["https://x.test/a[[b]]"],
+            "after",
+        );
+        assert_split_url(
+            "https://x.test/a[*b*]] after",
+            "https://x.test/a[*b*]",
+            &["https://x.test/a[b]"],
+            "after",
+        );
+    }
+
+    #[test]
+    fn bare_urls_end_where_their_text_event_ends_unless_emphasis_continues_them() {
+        assert_eq!(
+            link_urls("**https://x.test/docs**中文"),
+            ["https://x.test/docs"]
+        );
+        assert_eq!(link_urls("**https://x.test**'s"), ["https://x.test"]);
+        assert_eq!(link_urls("**https://x.test**(note)"), ["https://x.test"]);
+        assert_eq!(
+            link_urls("https://x.test/a[b](https://y.test)"),
+            ["https://x.test/a", "https://y.test"]
+        );
+        assert_eq!(
+            link_urls("https://x.test/a\\\nnext line"),
+            ["https://x.test/a"]
+        );
+        assert_eq!(link_urls("https://x.test/a`code`"), ["https://x.test/a"]);
+        assert_eq!(link_urls("https://x.test/a *b*"), ["https://x.test/a"]);
+        assert_eq!(link_urls("https://x.test/a*b c*"), ["https://x.test/a*b"]);
+
+        // Text after the URL's emphasis isn't link-styled.
+        let (entry, _) = paint_rows("**https://x.test/docs**中文", 80, None);
+        assert_eq!(link_runs(&entry), ["https://x.test/docs"]);
+        assert!(!is_link_style(find_span(&entry, "中文").style));
+
+        // Compact table: the next cell neither extends nor shares the link.
+        let md = "|h|i|\n|-|-|\n|https://x.test/a|bee|";
+        let (entry, rows, buf) = paint_raw_rows(md, 40, None);
+        assert_eq!(link_urls(md), ["https://x.test/a"]);
+        let (x, y) = text_position(&rows, "bee");
+        assert_eq!(buf[(x, y)].fg, Color::Reset);
+        assert_eq!(entry.links.len(), 1);
+    }
+
+    #[test]
+    fn bare_url_detection_stops_at_angle_brackets_and_control_chars() {
+        assert_eq!(
+            extract_markdown_links("wrapped &lt;https://example.com&gt; text")
+                .into_iter()
+                .map(|link| link.url)
+                .collect::<Vec<_>>(),
+            vec!["https://example.com"]
+        );
+        assert_eq!(
+            bare_url_matches(
+                "x>https://a.test/b>c http://[::1]:8080/x; https://a.test/d~ \"https://a.test/e\" https://a.test/f*: https://a.test/g\u{7}h"
+            ),
+            vec![
+                "https://a.test/b",
+                "http://[::1]:8080/x",
+                "https://a.test/d",
+                "https://a.test/e",
+                "https://a.test/f",
+                "https://a.test/g",
+            ]
+        );
+    }
+
+    #[test]
+    fn narrow_table_column_url_keeps_link_style_and_target() {
+        let url = "https://example.com/aaaa-bbbb/cccc?dd=1&ee=2";
+        let md = format!("| Site | Note |\n| --- | --- |\n| {url} | short note |");
+        let (entry, rows, buf) = paint_raw_rows(&md, 30, None);
+        assert_eq!(entry.links.len(), 1);
+        assert_eq!(entry.links[0].url, url);
+        let cell = &buf[text_position(&rows, "https")];
+        assert_eq!(cell.fg, Color::Blue);
+        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn url_tokens_merge_when_urls_touch_and_balanced_brackets_stay() {
+        let text = "x https://a.test/b>https://c.test/d y";
+        assert_eq!(
+            bare_url_matches(text),
+            ["https://a.test/b", "https://c.test/d"]
+        );
+        let tokens: Vec<_> = url_token_ranges(text)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(tokens, ["https://a.test/b>https://c.test/d"]);
+        assert_eq!(
+            bare_url_matches("see https://x.test/[a]"),
+            ["https://x.test/[a]"]
+        );
+    }
+
+    #[test]
+    fn uppercase_scheme_urls_are_extracted_and_openable() {
+        let links = extract_markdown_links("see HTTPS://X.TEST/Path and Http://y.test");
+        let urls: Vec<_> = links.iter().map(|link| link.url.as_str()).collect();
+        assert_eq!(urls, vec!["HTTPS://X.TEST/Path", "Http://y.test"]);
+        assert!(urls.iter().all(|url| is_web_url(url)));
+        assert!(!is_web_url("cid:plan:x"));
+        assert!(!is_web_url("ftp://x.test"));
+        assert!(!is_web_url("http:/x"));
+        assert!(!is_web_url("htt"));
+    }
+
+    #[test]
+    fn table_cell_bare_urls_are_link_styled() {
+        let url = "https://cell.test/abc";
+        let md = format!("| Site | Note |\n| --- | --- |\n| {url} | ok |");
+        let (entry, rows, buf) = paint_raw_rows(&md, 40, None);
+        let (x, y) = text_position(&rows, url);
+        for offset in 0..url.len() as u16 {
+            let cell = &buf[(x + offset, y)];
+            assert_eq!(cell.fg, Color::Blue, "column {offset}");
+            assert!(
+                cell.modifier.contains(Modifier::UNDERLINED),
+                "column {offset}"
+            );
+        }
+        assert_eq!(entry.links.len(), 1);
+        assert_eq!(entry.links[0].url, url);
+    }
+
+    #[test]
+    fn list_urls_directly_after_marker_wrap_from_marker_or_column_zero() {
+        let fits = "https://ex.com/a-b";
+        let long = "https://example.com/aaaa-bbbb/cccc?dd=1&ee=2";
+        let md = format!("- {fits}\n- {long}\n\n10. {long}");
+        let (entry, rows) = paint_rows(&md, 20, None);
+        assert_eq!(
+            rows,
+            vec![
+                "- https://ex.com/a-b",
+                "- https://example.co",
+                "m/aaaa-bbbb/cccc?dd=",
+                "1&ee=2",
+                "10. https://example.",
+                "com/aaaa-bbbb/cccc?d",
+                "d=1&ee=2",
+            ]
+        );
+        assert_eq!(link_runs(&entry), vec![fits, long, long]);
+
+        // The marker fills the row: it stays alone instead of forcing a
+        // URL grapheme beside it.
+        let (entry, rows) = paint_rows(&format!("10. {long}"), 4, None);
+        assert_eq!(rows[..3], ["10.", "http", "s://"]);
+        assert_eq!(link_runs(&entry), vec![long]);
+    }
+
+    #[test]
+    fn bare_urls_inside_code_or_existing_links_are_not_relinked() {
+        let md = "`https://code.test` [https://x.test/a](https://x.test/a) <https://auto.test> **https://bold.test**\n\n```\nhttps://block.test\n```\n\n| Site |\n| --- |\n| https://cell.test |";
+        let rendered = render_markdown(md, Style::default(), 200, None);
+        assert_eq!(
+            rendered.links,
+            vec![
+                ExtractedLink {
+                    text: "https://x.test/a".to_string(),
+                    url: "https://x.test/a".to_string(),
+                },
+                ExtractedLink {
+                    text: "https://auto.test".to_string(),
+                    url: "https://auto.test".to_string(),
+                },
+                ExtractedLink {
+                    text: "https://bold.test".to_string(),
+                    url: "https://bold.test".to_string(),
+                },
+                ExtractedLink {
+                    text: "https://cell.test".to_string(),
+                    url: "https://cell.test".to_string(),
+                },
+            ]
+        );
+        let code = find_span(&rendered, "https://code.test");
+        assert_eq!(code.style.fg, Some(Color::Cyan));
+        let bold = find_span(&rendered, "https://bold.test");
+        assert!(is_link_style(bold.style));
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn issue_3594_list_urls_are_extracted_and_never_contain_inserted_spaces() {
+        let links = extract_markdown_links(ISSUE_3594_MARKDOWN);
+        assert_eq!(
+            links,
+            ISSUE_3594_URLS
+                .iter()
+                .map(|url| ExtractedLink {
+                    text: url.to_string(),
+                    url: url.to_string(),
+                })
+                .collect::<Vec<_>>()
+        );
+
+        for width in [40, 60, 80, 120, 300] {
+            let (entry, rows) = paint_rows(ISSUE_3594_MARKDOWN, width, None);
+            assert_eq!(link_runs(&entry), ISSUE_3594_URLS, "width {width}");
+            // Painted rows hold each URL contiguously too: dropping only the
+            // list prefixes of a URL's first row and joining rows gives it back.
+            let joined: String = rows.iter().map(|row| row.trim_start()).collect();
+            for url in ISSUE_3594_URLS {
+                assert!(joined.contains(url), "width {width}: {url} in {rows:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn list_url_that_fits_moves_to_next_row_whole() {
+        let url = "https://example.com/a-b/c?expand=1";
+        let md = format!("- **Open the PR:** {url} now");
+        let (entry, rows) = paint_rows(&md, 38, None);
+        assert_eq!(
+            rows,
+            vec![
+                "- Open the PR:".to_string(),
+                format!("  {url}"),
+                "  now".to_string()
+            ]
+        );
+        assert_eq!(link_runs(&entry), vec![url]);
+
+        // Soft-broken onto its own source line, as in the issue.
+        let md = format!("- **Open the PR:**\n{url}");
+        let (_, rows) = paint_rows(&md, 40, None);
+        assert_eq!(rows, vec!["- Open the PR:".to_string(), format!("  {url}")]);
+    }
+
+    #[test]
+    fn list_url_wider_than_content_column_hard_wraps_from_column_zero() {
+        let url = "https://example.com/aaaa-bbbb/cccc?dd=1&ee=2";
+        assert_eq!(url.len(), 44);
+        let md = format!("- see {url}, then more text\n  - nested {url}");
+        let (entry, rows) = paint_rows(&md, 20, None);
+        assert_eq!(
+            rows,
+            vec![
+                "- see",
+                "  https://example.co",
+                "m/aaaa-bbbb/cccc?dd=",
+                "1&ee=2,",
+                "  then more text",
+                "  - nested",
+                "    https://example.",
+                "com/aaaa-bbbb/cccc?d",
+                "d=1&ee=2",
+            ]
+        );
+        assert_eq!(link_runs(&entry), vec![url, url]);
+
+        // Continuation rows drop blockquote bars too; the URL's first row
+        // keeps them, and the following text gets its prefix back.
+        let (_, rows) = paint_rows(&format!("> - quoted {url} x"), 20, None);
+        assert_eq!(
+            rows,
+            vec![
+                "│ - quoted",
+                "│   https://example.",
+                "com/aaaa-bbbb/cccc?d",
+                "d=1&ee=2",
+                "│   x",
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_paragraph_urls_wrap_whole_or_hard_break_without_indent() {
+        let fits = "https://example.com/a-b?c=1";
+        let long = "https://example.com/aaaa-bbbb/cccc?dd=1&ee=2";
+        let md = format!("Open: {fits} and {long} end");
+        let (entry, rows) = paint_rows(&md, 30, None);
+        // Top-level lines are wrapped by ratatui's Paragraph, which only
+        // breaks at whitespace and hard-breaks over-wide words at column 0.
+        assert_eq!(
+            rows,
+            vec![
+                "Open:",
+                fits,
+                "and",
+                "https://example.com/aaaa-bbbb/",
+                "cccc?dd=1&ee=2 end",
+            ]
+        );
+        assert_eq!(link_runs(&entry), vec![fits, long]);
+    }
+
+    #[test]
+    fn wrap_spans_keeps_url_tokens_whole_and_hard_breaks_long_ones() {
+        let lines = wrap_spans(vec![Span::raw("go https://x.test/a-b?c=d now")], 22);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(texts, vec!["go", "https://x.test/a-b?c=d", "now"]);
+
+        let lines = wrap_spans(vec![Span::raw("(https://x.test/abc-def).")], 10);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(texts, vec!["(https://x", ".test/abc-", "def)."]);
+
+        // Ordinary hyphenated words still split at hyphens.
+        let lines = wrap_spans(vec![Span::raw("well-known-word")], 11);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(texts, vec!["well-known-", "word"]);
     }
 }
 #[test]

@@ -512,7 +512,7 @@ impl Tui {
     }
 
     async fn open_link(&mut self, url: &str, target: LinkTarget) {
-        if url.starts_with("http://") || url.starts_with("https://") {
+        if crate::markdown_render::is_web_url(url) {
             if let Err(error) = self.open_detached(Path::new(url)) {
                 self.push_link_status(&target, format!("Failed to open {url}: {error:#}"));
             }

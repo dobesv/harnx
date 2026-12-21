@@ -12604,7 +12604,7 @@ async fn cid_document_navigation_refetches_and_restores_history() {
 
 #[tokio::test]
 async fn transcript_http_markdown_link_enter_opens_detached() {
-    const URL: &str = "http://example.com/docs";
+    const URL: &str = "HTTP://example.com/docs";
 
     let mut tui = Tui::init(&test_config()).await.unwrap();
     tui.app.transcript.clear();
@@ -12633,7 +12633,7 @@ async fn transcript_http_markdown_link_enter_opens_detached() {
 #[tokio::test]
 async fn cid_document_link_enter_dispatches_web_urls_and_reports_broken_cid() {
     const HTTP_URL: &str = "http://example.com/plain";
-    const HTTPS_URL: &str = "https://example.com/secure";
+    const HTTPS_URL: &str = "HttpS://example.com/secure";
     const BROKEN_CID: &str = "cid:plan:_/session1/missing";
     let text =
         format!("# Links\n\n[HTTP]({HTTP_URL}) [HTTPS]({HTTPS_URL}) [Missing]({BROKEN_CID})");
