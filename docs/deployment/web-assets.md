@@ -19,7 +19,9 @@ Run `ghcr.io/dobesv/harnx:<version>`. The Web UI files are baked into `/usr/loca
 
 On Kubernetes clusters with the `ImageVolume` feature gate enabled (beta in Kubernetes 1.33+), you can mount `ghcr.io/dobesv/harnx-web-assets:<version>` directly as a read-only OCI image volume.
 
-The standalone assets image is built `FROM scratch` containing only static files at `/web-assets`. Because Kubernetes mounts the image filesystem directly into the container, no shell, utilities, init containers, or copy steps are needed:
+The standalone assets image is built `FROM scratch` containing only static files at `/web-assets`. Because Kubernetes mounts the image filesystem directly into the container, no shell, utilities, init containers, or copy steps are needed.
+
+Like the baked-image example, this Deployment enables the [separate attachment origin](serve.md#separate-attachment-origin) on port `8001`. It only works with the attachment routing from the [baked-image manifest](serve.md#deployment-and-service-manifest-baked-image): add the `attachments` Service port and the `harnx-serve-attachments` Ingress (with TLS and access logs off) for `harnx-files.example`, updated to your own hostname. Without that routing, drop `--attachment-addr`, the `HARNX_SERVE_ATTACHMENT_*` env vars and the `attachments` container port.
 
 ```yaml
 apiVersion: apps/v1
@@ -45,6 +47,8 @@ spec:
             - harnx-serve
             - --addr
             - 0.0.0.0:8000
+            - --attachment-addr
+            - 0.0.0.0:8001
             - --healthz-addr
             - :8081
             - --metrics-addr
@@ -52,6 +56,15 @@ spec:
           env:
             - name: HARNX_WEB_ASSETS
               value: /web-assets
+            - name: HARNX_SERVE_PUBLIC_URL
+              value: https://harnx.example.com
+            - name: HARNX_SERVE_ATTACHMENT_BASE
+              value: https://harnx-files.example/
+            - name: HARNX_SERVE_ATTACHMENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: harnx-secrets
+                  key: attachment-secret
             - name: HARNX_NATS_SERVER
               value: remote
             - name: HARNX_NATS_URL
@@ -66,6 +79,8 @@ spec:
           ports:
             - containerPort: 8000
               name: http
+            - containerPort: 8001
+              name: attachments
             - containerPort: 8081
               name: healthz
             - containerPort: 8456

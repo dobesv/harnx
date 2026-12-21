@@ -316,7 +316,7 @@ URL components:
 - `<slug>` and `<id>`: URL-safe slug identifiers (`[a-z0-9-]+`).
 
 Operational properties:
-- **Capability URL**: When access rules are off, the URL is the capability (bearer token) — possession grants access without per-resource ACLs. When access rules are enabled, `/v1/cid/*` requires a valid session-authorization check against the caller identity (see `cid.rs` — authorization runs before blob resolution and ETag handling).
+- **Capability URL**: When access rules are off, the URL is the capability (bearer token) — possession grants access without per-resource ACLs. When access rules are enabled, `/v1/cid/*` requires a valid session-authorization check against the caller identity (see `cid.rs` — authorization runs before blob resolution and ETag handling). The exception is the optional attachment origin (`serve_attachment_base`): its listener serves 10-minute HMAC-signed `/v1/cid/<exp>/<sig>/<cid>` links as bearer URLs with no identity check. The primary listener checks identity before it mints such a link and redirects to it (see `attachment_origin.rs`).
 - **Activity renewal**: An attachment or plan write touches the owning session's activity timestamp (`SessionActivity.last_activity_at`), debounced in-process to at most one write per hour. Reads don't, so a session that is only read still expires; a write is what resets the retention clock.
 - **Session deletion cascade**: Session deletion (`delete_owner`) purges both `media/<owner>/` objects in `harnx_attachments` and `plan/<owner>/` keys in `harnx_plans`.
 - **Plans storage location**: Plans live exclusively in NATS JetStream KV (`harnx_plans`); previous filesystem storage under `.agent` is retired.

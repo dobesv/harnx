@@ -43,6 +43,8 @@ struct Cli {
     /// (default from config.yaml; inferred from each request when unset)
     #[clap(long, value_name = "URL")]
     public_url: Option<String>,
+    #[command(flatten)]
+    attachment: AttachmentFlags,
     /// Select an LLM model
     #[clap(short = 'm', long)]
     model: Option<String>,
@@ -69,6 +71,24 @@ struct Cli {
     metrics: harnx_metrics::MetricsFlags,
     #[command(flatten)]
     healthz: harnx_healthz::HealthzFlags,
+}
+
+/// Attachment-origin flags. Each replaces its config.yaml/environment value.
+#[derive(clap::Args, Debug)]
+struct AttachmentFlags {
+    /// Root URL of a separate origin for attachment previews, such as
+    /// https://harnx-files.example/ (default from config.yaml; needs
+    /// --public-url and a secret)
+    #[clap(long, value_name = "URL")]
+    attachment_base: Option<String>,
+    /// Address the attachment origin listens on (default from config.yaml or
+    /// 127.0.0.1:8001; needs --attachment-base)
+    #[clap(long, value_name = "ADDRESS")]
+    attachment_addr: Option<String>,
+    /// File holding the attachment signing secret (overrides
+    /// HARNX_SERVE_ATTACHMENT_SECRET_FILE; HARNX_SERVE_ATTACHMENT_SECRET sets it directly)
+    #[clap(long, value_name = "PATH")]
+    attachment_secret_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -102,9 +122,10 @@ async fn run(cli: Cli) -> Result<Option<anyhow::Error>> {
     if cli.dry_run {
         config.write().dry_run = true;
     }
-    if let Some(public_url) = cli.public_url {
+    if let Some(public_url) = cli.public_url.clone() {
         config.write().serve_public_url = Some(public_url);
     }
+    cli.attachment.apply_to_config(&mut config.write());
 
     if let Some(model_id) = &cli.model {
         Config::switch_model(&config, model_id)?;
@@ -125,10 +146,35 @@ async fn run(cli: Cli) -> Result<Option<anyhow::Error>> {
             drain_timeout: Duration::from_secs(cli.drain_timeout_seconds),
             stream_drain,
         },
-        access_rules,
+        harnx_serve::AccessConfig {
+            rules: access_rules,
+            attachment_secret_file: cli.attachment.attachment_secret_file,
+        },
     )
     .await
     .err())
+}
+
+impl AttachmentFlags {
+    /// `--attachment-base` and `--attachment-addr` replace the config.yaml
+    /// and environment values.
+    fn apply_to_config(&self, config: &mut Config) {
+        // A blank flag value counts as unset, like a blank environment value.
+        if let Some(base) = self
+            .attachment_base
+            .as_ref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            config.data.serve_attachment_base = Some(base.clone());
+        }
+        if let Some(addr) = self
+            .attachment_addr
+            .as_ref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            config.data.serve_attachment_addr = Some(addr.clone());
+        }
+    }
 }
 
 impl Cli {
@@ -257,6 +303,196 @@ mod tests {
         let cli = Cli::try_parse_from(["harnx-serve", "--public-url", "https://harnx.example.com"])
             .unwrap();
         assert_eq!(cli.public_url.as_deref(), Some("https://harnx.example.com"));
+    }
+
+    #[test]
+    fn parses_attachment_flags() {
+        let cli = Cli::try_parse_from(["harnx-serve"]).unwrap();
+        assert_eq!(cli.attachment.attachment_base, None);
+        assert_eq!(cli.attachment.attachment_addr, None);
+        assert_eq!(cli.attachment.attachment_secret_file, None);
+        let cli = Cli::try_parse_from([
+            "harnx-serve",
+            "--attachment-base",
+            "https://files.example.com/",
+            "--attachment-addr",
+            "0.0.0.0:9001",
+            "--attachment-secret-file",
+            "/run/secrets/attachment",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.attachment.attachment_base.as_deref(),
+            Some("https://files.example.com/")
+        );
+        assert_eq!(
+            cli.attachment.attachment_addr.as_deref(),
+            Some("0.0.0.0:9001")
+        );
+        assert_eq!(
+            cli.attachment.attachment_secret_file,
+            Some("/run/secrets/attachment".into())
+        );
+    }
+
+    #[test]
+    fn attachment_cli_flags_override_config_for_base_and_addr() {
+        let mut config = harnx_runtime::config::Config {
+            data: harnx_core::config_data::ConfigData {
+                serve_attachment_base: Some("https://env-files.example/".into()),
+                serve_attachment_addr: Some("127.0.0.1:9002".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // No flags: the config.yaml/environment values stand.
+        Cli::try_parse_from(["harnx-serve"])
+            .unwrap()
+            .attachment
+            .apply_to_config(&mut config);
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://env-files.example/")
+        );
+        assert_eq!(
+            harnx_runtime::config::serve_attachment_addr(&config),
+            "127.0.0.1:9002"
+        );
+        // Each flag replaces only its own setting.
+        Cli::try_parse_from(["harnx-serve", "--attachment-addr", "127.0.0.1:9003"])
+            .unwrap()
+            .attachment
+            .apply_to_config(&mut config);
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://env-files.example/")
+        );
+        assert_eq!(
+            harnx_runtime::config::serve_attachment_addr(&config),
+            "127.0.0.1:9003"
+        );
+        Cli::try_parse_from([
+            "harnx-serve",
+            "--attachment-base",
+            "https://cli-files.example/",
+        ])
+        .unwrap()
+        .attachment
+        .apply_to_config(&mut config);
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://cli-files.example/")
+        );
+        assert_eq!(
+            harnx_runtime::config::serve_attachment_addr(&config),
+            "127.0.0.1:9003"
+        );
+    }
+
+    // qual:allow(complexity, unsafe) reason: "nextest runs each test in its own process, so these env changes can't race"
+    #[tokio::test]
+    async fn attachment_settings_resolve_in_yaml_env_cli_order() {
+        use harnx_runtime::config::{Config, WorkingMode};
+        harnx_core::require_nextest();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "serve_attachment_base: https://yaml-files.example/\nserve_attachment_addr: 127.0.0.1:9001\n",
+        )
+        .unwrap();
+        // Nextest runs this test in its own process; no other test shares this env.
+        unsafe {
+            std::env::set_var("HARNX_CONFIG_DIR", dir.path());
+            std::env::remove_var("HARNX_CONFIG_FILE");
+            std::env::remove_var("HARNX_MODEL");
+            std::env::remove_var("HARNX_SERVE_ATTACHMENT_BASE");
+            std::env::remove_var("HARNX_SERVE_ATTACHMENT_ADDR");
+        }
+        let load = |args: &[&str]| {
+            let cli =
+                Cli::try_parse_from(std::iter::once("harnx-serve").chain(args.iter().copied()))
+                    .unwrap();
+            async move {
+                let mut config = Config::init_headless(WorkingMode::Serve, false)
+                    .await
+                    .unwrap();
+                cli.attachment.apply_to_config(&mut config);
+                (
+                    config.serve_attachment_base.clone().unwrap(),
+                    harnx_runtime::config::serve_attachment_addr(&config),
+                )
+            }
+        };
+        // config.yaml alone.
+        assert_eq!(
+            load(&[]).await,
+            (
+                "https://yaml-files.example/".into(),
+                "127.0.0.1:9001".into()
+            )
+        );
+        // The environment beats config.yaml.
+        unsafe {
+            std::env::set_var("HARNX_SERVE_ATTACHMENT_BASE", "https://env-files.example/");
+            std::env::set_var("HARNX_SERVE_ATTACHMENT_ADDR", "127.0.0.1:9002");
+        }
+        assert_eq!(
+            load(&[]).await,
+            ("https://env-files.example/".into(), "127.0.0.1:9002".into())
+        );
+        // The CLI beats the environment.
+        assert_eq!(
+            load(&[
+                "--attachment-base",
+                "https://cli-files.example/",
+                "--attachment-addr",
+                "127.0.0.1:9003",
+            ])
+            .await,
+            ("https://cli-files.example/".into(), "127.0.0.1:9003".into())
+        );
+    }
+
+    // qual:allow(complexity, unsafe) reason: "nextest runs each test in its own process, so these env changes can't race"
+    #[tokio::test]
+    async fn attachment_blank_addr_and_base_values_count_as_unset() {
+        use harnx_runtime::config::{Config, WorkingMode};
+        harnx_core::require_nextest();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "serve_public_url: https://harnx.example/\nserve_attachment_base: https://yaml-files.example/\n",
+        )
+        .unwrap();
+        // Nextest runs this test in its own process; no other test shares this env.
+        unsafe {
+            std::env::set_var("HARNX_CONFIG_DIR", dir.path());
+            std::env::remove_var("HARNX_CONFIG_FILE");
+            std::env::remove_var("HARNX_MODEL");
+            std::env::set_var("HARNX_SERVE_ATTACHMENT_BASE", "  ");
+            std::env::set_var("HARNX_SERVE_ATTACHMENT_ADDR", "  ");
+        }
+        let secret = harnx_serve::attachment_origin::SecretInputs {
+            direct: Some("0123456789abcdef0123456789abcdef-secret".into()),
+            ..Default::default()
+        };
+        let cli = Cli::try_parse_from([
+            "harnx-serve",
+            "--attachment-base",
+            " ",
+            "--attachment-addr",
+            "",
+        ])
+        .unwrap();
+        let mut config = Config::init_headless(WorkingMode::Serve, false)
+            .await
+            .unwrap();
+        cli.attachment.apply_to_config(&mut config);
+        let origin = harnx_serve::attachment_origin::AttachmentOrigin::resolve(&config, &secret)
+            .unwrap()
+            .unwrap();
+        assert_eq!(origin.base().as_str(), "https://yaml-files.example/");
+        assert_eq!(origin.addr(), "127.0.0.1:8001".parse().unwrap());
     }
 
     #[test]

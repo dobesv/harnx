@@ -157,6 +157,18 @@ use terminal_colorsaurus::{theme_mode, QueryOptions, ThemeMode};
 pub use harnx_rag::TEMP_RAG_NAME;
 
 const SERVE_ADDR: &str = "127.0.0.1:8000";
+const SERVE_ATTACHMENT_ADDR: &str = "127.0.0.1:8001";
+
+/// The address the attachment origin listens on: `serve_attachment_addr`, or
+/// `127.0.0.1:8001` when it is unset or blank.
+pub fn serve_attachment_addr(data: &ConfigData) -> String {
+    data.serve_attachment_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .unwrap_or(SERVE_ATTACHMENT_ADDR)
+        .into()
+}
 
 const SYNC_MODELS_URL: &str =
     "https://raw.githubusercontent.com/dobesv/harnx/refs/heads/main/models.yaml";

@@ -5,6 +5,7 @@ use http::{Method, StatusCode};
 use hyper::{body::Incoming, Response};
 use log::debug;
 
+use crate::attachment_origin::REFRESH_QUERY;
 use crate::{nats_access::serve_nats_jetstream, AppResponse, Server};
 
 pub(crate) const CID_CONTENT_SECURITY_POLICY: &str =
@@ -67,12 +68,24 @@ impl Server {
                 return cid_error_response(StatusCode::NOT_FOUND, "cid blob not found", protected);
             }
         };
-        cid_blob_response(
-            req.headers(),
-            resolved,
-            protected,
-            matches!(req.uri().query(), Some("preview" | "preview=2")),
-        )
+        let preview = match req.uri().query() {
+            Some("preview" | "preview=2") => true,
+            // The expired-link bounce. Only a server with an attachment
+            // origin treats it as a preview; anything else, including older
+            // versions, serves a sandboxed download, so a rollout or rollback
+            // can't land an isolated tab on primary-origin HTML.
+            Some(REFRESH_QUERY) => self.attachment_origin.is_some(),
+            _ => false,
+        };
+        // With an attachment origin, a preview of anything off the allowlist
+        // goes there instead of running on this origin. The request is
+        // already authorized, so the signed link carries that decision.
+        if let Some(origin) = &self.attachment_origin {
+            if preview && !preview_allowed_on_primary(&resolved.mime_type) {
+                return attachment_redirect(&origin.signed_url(&url));
+            }
+        }
+        cid_blob_response(req.headers(), resolved, protected, preview)
     }
 
     async fn can_access_cid<B>(&self, req: &hyper::Request<B>, url: &CidUrl) -> bool {
@@ -193,6 +206,49 @@ fn cid_presentation(mime: &str, preview: bool) -> (&'static str, Option<&'static
         cid_content_disposition(mime),
         Some(CID_CONTENT_SECURITY_POLICY),
     )
+}
+
+/// Types a preview keeps serving from the primary origin when an attachment
+/// origin is configured: raster images, the text types the web UI fetches
+/// in-page (served as sandboxed `attachment`) and structured-data formats.
+/// Everything else, including `text/html`, SVG, PDF and unknown types,
+/// previews on the attachment origin.
+pub(crate) fn preview_allowed_on_primary(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png"
+        | "image/jpeg"
+        | "image/gif"
+        | "image/webp"
+        | "application/json"
+        | "application/ld+json"
+        | "application/xml"
+        | "application/yaml"
+        | "application/x-yaml"
+        | "application/toml" => true,
+        "text/html" => false,
+        other => other.starts_with("text/"),
+    }
+}
+
+/// `303 See Other` to a signed attachment-origin link. The link is a
+/// short-lived credential, so the redirect is never cached and never leaks
+/// the primary URL as a referrer.
+fn attachment_redirect(location: &str) -> Result<AppResponse> {
+    let response = Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(http::header::LOCATION, location)
+        .header(http::header::CACHE_CONTROL, "private, no-store")
+        .header("Referrer-Policy", "no-referrer")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", CID_CONTENT_SECURITY_POLICY)
+        .body(crate::full_body(Bytes::new()))?;
+    Ok(response)
 }
 
 fn if_none_match(headers: &http::HeaderMap, etag: &str) -> bool {

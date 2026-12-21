@@ -104,7 +104,7 @@ time, then resume it before the recovery request.
 
 Group membership is by test name, not by what the test does: the `broker-e2e` override in
 `.config/nextest.toml` filters names (a broad `test(/nats/)` plus explicit filters such as
-`^tests::upload_attachments_` and `^access_prompt_attachments::`), in both the default and
+`^tests::upload_attachments_`, `^access_prompt_attachments::` and `^attachment_route_tests::`), in both the default and
 `ci` profiles. A test that spawns a `nats-server` but matches no filter runs in the
 default group and can destabilize the rest of the run — give it a matching name or add
 the filter to both profiles. Verify with `cargo nextest show-config test-groups`.

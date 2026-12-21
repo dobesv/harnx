@@ -263,6 +263,13 @@ pub struct ConfigData {
     /// The URL a browser uses to reach harnx-serve's Web UI, such as
     /// `https://harnx.example.com`. Unset, it is inferred from each request.
     pub serve_public_url: Option<String>,
+    /// Root URL of the separate origin that serves attachment previews, such
+    /// as `https://harnx-files.example/`. Unset, previews stay on the Web
+    /// UI's origin. Needs `serve_public_url` and a signing secret.
+    pub serve_attachment_base: Option<String>,
+    /// Address the attachment origin listens on (default `127.0.0.1:8001`).
+    /// Only valid together with `serve_attachment_base`.
+    pub serve_attachment_addr: Option<String>,
     /// Ordered header/cookie sources for the identity recorded on new HTTP sessions.
     pub serve_user_id_sources: Vec<String>,
     /// Trusted group header specs: header:NAME (or NAME) is opaque;
@@ -325,7 +332,7 @@ impl ConfigData {
     }
 }
 impl Default for ConfigData {
-    // qual:allow(complexity, max_function_lines=62) reason: "Keep exhaustive config field defaults together; this initializer has no control flow."
+    // qual:allow(complexity, max_function_lines=64) reason: "Keep exhaustive config field defaults together; this initializer has no control flow."
     fn default() -> Self {
         Self {
             model_id: Default::default(),
@@ -366,6 +373,8 @@ impl Default for ConfigData {
 
             serve_addr: None,
             serve_public_url: None,
+            serve_attachment_base: None,
+            serve_attachment_addr: None,
             serve_user_id_sources: Vec::new(),
             serve_group_headers: Vec::new(),
             serve_role_headers: Vec::new(),

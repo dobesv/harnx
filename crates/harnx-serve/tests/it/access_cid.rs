@@ -373,3 +373,105 @@ async fn access_nats_cid_html_preview_preserves_bytes_headers_and_authorization(
     }
     Ok(())
 }
+
+const ATTACHMENT_HEADERS: [(&str, &str); 5] = [
+    ("content-security-policy", "frame-ancestors 'none'"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    ("x-content-type-options", "nosniff"),
+    ("cache-control", "private, no-store"),
+];
+
+/// End to end through the real binary: the attachment listener binds `:0`,
+/// is found from its `Attachments:` line, and serves a redirected HTML
+/// preview to a request that carries no identity.
+#[tokio::test]
+async fn access_nats_cid_attachment_origin_redirects_html_preview_to_second_listener() -> Result<()>
+{
+    harnx_core::require_nextest();
+    let Some(nats) = common::spawn_nats_server().await? else {
+        return Ok(());
+    };
+    let client = async_nats::connect(nats.url()).await?;
+    let jetstream = async_nats::jetstream::new(client);
+    let store = SessionMetadataStore::ensure(&jetstream, 1).await?;
+    let secret_dir = tempfile::tempdir()?;
+    let secret_path = secret_dir.path().join("attachment-secret");
+    std::fs::write(
+        &secret_path,
+        "0123456789abcdef0123456789abcdef-e2e-secret\n",
+    )?;
+    let secret_path = secret_path.to_str().expect("UTF-8 temp path");
+    let mut http = HttpFixture::start_memberships(
+        Some(RULES),
+        Some(nats.url()),
+        crate::access_agents::MembershipSettings {
+            args: &[
+                "--public-url",
+                "http://localhost:1/",
+                "--attachment-base",
+                "http://127.0.0.1/",
+                "--attachment-addr",
+                "127.0.0.1:0",
+            ],
+            env: &[("HARNX_SERVE_ATTACHMENT_SECRET_FILE", secret_path)],
+            ..Default::default()
+        },
+    )
+    .await?;
+    let attachments = http.attachments_base().await?;
+    let owned = seed(
+        &jetstream,
+        &store,
+        SessionRef::new(Some("allowed".into()), "cidattach".into())?,
+        Some(SessionInitializer::named("allowed", Default::default()).with_user_id("alice")),
+    )
+    .await?;
+
+    // The primary hop uses a hostname other than the attachment base's.
+    let primary = http.base.replace("http://127.0.0.1:", "http://localhost:");
+    let encoded = percent_encoding::utf8_percent_encode(
+        &owned.html.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let no_redirects = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?;
+    let redirect = no_redirects
+        .get(format!("{primary}/v1/cid/{encoded}?preview=2"))
+        .header("x-user", "alice")
+        .send()
+        .await?;
+    assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        redirect.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert_eq!(redirect.headers()["referrer-policy"], "no-referrer");
+    let location = redirect.headers()[header::LOCATION].to_str()?.to_string();
+    let path = location
+        .strip_prefix("http://127.0.0.1/")
+        .unwrap_or_else(|| panic!("{location} should be on the attachment base"));
+    assert!(path.starts_with("v1/cid/"), "{location}");
+    assert!(path.ends_with(&format!("/{encoded}")), "{location}");
+
+    // A fresh request with no identity, on the discovered socket.
+    let response = no_redirects
+        .get(format!("{attachments}/{path}"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], HTML_MIME);
+    assert_eq!(response.headers()[header::CONTENT_DISPOSITION], "inline");
+    for (name, value) in ATTACHMENT_HEADERS {
+        assert_eq!(response.headers()[name], value, "{name}");
+    }
+    assert!(!response
+        .headers()
+        .contains_key("access-control-allow-origin"));
+    assert_eq!(response.bytes().await?.as_ref(), HTML);
+    drop(nats);
+    Ok(())
+}

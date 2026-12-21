@@ -41,7 +41,10 @@ cargo install --path crates/harnx-serve
 | `--group-header <NAME>` | | Trusted group header spec (`header:NAME`/bare `NAME` for one opaque item per field; `header-csv:NAME` for quoted lists); repeat to collect all items. Replaces `serve_group_headers` from config/environment when supplied. |
 | `--role-header <NAME>` | | Trusted role header spec (same syntax as `--group-header`); repeat to collect all items. Replaces `serve_role_headers` from config/environment when supplied. |
 | `--access-rules <PATH>` | | Access rules file (default: `access.yaml` in the harnx config directory; env `HARNX_ACCESS_RULES`). Enables identity-based access control. |
-| `--public-url <URL>` | | URL a browser uses to reach the Web UI (default from `config.yaml`; inferred from request when unset). |
+| `--public-url <URL>` | | URL a browser uses to reach the Web UI (default from `config.yaml`; inferred from request when unset; required with `--attachment-base`). |
+| `--attachment-base <URL>` | | Root URL of a separate origin for attachment previews, such as `https://harnx-files.example/` (default from `config.yaml` or `HARNX_SERVE_ATTACHMENT_BASE`; needs `--public-url` and a secret). |
+| `--attachment-addr <ADDRESS>` | | Address the attachment origin listens on (default from `config.yaml`, `HARNX_SERVE_ATTACHMENT_ADDR`, or `127.0.0.1:8001`; needs `--attachment-base`). |
+| `--attachment-secret-file <PATH>` | | File holding the attachment signing secret (overrides `HARNX_SERVE_ATTACHMENT_SECRET_FILE`; `HARNX_SERVE_ATTACHMENT_SECRET` sets it directly). |
 | `--model <MODEL>` | `-m` | Select a specific LLM model to use. |
 | `--dry-run` | | Echo prompts instead of sending them to the LLM. |
 | `--web-assets <PATH>` | | Directory of web-ui static assets to serve (default: `~/.local/share/harnx/web-assets`, XDG-aware). |
