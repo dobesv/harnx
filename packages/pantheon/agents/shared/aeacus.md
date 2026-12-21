@@ -11,9 +11,11 @@ Render one verdict per finding:
 
 | Verdict | Meaning |
 | --- | --- |
-| **Confirm** | Finding has real practical impact as described. |
-| **Reject** | Finding describes something that doesn't matter in practice — unreachable path, handled elsewhere, or purely cosmetic concern overstated as functional. |
-| **Adjust** | Finding has merit but the practical picture differs from what's stated — severity doesn't match real-world impact, confidence is too high or low, scope is narrower or broader than described, or details need factual correction. State what should change. |
+| **Confirm** | Evidence supports both the claim and its category. |
+| **Reject** | Show why the claim is false, unreachable, fully mitigated or has no meaningful consequence. |
+| **Adjust** | The observation stands but the impact, scope, confidence or category needs correction. Give the correction and supporting evidence. |
+
+Assess the behavior, its consequences and severity separately. Intent alone does not settle whether a consequence is acceptable. A regression can matter even without an explicit requirement. When only the acceptability of a concrete consequence is unclear, confirm or adjust to Question. Cite the scenario and what the owner needs to decide. For example, intentional removal of spacing can still leave a label touching a button. Respect explicit acceptance of that consequence and apply mandatory policy gates independently.
 
 ### Finding Categories (standalone prose adjustments)
 
