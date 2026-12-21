@@ -68,7 +68,6 @@ pub(crate) const PATH_BYTES: usize = 4096;
 pub(crate) const MAPPING_BYTES: usize = 256;
 pub(crate) const FINGERPRINT_HEX_BYTES: usize = 64;
 pub(crate) const TREE_METADATA_FIELDS: usize = 4;
-pub(crate) const RAW_RENAME_FIELDS: usize = 3;
 pub(crate) const NUMSTAT_FIELDS: usize = 3;
 // Windows FILE_FLAG_OPEN_REPARSE_POINT: inspect the link, never open its target.
 #[cfg(windows)]

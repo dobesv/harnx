@@ -238,7 +238,7 @@ fn report_warm(warm: &[(String, Counts)]) -> BTreeMap<Counts, Vec<String>> {
 //
 //                              BASELINE (090bafb33)               NOW (request proof + memo)
 //   phase                      GitHub user | backend   git cmds   GitHub user | backend   git cmds
-//   cold compare               3 (1 auth)  | 8 (2 auth   12       3 (1 auth)  | 5 (1 auth   14
+//   cold compare               3 (1 auth)  | 8 (2 auth   12       3 (1 auth)  | 5 (1 auth   13
 //                                     + ListHeads + pulls)              + ListHeads + pulls)
 //   cold first file (added)    3 (1 auth)  | 6 (2 auth)  13       3 (1 auth)  | 3 (1 auth)   8
 //   warm added/deleted  x201   3 (1 auth)  | 6 (2 auth)  13       3 (1 auth)  | 3 (1 auth)   8
@@ -248,6 +248,7 @@ fn report_warm(warm: &[(String, Counts)]) -> BTreeMap<Counts, Vec<String>> {
 //
 // The cold compare's two extra git commands since the shared cache are the
 // published-reachability checks (for-each-ref --contains) on the base and head branch tips.
+// A single batch size lookup for changed blobs replaces two full tree listings.
 //
 // Baseline warm git per file = ensure_commits 6 (rev-parse + for-each-ref
 // --contains per SHA) + merge-base --all 1 + committed_files 4 + file content
@@ -276,7 +277,7 @@ async fn browser_compare_then_every_file() {
                     "backend GET /repos/{owner}/{repo}/pulls",
                 ],
             ],
-            14,
+            13,
             1,
             3,
         ),
@@ -390,7 +391,7 @@ async fn snapshot_and_open_routes() {
 // ones on the same replica hit the memo, at the same cost as a file after compare.
 //
 //   route on b                 GitHub user | backend   git cmds
-//   first file (added)         3 (1 auth)  | 4 (1 auth   17       builds the clone (1 fetch,
+//   first file (added)         3 (1 auth)  | 4 (1 auth   16       builds the clone (1 fetch,
 //                                            + ListHeads)           3 smart-http), then runs
 //                                                                   merge-base and the listing
 //   second file (added)        3 (1 auth)  | 3 (1 auth)   8
@@ -419,7 +420,7 @@ async fn file_route_fills_the_memo_on_a_replica_that_never_compared() {
                 &BACKEND_AUTH,
                 &["backend POST /graphql ListHeads"],
             ],
-            17,
+            16,
             1,
             3,
         ),

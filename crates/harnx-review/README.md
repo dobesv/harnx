@@ -306,7 +306,10 @@ Defaults (CLI overrides shown by `--help`; remaining limits are `config::Limits`
 
 - 4 concurrent Git subprocesses, 120-second command/queue deadline, 8 MiB per output pipe.
 - 1 MiB per rendered file side; binary/large placeholders retain file ids and paths.
-- 2,000 changed files; 20,000 tree entries; 128 MiB total local scan bytes, streamed in 8 KiB chunks.
+- 2,000 changed files per comparison. GitHub and local commit comparisons read paths and
+  modes from `git diff --raw` and batch size checks for changed blobs only.
+- Local `WORKTREE` comparisons also scan up to 20,000 tree entries and 128 MiB of
+  local content, streamed in 8 KiB chunks.
 - 128 cached/active repositories, 2 GiB per repo, 10 GiB total cache; idle TTL 14 days
   (`--cache-idle-seconds`). Clone and fetch commands get 30 minutes; other git commands keep
   the 120-second deadline.

@@ -393,7 +393,7 @@ async fn memo_never_serves_configured_local_sources_across_source_switches() {
     // (rev-parse + published check per SHA) + cat-file 4. Local requests skip the published
     // check but rerun merge-base --all and the file listing every time, so they cost more and
     // never get cheaper.
-    assert_eq!(local_costs, [14, 14, 14]);
+    assert_eq!(local_costs, [13, 13, 13]);
     assert_eq!(managed_costs, [10, 10, 10]);
 }
 
@@ -433,7 +433,7 @@ async fn memo_is_not_consulted_for_a_local_source_with_the_same_commits() {
         local_costs.push(git_commands(&local) - before);
         assert_eq!(body, managed);
     }
-    assert_eq!(local_costs, [14, 14]);
+    assert_eq!(local_costs, [13, 13]);
 }
 
 #[tokio::test]
