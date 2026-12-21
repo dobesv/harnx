@@ -39,6 +39,7 @@ harnx-runtime = { path = "../harnx-runtime" }
 harnx-session = { workspace = true }
 async-nats = { workspace = true }
 harnx-telemetry = { workspace = true }
+hmac = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
@@ -52,9 +53,11 @@ rand = "0.10.2"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]

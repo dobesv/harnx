@@ -243,11 +243,22 @@ impl Fixture {
     }
 
     async fn wait_for_base(&mut self, log_path: PathBuf) -> Result<String> {
+        self.wait_for_url(log_path, "Web UI:").await
+    }
+
+    /// The attachment listener's base URL (no trailing slash), read from the
+    /// `Attachments:` startup line so an ephemeral `:0` port is discoverable.
+    pub(super) async fn attachments_base(&mut self) -> Result<String> {
+        let log_path = self.root.path().join("server.log");
+        self.wait_for_url(log_path, "Attachments:").await
+    }
+
+    async fn wait_for_url(&mut self, log_path: PathBuf, label: &str) -> Result<String> {
         // Bind :0 and read the actual address instead of racing a free-port probe.
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let log = fs::read_to_string(&log_path)?;
-            if let Some(url) = log.lines().find_map(|line| line.strip_prefix("Web UI:")) {
+            if let Some(url) = log.lines().find_map(|line| line.strip_prefix(label)) {
                 return Ok(url.trim().trim_end_matches('/').to_string());
             }
             if let Some(status) = self.child.try_wait()? {

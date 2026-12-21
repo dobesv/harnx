@@ -164,7 +164,7 @@ impl Config {
         }
     }
 
-    /// harnx-serve's listen address, public URL and identity sources, plus the
+    /// harnx-serve's listen address, public URL, attachment origin and identity sources, plus the
     /// global `HARNX_USER_ID`, outside `load_envs` for the same reason as
     /// [`Self::load_loop_detection_env`].
     pub(super) fn load_serve_envs(&mut self) {
@@ -173,6 +173,23 @@ impl Config {
         }
         if let Some(v) = read_env_value::<String>(&get_env_name("serve_public_url")) {
             self.serve_public_url = v;
+        }
+        // A blank value counts as unset, so it must not wipe a config.yaml value.
+        for (name, field) in [
+            (
+                "serve_attachment_base",
+                &mut self.data.serve_attachment_base,
+            ),
+            (
+                "serve_attachment_addr",
+                &mut self.data.serve_attachment_addr,
+            ),
+        ] {
+            if let Some(Some(v)) = read_env_value::<String>(&get_env_name(name)) {
+                if !v.trim().is_empty() {
+                    *field = Some(v);
+                }
+            }
         }
         self.load_user_identity_envs();
     }
@@ -251,6 +268,72 @@ pub fn load_env_file() -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::test_support::{env_lock, EnvGuard};
+
+    #[test]
+    fn serve_attachment_env_overrides_yaml_for_base_and_addr() {
+        let _lock = env_lock();
+        let _base = EnvGuard::remove("HARNX_SERVE_ATTACHMENT_BASE");
+        let _addr = EnvGuard::remove("HARNX_SERVE_ATTACHMENT_ADDR");
+        let mut config = Config {
+            data: serde_yaml::from_str(
+                "serve_attachment_base: https://yaml-files.example/\nserve_attachment_addr: 127.0.0.1:9001\n",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        config.load_serve_envs();
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://yaml-files.example/")
+        );
+        assert_eq!(serve_attachment_addr(&config), "127.0.0.1:9001");
+        let _base = EnvGuard::new("HARNX_SERVE_ATTACHMENT_BASE", "https://env-files.example/");
+        let _addr = EnvGuard::new("HARNX_SERVE_ATTACHMENT_ADDR", "127.0.0.1:9002");
+        config.load_serve_envs();
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://env-files.example/")
+        );
+        assert_eq!(serve_attachment_addr(&config), "127.0.0.1:9002");
+    }
+
+    #[test]
+    fn serve_attachment_addr_defaults_when_unset() {
+        let _lock = env_lock();
+        let _base = EnvGuard::remove("HARNX_SERVE_ATTACHMENT_BASE");
+        let _addr = EnvGuard::remove("HARNX_SERVE_ATTACHMENT_ADDR");
+        let mut config = Config::default();
+        config.load_serve_envs();
+        assert_eq!(config.serve_attachment_base, None);
+        assert_eq!(config.serve_attachment_addr, None);
+        assert_eq!(serve_attachment_addr(&config), "127.0.0.1:8001");
+    }
+
+    #[test]
+    fn serve_attachment_blank_env_values_count_as_unset() {
+        let _lock = env_lock();
+        let _base = EnvGuard::new("HARNX_SERVE_ATTACHMENT_BASE", "  ");
+        let _addr = EnvGuard::new("HARNX_SERVE_ATTACHMENT_ADDR", "  ");
+        let mut config = Config::default();
+        config.load_serve_envs();
+        assert_eq!(config.serve_attachment_base, None);
+        assert_eq!(config.serve_attachment_addr, None);
+        assert_eq!(serve_attachment_addr(&config), "127.0.0.1:8001");
+
+        let mut config = Config {
+            data: serde_yaml::from_str(
+                "serve_attachment_base: https://yaml-files.example/\nserve_attachment_addr: 127.0.0.1:9001\n",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        config.load_serve_envs();
+        assert_eq!(
+            config.serve_attachment_base.as_deref(),
+            Some("https://yaml-files.example/")
+        );
+        assert_eq!(serve_attachment_addr(&config), "127.0.0.1:9001");
+    }
 
     #[test]
     fn load_envs_reads_cleanup_remote_sessions_days() {

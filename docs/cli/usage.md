@@ -183,12 +183,16 @@ Common flags:
 ```sh
 harnx-serve --addr 0.0.0.0:8000
 harnx-serve --public-url https://harnx.example.com
+harnx-serve --public-url https://harnx.example.com --attachment-base https://harnx-files.example/ --attachment-addr 0.0.0.0:8001 --attachment-secret-file /run/secrets/attachment
 harnx-serve --model claude:claude-sonnet-5-5
 harnx-serve --dry-run
 harnx-serve --agent-variable env production --agent-variable debug true
 ```
 
-`--public-url` (or `HARNX_SERVE_PUBLIC_URL`) names the address a browser uses to reach the Web UI. harnx-serve records each session's Web UI address from it, and infers the address from request headers when it is unset.
+- `--public-url <URL>` (`HARNX_SERVE_PUBLIC_URL` / `serve_public_url`): Names the address a browser uses to reach the Web UI. `harnx-serve` records each session's Web UI address from it, and infers the address from request headers when it is unset. Required when `--attachment-base` is set.
+- `--attachment-base <URL>` (`HARNX_SERVE_ATTACHMENT_BASE` / `serve_attachment_base`): Root origin (`https://.../` or loopback `http://.../`) of a second listener that serves non-allowlisted `/v1/cid` previews (such as `text/html`, `image/svg+xml`, `application/pdf`, and `application/octet-stream`) off the main origin. Requires `--public-url` (with a different hostname) and a signing secret. When set, startup also prints `Attachments:           <url>/` after `Web UI:`.
+- `--attachment-addr <ADDRESS>` (`HARNX_SERVE_ATTACHMENT_ADDR` / `serve_attachment_addr`): Socket address the attachment listener binds to (default `127.0.0.1:8001`). Requires `--attachment-base`.
+- `--attachment-secret-file <PATH>`: File holding the shared signing secret (at least 32 bytes after trimming, UTF-8, max 4 KiB). Overrides `HARNX_SERVE_ATTACHMENT_SECRET_FILE`; `HARNX_SERVE_ATTACHMENT_SECRET` sets the secret directly instead of a file (setting both is an error). See [Deploying harnx-serve](../deployment/serve.md#separate-attachment-origin) for cookie-isolation, ingress, and rollout requirements.
 
 ## Inspect Agents
 

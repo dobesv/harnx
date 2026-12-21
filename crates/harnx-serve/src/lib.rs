@@ -14,6 +14,7 @@ mod ag_ui_sync;
 mod ag_ui_usage;
 mod agent_access;
 mod agent_resolve;
+pub mod attachment_origin;
 mod attachments;
 mod cid;
 mod history_projection;
@@ -55,6 +56,10 @@ pub mod test_support;
 
 #[cfg(test)]
 mod access_tests;
+#[cfg(test)]
+mod attachment_origin_tests;
+#[cfg(test)]
+mod attachment_route_tests;
 #[cfg(test)]
 mod cid_route_tests;
 #[cfg(test)]
@@ -324,9 +329,51 @@ pub async fn run_with_drain_timeout(
             drain_timeout,
             ..ShutdownConfig::default()
         },
-        access_rules,
+        AccessConfig {
+            rules: access_rules,
+            attachment_secret_file: None,
+        },
     )
     .await
+}
+
+/// Who may reach what: the access rules, and the file holding the secret that
+/// signs attachment links (`None` reads only the environment).
+#[derive(Clone, Debug, Default)]
+pub struct AccessConfig {
+    pub rules: Option<Arc<AccessRules>>,
+    pub attachment_secret_file: Option<PathBuf>,
+}
+
+/// Expand a bare port to `127.0.0.1:<port>` and a bare IP to `<ip>:8000`.
+fn normalize_listen_addr(addr: String) -> String {
+    if let Ok(port) = addr.parse::<u16>() {
+        format!("127.0.0.1:{port}")
+    } else if let Ok(ip) = addr.parse::<IpAddr>() {
+        format!("{ip}:8000")
+    } else {
+        addr
+    }
+}
+
+/// Bind the attachment listener when an attachment origin is configured,
+/// returning it with the URL to advertise.
+async fn bind_attachment_listener(server: &Server) -> Result<Option<(TcpListener, String)>> {
+    let Some(origin) = server.attachment_origin() else {
+        return Ok(None);
+    };
+    let listener = TcpListener::bind(origin.addr())
+        .await
+        .with_context(|| format!("bind the attachment listener on {}", origin.addr()))?;
+    let url = advertised_base_url(listener.local_addr().ok(), &origin.addr().to_string());
+    Ok(Some((listener, url)))
+}
+
+fn print_attachments_url(url: Option<String>) {
+    if let Some(url) = url {
+        // Test fixtures read this line to find an ephemeral attachment port.
+        println!("Attachments:           {url}/");
+    }
 }
 
 pub async fn run_with_shutdown_config(
@@ -335,7 +382,7 @@ pub async fn run_with_shutdown_config(
     web_assets: Option<PathBuf>,
     readiness: Option<harnx_healthz::Readiness>,
     shutdown: ShutdownConfig,
-    access_rules: Option<Arc<AccessRules>>,
+    access: AccessConfig,
 ) -> Result<()> {
     let ShutdownConfig {
         drain_timeout,
@@ -345,25 +392,21 @@ pub async fn run_with_shutdown_config(
     harnx_runtime::config::share_nats_clients();
     log_startup_environment_diagnostics();
 
-    let addr = match addr {
-        Some(addr) => {
-            if let Ok(port) = addr.parse::<u16>() {
-                format!("127.0.0.1:{port}")
-            } else if let Ok(ip) = addr.parse::<IpAddr>() {
-                format!("{ip}:8000")
-            } else {
-                addr
-            }
-        }
-        None => config.read().serve_addr(),
-    };
+    let addr = addr
+        .map(normalize_listen_addr)
+        .unwrap_or_else(|| config.read().serve_addr());
     web_url::public_url(&config.read())?;
+    let attachment_origin = attachment_origin::AttachmentOrigin::from_config(
+        &config.read(),
+        access.attachment_secret_file,
+    )?;
     let web_assets = resolve_web_assets(web_assets);
     let server = Arc::new(Server::build(
         &config,
         web_assets,
         stream_drain,
-        access_rules,
+        access.rules,
+        attachment_origin,
     )?);
     let listener = TcpListener::bind(&addr).await?;
     // Advertise the bound address so URLs reflect the real host/port even when
@@ -377,13 +420,19 @@ pub async fn run_with_shutdown_config(
         }
     };
     let base_url = advertised_base_url(local_addr, &addr);
+    let (attachments, attachments_url) = bind_attachment_listener(&server).await?.unzip();
+    let server_handle = server
+        .run_with_attachments(listener, attachments, drain_timeout)
+        .await?;
+    // Ready only once both listeners are bound and accepting, so a failed
+    // attachment bind never shows up as a healthy pod.
     if let Some(r) = &readiness {
         r.ready();
     }
-    let server_handle = server.run(listener, drain_timeout).await?;
     // Lead with the Web UI URL — that's the one you open in a browser. The
     // API endpoints below are POST-only, so they're listed for reference only.
     println!("Web UI:                {base_url}/");
+    print_attachments_url(attachments_url);
     println!("Embeddings API (POST): {base_url}/v1/embeddings");
     println!("Rerank API (POST):     {base_url}/v1/rerank");
     harnx_nats_common::shutdown::shutdown_signal().await;
@@ -430,6 +479,9 @@ pub struct Server {
     /// bounding the retry rate of a failed best-effort replica raise.
     upload_bucket_recheck: Duration,
     shutdown: serve_shutdown::ServeShutdown,
+    /// The separate attachment origin, when one is configured. `None` leaves
+    /// every `/v1/cid` response as it is without one.
+    attachment_origin: Option<Arc<attachment_origin::AttachmentOrigin>>,
 }
 
 impl Server {
@@ -476,6 +528,76 @@ fn escape_html_text(value: &str) -> String {
 }
 
 type RouteMatch = (String, Option<String>, AgentsRoute);
+
+/// Accept on `listener`, or wait forever when there is none.
+async fn accept_optional(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Serve one accepted connection with `handler`, under `graceful`.
+fn spawn_connection<H, F>(
+    connections: &mut JoinSet<()>,
+    graceful: &GracefulShutdown,
+    cnx: tokio::net::TcpStream,
+    handler: H,
+) where
+    H: Fn(hyper::Request<Incoming>) -> F + Send + 'static,
+    F: std::future::Future<Output = std::result::Result<AppResponse, hyper::Error>>
+        + Send
+        + 'static,
+{
+    let stream = TokioIo::new(cnx);
+    let watcher = graceful.watcher();
+    connections.spawn(async move {
+        let hyper_service = service_fn(handler);
+        let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        let connection = builder.serve_connection_with_upgrades(stream, hyper_service);
+        let _ = watcher.watch(connection.into_owned()).await;
+    });
+}
+
+/// Serve one attachment-listener connection.
+fn spawn_attachment_connection(
+    connections: &mut JoinSet<()>,
+    graceful: &GracefulShutdown,
+    cnx: tokio::net::TcpStream,
+    server: Arc<Server>,
+    origin: Arc<attachment_origin::AttachmentOrigin>,
+) {
+    spawn_connection(connections, graceful, cnx, move |request| {
+        let server = server.clone();
+        let origin = origin.clone();
+        async move { Ok::<_, hyper::Error>(attachment_origin::serve(&server, &origin, request).await) }
+    });
+}
+
+/// Wait up to `drain_timeout` for open connections, then abort the rest.
+async fn drain_connections(
+    graceful: GracefulShutdown,
+    mut connections: JoinSet<()>,
+    drain_timeout: Duration,
+) {
+    let connection_count = graceful.count();
+    if tokio::time::timeout(drain_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        warn!(
+            "HTTP drain reached its {:.3}s deadline with connection(s) still open; closing them",
+            drain_timeout.as_secs_f64(),
+        );
+        connections.abort_all();
+    } else if connection_count > 0 {
+        info!("drained {connection_count} HTTP connection(s)");
+    }
+
+    while connections.join_next().await.is_some() {}
+}
 
 struct ServerHandle {
     stop: oneshot::Sender<()>,
@@ -529,7 +651,33 @@ impl Server {
             web_assets,
             StreamDrainConfig::default(),
             access_rules,
+            None,
         )
+    }
+
+    /// [`Self::new_with_access_rules`] with an attachment origin, for tests
+    /// that build the origin with [`attachment_origin::AttachmentOrigin::new`].
+    #[doc(hidden)]
+    // qual:test_helper
+    pub fn new_with_attachment_origin(
+        config: &GlobalConfig,
+        web_assets: PathBuf,
+        access_rules: Option<Arc<AccessRules>>,
+        attachment_origin: Option<attachment_origin::AttachmentOrigin>,
+    ) -> Result<Self> {
+        Self::build(
+            config,
+            web_assets,
+            StreamDrainConfig::default(),
+            access_rules,
+            attachment_origin,
+        )
+    }
+
+    /// The configured attachment origin, if any.
+    #[doc(hidden)]
+    pub fn attachment_origin(&self) -> Option<&Arc<attachment_origin::AttachmentOrigin>> {
+        self.attachment_origin.as_ref()
     }
 
     fn new_with_stream_drain(
@@ -537,7 +685,7 @@ impl Server {
         web_assets: PathBuf,
         stream_drain: StreamDrainConfig,
     ) -> Result<Self> {
-        Self::build(config, web_assets, stream_drain, None)
+        Self::build(config, web_assets, stream_drain, None, None)
     }
 
     fn build(
@@ -545,6 +693,7 @@ impl Server {
         web_assets: PathBuf,
         stream_drain: StreamDrainConfig,
         access_rules: Option<Arc<AccessRules>>,
+        attachment_origin: Option<attachment_origin::AttachmentOrigin>,
     ) -> Result<Self> {
         let config = config.read().clone();
         let identity_sources =
@@ -582,6 +731,7 @@ impl Server {
             session_guard_gate: parking_gate::ParkingGate::default(),
             upload_bucket_recheck: upload_storage::DEFAULT_BUCKET_RECHECK_INTERVAL,
             shutdown: serve_shutdown::ServeShutdown::new(stream_drain),
+            attachment_origin: attachment_origin.map(Arc::new),
         })
     }
 
@@ -613,11 +763,30 @@ impl Server {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    #[cfg(test)]
     async fn run(
         self: Arc<Self>,
         listener: TcpListener,
         drain_timeout: Duration,
     ) -> Result<ServerHandle> {
+        self.run_with_attachments(listener, None, drain_timeout)
+            .await
+    }
+
+    /// Serve the primary listener and, with an attachment origin, the
+    /// attachment listener. Both share one accept task, so they stop
+    /// accepting together and drain under the same deadline.
+    async fn run_with_attachments(
+        self: Arc<Self>,
+        listener: TcpListener,
+        attachments: Option<TcpListener>,
+        drain_timeout: Duration,
+    ) -> Result<ServerHandle> {
+        let origin = match (&attachments, &self.attachment_origin) {
+            (Some(_), Some(origin)) => Some(Arc::clone(origin)),
+            (Some(_), None) => bail!("an attachment listener needs an attachment origin"),
+            (None, _) => None,
+        };
         let (stop, mut stop_rx) = oneshot::channel();
         let shutdown = self.shutdown.clone();
         let task = tokio::spawn(async move {
@@ -634,40 +803,31 @@ impl Server {
                         let Ok((cnx, _)) = res else {
                             continue;
                         };
-
-                        let stream = TokioIo::new(cnx);
                         let server = self.clone();
-                        let watcher = graceful.watcher();
-                        connections.spawn(async move {
-                            let hyper_service = service_fn(move |request: hyper::Request<Incoming>| {
-                                server.clone().handle(request)
-                            });
-                            let builder = hyper_util::server::conn::auto::Builder::new(
-                                TokioExecutor::new(),
-                            );
-                            let connection =
-                                builder.serve_connection_with_upgrades(stream, hyper_service);
-                            let _ = watcher.watch(connection.into_owned()).await;
+                        spawn_connection(&mut connections, &graceful, cnx, move |request| {
+                            server.clone().handle(request)
                         });
+                    }
+                    res = accept_optional(attachments.as_ref()) => {
+                        let (Ok((cnx, _)), Some(origin)) = (res, origin.as_ref()) else {
+                            continue;
+                        };
+                        spawn_attachment_connection(
+                            &mut connections,
+                            &graceful,
+                            cnx,
+                            self.clone(),
+                            origin.clone(),
+                        );
                     }
                 }
             }
-
-            let connection_count = graceful.count();
-            if tokio::time::timeout(drain_timeout, graceful.shutdown())
-                .await
-                .is_err()
-            {
-                warn!(
-                    "HTTP drain reached its {:.3}s deadline with connection(s) still open; closing them",
-                    drain_timeout.as_secs_f64(),
-                );
-                connections.abort_all();
-            } else if connection_count > 0 {
-                info!("drained {connection_count} HTTP connection(s)");
-            }
-
-            while connections.join_next().await.is_some() {}
+            drain_connections(graceful, connections, drain_timeout).await;
+            // Keep both sockets bound until the drain ends, as the primary
+            // listener always has: connections arriving during the drain wait
+            // in the backlog instead of being refused.
+            drop(listener);
+            drop(attachments);
         });
         Ok(ServerHandle {
             stop,
